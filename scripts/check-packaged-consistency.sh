@@ -32,13 +32,9 @@ setup_only = {"AGENTC2_PREVIEW_CHECK_PHONE_PAIR", "AGENTC2_PREVIEW_CHECK_PHONE_H
 # Modes that only ever run inside another guarded block, so they inherit its
 # guards rather than declaring their own.
 derived = {"AGENTC2_PREVIEW_CHECK_CHAT_PAGES"}
-# Guarded and runnable, but no passing run is known: the pin-export step looks for
-# an "unpinned" control the search filter has already hidden. Tracked here rather
-# than dropped from the rules, so the gap stays visible instead of disappearing.
-known_unexercised = {
-    "AGENTC2_PREVIEW_CHECK_PIN_EXPORT",
-    "AGENTC2_PREVIEW_CHECK_PROJECT_EXPORT",
-}
+# Guarded and runnable, but no passing run is known. Empty since the export modes
+# were fixed: they looked for controls below the fold of the scrolling roster.
+known_unexercised: set[str] = set()
 unexercised = sorted(ruled - (run | phone) - known_unexercised)
 unguarded = sorted(branched - ruled - setup_only - derived)
 orphaned = sorted(ruled - branched - phone)

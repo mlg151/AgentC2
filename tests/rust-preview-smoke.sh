@@ -417,8 +417,13 @@ if [[ ${AGENTC2_PREVIEW_CHECK_WORKSPACE:-0} == 1 ]]; then
   wait_rendered 'Primary fixture' "$evidence/workspace-pinned.png" '285x480+0+110'
   [[ $(<"$evidence/rendered.txt") != *'Local fixture'* ]]
   if [[ ${AGENTC2_PREVIEW_CHECK_PIN_EXPORT:-0} == 1 ]]; then
-    read -r export_x export_y < <(tesseract "$evidence/workspace-pinned.png" stdout --psm 6 tsv 2>/dev/null |
-      awk '$1 == 5 && $12 == "unpinned" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
+    # The export control sits below the fold of the scrolling roster, so scroll it
+    # into view before looking for the button.
+    xdotool mousemove --window "$window" 150 400 click --repeat 6 5
+    sleep 0.3
+    import -window "$window" "$evidence/workspace-export-visible.png"
+    read -r export_x export_y < <(tesseract "$evidence/workspace-export-visible.png" stdout --psm 6 tsv 2>/dev/null |
+      awk '$1 == 5 && index($12, "Export") && $8 > 300 && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
     xdotool mousemove --window "$window" "$export_x" "$export_y" click 1
     wait_rendered 'Workspace copy exported.' "$evidence/workspace-pin-export.png" '285x480+0+110'
     node - "$workspace" "$export_copy" <<'JS'
@@ -432,7 +437,11 @@ assert.equal(fs.statSync(copy).mode & 0o777, 0o600);
 JS
     printf 'PASS packaged pin export saves only the selected pin in a private new copy\n'
   elif [[ ${AGENTC2_PREVIEW_CHECK_PROJECT_EXPORT:-0} == 1 ]]; then
-    read -r edit_x edit_y < <(tesseract "$evidence/workspace-pinned.png" stdout --psm 6 tsv 2>/dev/null |
+    # As for the pin copy, the edit control sits below the fold of the roster.
+    xdotool mousemove --window "$window" 150 400 click --repeat 6 5
+    sleep 0.3
+    import -window "$window" "$evidence/workspace-export-visible.png"
+    read -r edit_x edit_y < <(tesseract "$evidence/workspace-export-visible.png" stdout --psm 6 tsv 2>/dev/null |
       awk '$1 == 5 && $12 == "Edit" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
     xdotool mousemove --window "$window" "$edit_x" "$edit_y" click 1 key Tab ctrl+a
     xdotool type --clearmodifiers 'Offline project'
