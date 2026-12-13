@@ -589,6 +589,50 @@ fi
 if [[ ${AGENTC2_PREVIEW_CHECK_ATTENTION:-0} != 1 && ${AGENTC2_PREVIEW_CHECK_CREATE:-0} != 1 ]]; then
   [[ $(tmux_cmd capture-pane -p -t "$pane") == *'RECEIVED AGENTC2'* ]]
 fi
+if [[ ${AGENTC2_PREVIEW_CHECK_CREATE:-0} == 1 ]]; then
+  # Creating must attach a real session the inventory recognises, so the same
+  # stop and rename rules apply to it afterwards.
+  read -r create_x create_y < <(tesseract "$evidence/connected.png" stdout --psm 6 tsv 2>/dev/null |
+    awk '$1 == 5 && index($12, "Create") && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
+  xdotool mousemove --window "$window" "$create_x" "$create_y" click 1
+  for _ in {1..20}; do
+    import -window "$window" "$evidence/create-form.png"
+    tesseract "$evidence/create-form.png" stdout --psm 6 2>/dev/null | grep -Fq 'Working directory' && break
+    sleep 0.2
+  done
+  read -r field_x field_y < <(tesseract "$evidence/create-form.png" stdout --psm 6 tsv 2>/dev/null |
+    awk '$1 == 5 && index($12, "Working") && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }') || true
+  if [[ -z ${field_x:-} ]]; then
+    printf 'Create form field not located; see %s\n' "$evidence/create-form.png" >&2
+    exit 1
+  fi
+  xdotool mousemove --window "$window" "$field_x" "$field_y" click 1
+  xdotool windowfocus --sync "$window"
+  xdotool type --delay 40 --clearmodifiers '/tmp'
+  sleep 0.3
+  import -window "$window" "$evidence/create-typed.png"
+  # OCR skips the small Start label; derive it from the focus ring.
+  read -r start_x start_y < <(python3 "$root/tests/helpers/find-start.py" "$evidence/create-typed.png") || true
+  if [[ -z ${start_x:-} ]]; then
+    printf 'Start button not located; see %s\n' "$evidence/create-typed.png" >&2
+    exit 1
+  fi
+  xdotool mousemove --window "$window" "$start_x" "$start_y" click 1
+  wait_rendered 'Connected to tmux' "$evidence/created.png"
+  created=$(tesseract "$evidence/created.png" stdout --psm 6 2>/dev/null |
+    grep -o 'hq-[0-9a-f]\{12\}' | head -1)
+  if [[ -z $created ]] || ! tmux_cmd has-session -t "=$created" 2>/dev/null; then
+    printf 'Create did not start a managed tmux session; see %s\n' "$evidence" >&2
+    exit 1
+  fi
+  if [[ $(tmux_cmd show-options -t "$created" -v @hq_provider 2>/dev/null) != terminal ]]; then
+    printf 'Created session %s is missing its provider option; see %s\n' "$created" "$evidence" >&2
+    tmux_cmd kill-session -t "=$created"
+    exit 1
+  fi
+  tmux_cmd kill-session -t "=$created"
+  printf 'PASS packaged preview creates a managed tmux session and attaches it\n'
+fi
 if [[ ${AGENTC2_PREVIEW_CHECK_STOP:-0} == 1 ]]; then
   # Stopping must end the managed session on the host, not just this client.
   wait_rendered 'Stop session' "$evidence/before-stop.png"
