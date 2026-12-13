@@ -4,7 +4,9 @@ const os = require('node:os');
 const path = require('node:path');
 const { check } = require('../scripts/quality-gate.cjs');
 const { validate } = require('../scripts/run-tests.cjs');
-const success = Object.fromEntries(['desktop', 'linux-ssh', 'linux-cleanup', 'coverage'].map((name) => [name, { result: 'success' }]));
+// `rust-platforms` was added to the gate: it type-checks the shared crates and
+// runs the platform-independent Rust suites on real Windows and macOS runners.
+const success = Object.fromEntries(['desktop', 'linux-ssh', 'linux-cleanup', 'coverage', 'rust-platforms'].map((name) => [name, { result: 'success' }]));
 assert.doesNotThrow(() => check(success));
 for (const name of Object.keys(success)) {
   for (const result of ['failure', 'cancelled', 'skipped', 'pending', undefined]) assert.throws(() => check({ ...success, [name]: { result } }));
@@ -45,7 +47,9 @@ assert.equal(workflow.jobs.desktop.strategy['fail-fast'], false);
 assert.equal(workflow.jobs.desktop.strategy.matrix.include.length, 4);
 const inventory = require('./suites.json');
 assert.ok(inventory.suites.some((suite) => suite.id === 'chat-upgrade-python' && suite.file === 'tests/chat-upgrade.py' && suite.group === 'linux-python'), 'Seamless worker upgrades must remain a required suite');
-assert.ok(workflow.jobs['linux-ssh'].steps.some((step) => step.run === 'node scripts/run-tests.cjs linux-python'), 'The quality gate must execute worker upgrade continuity tests');
+// The step precedes the command with a PATH export, so match the command itself
+// rather than the whole `run` block.
+assert.ok(workflow.jobs['linux-ssh'].steps.some((step) => String(step.run || '').split('\n').some((line) => line.trim() === 'node scripts/run-tests.cjs linux-python')), 'The quality gate must execute worker upgrade continuity tests');
 console.log('PASS workflow connects the complete native matrix and isolated jobs to the release gate');
 assert.equal(workflow.jobs.coverage.if, 'always()');
 assert.deepEqual(workflow.jobs.coverage.needs, ['desktop', 'linux-ssh', 'linux-cleanup']);

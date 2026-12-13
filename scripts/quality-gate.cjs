@@ -1,5 +1,8 @@
 function check(needs) {
-  const required = ['desktop', 'linux-ssh', 'linux-cleanup', 'coverage'];
+  // `rust-platforms` type-checks the shared crates and runs the platform-independent
+  // Rust suites on real Windows and macOS runners, so the port's platform gate
+  // fails the release if those regress.
+  const required = ['desktop', 'linux-ssh', 'linux-cleanup', 'coverage', 'rust-platforms'];
   for (const name of required) {
     if (needs[name]?.result !== 'success') throw Error(`${name}: ${needs[name]?.result || 'missing'} (success required)`);
   }
