@@ -52,6 +52,9 @@ try:
 finally:
  if name: scope['managed_action']({'name':name},'stop')
 for provider,executable in ${JSON.stringify(providers)}:
+ # A Claude profile is a user-defined command; skip it when the host defines no such command.
+ if provider=='claude' and executable!='claude' and subprocess.run(['bash','-lic','command -v '+executable],capture_output=True).returncode!=0:
+  continue
  name=None
  try:
   payload={'provider':provider,'cwd':'/tmp','title':'AgentC2 launch permissions test','hookSource':base64.b64decode('${hook}').decode()}
