@@ -275,7 +275,11 @@ window=$(wait_window)
 
 wait_rendered() {
   local text=$1 image=$2 crop=${3:-}
-  for _ in {1..25}; do
+  # A fixed iteration count is not a fixed wait: each attempt is a screenshot
+  # plus an OCR pass, and under load those take long enough that 25 attempts can
+  # finish before the UI settles. Wait on the clock instead.
+  local deadline=$((SECONDS + 30))
+  while ((SECONDS < deadline)); do
     import -window "$window" "$image"
     if [[ -n $crop ]]; then
       convert "$image" -crop "$crop" +repage png:- | tesseract stdin stdout --psm 6 >"$evidence/rendered.txt" 2>/dev/null
