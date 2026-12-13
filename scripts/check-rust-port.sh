@@ -39,6 +39,12 @@ fi
 # does them on real runners. The host crate builds SQLite from C by default, which
 # a cross toolchain cannot do here; `LIBSQLITE3_SYS_USE_PKG_CONFIG=1` skips that
 # build so the crate's Rust still type-checks for the target.
+if ! rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu; then
+  echo "skip windows-* (x86_64-pc-windows-gnu target not installed)"
+fi
+if ! rustup target list --installed 2>/dev/null | grep -qx aarch64-apple-darwin; then
+  echo "skip macos-* (aarch64-apple-darwin target not installed)"
+fi
 if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu; then
   step windows-check cargo check --locked -p agentc2-core -p agentc2-ui --target x86_64-pc-windows-gnu --quiet
   step windows-host-check env LIBSQLITE3_SYS_USE_PKG_CONFIG=1 cargo check --locked -p agentc2-host --target x86_64-pc-windows-gnu --quiet

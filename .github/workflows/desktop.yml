@@ -205,14 +205,12 @@ jobs:
           # The deb the packaged checks extract. Debug profile keeps the build
           # short; the preview is never shipped from here.
           (cd crates/desktop && npx tauri build --debug --features preview --bundles deb -- --locked)
-          cargo clippy --locked -p agentc2-ui --target wasm32-unknown-unknown -- -D warnings
-          # The UI crate is `#![cfg(target_arch = "wasm32")]`, so the workspace
-          # tests run none of it; its host-side integration tests run here.
-          cargo test --locked -p agentc2-ui
-          # `rust-workspace.cjs` below runs the workspace and desktop IPC tests;
-          # `rust-platforms` clippy excludes the desktop shell, which needs a
-          # webview, so lint it here.
-          cargo clippy --locked --workspace --all-targets -- -D warnings
+          # Run the same script a developer runs, so the two cannot drift. It
+          # covers formatting, the workspace and UI tests, both clippy passes,
+          # the suite inventory, the worker upgrade suite, the diff check, and
+          # the cross-platform type checks; `rust-workspace.cjs` below covers the
+          # workspace and desktop IPC tests a second time from the suite runner.
+          ./scripts/check-rust-port.sh
       - name: Linux python suites including the Rust contract suite
         env:
           CARGO_HOME: ${{ runner.temp }}/rust/cargo
