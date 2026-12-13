@@ -1,0 +1,7 @@
+[
+  {
+    "provider": "opencode",
+    "status": "unverified",
+    "reason": "Structured adapter has not been verified for this provider/version; use terminal mode"
+  }
+]
