@@ -58,6 +58,17 @@ fi
 if [[ ${AGENTC2_PREVIEW_CHECK_HISTORY:-0} == 1 || ${AGENTC2_PREVIEW_CHECK_CHAT:-0} == 1 ]]; then
   require unset AGENTC2_COMPANION_BUILD
 fi
+# Every desktop mode must reject a companion build: it switches the script to the
+# phone path, so the named check would run something else and prove nothing.
+if [[ ${AGENTC2_PREVIEW_CHECK_INVENTORY:-0} == 1
+  || ${AGENTC2_PREVIEW_CHECK_ATTENTION:-0} == 1
+  || ${AGENTC2_PREVIEW_CHECK_WORKSPACE:-0} == 1
+  || ${AGENTC2_PREVIEW_CHECK_STOP:-0} == 1
+  || ${AGENTC2_PREVIEW_CHECK_RESOURCES:-0} == 1
+  || ${AGENTC2_PREVIEW_CHECK_CHAT_RENAME:-0} == 1
+  || ${AGENTC2_PREVIEW_CHECK_NOTES_EXPORT:-0} == 1 ]]; then
+  require unset AGENTC2_COMPANION_BUILD
+fi
 if [[ ${AGENTC2_PREVIEW_CHECK_PROJECT_EXPORT:-0} == 1 && ${AGENTC2_PREVIEW_CHECK_NOTES_EXPORT:-0} == 1 ]]; then
   # The two exports are alternative branches; only the project one would run.
   printf 'Invalid packaged-preview check combination: AGENTC2_PREVIEW_CHECK_NOTES_EXPORT needs AGENTC2_PREVIEW_CHECK_PROJECT_EXPORT to be 0\n' >&2
