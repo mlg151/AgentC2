@@ -46,9 +46,11 @@ if [[ ${AGENTC2_PREVIEW_CHECK_ATTACH:-0} == 1 ]]; then
   require unset AGENTC2_COMPANION_BUILD
 fi
 if [[ ${AGENTC2_PREVIEW_CHECK_DETACH:-0} == 1 || ${AGENTC2_PREVIEW_CHECK_SWITCH:-0} == 1 ]]; then
-  # These act on an attached session, so they cannot use the idle-start flow.
+  # These act on an attached session, so they cannot use the idle-start flow, and
+  # a companion build switches the script to the phone path instead.
   require zero AGENTC2_PREVIEW_CHECK_ATTACH
   require zero AGENTC2_PREVIEW_CHECK_INVENTORY
+  require unset AGENTC2_COMPANION_BUILD
 fi
 if [[ ${AGENTC2_PREVIEW_CHECK_CREATE:-0} == 1 ]]; then
   require unset AGENTC2_COMPANION_BUILD

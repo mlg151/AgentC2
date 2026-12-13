@@ -29,7 +29,8 @@ for mode in "${modes[@]}"; do
   for _ in $(seq "$runs"); do
     # shellcheck disable=SC2086 # the mode is a list of VAR=value words
     if timeout 900 npm exec --yes --package=node@22 -- xvfb-run -a dbus-run-session \
-      -- env $mode bash tests/rust-preview-smoke.sh >/tmp/rust-preview-matrix.log 2>&1; then
+      -- env -u AGENTC2_COMPANION_BUILD $mode bash tests/rust-preview-smoke.sh \
+      >/tmp/rust-preview-matrix.log 2>&1; then
       passed=$((passed + 1))
     fi
   done
