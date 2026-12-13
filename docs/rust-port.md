@@ -1,5 +1,7 @@
 # AgentC2 Rust preview
 
+This is a working port of the deployed Electron application's core surface to Rust, Tauri, and Leptos, kept intentionally separate from production. It is not a drop-in replacement yet: Electron stays until the gaps listed under Status are closed, and the preview never touches a live journal or a running worker in place.
+
 The Tauri preview uses the separate `com.agentc2.rust-preview` application identifier. Default startup does not open the Electron workspace, publish updates, or discover sessions. On Linux install `pkg-config` and `libwebkit2gtk-4.1-dev`; Cargo uses the repository's pinned toolchain.
 
 Build the Leptos/WASM shell and xterm assets with Node.js 22. Run the preview window against an existing disposable local tmux session, or omit `--local-session` to open it without attaching:
@@ -46,11 +48,11 @@ Verified by the packaged checks and the Rust test suites listed under Verificati
 - Offline data: v1 chat sessions, transcripts, receipts, rename precheck, workspace projection, pin/project/notes copies, and the four provider inventories.
 - Host side: process inventory, host health with cgroup resources and GPU, and offline database readers.
 - Phone viewer: pairing, session list, read-only observation, take/release control with typing, history search, host health, attention with acknowledgement, and logout. The gateway and the observer share one list of routed terminal methods, and a test fails if a method is added to one side only.
+- Writable lifecycle: create, stop, and rename for managed sessions, each with a packaged check. Create names the session from OS entropy, writes the deployed launch wrapper, records `@hq_provider` (killing the session if that fails), and selects the returned name so the view opens. Stop runs `tmux kill-session` and rename runs `tmux rename-session`, both behind the deployed `@hq_provider` ownership check. Provider command selection stays with the worker.
 - Build and CI: packaged Debian preview with an isolated bundle identifier, a required-gate Rust suite, and a Windows/macOS job that type-checks and runs the platform-independent suites.
 
 Not yet ported, in rough order of size:
 
-- Writable session lifecycle is complete for the operations the preview can own. Create names the session from OS entropy, writes the deployed launch wrapper, records `@hq_provider` (killing the session if that fails), and selects the returned name so the view opens; stop runs `tmux kill-session` behind the `@hq_provider` ownership check; rename runs `tmux rename-session` under the same check. All three are `hq-`-managed only. Each has a packaged check: create, stop, and rename all pass against a live tmux server. What is deliberately not ported is choosing the provider command at launch — the host's PATH, login shell, and presets are the worker's, so `terminal_create` runs the operator's shell and the caller supplies the rest.
 - Attention gaps: the resume point is the second-newest retained event (extracted as `attention_cursor` and tested, so a session with fewer than two events is skipped deliberately rather than by a `?` accident), events older than that are not reduced after a restart, and the phone still keeps its acknowledgements for the listener's lifetime only.
 - Live provider integration beyond read-only inventories: launching provider CLIs, capabilities preparation, and chat submission from the desktop.
 - Platform behaviour gates: the Windows and macOS jobs type-check and run the platform-independent Rust suites, and `scripts/check-rust-port.sh` now repeats the core and UI type-checks for `x86_64-pc-windows-gnu` and `aarch64-apple-darwin` whenever those targets are installed, so a platform regression in shared code shows up locally. Two limits remain: the host crate cannot cross-check because `libsqlite3-sys` compiles bundled SQLite, and nothing runs the packaged application on a real Windows or macOS runner. Both need actual runners, which is what the `rust-platforms` job is for.
