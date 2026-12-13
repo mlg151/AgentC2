@@ -43,11 +43,18 @@ pub struct ObservedTerminal {
     /// Ends the managed session on the host. Supplied by the desktop so the
     /// phone reuses its ownership checks instead of reimplementing them.
     pub stop: Option<StopSession>,
+    /// Sets the session's saved title on the host, for the same reason.
+    pub rename: Option<RenameSession>,
 }
 
 /// A sender that resolves once the desktop has stopped the attached session.
 pub type StopSession =
     tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<Result<(), String>>>;
+
+/// A rename request: the new title plus the channel that resolves once the host
+/// has saved it.
+pub type RenameSession =
+    tokio::sync::mpsc::UnboundedSender<(String, tokio::sync::oneshot::Sender<Result<(), String>>)>;
 
 pub(super) fn inventory(
     source: Option<&ObservedTerminal>,
@@ -407,6 +414,70 @@ impl View {
                 };
                 send_json(socket, reply).await
             }
+            "session:rename" => {
+                // Deployed rules: the session must be managed and the title 1-100
+                // characters with no control characters.
+                if !source.managed {
+                    return send_json_error(
+                        socket,
+                        Some(&request.id),
+                        "Managed session is unavailable. Refresh sessions before renaming it.",
+                    )
+                    .await;
+                }
+                let title = request
+                    .args
+                    .get(1)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if title.is_empty()
+                    || title.encode_utf16().count() > 100
+                    || title.chars().any(|c| c.is_control())
+                {
+                    return send_json_error(
+                        socket,
+                        Some(&request.id),
+                        "Use a session title of 1\u{2013}100 characters without control characters",
+                    )
+                    .await;
+                }
+                let Some(rename) = &source.rename else {
+                    return send_json_error(
+                        socket,
+                        Some(&request.id),
+                        "Renaming is unavailable in this preview",
+                    )
+                    .await;
+                };
+                let (reply, result) = tokio::sync::oneshot::channel();
+                if rename.send((title.to_owned(), reply)).is_err() {
+                    return send_json_error(
+                        socket,
+                        Some(&request.id),
+                        "Renaming is unavailable in this preview",
+                    )
+                    .await;
+                }
+                match result.await {
+                    Ok(Ok(())) => {
+                        let msg: Message<'_, ()> = Message::Reply {
+                            id: &request.id,
+                            result: None,
+                        };
+                        send_json(socket, msg).await
+                    }
+                    Ok(Err(reason)) => send_json_error(socket, Some(&request.id), &reason).await,
+                    Err(_) => {
+                        send_json_error(
+                            socket,
+                            Some(&request.id),
+                            "The session could not be renamed",
+                        )
+                        .await
+                    }
+                }
+            }
             "stop" | "interrupt" => {
                 // Only a session this preview created is its to end, and the
                 // phone must be its controller. Mirrors the deployed guard.
@@ -636,7 +707,7 @@ fn decode(pending: &mut Vec<u8>, bytes: &[u8]) -> String {
 /// two are read together; the gateway's `TERMINAL_METHODS` is checked against it.
 /// Only the cross-side test reads it, so it exists for that check alone.
 #[cfg(test)]
-pub(super) const HANDLED: [&str; 11] = [
+pub(super) const HANDLED: [&str; 12] = [
     "terminal:open",
     "terminal:ready",
     "terminal:state",
@@ -648,6 +719,7 @@ pub(super) const HANDLED: [&str; 11] = [
     "terminal:close",
     "stop",
     "interrupt",
+    "session:rename",
 ];
 
 #[cfg(test)]

@@ -1,0 +1,935 @@
+use std::net::{Ipv4Addr, SocketAddr};
+
+use agentc2_core::{
+    companion_access::AccessState,
+    companion_gateway::{Bootstrap, CompanionAssets, RevocationLog, serve},
+};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, from_slice, json, to_vec};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    task::JoinHandle,
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::{Error, Message, client::IntoClientRequest},
+};
+
+const ORIGIN: &str = "https://fixture.qa.ts.net:8443";
+const HOST: &str = "fixture.qa.ts.net:8443";
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct Fixture {
+    addr: SocketAddr,
+    cookie: String,
+    task: JoinHandle<std::io::Result<()>>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn access_fixture() -> (AccessState, String) {
+    let fixture: Value = from_slice(include_bytes!(
+        "../../../tests/fixtures/companion-access-v1.json"
+    ))
+    .unwrap();
+    (
+        AccessState::parse(&to_vec(&fixture["saved"]).unwrap()).unwrap(),
+        fixture["cookie"].as_str().unwrap().into(),
+    )
+}
+
+fn bootstrap() -> Bootstrap {
+    Bootstrap {
+        settings: json!({"hosts": []}),
+        metadata: json!({}),
+        attention: json!([]),
+    }
+}
+
+impl Fixture {
+    async fn start(assets: CompanionAssets) -> Self {
+        let (access, cookie) = access_fixture();
+        Self::with_access(assets, access, cookie).await
+    }
+
+    async fn with_access(assets: CompanionAssets, access: AccessState, cookie: String) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(serve(
+            listener,
+            access,
+            bootstrap(),
+            None,
+            assets,
+            None,
+            None,
+        ));
+        Self { addr, cookie, task }
+    }
+
+    async fn http(&self, request_headers: &str) -> String {
+        self.request("GET", "/api/v1/state", request_headers).await
+    }
+
+    async fn request(&self, method: &str, path: &str, request_headers: &str) -> String {
+        self.request_at(HOST, method, path, request_headers).await
+    }
+
+    async fn request_at(
+        &self,
+        host: &str,
+        method: &str,
+        path: &str,
+        request_headers: &str,
+    ) -> String {
+        let mut stream = TcpStream::connect(self.addr).await.unwrap();
+        stream.write_all(format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{request_headers}\r\n").as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    async fn ws(&self, origin: Option<&str>, cookie: Option<&str>) -> Result<Socket, Error> {
+        let mut request = format!("ws://{}/api/v1/socket", self.addr)
+            .into_client_request()
+            .unwrap();
+        let headers = request.headers_mut();
+        headers.insert("host", HOST.parse().unwrap());
+        if let Some(origin) = origin {
+            headers.insert("origin", origin.parse().unwrap());
+        }
+        if let Some(cookie) = cookie {
+            headers.insert("cookie", cookie.parse().unwrap());
+        }
+        connect_async(request).await.map(|(socket, _)| socket)
+    }
+}
+
+#[tokio::test]
+async fn expires_an_idle_websocket_without_waiting_for_the_heartbeat() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let mut fixture: Value = from_slice(include_bytes!(
+        "../../../tests/fixtures/companion-access-v1.json"
+    ))
+    .unwrap();
+    let expires_at = (SystemTime::now().duration_since(UNIX_EPOCH).unwrap()
+        + Duration::from_secs(2))
+    .as_millis() as u64;
+    fixture["saved"]["devices"][0]["expiresAt"] = expires_at.into();
+    let access = AccessState::parse(&to_vec(&fixture["saved"]).unwrap()).unwrap();
+    let server = Fixture::with_access(
+        CompanionAssets::default(),
+        access,
+        fixture["cookie"].as_str().unwrap().into(),
+    )
+    .await;
+    let mut socket = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
+    assert_eq!(message(&mut socket).await["event"], "connected");
+    let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(frame, Message::Close(Some(frame)) if u16::from(frame.code) == 4003 && frame.reason == "Connection expired")
+    );
+    assert!(
+        server
+            .http(&format!("Cookie: {}\r\n", server.cookie))
+            .await
+            .starts_with("HTTP/1.1 401")
+    );
+    assert!(server.ws(Some(ORIGIN), Some(&server.cookie)).await.is_err());
+}
+
+#[tokio::test]
+async fn serves_only_phone_assets_with_origin_checks_and_browser_headers() {
+    use std::fs;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    fs::create_dir(root.join("assets")).unwrap();
+    for (file, body) in [
+        ("companion.html", "phone page"),
+        ("companion-sw.js", "service worker"),
+        ("manifest.webmanifest", "{}"),
+        ("companion-icon.svg", "<svg/>"),
+        ("assets/phone-abc.js", "phone script"),
+        ("assets/phone-abc.js.map", "source map"),
+        ("remote-access.json", "not a public asset"),
+    ] {
+        fs::write(root.join(file), body).unwrap();
+    }
+    fs::write(root.join("index.html"), "desktop page").unwrap();
+    assert!(CompanionAssets::load(root).is_err());
+    fs::remove_file(root.join("index.html")).unwrap();
+    // A companion page that loads a chunk the build does not contain is stale.
+    fs::write(
+        root.join("companion.html"),
+        r#"<script type="module" src="./assets/phone-missing.js"></script>"#,
+    )
+    .unwrap();
+    let stale = match CompanionAssets::load(root) {
+        Ok(_) => panic!("a page that loads a missing chunk must not be served"),
+        Err(error) => error,
+    };
+    assert!(stale.to_string().contains("phone-missing.js"), "{stale}");
+    fs::write(root.join("companion.html"), "phone page").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        root.join("remote-access.json"),
+        root.join("assets/alias.js"),
+    )
+    .unwrap();
+    let server = Fixture::start(CompanionAssets::load(root).unwrap()).await;
+    for (path, mime, body) in [
+        ("/?installed=1", "text/html", "phone page"),
+        ("/companion.html", "text/html", "phone page"),
+        ("/companion-sw.js", "text/javascript", "service worker"),
+        ("/manifest.webmanifest", "application/manifest+json", "{}"),
+        ("/companion-icon.svg", "image/svg+xml", "<svg/>"),
+        ("/assets/phone-abc.js", "text/javascript", "phone script"),
+    ] {
+        let response = server.request("GET", path, "").await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{path}: {response}");
+        assert!(response.contains(&format!("content-type: {mime}\r\n")));
+        assert!(response.contains("frame-ancestors 'none'"));
+        assert!(response.contains("cache-control: no-store"));
+        assert_eq!(response.split_once("\r\n\r\n").unwrap().1, body);
+    }
+    for path in [
+        "/index.html",
+        "/remote-access.json",
+        "/assets/%2e%2e/remote-access.json",
+        "/assets/phone-abc.js.map",
+        "/assets/alias.js",
+        "/api/v1/pair",
+    ] {
+        assert!(
+            server
+                .request("GET", path, "")
+                .await
+                .starts_with("HTTP/1.1 404"),
+            "{path}"
+        );
+    }
+    assert!(
+        server
+            .request("GET", "/", "Origin: https://other.ts.net\r\n")
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+    assert!(
+        server
+            .request("GET", "/", "Tailscale-Funnel-Request: ?1\r\n")
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+    assert!(
+        server
+            .request("POST", "/", &format!("Origin: {ORIGIN}\r\n"))
+            .await
+            .starts_with("HTTP/1.1 405")
+    );
+
+    if let Some(build) = std::env::var_os("AGENTC2_COMPANION_BUILD") {
+        let server =
+            Fixture::start(CompanionAssets::load(std::path::Path::new(&build)).unwrap()).await;
+        let response = server.request("GET", "/", "").await;
+        let body = response.split_once("\r\n\r\n").unwrap().1;
+        let mut found = 0;
+        for (url, _) in body
+            .split("\"./assets/")
+            .skip(1)
+            .filter_map(|part| part.split_once('"'))
+        {
+            assert!(
+                server
+                    .request("GET", &format!("/assets/{url}"), "")
+                    .await
+                    .starts_with("HTTP/1.1 200")
+            );
+            found += 1;
+        }
+        assert!(found > 0, "Vite phone page must reference bundled assets");
+    }
+}
+
+#[tokio::test]
+async fn logout_clears_the_distinct_tailnet_http_cookie_without_secure() {
+    let mut fixture: Value = from_slice(include_bytes!(
+        "../../../tests/fixtures/companion-access-v1.json"
+    ))
+    .unwrap();
+    let cookie = fixture["cookie"]
+        .as_str()
+        .unwrap()
+        .replace("__Host-agenthq", "agenthq-tailnet");
+    fixture["saved"]["transport"] = json!("tailnet-http");
+    let host = "100.64.2.3:8443";
+    fixture["saved"]["url"] = json!(format!("http://{host}"));
+    let access = AccessState::parse(&to_vec(&fixture["saved"]).unwrap()).unwrap();
+    let server = Fixture::with_access(CompanionAssets::default(), access, cookie.clone()).await;
+    let response = server
+        .request_at(
+            host,
+            "POST",
+            "/api/v1/logout",
+            &format!("Origin: http://{host}\r\nCookie: {cookie}\r\n"),
+        )
+        .await;
+    assert!(response.starts_with("HTTP/1.1 200"));
+    assert!(response.contains(
+        "set-cookie: agenthq-tailnet=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0\r\n"
+    ));
+}
+
+#[tokio::test]
+async fn logout_requires_origin_and_revokes_only_the_authenticated_device() {
+    use sha2::{Digest, Sha256};
+    use std::time::Duration;
+    let mut fixture: Value = from_slice(include_bytes!(
+        "../../../tests/fixtures/companion-access-v1.json"
+    ))
+    .unwrap();
+    let cookie = fixture["cookie"].as_str().unwrap().to_owned();
+    let other_secret = "Z".repeat(43);
+    let other_cookie = format!("__Host-agenthq={other_secret}");
+    let devices = fixture["saved"]["devices"].as_array_mut().unwrap();
+    let mut other = devices[0].clone();
+    other["id"] = json!("another-fixture-phone");
+    other["secretHash"] = json!(format!("{:x}", Sha256::digest(other_secret)));
+    devices.push(other);
+    let access = AccessState::parse(&to_vec(&fixture["saved"]).unwrap()).unwrap();
+    let server = Fixture::with_access(CompanionAssets::default(), access, cookie).await;
+    let request = format!("Cookie: {}\r\n", server.cookie);
+    let same_origin = format!("{request}Origin: {ORIGIN}\r\n");
+    for headers in [
+        &request,
+        &format!("{request}Origin: https://other.ts.net\r\n"),
+        &format!("{same_origin}Tailscale-Funnel-Request: ?1\r\n"),
+    ] {
+        assert!(
+            server
+                .request("POST", "/api/v1/logout", headers)
+                .await
+                .starts_with("HTTP/1.1 403")
+        );
+    }
+    assert!(
+        server
+            .request("GET", "/api/v1/logout", &same_origin)
+            .await
+            .starts_with("HTTP/1.1 404")
+    );
+    assert!(
+        server
+            .request("POST", "/api/v1/logout?unexpected=1", &same_origin)
+            .await
+            .starts_with("HTTP/1.1 404")
+    );
+    let mut phones = [
+        server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap(),
+        server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap(),
+    ];
+    let mut unaffected = server.ws(Some(ORIGIN), Some(&other_cookie)).await.unwrap();
+    for phone in phones.iter_mut().chain(std::iter::once(&mut unaffected)) {
+        assert_eq!(message(phone).await["event"], "connected");
+    }
+    let response = server.request("POST", "/api/v1/logout", &same_origin).await;
+    assert!(response.starts_with("HTTP/1.1 200"));
+    assert!(response.contains(
+        "set-cookie: __Host-agenthq=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Secure\r\n"
+    ));
+    assert_eq!(
+        response.split_once("\r\n\r\n").unwrap().1,
+        r#"{"loggedOut":true}"#
+    );
+    for mut phone in phones {
+        let frame = tokio::time::timeout(Duration::from_secs(2), phone.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Close(Some(close)) = frame else {
+            panic!("Expected revocation close: {frame:?}");
+        };
+        assert_eq!(u16::from(close.code), 4001);
+    }
+    assert!(server.http(&request).await.starts_with("HTTP/1.1 401"));
+    assert!(server.ws(Some(ORIGIN), Some(&server.cookie)).await.is_err());
+    assert!(
+        server
+            .http(&format!("Cookie: {other_cookie}\r\n"))
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    unaffected
+        .send(Message::Text(
+            r#"{"id":"still-paired","method":"state","args":[]}"#.into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(message(&mut unaffected).await["id"], "still-paired");
+}
+
+async fn pair(server: &Fixture, origin: &str, path: &str, token: &str) -> String {
+    let body = json!({"token": token, "name":"Fixture phone"}).to_string();
+    let headers = format!(
+        "Origin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    server.request("POST", path, &headers).await
+}
+
+#[tokio::test]
+async fn claims_one_invitation_and_pairs_only_one_temporary_device() {
+    let directory = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let (access, cookie) = access_fixture();
+    let link = access.issue_invitation(directory.path()).unwrap();
+    let invitation = access.claim_invitation(directory.path()).unwrap();
+    assert!(access.claim_invitation(directory.path()).is_err());
+    let wrong_kind = directory.path().join("companion-invitation.json");
+    std::fs::create_dir(&wrong_kind).unwrap();
+    assert!(access.claim_invitation(directory.path()).is_err());
+    assert!(wrong_kind.is_dir());
+    let token = link.url.split_once("#pair=").unwrap().1;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(serve(
+        listener,
+        access,
+        bootstrap(),
+        None,
+        CompanionAssets::default(),
+        None,
+        Some(invitation),
+    ));
+    let server = Fixture { addr, cookie, task };
+    let path = "/api/v1/pair";
+    assert!(
+        pair(&server, "https://other.ts.net", path, token)
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+    assert!(
+        pair(&server, ORIGIN, "/api/v1/pair?unexpected=1", token)
+            .await
+            .starts_with("HTTP/1.1 404")
+    );
+    assert!(
+        pair(&server, ORIGIN, path, &"x".repeat(4096))
+            .await
+            .starts_with("HTTP/1.1 400")
+    );
+    let (a, b) = tokio::join!(
+        pair(&server, ORIGIN, path, token),
+        pair(&server, ORIGIN, path, token)
+    );
+    let (paired, rejected) = if a.starts_with("HTTP/1.1 200") {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert!(paired.starts_with("HTTP/1.1 200"));
+    assert!(paired.ends_with(r#"{"paired":true}"#));
+    assert!(rejected.starts_with("HTTP/1.1 401"));
+    let set_cookie = paired
+        .lines()
+        .find_map(|line| line.strip_prefix("set-cookie: "))
+        .unwrap();
+    assert!(set_cookie.ends_with("; Path=/; HttpOnly; SameSite=Strict; Max-Age=7776000; Secure"));
+    let new_cookie = set_cookie.split_once(';').unwrap().0;
+    assert!(new_cookie.starts_with("__Host-agenthq="));
+    assert!(!new_cookie.ends_with(token));
+    let auth = format!("Cookie: {new_cookie}\r\nOrigin: {ORIGIN}\r\n");
+    assert!(server.http(&auth).await.starts_with("HTTP/1.1 200"));
+    let mut socket = server.ws(Some(ORIGIN), Some(new_cookie)).await.unwrap();
+    assert_eq!(message(&mut socket).await["event"], "connected");
+    assert!(
+        server
+            .request("POST", "/api/v1/logout", &auth)
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    assert!(
+        matches!(socket.next().await.unwrap().unwrap(), Message::Close(Some(frame)) if u16::from(frame.code) == 4001)
+    );
+    assert!(server.http(&auth).await.starts_with("HTTP/1.1 401"));
+    assert!(
+        server
+            .http(&format!("Cookie: {}\r\n", server.cookie))
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    for _ in 0..7 {
+        assert!(
+            pair(&server, ORIGIN, path, token)
+                .await
+                .starts_with("HTTP/1.1 401")
+        );
+    }
+    assert!(
+        pair(&server, ORIGIN, path, token)
+            .await
+            .starts_with("HTTP/1.1 429")
+    );
+    let restarted = Fixture::start(CompanionAssets::default()).await;
+    assert!(restarted.http(&auth).await.starts_with("HTTP/1.1 401"));
+    assert!(
+        pair(&restarted, ORIGIN, path, token)
+            .await
+            .starts_with("HTTP/1.1 404")
+    );
+}
+
+#[tokio::test]
+async fn refuses_a_twenty_first_paired_device_like_the_deployed_gateway() {
+    // The deployed gateway prunes expired devices and then refuses a
+    // twenty-first live one; the cap is on the access state, so fill it there.
+    let directory = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let fixture: Value = from_slice(include_bytes!(
+        "../../../tests/fixtures/companion-access-v1.json"
+    ))
+    .unwrap();
+    let mut saved = fixture["saved"].clone();
+    let mut devices = saved["devices"].as_array().cloned().unwrap_or_default();
+    let missing = 20usize.saturating_sub(devices.len());
+    for index in 0..missing {
+        devices.push(json!({
+            "id": format!("00000000-0000-4000-8000-{index:012}"),
+            "name": format!("Phone {index}"),
+            "expiresAt": u64::MAX / 2,
+            "secretHash": format!("{index:064x}"),
+        }));
+    }
+    saved["devices"] = json!(devices);
+    let access = AccessState::parse(&to_vec(&saved).unwrap()).unwrap();
+    let link = access.issue_invitation(directory.path()).unwrap();
+    let token = link.url.split_once("#pair=").unwrap().1.to_owned();
+    let invite = access.claim_invitation(directory.path()).unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut fixture = Fixture {
+        addr,
+        cookie: String::new(),
+        task: tokio::spawn(serve(
+            listener,
+            access,
+            bootstrap(),
+            None,
+            CompanionAssets::default(),
+            None,
+            Some(invite),
+        )),
+    };
+    let response = pair(&fixture, ORIGIN, "/api/v1/pair", &token).await;
+    assert!(response.starts_with("HTTP/1.1 409"), "{response}");
+    assert!(
+        response.contains("Remove an old paired device first"),
+        "{response}"
+    );
+    fixture.task.abort();
+    let _ = (&mut fixture.task).await;
+}
+
+#[tokio::test]
+async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins() {
+    use std::fs;
+    let directory = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let launch = |invite| async {
+        let (access, cookie) = access_fixture();
+        let log = RevocationLog::open(directory.path()).unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(serve(
+            listener,
+            access,
+            bootstrap(),
+            None,
+            CompanionAssets::default(),
+            Some(log),
+            invite,
+        ));
+        Fixture { addr, cookie, task }
+    };
+    let issue = || {
+        let (access, _) = access_fixture();
+        let link = access.issue_invitation(directory.path()).unwrap();
+        (
+            link.url.split_once("#pair=").unwrap().1.to_owned(),
+            access.claim_invitation(directory.path()).unwrap(),
+        )
+    };
+    let (token, invite) = issue();
+    let mut first = launch(Some(invite)).await;
+    let path = "/api/v1/pair";
+    let response = pair(&first, ORIGIN, path, &token).await;
+    assert!(response.starts_with("HTTP/1.1 200"));
+    let new_cookie = response
+        .lines()
+        .find_map(|line| line.strip_prefix("set-cookie: "))
+        .unwrap()
+        .split_once(';')
+        .unwrap()
+        .0;
+    let auth = format!("Cookie: {new_cookie}\r\nOrigin: {ORIGIN}\r\n");
+    let record = directory.path().join("agentc2-preview-device.v1.json");
+    let original = fs::read_to_string(&record).unwrap();
+    assert!(!original.contains(new_cookie.split_once('=').unwrap().1));
+    first.task.abort();
+    assert!((&mut first.task).await.unwrap_err().is_cancelled());
+
+    let (token, invite) = issue();
+    let mut second = launch(Some(invite)).await;
+    assert!(second.http(&auth).await.starts_with("HTTP/1.1 200"));
+    let second_pair = pair(&second, ORIGIN, path, &token).await;
+    assert!(second_pair.starts_with("HTTP/1.1 200"));
+    let second_cookie = second_pair
+        .lines()
+        .find_map(|line| line.strip_prefix("set-cookie: "))
+        .unwrap()
+        .split_once(';')
+        .unwrap()
+        .0;
+    assert!(RevocationLog::open(directory.path()).is_err());
+    second.task.abort();
+    assert!((&mut second.task).await.unwrap_err().is_cancelled());
+    {
+        let (access, _) = access_fixture();
+        let log = RevocationLog::open(directory.path()).unwrap();
+        let list = log.devices(&access, 0).unwrap();
+        assert_eq!(list[0]["source"], "snapshot");
+        assert_eq!(list[1]["source"], "preview");
+        assert_eq!(list[2]["source"], "preview");
+        let first_id = list[1]["id"].as_str().unwrap().to_owned();
+        let second_id = list[2]["id"].as_str().unwrap().to_owned();
+        assert_ne!(first_id, second_id);
+        assert!(log.revoke_device(&access, "unknown-device").is_err());
+        log.revoke_device(&access, &first_id).unwrap();
+        log.revoke_device(&access, &first_id).unwrap();
+        let list = log.devices(&access, u64::MAX).unwrap();
+        assert_eq!(list[0]["revoked"], false);
+        assert_eq!(list[1]["revoked"], true);
+        assert_eq!(list[2]["revoked"], false);
+    }
+
+    let mut third = launch(None).await;
+    assert!(third.http(&auth).await.starts_with("HTTP/1.1 401"));
+    let second_auth = format!("Cookie: {second_cookie}\r\nOrigin: {ORIGIN}\r\n");
+    assert!(third.http(&second_auth).await.starts_with("HTTP/1.1 200"));
+    assert!(
+        third
+            .http(&format!("Cookie: {}\r\n", third.cookie))
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    third.task.abort();
+    assert!((&mut third.task).await.unwrap_err().is_cancelled());
+
+    let mut saved = json!({"enabled":true,"port":43127,"url":"https://other.ts.net","devices":[],"requests":[]});
+    let wrong_origin = AccessState::parse(&to_vec(&saved).unwrap()).unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    assert_eq!(
+        serve(
+            listener,
+            wrong_origin,
+            bootstrap(),
+            None,
+            CompanionAssets::default(),
+            Some(RevocationLog::open(directory.path()).unwrap()),
+            None
+        )
+        .await
+        .unwrap_err()
+        .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    saved["url"] = ORIGIN.into();
+    let same_origin = AccessState::parse(&to_vec(&saved).unwrap()).unwrap();
+    fs::write(&record, b"{").unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    assert_eq!(
+        serve(
+            listener,
+            same_origin,
+            bootstrap(),
+            None,
+            CompanionAssets::default(),
+            Some(RevocationLog::open(directory.path()).unwrap()),
+            None
+        )
+        .await
+        .unwrap_err()
+        .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn restores_a_legacy_single_device_record() {
+    let directory = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let (access, _) = access_fixture();
+    let record = directory.path().join("agentc2-preview-device.v1.json");
+    let secret_hash = "0123456789abcdef".repeat(4);
+    std::fs::write(
+        &record,
+        format!(
+            r#"{{"origin":"{ORIGIN}","device":{{"id":"11111111-2222-3333-4444-555555555555","name":"Legacy phone","expiresAt":4102444800000,"secretHash":"{secret_hash}"}}}}"#
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let log = RevocationLog::open(directory.path()).unwrap();
+    let list = log.devices(&access, 0).unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0]["source"], "snapshot");
+    assert_eq!(list[1]["source"], "preview");
+    assert_eq!(list[1]["id"], "11111111-2222-3333-4444-555555555555");
+    assert_eq!(list[1]["name"], "Legacy phone");
+}
+
+#[tokio::test]
+async fn persisted_logout_survives_restart_with_the_original_pairing_snapshot() {
+    let directory = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let launch = || async {
+        let log = RevocationLog::open(directory.path()).unwrap();
+        let (access, cookie) = access_fixture();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(serve(
+            listener,
+            access,
+            bootstrap(),
+            None,
+            CompanionAssets::default(),
+            Some(log),
+            None,
+        ));
+        Fixture { addr, cookie, task }
+    };
+    let mut first = launch().await;
+    assert!(RevocationLog::open(directory.path()).is_err());
+    let auth = format!("Cookie: {}\r\nOrigin: {ORIGIN}\r\n", first.cookie);
+    assert!(first.http(&auth).await.starts_with("HTTP/1.1 200"));
+    assert!(
+        first
+            .request("POST", "/api/v1/logout", &auth)
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    first.task.abort();
+    assert!((&mut first.task).await.unwrap_err().is_cancelled());
+    let mut second = launch().await;
+    assert!(second.http(&auth).await.starts_with("HTTP/1.1 401"));
+    assert!(second.ws(Some(ORIGIN), Some(&second.cookie)).await.is_err());
+    second.task.abort();
+    assert!((&mut second.task).await.unwrap_err().is_cancelled());
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(directory.path().join("agentc2-preview-revocations.v1"))
+        .unwrap();
+    file.write_all(&[0]).unwrap();
+    drop(file);
+    assert!(
+        matches!(RevocationLog::open(directory.path()), Err(error) if error.kind() == std::io::ErrorKind::InvalidData)
+    );
+}
+
+async fn message(socket: &mut Socket) -> Value {
+    let frame = socket.next().await.unwrap().unwrap();
+    from_slice(&frame.into_data()).unwrap()
+}
+
+#[tokio::test]
+async fn authenticates_real_http_and_websocket_requests_and_preserves_v1_messages() {
+    let server = Fixture::start(CompanionAssets::default()).await;
+    assert!(server.http("").await.starts_with("HTTP/1.1 401"));
+    let authenticated = format!("Cookie: {}\r\n", server.cookie);
+    let response = server.http(&authenticated).await;
+    assert!(response.starts_with("HTTP/1.1 200"));
+    assert!(response.contains("cache-control: no-store"));
+    let (_, body) = response.split_once("\r\n\r\n").unwrap();
+    let state: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(
+        state,
+        json!({"settings":{"hosts":[]},"metadata":{},"attention":[]})
+    );
+    assert!(
+        server
+            .http(&format!("{authenticated}Tailscale-Funnel-Request: ?1\r\n"))
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+
+    for (origin, credential) in [
+        (None, Some(server.cookie.as_str())),
+        (Some("https://other.ts.net"), Some(server.cookie.as_str())),
+        (Some(ORIGIN), None),
+    ] {
+        let rejected = server.ws(origin, credential).await;
+        assert!(
+            matches!(rejected, Err(Error::Http(response)) if response.status().as_u16() == 401)
+        );
+    }
+    let mut socket = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
+    let mut connected = message(&mut socket).await;
+    assert_eq!(connected["event"], "connected");
+    let client_id = connected["value"]
+        .as_object_mut()
+        .unwrap()
+        .remove("clientId")
+        .unwrap();
+    assert!(
+        uuid::Uuid::parse_str(client_id.as_str().unwrap().strip_prefix("web:").unwrap()).is_ok()
+    );
+    assert_eq!(connected["value"], state);
+    for (request, expected) in [
+        (
+            json!({"id":"refresh","method":"state","args":[]}),
+            json!({"id":"refresh","result":state}),
+        ),
+        (
+            json!({"id":"health-1","method":"health","args":[]}),
+            json!({"id":"health-1","result":[]}),
+        ),
+        (
+            json!({"id":"stop-1","method":"stop","args":["tmux-name"]}),
+            json!({"id":"stop-1","error":"Unsupported companion operation"}),
+        ),
+        (
+            json!({"id":"write-1","method":"terminal:write","args":["handle","data"]}),
+            json!({"id":"write-1","error":"Terminal control is unavailable in the read-only preview"}),
+        ),
+        (
+            json!({"id":"resize-1","method":"terminal:resize","args":["handle",80,24]}),
+            json!({"id":"resize-1","error":"Terminal control is unavailable in the read-only preview"}),
+        ),
+        // Take is a real control method now; without an open handle it cannot
+        // match a view, so it is not in this socket's picture of the world.
+        (
+            json!({"id":"take-1","method":"terminal:take","args":["handle"]}),
+            json!({"id":"take-1","error":"Unsupported companion operation"}),
+        ),
+        // Acknowledge is idempotent and applies to the whole listener.
+        (
+            json!({"id":"ack-1","method":"acknowledge","args":["anything"]}),
+            json!({"id":"ack-1","result":{"hosts":[],"sessions":[],"attention":[],"faults":[]}}),
+        ),
+        (
+            json!({"id":"ack-2","method":"acknowledge","args":["all"]}),
+            json!({"id":"ack-2","result":{"hosts":[],"sessions":[],"attention":[],"faults":[]}}),
+        ),
+        (
+            json!({"id":"bad","method":"state","args":null}),
+            json!({"id":"bad","error":"Invalid request"}),
+        ),
+        (json!({}), json!({"error":"Invalid request"})),
+        // A correlated but unusable id cannot be echoed back; an uncorrelated
+        // frame gets the bare error the deployed gateway sends.
+        (
+            json!({"id":"bad id!","method":"state","args":[]}),
+            json!({"error":"Invalid request"}),
+        ),
+        (
+            json!({"id":"a".repeat(101),"method":"state","args":[]}),
+            json!({"error":"Invalid request"}),
+        ),
+        // At most six arguments, matching the deployed limit.
+        (
+            json!({"id":"args-7","method":"state","args":[1,2,3,4,5,6,7]}),
+            json!({"id":"args-7","error":"Invalid request"}),
+        ),
+        // Six is the boundary, and an unsupported method is what rejects it —
+        // `state` ignores its arguments, as the deployed handler does.
+        (
+            json!({"id":"args-6","method":"nope","args":[1,2,3,4,5,6]}),
+            json!({"id":"args-6","error":"Unsupported companion operation"}),
+        ),
+    ] {
+        socket
+            .send(Message::Text(request.to_string().into()))
+            .await
+            .unwrap();
+        assert_eq!(message(&mut socket).await, expected);
+    }
+    socket.close(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn bounds_the_authenticated_connection_count_and_disallows_wildcard_bind() {
+    let (access, _) = access_fixture();
+    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+    assert_eq!(
+        serve(
+            listener,
+            access,
+            bootstrap(),
+            None,
+            CompanionAssets::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    let server = Fixture::start(CompanionAssets::default()).await;
+    let mut open = Vec::new();
+    for _ in 0..20 {
+        let mut socket = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
+        assert_eq!(message(&mut socket).await["event"], "connected");
+        open.push(socket);
+    }
+    let rejected = server.ws(Some(ORIGIN), Some(&server.cookie)).await;
+    assert!(matches!(rejected, Err(Error::Http(response)) if response.status().as_u16() == 401));
+    let mut released = open.pop().unwrap();
+    released.close(None).await.unwrap();
+    // Reading the end of the closing socket proves the server released it.
+    while released.next().await.is_some() {}
+    let mut last = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
+    assert_eq!(message(&mut last).await["event"], "connected");
+    server.task.abort();
+    let close = tokio::time::timeout(std::time::Duration::from_secs(2), last.next())
+        .await
+        .unwrap();
+    assert!(
+        matches!(close, Some(Ok(Message::Close(Some(frame)))) if u16::from(frame.code) == 4000)
+    );
+}

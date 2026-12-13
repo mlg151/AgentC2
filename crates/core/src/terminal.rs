@@ -1,0 +1,304 @@
+//! System SSH or local tmux attachment over a native PTY. Dropping an
+//! attachment ends the client, not the tmux session it was observing.
+
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use portable_pty::{Child, CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_system};
+
+mod history;
+mod inventory;
+pub(crate) use history::MAX_HISTORY_CHARS;
+pub use history::{RetainedHistory, TerminalHistory};
+pub use inventory::{
+    TmuxSession, kill_session, list_sessions, rename_session, run_tmux, set_session_title,
+};
+
+const TERM: &str = "xterm-256color";
+pub type PtyResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+#[derive(Clone, Copy)]
+pub enum Route<'a> {
+    Local,
+    Ssh { target: &'a str, port: u16 },
+}
+
+pub struct Attachment {
+    child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
+    master: Box<dyn MasterPty + Send>,
+    input: Box<dyn Write + Send>,
+}
+
+impl Attachment {
+    pub fn open(
+        route: Route<'_>,
+        name: &str,
+        home: &Path,
+        cols: u16,
+        rows: u16,
+    ) -> PtyResult<Self> {
+        spawn(attach_command(route, name, home)?, dimensions(cols, rows))
+    }
+
+    pub fn reader(&self) -> PtyResult<Box<dyn Read + Send>> {
+        Ok(self.master.try_clone_reader()?)
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.input.write_all(bytes)?;
+        self.input.flush()
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) -> PtyResult<()> {
+        Ok(self.master.resize(dimensions(cols, rows))?)
+    }
+
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.lock().unwrap().try_wait()
+    }
+
+    pub(crate) fn exit_probe(&self) -> impl Fn() -> io::Result<Option<ExitStatus>> + Send + use<> {
+        let child = Arc::clone(&self.child);
+        move || child.lock().unwrap().try_wait()
+    }
+}
+
+impl Drop for Attachment {
+    fn drop(&mut self) {
+        let mut child = self.child.lock().unwrap();
+        if matches!(child.try_wait(), Ok(None)) && child.kill().is_ok() {
+            let _ = child.wait();
+        }
+    }
+}
+
+pub(crate) fn dimensions(cols: u16, rows: u16) -> PtySize {
+    PtySize {
+        cols: if cols == 0 { 100 } else { cols.clamp(20, 400) },
+        rows: if rows == 0 { 30 } else { rows.clamp(3, 150) },
+        pixel_width: 0,
+        pixel_height: 0,
+    }
+}
+
+fn spawn(command: CommandBuilder, size: PtySize) -> PtyResult<Attachment> {
+    let pair = native_pty_system().openpty(size)?;
+    let input = pair.master.take_writer()?;
+    let child = pair.slave.spawn_command(command)?;
+    Ok(Attachment {
+        child: Arc::new(Mutex::new(child)),
+        master: pair.master,
+        input,
+    })
+}
+
+// Non-interactive tmux commands share the same environment and process bounds.
+async fn read_tmux(command: &CommandBuilder, limit: u64) -> io::Result<Vec<u8>> {
+    use std::process::Stdio;
+    use tokio::{io::AsyncReadExt, process::Command};
+
+    let (program, args) = command.get_argv().split_first().unwrap();
+    let mut child = {
+        let mut process = Command::new(program);
+        process
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .env_remove("TMUX")
+            .env("TERM", TERM);
+        if let Some(path) = command.get_env("PATH") {
+            process.env("PATH", path);
+        }
+        if let Some(home) = command.get_cwd() {
+            process.current_dir(home);
+        }
+        process.spawn()?
+    };
+    let mut bytes = Vec::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "tmux output exceeds size limit",
+        ));
+    }
+    if !child.wait().await?.success() {
+        return Err(io::Error::other("tmux command failed"));
+    }
+    Ok(bytes)
+}
+
+fn attach_command(route: Route<'_>, name: &str, home: &Path) -> io::Result<CommandBuilder> {
+    validate_name(name)?;
+    let mut command = tmux_command(route, home, true)?;
+    // Exact targeting avoids falling through to another session on a stale name.
+    command.args(["attach-session", "-t", &format!("={name}")]);
+    Ok(command)
+}
+
+fn validate_name(name: &str) -> io::Result<()> {
+    if name.is_empty()
+        || name.len() > 80
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid tmux session name",
+        ));
+    }
+    Ok(())
+}
+
+fn tmux_command(route: Route<'_>, home: &Path, tty: bool) -> io::Result<CommandBuilder> {
+    let mut command = match route {
+        Route::Local => local_tmux(home),
+        Route::Ssh { target, port } => {
+            if port == 0
+                || target.len() > 255
+                || !target
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                || !target
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.@:[]-".contains(&b))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid SSH target or port",
+                ));
+            }
+            let mut ssh = CommandBuilder::new(ssh_binary());
+            ssh.args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "-o",
+                "StrictHostKeyChecking=yes",
+            ]);
+            if tty {
+                // Check liveness over the encrypted channel. Do not borrow a
+                // multiplexed connection that may have different timeouts.
+                ssh.args([
+                    "-o",
+                    "ControlPath=none",
+                    "-o",
+                    "ServerAliveInterval=15",
+                    "-o",
+                    "ServerAliveCountMax=2",
+                ]);
+            }
+            ssh.args([
+                "-p",
+                &port.to_string(),
+                if tty { "-tt" } else { "-T" },
+                "--",
+                target,
+                "env",
+                "TERM=xterm-256color",
+                "tmux",
+            ]);
+            ssh
+        }
+    };
+    command.env("TERM", TERM);
+    command.cwd(home);
+    Ok(command)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_system32() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
+        .join("System32")
+}
+
+/// The deployed `sshBinary` rule, in one place so every platform can check it:
+/// Windows uses the bundled OpenSSH under `SystemRoot`, macOS uses the absolute
+/// `/usr/bin/ssh` because Finder launches do not inherit an interactive PATH,
+/// and Linux relies on PATH.
+fn platform_ssh_binary(windows: bool, system_root: Option<&std::ffi::OsStr>) -> std::path::PathBuf {
+    if windows {
+        let root = system_root.filter(|root| !root.is_empty()).map_or_else(
+            || std::ffi::OsString::from("C:\\Windows"),
+            std::ffi::OsString::from,
+        );
+        return std::path::PathBuf::from(root)
+            .join("System32")
+            .join("OpenSSH")
+            .join("ssh.exe");
+    }
+    #[cfg(target_os = "macos")]
+    return "/usr/bin/ssh".into();
+    #[cfg(not(target_os = "macos"))]
+    return "ssh".into();
+}
+
+fn ssh_binary() -> std::path::PathBuf {
+    platform_ssh_binary(
+        cfg!(target_os = "windows"),
+        std::env::var_os("SystemRoot").as_deref(),
+    )
+}
+
+/// The deployed `localCommand` PATH rule: keep the caller's entries, then
+/// append the package-manager locations in this exact order so a Finder or
+/// GUI launch without an interactive shell still finds tmux.
+fn local_path(home: &Path, inherited: Option<std::ffi::OsString>) -> Vec<std::path::PathBuf> {
+    let mut paths: Vec<_> = inherited
+        .as_ref()
+        .map(|path| {
+            std::env::split_paths(path)
+                .filter(|part| !part.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    paths.extend([home.join(".local/bin"), home.join(".nix-profile/bin")]);
+    paths.extend(
+        [
+            "/nix/var/nix/profiles/default/bin",
+            "/home/linuxbrew/.linuxbrew/bin",
+            "/snap/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ]
+        .map(std::path::PathBuf::from),
+    );
+    paths
+}
+
+fn local_tmux(_home: &Path) -> CommandBuilder {
+    #[cfg(target_os = "windows")]
+    {
+        let mut command = CommandBuilder::new(windows_system32().join("wsl.exe"));
+        command.args(["--exec", "env", "TERM=xterm-256color", "tmux"]);
+        command
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut command = CommandBuilder::new("tmux");
+        if let Ok(path) = std::env::join_paths(local_path(_home, std::env::var_os("PATH"))) {
+            command.env("PATH", path);
+        }
+        command.env_remove("TMUX");
+        command
+    }
+}
+
+#[cfg(test)]
+mod tests;

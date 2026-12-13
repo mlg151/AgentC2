@@ -1,0 +1,19 @@
+{
+  "productName": "AgentC2 Rust Preview",
+  "version": "0.1.0",
+  "identifier": "com.agentc2.rust-preview",
+  "build": { "frontendDist": "frontend-dist" },
+  "app": {
+    "windows": [],
+    "security": {
+      "capabilities": ["terminal-preview"],
+      "csp": "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc://localhost http://ipc.localhost; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["deb", "appimage", "nsis", "dmg"],
+    "icon": ["../../assets/app-icon.png", "../../assets/app-icon.ico", "../../assets/app-icon.icns"],
+    "macOS": { "minimumSystemVersion": "13.0" }
+  }
+}

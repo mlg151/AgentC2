@@ -1,0 +1,27 @@
+{
+  "identifier": "terminal-preview",
+  "windows": ["main"],
+  "local": true,
+  "permissions": [
+    "allow-terminal-snapshot",
+    "allow-terminal-poll",
+    "allow-terminal-input",
+    "allow-terminal-resize",
+    "allow-workspace-snapshot",
+    "allow-workspace-export-metadata",
+    "allow-terminal-inventory",
+    "allow-terminal-attach",
+    "allow-terminal-detach",
+    "allow-terminal-reconnect",
+    "allow-terminal-history",
+    "allow-terminal-create",
+    "allow-terminal-stop",
+    "allow-terminal-rename",
+    "allow-chat-snapshot",
+    "allow-chat-history",
+    "allow-chat-rename-plan",
+    "allow-attention-inbox",
+    "allow-attention-acknowledge",
+    "allow-local-host-resources"
+  ]
+}

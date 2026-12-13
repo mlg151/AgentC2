@@ -391,8 +391,34 @@ fn start_companion(
     let mut source = preview.observe()?;
     // The phone stops a session through the desktop's own ownership checks.
     let (stop, mut stops) = tokio::sync::mpsc::unbounded_channel();
+    let (renames, mut rename_queue): (agentc2_core::companion_gateway::RenameSession, _) =
+        tokio::sync::mpsc::unbounded_channel();
     let source_name = source.name.clone();
     source.stop = Some(stop);
+    source.rename = Some(renames);
+    let (rename_ssh, rename_home) = preview.stop_target();
+    let rename_name = source_name.clone();
+    async_runtime::spawn(async move {
+        while let Some((title, reply)) = rename_queue.recv().await {
+            let route = rename_ssh.as_ref().map_or(
+                agentc2_core::terminal::Route::Local,
+                |(target, port)| agentc2_core::terminal::Route::Ssh {
+                    target,
+                    port: *port,
+                },
+            );
+            let _ = reply.send(
+                agentc2_core::terminal::set_session_title(
+                    route,
+                    &rename_home,
+                    &rename_name,
+                    &title,
+                )
+                .await
+                .map_err(|_| "The session could not be renamed".to_owned()),
+            );
+        }
+    });
     // `Preview` is not Clone; the stop worker needs its own handle to the same
     // state. `State::inner()` borrows, so move the whole preview under an Arc in
     // the builder and clone the Arc for the worker.

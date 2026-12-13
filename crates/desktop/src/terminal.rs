@@ -81,6 +81,7 @@ impl Preview {
             input: terminal.input.clone(),
             managed: terminal.managed,
             stop: None,
+            rename: None,
         })
     }
 

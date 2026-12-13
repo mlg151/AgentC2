@@ -7,7 +7,7 @@ mod pairing;
 mod revocations;
 pub use assets::CompanionAssets;
 use observer::View;
-pub use observer::{ObservedTerminal, StopSession};
+pub use observer::{ObservedTerminal, RenameSession, StopSession};
 use pairing::Pairing;
 pub use revocations::RevocationLog;
 
@@ -630,7 +630,7 @@ fn now_iso() -> String {
 /// Terminal methods routed to the observer. The observer's match must handle
 /// every entry; `routed_terminal_methods_are_all_handled_by_the_observer`
 /// fails if a method is added to one side and not the other.
-const TERMINAL_METHODS: [&str; 11] = [
+const TERMINAL_METHODS: [&str; 12] = [
     "terminal:open",
     "terminal:ready",
     "terminal:state",
@@ -642,6 +642,7 @@ const TERMINAL_METHODS: [&str; 11] = [
     "terminal:close",
     "stop",
     "interrupt",
+    "session:rename",
 ];
 
 fn acknowledged_ids(

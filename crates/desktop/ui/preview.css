@@ -1,0 +1,48 @@
+:root { color-scheme: dark; font-family: system-ui, sans-serif; background: #101719; color: #e3f1ee; }
+body { margin: 0; }
+
+/* Header, the optional create form, then the content; the form row collapses
+   when hidden so the content keeps the remaining space. */
+main { box-sizing: border-box; height: 100dvh; display: grid; grid-template-rows: auto auto minmax(0, 1fr); gap: 0.75rem; padding: 1rem; }
+h1 { margin: 0; font-size: 1.15rem; }
+p { margin: 0.25rem 0 0; color: #a9c8c2; }
+.preview-content { min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.preview-content.with-workspace { grid-template-columns: minmax(12rem, 17rem) minmax(0, 1fr); gap: 0.75rem; }
+#terminal { overflow: hidden; min-width: 0; min-height: 0; }
+#terminal .xterm { height: 100%; }
+/* xterm paints its viewport black; the canvas stops short of it, so the gap
+   showed as a dark rule along the bottom edge. */
+#terminal .xterm .xterm-viewport { background: transparent; }
+#terminal .xterm .xterm-screen { position: static; }
+#workspace { overflow: auto; align-self: start; max-height: 100%; padding: 0.75rem; border: 1px solid #365752; border-radius: 0.4rem; overflow-wrap: anywhere; }
+#workspace section + section { margin-top: 0.9rem; padding-top: 0.9rem; border-top: 1px solid #24383a; }
+#workspace ul { list-style: none; margin: 0.4rem 0 0; padding: 0; }
+#workspace li { padding: 0.35rem 0; }
+#workspace li small { display: block; color: #a9c8c2; }
+header button { margin-top: 0.45rem; }
+.create-session[hidden] { display: none; }
+.create-session { display: flex; gap: 0.5rem; align-items: center; margin-top: 0.5rem; }
+.create-session label { display: flex; gap: 0.5rem; align-items: center; font-size: 0.85rem; color: #a9c8c2; white-space: nowrap; }
+.create-session input { width: 22rem; padding: 0.3rem 0.4rem; border: 1px solid #365752; border-radius: 0.3rem; background: #0a1012; color: inherit; }
+#workspace > section:not([hidden]) + section { border-top: 1px solid #365752; margin-top: 0.75rem; padding-top: 0.75rem; }
+#workspace h2, #workspace h3 { margin: 0; font-size: 1rem; }
+#workspace h3 { margin-top: 0.75rem; }
+#workspace ul, #workspace ol { padding-left: 1.15rem; margin: 0.25rem 0; }
+#workspace li small { display: block; color: #a9c8c2; }
+.inventory-filter { box-sizing: border-box; width: 100%; margin-top: 0.5rem; }
+#inventory-filter-help { font-size: 0.85rem; margin: 0.25rem 0; }
+.chat-event-text { white-space: pre-wrap; }
+.output-activity { display: inline-flex; align-items: flex-end; gap: 2px; height: 16px; margin-left: 0.4rem; }
+.output-activity i { width: 3px; background: #35c9cc; }
+#workspace input[type="text"] { box-sizing: border-box; width: 100%; margin-top: 0.35rem; }
+#local-resources, #terminal-history { box-sizing: border-box; width: min(52rem, calc(100vw - 2rem)); max-height: 85dvh; border: 1px solid #365752; border-radius: 0.4rem; background: #101719; color: inherit; }
+#local-resources { width: min(30rem, calc(100vw - 2rem)); }
+#local-resources::backdrop, #terminal-history::backdrop { background: rgb(0 0 0 / 65%); }
+#local-resources h2, #terminal-history h2 { margin-top: 0; font-size: 1.15rem; }
+#terminal-history pre { max-height: 52dvh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.history-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.5rem; }
+.history-actions input { flex: 1; min-width: 10rem; }
+#terminal-history mark { background: #ffe16b; color: #101719; }
+@media (max-width: 600px) {
+  .preview-content.with-workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 35dvh) minmax(0, 1fr); }
+}

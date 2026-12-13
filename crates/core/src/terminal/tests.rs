@@ -538,9 +538,22 @@ fn check_phone_observer(
                     let _ = reply.send(Ok(()));
                 }
             });
+            let (rename, mut renames): (
+                crate::companion_gateway::RenameSession,
+                _,
+            ) = tokio::sync::mpsc::unbounded_channel();
+            let renamed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen = renamed.clone();
+            tokio::spawn(async move {
+                while let Some((title, reply)) = renames.recv().await {
+                    seen.lock().unwrap().push(title);
+                    let _ = reply.send(Ok(()));
+                }
+            });
             let source = ObservedTerminal {
                 managed: true,
                 stop: Some(stop),
+                rename: Some(rename),
                 name: name.into(),
                 host_id: "fixture".into(),
                 display,
@@ -671,6 +684,29 @@ fn check_phone_observer(
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
             assert_eq!(stop_seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+            // Rename carries the trimmed title to the desktop, and the deployed
+            // length rule is enforced before it is sent.
+            assert_eq!(
+                call(&mut phone, "session:rename", json!([handle, "  Rust client  "]))
+                    .await
+                    .get("error"),
+                None
+            );
+            assert_eq!(
+                call(&mut phone, "session:rename", json!([handle, "   "])).await["error"],
+                "Use a session title of 1\u{2013}100 characters without control characters"
+            );
+            assert_eq!(
+                call(&mut phone, "session:rename", json!([handle, &"x".repeat(101)])).await["error"],
+                "Use a session title of 1\u{2013}100 characters without control characters"
+            );
+            for _ in 0..40 {
+                if !renamed.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert_eq!(*renamed.lock().unwrap(), vec!["Rust client".to_owned()]);
 
             // Oversized batches and non-positive sizes are refused before the PTY.
             let big = "a".repeat(16 * 1024 + 1);
