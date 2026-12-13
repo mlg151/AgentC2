@@ -6,8 +6,8 @@ mod observer;
 mod pairing;
 mod revocations;
 pub use assets::CompanionAssets;
-pub use observer::ObservedTerminal;
 use observer::View;
+pub use observer::{ObservedTerminal, StopSession};
 use pairing::Pairing;
 pub use revocations::RevocationLog;
 

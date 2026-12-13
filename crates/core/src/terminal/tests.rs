@@ -524,9 +524,23 @@ fn check_phone_observer(
             let addr = listener.local_addr().unwrap();
             let (_display_owner, display) = tokio::sync::watch::channel(terminal.observer());
             let (input, mut commands) = tokio::sync::mpsc::unbounded_channel();
+            // A managed fixture with a stop channel, so the phone's stop reaches
+            // the desktop's handler instead of being refused.
+            let (stop, mut stops): (
+                crate::companion_gateway::StopSession,
+                _,
+            ) = tokio::sync::mpsc::unbounded_channel();
+            let stop_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = stop_seen.clone();
+            tokio::spawn(async move {
+                while let Some(reply) = stops.recv().await {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = reply.send(Ok(()));
+                }
+            });
             let source = ObservedTerminal {
-                managed: false,
-                stop: None,
+                managed: true,
+                stop: Some(stop),
                 name: name.into(),
                 host_id: "fixture".into(),
                 display,
@@ -580,7 +594,9 @@ fn check_phone_observer(
             assert_eq!(session["hostId"], "fixture");
             assert_eq!(session["kind"], "external-tmux");
             assert_eq!(session["canAttach"], true);
-            assert_eq!(session["canStop"], false);
+            // The preview created this fixture, so the phone may stop it.
+            assert_eq!(session["managed"], true);
+            assert_eq!(session["canStop"], true);
             let handle = call(
                 &mut phone,
                 "terminal:open",
@@ -640,6 +656,22 @@ fn check_phone_observer(
                 _ => panic!("expected a resize"),
             }
             assert!(commands.try_recv().is_err());
+            // The controller may stop the session this preview created; the stop
+            // reaches the desktop's channel exactly once.
+            assert!(
+                call(&mut phone, "stop", json!([handle, "fixture"]))
+                    .await
+                    .get("error")
+                    .is_none()
+            );
+            for _ in 0..40 {
+                if stop_seen.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert_eq!(stop_seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+
             // Oversized batches and non-positive sizes are refused before the PTY.
             let big = "a".repeat(16 * 1024 + 1);
             assert_eq!(
