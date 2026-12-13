@@ -206,6 +206,9 @@ jobs:
           # short; the preview is never shipped from here.
           (cd crates/desktop && npx tauri build --debug --features preview --bundles deb -- --locked)
           cargo clippy --locked -p agentc2-ui --target wasm32-unknown-unknown -- -D warnings
+          # The UI crate is `#![cfg(target_arch = "wasm32")]`, so the workspace
+          # tests run none of it; its host-side integration tests run here.
+          cargo test --locked -p agentc2-ui
           # `rust-workspace.cjs` below runs the workspace and desktop IPC tests;
           # `rust-platforms` clippy excludes the desktop shell, which needs a
           # webview, so lint it here.
