@@ -228,7 +228,9 @@ jobs:
           AGENTC2_PREVIEW_MATRIX_RUNS: '2'
         run: |
           # The phone check needs a companion-only bundle and a local Chromium.
-          npx --yes vite@latest build --mode companion --outDir test-results/rust-companion-ui --emptyOutDir
+          # Use the repo's pinned Vite, not whatever `latest` resolves to, so the bundle
+          # CI checks is built by the same toolchain as everything else.
+          npx vite build --mode companion --outDir test-results/rust-companion-ui --emptyOutDir
           npx playwright-core install chromium
           export AGENTC2_COMPANION_BUILD="$PWD/test-results/rust-companion-ui"
           export AGENTC2_PREVIEW_CHROMIUM="$(node -e "console.log(require('playwright-core').chromium.executablePath())")"
