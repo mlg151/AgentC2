@@ -440,7 +440,7 @@ JS
     # Shift+Return inserts a newline in the notes field; plain Return submits.
     xdotool key shift+Return
     xdotool type --clearmodifiers 'Second line'
-    wait_rendered 'Second line' "$evidence/workspace-notes-form.png" '285x520+0+110'
+    wait_rendered 'Second line' "$evidence/workspace-notes-form.png"
     xdotool key Tab Return
     xdotool mousemove --window "$window" 170 500 click --repeat 12 4
     wait_rendered 'Workspace copy exported.' "$evidence/workspace-notes-export.png" '285x480+0+110'
