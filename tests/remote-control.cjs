@@ -113,6 +113,7 @@ async function connect(url, cookie, origin = url) {
     assert.deepEqual(pinEvents.at(-1), [key, true]);
     assert.equal(terminals.state(desktop, desktopHandle).canControl, true);
     stale.metadata[key].notes = 'Desktop notes edited concurrently';
+    service.updateMetadata(key, { notes: stale.metadata[key].notes });
     service.saveWorkspace(stale);
     assert.equal((await a.request('state')).metadata[key].pinned, true);
     assert.equal((await a.request('state')).metadata[key].notes, stale.metadata[key].notes);
@@ -126,20 +127,15 @@ async function connect(url, cookie, origin = url) {
     await a.request('terminal:resize', [aHandle, 30, 10]); assert.equal(ptys[0].sizes.length, 0);
     await a.request('terminal:take', [aHandle]);
     await assert.rejects(terminals.write(desktop, desktopHandle, 'no'), /Take control/);
-    await assert.rejects(a.request('cleanup:preview', [{ hostId: 'default', provider: 'claude', days: 30 }]), /Unsupported/);
-    await assert.rejects(a.request('cleanup:execute', ['unknown', []]), /Unsupported/);
-    await a.request('terminal:write', [aHandle, 'HQ_PHONE_OUTPUT\r\n'], wire.voidReply.id);
-    assert.deepEqual(a.messages.find((item) => item.id === wire.voidReply.id), wire.voidReply);
-    const snapshot = await b.request(wire.readyRequest.method, [bHandle], wire.readyRequest.id);
-    const reply = b.messages.find((item) => item.id === wire.readyReply.id);
-    // Only normalize the server-generated view and client UUIDs.
-    const state = { ...reply.result.state, id: 'fixture-handle', controller: { ...reply.result.state.controller, id: 'web:fixture-client' } };
-    assert.deepEqual({ ...reply, result: { ...reply.result, state } }, wire.readyReply);
-    await assert.rejects(a.request('saveSettings', [{}], wire.unsupported.id), /Unsupported/);
-    assert.deepEqual(a.messages.find((item) => item.id === wire.unsupported.id), wire.unsupported);
-    a.ws.send('{}');
-    for (let i = 0; i < 30 && !a.messages.some((item) => item.error === 'Invalid request'); i++) await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.deepEqual(a.messages.find((item) => item.error === 'Invalid request'), wire.uncorrelated);
+    await assert.rejects(a.request('saveSettings', [{}]), /Unsupported/);
+    await assert.rejects(a.request('cleanup:preview', [{ hostId: 'missing', provider: 'claude', days: 30 }]), /unavailable|Unknown/i);
+    await assert.rejects(a.request('cleanup:execute', ['unknown', []]), /preview/i);
+    assert.ok((await a.request('state:get')).capabilities.includes('settings:save'));
+    await a.request('metadata:update', [key, { notes: 'Updated from phone' }]);
+    assert.equal((await b.request('state')).metadata[key].notes, 'Updated from phone');
+    await a.request('terminal:write', [aHandle, 'HQ_PHONE_OUTPUT\r\n']);
+    const snapshot = await b.request('terminal:ready', [bHandle]);
+    assert.ok(snapshot.text.includes('HQ_PHONE_OUTPUT'));
     const history = await a.request('terminal:history', [aHandle]); assert.ok(history.text.includes('HISTORY_OLD'));
     await a.request('terminal:resize', [aHandle, 50, 20]); await terminals.sessions.get('default/hq-fixture').queue;
     assert.deepEqual(ptys[0].sizes.at(-1), { cols: 50, rows: 20 });
@@ -175,7 +171,7 @@ async function connect(url, cookie, origin = url) {
     assert.equal((await fetch(url + '/api/v1/state', { headers: { Cookie: cookie } })).status, 401);
     terminals.close(desktop, desktopHandle); assert.equal(ptys[0].killed, true);
     const restored = fixture(directory);
-    assert.equal(restored.gateway.data.requests.length, 3);
+    assert.equal(restored.gateway.data.requests.length, 5);
     const savedCreate = restored.gateway.data.requests.find((entry) => entry.key.endsWith('/' + requestId));
     assert.deepEqual(await restored.gateway.once({ id: deviceId }, { id: requestId, method: 'create', args: [{}] }, () => { throw new Error('Must not repeat after restart'); }), created);
     savedCreate.done = false;

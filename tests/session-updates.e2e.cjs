@@ -32,7 +32,7 @@ const path = require('node:path');
         getState: async () => ({ settings, workspace, attention: [] }), inventory: async () => { if (window.qa.holdInventory) await new Promise((resolve) => { window.qa.finishInventory = resolve; }); return inventory(); },
         create: async (input) => { window.qa.lastCreate = input; throw new Error('The working directory does not exist'); },
         saveWorkspace: async (value) => { workspace = value; return value; },
-        onInventory: off, onSessionPinned: off, onSessionsDeleted: off, onAttentionOpen: off, onHealth: off,
+        onSharedState: off, onInventory: off, onSessionPinned: off, onSessionsDeleted: off, onAttentionOpen: off, onHealth: off,
         onDevUrls: off, onTerminalExit: off, onTerminalData: off, onTerminalState: off,
         listFlashTraffic: async () => [], health: async () => [], devUrls: async () => [],
         renameSession: async (key, title) => { if (window.qa.failRename) throw new Error('Rename fixture refused'); if (key !== session.key) throw new Error('Wrong target'); session = { ...session, title }; localStorage.setItem('title', title); return title; },
@@ -106,6 +106,24 @@ const path = require('node:path');
     assert.equal(await page.evaluate(() => window.qa.lastCreate.model), 'provider/custom-model');
     await page.evaluate(() => { window.qa.holdInventory = false; window.qa.finishInventory(); });
     await page.waitForFunction(() => !document.querySelector('.lucide-refresh-cw.spin'));
+    // Issue #89 regression: the roster spin must stop producing frames after its bounded cycle even while loading stays stuck.
+    await page.evaluate(() => { window.qa.holdInventory = true; });
+    const spinButton = page.getByRole('button', { name: 'Refresh sessions', exact: true });
+    await spinButton.evaluate((button) => button.click());
+    await page.waitForFunction(() => Boolean(document.querySelector('.lucide-refresh-cw.spin')));
+    const spinCycleStopped = await page.evaluate(async () => {
+      const icon = document.querySelector('.lucide-refresh-cw.spin');
+      const cap = document.getAnimations().find((animation) => animation.animationName === 'spin-cap' && animation.effect.target === icon);
+      if (!cap || cap.playState !== 'running') return false;
+      await Promise.race([
+        new Promise((resolve) => { cap.finished.then(() => resolve(true)).catch(() => resolve(false)); }),
+        new Promise((resolve) => setTimeout(() => resolve(false), 4000)),
+      ]);
+      return cap.playState === 'finished';
+    });
+    assert.equal(spinCycleStopped, true, 'The stuck roster spin must stop producing frames after its bounded cycle');
+    await page.screenshot({ path: path.join(screenshots, 'spin-cycle-stops-while-loading.png') });
+    await page.evaluate(() => { window.qa.holdInventory = false; window.qa.finishInventory(); });
     assert.equal(await launchError.isVisible(), true, 'An inventory refresh must not clear a failed launch');
     await page.screenshot({ path: path.join(screenshots, 'launch-error-after-refresh.png') });
     await dialog.getByRole('button', { name: 'Close', exact: true }).click();

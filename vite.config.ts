@@ -13,7 +13,7 @@ const version = JSON.parse(readFileSync(new URL('./package.json', import.meta.ur
 const sourceCoverage = process.env.AGENTC2_SOURCE_COVERAGE === '1' && process.env.AGENTC2_COVERAGE === '1' ? createRequire(import.meta.url)('./scripts/source-coverage.cjs') : null;
 const sourceFiles = sourceCoverage ? new Set<string>(createRequire(import.meta.url)('./scripts/coverage-artifacts.cjs').expectedFiles(path.dirname(fileURLToPath(import.meta.url)))) : null;
 
-export default defineConfig(({ mode }) => ({
+export default defineConfig({
   plugins: [sourceCoverage && {
     name: 'agentc2-source-coverage', enforce: 'pre',
     transform(code, id) {
@@ -51,5 +51,5 @@ export default defineConfig(({ mode }) => ({
     watch: { ignored: ['**/target/**', '**/crates/**/target/**'] },
   },
   // Preserve generated statement boundaries when mapping V8 coverage to TSX.
-  build: { sourcemap: process.env.AGENTC2_COVERAGE === '1', minify: process.env.AGENTC2_COVERAGE !== '1', rollupOptions: { input: mode === 'companion' ? { companion: 'companion.html' } : { desktop: 'index.html', companion: 'companion.html' } } },
-}));
+  build: { sourcemap: true, minify: process.env.AGENTC2_COVERAGE !== '1', rollupOptions: { input: { desktop: 'index.html', companion: 'companion.html' } } },
+});

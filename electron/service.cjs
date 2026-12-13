@@ -12,7 +12,7 @@ const { TmuxControl } = require('./tmux-control.cjs');
 const { Terminals } = require('./terminals.cjs');
 const { scrollTerminal } = require('./terminal-scroll.cjs');
 const { createCleanup } = require('./cleanup.cjs');
-const { uploadPng } = require('./image-upload.cjs');
+const { uploadPng, validatePng } = require('./image-upload.cjs');
 const { Tunnels } = require('./tunnels.cjs');
 const { createExercises } = require('./exercises.cjs');
 const { LoopBreaker } = require('./loop-breaker.cjs');
@@ -114,7 +114,8 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
         for (const order of store.data.settings.opOrders || []) if (order.hostId === h.id) { opOrderSynced.delete(order.id); opOrderAttempts.delete(order.id); }
         return { id: h.id, name: h.name, target: h.target, connected: false, error: result.reason.message };
       });
-      const sessions = hosts.flatMap((h) => (hostCache.get(h.id) || []).map((s) => ({ ...s, stale: !statuses.find((status) => status.id === h.id).connected }))).filter((session) => !store.data.deletedSessions.includes(session.key));
+      const roster = centcom.rosterInventory({ sessions: hosts.flatMap((h) => (hostCache.get(h.id) || []).map((s) => ({ ...s, stale: !statuses.find((status) => status.id === h.id).connected }))).filter((session) => !store.data.deletedSessions.includes(session.key)), attention: store.data.attention, faults: loopBreaker.faults() });
+      const sessions = roster.sessions;
       for (const session of sessions) if (session.key.startsWith(`${session.hostId}/tmux:`)) session.outputActivity = terminals.activity(session.id, session.hostId);
       attention.resolveRequests(sessions.filter((s) => !s.stale).flatMap((s) => s.resolvedRequestIds || []));
       attention.update(sessions.filter((s) => !s.stale));
@@ -130,7 +131,7 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
         if (mission) session.specops = { id: mission.id, state: mission.state, breadcrumb: mission.workflow.stages.map((s) => s.id === mission.stage ? `[*${s.id}*]` : `[${s.id}]`).join(' → ') };
       }
       const missionSummaries = missions.map(({ id, hostId, repo, state, stage, error, workflow, costUsd, costKnown, canResume, canRetry }) => ({ id, hostId, repo, state, stage, error, workflow, costUsd, costKnown, canResume, canRetry, visits: [] }));
-      const snapshot = { capturedAt: new Date().toISOString(), missions: missionSummaries, hosts: statuses, sessions, attention: store.data.attention, faults: loopBreaker.faults() };
+      const snapshot = centcom.rosterInventory({ capturedAt: new Date().toISOString(), missions: missionSummaries, hosts: statuses, sessions, internalSessionKeys: roster.internalSessionKeys, attention: store.data.attention, faults: loopBreaker.faults() });
       snapshot.conflicts = [...opOrderConflicts.values()];
       events.emit('inventory:updated', snapshot);
       return snapshot;
@@ -164,7 +165,9 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
     payload = assertDispatchScope(getHost(hostId), payload, store.data.settings);
     return new Promise((resolve, reject) => {
       const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
-      const embedded = encoded.length > 60000;
+      // Windows limits the complete CreateProcess command line to 32767 UTF-16
+      // characters. Leave room for executable, SSH/WSL arguments, and quoting.
+      const embedded = encoded.length > (process.platform === 'win32' ? 24000 : 60000);
       const execution = host.kind === 'local' ? localCommand('python3', ['-', ...(embedded ? [] : [encoded])]) : { binary: SSH_BINARY, args: [...sshArgs(host), host.target, 'python3', '-', ...(embedded ? [] : [encoded])], env: process.env };
       const child = spawn(execution.binary, execution.args, {
         windowsHide: true,
@@ -174,7 +177,11 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
       let output = '';
       let errors = '';
       let settled = false;
-      const timeout = setTimeout(() => child.kill(), payload.request?.prepareProvider ? 330000 : payload.action === 'cleanup_delete' && payload.provider === 'antigravity' ? 300000 : 40000);
+      // Snapshot and bootstrap transfers include the helper plus megabytes of
+      // context. Keep them bounded without treating them as short SSH probes.
+      const deadlineMs = payload.request?.prepareProvider ? 330000 : payload.action === 'cleanup_delete' && payload.provider === 'antigravity' ? 300000 : embedded ? 120000 : 40000;
+      let timedOut = false;
+      const timeout = setTimeout(() => { timedOut = true; child.kill(); }, deadlineMs);
 
       child.stdout.on('data', (chunk) => {
         output += chunk.toString();
@@ -189,6 +196,7 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
         if (settled) return;
         settled = true;
         clearTimeout(timeout);
+        if (timedOut) return reject(new Error(`Remote helper timed out after ${deadlineMs / 1000} seconds; command delivery is unconfirmed. Inspect state before resubmitting.`));
         if (code !== 0) return reject(new Error(errors.trim() || (host.kind === 'local' ? 'Local execution failed. Install Python 3 and tmux (inside the default WSL distribution on Windows).' : 'SSH connection failed')));
         try {
           const response = JSON.parse(output.trim());
@@ -208,7 +216,11 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
       const host = getHost(hostId);
       const key = `${host.id}/${connectionKey(host)}`;
       try {
-        const result = await runRemote({ action: 'chat', sourceDigest: chatDigest, allowUpgrade: true, ...(!chatBootstrapped.has(key) ? { chatFiles } : {}), request }, hostId);
+        // A different desktop can replace an idle worker after our first read.
+        // Explicit launch preparation must offer this bundle again; the remote
+        // retirement guard still preserves workers that own sessions or work.
+        const prepareLaunch = request.action === 'capabilities' && request.prepareProvider;
+        const result = await runRemote({ action: 'chat', sourceDigest: chatDigest, allowUpgrade: true, ...(!chatBootstrapped.has(key) || prepareLaunch ? { chatFiles } : {}), request }, hostId);
         chatBootstrapped.add(key);
         return result;
       } catch (error) { chatBootstrapped.delete(key); throw error; }
@@ -247,6 +259,12 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
       });
     },
     history: (name, hostId) => runRemote({ action: 'history', name }, hostId),
+    confirmInput: async (record, data, guard) => {
+      // take() has already established this session's control connection.
+      // Never reconnect or fall back after an uncertain input submission.
+      if (!record.control || record.control.closed) throw new Error('Acknowledged terminal control is unavailable');
+      await record.control.sendInput(data, guard);
+    },
     scroll: async (record, direction, count) => {
       const host = getHost(record.hostId);
       if (!record.control || record.control.closed) {
@@ -467,7 +485,7 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
     return result;
   }
   async function deleteSession(client, key, commander = false) {
-    if (client.closed || (client.id !== 'desktop' && !(commander && client.id === 'centcom-commander')) || typeof key !== 'string' || !/^[A-Za-z0-9_-]{1,80}\/tmux:hq-[a-f0-9]{12}$/.test(key)) throw new Error('Invalid managed session deletion');
+    if (client.closed || (client.id !== 'desktop' && client.admin !== true && !(commander && client.id === 'centcom-commander')) || typeof key !== 'string' || !/^[A-Za-z0-9_-]{1,80}\/tmux:hq-[a-f0-9]{12}$/.test(key)) throw new Error('Invalid managed session deletion');
     if (deletionFlights.has(key) || renameFlights.has(key)) throw new Error('Session deletion or renaming is already in progress');
     deletionFlights.add(key);
     let release;
@@ -560,6 +578,12 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
     terminals.assertOwner(client, record);
     return remotePath;
   }
+  function uploadCompanionImage(client, id, base64) {
+    if (typeof base64 !== 'string' || !base64.length || base64.length > 1048576 || base64.length % 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(base64)) throw new Error('Select a PNG image no larger than 768 KiB');
+    const png = Buffer.from(base64, 'base64');
+    validatePng(png);
+    return uploadClipboardImage(client, id, png);
+  }
   function devUrls(sessionKey) {
     if (typeof sessionKey !== 'string' || sessionKey.length > 300) throw new Error('Invalid session key');
     return tunnels.list(sessionKey);
@@ -584,6 +608,17 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
     const result = store.saveWorkspace(input);
     events.emit('state:updated');
     return result;
+  }
+  function updateMetadata(key, patch) {
+    validateSessionPin(key, false);
+    if (!patch || Array.isArray(patch) || typeof patch !== 'object' || Object.entries(patch).some(([field, value]) => !['project', 'notes'].includes(field) || typeof value !== 'string' || value.includes('\0') || value.length > (field === 'project' ? 100 : 20000))) throw new Error('Invalid session metadata');
+    if (!Object.hasOwn(store.data.workspace.metadata, key)) setSessionPinned(key, false);
+    const workspace = store.data.workspace;
+    if (store.data.deletedSessions.includes(key)) throw new Error('Session unavailable; refresh inventory');
+    const metadata = { ...workspace.metadata, [key]: { ...workspace.metadata[key], ...patch } };
+    store.save('workspace', { ...workspace, metadata });
+    events.emit('state:updated');
+    return metadata[key];
   }
   function setSessionPinned(key, pinned) {
     const hostId = validateSessionPin(key, pinned);
@@ -707,6 +742,6 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
   routeCommanderCommands(chats, centcom);
   events.on('commander:chat-evidence', (record, chatEvents) => { void centcom.observeChat(record, chatEvents).catch((error) => console.error('CENTCOM chat observation failed:', error.message)); });
   events.on('inventory:updated', (snapshot) => { void centcom.observe(snapshot)?.catch((error) => console.error('CENTCOM observation failed:', error.message)); });
-  return { centcom, specops, github, store, events, terminals, chats, tunnels, cleanup, exercises, inventory, health, create, worktrees, flashQueue, flashDecide, archiveWorktree, diffRequest, previewSitrep, launchSitrep, action, deleteSession, interruptFaults, resetFault, renameSession, loopBreaker, uploadClipboardImage, devUrls, openDevUrl, saveSettings, previewOpOrder, enrollOpOrder, saveWorkspace, setSessionPinned, acknowledge, terminalPreviews, searchHistory, hostId: (id) => getHost(id).id };
+  return { centcom, specops, github, store, events, terminals, chats, tunnels, cleanup, exercises, inventory, health, create, worktrees, flashQueue, flashDecide, archiveWorktree, diffRequest, previewSitrep, launchSitrep, action, deleteSession, interruptFaults, resetFault, renameSession, loopBreaker, uploadClipboardImage, uploadCompanionImage, devUrls, openDevUrl, saveSettings, previewOpOrder, enrollOpOrder, saveWorkspace, updateMetadata, setSessionPinned, acknowledge, terminalPreviews, searchHistory, hostId: (id) => getHost(id).id };
 }
 module.exports = { createService };
