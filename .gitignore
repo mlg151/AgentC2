@@ -24,3 +24,4 @@ companion-invitation.json
 
 # CI suite reports and browser diagnostics.
 test-results/
+/target/

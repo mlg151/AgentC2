@@ -10,6 +10,8 @@ const { WebSocket } = require('ws');
 const { Gateway } = require('../electron/gateway.cjs');
 const { Terminals } = require('../electron/terminals.cjs');
 const { createService } = require('../electron/service.cjs');
+const wire = require('./fixtures/companion-terminal-v1.json');
+const access = require('./fixtures/companion-access-v1.json');
 
 class FakePty extends EventEmitter {
   constructor() { super(); this.writes = []; this.sizes = []; this.killed = false; }
@@ -124,19 +126,30 @@ async function connect(url, cookie, origin = url) {
     await a.request('terminal:resize', [aHandle, 30, 10]); assert.equal(ptys[0].sizes.length, 0);
     await a.request('terminal:take', [aHandle]);
     await assert.rejects(terminals.write(desktop, desktopHandle, 'no'), /Take control/);
-    await assert.rejects(a.request('saveSettings', [{}]), /Unsupported/);
     await assert.rejects(a.request('cleanup:preview', [{ hostId: 'default', provider: 'claude', days: 30 }]), /Unsupported/);
     await assert.rejects(a.request('cleanup:execute', ['unknown', []]), /Unsupported/);
-    await a.request('terminal:write', [aHandle, 'HQ_PHONE_OUTPUT\r\n']);
-    const snapshot = await b.request('terminal:ready', [bHandle]);
-    assert.ok(snapshot.text.includes('HQ_PHONE_OUTPUT'));
+    await a.request('terminal:write', [aHandle, 'HQ_PHONE_OUTPUT\r\n'], wire.voidReply.id);
+    assert.deepEqual(a.messages.find((item) => item.id === wire.voidReply.id), wire.voidReply);
+    const snapshot = await b.request(wire.readyRequest.method, [bHandle], wire.readyRequest.id);
+    const reply = b.messages.find((item) => item.id === wire.readyReply.id);
+    // Only normalize the server-generated view and client UUIDs.
+    const state = { ...reply.result.state, id: 'fixture-handle', controller: { ...reply.result.state.controller, id: 'web:fixture-client' } };
+    assert.deepEqual({ ...reply, result: { ...reply.result, state } }, wire.readyReply);
+    await assert.rejects(a.request('saveSettings', [{}], wire.unsupported.id), /Unsupported/);
+    assert.deepEqual(a.messages.find((item) => item.id === wire.unsupported.id), wire.unsupported);
+    a.ws.send('{}');
+    for (let i = 0; i < 30 && !a.messages.some((item) => item.error === 'Invalid request'); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(a.messages.find((item) => item.error === 'Invalid request'), wire.uncorrelated);
     const history = await a.request('terminal:history', [aHandle]); assert.ok(history.text.includes('HISTORY_OLD'));
     await a.request('terminal:resize', [aHandle, 50, 20]); await terminals.sessions.get('default/hq-fixture').queue;
     assert.deepEqual(ptys[0].sizes.at(-1), { cols: 50, rows: 20 });
     await a.request('terminal:write', [aHandle, 'NEXT_OUTPUT']);
     await terminals.sessions.get('default/hq-fixture').queue;
     for (let i = 0; i < 30 && !b.messages.some((item) => item.event === 'terminal:data' && item.value.data === 'NEXT_OUTPUT'); i++) await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.ok(b.messages.some((item) => item.event === 'terminal:data' && item.value.sequence > snapshot.sequence && item.value.data === 'NEXT_OUTPUT'));
+    const live = b.messages.find((item) => item.event === 'terminal:data' && item.value.data === 'NEXT_OUTPUT');
+    assert.equal(live.value.id, bHandle);
+    assert.ok(live.value.sequence > snapshot.sequence);
+    assert.deepEqual({ ...live, value: { ...live.value, id: 'fixture-handle' } }, wire.liveData);
     await terminals.take(desktop, desktopHandle);
     await assert.rejects(a.request('interrupt', ['hq-fixture', 'default']), /Take control/);
     await a.request('terminal:take', [aHandle]);
@@ -213,6 +226,23 @@ async function connect(url, cookie, origin = url) {
     assert.equal(secureGateway.pairing.consume(new URL(cancelled.url).hash.slice(6), ipOrigin), false);
     console.log('PASS explicit private-IP mode rejects other addresses, uses scoped HttpOnly cookies, and supports restart-safe one-use invitations');
     await secureGateway.dispose();
+    const savedDir = path.join(directory, 'deployed-pairing');
+    const savedFile = path.join(savedDir, 'remote-access.json');
+    fs.mkdirSync(savedDir);
+    fs.writeFileSync(savedFile, JSON.stringify(access.saved));
+    secureGateway = new Gateway({ directory: savedDir, assets: gateway.assets, service });
+    const req = { headers: { host: new URL(access.saved.url).host, origin: access.saved.url, cookie: access.cookie } };
+    const realNow = Date.now;
+    try {
+      Date.now = () => access.now;
+      assert.equal(secureGateway.validOrigin(req, true), true);
+      assert.equal(secureGateway.authenticate(req).id, access.saved.devices[0].id);
+      assert.equal(secureGateway.validOrigin({ headers: { ...req.headers, 'tailscale-funnel-request': '?1' } }, true), false);
+      Date.now = () => access.saved.devices[0].expiresAt;
+      assert.throws(() => secureGateway.authenticate(req), /Pair this device/);
+    } finally { Date.now = realNow; }
+    assert.deepEqual(JSON.parse(fs.readFileSync(savedFile, 'utf8')), access.saved);
+    console.log('PASS deployed pairing fixture accepts the cookie before expiry without rewriting state');
   } finally {
     for (const socket of sockets) socket.terminate();
     await secureGateway?.dispose();

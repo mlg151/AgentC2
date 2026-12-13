@@ -566,6 +566,11 @@
       "group": "linux-python"
     },
     {
+      "id": "rust-workspace",
+      "file": "tests/rust-workspace.cjs",
+      "group": "linux-python"
+    },
+    {
       "id": "chat-ui.e2e",
       "file": "tests/chat-ui.e2e.cjs",
       "group": "linux-web"
@@ -778,6 +783,8 @@
     ]
   },
   "optional": {
+    "tests/rust-preview-smoke.sh": "Run against the extracted Debian Rust preview; requires Xvfb, WebKitGTK, xdotool, ImageMagick, and Tesseract. Uses disposable tmux locally or the explicit loopback SSH fixture.",
+    "tests/rust-preview-companion.cjs": "Browser subprocess of the optional Debian preview smoke, enabled with a companion-only build and local Chromium/TLS fixtures.",
     "tests/launch-modes.cjs": "Opt-in SSH host with installed provider CLIs; verifies real launch and resume flags.",
     "tests/claude-gated.cjs": "Opt-in installed Claude CLI boundary probe against a local model fixture; no paid calls.",
     "tests/chat-live.py": "Opt-in installed-provider smoke using host credentials and real provider turns.",
