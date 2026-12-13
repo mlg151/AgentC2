@@ -707,6 +707,13 @@ fn check_phone_observer(
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
             assert_eq!(*renamed.lock().unwrap(), vec!["Rust client".to_owned()]);
+            // Pinning is a workspace.json write the preview does not perform, so
+            // it names that instead of an unknown operation.
+            let pinned = call(&mut phone, "session:pin", json!([handle, true])).await;
+            assert_eq!(
+                pinned["error"],
+                "Pinning edits workspace.json, which the preview never writes. Pin from the desktop workspace, or use --workspace-pin-export."
+            );
 
             // Oversized batches and non-positive sizes are refused before the PTY.
             let big = "a".repeat(16 * 1024 + 1);

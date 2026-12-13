@@ -630,7 +630,7 @@ fn now_iso() -> String {
 /// Terminal methods routed to the observer. The observer's match must handle
 /// every entry; `routed_terminal_methods_are_all_handled_by_the_observer`
 /// fails if a method is added to one side and not the other.
-const TERMINAL_METHODS: [&str; 12] = [
+const TERMINAL_METHODS: [&str; 13] = [
     "terminal:open",
     "terminal:ready",
     "terminal:state",
@@ -643,6 +643,7 @@ const TERMINAL_METHODS: [&str; 12] = [
     "stop",
     "interrupt",
     "session:rename",
+    "session:pin",
 ];
 
 fn acknowledged_ids(

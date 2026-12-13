@@ -536,6 +536,17 @@ impl View {
                     }
                 }
             }
+            "session:pin" => {
+                // Pinning edits workspace.json, which this preview never writes:
+                // it only exports a changed copy. Name that instead of pretending
+                // the operation is unknown.
+                send_json_error(
+                    socket,
+                    Some(&request.id),
+                    "Pinning edits workspace.json, which the preview never writes. Pin from the desktop workspace, or use --workspace-pin-export.",
+                )
+                .await
+            }
             _ => {
                 send_json_error(socket, Some(&request.id), "Unsupported companion operation").await
             }
@@ -707,7 +718,7 @@ fn decode(pending: &mut Vec<u8>, bytes: &[u8]) -> String {
 /// two are read together; the gateway's `TERMINAL_METHODS` is checked against it.
 /// Only the cross-side test reads it, so it exists for that check alone.
 #[cfg(test)]
-pub(super) const HANDLED: [&str; 12] = [
+pub(super) const HANDLED: [&str; 13] = [
     "terminal:open",
     "terminal:ready",
     "terminal:state",
@@ -720,6 +731,7 @@ pub(super) const HANDLED: [&str; 12] = [
     "stop",
     "interrupt",
     "session:rename",
+    "session:pin",
 ];
 
 #[cfg(test)]
