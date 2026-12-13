@@ -1,0 +1,663 @@
+use std::sync::{Arc, mpsc::TryRecvError};
+
+use axum::extract::ws::WebSocket;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use uuid::Uuid;
+
+use super::{expired, send_json, send_json_error};
+use crate::{
+    companion_wire::{
+        Connection, Controller, Message, Request, TerminalData, TerminalSnapshot, TerminalState,
+    },
+    terminal::TerminalHistory,
+    terminal_stream::Input,
+    terminal_stream::{Event, Subscription, TerminalObserver},
+};
+
+/// The deployment name the PWA shows for whoever holds a terminal, matching
+/// the v1 phrase `Viewing · <name> controls`.
+pub const CONTROLLER_NAME: &str = "This desktop";
+
+/// The name the phone shows after taking control.
+pub const PHONE_CONTROLLER_NAME: &str = "This phone";
+
+/// One keystroke batch from the phone; the desktop's input limit is 16 KiB.
+const MAX_INPUT_BYTES: usize = 16 * 1024;
+
+const CONTROLLER_ID: &str = "agentc2-preview-desktop";
+
+/// Explicit allowlist entry. This has no authority to open a new PTY.
+pub struct ObservedTerminal {
+    pub name: String,
+    pub host_id: String,
+    pub display: watch::Receiver<TerminalObserver>,
+    pub history: Arc<TerminalHistory>,
+    /// Caller-sanitized v1 host health readings. Never include native paths or credentials.
+    pub health: Option<watch::Receiver<Vec<Value>>>,
+    /// The desktop's PTY input channel. `None` means the phone may observe but
+    /// cannot type, so writes are refused instead of silently dropped.
+    pub input: Option<tokio::sync::mpsc::UnboundedSender<Input>>,
+}
+
+pub(super) fn inventory(
+    source: Option<&ObservedTerminal>,
+    attention: &Value,
+    acknowledged: std::collections::HashSet<String>,
+) -> Value {
+    // Start from the caller's list so existing items survive, then append ours.
+    let mut items = attention.as_array().cloned().unwrap_or_default();
+    let mut sessions = Vec::new();
+    let mut hosts = Vec::new();
+    if let Some(source) = source {
+        let (_, _, ready, exit_code) = source.display.borrow().status();
+        // The deployed v1 phone uses `live`/`exited` for terminal rows, and the
+        // PWA picks its terminal label from those two values.
+        let closed = exit_code.is_some();
+        let _ = ready;
+        let state = if closed { "exited" } else { "live" };
+        hosts.push(json!({"id": source.host_id, "name": "Preview terminal", "target": "", "connected": !closed}));
+        let key = format!("{}/{}", source.host_id, source.name);
+        sessions.push(json!({
+            "key": key,
+            "id": source.name, "hostId": source.host_id, "hostName": "Preview terminal",
+            "provider": "terminal", "transport": "terminal", "title": source.name, "cwd": "", "updatedAt": null,
+            "kind": "external-tmux", "state": state, "canAttach": !closed, "stale": closed,
+            "managed": false, "canStop": false, "canInterrupt": false, "canResume": false,
+        }));
+        // The phone's Attention tab reads this list. Exit evidence is confirmed;
+        // prompt-looking output is inferred and says to verify in the terminal.
+        if let Some(signal) = crate::attention::classify(
+            "terminal",
+            state,
+            exit_code,
+            &source.display.borrow().tail(),
+        ) {
+            // The id is stable for a given signal, so a refresh does not raise
+            // the same alert twice.
+            items.push(json!({
+                "id": format!("preview:{}:{key}", signal.kind),
+                "sessionKey": key, "hostId": source.host_id, "title": source.name,
+                "provider": "terminal", "createdAt": started_iso(), "acknowledged": false,
+                "kind": signal.kind, "confidence": signal.confidence, "detail": signal.detail,
+                "signature": format!("{}:{}:{}", signal.kind, signal.confidence, signal.detail),
+            }));
+        }
+    }
+    // The phone acknowledged these ids for the life of this listener.
+    let all = acknowledged.contains("all");
+    for item in &mut items {
+        let id = item["id"].as_str().unwrap_or_default();
+        if all || acknowledged.contains(id) {
+            item["acknowledged"] = Value::Bool(true);
+        }
+    }
+    json!({"hosts": hosts, "sessions": sessions, "attention": items, "faults": []})
+}
+
+/// One per-process timestamp, so every socket reports the same attention record
+/// for the same signal instead of a different millisecond per inventory call.
+fn started_iso() -> String {
+    use std::sync::OnceLock;
+    static STARTED: OnceLock<String> = OnceLock::new();
+    STARTED.get_or_init(super::now_iso).clone()
+}
+
+/// Who may write to the shared mirror. A phone takes control explicitly; there
+/// is never more than one controller.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum Control {
+    #[default]
+    Desktop,
+    Phone(String),
+}
+
+impl Control {
+    /// True only for the phone socket that currently holds control.
+    fn permits(&self, client_id: &str) -> bool {
+        matches!(self, Control::Phone(holder) if holder == client_id)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct View {
+    // A handle stays bound to one output sequence even if the desktop replaces it.
+    handle: Option<(String, TerminalObserver)>,
+    subscription: Option<Subscription>,
+    pending_utf8: Vec<u8>,
+    connected: bool,
+    dimensions: (u16, u16),
+    control: Control,
+}
+
+impl View {
+    pub(super) fn subscribed(&self) -> bool {
+        self.subscription.is_some()
+    }
+
+    pub(super) async fn rpc(
+        &mut self,
+        socket: &mut WebSocket,
+        source: &ObservedTerminal,
+        request: Request,
+        expires_at: u64,
+        client_id: &str,
+    ) -> bool {
+        let id = request.args.first().and_then(Value::as_str);
+        if request.method == "terminal:open" {
+            let host = request.args.get(3).and_then(Value::as_str);
+            let host = match request.args.get(3) {
+                None | Some(Value::Null) => Some("default"),
+                _ => host,
+            };
+            let display = source.display.borrow().clone();
+            if id != Some(source.name.as_str())
+                || host != Some(source.host_id.as_str())
+                || display.status().3.is_some()
+            {
+                return send_json_error(socket, Some(&request.id), "Unknown terminal session")
+                    .await;
+            }
+            if self.handle.is_some() {
+                return send_json_error(
+                    socket,
+                    Some(&request.id),
+                    "Close a terminal before opening another",
+                )
+                .await;
+            }
+            let handle = Uuid::new_v4().to_string();
+            let sent = send_json(
+                socket,
+                Message::Reply {
+                    id: &request.id,
+                    result: Some(&handle),
+                },
+            )
+            .await;
+            self.handle = Some((handle, display));
+            return sent;
+        }
+        let Some((id, display)) = self
+            .handle
+            .as_ref()
+            .filter(|(handle, _)| id == Some(handle.as_str()))
+        else {
+            return send_json_error(socket, Some(&request.id), "Terminal view not found").await;
+        };
+        match request.method.as_str() {
+            "terminal:ready" => {
+                // Release the previous subscription before requesting a fresh
+                // snapshot so a resync never leaves a stale subscriber behind.
+                self.subscription = None;
+                let mut sub = match display.subscribe() {
+                    Ok(sub) => sub,
+                    Err(error) => {
+                        return send_json_error(socket, Some(&request.id), &error.to_string())
+                            .await;
+                    }
+                };
+                let (_, _, ready, _) = display.status();
+                self.dimensions = (sub.snapshot.cols, sub.snapshot.rows);
+                self.connected = ready;
+                let frame = TerminalSnapshot {
+                    text: std::mem::take(&mut sub.snapshot.text),
+                    sequence: sub.snapshot.sequence,
+                    state: state(
+                        id,
+                        self.dimensions,
+                        ready,
+                        None,
+                        self.control.clone(),
+                        client_id,
+                    ),
+                };
+                self.pending_utf8.clear();
+                self.subscription = Some(sub);
+                send_json(
+                    socket,
+                    Message::Reply {
+                        id: &request.id,
+                        result: Some(frame),
+                    },
+                )
+                .await
+            }
+            "terminal:state" => {
+                let (cols, rows, ready, exit_code) = display.status();
+                send_json(
+                    socket,
+                    Message::Reply {
+                        id: &request.id,
+                        result: Some(state(
+                            id,
+                            (cols, rows),
+                            ready,
+                            exit_code,
+                            self.control.clone(),
+                            client_id,
+                        )),
+                    },
+                )
+                .await
+            }
+            "terminal:history" => {
+                let capture = source.history.capture().await;
+                if expired(socket, expires_at).await {
+                    return false;
+                }
+                match capture {
+                    Ok(capture) => {
+                        send_json(
+                            socket,
+                            Message::Reply {
+                                id: &request.id,
+                                result: Some(capture),
+                            },
+                        )
+                        .await
+                    }
+                    Err(error) => {
+                        let message = match error.kind() {
+                            std::io::ErrorKind::WouldBlock => {
+                                "A history capture is already running"
+                            }
+                            std::io::ErrorKind::TimedOut => "Terminal history timed out",
+                            _ => "Terminal history unavailable",
+                        };
+                        send_json_error(socket, Some(&request.id), message).await
+                    }
+                }
+            }
+            // Explicit handoff: the phone becomes the single controller. Control
+            // writes still require a connected, live mirror, as deployed.
+            "terminal:take" => {
+                if !self.connected {
+                    return send_json_error(socket, Some(&request.id), "Terminal is connecting")
+                        .await;
+                }
+                self.control = Control::Phone(client_id.to_owned());
+                let (cols, rows, ready, exit_code) = display.status();
+                send_json(
+                    socket,
+                    Message::Reply {
+                        id: &request.id,
+                        result: Some(state(
+                            id,
+                            (cols, rows),
+                            ready,
+                            exit_code,
+                            self.control.clone(),
+                            client_id,
+                        )),
+                    },
+                )
+                .await
+            }
+            // Hand control back to the desktop without closing the phone's view,
+            // so the phone keeps observing but can no longer type.
+            "terminal:release" => {
+                if !self.control.permits(client_id) {
+                    return send_json_error(
+                        socket,
+                        Some(&request.id),
+                        "Take control of this session first",
+                    )
+                    .await;
+                }
+                self.control = Control::Desktop;
+                let (cols, rows, ready, exit_code) = display.status();
+                send_json(
+                    socket,
+                    Message::Reply {
+                        id: &request.id,
+                        result: Some(state(
+                            id,
+                            (cols, rows),
+                            ready,
+                            exit_code,
+                            self.control.clone(),
+                            client_id,
+                        )),
+                    },
+                )
+                .await
+            }
+            // The socket that holds control may write; everyone else is refused.
+            "terminal:write" | "terminal:resize" => {
+                if !self.control.permits(client_id) {
+                    return send_json_error(
+                        socket,
+                        Some(&request.id),
+                        "Terminal control is unavailable in the read-only preview",
+                    )
+                    .await;
+                }
+                let Some(input) = source.input.as_ref() else {
+                    return send_json_error(
+                        socket,
+                        Some(&request.id),
+                        "Terminal input is unavailable",
+                    )
+                    .await;
+                };
+                let command = match request.method.as_str() {
+                    "terminal:write" => {
+                        let Some(data) = request.args.get(1).and_then(Value::as_str) else {
+                            return send_json_error(socket, Some(&request.id), "Invalid request")
+                                .await;
+                        };
+                        if data.len() > MAX_INPUT_BYTES {
+                            return send_json_error(
+                                socket,
+                                Some(&request.id),
+                                "Terminal input is too large",
+                            )
+                            .await;
+                        }
+                        Input::Write(data.as_bytes().to_vec())
+                    }
+                    _ => {
+                        let cols = request.args.get(1).and_then(Value::as_u64);
+                        let rows = request.args.get(2).and_then(Value::as_u64);
+                        let (Some(cols), Some(rows)) = (cols, rows) else {
+                            return send_json_error(socket, Some(&request.id), "Invalid request")
+                                .await;
+                        };
+                        if !(1..=500).contains(&cols) || !(1..=500).contains(&rows) {
+                            return send_json_error(socket, Some(&request.id), "Invalid request")
+                                .await;
+                        }
+                        Input::Resize(cols as u16, rows as u16)
+                    }
+                };
+                if input.send(command).is_err() {
+                    return send_json_error(
+                        socket,
+                        Some(&request.id),
+                        "Terminal input is unavailable",
+                    )
+                    .await;
+                }
+                let reply: Message<'_, ()> = Message::Reply {
+                    id: &request.id,
+                    result: None,
+                };
+                send_json(socket, reply).await
+            }
+            "terminal:close" => {
+                // Closing drops this socket's view; the desktop's own attachment
+                // and the tmux session are untouched.
+                *self = Self::default();
+                let reply: Message<'_, ()> = Message::Reply {
+                    id: &request.id,
+                    result: None,
+                };
+                send_json(socket, reply).await
+            }
+            _ => {
+                send_json_error(socket, Some(&request.id), "Unsupported companion operation").await
+            }
+        }
+    }
+
+    pub(super) async fn drain(&mut self, socket: &mut WebSocket, client_id: &str) -> bool {
+        let (Some((id, display)), Some(sub)) = (self.handle.as_ref(), self.subscription.as_mut())
+        else {
+            return true;
+        };
+        for _ in 0..16 {
+            // Evaluate the receiver before awaiting; std Receiver is not Sync.
+            let event = sub.events().try_recv();
+            match event {
+                Ok(Event::Output { sequence, bytes }) => {
+                    let value = TerminalData {
+                        id: id.clone(),
+                        data: decode(&mut self.pending_utf8, &bytes),
+                        sequence,
+                    };
+                    if !send_json(
+                        socket,
+                        Message::Event {
+                            event: "terminal:data",
+                            value,
+                        },
+                    )
+                    .await
+                    {
+                        return false;
+                    }
+                }
+                Ok(Event::Resize { cols, rows }) => {
+                    self.dimensions = (cols, rows);
+                    let value = state(
+                        id,
+                        self.dimensions,
+                        self.connected,
+                        None,
+                        self.control.clone(),
+                        client_id,
+                    );
+                    if !send_json(
+                        socket,
+                        Message::Event {
+                            event: "terminal:state",
+                            value,
+                        },
+                    )
+                    .await
+                    {
+                        return false;
+                    }
+                }
+                Ok(Event::Closed { code }) => {
+                    let dimensions = self.dimensions;
+                    self.subscription = None;
+                    self.pending_utf8.clear();
+                    return send_json(
+                        socket,
+                        Message::Event {
+                            event: "terminal:state",
+                            value: state(
+                                id,
+                                dimensions,
+                                false,
+                                Some(code),
+                                self.control.clone(),
+                                client_id,
+                            ),
+                        },
+                    )
+                    .await
+                        && send_json(
+                            socket,
+                            Message::Event {
+                                event: "terminal:exit",
+                                value: json!({"id": id, "code": code}),
+                            },
+                        )
+                        .await;
+                }
+                Err(TryRecvError::Disconnected) => return false,
+                Err(TryRecvError::Empty) => {
+                    let (_, _, ready, exit_code) = display.status();
+                    if exit_code.is_none() && ready != self.connected {
+                        self.connected = ready;
+                        let value = state(
+                            id,
+                            self.dimensions,
+                            ready,
+                            None,
+                            self.control.clone(),
+                            client_id,
+                        );
+                        return send_json(
+                            socket,
+                            Message::Event {
+                                event: "terminal:state",
+                                value,
+                            },
+                        )
+                        .await;
+                    }
+                    break;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// One state frame for the holder of the shared mirror. The desktop is the
+/// controller until a phone takes control explicitly.
+fn state(
+    id: &str,
+    (cols, rows): (u16, u16),
+    ready: bool,
+    exit_code: Option<i32>,
+    control: Control,
+    phone_id: &str,
+) -> TerminalState {
+    let (controller_id, controller_name) = match &control {
+        Control::Desktop => (CONTROLLER_ID.to_owned(), CONTROLLER_NAME.to_owned()),
+        Control::Phone(holder) => (holder.clone(), PHONE_CONTROLLER_NAME.to_owned()),
+    };
+    TerminalState {
+        id: id.into(),
+        cols,
+        rows,
+        controller: Some(Controller {
+            id: controller_id,
+            name: controller_name,
+        }),
+        can_control: control.permits(phone_id),
+        exit_code,
+        connection: if exit_code.is_some() {
+            Connection::Exited
+        } else if ready {
+            Connection::Connected
+        } else {
+            Connection::Connecting
+        },
+    }
+}
+
+// JSON v1 carries strings. Keep only an incomplete UTF-8 suffix across reads,
+// emitting an empty event when necessary so the chunk sequence still advances.
+fn decode(pending: &mut Vec<u8>, bytes: &[u8]) -> String {
+    let mut chunk = std::mem::take(pending);
+    chunk.extend_from_slice(bytes);
+    let mut offset = 0;
+    while let Err(error) = std::str::from_utf8(&chunk[offset..]) {
+        offset += error.valid_up_to();
+        match error.error_len() {
+            Some(len) => offset += len,
+            None => {
+                pending.extend_from_slice(&chunk[offset..]);
+                chunk.truncate(offset);
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&chunk).into_owned()
+}
+
+/// Terminal methods the request router handles. Kept next to the match so the
+/// two are read together; the gateway's `TERMINAL_METHODS` is checked against it.
+/// Only the cross-side test reads it, so it exists for that check alone.
+#[cfg(test)]
+pub(super) const HANDLED: [&str; 9] = [
+    "terminal:open",
+    "terminal:ready",
+    "terminal:state",
+    "terminal:history",
+    "terminal:take",
+    "terminal:release",
+    "terminal:write",
+    "terminal:resize",
+    "terminal:close",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shares_control_with_the_native_viewer_until_the_phone_takes_it() {
+        let shared = state("preview", (100, 30), true, None, Control::Desktop, "web:a");
+        assert_eq!(
+            shared.controller.as_ref().map(|c| c.name.as_str()),
+            Some(CONTROLLER_NAME)
+        );
+        assert!(!shared.can_control);
+        assert!(matches!(shared.connection, Connection::Connected));
+        // After an explicit take the caller is the controller and may write.
+        let taken = state(
+            "preview",
+            (100, 30),
+            true,
+            None,
+            Control::Phone("web:a".into()),
+            "web:a",
+        );
+        assert_eq!(
+            taken
+                .controller
+                .as_ref()
+                .map(|c| (c.id.as_str(), c.name.as_str())),
+            Some(("web:a", PHONE_CONTROLLER_NAME))
+        );
+        assert!(taken.can_control);
+        // A phone socket still holding a handle sees control has moved away.
+        let other = state(
+            "preview",
+            (100, 30),
+            true,
+            None,
+            Control::Phone("web:a".into()),
+            "web:b",
+        );
+        assert!(!other.can_control);
+        assert_eq!(
+            other.controller.as_ref().map(|c| c.id.as_str()),
+            Some("web:a")
+        );
+    }
+
+    #[test]
+    fn marks_acknowledged_attention_and_honours_acknowledge_all() {
+        let attention = json!([
+            {"id":"a","acknowledged":false},
+            {"id":"b","acknowledged":false},
+        ]);
+        let one: std::collections::HashSet<String> = ["a".to_owned()].into_iter().collect();
+        let items = inventory(None, &attention, one);
+        assert_eq!(items["attention"][0]["acknowledged"], true);
+        assert_eq!(items["attention"][1]["acknowledged"], false);
+        let all: std::collections::HashSet<String> = ["all".to_owned()].into_iter().collect();
+        let items = inventory(None, &attention, all);
+        assert_eq!(items["attention"][0]["acknowledged"], true);
+        assert_eq!(items["attention"][1]["acknowledged"], true);
+        // With nothing acknowledged the caller's list passes through untouched.
+        let items = inventory(None, &attention, Default::default());
+        assert_eq!(items["attention"], attention);
+    }
+
+    #[test]
+    fn control_defaults_to_the_desktop() {
+        assert_eq!(Control::default(), Control::Desktop);
+        let view = View::default();
+        assert_eq!(view.control, Control::Desktop);
+        assert!(view.handle.is_none() && view.subscription.is_none());
+    }
+
+    #[test]
+    fn keeps_complete_unicode_across_chunks_and_replaces_only_invalid_bytes() {
+        let mut pending = Vec::new();
+        assert_eq!(decode(&mut pending, b"hi \xf0\x9f"), "hi ");
+        assert_eq!(decode(&mut pending, b"\xa6"), "");
+        assert_eq!(decode(&mut pending, b"\x80\xff\xe7"), "🦀�");
+        assert_eq!(decode(&mut pending, b"\x95\x8c"), "界");
+        assert!(pending.is_empty());
+    }
+}
