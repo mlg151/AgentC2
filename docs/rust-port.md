@@ -78,6 +78,7 @@ Not yet ported, in rough order of size:
 | `AGENTC2_PREVIEW_CHECK_CHAT=1` | saved v1 transcripts and pruning | chat snapshot |
 | `AGENTC2_PREVIEW_CHECK_CHAT=1 AGENTC2_PREVIEW_CHECK_CHAT_RENAME=1` | the deployed rename answer, without writing the backup | chat snapshot |
 | `AGENTC2_PREVIEW_CHECK_CREATE=1` | creating a managed session and attaching it | no session at launch |
+| `AGENTC2_PREVIEW_CHECK_RESOURCES=1` | local host resources render and refresh | attached at launch |
 | `AGENTC2_PREVIEW_CHECK_PHONE_PAIR=1` | pairing, control typing, observation, and logout | companion |
 
 ## Inspect a v1 chat journal offline
