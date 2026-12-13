@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# One required entry point for the Rust port, mirroring the required CI gate.
+# Every step is the same command the Linux quality-gate job runs.
+set -uo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+fail=0
+step() {
+  local name=$1
+  shift
+  if "$@" >/tmp/rust-port-gate.log 2>&1; then
+    printf 'ok   %s\n' "$name"
+  else
+    printf 'FAIL %s\n' "$name"
+    tail -8 /tmp/rust-port-gate.log
+    fail=1
+  fi
+}
+step formatting cargo fmt --all --check
+step workspace-tests cargo test --locked --workspace --quiet
+step desktop-ipc cargo test --locked -p agentc2-desktop --features preview-test --quiet
+step workspace-clippy cargo clippy --locked --workspace --all-targets --quiet -- -D warnings
+step wasm-clippy cargo clippy --locked -p agentc2-ui --target wasm32-unknown-unknown --quiet -- -D warnings
+step suite-inventory npm exec --yes --package=node@22 -- npm run test:inventory
+step worker-upgrade python3 tests/chat-upgrade.py
+step diff-check git diff --check
+# Cross-platform type-checks run only when the toolchains are installed, since
+# CI does them on real runners. The host crate needs libsqlite3-sys to build
+# C code, which a cross toolchain cannot do here, so it stays out.
+if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu; then
+  step windows-check cargo check --locked -p agentc2-core -p agentc2-ui --target x86_64-pc-windows-gnu --quiet
+fi
+if rustup target list --installed 2>/dev/null | grep -qx aarch64-apple-darwin; then
+  step macos-check cargo check --locked -p agentc2-core -p agentc2-ui --target aarch64-apple-darwin --quiet
+fi
+exit $fail
