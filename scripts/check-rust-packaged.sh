@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Run every packaged preview check, twice by default, and report a pass count.
+#
+# A single green run cannot distinguish a fixed check from a lucky one: a fixed
+# OCR crop passed once and then failed three times. Two runs per mode is the
+# cheapest way to catch that, and the count makes a flake visible rather than
+# letting it hide behind "all passed".
+set -uo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+runs=${AGENTC2_PREVIEW_MATRIX_RUNS:-2}
+modes=(
+  ""
+  "AGENTC2_PREVIEW_CHECK_INVENTORY=1 AGENTC2_PREVIEW_CHECK_ATTACH=1"
+  "AGENTC2_PREVIEW_CHECK_ATTENTION=1"
+  "AGENTC2_PREVIEW_CHECK_STOP=1"
+  "AGENTC2_PREVIEW_CHECK_DETACH=1"
+  "AGENTC2_PREVIEW_CHECK_HISTORY=1"
+  "AGENTC2_PREVIEW_CHECK_CREATE=1"
+  "AGENTC2_PREVIEW_CHECK_WORKSPACE=1"
+  "AGENTC2_PREVIEW_CHECK_WORKSPACE=1 AGENTC2_PREVIEW_CHECK_NOTES_EXPORT=1"
+  "AGENTC2_PREVIEW_CHECK_CHAT=1"
+  "AGENTC2_PREVIEW_CHECK_CHAT=1 AGENTC2_PREVIEW_CHECK_CHAT_RENAME=1"
+)
+
+fail=0
+for mode in "${modes[@]}"; do
+  passed=0
+  for _ in $(seq "$runs"); do
+    # shellcheck disable=SC2086 # the mode is a list of VAR=value words
+    if timeout 900 npm exec --yes --package=node@22 -- xvfb-run -a dbus-run-session \
+      -- env $mode bash tests/rust-preview-smoke.sh >/tmp/rust-preview-matrix.log 2>&1; then
+      passed=$((passed + 1))
+    fi
+  done
+  printf '%-62s %s/%s\n' "${mode:-default}" "$passed" "$runs"
+  ((passed == runs)) || fail=1
+done
+
+if [[ -n ${AGENTC2_COMPANION_BUILD:-} ]]; then
+  passed=0
+  for _ in $(seq "$runs"); do
+    if timeout 1800 npm exec --yes --package=node@22 -- xvfb-run -a dbus-run-session \
+      -- env AGENTC2_PREVIEW_CHECK_PHONE_PAIR=1 bash tests/rust-preview-smoke.sh \
+      >/tmp/rust-preview-matrix.log 2>&1; then
+      passed=$((passed + 1))
+    fi
+  done
+  printf '%-62s %s/%s\n' "phone" "$passed" "$runs"
+  ((passed == runs)) || fail=1
+else
+  echo "phone: skipped (set AGENTC2_COMPANION_BUILD to include it)"
+fi
+
+exit $fail
