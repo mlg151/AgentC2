@@ -126,7 +126,7 @@ To explicitly forward one new v1 command, run `agentc2-host worker DIRECTORY sub
 
 The embedded frontend is built by `npm run build:rust-preview`, separately from `cargo build`. `crates/desktop/build.rs` prints `rerun-if-changed` for `frontend-dist` and each source file under `ui/`, so a rebuild always picks up frontend edits; before that, a stale bundle survived several `tauri build` runs and made UI changes look ineffective.
 
-`./scripts/check-rust-port.sh --repeat 3` runs the workspace suite three times, which is how a lock-release flake in the attention log was found: a single green run cannot tell a fixed test from a lucky one. Without the flag the script — formatting, the workspace tests, the desktop IPC regressions, workspace and WASM clippy, the suite inventory, the deployed-worker upgrade suite, and `git diff --check` — and prints one line per step. It uses whatever `cargo` is on `PATH`; run `scripts/setup-rust-preview.sh` first in a fresh checkout.
+`./scripts/check-rust-port.sh --repeat 3` runs the workspace suite three times, which is how a lock-release flake in the attention log was found: a single green run cannot tell a fixed test from a lucky one. Without the flag the script runs, and prints one line for, formatting, the workspace tests, the desktop IPC regressions, workspace and WASM clippy, the suite inventory, the deployed-worker upgrade suite, and `git diff --check`. It uses whatever `cargo` is on `PATH`; run `scripts/setup-rust-preview.sh` first in a fresh checkout.
 
 Platform checks so far are cross-compilation only, on a Linux host:
 
