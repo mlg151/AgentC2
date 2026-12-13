@@ -37,6 +37,8 @@ struct Terminal {
     history: Option<Arc<TerminalHistory>>,
     stream: Option<TerminalStream>,
     view: Option<Subscription>,
+    /// True only for a session this preview created, which it may then stop.
+    managed: bool,
 }
 
 impl Preview {
@@ -77,6 +79,7 @@ impl Preview {
             history,
             health: None,
             input: terminal.input.clone(),
+            managed: terminal.managed,
         })
     }
 
@@ -142,9 +145,14 @@ pub(super) async fn terminal_create(
     // phone work. Do not pre-seed the attachment: `terminal_attach` validates
     // against the live inventory and a pre-seeded entry would look unshared but
     // also un-attached.
-    terminal_attach(preview, launch.name.clone()).await?;
+    // This preview created the session, so it may stop it.
+    if let Some(terminal) = preview.lock()?.as_mut() {
+        terminal.managed = true;
+    }
+    let name = launch.name.clone();
+    terminal_attach(preview, name.clone()).await?;
     // The view opens when the selected name changes, so hand the name back.
-    Ok(launch.name)
+    Ok(name)
 }
 
 /// End the attached managed tmux session. Stopping the client is detach and is
@@ -405,6 +413,7 @@ impl Terminal {
             history: None,
             stream: None,
             view: None,
+            managed: false,
         }
     }
 

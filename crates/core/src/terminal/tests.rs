@@ -1,0 +1,734 @@
+use super::*;
+
+#[cfg(unix)]
+#[test]
+fn collects_a_nonzero_pty_exit_code() {
+    use crate::terminal_stream::TerminalStream;
+    use std::time::{Duration, Instant};
+
+    let mut command = CommandBuilder::new("sh");
+    command.args(["-c", "exit 37"]);
+    let attachment = spawn(command, dimensions(80, 24)).unwrap();
+    let mut stream = TerminalStream::from_attachment(attachment, 80, 24).unwrap();
+    let observer = stream.observer();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while observer.status().3.is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(observer.status().3, Some(37));
+    assert_eq!(stream.try_wait().unwrap().unwrap().exit_code(), 37);
+    drop(stream);
+    assert_eq!(observer.status().3, Some(37));
+}
+
+#[test]
+fn appends_the_deployed_local_path_locations_in_order() {
+    use std::ffi::OsString;
+    let home = std::path::Path::new("/home/qa");
+    let paths = local_path(home, Some(OsString::from("/custom/bin::/usr/bin")));
+    let rendered: Vec<String> = paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    // Caller entries first (empty entries dropped, duplicates kept, as the
+    // deployed join does), then the fixed package-manager locations in order.
+    assert_eq!(
+        rendered,
+        [
+            "/custom/bin",
+            "/usr/bin",
+            "/home/qa/.local/bin",
+            "/home/qa/.nix-profile/bin",
+            "/nix/var/nix/profiles/default/bin",
+            "/home/linuxbrew/.linuxbrew/bin",
+            "/snap/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ]
+    );
+    // An unset PATH still yields the fallbacks so a GUI launch can find tmux.
+    let fallback = local_path(home, None);
+    assert_eq!(fallback.len(), 11);
+    assert_eq!(
+        fallback.first().unwrap(),
+        std::path::Path::new("/home/qa/.local/bin")
+    );
+}
+
+#[test]
+fn resolves_the_ssh_binary_like_the_deployed_helper_on_every_platform() {
+    use std::ffi::OsStr;
+    // Windows: bundled OpenSSH under SystemRoot, defaulting when unset or empty.
+    assert_eq!(
+        platform_ssh_binary(true, Some(OsStr::new("D:\\Win"))),
+        std::path::PathBuf::from("D:\\Win")
+            .join("System32")
+            .join("OpenSSH")
+            .join("ssh.exe")
+    );
+    for unset in [None, Some(OsStr::new(""))] {
+        assert_eq!(
+            platform_ssh_binary(true, unset),
+            std::path::PathBuf::from("C:\\Windows")
+                .join("System32")
+                .join("OpenSSH")
+                .join("ssh.exe")
+        );
+    }
+    // macOS uses the absolute path; elsewhere the bare name resolves via PATH.
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        platform_ssh_binary(false, None),
+        std::path::PathBuf::from("/usr/bin/ssh")
+    );
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(
+        platform_ssh_binary(false, None),
+        std::path::PathBuf::from("ssh")
+    );
+}
+
+#[test]
+fn ssh_attachment_keeps_host_verification_and_rejects_command_syntax() {
+    let route = Route::Ssh {
+        target: "user@dev-box",
+        port: 2222,
+    };
+    let command = attach_command(route, "hq-012345abcdef", Path::new(".")).unwrap();
+    assert_eq!(
+        command.get_argv()[1..],
+        [
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "ControlPath=none",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=2",
+            "-p",
+            "2222",
+            "-tt",
+            "--",
+            "user@dev-box",
+            "env",
+            "TERM=xterm-256color",
+            "tmux",
+            "attach-session",
+            "-t",
+            "=hq-012345abcdef",
+        ]
+    );
+    // A non-tty helper call never adds the interactive liveness options.
+    let control = history::history_command(route, "hq-012345abcdef", Path::new(".")).unwrap();
+    for flag in [
+        "ControlPath=none",
+        "ServerAliveInterval=15",
+        "ServerAliveCountMax=2",
+    ] {
+        assert!(!control.get_argv().iter().any(|arg| arg == flag), "{flag}");
+    }
+    for flag in [
+        "BatchMode=yes",
+        "ConnectTimeout=10",
+        "StrictHostKeyChecking=yes",
+    ] {
+        assert!(control.get_argv().iter().any(|arg| arg == flag), "{flag}");
+    }
+
+    // The target is validated before it can reach OpenSSH: no shell
+    // metacharacters, no option-looking prefix, no port 0, bounded length.
+    for (target, port) in [
+        ("-oProxyCommand=touch /tmp/pwned", 22),
+        ("user@host name", 22),
+        ("user@host;rm -rf /", 22),
+        ("$(id)@host", 22),
+        ("host/../etc", 22),
+        ("host\n", 22),
+        ("", 22),
+        ("user@dev-box", 0),
+    ] {
+        assert!(
+            attach_command(
+                Route::Ssh { target, port },
+                "hq-012345abcdef",
+                Path::new(".")
+            )
+            .is_err(),
+            "{target:?}:{port}"
+        );
+    }
+    let long = format!("user@{}", "a".repeat(251));
+    assert!(
+        attach_command(
+            Route::Ssh {
+                target: &long,
+                port: 22
+            },
+            "hq-012345abcdef",
+            Path::new(".")
+        )
+        .is_err()
+    );
+    // Session names are interpolated into tmux's exact-match target syntax, so
+    // anything outside the documented alphabet must be refused up front.
+    for name in [
+        "",
+        "hq 012345abcdef",
+        "hq-012345abcdef;kill-server",
+        "hq-012345abcdef
+",
+        "$(id)",
+        "'quoted'",
+    ] {
+        assert!(
+            attach_command(route, name, Path::new(".")).is_err(),
+            "{name:?} must not reach tmux"
+        );
+    }
+    assert!(
+        attach_command(route, &"a".repeat(81), Path::new(".")).is_err(),
+        "over-long names must not reach tmux"
+    );
+    assert!(
+        attach_command(route, &"a".repeat(80), Path::new(".")).is_ok(),
+        "the deployed 80-character limit stays usable"
+    );
+    // A colon is a legal character, so `hq:0.1` parses as a window target rather
+    // than a session. Attaching still names it exactly, so tmux never treats the
+    // suffix as a pane or window selector.
+    let windowed = attach_command(route, "hq:0.1", Path::new(".")).unwrap();
+    assert_eq!(windowed.get_argv().last().unwrap(), "=hq:0.1");
+    let capture = history::history_command(route, "hq-012345abcdef", Path::new(".")).unwrap();
+    assert!(
+        capture
+            .get_argv()
+            .iter()
+            .any(|arg| arg == "StrictHostKeyChecking=yes")
+    );
+    assert!(capture.get_argv().iter().any(|arg| arg == "-T"));
+    assert_eq!(
+        capture.get_argv()[15..],
+        [
+            "capture-pane",
+            "-p",
+            "-J",
+            "-t",
+            "=hq-012345abcdef:",
+            "-S",
+            "-50000"
+        ]
+    );
+    assert!(history::history_command(route, "name:other-window", Path::new(".")).is_err());
+    for bad in ["", "bad;id", "$(id)", "two words", "bad\nname"] {
+        assert!(attach_command(route, bad, Path::new(".")).is_err());
+    }
+    for bad in ["", "-oProxyCommand=x", "user@host;id", "host\nname"] {
+        assert!(
+            attach_command(
+                Route::Ssh {
+                    target: bad,
+                    port: 22
+                },
+                "name",
+                Path::new(".")
+            )
+            .is_err()
+        );
+    }
+    assert_eq!((dimensions(0, 0).cols, dimensions(0, 0).rows), (100, 30));
+    assert_eq!(
+        (dimensions(1, 999).cols, dimensions(1, 999).rows),
+        (20, 150)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn local_pty_resizes_and_detaches_without_stopping_tmux() {
+    use std::process::Command;
+    use std::sync::mpsc::{Receiver, RecvTimeoutError};
+    use std::time::{Duration, Instant};
+
+    use crate::terminal_stream::{Event, TerminalStream};
+
+    const SESSION: &str = "hq-012345abcdef";
+    struct Server(std::path::PathBuf);
+    impl Server {
+        fn command(&self) -> Command {
+            let mut command = Command::new("tmux");
+            command
+                .arg("-S")
+                .arg(&self.0)
+                .env_remove("TMUX")
+                .env("TERM", TERM);
+            command
+        }
+    }
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.command().arg("kill-server").output();
+        }
+    }
+    fn wait_output(rx: &Receiver<Event>, mut output: Vec<u8>, expected: &str, sequence: &mut u64) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !output
+            .windows(expected.len())
+            .any(|window| window == expected.as_bytes())
+        {
+            if let Event::Output {
+                sequence: actual,
+                bytes,
+            } = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "waiting for {expected:?}: {e}; output: {:?}",
+                        String::from_utf8_lossy(&output)
+                    )
+                })
+            {
+                *sequence += 1;
+                assert_eq!(actual, *sequence);
+                output.extend_from_slice(&bytes);
+            }
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let server = Server(home.path().join("server.sock"));
+    let fixture = server.command().env("HOME", home.path()).args([
+        "-f", "/dev/null", "new-session", "-d", "-s", SESSION, "/bin/sh", "-c",
+        "stty -echo; printf 'RUST_PTY_READY\\n'; while IFS= read -r line; do case \"$line\" in size) stty size;; esac; done",
+        ";", "set-option", "-t", SESSION, "status", "off",
+    ]).output().unwrap();
+    assert!(
+        fixture.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fixture.stderr)
+    );
+    let attach = || {
+        let mut command = attach_command(Route::Local, SESSION, home.path()).unwrap();
+        // Isolate from real sessions without adding a socket override to the app API.
+        command
+            .get_argv_mut()
+            .splice(1..1, ["-S".into(), server.0.as_os_str().into()]);
+        let attachment = spawn(command, dimensions(80, 24)).unwrap();
+        TerminalStream::from_attachment(attachment, 80, 24).unwrap()
+    };
+    let wait_subscribe = |terminal: &TerminalStream| {
+        use crate::{terminal_mirror::RedrawError, terminal_stream::SubscribeError};
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            match terminal.subscribe() {
+                Ok(subscription) => break subscription,
+                Err(SubscribeError::Snapshot(RedrawError::IncompleteOutput))
+                    if Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(error) => panic!("cannot subscribe: {error}"),
+            }
+        }
+    };
+    let mut terminal = attach();
+    let first = wait_subscribe(&terminal);
+    let mut first_sequence = first.snapshot.sequence;
+    wait_output(
+        first.events(),
+        first.snapshot.text.as_bytes().to_vec(),
+        "RUST_PTY_READY",
+        &mut first_sequence,
+    );
+    let late = wait_subscribe(&terminal);
+    assert!(late.snapshot.text.contains("RUST_PTY_READY"));
+    let mut sequence = late.snapshot.sequence;
+    terminal.resize(90, 31).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let result = server
+            .command()
+            .args([
+                "display-message",
+                "-p",
+                "-t",
+                SESSION,
+                "#{pane_height} #{pane_width}",
+            ])
+            .output()
+            .unwrap();
+        if result.stdout == b"31 90\n" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "tmux did not apply the new size");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        match late
+            .events()
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap()
+        {
+            Event::Output {
+                sequence: actual, ..
+            } => {
+                sequence += 1;
+                assert_eq!(actual, sequence);
+            }
+            Event::Closed { .. } => panic!("terminal closed before resize completed"),
+            Event::Resize { cols, rows } => {
+                assert_eq!((cols, rows), (90, 31));
+                break;
+            }
+        }
+    }
+    terminal.write(b"size\r").unwrap();
+    wait_output(late.events(), Vec::new(), "31 90", &mut sequence);
+    drop(late);
+    let mut history = history::history_command(Route::Local, SESSION, home.path()).unwrap();
+    history
+        .get_argv_mut()
+        .splice(1..1, ["-S".into(), server.0.as_os_str().into()]);
+    let capture = server
+        .command()
+        .args(["capture-pane", "-p", "-J", "-t", SESSION, "-S", "-50000"])
+        .output()
+        .unwrap();
+    assert!(capture.status.success());
+    let expected = String::from_utf8(capture.stdout).unwrap();
+    let late = wait_subscribe(&terminal);
+    check_phone_observer(
+        &mut terminal,
+        SESSION,
+        TerminalHistory::from_command(history),
+        expected.trim(),
+        || {
+            assert!(
+                server
+                    .command()
+                    .args(["detach-client", "-s", SESSION])
+                    .status()
+                    .unwrap()
+                    .success()
+            )
+        },
+    );
+    drop(terminal);
+    loop {
+        match late.events().recv_timeout(Duration::from_secs(1)).unwrap() {
+            Event::Output { .. } => {}
+            Event::Closed { code } => {
+                assert_eq!(code, 0);
+                break;
+            }
+            Event::Resize { .. } => panic!("unexpected resize"),
+        }
+    }
+    assert_eq!(
+        late.events()
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap_err(),
+        RecvTimeoutError::Disconnected
+    );
+    assert!(
+        server
+            .command()
+            .args(["has-session", "-t", SESSION])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let mut terminal = attach();
+    let reattached = wait_subscribe(&terminal);
+    let mut reattach_sequence = reattached.snapshot.sequence;
+    wait_output(
+        reattached.events(),
+        reattached.snapshot.text.as_bytes().to_vec(),
+        "RUST_PTY_READY",
+        &mut reattach_sequence,
+    );
+    assert!(terminal.try_wait().unwrap().is_none());
+}
+
+#[cfg(target_os = "linux")]
+fn check_phone_observer(
+    terminal: &mut crate::terminal_stream::TerminalStream,
+    name: &str,
+    history: TerminalHistory,
+    expected_history: &str,
+    detach: impl FnOnce(),
+) {
+    use crate::{
+        companion_access::AccessState,
+        companion_gateway::{Bootstrap, ObservedTerminal, serve},
+    };
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use std::time::Duration;
+    use tokio::{
+        net::{TcpListener, TcpStream},
+        time::timeout,
+    };
+    use tokio_tungstenite::{
+        MaybeTlsStream, WebSocketStream, connect_async,
+        tungstenite::{Message, client::IntoClientRequest},
+    };
+    type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+    async fn message(socket: &mut Socket) -> Value {
+        let frame = socket.next().await.unwrap().unwrap();
+        serde_json::from_str(frame.to_text().unwrap()).unwrap()
+    }
+
+    async fn call(socket: &mut Socket, method: &str, args: Value) -> Value {
+        socket
+            .send(Message::Text(
+                json!({"id":"req", "method":method, "args":args})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        loop {
+            let response = message(socket).await;
+            if response["id"] == "req" {
+                return response;
+            }
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        timeout(Duration::from_secs(8), async {
+            let fixture: Value = serde_json::from_slice(include_bytes!(
+                "../../../../tests/fixtures/companion-access-v1.json"
+            ))
+            .unwrap();
+            let access = AccessState::parse(fixture["saved"].to_string().as_bytes()).unwrap();
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (_display_owner, display) = tokio::sync::watch::channel(terminal.observer());
+            let (input, mut commands) = tokio::sync::mpsc::unbounded_channel();
+            let source = ObservedTerminal {
+                managed: false,
+                name: name.into(),
+                host_id: "fixture".into(),
+                display,
+                history: history.into(),
+                health: None,
+                input: Some(input),
+            };
+            let bootstrap = Bootstrap {
+                settings: json!({}),
+                metadata: json!({}),
+                attention: json!([]),
+            };
+            let gateway = tokio::spawn(serve(
+                listener,
+                access,
+                bootstrap,
+                Some(source),
+                Default::default(),
+                None,
+                None,
+            ));
+            let connect = || async {
+                let mut request = format!("ws://{addr}/api/v1/socket")
+                    .into_client_request()
+                    .unwrap();
+                request
+                    .headers_mut()
+                    .insert("host", "fixture.qa.ts.net:8443".parse().unwrap());
+                request.headers_mut().insert(
+                    "origin",
+                    fixture["saved"]["url"].as_str().unwrap().parse().unwrap(),
+                );
+                request.headers_mut().insert(
+                    "cookie",
+                    fixture["cookie"].as_str().unwrap().parse().unwrap(),
+                );
+                let mut socket = connect_async(request).await.unwrap().0;
+                assert_eq!(message(&mut socket).await["event"], "connected");
+                socket
+            };
+            let mut phone = connect().await;
+            assert_eq!(
+                call(&mut phone, "terminal:open", json!([name, 80, 24, "other"])).await["error"],
+                "Unknown terminal session"
+            );
+            let inventory = call(&mut phone, "inventory", json!([])).await;
+            let sessions = inventory["result"]["sessions"].as_array().unwrap();
+            assert_eq!(sessions.len(), 1);
+            let session = &sessions[0];
+            assert_eq!(session["id"], name);
+            assert_eq!(session["hostId"], "fixture");
+            assert_eq!(session["kind"], "external-tmux");
+            assert_eq!(session["canAttach"], true);
+            assert_eq!(session["canStop"], false);
+            let handle = call(
+                &mut phone,
+                "terminal:open",
+                json!([session["id"], 80, 24, session["hostId"]]),
+            )
+            .await["result"]
+                .clone();
+            let mut other = connect().await;
+            assert_eq!(
+                call(&mut other, "terminal:ready", json!([handle])).await["error"],
+                "Terminal view not found"
+            );
+            assert_eq!(
+                call(&mut other, "terminal:history", json!([handle])).await["error"],
+                "Terminal view not found"
+            );
+            assert_eq!(
+                call(&mut phone, "terminal:history", json!([handle])).await["result"],
+                json!({"text":expected_history,"truncated":false})
+            );
+            let frame = call(&mut phone, "terminal:ready", json!([handle])).await["result"].clone();
+            let mut sequence = frame["sequence"].as_u64().unwrap();
+            assert!(frame["text"].as_str().unwrap().contains("RUST_PTY_READY"));
+            assert_eq!(frame["state"]["cols"], 90);
+            assert_eq!(frame["state"]["canControl"], false);
+            // Before a take nothing may write; the desktop holds the mirror.
+            assert_eq!(
+                call(&mut phone, "terminal:write", json!([handle, "size\r"])).await["error"],
+                "Terminal control is unavailable in the read-only preview"
+            );
+            assert_eq!(
+                call(&mut phone, "terminal:state", json!([handle])).await["result"]["controller"]["name"],
+                "This desktop"
+            );
+            // After an explicit take this socket is the controller.
+            let taken = call(&mut phone, "terminal:take", json!([handle])).await["result"].clone();
+            assert_eq!(taken["canControl"], true);
+            assert_eq!(taken["controller"]["name"], "This phone");
+            // The controlling socket's keystrokes reach the desktop's channel and
+            // are queued for the PTY writer; nobody else can enqueue anything.
+            assert!(call(&mut phone, "terminal:write", json!([handle, "typed\r"]))
+                .await
+                .get("error")
+                .is_none());
+            assert!(call(&mut phone, "terminal:resize", json!([handle, 120, 40]))
+                .await
+                .get("error")
+                .is_none());
+            match commands.try_recv().unwrap() {
+                crate::terminal_stream::Input::Write(bytes) => {
+                    assert_eq!(bytes, b"typed\r")
+                }
+                _ => panic!("expected a write"),
+            }
+            match commands.try_recv().unwrap() {
+                crate::terminal_stream::Input::Resize(cols, rows) => assert_eq!((cols, rows), (120, 40)),
+                _ => panic!("expected a resize"),
+            }
+            assert!(commands.try_recv().is_err());
+            // Oversized batches and non-positive sizes are refused before the PTY.
+            let big = "a".repeat(16 * 1024 + 1);
+            assert_eq!(
+                call(&mut phone, "terminal:write", json!([handle, big])).await["error"],
+                "Terminal input is too large"
+            );
+            assert_eq!(
+                call(&mut phone, "terminal:resize", json!([handle, 0, 40])).await["error"],
+                "Invalid request"
+            );
+            // Releasing hands control back: the phone keeps its view but cannot
+            // type, and only the controller may release.
+            let before_release = handle.clone();
+            let released = call(&mut phone, "terminal:release", json!([handle])).await["result"].clone();
+            assert_eq!(released["canControl"], false);
+            assert_eq!(released["controller"]["name"], "This desktop");
+            assert_eq!(
+                call(&mut phone, "terminal:write", json!([handle, "x"])).await["error"],
+                "Terminal control is unavailable in the read-only preview"
+            );
+            assert_eq!(
+                call(&mut phone, "terminal:release", json!([handle])).await["error"],
+                "Take control of this session first"
+            );
+            // The display is still subscribed after the release.
+            call(&mut phone, "terminal:ready", json!([before_release]))
+                .await
+                .get("result")
+                .expect("the view must survive a release");
+            terminal.write(b"size\r").unwrap();
+            let mut data = String::new();
+            while !data.contains("31 90") {
+                let event = message(&mut phone).await;
+                if event["event"] != "terminal:data" {
+                    continue;
+                }
+                sequence += 1;
+                assert_eq!(event["value"]["sequence"], sequence);
+                assert_eq!(event["value"]["id"], handle);
+                data.push_str(event["value"]["data"].as_str().unwrap());
+            }
+            assert_eq!(
+                call(&mut phone, "terminal:close", json!([handle])).await,
+                json!({"id":"req"})
+            );
+            let handle = call(
+                &mut phone,
+                "terminal:open",
+                json!([name, 80, 24, "fixture"]),
+            )
+            .await["result"]
+                .clone();
+            let ready = call(&mut phone, "terminal:ready", json!([handle])).await;
+            let mut sequence = ready["result"]["sequence"].as_u64().unwrap();
+            detach();
+            loop {
+                let event = message(&mut phone).await;
+                assert_eq!(event["value"]["id"], handle);
+                if event["event"] == "terminal:state" {
+                    assert_eq!(event["value"]["connection"], "exited");
+                    assert_eq!(event["value"]["exitCode"], 0);
+                    break;
+                }
+                sequence += 1;
+                assert_eq!(event["event"], "terminal:data");
+                assert_eq!(event["value"]["sequence"], sequence);
+            }
+            assert_eq!(
+                message(&mut phone).await,
+                json!({"event":"terminal:exit","value":{"id":handle,"code":0}})
+            );
+            let push = message(&mut phone).await;
+            assert_eq!(push, message(&mut other).await);
+            assert_eq!(push["event"], "inventory:updated");
+            assert_eq!(push["value"]["sessions"][0]["stale"], true);
+            assert_eq!(push["value"]["sessions"][0]["canAttach"], false);
+            assert_eq!(push["value"]["hosts"][0]["connected"], false);
+            assert_eq!(
+                call(&mut phone, "terminal:state", json!([handle])).await["result"]["connection"],
+                "exited"
+            );
+            assert_eq!(
+                call(&mut phone, "terminal:close", json!([handle])).await,
+                json!({"id":"req"})
+            );
+            let inventory = call(&mut phone, "inventory", json!([])).await;
+            assert_eq!(inventory["result"]["sessions"][0]["canAttach"], false);
+            gateway.abort();
+        })
+        .await
+        .expect("phone observer timed out");
+    });
+}

@@ -38,6 +38,8 @@ pub struct ObservedTerminal {
     /// The desktop's PTY input channel. `None` means the phone may observe but
     /// cannot type, so writes are refused instead of silently dropped.
     pub input: Option<tokio::sync::mpsc::UnboundedSender<Input>>,
+    /// True when this preview created the session, so the phone may stop it.
+    pub managed: bool,
 }
 
 pub(super) fn inventory(
@@ -56,6 +58,9 @@ pub(super) fn inventory(
         let closed = exit_code.is_some();
         let _ = ready;
         let state = if closed { "exited" } else { "live" };
+        // Only a session this preview created is one it may stop; an externally
+        // started `hq-` session is still not ours to end.
+        let managed = source.managed;
         hosts.push(json!({"id": source.host_id, "name": "Preview terminal", "target": "", "connected": !closed}));
         let key = format!("{}/{}", source.host_id, source.name);
         sessions.push(json!({
@@ -63,7 +68,7 @@ pub(super) fn inventory(
             "id": source.name, "hostId": source.host_id, "hostName": "Preview terminal",
             "provider": "terminal", "transport": "terminal", "title": source.name, "cwd": "", "updatedAt": null,
             "kind": "external-tmux", "state": state, "canAttach": !closed, "stale": closed,
-            "managed": false, "canStop": false, "canInterrupt": false, "canResume": false,
+            "managed": managed, "canStop": managed, "canInterrupt": false, "canResume": false,
         }));
         // The phone's Attention tab reads this list. Exit evidence is confirmed;
         // prompt-looking output is inferred and says to verify in the terminal.
