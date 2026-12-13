@@ -471,7 +471,7 @@ if [[ ${AGENTC2_PREVIEW_CHECK_CHAT:-0} == 1 ]]; then
       # The label sits inside the button; OCR may count its words separately,
       # so stop at the first `rename` match instead of the last.
       read -r click_x click_y < <(tesseract "$evidence/chat-rename-typed.png" stdout --psm 6 tsv 2>/dev/null |
-        awk '$1 == 5 && $12 == "rename" && $9 > 20 && !found++ { y=int($8 + $10 / 2) } END { if (y) print int($7 + $9 / 2), y }')
+        awk '$1 == 5 && $12 == "Check" && $8 > 740 && !found++ { y=int($8 + $10 / 2) } END { if (y) print 78, y }')
       xdotool mousemove --window "$window" "$click_x" "$click_y" click 1
       # The answer wraps in the narrow sidebar, so check it one word at a time.
       wait_rendered 'Worker would store' "$evidence/chat-rename-accepted.png"
