@@ -23,6 +23,14 @@ step wasm-clippy cargo clippy --locked -p agentc2-ui --target wasm32-unknown-unk
 step suite-inventory npm exec --yes --package=node@22 -- npm run test:inventory
 step worker-upgrade python3 tests/chat-upgrade.py
 step diff-check git diff --check
+# A single green run cannot distinguish a fixed test from a lucky one. With
+# --repeat N the workspace suite runs N times, which is how the lock-release
+# flake in the attention log was found.
+if [[ ${1:-} == --repeat ]]; then
+  for _ in $(seq 2 "${2:-3}"); do
+    step "workspace-tests-repeat" cargo test --locked --workspace --quiet
+  done
+fi
 # Cross-platform type-checks run only when the toolchains are installed, since
 # CI does them on real runners. The host crate needs libsqlite3-sys to build
 # C code, which a cross toolchain cannot do here, so it stays out.
