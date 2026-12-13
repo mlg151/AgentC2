@@ -73,7 +73,7 @@ Not yet ported, in rough order of size:
 | `AGENTC2_PREVIEW_CHECK_CHAT=1` | saved v1 transcripts and pruning | chat snapshot |
 | `AGENTC2_PREVIEW_CHECK_PHONE_PAIR=1` | pairing, control typing, observation, and logout | companion |
 
-The create and chat-rename checks are not in the table because their synthetic clicks do not reach the control: create's form opens and accepts typed text (verified by screenshot) but no synthetic Return or click triggers its submit, and the chat rename button's label sits inside a hit area that the transcribed coordinates miss. Both are recorded as gaps above.
+The create and chat-rename checks are not in the table. Both are a synthetic-event limitation in this harness, and both were confirmed the same way: by screenshot, the control opens, the field receives and displays the typed text, and the button's hit area is measured to contain the click point — yet neither the form submit nor the rename answer ever appears, and no error is logged. Four different UI-side fixes (reactive prop, uncontrolled input, explicit Enter, Start button) left the packaged result unchanged, so the fault is between the synthetic X input and the webview's event dispatch rather than in either control. Closing them needs a driver that dispatches real DOM events into the page.
 
 ## Inspect a v1 chat journal offline
 
