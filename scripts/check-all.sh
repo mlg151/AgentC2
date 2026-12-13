@@ -28,6 +28,15 @@ step deployed-core node scripts/run-tests.cjs core
 step deployed-linux-python node scripts/run-tests.cjs linux-python
 step deployed-linux-web node scripts/run-tests.cjs linux-web
 
+# `linux-chat` needs a display: its bridge suite asserts "Run under Xvfb" rather
+# than failing for a real reason when one is missing. It also runs for tens of
+# minutes, so it is opt-in here and always run under xvfb-run in CI.
+if [[ ${AGENTC2_COMBINED_WITH_CHAT:-0} == 1 ]]; then
+  step deployed-linux-chat xvfb-run -a node scripts/run-tests.cjs linux-chat
+else
+  echo "skip deployed-linux-chat (set AGENTC2_COMBINED_WITH_CHAT=1 to include it)"
+fi
+
 # The port. Both scripts already exit non-zero on any failing step.
 step rust-port ./scripts/check-rust-port.sh
 
