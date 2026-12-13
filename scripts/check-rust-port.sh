@@ -31,13 +31,16 @@ if [[ ${1:-} == --repeat ]]; then
     step "workspace-tests-repeat" cargo test --locked --workspace --quiet
   done
 fi
-# Cross-platform type-checks run only when the toolchains are installed, since
-# CI does them on real runners. The host crate needs libsqlite3-sys to build
-# C code, which a cross toolchain cannot do here, so it stays out.
+# Cross-platform type-checks run only when the toolchains are installed, since CI
+# does them on real runners. The host crate builds SQLite from C by default, which
+# a cross toolchain cannot do here; `LIBSQLITE3_SYS_USE_PKG_CONFIG=1` skips that
+# build so the crate's Rust still type-checks for the target.
 if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu; then
   step windows-check cargo check --locked -p agentc2-core -p agentc2-ui --target x86_64-pc-windows-gnu --quiet
+  step windows-host-check env LIBSQLITE3_SYS_USE_PKG_CONFIG=1 cargo check --locked -p agentc2-host --target x86_64-pc-windows-gnu --quiet
 fi
 if rustup target list --installed 2>/dev/null | grep -qx aarch64-apple-darwin; then
   step macos-check cargo check --locked -p agentc2-core -p agentc2-ui --target aarch64-apple-darwin --quiet
+  step macos-host-check env LIBSQLITE3_SYS_USE_PKG_CONFIG=1 cargo check --locked -p agentc2-host --target aarch64-apple-darwin --quiet
 fi
 exit $fail
