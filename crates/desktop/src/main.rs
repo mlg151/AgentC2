@@ -1007,6 +1007,8 @@ mod tests {
         );
         // Lifecycle commands refuse without an attachment and never touch a
         // session the preview did not attach.
+        // A create must report a managed name the caller can select, and a
+        // relative directory must be refused before any session is started.
         let mut create = request("terminal_create", local);
         create.body = InvokeBody::Json(json!({"cwd": "relative/path"}));
         assert_eq!(
