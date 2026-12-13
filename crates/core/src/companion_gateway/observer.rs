@@ -165,6 +165,16 @@ impl View {
         expires_at: u64,
         client_id: &str,
     ) -> bool {
+        if request.method == "create" {
+            // Creating a provider session needs a launch preset from settings and
+            // the provider's own command on the host; this preview has neither.
+            return send_json_error(
+                socket,
+                Some(&request.id),
+                "Creating sessions needs launch presets and the provider CLI on the host. Create it from the desktop, then attach here.",
+            )
+            .await;
+        }
         // The first argument is the opaque handle from `terminal:open`, never the
         // session name; passing a name yields "Terminal view not found".
         let handle_arg = request.args.first().and_then(Value::as_str);
@@ -723,7 +733,7 @@ fn decode(pending: &mut Vec<u8>, bytes: &[u8]) -> String {
 /// two are read together; the gateway's `TERMINAL_METHODS` is checked against it.
 /// Only the cross-side test reads it, so it exists for that check alone.
 #[cfg(test)]
-pub(super) const HANDLED: [&str; 13] = [
+pub(super) const HANDLED: [&str; 14] = [
     "terminal:open",
     "terminal:ready",
     "terminal:state",
@@ -737,6 +747,7 @@ pub(super) const HANDLED: [&str; 13] = [
     "interrupt",
     "session:rename",
     "session:pin",
+    "create",
 ];
 
 #[cfg(test)]

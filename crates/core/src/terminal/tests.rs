@@ -736,6 +736,13 @@ fn check_phone_observer(
             // in both fields once the preview has created it.
             assert_eq!(session["managed"], true);
             assert_eq!(session["kind"], "managed");
+            // Creating a provider session needs presets and the provider CLI on
+            // the host, so the phone is told that rather than "unknown operation".
+            assert_eq!(
+                call(&mut phone, "create", json!([{"provider": "codex", "cwd": "/tmp", "title": "x"}]))
+                    .await["error"],
+                "Creating sessions needs launch presets and the provider CLI on the host. Create it from the desktop, then attach here."
+            );
             // Pinning is a workspace.json write the preview does not perform, so
             // it names that instead of an unknown operation.
             let pinned = call(&mut phone, "session:pin", json!([handle, true])).await;
