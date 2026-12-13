@@ -75,13 +75,16 @@ pub(super) fn inventory(
         // Only a session this preview created is one it may stop; an externally
         // started `hq-` session is still not ours to end.
         let managed = source.managed;
+        let kind = if managed { "managed" } else { "external-tmux" };
         hosts.push(json!({"id": source.host_id, "name": "Preview terminal", "target": "", "connected": !closed}));
         let key = format!("{}/{}", source.host_id, source.name);
         sessions.push(json!({
             "key": key,
             "id": source.name, "hostId": source.host_id, "hostName": "Preview terminal",
             "provider": "terminal", "transport": "terminal", "title": source.name, "cwd": "", "updatedAt": null,
-            "kind": "external-tmux", "state": state, "canAttach": !closed, "stale": closed,
+            // The PWA treats a row as managed when either flag says so, and its
+            // attention inbox only shows managed sessions.
+            "kind": kind, "state": state, "canAttach": !closed, "stale": closed,
             "managed": managed, "canStop": managed, "canInterrupt": false, "canResume": false,
         }));
         // The phone's Attention tab reads this list. Exit evidence is confirmed;

@@ -605,7 +605,9 @@ fn check_phone_observer(
             let session = &sessions[0];
             assert_eq!(session["id"], name);
             assert_eq!(session["hostId"], "fixture");
-            assert_eq!(session["kind"], "external-tmux");
+            // The preview created this fixture, so the row is managed in both
+            // fields; the PWA's attention inbox only lists managed sessions.
+            assert_eq!(session["kind"], "managed");
             assert_eq!(session["canAttach"], true);
             // Every field the phone's `Session` type requires must be present, or
             // its terminal view refuses to render the row.
@@ -729,6 +731,11 @@ fn check_phone_observer(
                 .await
                 .get("result")
                 .is_some());
+            // `isManaged` in the PWA is `managed === true || kind === 'managed'`;
+            // the attention inbox only lists such sessions, so the row must say so
+            // in both fields once the preview has created it.
+            assert_eq!(session["managed"], true);
+            assert_eq!(session["kind"], "managed");
             // Pinning is a workspace.json write the preview does not perform, so
             // it names that instead of an unknown operation.
             let pinned = call(&mut phone, "session:pin", json!([handle, true])).await;
