@@ -204,7 +204,7 @@ jobs:
           npm run build:rust-preview
           # The deb the packaged checks extract. Debug profile keeps the build
           # short; the preview is never shipped from here.
-          (cd crates/desktop && npx --yes --package=@tauri-apps/cli@2.12.3 tauri build --debug --features preview --bundles deb -- --locked)
+          (cd crates/desktop && npx tauri build --debug --features preview --bundles deb -- --locked)
           cargo clippy --locked -p agentc2-ui --target wasm32-unknown-unknown -- -D warnings
           # `rust-workspace.cjs` below runs the workspace and desktop IPC tests;
           # `rust-platforms` clippy excludes the desktop shell, which needs a
