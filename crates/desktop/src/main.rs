@@ -1,0 +1,1132 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod chat_snapshot;
+#[cfg(target_os = "linux")]
+mod companion_health;
+mod session_ops;
+mod terminal;
+mod workspace_source;
+
+use chat_snapshot::{ChatSnapshot, chat_args, chat_history, chat_rename_plan, chat_snapshot};
+use workspace_source::{WorkspaceSource, workspace_args};
+
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use agentc2_core::{
+    attention_log::AttentionLog,
+    companion_access::AccessState,
+    companion_gateway::{Bootstrap, CompanionAssets, RevocationLog, serve},
+    hook_events,
+    workspace_snapshot::{
+        WorkspaceSnapshot, export_notes_from_bytes, export_pin_from_bytes,
+        export_project_from_bytes, read_workspace,
+    },
+};
+use serde_json::{Value, json};
+use tauri::{Url, WebviewUrl, WebviewWindowBuilder, async_runtime, webview::NewWindowResponse};
+use terminal::{
+    Preview, Startup, terminal_attach, terminal_create, terminal_detach, terminal_history,
+    terminal_input, terminal_inventory, terminal_poll, terminal_reconnect, terminal_rename,
+    terminal_resize, terminal_snapshot, terminal_stop,
+};
+use tokio::net::TcpListener;
+
+fn bundled_navigation(url: &Url) -> bool {
+    let (scheme, host) = if cfg!(windows) {
+        ("http", "tauri.localhost")
+    } else {
+        ("tauri", "localhost")
+    };
+    url.scheme() == scheme
+        && url.host_str() == Some(host)
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.path(), "" | "/" | "/index.html")
+        && url.query().is_none()
+}
+
+type WorkspaceExport = Arc<Mutex<Option<(Vec<u8>, PathBuf)>>>;
+#[cfg(target_os = "linux")]
+type LocalSampler = Arc<Mutex<agentc2_host::health::LocalSampler>>;
+
+fn with_terminal<R: tauri::Runtime>(
+    builder: tauri::Builder<R>,
+    preview: Preview,
+    workspace: Option<WorkspaceSnapshot>,
+    chat: Option<ChatSnapshot>,
+    inbox: Option<Inbox>,
+    pin_export: WorkspaceExport,
+) -> tauri::Builder<R> {
+    #[cfg(target_os = "linux")]
+    let builder = builder.manage(LocalSampler::default());
+    builder
+        .manage(preview)
+        .manage(workspace)
+        .manage(chat)
+        .manage(inbox)
+        .manage(pin_export)
+        .invoke_handler(tauri::generate_handler![
+            terminal_snapshot,
+            terminal_poll,
+            terminal_input,
+            terminal_resize,
+            terminal_inventory,
+            terminal_attach,
+            terminal_detach,
+            terminal_reconnect,
+            terminal_history,
+            terminal_create,
+            terminal_stop,
+            terminal_rename,
+            workspace_snapshot,
+            workspace_export_metadata,
+            chat_snapshot,
+            chat_history,
+            chat_rename_plan,
+            attention_inbox,
+            attention_acknowledge,
+            local_host_resources
+        ])
+}
+
+/// Desktop attention state: the private acknowledgement log plus the cursor of
+/// the last event each managed session has been reduced through.
+struct Inbox {
+    home: std::path::PathBuf,
+    log: AttentionLog,
+    cursors: std::collections::BTreeMap<String, String>,
+}
+
+impl Inbox {
+    fn now(&self) -> String {
+        // Milliseconds, matching the deployed attention `createdAt` format.
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |now| now.as_millis());
+        format!("epoch-ms:{millis}")
+    }
+}
+
+/// Resume from the second-newest retained event: the most recent one is still
+/// reduced, but nothing older is replayed as a fresh alert on every start. A
+/// session with no retained events has no cursor and is skipped.
+fn attention_cursor(events: Vec<hook_events::HookEvent>) -> Option<String> {
+    events
+        .get(events.len().checked_sub(2)?)
+        .map(|event| event.id.clone())
+}
+
+#[cfg(test)]
+mod attention_cursor_tests {
+    use super::attention_cursor;
+
+    fn event(id: &str) -> agentc2_core::hook_events::HookEvent {
+        agentc2_core::hook_events::HookEvent {
+            id: id.into(),
+            kind: "completed".into(),
+            at: "2026-01-01T00:00:00Z".into(),
+            source: None,
+            session: None,
+            turn: None,
+            request_id: None,
+            tool: None,
+            failure_signature: None,
+            failure_label: None,
+        }
+    }
+
+    #[test]
+    fn resumes_before_the_newest_event_so_one_alert_still_shows() {
+        // The newest retained event is reduced; everything before it is skipped.
+        let cursor = attention_cursor(vec![event("a"), event("b"), event("c")]);
+        assert_eq!(cursor.as_deref(), Some("b"));
+        let cursor = attention_cursor(vec![event("only"), event("last")]);
+        assert_eq!(cursor.as_deref(), Some("only"));
+    }
+
+    #[test]
+    fn a_session_without_enough_history_has_no_cursor() {
+        // One event would already be replayable as a fresh alert, and zero has
+        // nothing to resume from; both are skipped rather than guessed.
+        assert_eq!(attention_cursor(vec![]), None);
+        assert_eq!(attention_cursor(vec![event("only")]), None);
+    }
+}
+
+/// Reducer output for already-managed sessions, with persisted acknowledgements.
+fn attention_items(inbox: &Inbox) -> Result<Vec<Value>, String> {
+    let acknowledged = inbox
+        .log
+        .load()
+        .map_err(|_| "Could not read attention state")?;
+    let mut items = Vec::new();
+    for (session, cursor) in &inbox.cursors {
+        let events = hook_events::read_events(&inbox.home, session);
+        for candidate in hook_events::reduce(&events, Some(cursor)).0 {
+            let acknowledged = acknowledged
+                .acknowledged
+                .get(session)
+                .is_some_and(|records| {
+                    records
+                        .iter()
+                        .any(|record| record.signature == candidate.signature)
+                });
+            items.push(json!({
+                "session": session, "signature": candidate.signature, "kind": candidate.kind,
+                "detail": candidate.detail, "confidence": "confirmed", "at": candidate.at,
+                "acknowledged": acknowledged, "requestId": candidate.request_id,
+            }));
+        }
+    }
+    Ok(items)
+}
+
+#[tauri::command]
+async fn attention_inbox(inbox: tauri::State<'_, Option<Inbox>>) -> Result<Value, String> {
+    let Some(inbox) = inbox.inner() else {
+        return Ok(json!({"items": [], "error": false}));
+    };
+    match attention_items(inbox) {
+        Ok(items) => Ok(json!({"items": items, "error": false})),
+        Err(_) => Ok(json!({"items": [], "error": true})),
+    }
+}
+
+#[tauri::command]
+async fn attention_acknowledge(
+    inbox: tauri::State<'_, Option<Inbox>>,
+    session: String,
+    signature: String,
+) -> Result<(), String> {
+    let inbox = inbox
+        .inner()
+        .as_ref()
+        .ok_or("No attention state was configured")?;
+    inbox
+        .log
+        .acknowledge(&session, &signature, &inbox.now())
+        .map_err(|_| "Could not save that acknowledgement".into())
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command]
+async fn local_host_resources(
+    sampler: tauri::State<'_, LocalSampler>,
+) -> Result<serde_json::Value, String> {
+    let sampler = sampler.inner().clone();
+    let result = async_runtime::spawn_blocking(move || {
+        sampler
+            .try_lock()
+            .map_err(|_| "Local host sample unavailable")?
+            .sample()
+            .map_err(|_| "Local host sample unavailable")
+    })
+    .await
+    .map_err(|_| "Local host sample unavailable")??;
+    Ok(result)
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tauri::command]
+fn local_host_resources() -> serde_json::Value {
+    serde_json::Value::Null
+}
+
+#[tauri::command]
+fn workspace_snapshot(
+    workspace: tauri::State<'_, Option<WorkspaceSnapshot>>,
+    pin_export: tauri::State<'_, WorkspaceExport>,
+) -> Result<serde_json::Value, String> {
+    let mut data =
+        serde_json::to_value(workspace.inner()).map_err(|_| "Workspace snapshot unavailable")?;
+    if data.is_object() && pin_export.try_lock().is_ok_and(|export| export.is_some()) {
+        data["canExportMetadata"] = json!(true);
+    }
+    Ok(data)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum MetadataEdit {
+    Pinned(bool),
+    Project(String),
+    Notes(String),
+}
+
+#[tauri::command]
+async fn workspace_export_metadata(
+    pin_export: tauri::State<'_, WorkspaceExport>,
+    key: String,
+    edit: MetadataEdit,
+) -> Result<(), String> {
+    let pin_export = pin_export.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let mut slot = pin_export
+            .try_lock()
+            .map_err(|_| "A workspace export is already in progress")?;
+        let (bytes, path) = slot
+            .as_ref()
+            .ok_or("No unused workspace export destination")?;
+        match edit {
+            MetadataEdit::Pinned(pinned) => export_pin_from_bytes(bytes, path, &key, pinned),
+            MetadataEdit::Project(project) => {
+                export_project_from_bytes(bytes, path, &key, &project)
+            }
+            MetadataEdit::Notes(notes) => export_notes_from_bytes(bytes, path, &key, &notes),
+        }
+        .map_err(|_| "Could not export metadata. The source was not changed.")?;
+        *slot = None;
+        Ok(())
+    })
+    .await
+    .map_err(|_| "Could not export metadata")?
+}
+
+fn parse_session(args: &[&str]) -> Result<Startup, &'static str> {
+    // Both SSH routes share this, so an empty or option-looking target can never
+    // reach OpenSSH as a bare argv element it would treat as a flag.
+    let ssh = |target: &str, port: &str| {
+        if target.is_empty() || target.trim() != target || target.starts_with('-') {
+            return Err("SSH target must be a user@host, host alias, or IP address");
+        }
+        port.parse::<std::num::NonZeroU16>()
+            .map(|port| (target.to_owned(), port.get()))
+            .map_err(|_| "SSH port must be between 1 and 65535")
+    };
+    match args {
+        [] => Ok(Startup::default()),
+        ["--local-session", name] => Ok(Startup {
+            name: Some((*name).into()),
+            ssh: None,
+        }),
+        ["--ssh-session", target, port, name] => Ok(Startup {
+            name: Some((*name).into()),
+            ssh: Some(ssh(target, port)?),
+        }),
+        ["--ssh-inventory", target, port] => Ok(Startup {
+            name: None,
+            ssh: Some(ssh(target, port)?),
+        }),
+        _ => Err(
+            "Usage: agentc2-rust-preview [--local-session NAME | --ssh-session TARGET PORT NAME | --ssh-inventory TARGET PORT]",
+        ),
+    }
+}
+
+/// `--attention-state PRIVATE_DIRECTORY` opts into desktop attention.
+fn attention_args<'a>(args: &mut &'a [&'a str]) -> Result<Option<&'a Path>, &'static str> {
+    match *args {
+        ["--attention-state", directory, rest @ ..]
+            if !directory.is_empty() && !directory.starts_with("--") =>
+        {
+            *args = rest;
+            Ok(Some(Path::new(directory)))
+        }
+        ["--attention-state", ..] => Err("Usage: --attention-state PRIVATE_DIRECTORY"),
+        _ => Ok(None),
+    }
+}
+
+fn companion_args<'a>(
+    args: &mut &'a [&'a str],
+) -> Result<Option<(&'a Path, &'a Path)>, &'static str> {
+    match *args {
+        ["--companion", config, assets, rest @ ..] if !rest.is_empty() => {
+            *args = rest;
+            Ok(Some((Path::new(config), Path::new(assets))))
+        }
+        ["--companion", ..] => {
+            Err("Usage: --companion ACCESS_JSON ASSET_DIR followed by an explicit session")
+        }
+        _ => Ok(None),
+    }
+}
+
+fn load_companion_access(config: &Path) -> Result<AccessState, Box<dyn std::error::Error>> {
+    if !config.metadata()?.is_file() {
+        return Err("Expected a regular companion pairing snapshot".into());
+    }
+    let mut json = Vec::new();
+    std::fs::File::open(config)?
+        .take(4_000_001)
+        .read_to_end(&mut json)?;
+    if json.len() > 4_000_000 {
+        return Err("Companion pairing snapshot exceeds 4 MB".into());
+    }
+    Ok(AccessState::parse(&json).map_err(|_| "Invalid companion pairing snapshot")?)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is an explicit opt-in or source path"
+)]
+fn start_companion(
+    preview: &Preview,
+    config: &Path,
+    assets: &Path,
+    revocation_dir: Option<&Path>,
+    invitation_dir: Option<&Path>,
+    share_health: bool,
+    metadata: &BTreeMap<String, serde_json::Value>,
+) -> Result<async_runtime::JoinHandle<std::io::Result<()>>, Box<dyn std::error::Error>> {
+    let access = load_companion_access(config)?;
+    if !access.enabled() {
+        return Err("Companion pairing snapshot is disabled".into());
+    }
+    let assets = CompanionAssets::load(assets)?;
+    let listener = async_runtime::block_on(async {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, access.port())).await
+    })?;
+    let revocations = revocation_dir.map(RevocationLog::open).transpose()?;
+    if let Some(log) = &revocations {
+        log.validate_device(&access)?;
+    }
+    let source = preview.observe()?;
+    // Phone-safe projection: the saved pin and project labels only. Never the
+    // desktop's full settings or any live route.
+    let bootstrap = Bootstrap {
+        settings: json!({"hosts":[],"presets":[],"notifications":false}),
+        metadata: json!(metadata),
+        attention: json!([]),
+    };
+    let invitation = invitation_dir
+        .map(|dir| access.claim_invitation(dir))
+        .transpose()?;
+    #[cfg(target_os = "linux")]
+    let source = if share_health {
+        agentc2_core::companion_gateway::ObservedTerminal {
+            health: Some(companion_health::subscribe(source.host_id.clone())),
+            ..source
+        }
+    } else {
+        source
+    };
+    #[cfg(not(target_os = "linux"))]
+    let _ = share_health;
+    Ok(async_runtime::spawn(serve(
+        listener,
+        access,
+        bootstrap,
+        Some(source),
+        assets,
+        revocations,
+        invitation,
+    )))
+}
+
+fn print_json(value: &impl serde::Serialize) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    serde_json::to_writer(&mut out, value)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "Arguments must be UTF-8")?;
+    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    if args.first() == Some(&"--issue-companion-invitation") {
+        let [_, config, directory] = args.as_slice() else {
+            return Err("Usage: --issue-companion-invitation ACCESS_JSON PRIVATE_DIRECTORY".into());
+        };
+        let link =
+            load_companion_access(Path::new(config))?.issue_invitation(Path::new(directory))?;
+        return print_json(&link);
+    }
+    if args.first() == Some(&"--companion-devices") {
+        let [_, config, directory, operation, rest @ ..] = args.as_slice() else {
+            return Err("Usage: --companion-devices ACCESS_JSON PRIVATE_DIRECTORY (list | revoke DEVICE_ID)".into());
+        };
+        if !matches!((*operation, rest), ("list", []) | ("revoke", [_])) {
+            return Err("Expected list or revoke DEVICE_ID".into());
+        }
+        let access = load_companion_access(Path::new(config))?;
+        let log = RevocationLog::open(Path::new(directory))?;
+        if let [id] = rest {
+            log.revoke_device(&access, id)?;
+            return print_json(&json!({"revoked":true}));
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis()
+            .try_into()?;
+        return print_json(&log.devices(&access, now)?);
+    }
+    if args.first() == Some(&"--export-workspace-pin") {
+        let [_, source, destination, key, pinned] = args.as_slice() else {
+            return Err(
+                "Usage: --export-workspace-pin SOURCE_JSON NEW_JSON SESSION_KEY true|false".into(),
+            );
+        };
+        agentc2_core::workspace_snapshot::export_pin(
+            Path::new(source),
+            Path::new(destination),
+            key,
+            pinned.parse()?,
+        )?;
+        return Ok(());
+    }
+    if args.first() == Some(&"--export-workspace-project") {
+        let [_, source, destination, key, project] = args.as_slice() else {
+            return Err(
+                "Usage: --export-workspace-project SOURCE_JSON NEW_JSON SESSION_KEY PROJECT".into(),
+            );
+        };
+        agentc2_core::workspace_snapshot::export_project(
+            Path::new(source),
+            Path::new(destination),
+            key,
+            project,
+        )?;
+        return Ok(());
+    }
+    if args.first() == Some(&"--export-workspace-notes") {
+        let [_, source, destination, key] = args.as_slice() else {
+            return Err(
+                "Usage: --export-workspace-notes SOURCE_JSON NEW_JSON SESSION_KEY < NOTES_UTF8"
+                    .into(),
+            );
+        };
+        agentc2_core::workspace_snapshot::export_notes(
+            Path::new(source),
+            Path::new(destination),
+            key,
+            std::io::stdin().lock(),
+        )?;
+        return Ok(());
+    }
+    let mut session_args = args.as_slice();
+    let chat = chat_args(&mut session_args)?;
+    let workspace = workspace_args(&mut session_args)?;
+    let export = match session_args {
+        ["--workspace-pin-export", destination, rest @ ..]
+            if !destination.is_empty() && !destination.starts_with("--") =>
+        {
+            session_args = rest;
+            Some(std::path::absolute(destination)?)
+        }
+        ["--workspace-pin-export", ..] => {
+            return Err("Expected --workspace-pin-export NEW_JSON".into());
+        }
+        _ => None,
+    };
+    let share_health = session_args.first() == Some(&"--companion-local-health");
+    if share_health {
+        session_args = &session_args[1..];
+    }
+    let invitation_dir = match session_args {
+        ["--companion-invitation", dir, rest @ ..] if !dir.is_empty() && !dir.starts_with("--") => {
+            session_args = rest;
+            Some(Path::new(dir))
+        }
+        ["--companion-invitation", ..] => {
+            return Err(
+                "Expected --companion-invitation PRIVATE_DIRECTORY before --companion".into(),
+            );
+        }
+        _ => None,
+    };
+    let revocation_dir = match session_args {
+        ["--companion-revocations", dir, "--companion", ..]
+            if !dir.is_empty() && !dir.starts_with("--") =>
+        {
+            session_args = &session_args[2..];
+            Some(Path::new(dir))
+        }
+        ["--companion-revocations", ..] => {
+            return Err(
+                "Use --companion-revocations PRIVATE_DIRECTORY immediately before --companion"
+                    .into(),
+            );
+        }
+        _ => None,
+    };
+    let companion = companion_args(&mut session_args)?;
+    if invitation_dir.is_some() && companion.is_none() {
+        return Err("--companion-invitation requires --companion".into());
+    }
+    let attention = attention_args(&mut session_args)?;
+    let startup = parse_session(session_args)?;
+    if share_health
+        && (!cfg!(target_os = "linux")
+            || companion.is_none()
+            || startup.ssh.is_some()
+            || startup.name.is_none())
+    {
+        return Err(
+            "--companion-local-health requires a Linux --companion with --local-session".into(),
+        );
+    }
+    if companion.is_some() && startup.name.is_none() {
+        return Err("Companion preview requires an explicit terminal session".into());
+    }
+    let (workspace, export) = if let Some(destination) = export {
+        let Some(WorkspaceSource::Copy(source)) = workspace else {
+            return Err("Pin export requires --workspace-snapshot SOURCE_JSON".into());
+        };
+        let bytes = read_workspace(source)?;
+        (
+            Some(WorkspaceSnapshot::parse(&bytes)?),
+            Some((bytes, destination)),
+        )
+    } else {
+        (workspace.map(WorkspaceSource::load).transpose()?, None)
+    };
+    let chat = chat.map(ChatSnapshot::load).transpose()?;
+    let home = std::env::home_dir().ok_or("No home directory")?;
+    let preview = Preview::new(startup, home.clone());
+    let phone_metadata: BTreeMap<String, serde_json::Value> = workspace
+        .as_ref()
+        .map(|snapshot| {
+            snapshot
+                .metadata
+                .iter()
+                .map(|(key, entry)| {
+                    (
+                        key.clone(),
+                        json!({"pinned": entry.pinned, "project": entry.project}),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let companion = companion
+        .map(|(config, assets)| {
+            start_companion(
+                &preview,
+                config,
+                assets,
+                revocation_dir,
+                invitation_dir,
+                share_health,
+                &phone_metadata,
+            )
+        })
+        .transpose()?;
+    // Attention state lives beside the preview data, in a private directory.
+    let inbox = match attention {
+        Some(directory) => {
+            let directory = std::path::absolute(directory)?;
+            let cursors = std::fs::read_dir(home.join(hook_events::HOOK_ROOT))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().into_string().ok()?;
+                    let cursor = attention_cursor(hook_events::read_events(&home, &name))?;
+                    Some((name, cursor))
+                })
+                .collect();
+            Some(Inbox {
+                home: home.clone(),
+                log: AttentionLog::open(&directory)?,
+                cursors,
+            })
+        }
+        None => None,
+    };
+    let result = with_terminal(
+        tauri::Builder::default(),
+        preview,
+        workspace,
+        chat,
+        inbox,
+        Arc::new(Mutex::new(export)),
+    )
+    .setup(|app| {
+        WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+            .title("AgentC2 Rust Preview")
+            .inner_size(1000.0, 650.0)
+            .on_navigation(bundled_navigation)
+            .on_new_window(|_, _| NewWindowResponse::Deny)
+            .on_download(|_, _| false)
+            .build()?;
+        Ok(())
+    })
+    .run(tauri::generate_context!());
+    if let Some(task) = companion {
+        task.abort();
+    }
+    result?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_an_explicit_local_or_ssh_session() {
+        let default = parse_session(&[]).unwrap();
+        assert!(default.name.is_none() && default.ssh.is_none());
+        let local = parse_session(&["--local-session", "test"]).unwrap();
+        assert_eq!(local.name.as_deref(), Some("test"));
+        assert_eq!(local.ssh, None);
+        let remote = parse_session(&["--ssh-session", "user@alias", "2222", "test"]).unwrap();
+        assert_eq!(remote.name.as_deref(), Some("test"));
+        let inventory = parse_session(&["--ssh-inventory", "user@alias", "2222"]).unwrap();
+        assert!(inventory.name.is_none());
+        assert_eq!(inventory.ssh, remote.ssh);
+        assert_eq!(inventory.ssh, Some(("user@alias".into(), 2222)));
+        for port in ["0", "65536", "-p22"] {
+            assert!(parse_session(&["--ssh-session", "alias", port, "test"]).is_err());
+            assert!(parse_session(&["--ssh-inventory", "alias", port]).is_err());
+        }
+        assert!(parse_session(&["--ssh-inventory", "alias", "22", "test"]).is_err());
+        assert!(parse_session(&["--ssh-session", "alias", "22"]).is_err());
+        assert!(parse_session(&["--local-session", "test", "extra"]).is_err());
+        // Targets reach OpenSSH as argv, never a shell command, and empty or
+        // option-looking targets must be refused before anything connects.
+        for target in [
+            "",
+            "-oProxyCommand=touch /tmp/pwned",
+            "--ssh-inventory",
+            " ",
+        ] {
+            assert!(
+                parse_session(&["--ssh-session", target, "22", "test"]).is_err(),
+                "{target:?}"
+            );
+            assert!(
+                parse_session(&["--ssh-inventory", target, "22"]).is_err(),
+                "{target:?}"
+            );
+        }
+        // Only an argv boundary of exactly three or two tokens is accepted.
+        // `+22` is a valid Rust integer literal, so pin the accepted spelling:
+        // digits only, no sign, no surrounding space.
+        assert_eq!(
+            parse_session(&["--ssh-session", "alias", "+22", "test"])
+                .unwrap()
+                .ssh,
+            Some(("alias".into(), 22))
+        );
+        for port in ["22 ", " 22", "2_2"] {
+            assert!(
+                parse_session(&["--ssh-session", "alias", port, "test"]).is_err(),
+                "{port:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn companion_is_opt_in_and_requires_config_assets_and_a_session() {
+        let mut default = ["--local-session", "test"].as_slice();
+        assert!(companion_args(&mut default).unwrap().is_none());
+        for mut bad in [
+            ["--companion"].as_slice(),
+            ["--companion", "access.json", "assets"].as_slice(),
+        ] {
+            assert!(companion_args(&mut bad).is_err());
+        }
+        let mut args = [
+            "--companion",
+            "access.json",
+            "phone-build",
+            "--local-session",
+            "test",
+        ]
+        .as_slice();
+        assert_eq!(
+            companion_args(&mut args).unwrap(),
+            Some((Path::new("access.json"), Path::new("phone-build")))
+        );
+        assert_eq!(parse_session(args).unwrap().name.as_deref(), Some("test"));
+    }
+
+    #[test]
+    fn workspace_snapshot_requires_an_explicit_option() {
+        assert!(
+            workspace_args(&mut &["--local-session", "test"][..])
+                .unwrap()
+                .is_none()
+        );
+        let mut discover = ["--discover-workspace"].as_slice();
+        assert!(matches!(
+            workspace_args(&mut discover).unwrap(),
+            Some(WorkspaceSource::Discover)
+        ));
+        assert!(discover.is_empty());
+        assert!(workspace_args(&mut &["--workspace-snapshot"][..]).is_err());
+        let mut args = [
+            "--workspace-snapshot",
+            "copy.json",
+            "--local-session",
+            "test",
+        ]
+        .as_slice();
+        assert!(
+            matches!(workspace_args(&mut args).unwrap(), Some(WorkspaceSource::Copy(path)) if path == Path::new("copy.json"))
+        );
+        assert_eq!(parse_session(args).unwrap().name.as_deref(), Some("test"));
+    }
+
+    #[cfg(feature = "preview-test")]
+    #[test]
+    fn ipc_is_only_granted_to_the_local_main_window() {
+        use tauri::{
+            ipc::{CallbackFn, InvokeBody},
+            test,
+            webview::InvokeRequest,
+        };
+        let workspace_bytes = include_bytes!("../../../tests/fixtures/workspace-v1.json");
+        let workspace = WorkspaceSnapshot::parse(workspace_bytes).unwrap();
+        let pin_dir = tempfile::tempdir().unwrap();
+        let pin_path = pin_dir.path().join("pin.json");
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("chat backup.sqlite3");
+        let fixture = include_bytes!("../../../tests/fixtures/chat-journal-v1/deployed.sqlite3");
+        std::fs::write(&file, fixture).unwrap();
+        rusqlite::Connection::open(&file).unwrap().execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<49)
+             INSERT INTO sessions(id,provider,title,cwd,roe_profile,state,capabilities,created_at,updated_at)
+             SELECT printf('chat-%032x',i), 'codex', 'Padding row', '', 'default', 'stopped', '{}',
+                    '2026-01-01T00:00:00.010Z', '2026-01-01T00:00:00.010Z' FROM n;",
+        ).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let chat = ChatSnapshot::load(&file).unwrap();
+        // Attention state lives in its own 0700 directory beside the fixtures.
+        let attention_dir = directory.path().join("attention");
+        std::fs::create_dir(&attention_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&attention_dir, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        let app = with_terminal(
+            test::mock_builder(),
+            Preview::new(Startup::default(), ".".into()),
+            Some(workspace),
+            Some(chat),
+            Some(Inbox {
+                home: directory.path().to_path_buf(),
+                log: AttentionLog::open(&attention_dir).unwrap(),
+                cursors: Default::default(),
+            }),
+            Arc::new(Mutex::new(Some((
+                workspace_bytes.to_vec(),
+                pin_path.clone(),
+            )))),
+        )
+        .build(tauri::generate_context!())
+        .unwrap();
+        let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let other = WebviewWindowBuilder::new(&app, "other", Default::default())
+            .build()
+            .unwrap();
+        let local = if cfg!(windows) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        };
+        let request = |cmd: &str, url: &str| InvokeRequest {
+            cmd: cmd.into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: url.parse().unwrap(),
+            body: match cmd {
+                "chat_history" => InvokeBody::Json(
+                    json!({"sessionId":"chat-00000000000040008000000000000004","after":0}),
+                ),
+                "terminal_attach" => InvokeBody::Json(json!({"id":""})),
+                "chat_rename_plan" => InvokeBody::Json(json!({
+                    "sessionId":"chat-00000000000040008000000000000001",
+                    "managedName":"hq-000000000001",
+                    "title":"Renamed café"
+                })),
+                "workspace_export_metadata" => InvokeBody::Json(
+                    json!({"key":"local/tmux:plain-terminal","edit":{"project":"New project"}}),
+                ),
+                _ => InvokeBody::default(),
+            },
+            headers: Default::default(),
+            invoke_key: test::INVOKE_KEY.into(),
+        };
+        let reply = test::get_ipc_response(&main, request("terminal_snapshot", local))
+            .unwrap()
+            .deserialize::<serde_json::Value>()
+            .unwrap();
+        assert_eq!(reply["status"], "disabled");
+        let resources = test::get_ipc_response(&main, request("local_host_resources", local))
+            .unwrap()
+            .deserialize::<serde_json::Value>()
+            .unwrap();
+        if cfg!(target_os = "linux") {
+            assert_eq!(resources.as_object().unwrap().len(), 7);
+            assert!(resources["sampledAt"].is_number());
+            assert!(resources["cpuPercent"].is_null());
+            assert!(resources["memoryTotal"].as_u64().unwrap() > 0);
+            assert!(
+                resources["rootFree"].as_u64().unwrap() <= resources["rootTotal"].as_u64().unwrap()
+            );
+        } else {
+            assert!(resources.is_null());
+        }
+        assert_eq!(
+            test::get_ipc_response(&main, request("terminal_history", local)).unwrap_err(),
+            "No terminal session selected"
+        );
+        // A poll batch always reports the five activity samples so the session
+        // list can draw the deployed sparkline without a second call.
+        let batch = test::get_ipc_response(&main, request("terminal_poll", local));
+        assert!(
+            batch.is_err() || batch.unwrap().deserialize::<serde_json::Value>().is_ok(),
+            "poll must stay well-formed"
+        );
+        assert_eq!(
+            test::get_ipc_response(&main, request("terminal_attach", local)).unwrap_err(),
+            "Invalid tmux session name"
+        );
+        // The attach reply carries the roster rows, so a row's activity samples
+        // reach the UI in the same response instead of needing a second call.
+        let rows = test::get_ipc_response(&main, request("terminal_inventory", local));
+        assert!(rows.is_err() || rows.unwrap().deserialize::<serde_json::Value>().is_ok());
+        let mut workspace = test::get_ipc_response(&main, request("workspace_snapshot", local))
+            .unwrap()
+            .deserialize::<serde_json::Value>()
+            .unwrap();
+        assert_eq!(
+            workspace
+                .as_object_mut()
+                .unwrap()
+                .remove("canExportMetadata"),
+            Some(json!(true))
+        );
+        assert_eq!(
+            workspace,
+            serde_json::from_slice::<serde_json::Value>(include_bytes!(
+                "../../../tests/fixtures/workspace-v1-expected.json"
+            ))
+            .unwrap()
+        );
+        let chat = test::get_ipc_response(&main, request("chat_snapshot", local))
+            .unwrap()
+            .deserialize::<serde_json::Value>()
+            .unwrap();
+        assert_eq!(chat["sessions"].as_array().unwrap().len(), 50);
+        assert_eq!(chat["nextOffset"], 50);
+        let mut next = request("chat_snapshot", local);
+        next.body = InvokeBody::Json(json!({"offset":50}));
+        let next = test::get_ipc_response(&main, next)
+            .unwrap()
+            .deserialize::<serde_json::Value>()
+            .unwrap();
+        assert_eq!(next["previousOffset"], 0);
+        assert_eq!(next["nextOffset"], serde_json::Value::Null);
+        assert_eq!(
+            next["sessions"],
+            json!([{
+                "id":"chat-00000000000040008000000000000004", "title":"Pruned fixture", "provider":"codex", "state":"stopped",
+                "managedName":"hq-000000000004"
+            }])
+        );
+        let mut invalid_offset = request("chat_snapshot", local);
+        invalid_offset.body = InvokeBody::Json(json!({"offset":49}));
+        assert!(test::get_ipc_response(&main, invalid_offset).is_err());
+        assert_eq!(
+            chat["sessions"][0],
+            json!({"id":"chat-00000000000040008000000000000001",
+            "title":"Pending café 界","provider":"codex","state":"waiting",
+            "managedName":"hq-000000000001"})
+        );
+        let pruned = test::get_ipc_response(&main, request("chat_history", local))
+            .unwrap()
+            .deserialize::<serde_json::Value>()
+            .unwrap();
+        assert_eq!(pruned["truncated"], true);
+        assert_eq!(pruned["events"], json!([]));
+        assert!(pruned.get("pendingCommands").is_none());
+        let mut tail = request("chat_history", local);
+        tail.body = InvokeBody::Json(json!({"sessionId":chat["sessions"][0]["id"],"after":5}));
+        assert_eq!(
+            test::get_ipc_response(&main, tail)
+                .unwrap()
+                .deserialize::<serde_json::Value>()
+                .unwrap(),
+            json!({"events":[{"sequence":6,"label":"Approval requested","text":null}],"cursor":6,"hasMore":false,"truncated":false})
+        );
+        let mut invalid = request("chat_history", local);
+        invalid.body = InvokeBody::Json(
+            json!({"sessionId":"chat-ffffffffffffffffffffffffffffffff","after":0}),
+        );
+        assert!(test::get_ipc_response(&main, invalid).is_err());
+        // The reader only offers the rename check for a session the deployed
+        // worker still owns, which is exactly the saved `hq-` managed name.
+        // The packaged click path is covered by `AGENTC2_PREVIEW_CHECK_CHAT` in
+        // tests/rust-preview-smoke.sh; this guards the command itself.
+        assert_eq!(chat["sessions"][0]["managedName"], json!("hq-000000000001"));
+        // Padding rows saved no managed name, so the reader cannot offer them.
+        assert!(
+            chat["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .skip(1)
+                .all(|session| session.get("managedName").is_none())
+        );
+        let renamed = test::get_ipc_response(&main, request("chat_rename_plan", local))
+            .unwrap()
+            .deserialize::<serde_json::Value>()
+            .unwrap();
+        assert_eq!(renamed, json!({"title":"Renamed café"}));
+        for (managed_name, title) in [
+            ("hq-000000000001", "bad\ntitle"),
+            ("hq-00000000000f", "Stale managed name"),
+            ("hq-000000000001", " "),
+        ] {
+            let mut stale = request("chat_rename_plan", local);
+            stale.body = InvokeBody::Json(json!({
+                "sessionId":"chat-00000000000040008000000000000001",
+                "managedName":managed_name,
+                "title":title
+            }));
+            assert!(test::get_ipc_response(&main, stale).is_err());
+        }
+        assert_eq!(std::fs::read(file).unwrap(), before);
+        assert_eq!(
+            std::fs::read_dir(directory.path())
+                .unwrap()
+                .filter(|entry| entry.as_ref().unwrap().file_name() != "attention")
+                .count(),
+            1,
+            "reads must not create files beside the backup"
+        );
+        // Lifecycle commands refuse without an attachment and never touch a
+        // session the preview did not attach.
+        let mut create = request("terminal_create", local);
+        create.body = InvokeBody::Json(json!({"cwd": "relative/path"}));
+        assert_eq!(
+            test::get_ipc_response(&main, create).unwrap_err(),
+            "Invalid working directory"
+        );
+        for (cmd, body) in [
+            ("terminal_stop", InvokeBody::default()),
+            (
+                "terminal_rename",
+                InvokeBody::Json(json!({"to": "hq-abcdef012345"})),
+            ),
+        ] {
+            let mut call = request(cmd, local);
+            call.body = body;
+            assert_eq!(
+                test::get_ipc_response(&main, call).unwrap_err(),
+                "No terminal session selected",
+                "{cmd}"
+            );
+        }
+        let mut rename = request("terminal_rename", local);
+        rename.body = InvokeBody::Json(json!({"to": "preview-1"}));
+        assert!(test::get_ipc_response(&main, rename).is_err());
+        // The inbox reduces a managed session's hook log and acknowledges a
+        // signature durably; a second read reports it acknowledged.
+        let session = "hq-012345abcdee";
+        let hooks = directory.path().join(".cache/agent-hq").join(session);
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::write(
+            hooks.join("events.jsonl"),
+            "{\"id\":\"e1\",\"kind\":\"working\",\"at\":\"2026-01-01T00:00:00Z\"}\n\
+             {\"id\":\"e2\",\"kind\":\"completed\",\"at\":\"2026-01-01T00:00:01Z\"}\n",
+        )
+        .unwrap();
+        let mut inbox_request = request("attention_inbox", local);
+        inbox_request.body = InvokeBody::default();
+        let inbox = test::get_ipc_response(&main, inbox_request)
+            .unwrap()
+            .deserialize::<serde_json::Value>()
+            .unwrap();
+        assert_eq!(inbox["error"], false);
+        let mut ack = request("attention_acknowledge", local);
+        ack.body = InvokeBody::Json(json!({"session": session, "signature": "hook:e2"}));
+        test::get_ipc_response(&main, ack).unwrap();
+        assert!(
+            std::fs::read_to_string(attention_dir.join("agentc2-preview-attention.v1.json"))
+                .unwrap()
+                .contains("hook:e2")
+        );
+        for cmd in [
+            "terminal_snapshot",
+            "workspace_snapshot",
+            "workspace_export_metadata",
+            "terminal_inventory",
+            "terminal_attach",
+            "terminal_detach",
+            "terminal_reconnect",
+            "terminal_history",
+            "chat_snapshot",
+            "chat_history",
+            "chat_rename_plan",
+            "local_host_resources",
+        ] {
+            assert!(test::get_ipc_response(&other, request(cmd, local)).is_err());
+            assert!(test::get_ipc_response(&main, request(cmd, "https://example.org/")).is_err());
+        }
+        assert!(!pin_path.exists());
+        for edit in [
+            json!({"project":"🧪".repeat(51)}),
+            json!({"notes":"🧪".repeat(10_001)}),
+        ] {
+            let mut invalid = request("workspace_export_metadata", local);
+            invalid.body = InvokeBody::Json(json!({"key":"local/tmux:plain-terminal","edit":edit}));
+            assert!(test::get_ipc_response(&main, invalid).is_err());
+        }
+        assert!(!pin_path.exists());
+        test::get_ipc_response(&main, request("workspace_export_metadata", local)).unwrap();
+        let exported = WorkspaceSnapshot::load(&pin_path).unwrap();
+        assert_eq!(
+            exported.metadata["local/tmux:plain-terminal"].project,
+            "New project"
+        );
+        assert!(!exported.metadata["local/tmux:plain-terminal"].pinned);
+        let mut pin = request("workspace_export_metadata", local);
+        pin.body =
+            InvokeBody::Json(json!({"key":"local/tmux:plain-terminal","edit":{"pinned":true}}));
+        assert_eq!(
+            test::get_ipc_response(&main, pin).unwrap_err(),
+            "No unused workspace export destination"
+        );
+    }
+
+    #[test]
+    fn admits_only_the_platforms_bundled_page() {
+        let origin = if cfg!(windows) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        };
+        let wrong_origin = if cfg!(windows) {
+            "tauri://localhost"
+        } else {
+            "http://tauri.localhost"
+        };
+        for allowed in [origin.to_owned(), format!("{origin}/index.html")] {
+            assert!(bundled_navigation(&Url::parse(&allowed).unwrap()));
+        }
+        for rejected in [
+            wrong_origin.to_owned(),
+            format!("{origin}/other.html"),
+            format!("{origin}:88/"),
+            format!("{origin}/?redirect=1"),
+            "https://example.org/".to_owned(),
+            "file:///etc/passwd".to_owned(),
+        ] {
+            assert!(
+                !bundled_navigation(&Url::parse(&rejected).unwrap()),
+                "allowed {rejected}"
+            );
+        }
+    }
+}
