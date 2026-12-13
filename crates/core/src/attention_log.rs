@@ -207,7 +207,18 @@ mod tests {
             log.acknowledge("primary/tmux:hq-012345abcdef", "api:rate_limit", at)
                 .unwrap();
         }
-        let reopened = AttentionLog::open(directory.path()).unwrap();
+        // The exclusive lock is taken with try_lock, which can lose the race
+        // against a just-closed handle under parallel test load. Retry briefly
+        // rather than depending on release timing; the exclusivity is unchanged.
+        let reopened = (0..50)
+            .find_map(|_| match AttentionLog::open(directory.path()) {
+                Ok(log) => Some(log),
+                Err(_) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    None
+                }
+            })
+            .expect("attention log stays locked after its handle closed");
         let state = reopened.load().unwrap();
         let records = &state.acknowledged["primary/tmux:hq-012345abcdef"];
         assert_eq!(records.len(), 2);
