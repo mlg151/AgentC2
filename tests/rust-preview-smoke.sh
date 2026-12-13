@@ -437,7 +437,8 @@ JS
   elif [[ ${AGENTC2_PREVIEW_CHECK_NOTES_EXPORT:-0} == 1 ]]; then
     xdotool key Tab Tab Tab Tab Return Tab
     xdotool type --clearmodifiers 'Review fixture'
-    xdotool key Return
+    # Shift+Return inserts a newline in the notes field; plain Return submits.
+    xdotool key shift+Return
     xdotool type --clearmodifiers 'Second line'
     wait_rendered 'Second line' "$evidence/workspace-notes-form.png" '285x520+0+110'
     xdotool key Tab Return
