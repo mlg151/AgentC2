@@ -63,7 +63,7 @@ Not yet ported, in rough order of size:
 
 ## Packaged smoke checks
 
-`scripts/check-rust-packaged.sh` runs every check below (and the phone one when `AGENTC2_COMPANION_BUILD` is set), twice by default (`AGENTC2_PREVIEW_MATRIX_RUNS`), printing a pass count per mode so a flake shows instead of hiding. A single green run cannot tell a fixed check from a lucky one: a fixed OCR crop passed once and then failed three times in a row. `tests/rust-preview-smoke.sh` covers the packaged application. Each check is opt-in and several are mutually exclusive; the guards at the top of the script reject impossible combinations.
+`scripts/check-all.sh` runs both required gates — the deployed application's `core`, `linux-python`, and `linux-web` groups plus `scripts/check-rust-port.sh` — because the Rust gate can be green while the deployed app's own gate is red, and the objective only retires Electron once the existing gates pass. `linux-chat` (98 assertions, needs a display and roughly 25 minutes) and the packaged matrix are opt-in flags on that script. `scripts/check-rust-packaged.sh` runs every check below (and the phone one when `AGENTC2_COMPANION_BUILD` is set), twice by default (`AGENTC2_PREVIEW_MATRIX_RUNS`), printing a pass count per mode so a flake shows instead of hiding. A single green run cannot tell a fixed check from a lucky one: a fixed OCR crop passed once and then failed three times in a row. `tests/rust-preview-smoke.sh` covers the packaged application. Each check is opt-in and several are mutually exclusive; the guards at the top of the script reject impossible combinations.
 
 | Variable | What it proves | Mode |
 | --- | --- | --- |
