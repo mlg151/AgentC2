@@ -126,7 +126,7 @@ fn ensure_unshared(shared: bool) -> Result<(), String> {
 pub(super) async fn terminal_create(
     preview: State<'_, Preview>,
     cwd: String,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let shared = preview
         .lock()?
         .as_ref()
@@ -138,12 +138,13 @@ pub(super) async fn terminal_create(
     let command = vec!["sh".to_owned(), "-l".to_owned()];
     let launch = super::session_ops::launch_plan(&name, "terminal", &cwd, &command)?;
     super::session_ops::create(preview.route(), &preview.home, &launch).await?;
-    // Attach exactly as an existing session would, so control and the phone work.
-    let previous = preview.lock()?.replace(Terminal::new(name));
-    if let Some(previous) = previous {
-        let _ = tauri::async_runtime::spawn_blocking(move || drop(previous)).await;
-    }
-    terminal_attach(preview, launch.name).await.map(|_| ())
+    // Attach through the same path as an existing session, so control and the
+    // phone work. Do not pre-seed the attachment: `terminal_attach` validates
+    // against the live inventory and a pre-seeded entry would look unshared but
+    // also un-attached.
+    terminal_attach(preview, launch.name.clone()).await?;
+    // The view opens when the selected name changes, so hand the name back.
+    Ok(launch.name)
 }
 
 /// End the attached managed tmux session. Stopping the client is detach and is
@@ -242,10 +243,13 @@ pub(super) async fn terminal_attach(
     {
         return Err("Session is not available in the live inventory for this route".into());
     }
+    // A matching name is not enough: the attachment is opened lazily by the
+    // first snapshot, so a name left behind by a create or a failed attach must
+    // not count as already attached.
     let already_attached = preview
         .lock()?
         .as_ref()
-        .is_some_and(|terminal| terminal.name == id);
+        .is_some_and(|terminal| terminal.name == id && terminal.stream.is_some());
     if already_attached {
         return Ok(with_activity(&preview, sessions));
     }
