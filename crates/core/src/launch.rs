@@ -24,6 +24,12 @@ pub struct LaunchRequest {
     /// A worktree launch must name an owned operation.
     #[serde(default)]
     pub worktree: Option<Value>,
+    /// An existing background agent keeps its original permission mode.
+    #[serde(default)]
+    pub roe_profile: Option<String>,
+    /// 32 lowercase hex characters when supplied.
+    #[serde(default)]
+    pub launch_id: Option<String>,
 }
 
 /// A preset as the launch rules need it; `command`/`args` detect a custom CLI.
@@ -65,6 +71,20 @@ pub fn validate(request: &LaunchRequest) -> Result<(), String> {
             || request.instructions.is_some())
     {
         return Err("Terminal sessions do not accept agent launch options".into());
+    }
+    if let Some(agent_id) = &request.agent_id
+        && request.roe_profile.is_some()
+    {
+        let _ = agent_id;
+        return Err("An existing background agent keeps its original permission mode".into());
+    }
+    if let Some(launch_id) = &request.launch_id
+        && !(launch_id.len() == 32
+            && launch_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    {
+        return Err("Invalid launch ID".into());
     }
     if request.worktree.is_some() {
         return Err("Isolated task launches are not available in the preview".into());
@@ -265,7 +285,37 @@ mod tests {
             agent_id: None,
             instructions: None,
             worktree: None,
+            roe_profile: None,
+            launch_id: None,
         }
+    }
+
+    #[test]
+    fn an_existing_agent_keeps_its_permission_mode_and_the_launch_id_is_hex() {
+        let mut agent = request("codex");
+        agent.agent_id = Some("agent-1".into());
+        agent.roe_profile = Some("gated".into());
+        assert_eq!(
+            validate(&agent),
+            Err("An existing background agent keeps its original permission mode".into())
+        );
+        // Without a permission mode the agent launch is fine.
+        agent.roe_profile = None;
+        assert!(validate(&agent).is_ok());
+        // A launch id must be exactly 32 lowercase hex characters.
+        let mut identified = request("codex");
+        for (id, ok) in [
+            ("0123456789abcdef0123456789abcdef", true),
+            ("0123456789ABCDEF0123456789ABCDEF", false),
+            ("0123456789abcdef", false),
+            ("0123456789abcdef0123456789abcde", false),
+            ("0123456789abcdef0123456789abcdeg", false),
+        ] {
+            identified.launch_id = Some(id.into());
+            assert_eq!(validate(&identified).is_ok(), ok, "{id}");
+        }
+        identified.launch_id = None;
+        assert!(validate(&identified).is_ok());
     }
 
     #[test]
