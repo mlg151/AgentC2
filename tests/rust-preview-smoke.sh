@@ -41,7 +41,8 @@ require() {
 #
 # Format: MODE_FLAG|RULE|VARIABLE
 while IFS='|' read -r mode rule variable; do
-  [[ -n $mode ]] || continue
+  # Rows may be commented out; an empty row is skipped.
+  [[ -n $mode && $mode != \#* ]] || continue
   [[ ${!mode:-0} == 1 ]] || continue
   require "$rule" "$variable"
 done <<'RULES'
@@ -63,6 +64,11 @@ AGENTC2_PREVIEW_CHECK_STOP|unset|AGENTC2_COMPANION_BUILD
 AGENTC2_PREVIEW_CHECK_RESOURCES|unset|AGENTC2_COMPANION_BUILD
 AGENTC2_PREVIEW_CHECK_CHAT_RENAME|unset|AGENTC2_COMPANION_BUILD
 AGENTC2_PREVIEW_CHECK_NOTES_EXPORT|unset|AGENTC2_COMPANION_BUILD
+# The exports are sub-steps of the workspace check, so they inherit its guards by
+# requiring it rather than repeating them.
+AGENTC2_PREVIEW_CHECK_PIN_EXPORT|one|AGENTC2_PREVIEW_CHECK_WORKSPACE
+AGENTC2_PREVIEW_CHECK_PROJECT_EXPORT|one|AGENTC2_PREVIEW_CHECK_WORKSPACE
+AGENTC2_PREVIEW_CHECK_NOTES_EXPORT|one|AGENTC2_PREVIEW_CHECK_WORKSPACE
 RULES
 if [[ ${AGENTC2_PREVIEW_CHECK_PROJECT_EXPORT:-0} == 1 && ${AGENTC2_PREVIEW_CHECK_NOTES_EXPORT:-0} == 1 ]]; then
   # The two exports are alternative branches; only the project one would run.
