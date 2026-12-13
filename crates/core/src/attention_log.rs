@@ -249,13 +249,17 @@ mod tests {
             log.acknowledge(&"s".repeat(301), "hook:a", "2026-01-01T00:00:00.000Z")
                 .is_err()
         );
-        // A symlinked state file is refused rather than followed.
-        let linked = private_dir();
-        let elsewhere = private_dir();
-        let target = elsewhere.path().join("elsewhere.json");
-        std::fs::write(&target, "{}").unwrap();
-        std::os::unix::fs::symlink(&target, linked.path().join(FILE)).unwrap();
-        assert!(AttentionLog::open(linked.path()).is_err());
+        // A symlinked state file is refused rather than followed. Symlinks need
+        // privileges on Windows, so that half of the check is Unix-only.
+        #[cfg(unix)]
+        {
+            let linked = private_dir();
+            let elsewhere = private_dir();
+            let target = elsewhere.path().join("elsewhere.json");
+            std::fs::write(&target, "{}").unwrap();
+            std::os::unix::fs::symlink(&target, linked.path().join(FILE)).unwrap();
+            assert!(AttentionLog::open(linked.path()).is_err());
+        }
     }
 
     #[test]

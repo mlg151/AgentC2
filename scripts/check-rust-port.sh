@@ -38,9 +38,13 @@ fi
 if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu; then
   step windows-check cargo check --locked -p agentc2-core -p agentc2-ui --target x86_64-pc-windows-gnu --quiet
   step windows-host-check env LIBSQLITE3_SYS_USE_PKG_CONFIG=1 cargo check --locked -p agentc2-host --target x86_64-pc-windows-gnu --quiet
+  # Test code is compiled too: a Unix-only API in a test breaks the Windows job,
+  # which cannot link here but will there.
+  step windows-tests-check env LIBSQLITE3_SYS_USE_PKG_CONFIG=1 cargo check --locked -p agentc2-core -p agentc2-host --tests --target x86_64-pc-windows-gnu --quiet
 fi
 if rustup target list --installed 2>/dev/null | grep -qx aarch64-apple-darwin; then
   step macos-check cargo check --locked -p agentc2-core -p agentc2-ui --target aarch64-apple-darwin --quiet
   step macos-host-check env LIBSQLITE3_SYS_USE_PKG_CONFIG=1 cargo check --locked -p agentc2-host --target aarch64-apple-darwin --quiet
+  step macos-tests-check env LIBSQLITE3_SYS_USE_PKG_CONFIG=1 cargo check --locked -p agentc2-core -p agentc2-host --tests --target aarch64-apple-darwin --quiet
 fi
 exit $fail
