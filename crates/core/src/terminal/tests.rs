@@ -736,6 +736,25 @@ fn check_phone_observer(
             // in both fields once the preview has created it.
             assert_eq!(session["managed"], true);
             assert_eq!(session["kind"], "managed");
+            // Structured chat needs a live worker; every chat method says so.
+            for method in [
+                "chat:open",
+                "chat:ready",
+                "chat:history",
+                "chat:submit",
+                "chat:take",
+                "chat:close",
+                "chat:prune",
+                "chat:receipt",
+                "chat:state",
+                "chat:events",
+            ] {
+                assert_eq!(
+                    call(&mut phone, method, json!([handle])).await["error"],
+                    "Structured chat needs a live worker on the host. The preview reads saved transcripts offline; open chat from the desktop.",
+                    "{method}"
+                );
+            }
             // Creating a provider session needs presets and the provider CLI on
             // the host, so the phone is told that rather than "unknown operation".
             assert_eq!(

@@ -581,7 +581,10 @@ async fn connection(
                     // The preview companion is read-only by design. Name the
                     // control methods explicitly so a phone that tries to take
                     // control gets a clear reason instead of a generic failure.
-                    let message = if matches!(
+                    let message = if request.method.starts_with("chat:") {
+                        // Structured chat needs a live worker connection and SDK.
+                        "Structured chat needs a live worker on the host. The preview reads saved transcripts offline; open chat from the desktop."
+                    } else if matches!(
                         request.method.as_str(),
                         "terminal:write" | "terminal:resize"
                     ) {
