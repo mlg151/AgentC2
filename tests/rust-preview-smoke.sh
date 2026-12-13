@@ -34,41 +34,39 @@ require() {
   fi
 }
 
-if [[ ${AGENTC2_PREVIEW_CHECK_PHONE_EXIT:-0} == 1 ]]; then
-  require zero AGENTC2_PREVIEW_SSH_PORT
-  require set AGENTC2_COMPANION_BUILD
-fi
-if [[ ${AGENTC2_PREVIEW_CHECK_PHONE_RECONNECT:-0} == 1 ]]; then
-  require one AGENTC2_PREVIEW_CHECK_PHONE_EXIT
-fi
-if [[ ${AGENTC2_PREVIEW_CHECK_ATTACH:-0} == 1 ]]; then
-  require one AGENTC2_PREVIEW_CHECK_INVENTORY
-  require unset AGENTC2_COMPANION_BUILD
-fi
-if [[ ${AGENTC2_PREVIEW_CHECK_DETACH:-0} == 1 || ${AGENTC2_PREVIEW_CHECK_SWITCH:-0} == 1 ]]; then
-  # These act on an attached session, so they cannot use the idle-start flow, and
-  # a companion build switches the script to the phone path instead.
-  require zero AGENTC2_PREVIEW_CHECK_ATTACH
-  require zero AGENTC2_PREVIEW_CHECK_INVENTORY
-  require unset AGENTC2_COMPANION_BUILD
-fi
-if [[ ${AGENTC2_PREVIEW_CHECK_CREATE:-0} == 1 ]]; then
-  require unset AGENTC2_COMPANION_BUILD
-fi
-if [[ ${AGENTC2_PREVIEW_CHECK_HISTORY:-0} == 1 || ${AGENTC2_PREVIEW_CHECK_CHAT:-0} == 1 ]]; then
-  require unset AGENTC2_COMPANION_BUILD
-fi
-# Every desktop mode must reject a companion build: it switches the script to the
-# phone path, so the named check would run something else and prove nothing.
-if [[ ${AGENTC2_PREVIEW_CHECK_INVENTORY:-0} == 1
-  || ${AGENTC2_PREVIEW_CHECK_ATTENTION:-0} == 1
-  || ${AGENTC2_PREVIEW_CHECK_WORKSPACE:-0} == 1
-  || ${AGENTC2_PREVIEW_CHECK_STOP:-0} == 1
-  || ${AGENTC2_PREVIEW_CHECK_RESOURCES:-0} == 1
-  || ${AGENTC2_PREVIEW_CHECK_CHAT_RENAME:-0} == 1
-  || ${AGENTC2_PREVIEW_CHECK_NOTES_EXPORT:-0} == 1 ]]; then
-  require unset AGENTC2_COMPANION_BUILD
-fi
+# Every mode declares its requirements in one table, so a new mode cannot be
+# added without saying what it needs. `scripts/check-rust-packaged.sh` and the
+# matrix in docs/rust-port.md run each mode; a rule that is missing here would
+# otherwise let a mode silently run a different path.
+#
+# Format: MODE_FLAG|RULE|VARIABLE
+while IFS='|' read -r mode rule variable; do
+  [[ -n $mode ]] || continue
+  [[ ${!mode:-0} == 1 ]] || continue
+  require "$rule" "$variable"
+done <<'RULES'
+AGENTC2_PREVIEW_CHECK_PHONE_EXIT|zero|AGENTC2_PREVIEW_SSH_PORT
+AGENTC2_PREVIEW_CHECK_PHONE_EXIT|set|AGENTC2_COMPANION_BUILD
+AGENTC2_PREVIEW_CHECK_PHONE_RECONNECT|one|AGENTC2_PREVIEW_CHECK_PHONE_EXIT
+AGENTC2_PREVIEW_CHECK_ATTACH|one|AGENTC2_PREVIEW_CHECK_INVENTORY
+AGENTC2_PREVIEW_CHECK_ATTACH|unset|AGENTC2_COMPANION_BUILD
+AGENTC2_PREVIEW_CHECK_DETACH|zero|AGENTC2_PREVIEW_CHECK_ATTACH
+AGENTC2_PREVIEW_CHECK_DETACH|zero|AGENTC2_PREVIEW_CHECK_INVENTORY
+AGENTC2_PREVIEW_CHECK_DETACH|unset|AGENTC2_COMPANION_BUILD
+AGENTC2_PREVIEW_CHECK_SWITCH|zero|AGENTC2_PREVIEW_CHECK_ATTACH
+AGENTC2_PREVIEW_CHECK_SWITCH|zero|AGENTC2_PREVIEW_CHECK_INVENTORY
+AGENTC2_PREVIEW_CHECK_SWITCH|unset|AGENTC2_COMPANION_BUILD
+AGENTC2_PREVIEW_CHECK_CREATE|unset|AGENTC2_COMPANION_BUILD
+AGENTC2_PREVIEW_CHECK_HISTORY|unset|AGENTC2_COMPANION_BUILD
+AGENTC2_PREVIEW_CHECK_CHAT|unset|AGENTC2_COMPANION_BUILD
+AGENTC2_PREVIEW_CHECK_INVENTORY|unset|AGENTC2_COMPANION_BUILD
+AGENTC2_PREVIEW_CHECK_ATTENTION|unset|AGENTC2_COMPANION_BUILD
+AGENTC2_PREVIEW_CHECK_WORKSPACE|unset|AGENTC2_COMPANION_BUILD
+AGENTC2_PREVIEW_CHECK_STOP|unset|AGENTC2_COMPANION_BUILD
+AGENTC2_PREVIEW_CHECK_RESOURCES|unset|AGENTC2_COMPANION_BUILD
+AGENTC2_PREVIEW_CHECK_CHAT_RENAME|unset|AGENTC2_COMPANION_BUILD
+AGENTC2_PREVIEW_CHECK_NOTES_EXPORT|unset|AGENTC2_COMPANION_BUILD
+RULES
 if [[ ${AGENTC2_PREVIEW_CHECK_PROJECT_EXPORT:-0} == 1 && ${AGENTC2_PREVIEW_CHECK_NOTES_EXPORT:-0} == 1 ]]; then
   # The two exports are alternative branches; only the project one would run.
   printf 'Invalid packaged-preview check combination: AGENTC2_PREVIEW_CHECK_NOTES_EXPORT needs AGENTC2_PREVIEW_CHECK_PROJECT_EXPORT to be 0\n' >&2
