@@ -1,0 +1,19 @@
+{
+  "readyRequest": { "id": "phone-ready", "method": "terminal:ready", "args": ["fixture-handle"] },
+  "readyReply": {
+    "id": "phone-ready",
+    "result": {
+      "text": "\u001b[?1049h\u001b[HHQ_PHONE_OUTPUT\u001b[1B\u001b[15D",
+      "sequence": 2,
+      "state": {
+        "id": "fixture-handle", "cols": 100, "rows": 30,
+        "controller": { "id": "web:fixture-client", "name": "Test phone" },
+        "canControl": false, "exitCode": null, "connection": "connected"
+      }
+    }
+  },
+  "liveData": { "event": "terminal:data", "value": { "id": "fixture-handle", "data": "NEXT_OUTPUT", "sequence": 3 } },
+  "voidReply": { "id": "phone-write" },
+  "unsupported": { "id": "phone-unsupported", "error": "Unsupported companion operation" },
+  "uncorrelated": { "error": "Invalid request" }
+}

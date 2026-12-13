@@ -1,0 +1,20 @@
+{
+  "now": 1893456000000,
+  "cookie": "__Host-agenthq=BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+  "saved": {
+    "enabled": true,
+    "port": 43127,
+    "url": "https://fixture.qa.ts.net:8443",
+    "transport": "https",
+    "devices": [
+      {
+        "id": "5d4953ab-7a1c-4b95-b164-1cb13b867c44",
+        "name": "Fixture phone",
+        "secretHash": "dc4bf80c77473d130fa0de86ba4018fe98bb214005e6a5891d12ba91446f9e81",
+        "createdAt": "2029-12-31T00:00:00.000Z",
+        "expiresAt": 1901145600000
+      }
+    ],
+    "requests": []
+  }
+}
