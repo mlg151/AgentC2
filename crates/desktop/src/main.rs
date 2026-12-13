@@ -363,10 +363,6 @@ fn load_companion_access(config: &Path) -> Result<AccessState, Box<dyn std::erro
     Ok(AccessState::parse(&json).map_err(|_| "Invalid companion pairing snapshot")?)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is an explicit opt-in or source path"
-)]
 fn start_companion(
     preview: &Preview,
     config: &Path,
@@ -431,10 +427,23 @@ fn start_companion(
                 .send(terminal::stop_session(stop_ssh.as_ref(), &stop_home, &source_name).await);
         }
     });
-    // Phone-safe projection: the saved pin and project labels only. Never the
-    // desktop's full settings or any live route.
+    // Phone-safe projection: the one host this preview owns, plus the saved pin
+    // and project labels. Never the desktop's full settings or any live route.
+    // The phone filters its session list on `settings.hosts`, so an empty list
+    // leaves that filter permanently blank.
     let bootstrap = Bootstrap {
-        settings: json!({"hosts":[],"presets":[],"notifications":false}),
+        settings: json!({
+            "hosts": [{
+                "id": source.host_id,
+                "kind": "local",
+                "name": "Preview terminal",
+                "target": "",
+                "port": 0,
+                "enabled": true,
+            }],
+            "presets": [],
+            "notifications": false,
+        }),
         metadata: json!(metadata),
         attention: json!([]),
     };
