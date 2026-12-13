@@ -71,9 +71,9 @@ Not yet ported, in rough order of size:
 | `AGENTC2_PREVIEW_CHECK_WORKSPACE=1` | offline roster, search, and pins | workspace snapshot |
 | `AGENTC2_PREVIEW_CHECK_WORKSPACE=1 AGENTC2_PREVIEW_CHECK_NOTES_EXPORT=1` | notes replacement preserving line breaks | workspace snapshot |
 | `AGENTC2_PREVIEW_CHECK_CHAT=1` | saved v1 transcripts and pruning | chat snapshot |
+| `AGENTC2_PREVIEW_CHECK_CHAT=1 AGENTC2_PREVIEW_CHECK_CHAT_RENAME=1` | the deployed rename answer, without writing the backup | chat snapshot |
+| `AGENTC2_PREVIEW_CHECK_CREATE=1` | creating a managed session and attaching it | no session at launch |
 | `AGENTC2_PREVIEW_CHECK_PHONE_PAIR=1` | pairing, control typing, observation, and logout | companion |
-
-Create is covered end to end: `AGENTC2_PREVIEW_CHECK_CREATE=1` starts the packaged preview with no session, opens the form from the toolbar, types a working directory, presses Start, and requires a managed `hq-…` session with `@hq_provider=terminal` to exist on the host and attach. Two defects had to be fixed for that: `terminal_attach` treated a stale name as already attached (it now requires a live stream), and the Start handler read the `invoke` Promise as if it were the name, so the view never opened (it now awaits the promise and selects the returned name). Chat rename is covered end to end: `AGENTC2_PREVIEW_CHECK_CHAT=1 AGENTC2_PREVIEW_CHECK_CHAT_RENAME=1` opens a transcript, types a new title, presses Check rename, and requires the deployed answer to render. The bug it exercised was a render-only failure: the click reached the button, the handler ran, and the worker answered correctly, but the answer's display sat inside the transcript's `move || state.with(...)` subtree, whose rebuild discarded the subscriber. Rendering it at the component root fixed it. The two checks use different fixtures, so combining them with `AGENTC2_PREVIEW_CHECK_CHAT_PAGES` is rejected rather than silently misbehaving.
 
 ## Inspect a v1 chat journal offline
 
