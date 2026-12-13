@@ -49,7 +49,7 @@ Verified by the packaged checks and the Rust test suites listed under Verificati
 - Host side: process inventory, host health with cgroup resources and GPU, and offline database readers.
 - Phone viewer: pairing, session list, read-only observation, take/release control with typing, history search, host health, attention with acknowledgement, and logout. The gateway and the observer share one list of routed terminal methods, and a test fails if a method is added to one side only.
 - Writable lifecycle: create, stop, and rename for managed sessions, each with a packaged check. Create names the session from OS entropy, writes the deployed launch wrapper, records `@hq_provider` (killing the session if that fails), and selects the returned name so the view opens. Stop runs `tmux kill-session` and rename runs `tmux rename-session`, both behind the deployed `@hq_provider` ownership check. Provider command selection stays with the worker.
-- Build and CI: packaged Debian preview with an isolated bundle identifier, a required-gate Rust suite, and a Windows/macOS job that type-checks and runs the platform-independent suites.
+- Build and CI: packaged Debian preview with an isolated bundle identifier; the Linux job runs formatting, workspace clippy, the full workspace test suite, and the desktop IPC regressions, so the required `Quality gate` covers them; the Windows/macOS job type-checks the shared crates and runs the platform-independent suites, which the same gate also requires.
 
 Not yet ported, in rough order of size:
 
