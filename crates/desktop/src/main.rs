@@ -388,7 +388,23 @@ fn start_companion(
     if let Some(log) = &revocations {
         log.validate_device(&access)?;
     }
-    let source = preview.observe()?;
+    let mut source = preview.observe()?;
+    // The phone stops a session through the desktop's own ownership checks.
+    let (stop, mut stops) = tokio::sync::mpsc::unbounded_channel();
+    let source_name = source.name.clone();
+    source.stop = Some(stop);
+    // `Preview` is not Clone; the stop worker needs its own handle to the same
+    // state. `State::inner()` borrows, so move the whole preview under an Arc in
+    // the builder and clone the Arc for the worker.
+    // The stop worker needs only the route and home, which are plain data the
+    // preview owns; copy them here so it does not borrow the preview.
+    let (stop_ssh, stop_home) = preview.stop_target();
+    async_runtime::spawn(async move {
+        while let Some(reply) = stops.recv().await {
+            let _ = reply
+                .send(terminal::stop_session(stop_ssh.as_ref(), &stop_home, &source_name).await);
+        }
+    });
     // Phone-safe projection: the saved pin and project labels only. Never the
     // desktop's full settings or any live route.
     let bootstrap = Bootstrap {

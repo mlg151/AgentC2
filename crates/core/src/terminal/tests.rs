@@ -526,6 +526,7 @@ fn check_phone_observer(
             let (input, mut commands) = tokio::sync::mpsc::unbounded_channel();
             let source = ObservedTerminal {
                 managed: false,
+                stop: None,
                 name: name.into(),
                 host_id: "fixture".into(),
                 display,

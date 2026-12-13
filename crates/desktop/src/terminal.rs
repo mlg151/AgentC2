@@ -80,6 +80,7 @@ impl Preview {
             health: None,
             input: terminal.input.clone(),
             managed: terminal.managed,
+            stop: None,
         })
     }
 
@@ -87,6 +88,11 @@ impl Preview {
         list_sessions(self.route(), &self.home)
             .await
             .map_err(|_| "Could not list sessions on the selected tmux route".into())
+    }
+
+    /// Route and home for a companion that must act without an attachment.
+    pub(super) fn stop_target(&self) -> (Option<(String, u16)>, PathBuf) {
+        (self.ssh.clone(), self.home.clone())
     }
 
     fn route(&self) -> Route<'_> {
@@ -159,6 +165,35 @@ pub(super) async fn terminal_create(
 /// a separate command, so this never closes the view by accident.
 #[tauri::command]
 pub(super) async fn terminal_stop(preview: State<'_, Preview>) -> Result<(), String> {
+    stop_attached(&preview).await
+}
+
+/// Stop one named managed session on an explicit route. Used by the phone, which
+/// has no attachment of its own, so it needs the name rather than the preview.
+pub(super) async fn stop_session(
+    ssh: Option<&(String, u16)>,
+    home: &Path,
+    name: &str,
+) -> Result<(), String> {
+    let route = ssh.map_or(Route::Local, |(target, port)| Route::Ssh {
+        target,
+        port: *port,
+    });
+    let provider = list_sessions(route, home)
+        .await
+        .map_err(|_| "Could not list sessions on the selected tmux route".to_owned())?
+        .into_iter()
+        .find(|row| row.id == name)
+        .map(|row| row.provider);
+    super::session_ops::stop_plan(Some(name), name, provider)?;
+    agentc2_core::terminal::kill_session(route, home, name)
+        .await
+        .map_err(|_| "The session could not be stopped".to_owned())
+}
+
+/// Stop the attached managed session. Shared by the desktop command and the
+/// phone, so both end a session the same way and with the same ownership checks.
+pub(super) async fn stop_attached(preview: &Preview) -> Result<(), String> {
     // Read the name in its own scope: a guard held across an await is not Send.
     let name = {
         let state = preview.lock()?;

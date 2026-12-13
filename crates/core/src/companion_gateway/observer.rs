@@ -40,7 +40,14 @@ pub struct ObservedTerminal {
     pub input: Option<tokio::sync::mpsc::UnboundedSender<Input>>,
     /// True when this preview created the session, so the phone may stop it.
     pub managed: bool,
+    /// Ends the managed session on the host. Supplied by the desktop so the
+    /// phone reuses its ownership checks instead of reimplementing them.
+    pub stop: Option<StopSession>,
 }
+
+/// A sender that resolves once the desktop has stopped the attached session.
+pub type StopSession =
+    tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<Result<(), String>>>;
 
 pub(super) fn inventory(
     source: Option<&ObservedTerminal>,
@@ -400,6 +407,64 @@ impl View {
                 };
                 send_json(socket, reply).await
             }
+            "stop" | "interrupt" => {
+                // Only a session this preview created is its to end, and the
+                // phone must be its controller. Mirrors the deployed guard.
+                if !source.managed || !self.control.permits(client_id) {
+                    return send_json_error(
+                        socket,
+                        Some(&request.id),
+                        "This action is only available for AgentC2 sessions",
+                    )
+                    .await;
+                }
+                if request.method == "interrupt" {
+                    // Interrupt sends Ctrl-C through the client, which the
+                    // deployed helper does with `send-keys C-c`.
+                    if let Some(input) = &source.input {
+                        let _ = input.send(Input::Write(vec![0x03]));
+                    }
+                    let reply: Message<'_, ()> = Message::Reply {
+                        id: &request.id,
+                        result: None,
+                    };
+                    return send_json(socket, reply).await;
+                }
+                let Some(stop) = &source.stop else {
+                    return send_json_error(
+                        socket,
+                        Some(&request.id),
+                        "Stopping is unavailable in this preview",
+                    )
+                    .await;
+                };
+                let (reply, result) = tokio::sync::oneshot::channel();
+                if stop.send(reply).is_err() {
+                    return send_json_error(
+                        socket,
+                        Some(&request.id),
+                        "Stopping is unavailable in this preview",
+                    )
+                    .await;
+                }
+                match result.await {
+                    Ok(Ok(())) => {
+                        let msg: Message<'_, ()> = Message::Reply {
+                            id: &request.id,
+                            result: None,
+                        };
+                        send_json(socket, msg).await
+                    }
+                    _ => {
+                        send_json_error(
+                            socket,
+                            Some(&request.id),
+                            "The session could not be stopped",
+                        )
+                        .await
+                    }
+                }
+            }
             _ => {
                 send_json_error(socket, Some(&request.id), "Unsupported companion operation").await
             }
@@ -571,7 +636,7 @@ fn decode(pending: &mut Vec<u8>, bytes: &[u8]) -> String {
 /// two are read together; the gateway's `TERMINAL_METHODS` is checked against it.
 /// Only the cross-side test reads it, so it exists for that check alone.
 #[cfg(test)]
-pub(super) const HANDLED: [&str; 9] = [
+pub(super) const HANDLED: [&str; 11] = [
     "terminal:open",
     "terminal:ready",
     "terminal:state",
@@ -581,11 +646,25 @@ pub(super) const HANDLED: [&str; 9] = [
     "terminal:write",
     "terminal:resize",
     "terminal:close",
+    "stop",
+    "interrupt",
 ];
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_phone_may_stop_only_a_session_it_controls() {
+        // The condition the `stop` and `interrupt` branches check before acting.
+        let controlled = Control::Phone("web:a".into());
+        assert!(controlled.permits("web:a"), "controller may stop");
+        assert!(!controlled.permits("web:b"), "another phone may not");
+        assert!(
+            !Control::Desktop.permits("web:a"),
+            "desktop control is not phone control"
+        );
+    }
 
     #[test]
     fn shares_control_with_the_native_viewer_until_the_phone_takes_it() {
