@@ -17,6 +17,10 @@ const api = Object.fromEntries(['open', 'ready', 'history', 'take', 'submit', 'r
 api.onEvents = (callback) => listen('chat:events', callback);
 api.onState = (callback) => listen('chat:state', callback);
 const refresh = () => window.invokeChat('refresh');
-window.qaMountChat = (props = {}) => root.render(<main style={{ height: '100dvh', maxWidth: 1000, margin: 'auto', display: 'flex', flexDirection: 'column' }}><ChatView api={api} sessionId="chat-0123456789abcdef0123456789abcdef" hostId="fixture" onRefresh={refresh} {...props} /></main>);
+// `root.render` is asynchronous, so a caller that renders and then immediately
+// inspects state races the commit. Resolve after two frames, when React has
+// flushed and effects have run.
+const commit = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+window.qaMountChat = (props = {}) => { root.render(<main style={{ height: '100dvh', maxWidth: 1000, margin: 'auto', display: 'flex', flexDirection: 'column' }}><ChatView api={api} sessionId="chat-0123456789abcdef0123456789abcdef" hostId="fixture" onRefresh={refresh} {...props} /></main>); return commit(); };
 window.qaUnmountChat = () => root.render(<p>Chat fixture unmounted</p>);
 window.qaMountChat();
