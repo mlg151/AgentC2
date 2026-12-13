@@ -151,6 +151,18 @@ async function main() {
     await page.screenshot({ path: path.join(evidence, 'phone-round-trip.png') });
     console.log('PASS packaged phone PWA observes native terminal output over authenticated HTTPS/WebSocket');
 
+    // The preview attaches to this session rather than creating it, so the row
+    // must not claim ownership: that is what gates the phone's stop, interrupt,
+    // and rename, and what keeps them from acting on someone else's session.
+    // The PWA requests the inventory on connect, so the reply is already logged.
+    const inventory = messages.find((frame) => Array.isArray(frame.result?.sessions));
+    assert.ok(inventory, 'the phone must receive an inventory reply');
+    const row = inventory.result.sessions[0];
+    assert.equal(row.managed, false, 'an attached session must not report as managed');
+    assert.equal(row.canStop, false, 'the phone must not offer to stop an attached session');
+    assert.equal(row.canInterrupt, false);
+    assert.equal(row.kind, 'external-tmux');
+
     if (process.env.AGENTC2_PREVIEW_CHECK_PHONE_EXIT === '1') {
       execFileSync('tmux', ['-S', path.join(fixture, `tmux-${process.getuid()}`, 'default'), 'detach-client', '-s', `=${session}`]);
       await page.getByText('Stale — host unavailable', { exact: false }).waitFor();
