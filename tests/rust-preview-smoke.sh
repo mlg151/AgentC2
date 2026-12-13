@@ -61,6 +61,12 @@ if [[ ${AGENTC2_PREVIEW_CHECK_PROJECT_EXPORT:-0} == 1 && ${AGENTC2_PREVIEW_CHECK
   printf 'Invalid packaged-preview check combination: AGENTC2_PREVIEW_CHECK_NOTES_EXPORT needs AGENTC2_PREVIEW_CHECK_PROJECT_EXPORT to be 0\n' >&2
   exit 2
 fi
+if [[ ${AGENTC2_PREVIEW_CHECK_CHAT_RENAME:-0} == 1 && ${AGENTC2_PREVIEW_CHECK_CHAT_PAGES:-0} == 1 ]]; then
+  # Pagination rewrites the chat fixture with padding rows, which displaces the
+  # rename control; the two checks need different fixtures.
+  printf 'Invalid packaged-preview check combination: AGENTC2_PREVIEW_CHECK_CHAT_RENAME needs AGENTC2_PREVIEW_CHECK_CHAT_PAGES to be 0\n' >&2
+  exit 2
+fi
 if [[ ${AGENTC2_PREVIEW_CHECK_CHAT:-0} == 1 && ${AGENTC2_PREVIEW_CHECK_ATTACH:-0} == 1 ]]; then
   # Chat resizes the window for its sidebar, which the attached terminal needs wide.
   printf 'Invalid packaged-preview check combination: AGENTC2_PREVIEW_CHECK_CHAT needs AGENTC2_PREVIEW_CHECK_ATTACH to be 0\n' >&2
@@ -472,6 +478,7 @@ if [[ ${AGENTC2_PREVIEW_CHECK_CHAT:-0} == 1 ]]; then
       # so stop at the first `rename` match instead of the last.
       read -r click_x click_y < <(tesseract "$evidence/chat-rename-typed.png" stdout --psm 6 tsv 2>/dev/null |
         awk '$1 == 5 && $12 == "Check" && $8 > 740 && !found++ { y=int($8 + $10 / 2) } END { if (y) print 78, y }')
+      printf 'rename click at %s,%s\n' "$click_x" "$click_y" >&2
       xdotool mousemove --window "$window" "$click_x" "$click_y" click 1
       # The answer wraps in the narrow sidebar, so check it one word at a time.
       wait_rendered 'Worker would store' "$evidence/chat-rename-accepted.png"
@@ -506,7 +513,7 @@ if [[ ${AGENTC2_PREVIEW_CHECK_CHAT:-0} == 1 ]]; then
     xdotool mousemove --window "$window" "$click_x" "$click_y" click 1
     wait_rendered 'Pending caf' "$evidence/chat-first-page-restored.png" '285x430+0+110'
     printf 'PASS packaged chat inventory pages forward and back and opens later transcripts\n'
-  else
+  elif [[ ${AGENTC2_PREVIEW_CHECK_CHAT_RENAME:-0} != 1 ]]; then
     for text in 'Pending caf' 'Pruned fixture' 'waiting' 'stopped'; do
       [[ $(<"$evidence/rendered.txt") == *"$text"* ]]
     done
