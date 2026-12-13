@@ -202,11 +202,10 @@ jobs:
           export PATH="$CARGO_HOME/bin:$PATH"
           npm run build:rust-preview
           cargo clippy --locked -p agentc2-ui --target wasm32-unknown-unknown -- -D warnings
-          # The desktop IPC handlers and the whole workspace suite. `rust-platforms`
-          # only runs the platform-independent crates, so these have no other job.
+          # `rust-workspace.cjs` below runs the workspace and desktop IPC tests;
+          # `rust-platforms` clippy excludes the desktop shell, which needs a
+          # webview, so lint it here.
           cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo test --locked --workspace
-          cargo test --locked -p agentc2-desktop --features preview-test
       - name: Linux python suites including the Rust contract suite
         env:
           CARGO_HOME: ${{ runner.temp }}/rust/cargo
