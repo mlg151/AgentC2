@@ -3,8 +3,8 @@
 use js_sys::Function;
 use js_sys::Promise;
 use leptos::{html, mount::mount_to_body, prelude::*};
-use wasm_bindgen_futures::{JsFuture, spawn_local};
 use wasm_bindgen::{JsValue, closure::Closure, prelude::wasm_bindgen};
+use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 mod attention;
 mod chat;
