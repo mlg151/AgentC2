@@ -195,12 +195,16 @@ jobs:
           RUSTUP_HOME: ${{ runner.temp }}/rust/rustup
           CARGO_PROFILE_DEV_DEBUG: '0'
         run: |
-          # The deb preview package is still built by the release job; this job
-          # proves the desktop IPC handlers and the WASM shell compile and pass.
+          # This job proves the desktop IPC handlers and the WASM shell compile
+          # and pass, and builds the deb so the packaged checks have something to
+          # run against. The release job publishes Electron packages only.
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libwebkit2gtk-4.1-dev
+          sudo apt-get install -y --no-install-recommends pkg-config libwebkit2gtk-4.1-dev xvfb xdotool imagemagick tesseract-ocr dbus-x11
           export PATH="$CARGO_HOME/bin:$PATH"
           npm run build:rust-preview
+          # The deb the packaged checks extract. Debug profile keeps the build
+          # short; the preview is never shipped from here.
+          (cd crates/desktop && npx --yes --package=@tauri-apps/cli@2.12.3 tauri build --debug --features preview --bundles deb -- --locked)
           cargo clippy --locked -p agentc2-ui --target wasm32-unknown-unknown -- -D warnings
           # `rust-workspace.cjs` below runs the workspace and desktop IPC tests;
           # `rust-platforms` clippy excludes the desktop shell, which needs a
@@ -216,7 +220,19 @@ jobs:
           # toolchain must be on PATH for the suite runner as well.
           export PATH="$CARGO_HOME/bin:$PATH"
           node scripts/run-tests.cjs linux-python
-      - run: npx playwright-core install chromium
+      # The packaged checks extract the deb built above and drive it under Xvfb.
+      # They are optional in the suite inventory because they need a display,
+      # WebKitGTK, xdotool, ImageMagick, and Tesseract; this job has all of them.
+      - name: Packaged preview checks
+        env:
+          AGENTC2_PREVIEW_MATRIX_RUNS: '2'
+        run: |
+          # The phone check needs a companion-only bundle and a local Chromium.
+          npx --yes vite@latest build --mode companion --outDir test-results/rust-companion-ui --emptyOutDir
+          npx playwright-core install chromium
+          export AGENTC2_COMPANION_BUILD="$PWD/test-results/rust-companion-ui"
+          export AGENTC2_PREVIEW_CHROMIUM="$(node -e "console.log(require('playwright-core').chromium.executablePath())")"
+          ./scripts/check-rust-packaged.sh
       - run: node scripts/run-tests.cjs linux-web
       - run: xvfb-run -a node scripts/run-tests.cjs linux-chat
       - name: Terminal, workspace, SPECOPS, and companion regressions
