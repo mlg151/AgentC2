@@ -607,6 +607,18 @@ fn check_phone_observer(
             assert_eq!(session["hostId"], "fixture");
             assert_eq!(session["kind"], "external-tmux");
             assert_eq!(session["canAttach"], true);
+            // Every field the phone's `Session` type requires must be present, or
+            // its terminal view refuses to render the row.
+            for field in [
+                "id", "hostId", "hostName", "provider", "title", "cwd", "kind", "state",
+                "transport", "managed", "canAttach", "canInterrupt", "canResume", "canStop",
+                "stale",
+            ] {
+                assert!(
+                    session.get(field).is_some(),
+                    "session row is missing {field}: {session}"
+                );
+            }
             // The preview created this fixture, so the phone may stop it.
             assert_eq!(session["managed"], true);
             assert_eq!(session["canStop"], true);
