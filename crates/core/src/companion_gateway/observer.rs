@@ -162,7 +162,9 @@ impl View {
         expires_at: u64,
         client_id: &str,
     ) -> bool {
-        let id = request.args.first().and_then(Value::as_str);
+        // The first argument is the opaque handle from `terminal:open`, never the
+        // session name; passing a name yields "Terminal view not found".
+        let handle_arg = request.args.first().and_then(Value::as_str);
         if request.method == "terminal:open" {
             let host = request.args.get(3).and_then(Value::as_str);
             let host = match request.args.get(3) {
@@ -170,7 +172,7 @@ impl View {
                 _ => host,
             };
             let display = source.display.borrow().clone();
-            if id != Some(source.name.as_str())
+            if handle_arg != Some(source.name.as_str())
                 || host != Some(source.host_id.as_str())
                 || display.status().3.is_some()
             {
@@ -200,7 +202,7 @@ impl View {
         let Some((id, display)) = self
             .handle
             .as_ref()
-            .filter(|(handle, _)| id == Some(handle.as_str()))
+            .filter(|(handle, _)| handle_arg == Some(handle.as_str()))
         else {
             return send_json_error(socket, Some(&request.id), "Terminal view not found").await;
         };

@@ -707,6 +707,16 @@ fn check_phone_observer(
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
             assert_eq!(*renamed.lock().unwrap(), vec!["Rust client".to_owned()]);
+            // The first argument of every call is the handle from `terminal:open`.
+            // Passing the session name instead is refused, not silently accepted.
+            assert_eq!(
+                call(&mut phone, "terminal:state", json!([name])).await["error"],
+                "Terminal view not found"
+            );
+            assert!(call(&mut phone, "terminal:state", json!([handle]))
+                .await
+                .get("result")
+                .is_some());
             // Pinning is a workspace.json write the preview does not perform, so
             // it names that instead of an unknown operation.
             let pinned = call(&mut phone, "session:pin", json!([handle, true])).await;
