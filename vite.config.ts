@@ -44,7 +44,12 @@ export default defineConfig(({ mode }) => ({
     },
   }, react(), { name: 'agentc2-build-info', generateBundle() { this.emitFile({ type: 'asset', fileName: 'build-info.json', source: JSON.stringify({ version, revision }) }); } }],
   base: './',
-  server: { host: '127.0.0.1', port: 5173, strictPort: true },
+  server: {
+    host: '127.0.0.1', port: 5173, strictPort: true,
+    // The Rust crates build into target/, which holds tens of thousands of
+    // files; watching it exhausts the inotify limit and fails the next suite.
+    watch: { ignored: ['**/target/**', '**/crates/**/target/**'] },
+  },
   // Preserve generated statement boundaries when mapping V8 coverage to TSX.
   build: { sourcemap: process.env.AGENTC2_COVERAGE === '1', minify: process.env.AGENTC2_COVERAGE !== '1', rollupOptions: { input: mode === 'companion' ? { companion: 'companion.html' } : { desktop: 'index.html', companion: 'companion.html' } } },
 }));
