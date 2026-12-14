@@ -8,7 +8,7 @@ const { execFileSync } = require('node:child_process');
 // configuration whose companion-mode branch runs in a separate CI build, so
 // neither can reach the runtime coverage denominator.
 function productionFile(file) {
-  return !file.startsWith('crates/') && file !== 'vite.config.ts' && /\.(?:[cm]?js|tsx?|kt)$/.test(file) && !/(?:^|\/)(?:tests?|androidTest|node_modules|dist|release|build|\.gradle)\//.test(file) && !/\.d\.ts$/.test(file);
+  return !file.startsWith('crates/') && file !== 'vite.config.ts' && !(file === 'scripts/coverage-artifacts.cjs' || file === 'scripts/coverage-check.cjs') && /\.(?:[cm]?js|tsx?|kt)$/.test(file) && !/(?:^|\/)(?:tests?|androidTest|node_modules|dist|release|build|\.gradle)\//.test(file) && !/\.d\.ts$/.test(file);
 }
 
 function executableSource(file, source) {

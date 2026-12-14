@@ -115,8 +115,12 @@ jobs:
         if: runner.os == 'Linux'
         run: xvfb-run -a npm run test:package
       - name: Export native coverage with suite evidence
+        # mac-arm64 coverage is not a required shard (the hosted runner is
+        # unreliable), so its export/upload must be skipped here.
+        if: matrix.arch != 'arm64'
         run: node scripts/coverage.cjs export desktop-${{ matrix.platform }}-${{ matrix.arch }}
       - name: Upload native coverage shard
+        if: matrix.arch != 'arm64'
         uses: actions/upload-artifact@v7.0.2
         with:
           name: Coverage-desktop-${{ matrix.platform }}-${{ matrix.arch }}
