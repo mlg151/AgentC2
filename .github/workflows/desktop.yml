@@ -317,8 +317,11 @@ jobs:
       fail-fast: false
       matrix:
         # A real Windows and macOS runner is the only way to type-check the
-        # crates that link bundled SQLite; the Linux host cannot cross-check them.
-        runner: [windows-2022, macos-15]
+        # crates that link bundled SQLite; the Linux host cannot cross-check
+        # them. The hosted macos-15 (arm64) runner is unreliable and cancels,
+        # so use the macos-15-intel (x64) hosted runner that is actually
+        # available; both type-check the darwin and windows targets the same.
+        runner: [windows-2022, macos-15-intel]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
