@@ -44,7 +44,6 @@ jobs:
         with:
           node-version-file: .nvmrc
           architecture: ${{ matrix.arch }}
-          cache: npm
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.11'
@@ -163,7 +162,6 @@ jobs:
       - uses: actions/setup-node@v7.1.0
         with:
           node-version-file: .nvmrc
-          cache: npm
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.11'
@@ -280,7 +278,6 @@ jobs:
       - uses: actions/setup-node@v7.1.0
         with:
           node-version-file: .nvmrc
-          cache: npm
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.11'
@@ -370,7 +367,6 @@ jobs:
       - uses: actions/setup-node@v7.1.0
         with:
           node-version-file: .nvmrc
-          cache: npm
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.11'
@@ -486,7 +482,6 @@ jobs:
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: '22'
-          cache: npm
       - run: npm ci
       - run: npx playwright-core install --with-deps chromium
       - uses: actions/download-artifact@v8.0.2
