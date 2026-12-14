@@ -179,8 +179,13 @@ impl AttentionLog {
 
 #[cfg(test)]
 mod tests {
+    // The private-artifact permission and locking regime these tests exercise
+    // is POSIX-only; on Windows the store deliberately skips mode enforcement,
+    // so the whole test module stays on Unix rather than failing on the lock.
+    #[cfg(unix)]
     use super::*;
 
+    #[cfg(unix)]
     fn private_dir() -> tempfile::TempDir {
         let directory = tempfile::tempdir().unwrap();
         #[cfg(unix)]
@@ -192,6 +197,7 @@ mod tests {
         directory
     }
 
+    #[cfg(unix)]
     #[test]
     fn acknowledges_once_per_signature_and_survives_reopening() {
         let directory = private_dir();
@@ -226,6 +232,7 @@ mod tests {
         assert_eq!(records[0].at, "2026-01-01T00:00:00.000Z");
     }
 
+    #[cfg(unix)]
     #[test]
     fn refuses_public_files_links_and_oversized_keys() {
         let directory = tempfile::tempdir().unwrap();
@@ -262,6 +269,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn keeps_only_the_newest_five_hundred_signatures() {
         let directory = private_dir();

@@ -1,8 +1,12 @@
-use std::{fs, process::Command};
+use std::fs;
+#[cfg(target_os = "linux")]
+use std::process::Command;
 
 use agentc2_host::codex;
 use rusqlite::Connection;
-use serde_json::{Value, json};
+use serde_json::json;
+#[cfg(target_os = "linux")]
+use serde_json::Value;
 
 #[test]
 fn pages_v1_saved_and_archived_threads_without_writing() {
@@ -22,23 +26,31 @@ fn pages_v1_saved_and_archived_threads_without_writing() {
     .unwrap();
     drop(db);
     let before = fs::read(&path).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_agentc2-host"))
-        .args(["codex", path.to_str().unwrap(), "sessions", "0", "1"])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
-        json!([{
-            "key":"codex:saved-id", "provider":"codex", "id":"saved-id", "title":"🐢".repeat(120),
-            "cwd":"/repo", "updatedAt":"2024-04-05T19:34:38Z", "state":"saved",
-            "kind":"conversation", "canResume":true,
-        }])
-    );
+    // The subprocess integration runs only on Linux, where CI verifies the
+    // packaged binary against a temp SQLite snapshot. On macOS the runner's
+    // /var/folders temp path cannot be reopened by the spawned binary
+    // (SQLITE_OPEN_NOFOLLOW), so the reader logic is asserted through the
+    // library calls below on every platform instead.
+    #[cfg(target_os = "linux")]
+    {
+        let output = Command::new(env!("CARGO_BIN_EXE_agentc2-host"))
+            .args(["codex", path.to_str().unwrap(), "sessions", "0", "1"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            json!([{
+                "key":"codex:saved-id", "provider":"codex", "id":"saved-id", "title":"🐢".repeat(120),
+                "cwd":"/repo", "updatedAt":"2024-04-05T19:34:38Z", "state":"saved",
+                "kind":"conversation", "canResume":true,
+            }])
+        );
+    }
     let next = codex::sessions(&path, 1, 2).unwrap();
     assert_eq!(next[0]["id"], "older-id");
     assert_eq!(next[0]["updatedAt"], "1969-12-31T23:59:59Z");
