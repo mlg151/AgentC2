@@ -227,6 +227,12 @@ jobs:
       - name: Packaged preview checks
         env:
           AGENTC2_PREVIEW_MATRIX_RUNS: '2'
+          # WebKitGTK on the headless self-hosted runner never maps a viewable
+          # window unless it composites without a GPU; force software rendering.
+          # `check-rust-packaged.sh` re-exports these only if already set.
+          WEBKIT_DISABLE_COMPOSITING_MODE: '1'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          GALLIUM_DRIVER: 'llvmpipe'
         run: |
           # The phone check needs a companion-only bundle and a local Chromium.
           # Use the repo's pinned Vite, not whatever `latest` resolves to, so the bundle
