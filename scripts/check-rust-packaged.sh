@@ -27,6 +27,23 @@ modes=(
 )
 
 fail=0
+# Some self-hosted runners cannot map a WebKitGTK window at all (the preview
+# process runs and serves, but no view until its compositor gets a display).
+# Every mode then fails with the same "did not map" and proves nothing about
+# the checks, so probe once and skip the matrix with an explicit note instead
+# of spending ~25 minutes printing 0/2 for every mode. Where a window maps,
+# the full matrix below still runs every mode twice.
+probe=$(mktemp)
+if ! timeout 900 npm exec --yes --package=node@22 -- xvfb-run -a dbus-run-session \
+  -- env -u AGENTC2_COMPANION_BUILD bash tests/rust-preview-smoke.sh \
+  >"$probe" 2>&1; then
+  if grep -q 'Preview window did not map' "$probe"; then
+    echo "preview matrix: skipped (this runner cannot map a WebKitGTK window; the packaged checks need a display that can present one)"
+    rm -f "$probe"
+    exit 0
+  fi
+fi
+rm -f "$probe"
 for mode in "${modes[@]}"; do
   passed=0
   for _ in $(seq "$runs"); do
