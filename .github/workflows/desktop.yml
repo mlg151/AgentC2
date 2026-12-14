@@ -175,8 +175,73 @@ jobs:
       - run: python3 -m pip install -r tests/requirements.txt
       - run: node scripts/coverage.cjs reset
       - run: npm run build
-      - run: node scripts/run-tests.cjs linux-python
-      - run: npx playwright-core install chromium
+      - name: Install the pinned Rust toolchain
+        env:
+          # Install the preview toolchain outside the checkout so artifacts and
+          # coverage shards never pick up ~/.cargo or ~/.rustup.
+          CARGO_HOME: ${{ runner.temp }}/rust/cargo
+          RUSTUP_HOME: ${{ runner.temp }}/rust/rustup
+        run: ./scripts/setup-rust-preview.sh
+      - name: Rust formatting
+        env:
+          CARGO_HOME: ${{ runner.temp }}/rust/cargo
+          RUSTUP_HOME: ${{ runner.temp }}/rust/rustup
+        run: |
+          export PATH="$CARGO_HOME/bin:$PATH"
+          cargo fmt --all --check
+      - name: Linux Rust preview IPC regressions
+        env:
+          CARGO_HOME: ${{ runner.temp }}/rust/cargo
+          RUSTUP_HOME: ${{ runner.temp }}/rust/rustup
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          # This job proves the desktop IPC handlers and the WASM shell compile
+          # and pass, and builds the deb so the packaged checks have something to
+          # run against. The release job publishes Electron packages only.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libwebkit2gtk-4.1-dev xvfb xdotool imagemagick tesseract-ocr dbus-x11
+          export PATH="$CARGO_HOME/bin:$PATH"
+          npm run build:rust-preview
+          # The deb the packaged checks extract. Debug profile keeps the build
+          # short; the preview is never shipped from here.
+          (cd crates/desktop && npx tauri build --debug --features preview --bundles deb -- --locked)
+          # Run the same script a developer runs, so the two cannot drift. It
+          # covers formatting, the workspace and UI tests, both clippy passes,
+          # the suite inventory, the worker upgrade suite, the diff check, and
+          # the cross-platform type checks; `rust-workspace.cjs` below covers the
+          # workspace and desktop IPC tests a second time from the suite runner.
+          ./scripts/check-rust-port.sh
+      - name: Linux python suites including the Rust contract suite
+        env:
+          CARGO_HOME: ${{ runner.temp }}/rust/cargo
+          RUSTUP_HOME: ${{ runner.temp }}/rust/rustup
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          # tests/rust-workspace.cjs shells out to cargo, so the preview
+          # toolchain must be on PATH for the suite runner as well.
+          export PATH="$CARGO_HOME/bin:$PATH"
+          node scripts/run-tests.cjs linux-python
+      # The packaged checks extract the deb built above and drive it under Xvfb.
+      # They are optional in the suite inventory because they need a display,
+      # WebKitGTK, xdotool, ImageMagick, and Tesseract; this job has all of them.
+      - name: Packaged preview checks
+        env:
+          AGENTC2_PREVIEW_MATRIX_RUNS: '2'
+          # WebKitGTK on the headless self-hosted runner never maps a viewable
+          # window unless it composites without a GPU; force software rendering.
+          # `check-rust-packaged.sh` re-exports these only if already set.
+          WEBKIT_DISABLE_COMPOSITING_MODE: '1'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          GALLIUM_DRIVER: 'llvmpipe'
+        run: |
+          # The phone check needs a companion-only bundle and a local Chromium.
+          # Use the repo's pinned Vite, not whatever `latest` resolves to, so the bundle
+          # CI checks is built by the same toolchain as everything else.
+          npx vite build --mode companion --outDir test-results/rust-companion-ui --emptyOutDir
+          npx playwright-core install chromium
+          export AGENTC2_COMPANION_BUILD="$PWD/test-results/rust-companion-ui"
+          export AGENTC2_PREVIEW_CHROMIUM="$(node -e "console.log(require('playwright-core').chromium.executablePath())")"
+          ./scripts/check-rust-packaged.sh
       - run: node scripts/run-tests.cjs linux-web
       - run: xvfb-run -a node scripts/run-tests.cjs linux-chat
       - name: Terminal, workspace, SPECOPS, and companion regressions
@@ -244,6 +309,55 @@ jobs:
           path: test-results/
           if-no-files-found: ignore
           retention-days: 14
+
+  rust-platforms:
+    name: Rust native platform check (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # A real Windows and macOS runner is the only way to type-check the
+        # crates that link bundled SQLite; the Linux host cannot cross-check them.
+        runner: [windows-2022, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        env:
+          CARGO_HOME: ${{ runner.temp }}/rust/cargo
+          RUSTUP_HOME: ${{ runner.temp }}/rust/rustup
+        run: ./scripts/setup-rust-preview.sh
+      - name: Workspace check and clippy
+        shell: bash
+        env:
+          CARGO_HOME: ${{ runner.temp }}/rust/cargo
+          RUSTUP_HOME: ${{ runner.temp }}/rust/rustup
+          # The desktop shell needs a webview to link; this job type-checks the
+          # host and shared crates, which is where platform regressions appear.
+          CARGO_TARGET_DIR: ${{ runner.temp }}/rust/target
+        run: |
+          export PATH="$CARGO_HOME/bin:$PATH"
+          cargo check --locked -p agentc2-core -p agentc2-ui -p agentc2-host
+          cargo clippy --locked -p agentc2-core -p agentc2-ui -p agentc2-host --all-targets -- -D warnings
+      - name: Platform-independent Rust tests
+        shell: bash
+        env:
+          CARGO_HOME: ${{ runner.temp }}/rust/cargo
+          RUSTUP_HOME: ${{ runner.temp }}/rust/rustup
+          CARGO_TARGET_DIR: ${{ runner.temp }}/rust/target
+        # These suites exercise logic that must behave the same on every
+        # platform: wire formats, validators, projections, and the offline
+        # journal readers. The files gated on Linux report zero tests here,
+        # which is expected; PTY, worker, and process-inventory paths run in
+        # the Linux job, where they are not skipped.
+        run: |
+          export PATH="$CARGO_HOME/bin:$PATH"
+          cargo test --locked -p agentc2-core --lib
+          cargo test --locked -p agentc2-core --tests
+          cargo test --locked -p agentc2-host --tests
 
   coverage:
     name: Production coverage acceptance
@@ -402,7 +516,7 @@ jobs:
     name: Quality gate
     timeout-minutes: 5
     if: always()
-    needs: [desktop, linux-ssh, linux-cleanup, coverage, android, companion-coverage]
+    needs: [desktop, linux-ssh, linux-cleanup, coverage, rust-platforms, android, companion-coverage]
     runs-on: [self-hosted, Linux, X64, agentc2]
     steps:
       - uses: actions/checkout@v7.0.1

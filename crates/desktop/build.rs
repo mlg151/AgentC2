@@ -1,0 +1,36 @@
+fn main() {
+    // The embedded frontend is a separate build (`npm run build:rust-preview`).
+    // Without these hints `cargo build` keeps a stale bundle, which once hid a
+    // UI change through several rebuilds.
+    println!("cargo:rerun-if-changed=frontend-dist");
+    println!("cargo:rerun-if-changed=ui/index.html");
+    println!("cargo:rerun-if-changed=ui/preview.js");
+    println!("cargo:rerun-if-changed=ui/preview.css");
+    println!("cargo:rerun-if-changed=ui/terminal.js");
+    #[cfg(feature = "preview")]
+    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
+        tauri_build::AppManifest::new().commands(&[
+            "terminal_snapshot",
+            "terminal_poll",
+            "terminal_input",
+            "terminal_resize",
+            "workspace_snapshot",
+            "workspace_export_metadata",
+            "terminal_inventory",
+            "terminal_attach",
+            "terminal_detach",
+            "terminal_reconnect",
+            "terminal_history",
+            "terminal_create",
+            "terminal_stop",
+            "terminal_rename",
+            "chat_snapshot",
+            "chat_history",
+            "chat_rename_plan",
+            "attention_inbox",
+            "attention_acknowledge",
+            "local_host_resources",
+        ]),
+    ))
+    .expect("configure preview IPC");
+}

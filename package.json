@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "concurrently -k \"vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5173 && cross-env NODE_ENV=development electron .\"",
     "build": "tsc --noEmit && vite build",
+    "build:rust-preview": "cargo build --locked -p agentc2-ui --release --target wasm32-unknown-unknown --target-dir target && wasm-bindgen --target web --no-typescript --out-dir crates/desktop/ui/.generated target/wasm32-unknown-unknown/release/agentc2_ui.wasm && vite build --config crates/desktop/ui/vite.config.mjs",
     "start": "cross-env NODE_ENV=production electron .",
     "dist": "npm run build && electron-builder --publish never",
     "test:terminal": "npm run build && node tests/terminal.e2e.cjs",
@@ -72,6 +73,7 @@
   },
   "devDependencies": {
     "@electron/osx-sign": "1.3.3",
+    "@tauri-apps/cli": "2.12.3",
     "@types/node": "^22.10.0",
     "@types/qrcode": "^1.5.6",
     "@types/react": "^19.0.0",

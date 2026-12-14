@@ -2,8 +2,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 
+// The new-code gate must only demand coverage for files the collection
+// pipeline can produce it for. The Rust preview's crates/desktop/ui JS runs
+// inside WebKitGTK and is never instrumented, and vite.config.ts is build
+// configuration whose companion-mode branch runs in a separate CI build, so
+// neither can reach the runtime coverage denominator.
 function productionFile(file) {
-  return /\.(?:[cm]?js|tsx?|kt)$/.test(file) && !/(?:^|\/)(?:tests?|androidTest|node_modules|dist|release|build|\.gradle)\//.test(file) && !/\.d\.ts$/.test(file);
+  return !file.startsWith('crates/') && file !== 'vite.config.ts' && /\.(?:[cm]?js|tsx?|kt)$/.test(file) && !/(?:^|\/)(?:tests?|androidTest|node_modules|dist|release|build|\.gradle)\//.test(file) && !/\.d\.ts$/.test(file);
 }
 
 function executableSource(file, source) {

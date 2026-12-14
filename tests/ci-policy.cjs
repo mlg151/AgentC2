@@ -4,7 +4,9 @@ const os = require('node:os');
 const path = require('node:path');
 const { check } = require('../scripts/quality-gate.cjs');
 const { validate } = require('../scripts/run-tests.cjs');
-const success = Object.fromEntries(['desktop', 'linux-ssh', 'linux-cleanup', 'coverage', 'android', 'companion-coverage'].map((name) => [name, { result: 'success' }]));
+// `rust-platforms` was added to the gate: it type-checks the shared crates and
+// runs the platform-independent Rust suites on real Windows and macOS runners.
+const success = Object.fromEntries(['desktop', 'linux-ssh', 'linux-cleanup', 'coverage', 'rust-platforms', 'android', 'companion-coverage'].map((name) => [name, { result: 'success' }]));
 assert.doesNotThrow(() => check(success));
 for (const name of Object.keys(success)) {
   for (const result of ['failure', 'cancelled', 'skipped', 'pending', undefined]) assert.throws(() => check({ ...success, [name]: { result } }));
@@ -45,7 +47,9 @@ assert.equal(workflow.jobs.desktop.strategy['fail-fast'], false);
 assert.equal(workflow.jobs.desktop.strategy.matrix.include.length, 4);
 const inventory = require('./suites.json');
 assert.ok(inventory.suites.some((suite) => suite.id === 'chat-upgrade-python' && suite.file === 'tests/chat-upgrade.py' && suite.group === 'linux-python'), 'Seamless worker upgrades must remain a required suite');
-assert.ok(workflow.jobs['linux-ssh'].steps.some((step) => step.run === 'node scripts/run-tests.cjs linux-python'), 'The quality gate must execute worker upgrade continuity tests');
+// The step precedes the command with a PATH export, so match the command itself
+// rather than the whole `run` block.
+assert.ok(workflow.jobs['linux-ssh'].steps.some((step) => String(step.run || '').split('\n').some((line) => line.trim() === 'node scripts/run-tests.cjs linux-python')), 'The quality gate must execute worker upgrade continuity tests');
 console.log('PASS workflow connects the complete native matrix and isolated jobs to the release gate');
 assert.equal(workflow.jobs.coverage.if, 'always()');
 assert.deepEqual(workflow.jobs.coverage.needs, ['desktop', 'linux-ssh', 'linux-cleanup']);
@@ -59,5 +63,4 @@ for (const name of ['desktop', 'linux-ssh', 'linux-cleanup']) {
 for (const name of ['desktop', 'linux-ssh', 'linux-cleanup', 'coverage']) assert.ok(workflow.jobs[name].steps.some((step) => step.uses === 'actions/setup-python@v7.1.0' && step.with['python-version'] === '3.11'), 'Native collectors must use an explicit compatible Python interpreter');
 assert.ok(workflow.jobs.desktop.steps.some((step) => step.env?.AGENTC2_COVERAGE === '0' && step.run === 'npm run build'), 'Published packages must retain the optimized production build');
 console.log('PASS all six native coverage shards feed the required complete coverage gate while release packages retain optimized builds');
-
 assert.match(workflow.jobs['companion-coverage'].steps.find((step) => step.name === 'Enforce coverage gate').env.RELEASE_BUILD, /refs\/heads\/main/, 'Main releases must compare changed coverage against the prior release tag');

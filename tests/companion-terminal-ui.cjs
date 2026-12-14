@@ -15,6 +15,7 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
     calls.push([name, ...args]);
     if (name === 'terminal:open') return 'handle';
     if (name === 'terminal:ready') return { text: 'Phone fixture', sequence: 0, state };
+    if (name === 'terminal:take') return { ...state, canControl: true };
     if (name === 'image:upload') { if (uploadFailure) throw uploadFailure; return '/tmp/phone image.png'; }
     if (name === 'tunnel:open') return 'https://desktop.ts.net:8443/handoff/once';
   } };
@@ -39,6 +40,8 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   clipboardFailure = new Error('Clipboard unavailable'); view.button('Paste text').props.onClick(); await view.flush(); assert.match(view.text(view.tree), /Clipboard unavailable/); view.button('Copy selection').props.onClick(); await view.flush();
   links('http://localhost:5173'); await view.flush(); assert.deepEqual(opened.pop(), ['https://desktop.ts.net:8443/handoff/once', '_blank', 'noopener,noreferrer']); assert.equal(view.find((node) => node.type === 'a').props.href, 'https://desktop.ts.net:8443/handoff/once');
   listeners.get('terminal:state')({ ...state, canControl: false }); view.render(); assert.equal(image().props.disabled, true); const previousUploads = calls.filter(([name]) => name === 'image:upload').length; image().props.onChange({ target: { files: [{}], value: 'chosen' } }); await view.flush(); assert.equal(calls.filter(([name]) => name === 'image:upload').length, previousUploads);
+  // Taking control re-enables the terminal and sizes it only after the handoff.
+  const take = view.button('Take control'); assert.notEqual(take.props.disabled, true, 'Take control is enabled while another device controls the session'); take.props.onClick(); await view.flush(); assert.ok(calls.some(([name]) => name === 'terminal:take')); assert.equal(image().props.disabled, false); assert.equal(view.find((node) => node.type === 'textarea').props.placeholder, 'Write instructions for this agent…');
   view.close(); assert.ok(calls.some(([name]) => name === 'touchDisposed'));
   console.log('PASS phone terminal image receipts/failures, local clipboard controls, and development preview routing');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

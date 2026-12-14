@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import shutil
 import socket
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "electron"))
+from chat_journal import Journal
 from chat_remote import CHAT_WORKER_FILES, chat_remote
 from chat_protocol import CONTRACT
 
@@ -29,6 +31,10 @@ def load(name, path):
 
 fixtures = load("worker_fixtures", ROOT / "tests" / "chat-worker.py")
 request, command, rpc, poll = fixtures.request, fixtures.command, fixtures.rpc, fixtures.poll
+FROZEN = ROOT / "crates" / "host" / "tests" / "fixtures" / "chat-worker-v1"
+
+
+fixtures.FROZEN_FILES = {name: (FROZEN / name).read_text(encoding="utf-8") for name in CHAT_WORKER_FILES}
 
 
 class UpgradeAdapter(fixtures.FixtureAdapter):
@@ -38,6 +44,30 @@ class UpgradeAdapter(fixtures.FixtureAdapter):
             poll(lambda: (self.journal.directory / "release-command").exists(), timeout=15)
             self.event("request.resolved", dict(requestId="upgrade-approval", state="resolved", decision="deny"), "upgrade-turn")
         return super().send(text, command_id)
+
+
+class JournalUpgradeTests(unittest.TestCase):
+    def test_current_python_reads_the_frozen_deployed_journal_without_replay(self):
+        fixture = ROOT / "tests" / "fixtures" / "chat-journal-v1"
+        expected = json.loads((fixture / "expected.json").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory(prefix="a2-journal-upgrade-") as directory:
+            shutil.copyfile(fixture / "deployed.sqlite3", Path(directory) / "journal.sqlite3")
+            journal = Journal(directory)
+            try:
+                active = expected["active"]["history"]["session"]["id"]
+                pruned = expected["pruned"]["history"]["session"]["id"]
+                self.assertEqual(journal.history(active), expected["active"]["history"])
+                self.assertEqual(journal.history(active, limit=2), expected["active"]["firstPage"])
+                self.assertEqual(journal.pending_requests(active), expected["active"]["requests"])
+                self.assertEqual(journal.history(pruned), expected["pruned"]["history"])
+                stop = expected["pruned"]["stopReceipt"]
+                self.assertEqual(journal.receipt(stop["commandId"]), stop)
+                retry, fresh = journal.accept(expected["uncertainCommand"])
+                self.assertEqual(retry["state"], "unknown")
+                self.assertFalse(fresh)
+                self.assertEqual(journal.history(active), expected["active"]["history"])
+            finally:
+                journal.close()
 
 
 class UpgradeTests(unittest.TestCase):
@@ -189,5 +219,13 @@ if __name__ == "__main__":
         chat_runtime.ensure_sdk = prepare_sdk
         legacy = load("legacy_worker", ROOT / "tests" / "fixtures" / "legacy-chat-worker.py")
         legacy.serve(sys.argv[-1], "a" * 64, UpgradeAdapter, fixtures.probe)
+    elif "--serve-frozen" in sys.argv:
+        # The deployed bundle's digest, so a Rust client can prove it sends what
+        # the shipped Electron main process sends.
+        directory = Path(sys.argv[-1])
+        digest = hashlib.sha256(json.dumps(fixtures.FROZEN_FILES, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+        fixtures.serve(directory, digest, fixtures.FixtureAdapter, fixtures.probe)
+    elif "--serve-frozen-digest" in sys.argv:
+        print(hashlib.sha256(json.dumps(fixtures.FROZEN_FILES, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest())
     else:
         unittest.main()

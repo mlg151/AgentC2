@@ -1,0 +1,231 @@
+//! Side-effect-free preflight for deployed chat v1 commands.
+
+use serde_json::{Map, Value};
+
+pub(crate) const VERSION: u64 = 1;
+pub const WIRE_BYTES: usize = 1_048_576;
+pub(crate) const PAGE_LIMIT: u16 = 500;
+const TEXT_LIMIT: usize = 200_000;
+const ID_LIMIT: usize = 200;
+const PROVIDERS: &[&str] = &["codex", "claude", "antigravity", "opencode"];
+#[cfg(target_os = "linux")]
+const CAPABILITIES: [&str; 9] = [
+    "streaming",
+    "history",
+    "resume",
+    "interrupt",
+    "approvals",
+    "questions",
+    "steering",
+    "forks",
+    "attachments",
+];
+
+type Object = Map<String, Value>;
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidCommand {
+    #[error("Unsupported chat protocol version")]
+    Version,
+    #[error("Invalid chat command fields or values")]
+    Fields,
+    #[error("Chat message is too large")]
+    Size,
+}
+
+fn fields<'a>(value: &'a Value, required: &[&str], optional: &[&str]) -> Option<&'a Object> {
+    let object = value.as_object()?;
+    (required.iter().all(|key| object.contains_key(*key))
+        && object
+            .keys()
+            .all(|key| required.contains(&key.as_str()) || optional.contains(&key.as_str())))
+    .then_some(object)
+}
+
+fn text(value: &Value, max: usize, empty: bool) -> bool {
+    value.as_str().is_some_and(|s| {
+        (empty
+            || !s
+                .trim_matches(|ch: char| ch.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&ch))
+                .is_empty())
+            && !s.contains('\0')
+            && s.encode_utf16().count() <= max
+    })
+}
+
+fn model(value: &Value) -> bool {
+    text(value, ID_LIMIT, false)
+        && value
+            .as_str()
+            .is_some_and(|s| !s.bytes().any(|b| b <= 32 || b == 127))
+}
+
+fn hex(byte: u8) -> bool {
+    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+}
+
+pub(crate) fn prefixed_hex(value: &str, prefix: &str, width: usize) -> bool {
+    value
+        .strip_prefix(prefix)
+        .is_some_and(|id| id.len() == width && id.bytes().all(hex))
+}
+
+pub(crate) fn session_id(value: &str) -> bool {
+    prefixed_hex(value, "chat-", 32)
+}
+
+fn command_id(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| {
+        s.len() == 36
+            && s.bytes().enumerate().all(|(i, byte)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    byte == b'-'
+                } else {
+                    hex(byte)
+                }
+            })
+    })
+}
+
+/// One deployed v1 provider capability report, as the worker returns it.
+/// The worker is Linux-only, so this validation is too.
+#[cfg(target_os = "linux")]
+pub(crate) fn capabilities(value: &Value) -> bool {
+    fields(
+        value,
+        &["provider", "version", "status", "reason"],
+        &CAPABILITIES,
+    )
+    .is_some_and(|report| {
+        PROVIDERS.contains(&report["provider"].as_str().unwrap_or_default())
+            && (report["version"].is_null() || text(&report["version"], ID_LIMIT, false))
+            && matches!(
+                report["status"].as_str(),
+                Some("supported" | "unsupported" | "unverified")
+            )
+            && (report["reason"].is_null() || text(&report["reason"], 2000, true))
+            && CAPABILITIES.iter().all(|name| report[*name].is_boolean())
+            // An unavailable provider must not advertise any action.
+            && (report["status"] == "supported"
+                || CAPABILITIES
+                    .iter()
+                    .all(|name| report[*name] == Value::Bool(false)))
+    })
+}
+
+fn create(value: &Value) -> bool {
+    fields(
+        value,
+        &["provider", "cwd", "title", "roeProfile"],
+        &["providerSessionId", "managedName", "instructions", "model"],
+    )
+    .is_some_and(|p| {
+        p["provider"]
+            .as_str()
+            .is_some_and(|provider| PROVIDERS.contains(&provider))
+            && text(&p["cwd"], 4096, false)
+            && p["cwd"].as_str().is_some_and(|cwd| cwd.starts_with('/'))
+            && text(&p["title"], 100, true)
+            && matches!(
+                p["roeProfile"].as_str(),
+                Some("full" | "gated" | "provider-default")
+            )
+            && p.get("providerSessionId")
+                .is_none_or(|id| text(id, ID_LIMIT, false))
+            && p.get("managedName").is_none_or(|name| {
+                name.as_str()
+                    .is_some_and(|name| prefixed_hex(name, "hq-", 12))
+            })
+            && p.get("instructions")
+                .is_none_or(|value| text(value, 20_000, true))
+            && p.get("model").is_none_or(model)
+    })
+}
+
+fn respond(value: &Value) -> bool {
+    fields(
+        value,
+        &["requestId", "turnId", "itemId"],
+        &["decision", "answers"],
+    )
+    .is_some_and(|p| {
+        text(&p["requestId"], ID_LIMIT, false)
+            && ["turnId", "itemId"]
+                .into_iter()
+                .all(|key| p[key].is_null() || text(&p[key], ID_LIMIT, false))
+            && match (p.get("decision"), p.get("answers")) {
+                (Some(decision), None) => matches!(decision.as_str(), Some("allow" | "deny")),
+                (None, Some(answers)) => answers.as_array().is_some_and(|answers| {
+                    (1..=20).contains(&answers.len())
+                        && answers.iter().all(|answer| {
+                            fields(answer, &["questionId", "answers"], &[]).is_some_and(|entry| {
+                                text(&entry["questionId"], ID_LIMIT, false)
+                                    && entry["answers"].as_array().is_some_and(|items| {
+                                        items.len() <= 20
+                                            && items.iter().all(|item| text(item, 10_000, true))
+                                    })
+                            })
+                        })
+                }),
+                _ => false,
+            }
+    })
+}
+
+/// Validate data only. No request is serialized onto a worker connection.
+pub fn validate_command(value: &Value) -> Result<(), InvalidCommand> {
+    checked_command_bytes(value).map(|_| ())
+}
+
+pub(crate) fn checked_command_bytes(value: &Value) -> Result<Vec<u8>, InvalidCommand> {
+    use InvalidCommand::{Fields, Size, Version};
+    let command = fields(
+        value,
+        &["protocolVersion", "commandId", "operation", "payload"],
+        &["sessionId"],
+    )
+    .ok_or(Fields)?;
+    if command["protocolVersion"].as_u64() != Some(VERSION) {
+        return Err(Version);
+    }
+    if !command_id(&command["commandId"]) {
+        return Err(Fields);
+    }
+    let action = command["operation"].as_str();
+    let payload = &command["payload"];
+    let valid = if action == Some("create") {
+        !command.contains_key("sessionId") && create(payload)
+    } else {
+        command
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .is_some_and(session_id)
+            && match action {
+                Some("send") => fields(payload, &["text"], &[])
+                    .is_some_and(|p| text(&p["text"], TEXT_LIMIT, false)),
+                Some("steer") => {
+                    fields(payload, &["text", "expectedTurnId"], &[]).is_some_and(|p| {
+                        text(&p["text"], TEXT_LIMIT, false)
+                            && text(&p["expectedTurnId"], ID_LIMIT, false)
+                    })
+                }
+                Some("model") => {
+                    fields(payload, &["model"], &[]).is_some_and(|p| model(&p["model"]))
+                }
+                Some("respond") => respond(payload),
+                Some("interrupt" | "stop") => fields(payload, &[], &[]).is_some(),
+                _ => false,
+            }
+    };
+    if !valid {
+        return Err(Fields);
+    }
+    // The v1 journal hashes compact, recursively key-sorted UTF-8 JSON.
+    let mut canonical = value.clone();
+    canonical.sort_all_objects();
+    let bytes = serde_json::to_vec(&canonical).map_err(|_| Fields)?;
+    if bytes.len() > WIRE_BYTES {
+        return Err(Size);
+    }
+    Ok(bytes)
+}

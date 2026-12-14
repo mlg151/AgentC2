@@ -1,0 +1,178 @@
+import { Terminal } from '@xterm/xterm';
+import { FitAddon } from '@xterm/addon-fit';
+import '@xterm/xterm/css/xterm.css';
+import './preview.css';
+
+export const invoke = (command, args) => window.__TAURI_INTERNALS__.invoke(command, args);
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+const encoder = new TextEncoder();
+const INPUT_CHUNK = 16 * 1024;
+const INPUT_LIMIT = 4 * INPUT_CHUNK;
+
+async function snapshot(signal, setCanDetach) {
+  const deadline = performance.now() + 10_000;
+  do {
+    const frame = await invoke('terminal_snapshot');
+    if (signal.aborted) return;
+    setCanDetach(frame.detachable === true, frame.detachable === true || frame.status === 'closed');
+    if (frame.status === 'closed') throw new Error(`tmux connection closed (client exit ${frame.code})`);
+    if (frame.status !== 'waiting') return frame;
+    await delay(25);
+  } while (!signal.aborted && performance.now() < deadline);
+  if (signal.aborted) return;
+  throw new Error('Timed out waiting for a terminal snapshot');
+}
+
+async function openTerminal(container, setStatus, setCanAttach, setCanDetach, signal, issue) {
+  const setSwitchable = (detachable, reconnectable) => { setCanAttach(detachable); setCanDetach(detachable, reconnectable); };
+  setStatus('Opening terminal…');
+  let frame = await snapshot(signal, setSwitchable);
+  if (signal.aborted) return;
+  if (frame.status === 'disabled') {
+    setStatus(issue ?? 'No session selected. List tmux sessions to attach.');
+    setCanAttach(true);
+    return;
+  }
+
+  const term = new Terminal({ disableStdin: true, theme: { background: '#101719', foreground: '#e3f1ee' } });
+  const fit = new FitAddon();
+  term.loadAddon(fit);
+  container.hidden = false;
+  term.open(container);
+  const write = data => new Promise(resolve => term.write(data, resolve));
+  let acceptingInput = false;
+  let inputFailed = false;
+  let pendingInput = 0;
+  let inputQueue = Promise.resolve();
+  let resizing;
+  let requestedSize;
+
+  function input(bytes) {
+    if (signal.aborted || !acceptingInput || inputFailed) return;
+    if (pendingInput + bytes.length > INPUT_LIMIT) {
+      inputFailed = true;
+      term.options.disableStdin = true;
+      setStatus(frame.detachable ? 'Input limit reached. Reconnect to send more input.' : 'Input limit reached. Restart the preview to send more input.');
+      return;
+    }
+    pendingInput += bytes.length;
+    inputQueue = inputQueue.then(async () => {
+      for (let offset = 0; offset < bytes.length && acceptingInput && !inputFailed && !signal.aborted; offset += INPUT_CHUNK) {
+        await invoke('terminal_input', { bytes: Array.from(bytes.subarray(offset, offset + INPUT_CHUNK)) });
+      }
+    }).catch(error => {
+      inputFailed = true;
+      term.options.disableStdin = true;
+      setStatus(`Input stopped: ${error}`);
+    }).finally(() => { pendingInput -= bytes.length; });
+  }
+
+  function resize() {
+    if (signal.aborted || !acceptingInput || resizing) return;
+    const size = fit.proposeDimensions();
+    if (!size) return;
+    const cols = Math.max(20, Math.min(400, size.cols));
+    const rows = Math.max(3, Math.min(150, size.rows));
+    const key = `${cols}x${rows}`;
+    if (key === requestedSize || (term.cols === cols && term.rows === rows)) return;
+    requestedSize = key;
+    resizing = invoke('terminal_resize', { cols, rows }).catch(error => {
+      if (!signal.aborted) setStatus(`Resize failed: ${error}`);
+    }).finally(() => {
+      resizing = undefined;
+      resize();
+    });
+  }
+
+  term.onData(data => input(encoder.encode(data)));
+  term.onBinary(data => input(Uint8Array.from(data, char => char.charCodeAt(0))));
+  const observer = new ResizeObserver(() => { void resize(); });
+  observer.observe(container);
+  try {
+    while (!signal.aborted) {
+      setStatus('Waiting for tmux…');
+      term.reset();
+      term.resize(frame.cols, frame.rows);
+      await write(frame.text);
+      let sequence = frame.sequence;
+      const deadline = performance.now() + 20_000;
+      while (!signal.aborted) {
+        const batch = await invoke('terminal_poll');
+        let gap = false;
+        for (const event of batch.events) {
+          if (signal.aborted) break;
+          if (event.type === 'resize') {
+            term.resize(event.cols, event.rows);
+            void resize();
+          } else {
+            if (event.sequence !== sequence + 1) { gap = true; break; }
+            sequence = event.sequence;
+            await write(Uint8Array.from(event.bytes));
+          }
+        }
+        if (signal.aborted || gap || batch.disconnected) break;
+        if (batch.ready && !acceptingInput) {
+          acceptingInput = true;
+          term.options.disableStdin = inputFailed;
+          if (!inputFailed) setStatus(issue ?? `Connected to tmux: ${frame.name}`);
+          term.focus();
+          void resize();
+        }
+        if (!acceptingInput && performance.now() >= deadline) throw new Error('Timed out waiting for tmux');
+        if (!batch.events.length) await delay(20);
+      }
+      acceptingInput = false;
+      term.options.disableStdin = true;
+      await inputQueue;
+      if (signal.aborted) break;
+      requestedSize = undefined;
+      frame = await snapshot(signal, setSwitchable);
+    }
+  } finally {
+    acceptingInput = false;
+    term.options.disableStdin = true;
+    observer.disconnect();
+    // Do not let a write or resize for this view reach the next attachment.
+    await Promise.all([inputQueue, resizing]);
+    term.dispose();
+    container.hidden = true;
+  }
+}
+
+let active;
+export async function startTerminal(container, setStatus, setCanAttach, setCanDetach, id, setRows) {
+  const previous = active;
+  previous?.controller.abort();
+  const controller = new AbortController();
+  const run = async () => {
+    await previous?.done;
+    if (controller.signal.aborted) return;
+    let issue;
+    if (id === null || id === true) {
+      const reconnect = id === true;
+      setStatus(reconnect ? 'Reconnecting terminal…' : 'Detaching terminal…');
+      try {
+        await invoke(reconnect ? 'terminal_reconnect' : 'terminal_detach');
+      } catch (error) {
+        issue = `Could not ${reconnect ? 'reconnect' : 'detach'}: ${error}`;
+      }
+    } else if (id !== undefined) {
+      setStatus('Checking tmux session…');
+      try {
+        // The attach returns the rows it already listed, so the roster's
+        // activity samples are read after the attachment without a second call.
+        const rows = await invoke('terminal_attach', { id });
+        if (rows) setRows(JSON.stringify(rows));
+      } catch (error) {
+        issue = `Could not attach: ${error}`;
+      }
+    }
+    try {
+      await openTerminal(container, setStatus, setCanAttach, setCanDetach, controller.signal, issue);
+    } catch (error) {
+      if (!controller.signal.aborted) setStatus(issue ?? `Terminal unavailable: ${error}`);
+    }
+  };
+  active = { controller, done: run() };
+  await active.done;
+}

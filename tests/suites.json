@@ -571,6 +571,11 @@
       "group": "linux-python"
     },
     {
+      "id": "rust-workspace",
+      "file": "tests/rust-workspace.cjs",
+      "group": "linux-python"
+    },
+    {
       "id": "chat-ui.e2e",
       "file": "tests/chat-ui.e2e.cjs",
       "group": "linux-web"
@@ -883,6 +888,8 @@
     ]
   },
   "optional": {
+    "tests/rust-preview-smoke.sh": "Driven by `scripts/check-rust-packaged.sh`, which the required Linux job runs against the deb it builds. Locally it needs Xvfb, WebKitGTK, xdotool, ImageMagick, and Tesseract, which is why it is not part of a suite group; it uses disposable tmux locally or the explicit loopback SSH fixture.",
+    "tests/rust-preview-companion.cjs": "Browser subprocess of the packaged smoke, enabled by `AGENTC2_COMPANION_BUILD` with a companion-only bundle and a local Chromium. Run by the same required Linux job through `scripts/check-rust-packaged.sh`.",
     "tests/launch-modes.cjs": "Opt-in SSH host with installed provider CLIs; verifies real launch and resume flags.",
     "tests/claude-gated.cjs": "Opt-in installed Claude CLI boundary probe against a local model fixture; no paid calls.",
     "tests/chat-live.py": "Opt-in installed-provider smoke using host credentials and real provider turns.",

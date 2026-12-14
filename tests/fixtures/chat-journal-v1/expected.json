@@ -1,0 +1,303 @@
+{
+  "active": {
+    "firstPage": {
+      "cursor": 2,
+      "events": [
+        {
+          "data": {
+            "detail": "Starting remote provider",
+            "state": "starting"
+          },
+          "itemId": null,
+          "protocolVersion": 1,
+          "provider": "codex",
+          "providerSessionId": null,
+          "sequence": 1,
+          "sessionId": "chat-00000000000040008000000000000001",
+          "timestamp": "2026-01-01T00:00:00.001Z",
+          "turnId": null,
+          "type": "session.updated"
+        },
+        {
+          "data": {
+            "detail": "Ready",
+            "state": "idle"
+          },
+          "itemId": null,
+          "protocolVersion": 1,
+          "provider": "codex",
+          "providerSessionId": "fixture-native-1",
+          "sequence": 2,
+          "sessionId": "chat-00000000000040008000000000000001",
+          "timestamp": "2026-01-01T00:00:00.005Z",
+          "turnId": null,
+          "type": "session.updated"
+        }
+      ],
+      "hasMore": true,
+      "latestCursor": 6,
+      "pendingCommands": [
+        {
+          "commandId": "00000000-0000-4000-8000-000000000002",
+          "error": "Fixture lost acknowledgement",
+          "result": null,
+          "sessionId": "chat-00000000000040008000000000000001",
+          "state": "unknown"
+        },
+        {
+          "commandId": "00000000-0000-4000-8000-000000000003",
+          "error": null,
+          "result": null,
+          "sessionId": "chat-00000000000040008000000000000001",
+          "state": "dispatching"
+        }
+      ],
+      "retainedFrom": 1,
+      "session": {
+        "activeTurnId": "turn-two",
+        "capabilities": {
+          "approvals": true,
+          "attachments": false,
+          "forks": false,
+          "history": true,
+          "interrupt": true,
+          "provider": "codex",
+          "questions": true,
+          "reason": null,
+          "resume": true,
+          "status": "supported",
+          "steering": true,
+          "streaming": true,
+          "version": "0.163.0"
+        },
+        "createdAt": "2026-01-01T00:00:00.000Z",
+        "cwd": "/tmp/fixture",
+        "id": "chat-00000000000040008000000000000001",
+        "managedName": "hq-000000000001",
+        "model": "fixture-model",
+        "provider": "codex",
+        "providerSessionId": "fixture-native-1",
+        "roeProfile": "gated",
+        "state": "waiting",
+        "title": "Pending café 界",
+        "updatedAt": "2026-01-01T00:00:00.014Z"
+      },
+      "truncated": false
+    },
+    "history": {
+      "cursor": 6,
+      "events": [
+        {
+          "data": {
+            "detail": "Starting remote provider",
+            "state": "starting"
+          },
+          "itemId": null,
+          "protocolVersion": 1,
+          "provider": "codex",
+          "providerSessionId": null,
+          "sequence": 1,
+          "sessionId": "chat-00000000000040008000000000000001",
+          "timestamp": "2026-01-01T00:00:00.001Z",
+          "turnId": null,
+          "type": "session.updated"
+        },
+        {
+          "data": {
+            "detail": "Ready",
+            "state": "idle"
+          },
+          "itemId": null,
+          "protocolVersion": 1,
+          "provider": "codex",
+          "providerSessionId": "fixture-native-1",
+          "sequence": 2,
+          "sessionId": "chat-00000000000040008000000000000001",
+          "timestamp": "2026-01-01T00:00:00.005Z",
+          "turnId": null,
+          "type": "session.updated"
+        },
+        {
+          "data": {
+            "detail": "Message accepted; awaiting provider",
+            "state": "running"
+          },
+          "itemId": null,
+          "protocolVersion": 1,
+          "provider": "codex",
+          "providerSessionId": "fixture-native-1",
+          "sequence": 3,
+          "sessionId": "chat-00000000000040008000000000000001",
+          "timestamp": "2026-01-01T00:00:00.006Z",
+          "turnId": null,
+          "type": "session.updated"
+        },
+        {
+          "data": {
+            "detail": "",
+            "outcome": "completed"
+          },
+          "itemId": null,
+          "protocolVersion": 1,
+          "provider": "codex",
+          "providerSessionId": "fixture-native-1",
+          "sequence": 4,
+          "sessionId": "chat-00000000000040008000000000000001",
+          "timestamp": "2026-01-01T00:00:00.010Z",
+          "turnId": "old-turn",
+          "type": "turn.completed"
+        },
+        {
+          "data": {
+            "detail": "Message accepted; awaiting provider",
+            "state": "running"
+          },
+          "itemId": null,
+          "protocolVersion": 1,
+          "provider": "codex",
+          "providerSessionId": "fixture-native-1",
+          "sequence": 5,
+          "sessionId": "chat-00000000000040008000000000000001",
+          "timestamp": "2026-01-01T00:00:00.011Z",
+          "turnId": null,
+          "type": "session.updated"
+        },
+        {
+          "data": {
+            "action": "Write",
+            "detail": "Synthetic review",
+            "requestId": "fixture-approval"
+          },
+          "itemId": "item-two",
+          "protocolVersion": 1,
+          "provider": "codex",
+          "providerSessionId": "fixture-native-1",
+          "sequence": 6,
+          "sessionId": "chat-00000000000040008000000000000001",
+          "timestamp": "2026-01-01T00:00:00.014Z",
+          "turnId": "turn-two",
+          "type": "approval.requested"
+        }
+      ],
+      "hasMore": false,
+      "latestCursor": 6,
+      "pendingCommands": [
+        {
+          "commandId": "00000000-0000-4000-8000-000000000002",
+          "error": "Fixture lost acknowledgement",
+          "result": null,
+          "sessionId": "chat-00000000000040008000000000000001",
+          "state": "unknown"
+        },
+        {
+          "commandId": "00000000-0000-4000-8000-000000000003",
+          "error": null,
+          "result": null,
+          "sessionId": "chat-00000000000040008000000000000001",
+          "state": "dispatching"
+        }
+      ],
+      "retainedFrom": 1,
+      "session": {
+        "activeTurnId": "turn-two",
+        "capabilities": {
+          "approvals": true,
+          "attachments": false,
+          "forks": false,
+          "history": true,
+          "interrupt": true,
+          "provider": "codex",
+          "questions": true,
+          "reason": null,
+          "resume": true,
+          "status": "supported",
+          "steering": true,
+          "streaming": true,
+          "version": "0.163.0"
+        },
+        "createdAt": "2026-01-01T00:00:00.000Z",
+        "cwd": "/tmp/fixture",
+        "id": "chat-00000000000040008000000000000001",
+        "managedName": "hq-000000000001",
+        "model": "fixture-model",
+        "provider": "codex",
+        "providerSessionId": "fixture-native-1",
+        "roeProfile": "gated",
+        "state": "waiting",
+        "title": "Pending café 界",
+        "updatedAt": "2026-01-01T00:00:00.014Z"
+      },
+      "truncated": false
+    },
+    "requests": [
+      {
+        "data": {
+          "action": "Write",
+          "detail": "Synthetic review",
+          "requestId": "fixture-approval"
+        },
+        "itemId": "item-two",
+        "requestId": "fixture-approval",
+        "state": "pending",
+        "turnId": "turn-two",
+        "type": "approval.requested"
+      }
+    ]
+  },
+  "pruned": {
+    "history": {
+      "cursor": 3,
+      "events": [],
+      "hasMore": false,
+      "latestCursor": 3,
+      "pendingCommands": [],
+      "retainedFrom": 4,
+      "session": {
+        "activeTurnId": null,
+        "capabilities": {
+          "approvals": true,
+          "attachments": false,
+          "forks": false,
+          "history": true,
+          "interrupt": true,
+          "provider": "codex",
+          "questions": true,
+          "reason": null,
+          "resume": true,
+          "status": "supported",
+          "steering": true,
+          "streaming": true,
+          "version": "0.163.0"
+        },
+        "createdAt": "2026-01-01T00:00:00.015Z",
+        "cwd": "/tmp/fixture",
+        "id": "chat-00000000000040008000000000000004",
+        "managedName": "hq-000000000004",
+        "model": "fixture-model",
+        "provider": "codex",
+        "providerSessionId": "fixture-native-4",
+        "roeProfile": "gated",
+        "state": "stopped",
+        "title": "Pruned fixture",
+        "updatedAt": "2026-01-01T00:00:00.023Z"
+      },
+      "truncated": true
+    },
+    "stopReceipt": {
+      "commandId": "00000000-0000-4000-8000-000000000005",
+      "error": null,
+      "result": null,
+      "sessionId": "chat-00000000000040008000000000000004",
+      "state": "completed"
+    }
+  },
+  "uncertainCommand": {
+    "commandId": "00000000-0000-4000-8000-000000000002",
+    "operation": "send",
+    "payload": {
+      "text": "Synthetic café 界 🦀\n\"quote\""
+    },
+    "protocolVersion": 1,
+    "sessionId": "chat-00000000000040008000000000000001"
+  }
+}

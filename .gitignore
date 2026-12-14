@@ -27,3 +27,4 @@ coverage/
 android/local.properties
 # CI suite reports and browser diagnostics.
 test-results/
+/target/

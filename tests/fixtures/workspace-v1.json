@@ -1,0 +1,32 @@
+{
+  "settings": {
+    "hosts": [
+      { "id": "primary", "name": "Primary fixture", "target": "fixture@not-a-real-host", "port": 2222, "enabled": true },
+      { "id": "local", "kind": "local", "name": "Local fixture", "target": "localhost", "port": 22, "enabled": true },
+      { "id": "paused", "name": "Disabled fixture", "target": "disabled.invalid", "port": 22, "enabled": false }
+    ],
+    "presets": [],
+    "notifications": false
+  },
+  "workspace": {
+    "tabs": ["primary/tmux:hq-012345abcdef", "local/tmux:plain-terminal", "primary/tmux:hq-012345abcdef"],
+    "selectedKey": "primary/tmux:hq-012345abcdef",
+    "splitKey": "local/tmux:plain-terminal",
+    "metadata": {
+      "primary/tmux:hq-012345abcdef": { "pinned": true, "project": "Fixture 🦀", "notes": "local notes not included in the preview projection" }
+    }
+  },
+  "cachedUnits": {
+    "primary": [
+      { "key": "primary/tmux:hq-012345abcdef", "id": "hq-012345abcdef", "kind": "managed", "provider": "codex", "title": "Managed fixture", "state": "live", "updatedAt": "2025-01-10T12:30:00.000Z", "canAttach": true, "canStop": true }
+    ],
+    "local": [
+      { "key": "local/tmux:plain-terminal", "id": "plain-terminal", "kind": "external-tmux", "provider": "terminal", "title": "Local terminal fixture", "state": "live", "updatedAt": null }
+    ],
+    "paused": [
+      { "key": "paused/tmux:unavailable", "id": "unavailable", "kind": "external-tmux", "provider": "terminal", "title": "Disabled terminal fixture", "state": "live", "updatedAt": null }
+    ]
+  },
+  "deletedSessions": ["primary/claude:forgotten"],
+  "openCodePresetMigrated": true
+}

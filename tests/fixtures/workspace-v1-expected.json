@@ -1,0 +1,48 @@
+{
+  "tabs": [
+    "primary/tmux:hq-012345abcdef",
+    "local/tmux:plain-terminal"
+  ],
+  "selectedKey": "primary/tmux:hq-012345abcdef",
+  "splitKey": "local/tmux:plain-terminal",
+  "metadata": {
+    "primary/tmux:hq-012345abcdef": {
+      "project": "Fixture 🦀",
+      "pinned": true
+    }
+  },
+  "hosts": [
+    {
+      "id": "primary",
+      "name": "Primary fixture",
+      "stale": true,
+      "units": [
+        {
+          "key": "primary/tmux:hq-012345abcdef",
+          "id": "hq-012345abcdef",
+          "provider": "codex",
+          "kind": "managed",
+          "title": "Managed fixture",
+          "state": "live",
+          "updatedAt": "2025-01-10T12:30:00.000Z"
+        }
+      ]
+    },
+    {
+      "id": "local",
+      "name": "Local fixture",
+      "stale": true,
+      "units": [
+        {
+          "key": "local/tmux:plain-terminal",
+          "id": "plain-terminal",
+          "provider": "terminal",
+          "kind": "external-tmux",
+          "title": "Local terminal fixture",
+          "state": "live",
+          "updatedAt": null
+        }
+      ]
+    }
+  ]
+}

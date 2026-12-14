@@ -30,6 +30,7 @@ export function PhoneTerminal({ client, session, connected, onResume, onRefresh 
   const canControl = connected && control?.canControl && control.connection === 'connected' && control.exitCode === null && !session.stale;
   writable.current = Boolean(canControl);
   const showError = (cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause));
+  const clearError = () => setError('');
 
   useEffect(() => {
     const node = element.current;
@@ -80,11 +81,13 @@ export function PhoneTerminal({ client, session, connected, onResume, onRefresh 
 
   async function take() {
     if (!handle.current) return;
+    clearError();
     try {
       const state = await client.request<TerminalState>('terminal:take', handle.current);
       setControl(state); writable.current = true;
       const term = terminal.current;
-      if (term) { term.options.disableStdin = false; fit.current?.fit(); await client.request('terminal:resize', handle.current, term.cols, term.rows); }
+      // Size only after control is ours; the resize must not race the handoff.
+      if (term) { term.options.disableStdin = false; fit.current?.fit(); }
     } catch (cause) { showError(cause); }
   }
   async function action(kind: 'interrupt' | 'stop') {

@@ -1,0 +1,62 @@
+[
+  {
+    "provider": "codex",
+    "version": null,
+    "status": "unverified",
+    "reason": "Provider CLI is not available on this host",
+    "streaming": false,
+    "history": false,
+    "resume": false,
+    "interrupt": false,
+    "approvals": false,
+    "questions": false,
+    "steering": false,
+    "forks": false,
+    "attachments": false
+  },
+  {
+    "provider": "claude",
+    "version": null,
+    "status": "unverified",
+    "reason": "Provider CLI is not available on this host",
+    "streaming": false,
+    "history": false,
+    "resume": false,
+    "interrupt": false,
+    "approvals": false,
+    "questions": false,
+    "steering": false,
+    "forks": false,
+    "attachments": false
+  },
+  {
+    "provider": "antigravity",
+    "version": null,
+    "status": "unverified",
+    "reason": "The daemon will automatically prepare the Antigravity SDK when this session starts",
+    "streaming": false,
+    "history": false,
+    "resume": false,
+    "interrupt": false,
+    "approvals": false,
+    "questions": false,
+    "steering": false,
+    "forks": false,
+    "attachments": false
+  },
+  {
+    "provider": "opencode",
+    "version": null,
+    "status": "unverified",
+    "reason": "Structured adapter has not been verified for this provider/version; use terminal mode",
+    "streaming": false,
+    "history": false,
+    "resume": false,
+    "interrupt": false,
+    "approvals": false,
+    "questions": false,
+    "steering": false,
+    "forks": false,
+    "attachments": false
+  }
+]

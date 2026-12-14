@@ -13,7 +13,7 @@ const version = JSON.parse(readFileSync(new URL('./package.json', import.meta.ur
 const sourceCoverage = process.env.AGENTC2_SOURCE_COVERAGE === '1' && process.env.AGENTC2_COVERAGE === '1' ? createRequire(import.meta.url)('./scripts/source-coverage.cjs') : null;
 const sourceFiles = sourceCoverage ? new Set<string>(createRequire(import.meta.url)('./scripts/coverage-artifacts.cjs').expectedFiles(path.dirname(fileURLToPath(import.meta.url)))) : null;
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   plugins: [sourceCoverage && {
     name: 'agentc2-source-coverage', enforce: 'pre',
     transform(code, id) {
@@ -44,7 +44,14 @@ export default defineConfig({
     },
   }, react(), { name: 'agentc2-build-info', generateBundle() { this.emitFile({ type: 'asset', fileName: 'build-info.json', source: JSON.stringify({ version, revision }) }); } }],
   base: './',
-  server: { host: '127.0.0.1', port: 5173, strictPort: true },
+  server: {
+    host: '127.0.0.1', port: 5173, strictPort: true,
+    // The Rust crates build into target/, which holds tens of thousands of
+    // files; watching it exhausts the inotify limit and fails the next suite.
+    watch: { ignored: ['**/target/**', '**/crates/**/target/**'] },
+  },
   // Preserve generated statement boundaries when mapping V8 coverage to TSX.
-  build: { sourcemap: true, minify: process.env.AGENTC2_COVERAGE !== '1', rollupOptions: { input: { desktop: 'index.html', companion: 'companion.html' } } },
-});
+  // A companion build must stay companion-only: emitting the desktop index.html
+  // makes CompanionAssets reject the bundle ("Expected a companion-only build").
+  build: { sourcemap: true, minify: process.env.AGENTC2_COVERAGE !== '1', rollupOptions: { input: mode === 'companion' ? { companion: 'companion.html' } : { desktop: 'index.html', companion: 'companion.html' } } },
+}));

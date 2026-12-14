@@ -266,7 +266,9 @@ async function projectOrders(page) {
 (async () => {
   try {
     fs.mkdirSync(directory, { recursive: true });
-    server = await createServer({ root: path.resolve(__dirname, '..'), server: { port: 0, host: '127.0.0.1' } }); await server.listen();
+    // `strictPort: false` must be explicit: the repo config sets it true, and without
+    // this override a concurrent suite holding the port fails the whole run.
+    server = await createServer({ root: path.resolve(__dirname, '..'), server: { port: 0, host: '127.0.0.1', strictPort: false } }); await server.listen();
     browser = await chromium.launch({ executablePath: process.env.AGENTC2_CHROMIUM || chromium.executablePath(), headless: true, args: ['--no-sandbox'] });
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } }); const page = await context.newPage();
     page.setDefaultTimeout(5000); page.on('pageerror', (error) => errors.push(error.message)); page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });

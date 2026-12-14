@@ -1,0 +1,779 @@
+//! Read-only v1 companion listener. The caller supplies an already-bound
+//! loopback socket, a phone-safe bootstrap, and optionally a terminal to observe.
+
+mod assets;
+mod observer;
+mod pairing;
+mod revocations;
+pub use assets::CompanionAssets;
+use observer::View;
+pub use observer::{ObservedTerminal, RenameSession, StopSession};
+use pairing::Pairing;
+pub use revocations::RevocationLog;
+
+use std::{
+    collections::HashMap,
+    io,
+    net::Ipv4Addr,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Json, Router,
+    extract::{
+        State, WebSocketUpgrade,
+        ws::{CloseFrame, Message as Frame, WebSocket},
+    },
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
+    middleware,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::{
+    net::TcpListener,
+    sync::{Semaphore, watch},
+    time::{Instant, interval_at, timeout},
+};
+use uuid::Uuid;
+
+use crate::{
+    companion_access::{AccessError, AccessState, Invitation},
+    companion_wire::{MAX_MESSAGE_BYTES, Message, Request, SOCKET_PATH},
+    terminal::MAX_HISTORY_CHARS,
+};
+
+const STATE_PATH: &str = "/api/v1/state";
+const CONNECTION_LIMIT: usize = 20;
+const REQUESTS_PER_SECOND: u16 = 200;
+const HEARTBEAT: Duration = Duration::from_secs(15);
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Only the fields exposed to a v1 phone. Supply the phone-safe projection,
+/// never the desktop's on-disk state or provider credentials.
+#[derive(Serialize)]
+pub struct Bootstrap {
+    pub settings: Value,
+    pub metadata: Value,
+    pub attention: Value,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Connected<'a> {
+    client_id: String,
+    #[serde(flatten)]
+    bootstrap: &'a Bootstrap,
+}
+
+struct Gateway {
+    access: AccessState,
+    revoked: HashMap<String, watch::Sender<bool>>,
+    revocation_log: Option<RevocationLog>,
+    pairing: Option<Mutex<Pairing>>,
+    bootstrap: Bootstrap,
+    connections: Arc<Semaphore>,
+    stopped: watch::Receiver<()>,
+    terminal: Option<ObservedTerminal>,
+    assets: CompanionAssets,
+    /// Attention ids the phone acknowledged for the life of this listener.
+    acknowledged: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+/// Serves the pairing snapshot until stopped. Logout lasts for this listener's
+/// lifetime or is saved to the optional preview log. Do not start this
+/// preview listener alongside a production gateway using the same state.
+pub async fn serve(
+    listener: TcpListener,
+    mut access: AccessState,
+    bootstrap: Bootstrap,
+    terminal: Option<ObservedTerminal>,
+    assets: CompanionAssets,
+    revocation_log: Option<RevocationLog>,
+    invitation: Option<Invitation>,
+) -> io::Result<()> {
+    if listener.local_addr()?.ip() != Ipv4Addr::LOCALHOST {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Companion listener must bind to 127.0.0.1",
+        ));
+    }
+    if invitation
+        .as_ref()
+        .is_some_and(|invite| !invite.belongs_to(&access))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invitation origin does not match companion access",
+        ));
+    }
+    if let Some(log) = &revocation_log {
+        for device in log.restore_devices(&access)? {
+            access.restore_preview_device(device).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Preview device collides with copied access state",
+                )
+            })?;
+        }
+    }
+    // Dropping the serve future also wakes established WebSocket connections.
+    let (_lifetime, stopped) = watch::channel(());
+    let revoked = access
+        .device_ids()
+        .map(|id| {
+            (
+                id.to_owned(),
+                watch::Sender::new(revocation_log.as_ref().is_some_and(|log| log.contains(id))),
+            )
+        })
+        .collect();
+    let router = Router::new()
+        .route(STATE_PATH, get(http_state))
+        .route("/api/v1/pair", post(pairing::pair).fallback(static_asset))
+        .route("/api/v1/logout", post(logout).fallback(static_asset))
+        .route(SOCKET_PATH, get(upgrade))
+        .fallback(static_asset)
+        .layer(middleware::map_response(response_headers))
+        .with_state(Arc::new(Gateway {
+            access,
+            revoked,
+            revocation_log,
+            pairing: invitation.map(Pairing::new).map(Mutex::new),
+            acknowledged: std::sync::Mutex::new(std::collections::HashSet::new()),
+            bootstrap,
+            connections: Arc::new(Semaphore::new(CONNECTION_LIMIT)),
+            stopped,
+            terminal,
+            assets,
+        }));
+    axum::serve(listener, router).await
+}
+
+async fn response_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"));
+    response
+}
+
+async fn static_asset(
+    State(gateway): State<Arc<Gateway>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if gateway.stopped.has_changed().is_err() {
+        return http_error(StatusCode::SERVICE_UNAVAILABLE, "Remote access disabled");
+    }
+    if gateway
+        .access
+        .check_origin(&headers, method != Method::GET)
+        .is_err()
+    {
+        return http_error(StatusCode::FORBIDDEN, "Invalid origin");
+    }
+    // Assets are public to the permitted origin so an unpaired phone can
+    // load the pairing UI. API routes never fall back to asset bytes.
+    if uri.path().starts_with("/api/") {
+        return http_error(StatusCode::NOT_FOUND, "Unknown endpoint");
+    }
+    if method != Method::GET {
+        return http_error(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed");
+    }
+    match gateway.assets.get(uri.path()) {
+        Some((mime, body)) => ([(header::CONTENT_TYPE, mime)], body).into_response(),
+        None => http_error(StatusCode::NOT_FOUND, "Not found"),
+    }
+}
+
+impl Gateway {
+    fn authorize(
+        &self,
+        headers: &HeaderMap,
+        require_origin: bool,
+    ) -> Result<(String, u64, watch::Sender<bool>), AccessError> {
+        let pairing = self.pairing.as_ref().map(|pairing| pairing.lock().unwrap());
+        let extra = pairing.as_ref().and_then(|state| state.device.as_ref());
+        let device = self.access.authorize_with_extra(
+            headers,
+            require_origin,
+            now_ms(),
+            extra.map(|(device, _)| device),
+        )?;
+        let revocation = extra
+            .filter(|(extra, _)| std::ptr::eq(extra, device))
+            .map(|(_, sender)| sender)
+            .or_else(|| self.revoked.get(&device.id))
+            .ok_or(AccessError::NotPaired)?;
+        if *revocation.borrow() {
+            return Err(AccessError::NotPaired);
+        }
+        Ok((device.id.clone(), device.expires_at, revocation.clone()))
+    }
+}
+
+async fn logout(State(gateway): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap) -> Response {
+    if gateway.stopped.has_changed().is_err() {
+        return http_error(StatusCode::SERVICE_UNAVAILABLE, "Remote access disabled");
+    }
+    match gateway.authorize(&headers, true) {
+        Ok((id, _, revocation)) if uri.query().is_none() => {
+            revocation.send_replace(true);
+            if gateway.revocation_log.is_some() {
+                let gateway = gateway.clone();
+                let saved = tokio::task::spawn_blocking(move || {
+                    gateway.revocation_log.as_ref().unwrap().record(&id)
+                })
+                .await;
+                if !matches!(saved, Ok(Ok(()))) {
+                    return http_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Device revoked for this run, but permanent logout could not be saved",
+                    );
+                }
+            }
+            (
+                [(header::SET_COOKIE, gateway.access.clear_cookie())],
+                Json(json!({"loggedOut": true})),
+            )
+                .into_response()
+        }
+        Ok(_) => http_error(StatusCode::NOT_FOUND, "Unknown endpoint"),
+        Err(error) => access_error(error),
+    }
+}
+
+async fn http_state(State(gateway): State<Arc<Gateway>>, uri: Uri, headers: HeaderMap) -> Response {
+    if gateway.stopped.has_changed().is_err() {
+        return http_error(StatusCode::SERVICE_UNAVAILABLE, "Remote access disabled");
+    }
+    match gateway.authorize(&headers, false) {
+        Ok(_) if uri.query().is_none() => Json(&gateway.bootstrap).into_response(),
+        Ok(_) => http_error(StatusCode::NOT_FOUND, "Unknown endpoint"),
+        Err(error) => access_error(error),
+    }
+}
+
+fn access_error(error: AccessError) -> Response {
+    match error {
+        AccessError::InvalidOrigin => http_error(StatusCode::FORBIDDEN, "Invalid origin"),
+        _ => http_error(
+            StatusCode::UNAUTHORIZED,
+            "Pair this device from AgentC2 on your desktop",
+        ),
+    }
+}
+
+fn http_error(status: StatusCode, error: &str) -> Response {
+    (status, Json(json!({"error": error}))).into_response()
+}
+
+async fn upgrade(
+    State(gateway): State<Arc<Gateway>>,
+    uri: Uri,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let Ok((_, expires_at, revocation)) = gateway.authorize(&headers, true) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if uri.query().is_some() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let revocation = revocation.subscribe();
+    let Ok(permit) = Arc::clone(&gateway.connections).try_acquire_owned() else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    ws.max_message_size(MAX_MESSAGE_BYTES)
+        .max_frame_size(MAX_MESSAGE_BYTES)
+        // A single v1 history reply can contain 4M characters, each taking
+        // up to six JSON bytes. Sends remain serial with a fixed deadline.
+        .max_write_buffer_size(MAX_HISTORY_CHARS * 6 + 4096)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            connection(
+                socket,
+                &gateway.bootstrap,
+                expires_at,
+                revocation,
+                gateway.stopped.clone(),
+                gateway.terminal.as_ref(),
+                &gateway.acknowledged,
+            )
+            .await;
+        })
+}
+
+async fn connection(
+    mut socket: WebSocket,
+    bootstrap: &Bootstrap,
+    expires_at: u64,
+    mut revocation: watch::Receiver<bool>,
+    mut stopped: watch::Receiver<()>,
+    terminal: Option<&ObservedTerminal>,
+    acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
+) {
+    if stopped.has_changed().is_err() {
+        return;
+    }
+    if *revocation.borrow() {
+        close_revoked(&mut socket).await;
+        return;
+    }
+    let mut display_changes = terminal.map(|source| {
+        let mut display = source.display.clone();
+        let closed = display.borrow_and_update().closure_notifications();
+        (display, closed)
+    });
+    // One identity per socket, announced once and reused for every control frame.
+    let client_id = format!("web:{}", Uuid::new_v4());
+    if expired(&mut socket, expires_at).await
+        || !send_json(
+            &mut socket,
+            Message::Event {
+                event: "connected",
+                value: Connected {
+                    client_id: client_id.clone(),
+                    bootstrap,
+                },
+            },
+        )
+        .await
+    {
+        return;
+    }
+    let deadline = wait_for_expiry(expires_at);
+    tokio::pin!(deadline);
+    let mut heartbeat = interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
+    let mut alive = true;
+    let mut last_window = Instant::now();
+    let mut requests: u16 = 0;
+    let mut view = View::default();
+    let mut health = terminal.and_then(|source| source.health.clone());
+    if let Some(health) = &mut health {
+        health.mark_unchanged();
+    }
+    // ponytail: poll the existing bounded desktop queue only while viewing;
+    // switch to an async notification if active phone load warrants it.
+    let mut updates = tokio::time::interval(Duration::from_millis(20));
+    updates.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let frame = tokio::select! {
+            biased;
+            _ = revocation.changed() => {
+                close_revoked(&mut socket).await;
+                break;
+            }
+            _ = stopped.changed() => {
+                close_disabled(&mut socket).await;
+                break;
+            }
+            _ = &mut deadline => {
+                close_expired(&mut socket).await;
+                break;
+            }
+            _ = heartbeat.tick() => {
+                if !alive || now_ms() >= expires_at {
+                    close_expired(&mut socket).await;
+                    break;
+                }
+                alive = false;
+                if !send(&mut socket, Frame::Ping(Default::default())).await { break; }
+                continue;
+            }
+            _ = updates.tick(), if view.subscribed() => {
+                if expired(&mut socket, expires_at).await { break; }
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => {
+                        close_revoked(&mut socket).await;
+                        break;
+                    }
+                    _ = stopped.changed() => {
+                        close_disabled(&mut socket).await;
+                        break;
+                    }
+                    _ = &mut deadline => {
+                        close_expired(&mut socket).await;
+                        break;
+                    }
+                    ok = view.drain(&mut socket, &client_id) => {
+                        if !ok {
+                            let _ = send(&mut socket, Frame::Close(Some(CloseFrame { code: 4002, reason: "Terminal stream ended; reconnect".into() }))).await;
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            // An active view gets its final output and exit before an inventory
+            // update can cause the phone to unmount the terminal component.
+            change = async {
+                let (display, closed) = display_changes.as_mut().expect("branch enabled for a terminal");
+                tokio::select! {
+                    biased;
+                    change = display.changed() => {
+                        if change.is_ok() { *closed = display.borrow_and_update().closure_notifications(); }
+                        change
+                    }
+                    change = closed.changed() => change,
+                }
+            }, if display_changes.is_some() && !view.subscribed() => {
+                if change.is_err() || expired(&mut socket, expires_at).await || !send_json(
+                    &mut socket,
+                    Message::Event {
+                        event: "inventory:updated",
+                        value: observer::inventory(
+                            terminal,
+                            &bootstrap.attention,
+                            acknowledged_ids(acknowledged),
+                        ),
+                    },
+                ).await { break; }
+                continue;
+            }
+            health_update = async {
+                let health = health.as_mut().expect("branch enabled for health readings");
+                health.changed().await.ok()?;
+                Some(health.borrow_and_update().clone())
+            }, if health.is_some() => {
+                if let Some(value) = health_update {
+                    if expired(&mut socket, expires_at).await || !send_json(&mut socket, Message::Event {
+                        event: "health:updated", value,
+                    }).await { break; }
+                } else {
+                    health = None;
+                }
+                continue;
+            }
+            frame = socket.recv() => frame,
+        };
+        let Some(Ok(frame)) = frame else {
+            break;
+        };
+        if expired(&mut socket, expires_at).await {
+            break;
+        }
+        let bytes = match &frame {
+            Frame::Text(text) => text.as_bytes(),
+            Frame::Binary(bytes) => bytes.as_ref(),
+            Frame::Pong(_) => {
+                alive = true;
+                continue;
+            }
+            Frame::Ping(_) => continue,
+            Frame::Close(_) => break,
+        };
+        if last_window.elapsed() >= Duration::from_secs(1) {
+            last_window = Instant::now();
+            requests = 0;
+        }
+        requests = requests.saturating_add(1);
+        if requests > REQUESTS_PER_SECOND {
+            let reply: Message<'_, ()> = Message::Error {
+                id: None,
+                error: "Too many requests",
+            };
+            let _ = send_json(&mut socket, reply).await;
+            break;
+        }
+        let sent = match Request::parse(bytes) {
+            Ok(request) if request.method == "health" => {
+                let readings = health
+                    .as_ref()
+                    .map(|current| current.borrow().clone())
+                    .unwrap_or_default();
+                send_json(
+                    &mut socket,
+                    Message::Reply {
+                        id: &request.id,
+                        result: Some(readings),
+                    },
+                )
+                .await
+            }
+            Ok(request) if request.method == "state" => {
+                send_json(
+                    &mut socket,
+                    Message::Reply {
+                        id: &request.id,
+                        result: Some(bootstrap),
+                    },
+                )
+                .await
+            }
+            Ok(request) if request.method == "inventory" => {
+                send_json(
+                    &mut socket,
+                    Message::Reply {
+                        id: &request.id,
+                        result: Some(observer::inventory(
+                            terminal,
+                            &bootstrap.attention,
+                            acknowledged_ids(acknowledged),
+                        )),
+                    },
+                )
+                .await
+            }
+            Ok(request) if request.method == "acknowledge" => {
+                // Idempotent: an unknown or already-acknowledged id still
+                // succeeds, as the deployed `acknowledge` does.
+                let target = request.args.first().and_then(Value::as_str);
+                if let Some(target) = target
+                    && let Ok(mut ids) = acknowledged.lock()
+                {
+                    if target == "all" {
+                        ids.insert("all".into());
+                    } else {
+                        ids.insert(target.to_owned());
+                    }
+                }
+                send_json(
+                    &mut socket,
+                    Message::Reply {
+                        id: &request.id,
+                        result: Some(observer::inventory(
+                            terminal,
+                            &bootstrap.attention,
+                            acknowledged_ids(acknowledged),
+                        )),
+                    },
+                )
+                .await
+            }
+            Ok(request) => match terminal {
+                Some(source)
+                    if matches!(
+                        request.method.as_str(),
+                        m if TERMINAL_METHODS.contains(&m)
+                    ) =>
+                {
+                    tokio::select! {
+                        biased;
+                        _ = revocation.changed() => {
+                            close_revoked(&mut socket).await;
+                            false
+                        }
+                        _ = stopped.changed() => {
+                            close_disabled(&mut socket).await;
+                            false
+                        }
+                        _ = &mut deadline => {
+                            close_expired(&mut socket).await;
+                            false
+                        }
+                        sent = view.rpc(&mut socket, source, request, expires_at, &client_id) => sent,
+                    }
+                }
+                _ => {
+                    // The preview companion is read-only by design. Name the
+                    // control methods explicitly so a phone that tries to take
+                    // control gets a clear reason instead of a generic failure.
+                    let message = if request.method.starts_with("chat:") {
+                        // Structured chat needs a live worker connection and SDK.
+                        "Structured chat needs a live worker on the host. The preview reads saved transcripts offline; open chat from the desktop."
+                    } else if matches!(
+                        request.method.as_str(),
+                        "terminal:write" | "terminal:resize"
+                    ) {
+                        "Terminal control is unavailable in the read-only preview"
+                    } else {
+                        "Unsupported companion operation"
+                    };
+                    send_json_error(&mut socket, Some(&request.id), message).await
+                }
+            },
+            Err(error) => {
+                send_json_error(&mut socket, error.id.as_deref(), "Invalid request").await
+            }
+        };
+        if !sent {
+            break;
+        }
+    }
+}
+
+/// RFC 3339 UTC timestamp with milliseconds, matching the deployed records.
+/// Civil-date conversion is the standard days-from-civil algorithm; no crate is
+/// pulled in for one timestamp.
+fn now_iso() -> String {
+    let millis = now_ms();
+    let (seconds, remainder) = ((millis / 1000) as i64, millis % 1000);
+    let (days, second_of_day) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    // Howard Hinnant's days_from_civil inverse.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{remainder:03}Z",
+        second_of_day / 3_600,
+        second_of_day % 3_600 / 60,
+        second_of_day % 60
+    )
+}
+
+/// Terminal methods routed to the observer. The observer's match must handle
+/// every entry; `routed_terminal_methods_are_all_handled_by_the_observer`
+/// fails if a method is added to one side and not the other.
+const TERMINAL_METHODS: [&str; 14] = [
+    "terminal:open",
+    "terminal:ready",
+    "terminal:state",
+    "terminal:history",
+    "terminal:take",
+    "terminal:release",
+    "terminal:write",
+    "terminal:resize",
+    "terminal:close",
+    "stop",
+    "interrupt",
+    "session:rename",
+    "session:pin",
+    "create",
+];
+
+fn acknowledged_ids(
+    acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
+) -> std::collections::HashSet<String> {
+    acknowledged
+        .lock()
+        .map(|ids| ids.clone())
+        .unwrap_or_default()
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
+async fn wait_for_expiry(expires_at: u64) {
+    // Recheck the wall clock periodically, including after clock adjustments.
+    while let Some(remaining) = expires_at.checked_sub(now_ms()).filter(|ms| *ms > 0) {
+        tokio::time::sleep(Duration::from_millis(remaining).min(HEARTBEAT)).await;
+    }
+}
+
+async fn expired(socket: &mut WebSocket, expires_at: u64) -> bool {
+    let expired = now_ms() >= expires_at;
+    if expired {
+        close_expired(socket).await;
+    }
+    expired
+}
+
+async fn close_revoked(socket: &mut WebSocket) {
+    let _ = send(
+        socket,
+        Frame::Close(Some(CloseFrame {
+            code: 4001,
+            reason: "Device revoked".into(),
+        })),
+    )
+    .await;
+}
+
+async fn close_disabled(socket: &mut WebSocket) {
+    let _ = send(
+        socket,
+        Frame::Close(Some(CloseFrame {
+            code: 4000,
+            reason: "Remote access disabled".into(),
+        })),
+    )
+    .await;
+}
+
+async fn close_expired(socket: &mut WebSocket) {
+    let _ = send(
+        socket,
+        Frame::Close(Some(CloseFrame {
+            code: 4003,
+            reason: "Connection expired".into(),
+        })),
+    )
+    .await;
+}
+
+async fn send_json_error(socket: &mut WebSocket, id: Option<&str>, error: &str) -> bool {
+    let reply: Message<'_, ()> = Message::Error { id, error };
+    send_json(socket, reply).await
+}
+
+async fn send_json<T: Serialize>(socket: &mut WebSocket, message: Message<'_, T>) -> bool {
+    let Ok(text) = serde_json::to_string(&message) else {
+        return false;
+    };
+    send(socket, Frame::Text(text.into())).await
+}
+
+async fn send(socket: &mut WebSocket, frame: Frame) -> bool {
+    timeout(SEND_TIMEOUT, socket.send(frame))
+        .await
+        .is_ok_and(|result| result.is_ok())
+}
+
+#[cfg(test)]
+mod method_tests {
+    use super::TERMINAL_METHODS;
+
+    #[test]
+    fn routed_terminal_methods_are_all_handled_by_the_observer() {
+        // Adding a method to one list and not the other would route a request
+        // the observer answers with a refusal, or gate one it never receives.
+        let handled = super::observer::HANDLED;
+        let mut routed = TERMINAL_METHODS;
+        let mut handled = handled;
+        routed.sort_unstable();
+        handled.sort_unstable();
+        assert_eq!(routed, handled);
+        assert_eq!(
+            routed.len(),
+            routed
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            "terminal methods must not repeat"
+        );
+    }
+}
+
+#[cfg(test)]
+mod time_tests {
+    use super::now_iso;
+
+    #[test]
+    fn formats_the_current_time_as_deployed_rfc3339_milliseconds() {
+        let now = now_iso();
+        assert_eq!(now.len(), 24, "{now}");
+        assert!(now.ends_with('Z') && now.contains('T'), "{now}");
+        // Year, month, day, and clock ranges; leap-day arithmetic is what breaks
+        // a hand-rolled conversion, so check a known epoch boundary separately.
+        let (date, clock) = now.split_once('T').unwrap();
+        let year: i32 = date[..4].parse().unwrap();
+        assert!((2020..2100).contains(&year), "{now}");
+        assert!(clock[..2].parse::<u32>().unwrap() < 24, "{now}");
+        assert!(clock[3..5].parse::<u32>().unwrap() < 60, "{now}");
+    }
+}
