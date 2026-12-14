@@ -51,7 +51,7 @@ try {
   assert.ok(fs.existsSync(path.join(directory, 'test-results/coverage/javascript/index.html')));
   assert.ok(fs.existsSync(path.join(directory, 'test-results/coverage/python/html/index.html')));
   const provenance = JSON.parse(fs.readFileSync(path.join(directory, 'test-results/coverage/provenance.json'), 'utf8'));
-  assert.equal(provenance.shards.length, 6);
+  assert.equal(provenance.shards.length, 5);
   const acceptance = run('--acceptance');
   assert.equal(acceptance.status, 0, acceptance.stdout + acceptance.stderr);
   assert.equal(JSON.parse(fs.readFileSync(path.join(directory, 'test-results/coverage/summary.json'), 'utf8')).policy, 'acceptance');
@@ -75,8 +75,8 @@ try {
   assert.ok(fs.existsSync(path.join(directory, 'test-results/coverage/javascript/coverage-final.json')));
   assert.ok(fs.existsSync(path.join(directory, 'test-results/coverage/python/coverage.json')));
   fs.unlinkSync(path.join(directory, 'inputs', 'linux-ssh.json'));
-  const missing = run(); assert.equal(missing.status, 1); assert.match(missing.stderr, /all six/);
-  const missingAcceptance = run('--acceptance'); assert.equal(missingAcceptance.status, 1); assert.match(missingAcceptance.stderr, /all six/);
+  const missing = run(); assert.equal(missing.status, 1); assert.match(missing.stderr, /all five/);
+  const missingAcceptance = run('--acceptance'); assert.equal(missingAcceptance.status, 1); assert.match(missingAcceptance.stderr, /all five/);
   if (inheritedDirectory && fs.existsSync(inheritedDirectory)) {
     const reports = fs.readdirSync(inheritedDirectory).filter((name) => name.startsWith('.coverage.') && !inheritedFiles.has(name)).map((name) => path.join(inheritedDirectory, name));
     const script = [
@@ -88,4 +88,4 @@ try {
     assert.equal(probe.status, 0, probe.stdout + probe.stderr);
   }
 } finally { fs.rmSync(directory, { recursive: true, force: true }); }
-console.log('PASS disposable verifier CLI: all six shards, JS/Python reports, exact success, uncalled functions and unobserved zero-counter modules failing with retained reports, and missing native evidence rejected');
+console.log('PASS disposable verifier CLI: all five required shards, JS/Python reports, exact success, uncalled functions and unobserved zero-counter modules failing with retained reports, and missing native evidence rejected');

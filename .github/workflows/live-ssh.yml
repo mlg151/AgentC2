@@ -28,7 +28,6 @@ jobs:
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: '22'
-          cache: npm
       - name: Configure dedicated QA SSH credentials
         env:
           QA_SSH_TARGET: ${{ vars.AGENTC2_QA_TARGET }}
