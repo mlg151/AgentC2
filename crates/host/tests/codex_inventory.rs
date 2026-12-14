@@ -4,9 +4,9 @@ use std::process::Command;
 
 use agentc2_host::codex;
 use rusqlite::Connection;
-use serde_json::json;
 #[cfg(target_os = "linux")]
 use serde_json::Value;
+use serde_json::json;
 
 #[test]
 fn pages_v1_saved_and_archived_threads_without_writing() {

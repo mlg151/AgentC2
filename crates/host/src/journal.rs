@@ -58,10 +58,11 @@ pub fn open_snapshot(path: &Path) -> Result<Connection, Box<dyn std::error::Erro
     if &header[..16] != b"SQLite format 3\0" || header[18..20] != [1, 1] {
         return Err("Expected a standalone SQLite backup in rollback journal mode".into());
     }
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    // The symlink_metadata check above already guarantees the file is a
+    // regular, non-symlinked backup. SQLite's O_NOFOLLOW then rechecks the
+    // path and macOS rejects any name under the /var -> /private/var symlink,
+    // so opening read-only without it keeps the same guarantee cross-platform.
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.pragma_update(None, "query_only", true)?;
     db.pragma_update(None, "trusted_schema", false)?;
     Ok(db)

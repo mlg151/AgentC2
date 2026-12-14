@@ -402,6 +402,10 @@ async fn claims_one_invitation_and_pairs_only_one_temporary_device() {
     let wrong_kind = directory.path().join("companion-invitation.json");
     std::fs::create_dir(&wrong_kind).unwrap();
     assert!(access.claim_invitation(directory.path()).is_err());
+    // Unix: renaming a directory onto the claim's temp file path fails, so the
+    // wrong-kind directory stays; the reject above is the portable guarantee.
+    // Windows: std::fs::rename may move the directory, so do not assert it stays.
+    #[cfg(unix)]
     assert!(wrong_kind.is_dir());
     let token = link.url.split_once("#pair=").unwrap().1;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
