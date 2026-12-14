@@ -8,6 +8,7 @@ pub(crate) const PAGE_LIMIT: u16 = 500;
 const TEXT_LIMIT: usize = 200_000;
 const ID_LIMIT: usize = 200;
 const PROVIDERS: &[&str] = &["codex", "claude", "antigravity", "opencode"];
+#[cfg(target_os = "linux")]
 const CAPABILITIES: [&str; 9] = [
     "streaming",
     "history",
@@ -87,6 +88,8 @@ fn command_id(value: &Value) -> bool {
 }
 
 /// One deployed v1 provider capability report, as the worker returns it.
+/// The worker is Linux-only, so this validation is too.
+#[cfg(target_os = "linux")]
 pub(crate) fn capabilities(value: &Value) -> bool {
     fields(
         value,

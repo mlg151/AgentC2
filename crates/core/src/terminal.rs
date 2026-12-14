@@ -254,7 +254,9 @@ fn ssh_binary() -> std::path::PathBuf {
 
 /// The deployed `localCommand` PATH rule: keep the caller's entries, then
 /// append the package-manager locations in this exact order so a Finder or
-/// GUI launch without an interactive shell still finds tmux.
+/// GUI launch without an interactive shell still finds tmux. Windows resolves
+/// tmux through WSL, never from these POSIX paths.
+#[cfg(not(target_os = "windows"))]
 fn local_path(home: &Path, inherited: Option<std::ffi::OsString>) -> Vec<std::path::PathBuf> {
     let mut paths: Vec<_> = inherited
         .as_ref()

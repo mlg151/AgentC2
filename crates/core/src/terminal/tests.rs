@@ -21,6 +21,7 @@ fn collects_a_nonzero_pty_exit_code() {
     assert_eq!(observer.status().3, Some(37));
 }
 
+#[cfg(not(target_os = "windows"))]
 #[test]
 fn appends_the_deployed_local_path_locations_in_order() {
     use std::ffi::OsString;
