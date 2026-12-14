@@ -9,7 +9,6 @@ const SHARDS = {
   'desktop-win-x64': { platform: 'win32', arch: 'x64', groups: ['core', 'desktop', 'updater', 'windows', 'packaged'] },
   'desktop-linux-x64': { platform: 'linux', arch: 'x64', groups: ['core', 'desktop', 'updater', 'packaged'] },
   'desktop-mac-x64': { platform: 'darwin', arch: 'x64', groups: ['core', 'desktop', 'updater', 'packaged'] },
-  'desktop-mac-arm64': { platform: 'darwin', arch: 'arm64', groups: ['core', 'desktop', 'updater', 'packaged'] },
   'linux-ssh': { platform: 'linux', arch: 'x64', groups: ['linux-python', 'linux-web', 'linux-chat', 'linux-ui'] },
   'linux-cleanup': { platform: 'linux', arch: 'x64', groups: ['cleanup'] },
 };
@@ -144,7 +143,7 @@ function mergeArtifacts(artifacts, expected, inventory, expectedJavascript) {
     if (seen.has(artifact.label)) throw Error(`Duplicate coverage shard: ${artifact.label}`);
     seen.add(artifact.label);
   }
-  if (!isDeepStrictEqual([...seen].sort(), Object.keys(SHARDS).sort())) throw Error('Coverage from all six required native and isolated jobs is required');
+  if (!isDeepStrictEqual([...seen].sort(), Object.keys(SHARDS).sort())) throw Error('Coverage from all five required native and isolated jobs is required (mac-arm64 desktop coverage was dropped because the hosted runner does not reliably allocate it)');
   return require('./source-coverage.cjs').merge(artifacts.map((artifact) => artifact.javascript), expectedJavascript);
 }
 
