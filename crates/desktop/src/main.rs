@@ -27,6 +27,7 @@ use agentc2_core::{
         WorkspaceSnapshot, export_notes_from_bytes, export_pin_from_bytes,
         export_project_from_bytes, read_workspace,
     },
+    workspace_store::{MetadataField, WorkspaceStore},
 };
 use serde_json::{Value, json};
 use tauri::{Url, WebviewUrl, WebviewWindowBuilder, async_runtime, webview::NewWindowResponse};
@@ -56,10 +57,34 @@ type WorkspaceExport = Arc<Mutex<Option<(Vec<u8>, PathBuf)>>>;
 #[cfg(target_os = "linux")]
 type LocalSampler = Arc<Mutex<agentc2_host::health::LocalSampler>>;
 
+/// The workspace surface the preview serves: either a read-only snapshot
+/// (`--workspace-snapshot` / `--discover-workspace`) or the live store
+/// (`--discover-workspace --workspace-writable`), whose metadata edits are
+/// real, atomically saved writes to the deployed file.
+enum WorkspaceHandle {
+    Snapshot(WorkspaceSnapshot),
+    Store(Arc<WorkspaceStore>),
+}
+
+/// The companion preview's phone metadata: the pinned/project summary of the
+/// workspace surface, whichever variant it is.
+fn metadata_summary(snapshot: &WorkspaceSnapshot) -> BTreeMap<String, serde_json::Value> {
+    snapshot
+        .metadata
+        .iter()
+        .map(|(key, entry)| {
+            (
+                key.clone(),
+                json!({"pinned": entry.pinned, "project": entry.project}),
+            )
+        })
+        .collect()
+}
+
 fn with_terminal<R: tauri::Runtime>(
     builder: tauri::Builder<R>,
     preview: Preview,
-    workspace: Option<WorkspaceSnapshot>,
+    workspace: Option<WorkspaceHandle>,
     chat: Option<ChatSnapshot>,
     inbox: Option<Inbox>,
     pin_export: WorkspaceExport,
@@ -241,12 +266,28 @@ fn local_host_resources() -> serde_json::Value {
 
 #[tauri::command]
 fn workspace_snapshot(
-    workspace: tauri::State<'_, Option<WorkspaceSnapshot>>,
+    workspace: tauri::State<'_, Option<WorkspaceHandle>>,
     pin_export: tauri::State<'_, WorkspaceExport>,
 ) -> Result<serde_json::Value, String> {
-    let mut data =
-        serde_json::to_value(workspace.inner()).map_err(|_| "Workspace snapshot unavailable")?;
-    if data.is_object() && pin_export.try_lock().is_ok_and(|export| export.is_some()) {
+    let mut data = match workspace.inner() {
+        Some(WorkspaceHandle::Snapshot(snapshot)) => {
+            serde_json::to_value(snapshot).map_err(|_| "Workspace snapshot unavailable")?
+        }
+        Some(WorkspaceHandle::Store(store)) => {
+            let mut data = serde_json::to_value(
+                store
+                    .snapshot()
+                    .map_err(|_| "Workspace unavailable; reload the preview after repairing it")?,
+            )
+            .map_err(|_| "Workspace snapshot unavailable")?;
+            data["writable"] = json!(true);
+            data
+        }
+        None => return Ok(Value::Null),
+    };
+    let writable = matches!(workspace.inner(), Some(WorkspaceHandle::Store(_)));
+    if data.is_object() && (writable || pin_export.try_lock().is_ok_and(|export| export.is_some()))
+    {
         data["canExportMetadata"] = json!(true);
     }
     Ok(data)
@@ -262,10 +303,28 @@ enum MetadataEdit {
 
 #[tauri::command]
 async fn workspace_export_metadata(
+    workspace: tauri::State<'_, Option<WorkspaceHandle>>,
     pin_export: tauri::State<'_, WorkspaceExport>,
     key: String,
     edit: MetadataEdit,
 ) -> Result<(), String> {
+    if let Some(WorkspaceHandle::Store(store)) = workspace.inner() {
+        let store = Arc::clone(store);
+        // The writable surface: the edit lands in the deployed workspace file
+        // through the store's atomic save, never in a throwaway copy.
+        return async_runtime::spawn_blocking(move || {
+            let (field, value) = match edit {
+                MetadataEdit::Pinned(pinned) => (MetadataField::Pinned, json!(pinned)),
+                MetadataEdit::Project(project) => (MetadataField::Project, json!(project)),
+                MetadataEdit::Notes(notes) => (MetadataField::Notes, json!(notes)),
+            };
+            store
+                .set_session_metadata(&key, field, value)
+                .map_err(|error| format!("Could not save metadata: {error}"))
+        })
+        .await
+        .map_err(|_| "Could not save metadata")?;
+    }
     let pin_export = pin_export.inner().clone();
     async_runtime::spawn_blocking(move || {
         let mut slot = pin_export
@@ -628,30 +687,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let bytes = read_workspace(source)?;
         (
-            Some(WorkspaceSnapshot::parse(&bytes)?),
+            Some(WorkspaceHandle::Snapshot(WorkspaceSnapshot::parse(&bytes)?)),
             Some((bytes, destination)),
         )
     } else {
-        (workspace.map(WorkspaceSource::load).transpose()?, None)
+        let workspace = match workspace {
+            Some(WorkspaceSource::DiscoverWritable) => Some(WorkspaceHandle::Store(Arc::new(
+                WorkspaceStore::open(&workspace_source::discovered_workspace_path()?)?,
+            ))),
+            Some(source) => Some(source.load().map(WorkspaceHandle::Snapshot)?),
+            None => None,
+        };
+        (workspace, None)
     };
     let chat = chat.map(ChatSnapshot::load).transpose()?;
     let home = std::env::home_dir().ok_or("No home directory")?;
     let preview = Preview::new(startup, home.clone());
-    let phone_metadata: BTreeMap<String, serde_json::Value> = workspace
-        .as_ref()
-        .map(|snapshot| {
-            snapshot
-                .metadata
-                .iter()
-                .map(|(key, entry)| {
-                    (
-                        key.clone(),
-                        json!({"pinned": entry.pinned, "project": entry.project}),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let phone_metadata: BTreeMap<String, serde_json::Value> = match workspace.as_ref() {
+        Some(WorkspaceHandle::Snapshot(snapshot)) => metadata_summary(snapshot),
+        Some(WorkspaceHandle::Store(store)) => metadata_summary(&store.snapshot()?),
+        None => BTreeMap::new(),
+    };
     let companion = companion
         .map(|(config, assets)| {
             start_companion(
@@ -809,6 +865,25 @@ mod tests {
             Some(WorkspaceSource::Discover)
         ));
         assert!(discover.is_empty());
+        let mut writable = [
+            "--discover-workspace",
+            "--workspace-writable",
+            "--local-session",
+            "test",
+        ]
+        .as_slice();
+        assert!(matches!(
+            workspace_args(&mut writable).unwrap(),
+            Some(WorkspaceSource::DiscoverWritable)
+        ));
+        assert_eq!(
+            parse_session(writable).unwrap().name.as_deref(),
+            Some("test")
+        );
+        assert!(
+            workspace_args(&mut &["--workspace-writable"][..]).is_err(),
+            "writable mode requires an explicit discovery"
+        );
         assert!(workspace_args(&mut &["--workspace-snapshot"][..]).is_err());
         let mut args = [
             "--workspace-snapshot",
@@ -859,7 +934,7 @@ mod tests {
         let app = with_terminal(
             test::mock_builder(),
             Preview::new(Startup::default(), ".".into()),
-            Some(workspace),
+            Some(WorkspaceHandle::Snapshot(workspace)),
             Some(chat),
             Some(Inbox {
                 home: directory.path().to_path_buf(),
@@ -1150,6 +1225,100 @@ mod tests {
         assert_eq!(
             test::get_ipc_response(&main, pin).unwrap_err(),
             "No unused workspace export destination"
+        );
+    }
+
+    #[cfg(feature = "preview-test")]
+    #[test]
+    fn writable_workspace_serves_the_store_and_saves_real_writes() {
+        use tauri::{
+            ipc::{CallbackFn, InvokeBody},
+            test,
+            webview::InvokeRequest,
+        };
+        let workspace_bytes = include_bytes!("../../../tests/fixtures/workspace-v1.json");
+        let directory = tempfile::tempdir().unwrap();
+        let workspace_file = directory.path().join("workspace.json");
+        std::fs::write(&workspace_file, workspace_bytes).unwrap();
+        let store =
+            Arc::new(agentc2_core::workspace_store::WorkspaceStore::open(&workspace_file).unwrap());
+        let app = with_terminal(
+            test::mock_builder(),
+            Preview::new(Startup::default(), ".".into()),
+            Some(WorkspaceHandle::Store(Arc::clone(&store))),
+            None,
+            None,
+            Arc::new(Mutex::new(None)),
+        )
+        .build(tauri::generate_context!())
+        .unwrap();
+        let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let local = if cfg!(windows) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        };
+        let request = |cmd: &str, body: InvokeBody| InvokeRequest {
+            cmd: cmd.into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: local.parse().unwrap(),
+            body,
+            headers: Default::default(),
+            invoke_key: test::INVOKE_KEY.into(),
+        };
+        // The writable surface reports itself writable and metadata-editable.
+        let snapshot =
+            test::get_ipc_response(&main, request("workspace_snapshot", InvokeBody::default()))
+                .unwrap()
+                .deserialize::<serde_json::Value>()
+                .unwrap();
+        assert_eq!(snapshot["writable"], json!(true));
+        assert_eq!(snapshot["canExportMetadata"], json!(true));
+        // A metadata edit is a real write to the deployed workspace file…
+        let edit = request(
+            "workspace_export_metadata",
+            InvokeBody::Json(json!({
+                "key": "local/tmux:plain-terminal",
+                "edit": {"project": "written by the preview"},
+            })),
+        );
+        test::get_ipc_response(&main, edit).unwrap();
+        let saved = WorkspaceSnapshot::load(&workspace_file).unwrap();
+        assert_eq!(
+            saved.metadata["local/tmux:plain-terminal"].project,
+            "written by the preview"
+        );
+        // …and the next snapshot reflects it without a restart.
+        let snapshot =
+            test::get_ipc_response(&main, request("workspace_snapshot", InvokeBody::default()))
+                .unwrap()
+                .deserialize::<serde_json::Value>()
+                .unwrap();
+        assert_eq!(
+            snapshot["metadata"]["local/tmux:plain-terminal"]["project"],
+            json!("written by the preview")
+        );
+        // An oversized project is refused, and the refusal changes nothing.
+        assert!(
+            test::get_ipc_response(
+                &main,
+                request(
+                    "workspace_export_metadata",
+                    InvokeBody::Json(json!({
+                        "key": "local/tmux:plain-terminal",
+                        "edit": {"project": "🧪".repeat(51)},
+                    })),
+                )
+            )
+            .is_err()
+        );
+        let saved = WorkspaceSnapshot::load(&workspace_file).unwrap();
+        assert_eq!(
+            saved.metadata["local/tmux:plain-terminal"].project,
+            "written by the preview"
         );
     }
 

@@ -154,6 +154,10 @@ pub(super) fn inventory_panel(
 pub(super) struct Workspace {
     #[serde(default)]
     can_export_metadata: bool,
+    /// Writable surface: pin/project/notes edits save to the workspace file
+    /// itself instead of exporting a throwaway copy.
+    #[serde(default)]
+    writable: bool,
     tabs: Vec<String>,
     selected_key: Option<String>,
     split_key: Option<String>,
@@ -195,9 +199,14 @@ enum MetadataEdit {
     Notes(String),
 }
 
-pub(super) fn workspace_panel(workspace: Workspace, export_metadata: Function) -> impl IntoView {
+pub(super) fn workspace_panel(
+    workspace: RwSignal<Workspace>,
+    export_metadata: Function,
+    reload_workspace: Function,
+) -> impl IntoView {
     let export = RwSignal::new(Export::Ready);
-    let can_export = workspace.can_export_metadata;
+    let can_export = workspace.with_untracked(|workspace| workspace.can_export_metadata);
+    let writable = workspace.with_untracked(|workspace| workspace.writable);
     let busy = move || matches!(export.get(), Export::Saving | Export::Saved);
     let save = Callback::new(move |(key, value): (String, MetadataEdit)| {
         if matches!(export.get_untracked(), Export::Saving | Export::Saved) {
@@ -215,118 +224,165 @@ pub(super) fn workspace_panel(workspace: Workspace, export_metadata: Function) -
             &JsValue::from_str(field),
             &value,
         );
+        let reload = reload_workspace.clone();
         spawn_local(async move {
             let saved = match reply {
                 Ok(reply) => JsFuture::from(Promise::resolve(&reply)).await.is_ok(),
                 Err(_) => false,
             };
-            export.set(if saved { Export::Saved } else { Export::Failed });
+            if !saved {
+                export.set(Export::Failed);
+                return;
+            }
+            export.set(Export::Saved);
+            if !writable {
+                return;
+            }
+            // A writable save: reload the live snapshot so the panel reflects
+            // the write, then re-arm for the next edit.
+            if let Ok(reply) = reload.call0(&JsValue::UNDEFINED)
+                && let Ok(value) = JsFuture::from(Promise::resolve(&reply)).await
+                && let Some(text) = value.as_string()
+                && let Ok(fresh) = serde_json::from_str::<Workspace>(&text)
+            {
+                workspace.set(fresh);
+            }
+            export.set(Export::Ready);
         });
     });
     let query = RwSignal::new(String::new());
     let pinned_only = RwSignal::new(false);
-    let titles: BTreeMap<_, _> = workspace
-        .hosts
-        .iter()
-        .flat_map(|host| &host.units)
-        .filter(|unit| !unit.title.is_empty())
-        .map(|unit| (unit.key.as_str(), unit.title.as_str()))
-        .collect();
-    let tabs = workspace.tabs.into_iter().map(|key| {
-        let current = workspace.selected_key.as_ref() == Some(&key);
-        let split = workspace.split_key.as_ref() == Some(&key);
-        let title = titles.get(key.as_str()).copied().unwrap_or(&key).to_owned();
-        view! { <li aria-current=current.then_some("true")>{title}<small>{if current { " (selected)" } else if split { " (split)" } else { "" }}</small></li> }
-    }).collect_view();
+    let tabs = move || {
+        workspace.with(|workspace| {
+            let titles: BTreeMap<_, _> = workspace
+                .hosts
+                .iter()
+                .flat_map(|host| &host.units)
+                .filter(|unit| !unit.title.is_empty())
+                .map(|unit| (unit.key.as_str(), unit.title.as_str()))
+                .collect();
+            workspace
+                .tabs
+                .iter()
+                .map(|key| {
+                    let current = workspace.selected_key.as_ref() == Some(key);
+                    let split = workspace.split_key.as_ref() == Some(key);
+                    let title = titles
+                        .get(key.as_str())
+                        .copied()
+                        .unwrap_or(key.as_str())
+                        .to_owned();
+                    view! { <li aria-current=current.then_some("true")>{title}<small>{if current { " (selected)" } else if split { " (split)" } else { "" }}</small></li> }
+                })
+                .collect_view()
+        })
+    };
     let hosts = move || {
         let pinned_only = pinned_only.get();
         query.with(|query| {
-            let mut matches = 0;
-            let groups = workspace.hosts.iter().filter_map(|host| {
-                let units = host.units.iter().filter_map(|unit| {
-                    let metadata = workspace.metadata.get(&unit.key);
-                    let title = if unit.title.is_empty() { &unit.key } else { &unit.title };
-                    let pinned = metadata.is_some_and(|item| item.pinned);
-                    let project = metadata.map_or("", |item| item.project.as_str());
-                    if (pinned_only && !pinned) || (!query.is_empty() && !query.split_whitespace().all(|word| {
-                        [title.as_str(), unit.id.as_str(), unit.provider.as_str(), project, host.name.as_str()]
-                            .iter().any(|value| value.to_lowercase().contains(word))
-                    })) {
+            workspace.with(|workspace| {
+                let mut matches = 0;
+                let groups = workspace.hosts.iter().filter_map(|host| {
+                    let units = host.units.iter().filter_map(|unit| {
+                        let metadata = workspace.metadata.get(&unit.key);
+                        let title = if unit.title.is_empty() { &unit.key } else { &unit.title };
+                        let pinned = metadata.is_some_and(|item| item.pinned);
+                        let project = metadata.map_or("", |item| item.project.as_str());
+                        if (pinned_only && !pinned) || (!query.is_empty() && !query.split_whitespace().all(|word| {
+                            [title.as_str(), unit.id.as_str(), unit.provider.as_str(), project, host.name.as_str()]
+                                .iter().any(|value| value.to_lowercase().contains(word))
+                        })) {
+                            return None;
+                        }
+                        matches += 1;
+                        let project_input = project.to_owned();
+                        let project = (!project.is_empty()).then(|| format!(" · {project}"));
+                        Some(view! {
+                            <li><strong>{title.clone()}</strong><small>{unit.provider.clone()}{project}{pinned.then_some(" · Pinned")}</small>
+                                {can_export.then(|| {
+                                    let key = unit.key.clone();
+                                    let project_key = key.clone();
+                                    let notes_key = key.clone();
+                                    let input = NodeRef::<leptos::html::Input>::new();
+                                    let notes = NodeRef::<leptos::html::Textarea>::new();
+                                    let label = if writable {
+                                        if pinned { "Unpin session" } else { "Pin session" }
+                                    } else if pinned { "Export unpinned copy" } else { "Export pinned copy" };
+                                    view! {
+                                        <button type="button" aria-label=format!("{label}: {title}")
+                                            disabled=busy on:click=move |_| save.run((key.clone(), MetadataEdit::Pinned(!pinned)))>{label}</button>
+                                        <details>
+                                            <summary>"Edit project"</summary>
+                                            <form on:submit=move |event| {
+                                                event.prevent_default();
+                                                if let Some(input) = input.get_untracked() {
+                                                    save.run((project_key.clone(), MetadataEdit::Project(input.value())));
+                                                }
+                                            }>
+                                                <label>"Project"<input class="inventory-filter" type="text" maxlength="100"
+                                                    prop:value=project_input node_ref=input disabled=busy /></label>
+                                                <button type="submit" disabled=busy>{if writable { "Save project" } else { "Export project copy" }}</button>
+                                            </form>
+                                        </details>
+                                        <details>
+                                            <summary>"Replace notes"</summary>
+                                            <p>{if writable { "Saved notes aren’t shown here. Saving replaces the stored notes. Leave blank to clear them." } else { "Saved notes aren’t shown. This replaces them only in the new copy. Leave blank to clear them." }}</p>
+                                            <form on:submit=move |event| {
+                                                event.prevent_default();
+                                                if let Some(notes) = notes.get_untracked() {
+                                                    save.run((notes_key.clone(), MetadataEdit::Notes(notes.value())));
+                                                }
+                                            }>
+                                                <label>"Replacement notes"<textarea maxlength="20000" rows="3" node_ref=notes disabled=busy /></label>
+                                                <button type="submit" disabled=busy>{if writable { "Save notes" } else { "Export notes copy" }}</button>
+                                            </form>
+                                        </details>
+                                    }
+                                })}
+                            </li>
+                        })
+                    }).collect::<Vec<_>>();
+                    if units.is_empty() && (pinned_only || !query.is_empty()) {
                         return None;
                     }
-                    matches += 1;
-                    let project_input = project.to_owned();
-                    let project = (!project.is_empty()).then(|| format!(" · {project}"));
                     Some(view! {
-                        <li><strong>{title.clone()}</strong><small>{unit.provider.clone()}{project}{pinned.then_some(" · Pinned")}</small>
-                            {can_export.then(|| {
-                                let key = unit.key.clone();
-                                let project_key = key.clone();
-                                let notes_key = key.clone();
-                                let input = NodeRef::<leptos::html::Input>::new();
-                                let notes = NodeRef::<leptos::html::Textarea>::new();
-                                let label = if pinned { "Export unpinned copy" } else { "Export pinned copy" };
-                                view! {
-                                    <button type="button" aria-label=format!("{label}: {title}")
-                                        disabled=busy on:click=move |_| save.run((key.clone(), MetadataEdit::Pinned(!pinned)))>{label}</button>
-                                    <details>
-                                        <summary>"Edit project"</summary>
-                                        <form on:submit=move |event| {
-                                            event.prevent_default();
-                                            if let Some(input) = input.get_untracked() {
-                                                save.run((project_key.clone(), MetadataEdit::Project(input.value())));
-                                            }
-                                        }>
-                                            <label>"Project"<input class="inventory-filter" type="text" maxlength="100"
-                                                prop:value=project_input node_ref=input disabled=busy /></label>
-                                            <button type="submit" disabled=busy>"Export project copy"</button>
-                                        </form>
-                                    </details>
-                                    <details>
-                                        <summary>"Replace notes"</summary>
-                                        <p>"Saved notes aren’t shown. This replaces them only in the new copy. Leave blank to clear them."</p>
-                                        <form on:submit=move |event| {
-                                            event.prevent_default();
-                                            if let Some(notes) = notes.get_untracked() {
-                                                save.run((notes_key.clone(), MetadataEdit::Notes(notes.value())));
-                                            }
-                                        }>
-                                            <label>"Replacement notes"<textarea maxlength="20000" rows="3" node_ref=notes disabled=busy /></label>
-                                            <button type="submit" disabled=busy>"Export notes copy"</button>
-                                        </form>
-                                    </details>
-                                }
-                            })}
-                        </li>
+                        <section><h3>{host.name.clone()}</h3>
+                            {units.is_empty().then(|| view! { <p>"No cached sessions"</p> })}
+                            <ul>{units}</ul>
+                        </section>
                     })
-                }).collect::<Vec<_>>();
-                if units.is_empty() && (pinned_only || !query.is_empty()) {
-                    return None;
+                }).collect_view();
+                view! {
+                    <p role="status">{if matches == 0 { "No matching cached sessions".into() }
+                        else { format!("Cached sessions shown: {matches}") }}</p>
+                    {groups}
                 }
-                Some(view! {
-                    <section><h3>{host.name.clone()}</h3>
-                        {units.is_empty().then(|| view! { <p>"No cached sessions"</p> })}
-                        <ul>{units}</ul>
-                    </section>
-                })
-            }).collect_view();
-            view! {
-                <p role="status">{if matches == 0 { "No matching cached sessions".into() }
-                    else { format!("Cached sessions shown: {matches}") }}</p>
-                {groups}
-            }
+            })
         })
     };
     view! {
         <section aria-labelledby="workspace-heading">
             <h2 id="workspace-heading">"Offline workspace"</h2>
-            <p>"Read-only snapshot. Cached sessions are offline."</p>
+            <p>{if writable {
+                "Writable workspace. Cached sessions are offline history; pin, project, and notes edits save to the workspace file."
+            } else {
+                "Read-only snapshot. Cached sessions are offline."
+            }}</p>
             {can_export.then(|| view! {
-                <p role="status">{move || match export.get() {
-                    Export::Ready => "Export one pin, project, or notes change to a new workspace copy.",
-                    Export::Saving => "Exporting workspace copy…",
-                    Export::Saved => "Workspace copy exported.",
-                    Export::Failed => "Could not export workspace copy. Source unchanged.",
+                <p role="status">{move || if writable {
+                    match export.get() {
+                        Export::Ready => "Pin, project, and notes changes save to the workspace file.",
+                        Export::Saving => "Saving to the workspace file…",
+                        Export::Saved => "Saved to the workspace file.",
+                        Export::Failed => "Could not save metadata. The workspace is unchanged.",
+                    }
+                } else {
+                    match export.get() {
+                        Export::Ready => "Export one pin, project, or notes change to a new workspace copy.",
+                        Export::Saving => "Exporting workspace copy…",
+                        Export::Saved => "Workspace copy exported.",
+                        Export::Failed => "Could not export workspace copy. Source unchanged.",
+                    }
                 }}</p>
             })}
             <h3>"Saved tabs"</h3>

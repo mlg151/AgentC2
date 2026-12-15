@@ -55,6 +55,7 @@ pub fn mount_preview(
     plan_chat_rename: Function,
     capture_pane: Function,
     export_pin: Function,
+    reload_workspace: Function,
     load_resources: Function,
     acknowledge_attention: Function,
     stop_session: Function,
@@ -207,7 +208,11 @@ pub fn mount_preview(
                                 selection.set(TerminalAction::Attach(id));
                             }
                         }))}
-                        {workspace.map(|workspace| workspace_panel(workspace, export_pin))}
+                        {workspace.map(|workspace| workspace_panel(
+                            RwSignal::new(workspace),
+                            export_pin.clone(),
+                            reload_workspace.clone(),
+                        ))}
                         {inbox.filter(|inbox| !inbox.items.is_empty() || inbox.error).map(|inbox| {
                             let state = RwSignal::new(inbox);
                             let ack = acknowledge_attention.clone();

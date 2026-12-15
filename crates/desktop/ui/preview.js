@@ -18,6 +18,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     (sessionId, managedName, title) => invoke('chat_rename_plan', { sessionId, managedName, title }).then(answer => answer.title),
     () => invoke('terminal_history').then(JSON.stringify),
     (key, field, value) => invoke('workspace_export_metadata', { key, edit: { [field]: value } }),
+    () => invoke('workspace_snapshot').then(JSON.stringify),
     () => invoke('local_host_resources').then(JSON.stringify),
     (session, signature) => invoke('attention_acknowledge', { session, signature }),
     () => { mark('stop called'); return invoke('terminal_stop'); },
