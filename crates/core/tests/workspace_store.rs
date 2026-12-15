@@ -756,10 +756,11 @@ fn layout_saves_follow_the_deployed_deleted_session_and_metadata_rules() {
         saved["workspace"]["tabs"],
         json!(["local/tmux:plain-terminal"])
     );
-    assert_eq!(
-        saved["workspace"]["selectedKey"],
-        json!("local/tmux:plain-terminal")
-    );
+    // Both slots resolved to null after tombstone filtering, so the deployed
+    // re-validation clears the selection entirely: a selected tab whose
+    // anchor and target are both gone is cleared, not kept (the stale snapshot
+    // must not resurrect it through the selectedKey fallback either).
+    assert_eq!(saved["workspace"]["selectedKey"], Value::Null);
     assert_eq!(saved["workspace"]["splitKey"], Value::Null);
     assert_eq!(saved["workspace"]["situation"]["anchorKey"], Value::Null);
     assert_eq!(saved["workspace"]["situation"]["targetKey"], Value::Null);
@@ -792,6 +793,181 @@ fn layout_saves_follow_the_deployed_deleted_session_and_metadata_rules() {
 /// An independent encoding of the `electron/config.cjs` load-time rules
 /// (v0.4.19). Kept deliberately separate from the store's own validation so
 /// the rollback test cannot pass on a shared misunderstanding.
+/// The repository root, for locating the deployed `electron/config.cjs` from
+/// the test binary.
+const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+
+/// Run a Node script against the real deployed `electron/config.cjs` Store.
+/// The deployed round-trip evidence needs the actual v0.4.19 loader and
+/// writer, not a Rust re-encoding of them.
+fn run_deployed_script(script: &str, args: &[&Path]) {
+    let dir = tempfile::tempdir().unwrap();
+    let script_path = dir.path().join("deployed-round-trip.cjs");
+    std::fs::write(&script_path, script).unwrap();
+    let mut command = std::process::Command::new("node");
+    command.arg(&script_path);
+    for arg in args {
+        command.arg(arg);
+    }
+    // The scripts read the workspace directory from argv[2] and the repository
+    // root from argv[3] (argv[1] is the script itself).
+    command.arg(REPO_ROOT);
+    let output = command.output().unwrap_or_else(|error| {
+        panic!("the deployed round-trip needs node on PATH: {error}");
+    });
+    assert!(
+        output.status.success(),
+        "the deployed script failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Electron writes a first-launch workspace through the real deployed Store,
+/// Rust loads it losslessly and edits it, Electron loads the Rust-written
+/// file (its constructor runs the real deployed validation) and makes its own
+/// edit, and Rust sees both edits after a restart. Every hop must load and
+/// save the other's writes without a corruption-recovery path.
+#[test]
+fn electron_and_rust_round_trip_through_the_real_deployed_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    // Phase 1: the deployed Electron app creates and writes the workspace.
+    run_deployed_script(
+        r#"
+const path = require('node:path');
+const { Store } = require(path.join(process.argv[3], 'electron', 'config.cjs'));
+const store = new Store(process.argv[2]);
+store.data.settings.hosts[0].name = 'Round trip host';
+store.save('settings', store.data.settings);
+store.saveWorkspace({
+  tabs: ['default/tmux:roundtrip-000000000000'],
+  selectedKey: 'default/tmux:roundtrip-000000000000',
+  splitKey: null,
+  metadata: { 'default/tmux:roundtrip-000000000000': { pinned: true, project: 'electron', notes: '' } },
+  situation: {
+    version: 1,
+    anchorKey: 'default/tmux:roundtrip-000000000000',
+    targetKey: null,
+    focusedPane: 'anchor',
+    callsigns: {},
+    groupBy: 'host',
+    collapsedGroups: [],
+    urgentFirst: false,
+    rosterCollapsed: false,
+    zen: false,
+    ligatures: false,
+    shortcuts: {},
+    missionStartedAt: Date.now(),
+  },
+});
+// saveWorkspace resets pinned from the live metadata, so the pin goes through
+// the metadata mutation API, as the deployed service does.
+store.setSessionPinned('default/tmux:roundtrip-000000000000', true);
+"#,
+        &[dir.path()],
+    );
+    assert!(path.exists(), "the deployed Store must persist the file");
+    let electron_document: Value = from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        electron_document["settings"]["hosts"][0]["name"],
+        json!("Round trip host")
+    );
+    assert_eq!(
+        electron_document["workspace"]["metadata"]["default/tmux:roundtrip-000000000000"]
+            ["pinned"],
+        json!(true)
+    );
+    // Phase 2: the Rust store loads the Electron-written file losslessly and
+    // edits it through the shared writer. Scoped so its lock is released
+    // before phase 4 reopens the same directory.
+    {
+        let store = WorkspaceStore::open(&path).unwrap();
+        assert_eq!(store.document().unwrap(), electron_document);
+        store
+            .set_session_metadata(
+                "default/tmux:roundtrip-000000000000",
+                MetadataField::Notes,
+                json!("rust edit"),
+            )
+            .unwrap();
+    }
+    // Phase 3: Electron loads the Rust-written file — its constructor runs
+    // the real deployed validation, so an incompatible shape throws here —
+    // and makes its own edit through the real Store API.
+    run_deployed_script(
+        r#"
+const path = require('node:path');
+const { Store } = require(path.join(process.argv[3], 'electron', 'config.cjs'));
+const store = new Store(process.argv[2]);
+const notes = store.data.workspace.metadata['default/tmux:roundtrip-000000000000']?.notes;
+if (notes !== 'rust edit') {
+  console.error('the Rust edit did not survive the Electron load');
+  process.exit(1);
+}
+store.setSessionPinned('default/tmux:roundtrip-000000000001', true);
+"#,
+        &[dir.path()],
+    );
+    // Phase 4: after a restart, the Rust store sees both edits.
+    let store = WorkspaceStore::open(&path).unwrap();
+    assert_eq!(
+        store.document().unwrap()["workspace"]["metadata"]
+            ["default/tmux:roundtrip-000000000000"]["notes"],
+        json!("rust edit")
+    );
+    assert_eq!(
+        store.document().unwrap()["workspace"]["metadata"]
+            ["default/tmux:roundtrip-000000000001"]["pinned"],
+        json!(true)
+    );
+}
+
+/// The deployed Electron app can write the same file from another process at
+/// any time (it does not take the Rust lock). A write landing between the
+/// Rust store's load and its next save must be rebased onto, not clobbered
+/// from the stale cache — and no managed session needs to stop for it.
+#[test]
+fn an_electron_write_between_rust_load_and_save_is_rebased() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    // The Rust store opens first (first launch creates the defaults).
+    let store = WorkspaceStore::open(&path).unwrap();
+    let key = "default/tmux:roundtrip-000000000000";
+    let mut layout = store.document().unwrap()["workspace"].clone();
+    layout["metadata"][key] = json!({"pinned": false, "project": "", "notes": ""});
+    store.save_workspace(&layout).unwrap();
+    // A separate Electron process writes the same file while the Rust store
+    // is alive.
+    run_deployed_script(
+        r#"
+const path = require('node:path');
+const { Store } = require(path.join(process.argv[3], 'electron', 'config.cjs'));
+const store = new Store(process.argv[2]);
+store.data.settings.hosts[0].name = 'Renamed by Electron process';
+store.save('settings', store.data.settings);
+"#,
+        &[dir.path()],
+    );
+    // The pending Rust edit applies on top of the Electron change.
+    store
+        .set_session_metadata(key, MetadataField::Notes, json!("rust after electron"))
+        .unwrap();
+    let saved: Value = from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        saved["settings"]["hosts"][0]["name"],
+        json!("Renamed by Electron process")
+    );
+    assert_eq!(
+        saved["workspace"]["metadata"][key]["notes"],
+        json!("rust after electron")
+    );
+    // The live document rebased as well, so the next save cannot clobber it.
+    assert_eq!(
+        store.document().unwrap()["settings"]["hosts"][0]["name"],
+        json!("Renamed by Electron process")
+    );
+}
+
 mod deployed {
     use serde_json::{Value, json};
 
@@ -812,6 +988,25 @@ mod deployed {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
         })
+    }
+
+    /// ENV_NAME from config.cjs: `^[A-Z_][A-Z0-9_]*$`.
+    fn valid_deployed_env_name(name: &str) -> bool {
+        let mut characters = name.chars();
+        let Some(first) = characters.next() else {
+            return false;
+        };
+        (first.is_ascii_uppercase() || first == '_')
+            && characters.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    }
+
+    /// HEADER_NAME from config.cjs: `^[A-Za-z0-9-]{1,80}$`.
+    fn valid_deployed_header_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 80
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
     }
 
     fn valid_session_pin(key: &Value) -> bool {
@@ -1035,6 +1230,10 @@ mod deployed {
             return Err("Enable at least one host".into());
         }
         let host_ids: Vec<Value> = hosts.iter().map(|host| host["id"].clone()).collect();
+        // The deployed validateSettings clears the id set between hosts and
+        // presets (config.cjs `ids.clear()`): the two are separate namespaces,
+        // so a host and a preset may share an id.
+        ids.clear();
         for preset in presets {
             let preset = preset.as_object().ok_or("Invalid launch preset")?;
             if !valid_id(preset.get("id"))
@@ -1073,21 +1272,21 @@ mod deployed {
             };
             let _ = profile;
             if let Some(Value::Object(loop_breaker)) = preset.get("loopBreaker") {
+                // A field that is present — even null — is checked: the
+                // deployed `!== undefined` test fails for null.
                 for (field, range) in [
                     ("threshold", 2i64..=20),
                     ("windowMinutes", 1..=120),
                     ("cooldownMinutes", 1..=1440),
                 ] {
-                    if let Some(value) = loop_breaker.get(field).filter(|value| !value.is_null())
+                    if let Some(value) = loop_breaker.get(field)
                         && !value.as_i64().is_some_and(|value| range.contains(&value))
                     {
                         return Err("Invalid repeated-failure policy".into());
                     }
                 }
                 for field in ["enabled", "autoInterrupt"] {
-                    if let Some(value) = loop_breaker.get(field).filter(|value| !value.is_null())
-                        && !value.is_boolean()
-                    {
+                    if let Some(value) = loop_breaker.get(field) && !value.is_boolean() {
                         return Err("Invalid repeated-failure policy".into());
                     }
                 }
@@ -1204,8 +1403,170 @@ mod deployed {
                     return Err("Only one OpOrder may own a host repository".into());
                 }
                 locations.push(location);
-                text(order.get("instructions").unwrap_or(&Value::Null), 40_000)?;
+                // `text(order.instructions || '', 40000)`: falsy is the empty
+                // string, truthy must be bounded text.
+                if let Some(instructions) = order
+                    .get("instructions")
+                    .filter(|value| truthy(Some(value)))
+                {
+                    text(instructions, 40_000)?;
+                }
+                if let Some(overrides) = order
+                    .get("overrides")
+                    .filter(|value| truthy(Some(value)))
+                {
+                    if !overrides.is_object() || overrides.as_array().is_some() {
+                        return Err("Invalid OpOrder overrides".into());
+                    }
+                    for field in ["codex", "claude", "antigravity"] {
+                        if let Some(value) = overrides
+                            .get(field)
+                            .filter(|value| truthy(Some(value)))
+                        {
+                            text(value, 20_000)?;
+                        }
+                    }
+                }
+                if let Some(servers) = order.get("mcp").filter(|value| !value.is_null()) {
+                    let servers = servers
+                        .as_array()
+                        .filter(|servers| servers.len() <= 30)
+                        .ok_or("Invalid OpOrder MCP servers")?;
+                    let mut names = Vec::new();
+                    for server in servers {
+                        validate_deployed_mcp_server(server, &mut names)?;
+                    }
+                }
             }
+        }
+        Ok(())
+    }
+
+    /// One deployed MCP server entry (config.cjs `validateSettings`): the
+    /// name/transport shape, the providers/env/headers/args rules, and the
+    /// transport-specific command and URL rules.
+    fn validate_deployed_mcp_server(
+        server: &Value,
+        names: &mut Vec<Value>,
+    ) -> Result<(), String> {
+        let server = server.as_object().ok_or("Invalid OpOrder MCP server")?;
+        let name = server.get("name").unwrap_or(&Value::Null);
+        if !valid_id(Some(name)) || names.contains(name) {
+            return Err("Invalid OpOrder MCP server".into());
+        }
+        names.push(name.clone());
+        let transport = server.get("transport").and_then(Value::as_str);
+        if transport != Some("stdio") && transport != Some("http") {
+            return Err("Invalid OpOrder MCP server".into());
+        }
+        // `server.providers || [all four]`: absent or falsy means the default.
+        if let Some(providers) = server.get("providers").filter(|value| truthy(Some(value))) {
+            let providers = providers
+                .as_array()
+                .filter(|providers| !providers.is_empty())
+                .ok_or("Invalid OpOrder MCP providers")?;
+            let mut seen = Vec::new();
+            for provider in providers {
+                let provider = provider.as_str().unwrap_or_default();
+                if !["codex", "claude", "antigravity", "opencode"].contains(&provider)
+                    || seen.contains(&provider)
+                {
+                    return Err("Invalid OpOrder MCP providers".into());
+                }
+                seen.push(provider);
+            }
+        }
+        // `server.env || []`: variable names, at most 30, unique.
+        let mut env_count = 0;
+        if let Some(env) = server.get("env").filter(|value| truthy(Some(value))) {
+            let env = env
+                .as_array()
+                .filter(|env| env.len() <= 30)
+                .ok_or("OpOrder MCP environment values must be variable names")?;
+            let mut seen = Vec::new();
+            for variable in env {
+                let variable = variable.as_str().unwrap_or_default();
+                if !valid_deployed_env_name(variable) || seen.contains(&variable) {
+                    return Err("OpOrder MCP environment values must be variable names".into());
+                }
+                seen.push(variable);
+                env_count += 1;
+            }
+        }
+        // `server.headers || {}`: header names referencing env variables.
+        let mut header_count = 0;
+        if let Some(headers) = server.get("headers").filter(|value| truthy(Some(value))) {
+            let headers = headers
+                .as_object()
+                .ok_or("OpOrder MCP headers must reference environment variables")?;
+            for (header, variable) in headers {
+                if !valid_deployed_header_name(header)
+                    || !variable
+                        .as_str()
+                        .is_some_and(valid_deployed_env_name)
+                {
+                    return Err("OpOrder MCP headers must reference environment variables".into());
+                }
+                header_count += 1;
+            }
+        }
+        // `server.args || []`: at most 40 bounded strings without NUL.
+        let mut arg_count = 0;
+        if let Some(args) = server.get("args").filter(|value| truthy(Some(value))) {
+            let args = args
+                .as_array()
+                .filter(|args| args.len() <= 40)
+                .ok_or("Invalid OpOrder MCP arguments")?;
+            for arg in args {
+                let arg = arg
+                    .as_str()
+                    .filter(|arg| arg.encode_utf16().count() <= 500 && !arg.contains('\0'))
+                    .ok_or("Invalid OpOrder MCP arguments")?;
+                let _ = arg;
+                arg_count += 1;
+            }
+        }
+        // `text(server.command || '', 500)` and `text(server.url || '', 1000)`.
+        let command = server.get("command").unwrap_or(&Value::Null);
+        let url = server.get("url").unwrap_or(&Value::Null);
+        if truthy(Some(command)) {
+            text(command, 500)?;
+        }
+        if truthy(Some(url)) {
+            text(url, 1000)?;
+        }
+        let command_empty = !truthy(Some(command));
+        let url_empty = !truthy(Some(url));
+        if transport == Some("stdio") {
+            // stdio: a command, no URL, no headers.
+            if command_empty || !url_empty || header_count != 0 {
+                return Err("Invalid OpOrder MCP transport".into());
+            }
+            return Ok(());
+        }
+        // http: no command, no args, no env, and an HTTPS endpoint URL.
+        if !command_empty || arg_count != 0 || env_count != 0 {
+            return Err("Invalid OpOrder MCP transport".into());
+        }
+        let url = url.as_str().unwrap_or_default();
+        // `/^https:\/\/[^\s@/]+(?:\/|$)/` plus the `new URL(url)` endpoint
+        // rules: HTTPS only, no embedded credentials, query, or fragment.
+        let prefix_ok = url.strip_prefix("https://").is_some_and(|rest| {
+            let authority: String = rest
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '@' && *c != '/')
+                .collect();
+            let remainder = &rest[authority.len()..];
+            !authority.is_empty() && (remainder.is_empty() || remainder.starts_with('/'))
+        });
+        if !prefix_ok || url.contains('@') || url.contains('?') || url.contains('#') {
+            if !prefix_ok {
+                return Err("Invalid OpOrder MCP transport".into());
+            }
+            return Err(
+                "OpOrder MCP URLs must be HTTPS endpoints without embedded credentials or query values"
+                    .into(),
+            );
         }
         Ok(())
     }

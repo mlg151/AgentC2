@@ -90,7 +90,14 @@ impl WorkspaceSnapshot {
     }
 
     pub fn parse(bytes: &[u8]) -> io::Result<Self> {
-        if bytes.len() as u64 > MAX_WORKSPACE_BYTES {
+        Self::parse_with_limit(bytes, MAX_WORKSPACE_BYTES)
+    }
+
+    /// Parse with an explicit size ceiling: the writable store serves workspaces
+    /// the read-only projection's 64 MiB preview cap would reject, while the
+    /// deployed model limits (tabs, metadata, hosts) still apply.
+    pub fn parse_with_limit(bytes: &[u8], limit: u64) -> io::Result<Self> {
+        if bytes.len() as u64 > limit {
             return Err(invalid());
         }
         let Saved {
@@ -176,13 +183,27 @@ impl WorkspaceSnapshot {
 }
 
 pub fn read_workspace(path: &Path) -> io::Result<Vec<u8>> {
+    read_workspace_with_limit(path, MAX_WORKSPACE_BYTES)
+}
+
+/// Read a workspace file with an explicit size ceiling. A file larger than
+/// `limit` fails with a distinct "exceeds" error so callers can tell an
+/// oversized (but otherwise valid) input from corruption before offering any
+/// recovery path.
+pub fn read_workspace_with_limit(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     if !path.metadata()?.is_file() {
         return Err(invalid());
     }
     let mut bytes = Vec::new();
     File::open(path)?
-        .take(MAX_WORKSPACE_BYTES + 1)
+        .take(limit + 1)
         .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Deployed workspace exceeds the supported size limit",
+        ));
+    }
     Ok(bytes)
 }
 

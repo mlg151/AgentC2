@@ -26,12 +26,27 @@
 //! twice. The deployed Electron app takes no lock; running both at once is
 //! outside this boundary and outside the preview's safety rules.
 //!
-//! Saves are temp file + fsync + rename, and the previous generation is kept
-//! as `workspace.json.bak` so a torn main file (from any writer) recovers on
-//! the next open. The main file is never overwritten while it is unreadable:
-//! a malformed file with no valid backup fails the open with every file
+//! A malformed file with no valid backup fails the open with every file
 //! untouched, and the first launch with no file creates the deployed default
 //! shape instead of clobbering anything.
+//!
+//! Saves are staged on a candidate document and committed at a single point:
+//! temp file + fsync + rename. Nothing before the rename touches the live
+//! state, so a rejected or failed edit never becomes visible or persists; the
+//! rename itself is the commit point, and the directory sync afterwards is
+//! best-effort durability (its failure cannot undo the rename, so it must not
+//! report failure). The previous generation is kept as `workspace.json.bak`
+//! only when it is still a real, valid workspace, so a torn main file recovers
+//! on the next open while a good backup is never replaced by garbage.
+//!
+//! Conflict safety: the deployed Electron app writes the same file without
+//! taking this lock. Every save first compares the file's identity (mtime and
+//! size) with what the store last loaded or wrote; an external change is
+//! rebased — the pending edit is re-applied on the fresh document — instead of
+//! silently clobbering the other writer, and an unreadable external state is
+//! refused rather than overwritten. All Rust writes (desktop IPC and the
+//! companion gateway) route through one locked store instance per process, so
+//! within the app there is exactly one writer.
 
 use std::{
     collections::HashSet,
@@ -45,13 +60,25 @@ use std::{
 use serde_json::{Value, json};
 
 use crate::workspace_snapshot::{
-    MAX_WORKSPACE_BYTES, WorkspaceSnapshot, read_workspace, valid_id, valid_text,
+    WorkspaceSnapshot, read_workspace_with_limit, valid_id, valid_text,
 };
 
 /// Lock file beside `workspace.json`; held exclusively for the store's life.
 const LOCK_FILE: &str = "workspace.json.lock";
 /// Previous-generation backup beside `workspace.json` (torn-write recovery).
 const BACKUP_FILE: &str = "workspace.json.bak";
+
+/// Size ceiling for the writable path: the largest workspace the deployed
+/// model can represent (10,000 metadata entries of 20,000 UTF-16 notes each,
+/// plus every other section) with room to spare. The read-only projection
+/// keeps its stricter 64 MiB preview cap; a valid production workspace that
+/// outgrows the cap is oversized input, not corruption, and must not be sent
+/// down the recovery path.
+pub const MAX_WRITABLE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// The distinct "exceeds" error the limited reader produces; an open() that
+/// sees it refuses instead of treating the file as corruption.
+const OVERSIZE_MESSAGE: &str = "Deployed workspace exceeds the supported size limit";
 
 const PROVIDERS: [&str; 4] = ["codex", "claude", "antigravity", "opencode"];
 const ROE_PROFILES: [&str; 4] = ["", "full", "gated", "provider-default"];
@@ -100,6 +127,9 @@ struct State {
     /// next save must not overwrite the backup with the recovered (or unknown)
     /// main file.
     recovered: bool,
+    /// (mtime, size) of the main file as of the last load or save: the cheap
+    /// external-change detector for the conflict-safe boundary.
+    identity: Option<(u128, u64)>,
 }
 
 /// The writable production workspace for one owned `workspace.json` path.
@@ -128,7 +158,7 @@ impl WorkspaceStore {
         let lock = acquire_lock(&directory)?;
         let file = path.to_path_buf();
         let backup = directory.join(BACKUP_FILE);
-        let (mut document, recovered) = match read_workspace(&file) {
+        let (mut document, recovered) = match read_workspace_with_limit(&file, MAX_WRITABLE_BYTES) {
             Ok(bytes) => match parse_document(&bytes) {
                 Ok(document) => (document, false),
                 Err(_) => match load_backup(&backup)? {
@@ -140,6 +170,14 @@ impl WorkspaceStore {
                     }
                 },
             },
+            Err(error)
+                if error.kind() == io::ErrorKind::InvalidData
+                    && error.to_string() == OVERSIZE_MESSAGE =>
+            {
+                // Oversized input is not corruption: never offer recovery and
+                // never touch the file.
+                return Err(invalid_data(OVERSIZE_MESSAGE));
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 // First launch (or a deleted main file): prefer the last good
                 // generation over empty defaults, then fall back to the
@@ -166,12 +204,20 @@ impl WorkspaceStore {
         // preset later remains a user choice").
         if migrate_open_code_preset(&mut document)? {
             let bytes = serialize(&document)?;
-            // Keep the pre-migration generation, as every later save does.
-            if let Ok(current) = read_workspace(&file) {
+            // Keep the pre-migration generation, as every later save does —
+            // but only when this document did not come from the backup (the
+            // backup is the only good generation then) and only when the
+            // current main file is still a real workspace, never a torn or
+            // externally clobbered one.
+            if !recovered
+                && let Ok(current) = read_workspace_with_limit(&file, MAX_WRITABLE_BYTES)
+                && parse_document(&current).is_ok()
+            {
                 let _ = write_atomic(&directory, &backup, &current);
             }
             write_atomic(&directory, &file, &bytes)?;
         }
+        let identity = file_identity(&file);
         Ok(Self {
             file,
             directory,
@@ -179,6 +225,7 @@ impl WorkspaceStore {
             state: Mutex::new(State {
                 document,
                 recovered,
+                identity,
             }),
         })
     }
@@ -207,14 +254,26 @@ impl WorkspaceStore {
     }
 
     /// The read-only projection of the current document, the same surface the
-    /// `--workspace-snapshot` mode serves.
+    /// `--workspace-snapshot` mode serves. The writable ceiling applies: a
+    /// valid production workspace larger than the projection's 64 MiB preview
+    /// cap still projects.
     pub fn snapshot(&self) -> io::Result<WorkspaceSnapshot> {
-        WorkspaceSnapshot::parse(&self.bytes()?)
+        WorkspaceSnapshot::parse_with_limit(&self.bytes()?, MAX_WRITABLE_BYTES)
+    }
+
+    /// The phone-safe metadata projection: `pinned` and `project` per session
+    /// key, live from the current document.
+    pub fn metadata_summary(&self) -> io::Result<Value> {
+        Ok(serde_json::to_value(self.snapshot()?.metadata)?)
     }
 
     /// Set one session metadata field (pin, project, or notes) with the
-    /// deployed `validateSessionPin` rules, preserving every other field of
-    /// the entry and every other section of the document.
+    /// deployed `validateSessionPin` rules and the deployed service
+    /// eligibility (service.cjs `setSessionPinned`/`updateMetadata`): the
+    /// session's host must exist, deleted sessions are refused, and a key
+    /// without a metadata entry yet must be a live cached session. Every
+    /// other field of the entry and every other section of the document
+    /// survives.
     pub fn set_session_metadata(
         &self,
         key: &str,
@@ -252,6 +311,57 @@ impl WorkspaceStore {
             }
         }
         self.commit(|document| {
+            let host_id = key
+                .split_once('/')
+                .map(|(host, _)| host)
+                .expect("valid_session_pin checked the key shape");
+            let deleted = document
+                .get("deletedSessions")
+                .and_then(Value::as_array)
+                .is_some_and(|deleted| {
+                    deleted.iter().any(|entry| entry.as_str() == Some(key))
+                });
+            let metadata = document
+                .get("workspace")
+                .and_then(|workspace| workspace.get("metadata"))
+                .and_then(Value::as_object);
+            let in_metadata = metadata.is_some_and(|metadata| metadata.contains_key(key));
+            // The deployed service checks eligibility on every pin and on any
+            // metadata edit for a session without an entry yet; an existing
+            // entry only needs the deleted-session check. The live
+            // "deletion in progress" state is not persisted, so it stays with
+            // the caller that owns the deletion flight.
+            let needs_eligibility = matches!(field, MetadataField::Pinned) || !in_metadata;
+            if needs_eligibility && deleted {
+                return Err(invalid_input(
+                    "History has been deleted; refresh sessions",
+                ));
+            }
+            if needs_eligibility {
+                let host_exists = document
+                    .get("settings")
+                    .and_then(|settings| settings.get("hosts"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|hosts| {
+                        hosts.iter().any(|host| {
+                            host.get("id").and_then(Value::as_str) == Some(host_id)
+                        })
+                    });
+                let cached = document
+                    .get("cachedUnits")
+                    .and_then(|units| units.get(host_id))
+                    .and_then(Value::as_array)
+                    .is_some_and(|units| {
+                        units.iter().any(|unit| unit.get("key").and_then(Value::as_str) == Some(key))
+                    });
+                if !host_exists || !(in_metadata || cached) {
+                    return Err(invalid_input(
+                        "Session is unavailable. Refresh sessions before pinning it.",
+                    ));
+                }
+            } else if deleted {
+                return Err(invalid_input("Session unavailable; refresh inventory"));
+            }
             let workspace = document
                 .get_mut("workspace")
                 .and_then(Value::as_object_mut)
@@ -297,15 +407,21 @@ impl WorkspaceStore {
                 .flatten()
                 .filter_map(Value::as_str)
                 .collect();
-            let incoming = input
+            // The deployed saveWorkspace (config.cjs:236) normalizes the
+            // input, filters tombstones and fixes deleted selection
+            // references, merges the live metadata, then normalizes again.
+            // Mirror that order so the saved layout matches what the deployed
+            // app would produce for the same input.
+            let mut next = input.clone();
+            normalize_layout(&mut next)?;
+            let incoming = next
                 .as_object()
-                .expect("validate_workspace checked the input object");
-            let mut next = Value::Object(incoming.clone());
+                .expect("normalize_layout kept the layout object");
             let tabs = dedupe(
                 incoming
                     .get("tabs")
                     .and_then(Value::as_array)
-                    .expect("validate_workspace checked the tabs"),
+                    .expect("normalize_layout kept the tabs"),
             );
             let tabs: Vec<Value> = tabs
                 .iter()
@@ -319,6 +435,8 @@ impl WorkspaceStore {
             };
             // A deleted selected key falls back to the last remaining tab, as
             // the deployed saveWorkspace does; a deleted split key clears.
+            // The final normalization below may still clear the selection
+            // from the slots, exactly as the deployed re-validation does.
             if cleared(next.get("selectedKey")) {
                 next["selectedKey"] = tabs.last().cloned().unwrap_or(Value::Null);
             }
@@ -371,6 +489,7 @@ impl WorkspaceStore {
             if metadata.len() > 10_000 {
                 return Err(invalid_input("Session metadata limit reached"));
             }
+            normalize_layout(&mut next)?;
             document["workspace"] = next;
             Ok(())
         })
@@ -381,24 +500,88 @@ impl WorkspaceStore {
             .state
             .lock()
             .map_err(|_| io::Error::other("Workspace store lock poisoned"))?;
-        mutate(&mut state.document)?;
-        let bytes = serialize(&state.document)?;
+        // Conflict-safe boundary: detect an external writer before staging.
+        self.sync_external(&mut state)?;
+        // Stage the edit on a candidate document: a rejected mutation, a failed
+        // serialization, or a failed write leaves the live document untouched,
+        // so a rejected edit can never be persisted by a later save.
+        let mut candidate = state.document.clone();
+        mutate(&mut candidate)?;
+        let bytes = serialize(&candidate)?;
         if !state.recovered {
             // Keep the previous generation, but only when the current main
-            // file is still a readable document: a torn or externally clobbered
-            // main file must not replace a good backup.
-            if let Ok(current) = read_workspace(&self.file)
-                && serde_json::from_slice::<Value>(&current).is_ok()
+            // file is still a real, valid workspace: a torn or externally
+            // clobbered main file must never replace a good backup.
+            if let Ok(current) = read_workspace_with_limit(&self.file, MAX_WRITABLE_BYTES)
+                && parse_document(&current).is_ok()
             {
                 let backup = self.directory.join(BACKUP_FILE);
                 // Best effort: the save that matters is the main file.
                 let _ = write_atomic(&self.directory, &backup, &current);
             }
         }
+        // The rename inside write_atomic is the commit point: the live
+        // document adopts the candidate only once the new file is in place.
         write_atomic(&self.directory, &self.file, &bytes)?;
+        state.document = candidate;
         state.recovered = false;
+        state.identity = file_identity(&self.file);
         Ok(())
     }
+
+    /// Detect an external write to the main file — the deployed Electron app
+    /// writes the same file without taking this lock — and rebase the live
+    /// document onto what is actually on disk, so the pending edit applies on
+    /// top of the other writer's change instead of clobbering it from a stale
+    /// cache. An unreadable external state falls back to the backup generation
+    /// like open() does, or the save is refused rather than overwriting a
+    /// state the store cannot read.
+    fn sync_external(&self, state: &mut State) -> io::Result<()> {
+        let Some(recorded) = state.identity else {
+            return Ok(());
+        };
+        let Some(current) = file_identity(&self.file) else {
+            // The file vanished underneath us; the save recreates it from the
+            // live document and records the new identity afterwards.
+            return Ok(());
+        };
+        if current == recorded {
+            return Ok(());
+        }
+        match read_workspace_with_limit(&self.file, MAX_WRITABLE_BYTES)
+            .and_then(|bytes| parse_document(&bytes))
+        {
+            Ok(fresh) => {
+                state.document = fresh;
+                state.recovered = false;
+                state.identity = Some(current);
+                Ok(())
+            }
+            Err(_) => match load_backup(&self.directory.join(BACKUP_FILE))? {
+                Some(document) => {
+                    state.document = document;
+                    state.recovered = true;
+                    state.identity = Some(current);
+                    Ok(())
+                }
+                None => Err(invalid_data(
+                    "The workspace changed on disk and could not be read; refusing to overwrite it. Close the other application writing this file and retry.",
+                )),
+            },
+        }
+    }
+}
+
+/// (mtime, size) of the main file: the cheap external-change detector. mtime
+/// granularity is filesystem-dependent; a same-size edit within one mtime tick
+/// would go unnoticed — the documented ceiling of this check.
+fn file_identity(path: &Path) -> Option<(u128, u64)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata.modified().ok()?;
+    let elapsed = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some((elapsed.as_nanos(), metadata.len()))
 }
 
 fn acquire_lock(directory: &Path) -> io::Result<File> {
@@ -417,29 +600,69 @@ fn acquire_lock(directory: &Path) -> io::Result<File> {
 
 fn serialize(document: &Value) -> io::Result<Vec<u8>> {
     let bytes = serde_json::to_vec_pretty(document).map_err(io::Error::other)?;
-    if bytes.len() as u64 > MAX_WORKSPACE_BYTES {
-        return Err(invalid_data("Deployed workspace exceeds its size limit"));
+    if bytes.len() as u64 > MAX_WRITABLE_BYTES {
+        return Err(invalid_data(OVERSIZE_MESSAGE));
     }
     Ok(bytes)
 }
 
-/// Temp file + fsync + rename, then fsync the directory so the rename itself
-/// survives a power loss. Improves on the deployed save (write + rename, no
-/// fsync) without changing the observable result.
+// Test-only fault injection for the save pipeline, set per thread by unit
+// tests to prove the transactional guarantees: 1 fails the save after the
+// temp write but before the rename (an interrupted save), 2 fails the
+// directory sync after the rename (a durability failure that must not
+// report the save as failed, because the commit point is already passed).
+// Unreachable from production builds.
+#[cfg(test)]
+thread_local! {
+    static SAVE_FAULT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn save_fault() -> u8 {
+    SAVE_FAULT.with(std::cell::Cell::get)
+}
+
+/// Temp file + fsync + rename, then a best-effort directory fsync so the
+/// rename itself survives a power loss. The deployed save writes then
+/// renames without fsync; this improves on it without changing the
+/// observable result. The rename is the commit point: once it succeeds the
+/// new file is in place, so a directory sync failure afterwards cannot
+/// report the save as failed — there is no longer a file to fail.
 fn write_atomic(directory: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
     temporary.write_all(bytes)?;
     temporary.as_file().sync_all()?;
+    #[cfg(test)]
+    if save_fault() == 1 {
+        // An interrupted save: a crash would abandon the temp file beside the
+        // main file; the reopen path ignores stray files like this one.
+        return Err(io::Error::other("Injected save fault before rename"));
+    }
     temporary.persist(path).map_err(|error| error.error)?;
     #[cfg(unix)]
-    File::open(directory)?.sync_all()?;
+    if let Ok(directory) = File::open(directory) {
+        #[cfg(test)]
+        let sync_failed = save_fault() == 2;
+        #[cfg(not(test))]
+        let sync_failed = false;
+        if !sync_failed {
+            let _ = directory.sync_all();
+        }
+    }
     Ok(())
 }
 
 fn load_backup(backup: &Path) -> io::Result<Option<Value>> {
-    let bytes = match read_workspace(backup) {
+    let bytes = match read_workspace_with_limit(backup, MAX_WRITABLE_BYTES) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        // A missing or oversized backup is not a usable recovery source.
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                || (error.kind() == io::ErrorKind::InvalidData
+                    && error.to_string() == OVERSIZE_MESSAGE) =>
+        {
+            return Ok(None);
+        }
         Err(error) => return Err(error),
     };
     Ok(parse_document(&bytes).ok())
@@ -609,6 +832,156 @@ fn dedupe(keys: &[Value]) -> Vec<String> {
         .collect()
 }
 
+/// `text(value || '', max)` from config.cjs: a falsy value is the empty
+/// string, a truthy value must be a bounded string without NUL.
+fn js_text_or_empty(value: &Value, max: usize) -> Result<(), io::Error> {
+    if js_truthy(value) {
+        js_text(value, max)
+    } else {
+        Ok(())
+    }
+}
+
+/// The deployed `validateWorkspace` normalization (config.cjs), applied to a
+/// candidate layout the way the deployed `saveWorkspace` does before and
+/// after tombstone filtering: tabs dedupe, metadata known-field coercion,
+/// slot resolution against the tabs, anchor/target dedupe, the focused pane,
+/// and the selectedKey/splitKey recomputation from the slots. Known fields
+/// come out exactly as the deployed writer produces them; unknown fields
+/// inside the layout survive. The remaining situation fields (callsigns,
+/// shortcuts, collapsed groups, mission clock, grouping, view flags) are
+/// shape-checked by `validate_workspace` and preserved verbatim — the
+/// deployed writer coerces them on its own saves, so preserving them stays
+/// compatible in both directions.
+fn normalize_layout(workspace: &mut Value) -> io::Result<()> {
+    let object = workspace
+        .as_object_mut()
+        .ok_or_else(|| invalid_data("Invalid workspace"))?;
+    // tabs: dedupe, as the deployed Set does.
+    let tabs = {
+        let tabs = object
+            .get("tabs")
+            .and_then(Value::as_array)
+            .ok_or_else(|| invalid_data("Invalid workspace"))?;
+        let mut seen = HashSet::new();
+        let mut deduped = Vec::with_capacity(tabs.len());
+        for tab in tabs {
+            js_text(tab, 300)?;
+            let key = tab.as_str().expect("js_text checked the string");
+            if seen.insert(key) {
+                deduped.push(key.to_owned());
+            }
+        }
+        deduped
+    };
+    object.insert(
+        "tabs".into(),
+        Value::Array(tabs.iter().map(|tab| Value::String(tab.clone())).collect()),
+    );
+    // metadata: coerce the known fields (Boolean/text with '' defaults), keep
+    // every unknown field of the entry.
+    if let Some(metadata) = object
+        .get_mut("metadata")
+        .and_then(Value::as_object_mut)
+    {
+        for entry in metadata.values_mut() {
+            let Some(entry) = entry.as_object_mut() else {
+                return Err(invalid_data("Invalid session metadata"));
+            };
+            let project = entry.get("project").cloned().unwrap_or(Value::Null);
+            let notes = entry.get("notes").cloned().unwrap_or(Value::Null);
+            js_text_or_empty(&project, 100)?;
+            js_text_or_empty(&notes, 20_000)?;
+            let pinned = js_truthy(entry.get("pinned").unwrap_or(&Value::Null));
+            entry.insert("pinned".into(), Value::Bool(pinned));
+            entry.insert(
+                "project".into(),
+                if js_truthy(&project) {
+                    project
+                } else {
+                    Value::String(String::new())
+                },
+            );
+            entry.insert(
+                "notes".into(),
+                if js_truthy(&notes) {
+                    notes
+                } else {
+                    Value::String(String::new())
+                },
+            );
+        }
+    }
+    // situation: the deployed validateWorkspace always constructs one.
+    if object.get("situation").is_none_or(Value::is_null) {
+        object.insert("situation".into(), json!({}));
+    }
+    // Read the selection and slot preferences before the mutable situation
+    // borrow; `source.anchorKey === undefined ? w.selectedKey : source.anchorKey`
+    // means an absent preference falls back to the selection, a null one does not.
+    let selected_key = object.get("selectedKey").cloned();
+    let split_key = object.get("splitKey").cloned();
+    let anchor_preference = object
+        .get("situation")
+        .and_then(|situation| situation.get("anchorKey"))
+        .cloned();
+    let target_preference = object
+        .get("situation")
+        .and_then(|situation| situation.get("targetKey"))
+        .cloned();
+    let situation = object
+        .get_mut("situation")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| invalid_data("Unsupported Situation Room workspace"))?;
+    // slot(): a truthy preference resolves against the tabs; a non-string
+    // truthy preference is rejected (text() throws), membership is a filter.
+    let slot = |key: Option<&Value>| -> io::Result<Option<String>> {
+        let Some(key) = key.filter(|key| js_truthy(key)) else {
+            return Ok(None);
+        };
+        js_text(key, 300)?;
+        let key = key.as_str().expect("js_text checked the string");
+        Ok(tabs.iter().any(|tab| tab == key).then(|| key.to_owned()))
+    };
+    let anchor_key = slot(match &anchor_preference {
+        Some(preference) => Some(preference),
+        None => selected_key.as_ref(),
+    })?;
+    let target_key = slot(match &target_preference {
+        Some(preference) => Some(preference),
+        None => split_key.as_ref(),
+    })?;
+    let target_key = if target_key == anchor_key {
+        None
+    } else {
+        target_key
+    };
+    let as_value = |key: Option<String>| key.map_or(Value::Null, Value::String);
+    situation.insert("anchorKey".into(), as_value(anchor_key.clone()));
+    situation.insert("targetKey".into(), as_value(target_key.clone()));
+    // focusedPane: the deployed expression reads the incoming preference and
+    // the resolved slots.
+    let focused_pane = if situation.get("focusedPane").and_then(Value::as_str) == Some("target")
+        && target_key.is_some()
+        || anchor_key.is_none() && target_key.is_some()
+    {
+        "target"
+    } else {
+        "anchor"
+    };
+    situation.insert("focusedPane".into(), Value::String(focused_pane.into()));
+    // selectedKey/splitKey are recomputed from the slots, as the deployed
+    // saveWorkspace's final validateWorkspace does.
+    let (selected_slot, split_slot) = if focused_pane == "anchor" {
+        (anchor_key, target_key)
+    } else {
+        (target_key, anchor_key)
+    };
+    object.insert("selectedKey".into(), as_value(selected_slot));
+    object.insert("splitKey".into(), as_value(split_slot));
+    Ok(())
+}
+
 /// JS `Boolean(value)` coercion, which the deployed rules use for flags.
 fn js_truthy(value: &Value) -> bool {
     match value {
@@ -631,11 +1004,11 @@ fn js_text(value: &Value, max: usize) -> Result<(), io::Error> {
 }
 
 /// `Number(value)` as an integer in range, accepting the numeric strings the
-/// deployed coercion accepts ("2222" -> 2222).
+/// deployed coercion accepts ("2222" -> 2222, " 22 " -> 22, "1e2" -> 100).
 fn js_port(value: Option<&Value>) -> Option<u16> {
     let number = match value? {
         Value::Number(number) => number.as_f64()?,
-        Value::String(text) => text.parse::<f64>().ok()?,
+        Value::String(text) => text.trim().parse::<f64>().ok()?,
         _ => return None,
     };
     if number.fract() != 0.0 || !(1.0..=65535.0).contains(&number) {
@@ -909,6 +1282,10 @@ fn validate_settings(settings: &Value) -> io::Result<()> {
         .iter()
         .filter_map(|host| host.get("id").and_then(Value::as_str))
         .collect();
+    // The deployed validateSettings clears the id set between hosts and
+    // presets: a host and a preset may share an id (both named `codex`, for
+    // instance) because they are separate namespaces.
+    ids.clear();
     for preset in presets {
         let preset = preset
             .as_object()
@@ -918,7 +1295,7 @@ fn validate_settings(settings: &Value) -> io::Result<()> {
             .and_then(Value::as_str)
             .filter(|id| valid_id(id, 80))
             .ok_or_else(|| invalid_data("Invalid launch preset"))?;
-        if host_ids.contains(id) || !ids.insert(id) {
+        if !ids.insert(id) {
             return Err(invalid_data("Invalid launch preset"));
         }
         let provider = preset
@@ -960,22 +1337,22 @@ fn validate_settings(settings: &Value) -> io::Result<()> {
         }
         if let Some(Value::Object(loop_breaker)) = preset.get("loopBreaker") {
             // `p.loopBreaker || {}`: only an object exposes the fields the
-            // deployed rules check; other truthy values behave like {}.
+            // deployed rules check; other truthy values behave like {}. A
+            // field that is present — even null — is checked: the deployed
+            // `!== undefined` test rejects null for every field.
             for (field, range) in [
                 ("threshold", 2i64..=20),
                 ("windowMinutes", 1..=120),
                 ("cooldownMinutes", 1..=1440),
             ] {
-                if let Some(value) = loop_breaker.get(field).filter(|value| !value.is_null())
+                if let Some(value) = loop_breaker.get(field)
                     && !value.as_i64().is_some_and(|value| range.contains(&value))
                 {
                     return Err(invalid_data("Invalid repeated-failure policy"));
                 }
             }
             for field in ["enabled", "autoInterrupt"] {
-                if let Some(value) = loop_breaker.get(field).filter(|value| !value.is_null())
-                    && !value.is_boolean()
-                {
+                if let Some(value) = loop_breaker.get(field) && !value.is_boolean() {
                     return Err(invalid_data("Invalid repeated-failure policy"));
                 }
             }
@@ -1108,11 +1485,17 @@ fn validate_op_orders(orders: &Value, host_ids: &HashSet<&str>) -> io::Result<()
         if !locations.insert(format!("{host_id}:{trimmed}")) {
             return Err(invalid_data("Only one OpOrder may own a host repository"));
         }
-        js_text(order.get("instructions").unwrap_or(&Value::Null), 40_000)?;
-        if let Some(overrides) = order.get("overrides").filter(|value| !value.is_null())
-            && (!overrides.is_object() || overrides.as_array().is_some())
-        {
-            return Err(invalid_data("Invalid OpOrder overrides"));
+        // `text(order.instructions || '', 40000)`: absent or falsy is the
+        // empty string; a truthy value must be bounded text.
+        js_text_or_empty(order.get("instructions").unwrap_or(&Value::Null), 40_000)?;
+        // `order.overrides || {}`: falsy behaves like the empty object.
+        if let Some(overrides) = order.get("overrides").filter(|value| js_truthy(value)) {
+            if !overrides.is_object() || overrides.as_array().is_some() {
+                return Err(invalid_data("Invalid OpOrder overrides"));
+            }
+            for field in ["codex", "claude", "antigravity"] {
+                js_text_or_empty(overrides.get(field).unwrap_or(&Value::Null), 20_000)?;
+            }
         }
         if let Some(servers) = order.get("mcp").filter(|value| !value.is_null()) {
             let servers = servers
@@ -1121,16 +1504,174 @@ fn validate_op_orders(orders: &Value, host_ids: &HashSet<&str>) -> io::Result<()
                 .ok_or_else(|| invalid_data("Invalid OpOrder MCP servers"))?;
             let mut names = HashSet::new();
             for server in servers {
-                server
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|name| valid_id(name, 80))
-                    .filter(|name| names.insert(*name))
-                    .ok_or_else(|| invalid_data("Invalid OpOrder MCP server"))?;
+                validate_mcp_server(server, &mut names)?;
             }
         }
     }
     Ok(())
+}
+
+/// One deployed MCP server entry (config.cjs `validateSettings`): the name
+/// and transport shape, the providers/env/headers/args rules, and the
+/// transport-specific command and URL rules. A Rust settings save must never
+/// produce a server the deployed app refuses to reopen, so this mirrors the
+/// deployed checks rather than checking names alone.
+fn validate_mcp_server<'a>(
+    server: &'a Value,
+    names: &mut HashSet<&'a str>,
+) -> io::Result<()> {
+    let server = server
+        .as_object()
+        .ok_or_else(|| invalid_data("Invalid OpOrder MCP server"))?;
+    server
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| valid_id(name, 80))
+        .filter(|name| names.insert(*name))
+        .ok_or_else(|| invalid_data("Invalid OpOrder MCP server"))?;
+    let transport = server
+        .get("transport")
+        .and_then(Value::as_str)
+        .filter(|transport| matches!(*transport, "stdio" | "http"))
+        .ok_or_else(|| invalid_data("Invalid OpOrder MCP server"))?;
+    // `server.providers || [all four]`: absent or falsy means the default.
+    if let Some(providers) = server.get("providers").filter(|value| js_truthy(value)) {
+        let providers = providers
+            .as_array()
+            .filter(|providers| !providers.is_empty())
+            .ok_or_else(|| invalid_data("Invalid OpOrder MCP providers"))?;
+        let mut seen = HashSet::new();
+        for provider in providers {
+            let provider = provider
+                .as_str()
+                .filter(|provider| PROVIDERS.contains(provider))
+                .ok_or_else(|| invalid_data("Invalid OpOrder MCP providers"))?;
+            if !seen.insert(provider) {
+                return Err(invalid_data("Invalid OpOrder MCP providers"));
+            }
+        }
+    }
+    // `server.env || []`: variable names, at most 30, unique.
+    let mut env_count = 0;
+    if let Some(env) = server.get("env").filter(|value| js_truthy(value)) {
+        let env = env
+            .as_array()
+            .filter(|env| env.len() <= 30)
+            .ok_or_else(|| invalid_data("OpOrder MCP environment values must be variable names"))?;
+        let mut seen = HashSet::new();
+        for variable in env {
+            let variable = variable
+                .as_str()
+                .filter(|variable| valid_env_name(variable))
+                .ok_or_else(|| invalid_data("OpOrder MCP environment values must be variable names"))?;
+            if !seen.insert(variable) {
+                return Err(invalid_data(
+                    "OpOrder MCP environment values must be variable names",
+                ));
+            }
+            env_count += 1;
+        }
+    }
+    // `server.headers || {}`: header names referencing environment variables.
+    let mut header_count = 0;
+    if let Some(headers) = server.get("headers").filter(|value| js_truthy(value)) {
+        let headers = headers
+            .as_object()
+            .ok_or_else(|| invalid_data("OpOrder MCP headers must reference environment variables"))?;
+        for (header, variable) in headers {
+            if !valid_header_name(header)
+                || !variable
+                    .as_str()
+                    .is_some_and(valid_env_name)
+            {
+                return Err(invalid_data(
+                    "OpOrder MCP headers must reference environment variables",
+                ));
+            }
+            header_count += 1;
+        }
+    }
+    // `server.args || []`: at most 40 bounded strings without NUL.
+    let mut arg_count = 0;
+    if let Some(args) = server.get("args").filter(|value| js_truthy(value)) {
+        let args = args
+            .as_array()
+            .filter(|args| args.len() <= 40)
+            .ok_or_else(|| invalid_data("Invalid OpOrder MCP arguments"))?;
+        for arg in args {
+            arg.as_str()
+                .filter(|arg| valid_text(arg, 500))
+                .ok_or_else(|| invalid_data("Invalid OpOrder MCP arguments"))?;
+            arg_count += 1;
+        }
+    }
+    // `text(server.command || '', 500)` and `text(server.url || '', 1000)`.
+    let command = server.get("command").cloned().unwrap_or(Value::Null);
+    let url = server.get("url").cloned().unwrap_or(Value::Null);
+    js_text_or_empty(&command, 500)?;
+    js_text_or_empty(&url, 1000)?;
+    let command_empty = !js_truthy(&command);
+    let url_empty = !js_truthy(&url);
+    if transport == "stdio" {
+        // stdio: a command, no URL, no headers.
+        if command_empty || !url_empty || header_count != 0 {
+            return Err(invalid_data("Invalid OpOrder MCP transport"));
+        }
+        return Ok(());
+    }
+    // http: no command, no args, no env, and an HTTPS endpoint URL.
+    if !command_empty || arg_count != 0 || env_count != 0 {
+        return Err(invalid_data("Invalid OpOrder MCP transport"));
+    }
+    let url = url.as_str().expect("js_text_or_empty checked the string");
+    // `/^https:\/\/[^\s@/]+(?:\/|$)/`: a non-empty authority without
+    // whitespace, `@`, or a slash, then end of string or a path.
+    let prefix_ok = url.strip_prefix("https://").is_some_and(|rest| {
+        let authority: String = rest
+            .chars()
+            .take_while(|c| !c.is_whitespace() && *c != '@' && *c != '/')
+            .collect();
+        let remainder = &rest[authority.len()..];
+        !authority.is_empty() && (remainder.is_empty() || remainder.starts_with('/'))
+    });
+    if !prefix_ok {
+        return Err(invalid_data("Invalid OpOrder MCP transport"));
+    }
+    // `new URL(url)` must parse, and the endpoint must be HTTPS without
+    // embedded credentials, a query, or a fragment. An empty query or
+    // fragment is falsy for the deployed check and passes.
+    let endpoint = url::Url::parse(url).map_err(|_| invalid_data("Invalid OpOrder MCP URL"))?;
+    if endpoint.scheme() != "https"
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || endpoint.query().is_some_and(|query| !query.is_empty())
+        || endpoint.fragment().is_some_and(|fragment| !fragment.is_empty())
+        || url.contains('@')
+    {
+        return Err(invalid_data(
+            "OpOrder MCP URLs must be HTTPS endpoints without embedded credentials or query values",
+        ));
+    }
+    Ok(())
+}
+
+/// ENV_NAME from config.cjs: `^[A-Z_][A-Z0-9_]*$`.
+fn valid_env_name(name: &str) -> bool {
+    let mut characters = name.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    (first.is_ascii_uppercase() || first == '_')
+        && characters.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// HEADER_NAME from config.cjs: `^[A-Za-z0-9-]{1,80}$`.
+fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 80
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// The deployed `validateWorkspace` rules, checked against the raw document:
@@ -1420,6 +1961,49 @@ pub fn discover(app_data: Option<&Path>, overrides: [Option<OsString>; 2]) -> io
     ))
 }
 
+/// Writable discovery: like [`discover`], but the store's first-launch and
+/// backup-only paths are reachable from startup. A directory holding a
+/// `workspace.json.bak` but no main file resolves here (the store recovers
+/// from the backup instead of skipping to an older workspace in another
+/// directory), and when nothing exists anywhere the primary application
+/// directory resolves so the store can create the deployed default shape.
+pub fn discover_writable(
+    app_data: Option<&Path>,
+    overrides: [Option<OsString>; 2],
+) -> io::Result<PathBuf> {
+    const FILE: &str = "workspace.json";
+    const BACKUP: &str = "workspace.json.bak";
+    if let Some(directory) = overrides
+        .into_iter()
+        .flatten()
+        .find(|value| !value.is_empty())
+    {
+        // Electron never silently falls back if an explicit override is set;
+        // the store handles first-launch creation and backup recovery there.
+        return Ok(PathBuf::from(directory).join(FILE));
+    }
+    let Some(base) = app_data else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "No deployed workspace found; use --workspace-snapshot to select a copy",
+        ));
+    };
+    // Packaged name first; also accept the source checkout's app.getName().
+    for name in ["AgentC2", "agentc2", "agent-hq", "Agent HQ"] {
+        let directory = base.join(name);
+        for file in [directory.join(FILE), directory.join(BACKUP)] {
+            match file.symlink_metadata() {
+                Ok(_) => return Ok(directory.join(FILE)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    // True first launch: the primary directory, where the store creates the
+    // deployed default shape.
+    Ok(base.join("AgentC2").join(FILE))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1460,5 +2044,304 @@ mod tests {
         assert!(!js_truthy(&json!("")));
         assert!(!js_truthy(&json!(false)));
         assert!(!js_truthy(&json!(null)));
+    }
+
+    fn test_store() -> (tempfile::TempDir, WorkspaceStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = WorkspaceStore::open(&path).unwrap();
+        (dir, store)
+    }
+
+    /// Give a session a metadata entry through the layout API, so the
+    /// eligibility rules (which mirror the deployed service) accept later
+    /// edits to it.
+    fn seed_session(store: &WorkspaceStore, key: &str) {
+        let mut layout = store.document().unwrap()["workspace"].clone();
+        layout["metadata"][key] = json!({"pinned": false, "project": "", "notes": ""});
+        store.save_workspace(&layout).unwrap();
+    }
+
+    #[test]
+    fn an_interrupted_save_leaves_everything_untouched_and_the_retry_commits() {
+        let (dir, store) = test_store();
+        let path = dir.path().join("workspace.json");
+        let backup = dir.path().join("workspace.json.bak");
+        let key = "default/tmux:unit-000000000000";
+        seed_session(&store, key);
+        let baseline = std::fs::read(&path).unwrap();
+        let baseline_backup = std::fs::read(&backup).unwrap();
+        // Fault before the rename: the save must fail without touching the
+        // main file, the backup, or the live document.
+        SAVE_FAULT.with(|cell| cell.set(1));
+        let error = store
+            .set_session_metadata(key, MetadataField::Notes, json!("edited"))
+            .unwrap_err();
+        SAVE_FAULT.with(|cell| cell.set(0));
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        assert_eq!(std::fs::read(&backup).unwrap(), baseline_backup);
+        assert_eq!(
+            store.document().unwrap()["workspace"]["metadata"][key]["notes"],
+            json!("")
+        );
+        // The retry commits, and its backup is the pre-retry generation.
+        store
+            .set_session_metadata(key, MetadataField::Notes, json!("edited"))
+            .unwrap();
+        assert_eq!(
+            store.document().unwrap()["workspace"]["metadata"][key]["notes"],
+            json!("edited")
+        );
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["workspace"]["metadata"][key]["notes"],
+            json!("edited")
+        );
+        assert_eq!(std::fs::read(&backup).unwrap(), baseline);
+    }
+
+    #[test]
+    fn a_directory_sync_failure_after_the_rename_reports_success() {
+        let (dir, store) = test_store();
+        let path = dir.path().join("workspace.json");
+        let key = "default/tmux:unit-000000000000";
+        seed_session(&store, key);
+        // Fault after the rename: the commit point is already passed, so the
+        // save must report success and the file must be in place.
+        SAVE_FAULT.with(|cell| cell.set(2));
+        store
+            .set_session_metadata(key, MetadataField::Notes, json!("edited"))
+            .unwrap();
+        SAVE_FAULT.with(|cell| cell.set(0));
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["workspace"]["metadata"][key]["notes"],
+            json!("edited")
+        );
+        assert_eq!(
+            store.document().unwrap()["workspace"]["metadata"][key]["notes"],
+            json!("edited")
+        );
+    }
+
+    #[test]
+    fn the_writer_boundary_refuses_pins_the_deployed_service_would_refuse() {
+        let (dir, store) = test_store();
+        let backup = dir.path().join("workspace.json.bak");
+        // No metadata entry and no cached unit: the deployed service refuses.
+        let error = store
+            .set_session_metadata(
+                "default/tmux:ghost-000000000000",
+                MetadataField::Pinned,
+                json!(true),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("Session is unavailable"));
+        // An unknown host is refused as well.
+        let error = store
+            .set_session_metadata(
+                "ghosthost/tmux:real-000000000000",
+                MetadataField::Pinned,
+                json!(true),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("Session is unavailable"));
+        // Nothing was written: no backup was created and the layout is empty.
+        assert!(!backup.exists());
+        let saved: Value = serde_json::from_slice(&std::fs::read(dir.path().join("workspace.json")).unwrap()).unwrap();
+        assert_eq!(saved["workspace"]["metadata"].as_object().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn an_external_write_between_load_and_save_is_rebased_not_clobbered() {
+        let (dir, store) = test_store();
+        let path = dir.path().join("workspace.json");
+        let key = "default/tmux:unit-000000000000";
+        seed_session(&store, key);
+        // Simulate the deployed Electron app writing the same file without
+        // taking our lock.
+        let mut external = store.document().unwrap();
+        external["settings"]["hosts"][0]["name"] = json!("Renamed by Electron");
+        std::fs::write(&path, serde_json::to_vec_pretty(&external).unwrap()).unwrap();
+        // The pending edit applies on top of the external change, not over it.
+        store
+            .set_session_metadata(key, MetadataField::Notes, json!("edited"))
+            .unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["settings"]["hosts"][0]["name"],
+            json!("Renamed by Electron")
+        );
+        assert_eq!(
+            saved["workspace"]["metadata"][key]["notes"],
+            json!("edited")
+        );
+        assert_eq!(saved["workspace"]["metadata"][key]["pinned"], json!(false));
+    }
+
+    #[test]
+    fn a_torn_external_write_recovers_from_the_backup_or_is_refused() {
+        let (dir, store) = test_store();
+        let path = dir.path().join("workspace.json");
+        let backup = dir.path().join("workspace.json.bak");
+        let key = "default/tmux:unit-000000000000";
+        seed_session(&store, key);
+        // One more save so the backup generation contains the session entry.
+        store
+            .set_session_metadata(key, MetadataField::Project, json!("proj"))
+            .unwrap();
+        let good_backup = std::fs::read(&backup).unwrap();
+        // An external torn write (a crashed Electron save) between load and save.
+        std::fs::write(&path, b"{\"settings\": {\"ho").unwrap();
+        store
+            .set_session_metadata(key, MetadataField::Notes, json!("edited"))
+            .unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["workspace"]["metadata"][key]["notes"],
+            json!("edited")
+        );
+        // The good backup survives; the recovered save never overwrites it.
+        assert_eq!(std::fs::read(&backup).unwrap(), good_backup);
+        // Without a backup: refuse and touch nothing.
+        let (dir2, store2) = test_store();
+        let path2 = dir2.path().join("workspace.json");
+        std::fs::write(&path2, b"{\"settings\": {\"ho").unwrap();
+        let error = store2
+            .set_session_metadata(
+                "default/tmux:ghost-000000000000",
+                MetadataField::Pinned,
+                json!(true),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("refusing to overwrite"));
+        assert_eq!(std::fs::read(&path2).unwrap(), b"{\"settings\": {\"ho");
+    }
+
+    #[test]
+    fn stray_temp_files_beside_the_main_file_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.json");
+        {
+            let _store = WorkspaceStore::open(&path).unwrap();
+        }
+        // A crash can abandon temp files beside the main file; reopen must
+        // ignore them rather than treat them as the workspace.
+        std::fs::write(dir.path().join(".tmpAbandoned123"), b"garbage").unwrap();
+        std::fs::write(
+            dir.path().join("workspace.json.tmpAbandoned"),
+            b"garbage",
+        )
+        .unwrap();
+        let store = WorkspaceStore::open(&path).unwrap();
+        assert!(store.document().is_ok());
+    }
+
+    #[test]
+    fn writable_discovery_reaches_first_launch_and_backup_only_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        // Nothing anywhere: the primary directory resolves for first-launch
+        // creation instead of a NotFound that would skip it.
+        assert_eq!(
+            discover_writable(Some(base), [None, None]).unwrap(),
+            base.join("AgentC2").join("workspace.json")
+        );
+        // A backup-only directory under a legacy name resolves (the store
+        // recovers from it instead of skipping to an older workspace).
+        std::fs::create_dir(base.join("agent-hq")).unwrap();
+        std::fs::write(base.join("agent-hq").join("workspace.json.bak"), b"{}").unwrap();
+        assert_eq!(
+            discover_writable(Some(base), [None, None]).unwrap(),
+            base.join("agent-hq").join("workspace.json")
+        );
+        // An explicit override never falls back, even with nothing there.
+        let override_dir = base.join("override");
+        assert_eq!(
+            discover_writable(Some(base), [Some(override_dir.clone().into()), None]).unwrap(),
+            override_dir.join("workspace.json")
+        );
+    }
+
+    #[test]
+    fn the_limited_reader_distinguishes_oversized_input_from_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.json");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let error = read_workspace_with_limit(&path, 4).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Deployed workspace exceeds the supported size limit"
+        );
+        assert_eq!(read_workspace_with_limit(&path, 20).unwrap(), b"0123456789");
+    }
+
+    #[test]
+    fn layout_saves_recompute_selection_from_the_situation_slots() {
+        let (dir, store) = test_store();
+        let path = dir.path().join("workspace.json");
+        let key = "default/tmux:unit-000000000000";
+        let mut layout = store.document().unwrap()["workspace"].clone();
+        layout["tabs"] = json!([key]);
+        layout["selectedKey"] = json!(key);
+        layout["splitKey"] = json!(key);
+        layout["situation"]["anchorKey"] = json!(key);
+        layout["situation"]["targetKey"] = json!(key);
+        store.save_workspace(&layout).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        // anchor == target collapses the target; the selection follows the
+        // anchor exactly as the deployed re-validation computes it.
+        assert_eq!(saved["workspace"]["situation"]["targetKey"], Value::Null);
+        assert_eq!(saved["workspace"]["situation"]["anchorKey"], json!(key));
+        assert_eq!(saved["workspace"]["selectedKey"], json!(key));
+        assert_eq!(saved["workspace"]["splitKey"], Value::Null);
+    }
+
+    #[test]
+    fn settings_validation_matches_the_deployed_namespaces_and_null_rules() {
+        let (_dir, store) = test_store();
+        let mut settings = store.document().unwrap()["settings"].clone();
+        // A host and a preset may share an id: separate namespaces in the
+        // deployed validator, so a Rust save must not reject what Electron
+        // accepts.
+        settings["presets"][0]["id"] = json!("default");
+        store.save_settings(&settings).unwrap();
+        // A null loopBreaker flag is rejected: the deployed !== undefined
+        // test fails for null.
+        settings["presets"][0]["loopBreaker"] = json!({"enabled": null});
+        let error = store.save_settings(&settings).unwrap_err();
+        assert!(error.to_string().contains("repeated-failure"));
+        // A valid MCP server passes; an http URL with a query is refused;
+        // stdio without a command is a transport error, not a name-only pass.
+        settings["presets"][0]["loopBreaker"] = Value::Null;
+        settings["opOrders"] = json!([{
+            "version": 1,
+            "id": "order-1",
+            "hostId": "default",
+            "repository": "/srv/app",
+            "enabled": true,
+            "mcp": [{ "name": "mcp-1", "transport": "http", "url": "https://mcp.example.com/v1" }],
+        }]);
+        store.save_settings(&settings).unwrap();
+        settings["opOrders"][0]["mcp"][0]["url"] = json!("https://mcp.example.com/v1?token=x");
+        let error = store.save_settings(&settings).unwrap_err();
+        assert!(error.to_string().contains("HTTPS endpoints"));
+        settings["opOrders"][0]["mcp"][0] = json!({ "name": "mcp-2", "transport": "stdio" });
+        let error = store.save_settings(&settings).unwrap_err();
+        assert!(error.to_string().contains("transport"));
+    }
+
+    #[test]
+    fn metadata_summary_projects_the_live_document() {
+        let (_dir, store) = test_store();
+        let key = "default/tmux:unit-000000000000";
+        seed_session(&store, key);
+        store
+            .set_session_metadata(key, MetadataField::Project, json!("Fixture 🦀"))
+            .unwrap();
+        let summary = store.metadata_summary().unwrap();
+        assert_eq!(summary[key]["pinned"], json!(false));
+        assert_eq!(summary[key]["project"], json!("Fixture 🦀"));
     }
 }
