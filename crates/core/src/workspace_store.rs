@@ -318,9 +318,7 @@ impl WorkspaceStore {
             let deleted = document
                 .get("deletedSessions")
                 .and_then(Value::as_array)
-                .is_some_and(|deleted| {
-                    deleted.iter().any(|entry| entry.as_str() == Some(key))
-                });
+                .is_some_and(|deleted| deleted.iter().any(|entry| entry.as_str() == Some(key)));
             let metadata = document
                 .get("workspace")
                 .and_then(|workspace| workspace.get("metadata"))
@@ -333,9 +331,7 @@ impl WorkspaceStore {
             // the caller that owns the deletion flight.
             let needs_eligibility = matches!(field, MetadataField::Pinned) || !in_metadata;
             if needs_eligibility && deleted {
-                return Err(invalid_input(
-                    "History has been deleted; refresh sessions",
-                ));
+                return Err(invalid_input("History has been deleted; refresh sessions"));
             }
             if needs_eligibility {
                 let host_exists = document
@@ -343,16 +339,18 @@ impl WorkspaceStore {
                     .and_then(|settings| settings.get("hosts"))
                     .and_then(Value::as_array)
                     .is_some_and(|hosts| {
-                        hosts.iter().any(|host| {
-                            host.get("id").and_then(Value::as_str) == Some(host_id)
-                        })
+                        hosts
+                            .iter()
+                            .any(|host| host.get("id").and_then(Value::as_str) == Some(host_id))
                     });
                 let cached = document
                     .get("cachedUnits")
                     .and_then(|units| units.get(host_id))
                     .and_then(Value::as_array)
                     .is_some_and(|units| {
-                        units.iter().any(|unit| unit.get("key").and_then(Value::as_str) == Some(key))
+                        units
+                            .iter()
+                            .any(|unit| unit.get("key").and_then(Value::as_str) == Some(key))
                     });
                 if !host_exists || !(in_metadata || cached) {
                     return Err(invalid_input(
@@ -578,9 +576,7 @@ impl WorkspaceStore {
 fn file_identity(path: &Path) -> Option<(u128, u64)> {
     let metadata = std::fs::metadata(path).ok()?;
     let modified = metadata.modified().ok()?;
-    let elapsed = modified
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
+    let elapsed = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
     Some((elapsed.as_nanos(), metadata.len()))
 }
 
@@ -880,10 +876,7 @@ fn normalize_layout(workspace: &mut Value) -> io::Result<()> {
     );
     // metadata: coerce the known fields (Boolean/text with '' defaults), keep
     // every unknown field of the entry.
-    if let Some(metadata) = object
-        .get_mut("metadata")
-        .and_then(Value::as_object_mut)
-    {
+    if let Some(metadata) = object.get_mut("metadata").and_then(Value::as_object_mut) {
         for entry in metadata.values_mut() {
             let Some(entry) = entry.as_object_mut() else {
                 return Err(invalid_data("Invalid session metadata"));
@@ -1352,7 +1345,9 @@ fn validate_settings(settings: &Value) -> io::Result<()> {
                 }
             }
             for field in ["enabled", "autoInterrupt"] {
-                if let Some(value) = loop_breaker.get(field) && !value.is_boolean() {
+                if let Some(value) = loop_breaker.get(field)
+                    && !value.is_boolean()
+                {
                     return Err(invalid_data("Invalid repeated-failure policy"));
                 }
             }
@@ -1516,10 +1511,7 @@ fn validate_op_orders(orders: &Value, host_ids: &HashSet<&str>) -> io::Result<()
 /// transport-specific command and URL rules. A Rust settings save must never
 /// produce a server the deployed app refuses to reopen, so this mirrors the
 /// deployed checks rather than checking names alone.
-fn validate_mcp_server<'a>(
-    server: &'a Value,
-    names: &mut HashSet<&'a str>,
-) -> io::Result<()> {
+fn validate_mcp_server<'a>(server: &'a Value, names: &mut HashSet<&'a str>) -> io::Result<()> {
     let server = server
         .as_object()
         .ok_or_else(|| invalid_data("Invalid OpOrder MCP server"))?;
@@ -1563,7 +1555,9 @@ fn validate_mcp_server<'a>(
             let variable = variable
                 .as_str()
                 .filter(|variable| valid_env_name(variable))
-                .ok_or_else(|| invalid_data("OpOrder MCP environment values must be variable names"))?;
+                .ok_or_else(|| {
+                    invalid_data("OpOrder MCP environment values must be variable names")
+                })?;
             if !seen.insert(variable) {
                 return Err(invalid_data(
                     "OpOrder MCP environment values must be variable names",
@@ -1575,15 +1569,11 @@ fn validate_mcp_server<'a>(
     // `server.headers || {}`: header names referencing environment variables.
     let mut header_count = 0;
     if let Some(headers) = server.get("headers").filter(|value| js_truthy(value)) {
-        let headers = headers
-            .as_object()
-            .ok_or_else(|| invalid_data("OpOrder MCP headers must reference environment variables"))?;
+        let headers = headers.as_object().ok_or_else(|| {
+            invalid_data("OpOrder MCP headers must reference environment variables")
+        })?;
         for (header, variable) in headers {
-            if !valid_header_name(header)
-                || !variable
-                    .as_str()
-                    .is_some_and(valid_env_name)
-            {
+            if !valid_header_name(header) || !variable.as_str().is_some_and(valid_env_name) {
                 return Err(invalid_data(
                     "OpOrder MCP headers must reference environment variables",
                 ));
@@ -1645,7 +1635,9 @@ fn validate_mcp_server<'a>(
         || !endpoint.username().is_empty()
         || endpoint.password().is_some()
         || endpoint.query().is_some_and(|query| !query.is_empty())
-        || endpoint.fragment().is_some_and(|fragment| !fragment.is_empty())
+        || endpoint
+            .fragment()
+            .is_some_and(|fragment| !fragment.is_empty())
         || url.contains('@')
     {
         return Err(invalid_data(
@@ -1669,9 +1661,7 @@ fn valid_env_name(name: &str) -> bool {
 fn valid_header_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 80
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// The deployed `validateWorkspace` rules, checked against the raw document:
@@ -2149,7 +2139,9 @@ mod tests {
         assert!(error.to_string().contains("Session is unavailable"));
         // Nothing was written: no backup was created and the layout is empty.
         assert!(!backup.exists());
-        let saved: Value = serde_json::from_slice(&std::fs::read(dir.path().join("workspace.json")).unwrap()).unwrap();
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("workspace.json")).unwrap())
+                .unwrap();
         assert_eq!(saved["workspace"]["metadata"].as_object().unwrap().len(), 0);
     }
 
@@ -2229,11 +2221,7 @@ mod tests {
         // A crash can abandon temp files beside the main file; reopen must
         // ignore them rather than treat them as the workspace.
         std::fs::write(dir.path().join(".tmpAbandoned123"), b"garbage").unwrap();
-        std::fs::write(
-            dir.path().join("workspace.json.tmpAbandoned"),
-            b"garbage",
-        )
-        .unwrap();
+        std::fs::write(dir.path().join("workspace.json.tmpAbandoned"), b"garbage").unwrap();
         let store = WorkspaceStore::open(&path).unwrap();
         assert!(store.document().is_ok());
     }

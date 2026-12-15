@@ -4,7 +4,7 @@ use std::{
 };
 
 use agentc2_core::workspace_snapshot::WorkspaceSnapshot;
-use agentc2_core::workspace_store::discover;
+use agentc2_core::workspace_store::{discover, discover_writable};
 
 pub(super) enum WorkspaceSource<'a> {
     Copy(&'a Path),
@@ -18,6 +18,16 @@ pub(super) enum WorkspaceSource<'a> {
 /// configuration roots under the packaged and legacy application names.
 pub(super) fn discovered_workspace_path() -> io::Result<PathBuf> {
     discover(
+        dirs::config_dir().as_deref(),
+        ["AGENTC2_DATA_DIR", "AGENT_HQ_DATA_DIR"].map(std::env::var_os),
+    )
+}
+
+/// The writable workspace file: the same resolution, but first-launch and
+/// backup-only directories are reachable, so the store creates the file where
+/// the deployed app would have created it instead of failing on a missing one.
+pub(super) fn discovered_writable_workspace_path() -> io::Result<PathBuf> {
+    discover_writable(
         dirs::config_dir().as_deref(),
         ["AGENTC2_DATA_DIR", "AGENT_HQ_DATA_DIR"].map(std::env::var_os),
     )

@@ -571,6 +571,7 @@ fn check_phone_observer(
                 listener,
                 access,
                 bootstrap,
+                None,
                 Some(source),
                 Default::default(),
                 None,
@@ -763,12 +764,13 @@ fn check_phone_observer(
                     .await["error"],
                 "Creating sessions needs launch presets and the provider CLI on the host. Create it from the desktop, then attach here."
             );
-            // Pinning is a workspace.json write the preview does not perform, so
-            // it names that instead of an unknown operation.
+            // Pinning commits through the shared workspace store; a preview
+            // companion started without one says so instead of pretending the
+            // operation is unknown.
             let pinned = call(&mut phone, "session:pin", json!([handle, true])).await;
             assert_eq!(
                 pinned["error"],
-                "Pinning edits workspace.json, which the preview never writes. Pin from the desktop workspace, or use --workspace-pin-export."
+                "Pinning needs the writable workspace store; start the companion from the desktop workspace."
             );
 
             // Oversized batches and non-positive sizes are refused before the PTY.

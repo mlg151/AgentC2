@@ -112,6 +112,8 @@ fn with_terminal<R: tauri::Runtime>(
             terminal_rename,
             workspace_snapshot,
             workspace_export_metadata,
+            workspace_save_settings,
+            workspace_save_layout,
             chat_snapshot,
             chat_history,
             chat_rename_plan,
@@ -348,6 +350,48 @@ async fn workspace_export_metadata(
     .map_err(|_| "Could not export metadata")?
 }
 
+/// Saves the deployed settings section through the shared writable store.
+/// The store validates against the deployed rules and commits atomically, so
+/// a bad document never reaches disk and the phone sees the change live.
+#[tauri::command]
+async fn workspace_save_settings(
+    workspace: tauri::State<'_, Option<WorkspaceHandle>>,
+    settings: Value,
+) -> Result<(), String> {
+    let Some(WorkspaceHandle::Store(store)) = workspace.inner() else {
+        return Err("Workspace settings are read-only in this preview".into());
+    };
+    let store = Arc::clone(store);
+    async_runtime::spawn_blocking(move || {
+        store
+            .save_settings(&settings)
+            .map_err(|error| format!("Could not save settings: {error}"))
+    })
+    .await
+    .map_err(|_| "Could not save settings")?
+}
+
+/// Saves the deployed workspace layout (tabs, selection, metadata) through
+/// the shared writable store, with the deployed normalization and tombstone
+/// rules applied at the write boundary.
+#[tauri::command]
+async fn workspace_save_layout(
+    workspace: tauri::State<'_, Option<WorkspaceHandle>>,
+    layout: Value,
+) -> Result<(), String> {
+    let Some(WorkspaceHandle::Store(store)) = workspace.inner() else {
+        return Err("Workspace layout is read-only in this preview".into());
+    };
+    let store = Arc::clone(store);
+    async_runtime::spawn_blocking(move || {
+        store
+            .save_workspace(&layout)
+            .map_err(|error| format!("Could not save layout: {error}"))
+    })
+    .await
+    .map_err(|_| "Could not save layout")?
+}
+
 fn parse_session(args: &[&str]) -> Result<Startup, &'static str> {
     // Both SSH routes share this, so an empty or option-looking target can never
     // reach OpenSSH as a bare argv element it would treat as a flag.
@@ -430,6 +474,7 @@ fn start_companion(
     invitation_dir: Option<&Path>,
     share_health: bool,
     metadata: &BTreeMap<String, serde_json::Value>,
+    workspace: Option<Arc<WorkspaceStore>>,
 ) -> Result<async_runtime::JoinHandle<std::io::Result<()>>, Box<dyn std::error::Error>> {
     let access = load_companion_access(config)?;
     if !access.enabled() {
@@ -524,6 +569,7 @@ fn start_companion(
         listener,
         access,
         bootstrap,
+        workspace,
         Some(source),
         assets,
         revocations,
@@ -693,7 +739,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         let workspace = match workspace {
             Some(WorkspaceSource::DiscoverWritable) => Some(WorkspaceHandle::Store(Arc::new(
-                WorkspaceStore::open(&workspace_source::discovered_workspace_path()?)?,
+                WorkspaceStore::open(&workspace_source::discovered_writable_workspace_path()?)?,
             ))),
             Some(source) => Some(source.load().map(WorkspaceHandle::Snapshot)?),
             None => None,
@@ -708,6 +754,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(WorkspaceHandle::Store(store)) => metadata_summary(&store.snapshot()?),
         None => BTreeMap::new(),
     };
+    // The companion shares the desktop's writable store, so the phone sees
+    // live metadata and its pins commit through the same locked writer.
+    let companion_workspace = match workspace.as_ref() {
+        Some(WorkspaceHandle::Store(store)) => Some(Arc::clone(store)),
+        _ => None,
+    };
     let companion = companion
         .map(|(config, assets)| {
             start_companion(
@@ -718,6 +770,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 invitation_dir,
                 share_health,
                 &phone_metadata,
+                companion_workspace,
             )
         })
         .transpose()?;
@@ -1319,6 +1372,79 @@ mod tests {
         assert_eq!(
             saved.metadata["local/tmux:plain-terminal"].project,
             "written by the preview"
+        );
+        // Settings and layout saves are the production write paths: they go
+        // through the same validated, atomic store the phone pins use.
+        let mut settings = store.document().unwrap()["settings"].clone();
+        settings["notifications"] = json!(true);
+        test::get_ipc_response(
+            &main,
+            request(
+                "workspace_save_settings",
+                InvokeBody::Json(json!({"settings": settings})),
+            ),
+        )
+        .unwrap();
+        let file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&workspace_file).unwrap()).unwrap();
+        assert_eq!(file["settings"]["notifications"], json!(true));
+        // Invalid settings are refused before anything reaches disk.
+        let mut invalid = settings.clone();
+        invalid["hosts"][0]["id"] = json!("not a valid id!");
+        assert!(
+            test::get_ipc_response(
+                &main,
+                request(
+                    "workspace_save_settings",
+                    InvokeBody::Json(json!({"settings": invalid})),
+                ),
+            )
+            .is_err()
+        );
+        let file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&workspace_file).unwrap()).unwrap();
+        assert_eq!(file["settings"]["notifications"], json!(true));
+        // A layout save commits tabs and metadata through the same store.
+        // Metadata mutations have their own API (the deployed rule): a stale
+        // layout snapshot cannot overwrite an existing entry, but it can add
+        // a new one — with `pinned` taken from the existing entry, not the
+        // input.
+        let mut layout = store.document().unwrap()["workspace"].clone();
+        layout["metadata"]["local/tmux:plain-terminal"] =
+            json!({"pinned": true, "project": "stale layout"});
+        layout["metadata"]["local/tmux:brand-new"] =
+            json!({"pinned": true, "project": "layout save"});
+        test::get_ipc_response(
+            &main,
+            request(
+                "workspace_save_layout",
+                InvokeBody::Json(json!({"layout": layout})),
+            ),
+        )
+        .unwrap();
+        let file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&workspace_file).unwrap()).unwrap();
+        assert_eq!(
+            file["workspace"]["metadata"]["local/tmux:plain-terminal"]["project"],
+            json!("written by the preview")
+        );
+        assert_eq!(
+            file["workspace"]["metadata"]["local/tmux:brand-new"]["project"],
+            json!("layout save")
+        );
+        assert_eq!(
+            file["workspace"]["metadata"]["local/tmux:brand-new"]["pinned"],
+            json!(false)
+        );
+        // The snapshot reflects the layout save without a restart.
+        let snapshot =
+            test::get_ipc_response(&main, request("workspace_snapshot", InvokeBody::default()))
+                .unwrap()
+                .deserialize::<serde_json::Value>()
+                .unwrap();
+        assert_eq!(
+            snapshot["metadata"]["local/tmux:brand-new"]["project"],
+            json!("layout save")
         );
     }
 

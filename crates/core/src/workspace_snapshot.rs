@@ -195,9 +195,7 @@ pub fn read_workspace_with_limit(path: &Path, limit: u64) -> io::Result<Vec<u8>>
         return Err(invalid());
     }
     let mut bytes = Vec::new();
-    File::open(path)?
-        .take(limit + 1)
-        .read_to_end(&mut bytes)?;
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

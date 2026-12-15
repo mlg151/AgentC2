@@ -873,8 +873,7 @@ store.setSessionPinned('default/tmux:roundtrip-000000000000', true);
         json!("Round trip host")
     );
     assert_eq!(
-        electron_document["workspace"]["metadata"]["default/tmux:roundtrip-000000000000"]
-            ["pinned"],
+        electron_document["workspace"]["metadata"]["default/tmux:roundtrip-000000000000"]["pinned"],
         json!(true)
     );
     // Phase 2: the Rust store loads the Electron-written file losslessly and
@@ -911,13 +910,11 @@ store.setSessionPinned('default/tmux:roundtrip-000000000001', true);
     // Phase 4: after a restart, the Rust store sees both edits.
     let store = WorkspaceStore::open(&path).unwrap();
     assert_eq!(
-        store.document().unwrap()["workspace"]["metadata"]
-            ["default/tmux:roundtrip-000000000000"]["notes"],
+        store.document().unwrap()["workspace"]["metadata"]["default/tmux:roundtrip-000000000000"]["notes"],
         json!("rust edit")
     );
     assert_eq!(
-        store.document().unwrap()["workspace"]["metadata"]
-            ["default/tmux:roundtrip-000000000001"]["pinned"],
+        store.document().unwrap()["workspace"]["metadata"]["default/tmux:roundtrip-000000000001"]["pinned"],
         json!(true)
     );
 }
@@ -1286,7 +1283,9 @@ mod deployed {
                     }
                 }
                 for field in ["enabled", "autoInterrupt"] {
-                    if let Some(value) = loop_breaker.get(field) && !value.is_boolean() {
+                    if let Some(value) = loop_breaker.get(field)
+                        && !value.is_boolean()
+                    {
                         return Err("Invalid repeated-failure policy".into());
                     }
                 }
@@ -1411,17 +1410,14 @@ mod deployed {
                 {
                     text(instructions, 40_000)?;
                 }
-                if let Some(overrides) = order
-                    .get("overrides")
-                    .filter(|value| truthy(Some(value)))
+                if let Some(overrides) = order.get("overrides").filter(|value| truthy(Some(value)))
                 {
                     if !overrides.is_object() || overrides.as_array().is_some() {
                         return Err("Invalid OpOrder overrides".into());
                     }
                     for field in ["codex", "claude", "antigravity"] {
-                        if let Some(value) = overrides
-                            .get(field)
-                            .filter(|value| truthy(Some(value)))
+                        if let Some(value) =
+                            overrides.get(field).filter(|value| truthy(Some(value)))
                         {
                             text(value, 20_000)?;
                         }
@@ -1445,10 +1441,7 @@ mod deployed {
     /// One deployed MCP server entry (config.cjs `validateSettings`): the
     /// name/transport shape, the providers/env/headers/args rules, and the
     /// transport-specific command and URL rules.
-    fn validate_deployed_mcp_server(
-        server: &Value,
-        names: &mut Vec<Value>,
-    ) -> Result<(), String> {
+    fn validate_deployed_mcp_server(server: &Value, names: &mut Vec<Value>) -> Result<(), String> {
         let server = server.as_object().ok_or("Invalid OpOrder MCP server")?;
         let name = server.get("name").unwrap_or(&Value::Null);
         if !valid_id(Some(name)) || names.contains(name) {
@@ -1501,9 +1494,7 @@ mod deployed {
                 .ok_or("OpOrder MCP headers must reference environment variables")?;
             for (header, variable) in headers {
                 if !valid_deployed_header_name(header)
-                    || !variable
-                        .as_str()
-                        .is_some_and(valid_deployed_env_name)
+                    || !variable.as_str().is_some_and(valid_deployed_env_name)
                 {
                     return Err("OpOrder MCP headers must reference environment variables".into());
                 }
