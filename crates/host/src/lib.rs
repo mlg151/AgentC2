@@ -1,5 +1,8 @@
 pub mod antigravity;
+#[cfg(target_os = "linux")]
+pub mod chat_lifecycle;
 pub mod chat_protocol;
+pub mod chat_remote;
 pub mod claude;
 pub mod codex;
 #[cfg(target_os = "linux")]

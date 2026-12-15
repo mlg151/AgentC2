@@ -42,6 +42,11 @@ pub enum Read<'a> {
     Prune {
         session_id: &'a str,
     },
+    /// Asks the running worker to stop after its current work settles. The
+    /// worker refuses while it owns live sessions, accepted or dispatching
+    /// commands, or in-memory SDK preparation; callers must reconcile that
+    /// refusal against the worker's live state, never a stale snapshot.
+    Retire,
 }
 
 pub async fn request(root: &Path, read: Read<'_>) -> io::Result<Value> {
@@ -74,6 +79,7 @@ pub async fn request(root: &Path, read: Read<'_>) -> io::Result<Value> {
         Read::Prune { session_id } => {
             json!({"protocolVersion": VERSION, "action": "prune", "sessionId": session_id})
         }
+        Read::Retire => json!({"protocolVersion": VERSION, "action": "retire"}),
     };
     let result = exchange(&worker_socket(root)?, encode(&message)?).await?;
     if health && result.get("protocolVersion").and_then(Value::as_u64) != Some(VERSION) {
@@ -159,7 +165,7 @@ fn encode(message: &Value) -> io::Result<Vec<u8>> {
     Ok(body)
 }
 
-fn private(metadata: &fs::Metadata) -> bool {
+pub(crate) fn private(metadata: &fs::Metadata) -> bool {
     metadata.uid() == getuid().as_raw() && metadata.mode() & 0o077 == 0
 }
 
