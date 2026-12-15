@@ -1127,6 +1127,33 @@ fn remote_helper_establishes_and_recovers_a_worker() {
 }
 
 #[test]
+fn invalid_replacement_is_refused_while_the_original_worker_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_home, root) = deployed_root(&temp);
+    let detached = Detached::new();
+    let frozen = frozen_bundle();
+    let digest = digest_of(&frozen);
+
+    // Bootstrap the original worker at the deployed storage path.
+    let connection = chat_lifecycle::ensure(&root, &frozen, &digest, false).unwrap();
+    *detached.pid() = Some(connection.health.pid);
+    let original_boot = connection.health.boot_id.clone();
+
+    // An upgrade whose files do not hash to the offered digest is refused by
+    // the lifecycle before it takes the bootstrap lock, so the running worker
+    // is never retired and keeps ownership of its journal.
+    let mismatched = upgraded_bundle(&frozen);
+    let error = chat_lifecycle::ensure(&root, &mismatched, &digest, true).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("digest mismatch"));
+
+    // The original worker still owns the journal under the same boot.
+    let current = chat_lifecycle::discover(&root).unwrap().unwrap();
+    assert_eq!(current.boot_id, original_boot);
+    assert_eq!(current.source_digest, digest);
+}
+
+#[test]
 fn invalid_inputs_are_rejected_before_any_mutation() {
     let temp = tempfile::tempdir().unwrap();
     let frozen = frozen_bundle();
