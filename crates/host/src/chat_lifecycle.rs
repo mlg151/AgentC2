@@ -27,7 +27,7 @@ use std::{
 };
 
 use rustix::{
-    fs::{FlockOperation, Mode, OFlags, flock, fchmod, open},
+    fs::{FlockOperation, Mode, OFlags, fchmod, flock, open},
     process::getuid,
 };
 use serde_json::Value;
@@ -97,10 +97,7 @@ pub fn can_handoff(
     allow_upgrade: bool,
     bundle_available: bool,
 ) -> bool {
-    allow_upgrade
-        && bundle_available
-        && health.source_digest != digest
-        && health.can_retire
+    allow_upgrade && bundle_available && health.source_digest != digest && health.can_retire
 }
 
 /// Reuse, upgrade, or bootstrap the persistent worker in `root`, following
@@ -161,10 +158,10 @@ pub fn ensure_with_retire_hook(
         // Never act on the earlier health snapshot: another helper may have
         // launched, upgraded, or accepted work while we changed locks.
         health = discover(root)?;
-        if let Some(current) = &health {
-            if can_handoff(current, digest, allow_upgrade, bundle_available) {
-                health = retire_for_handoff(root, current, before_retire)?;
-            }
+        if let Some(current) = &health
+            && can_handoff(current, digest, allow_upgrade, bundle_available)
+        {
+            health = retire_for_handoff(root, current, before_retire)?;
         }
     }
     let health = match health {
@@ -350,8 +347,12 @@ fn write_bundle_file(code: &Path, name: &str, text: &str) -> io::Result<()> {
 }
 
 fn validate_bundle(files: &BTreeMap<String, String>) -> io::Result<()> {
-    let invalid =
-        || io::Error::new(io::ErrorKind::InvalidInput, "Invalid remote chat worker bundle");
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid remote chat worker bundle",
+        )
+    };
     for (name, text) in files {
         if name.is_empty()
             || name == "."
@@ -371,8 +372,11 @@ fn validate_bundle(files: &BTreeMap<String, String>) -> io::Result<()> {
 /// separators=(",", ":"), ensure_ascii=False)` encoded as UTF-8.
 fn bundle_digest(files: &BTreeMap<String, String>) -> io::Result<String> {
     use sha2::{Digest, Sha256};
-    let canonical =
-        worker_bundle::canonical(files.iter().map(|(name, text)| (name.as_str(), text.as_str())));
+    let canonical = worker_bundle::canonical(
+        files
+            .iter()
+            .map(|(name, text)| (name.as_str(), text.as_str())),
+    );
     Ok(format!("{:x}", Sha256::digest(canonical)))
 }
 
@@ -383,11 +387,7 @@ fn valid_digest(digest: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn run_capture(
-    program: &str,
-    args: &[impl AsRef<OsStr>],
-    timeout: Duration,
-) -> io::Result<String> {
+fn run_capture(program: &str, args: &[impl AsRef<OsStr>], timeout: Duration) -> io::Result<String> {
     let child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -424,13 +424,11 @@ fn run_launcher(program: &str, args: &[impl AsRef<OsStr>], stderr: fs::File) -> 
 /// The protocol client marks a worker-side rejection with this prefix, which
 /// is the only retire failure the deployed helper reconciles.
 fn is_worker_rejection(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::Other
-        && error.to_string().starts_with("Worker rejected request")
+    error.kind() == io::ErrorKind::Other && error.to_string().starts_with("Worker rejected request")
 }
 
 fn health_of(result: &Value) -> io::Result<Health> {
-    let invalid =
-        || io::Error::new(io::ErrorKind::InvalidData, "Invalid chat worker health");
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid chat worker health");
     let pid = result
         .get("pid")
         .and_then(Value::as_u64)
@@ -506,15 +504,24 @@ mod tests {
 
     #[test]
     fn health_parsing_rejects_malformed_reports() {
-        let valid = serde_json::json!({"pid": 7, "bootId": "b", "sourceDigest": "d", "canRetire": true});
+        let valid =
+            serde_json::json!({"pid": 7, "bootId": "b", "sourceDigest": "d", "canRetire": true});
         assert_eq!(
             health_of(&valid).unwrap(),
-            Health { pid: 7, boot_id: "b".into(), source_digest: "d".into(), can_retire: true }
+            Health {
+                pid: 7,
+                boot_id: "b".into(),
+                source_digest: "d".into(),
+                can_retire: true
+            }
         );
         for missing in ["pid", "bootId", "sourceDigest", "canRetire"] {
             let mut broken = valid.clone();
             broken.as_object_mut().unwrap().remove(missing);
-            assert_eq!(health_of(&broken).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                health_of(&broken).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
         }
     }
 }

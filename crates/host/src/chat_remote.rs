@@ -167,8 +167,12 @@ pub fn run(
 
 /// Parse the deployed helper's one-line `{ok, result|error}` envelope.
 pub fn parse_response(stdout: &[u8]) -> io::Result<Value> {
-    let invalid =
-        || io::Error::new(io::ErrorKind::InvalidData, "Invalid response from remote host");
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid response from remote host",
+        )
+    };
     let response: Value = serde_json::from_slice(stdout).map_err(|_| invalid())?;
     match response.get("ok").and_then(Value::as_bool) {
         Some(true) => response.get("result").cloned().ok_or_else(invalid),
@@ -204,8 +208,7 @@ pub(crate) fn wait_timeout(
     }
 }
 
-const ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Standard base64, matching `Buffer.toString('base64')` for the payload.
 pub fn encode_base64(input: &[u8]) -> String {
@@ -248,9 +251,11 @@ mod tests {
             let bytes: Vec<u8> = (0..length).map(|index| b'a' + index as u8).collect();
             let encoded = encode_base64(&bytes);
             assert_eq!(encoded.len(), length.div_ceil(3) * 4);
-            assert!(encoded
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'=' | b'+')));
+            assert!(
+                encoded
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'=' | b'+'))
+            );
         }
     }
 
@@ -324,8 +329,7 @@ mod tests {
         let mut bits = 0u32;
         let mut count = 0u8;
         for byte in encoded.bytes().filter(|byte| *byte != b'=') {
-            bits = (bits << 6)
-                | u32::from(ALPHABET.iter().position(|c| c == &byte).unwrap() as u32);
+            bits = (bits << 6) | ALPHABET.iter().position(|c| c == &byte).unwrap() as u32;
             count += 6;
             if count >= 8 {
                 count -= 8;
@@ -354,12 +358,18 @@ mod tests {
             b"{\"ok\":true}\n",
             b"{\"ok\":1,\"result\":null}\n",
         ] {
-            assert_eq!(parse_response(bad).unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                parse_response(bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
         }
     }
 
     #[test]
     fn helper_source_concatenates_in_the_deployed_order() {
-        assert_eq!(helper_source("remote-chunk", "entry"), "remote-chunk\nentry");
+        assert_eq!(
+            helper_source("remote-chunk", "entry"),
+            "remote-chunk\nentry"
+        );
     }
 }
