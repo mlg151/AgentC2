@@ -18,7 +18,7 @@ use std::{
     ffi::OsStr,
     fs,
     io::{self, Write},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
@@ -275,10 +275,24 @@ fn launch(root: &Path, files: &BTreeMap<String, String>, digest: &str) -> io::Re
     }
 }
 
-/// The deployed `owned_directory`: create privately, then verify ownership
-/// on every use.
+/// The deployed `owned_directory`: create the private directory at mode 0700
+/// *at creation* — never at the default mode that `create_dir_all` would
+/// expose until a later chmod — then verify ownership on every use. Parents
+/// keep the deployed `mkdir(parents=True)` default; only the private
+/// directory itself is born 0700.
 fn owned_directory(path: &Path) -> io::Result<()> {
-    fs::create_dir_all(path)?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        // A concurrent helper may have created it first; validate and reuse.
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
     let meta = path.symlink_metadata()?;
     if !meta.is_dir() || meta.uid() != getuid().as_raw() {
         return Err(io::Error::new(
@@ -286,6 +300,8 @@ fn owned_directory(path: &Path) -> io::Result<()> {
             "Unsupported worker directory",
         ));
     }
+    // Repair any umask that masked the owner bits, exactly like the deployed
+    // mkdir(mode=0o700) followed by chmod(0o700).
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
@@ -353,15 +369,19 @@ fn validate_bundle(files: &BTreeMap<String, String>) -> io::Result<()> {
             "Invalid remote chat worker bundle",
         )
     };
-    for (name, text) in files {
-        if name.is_empty()
-            || name == "."
-            || name == ".."
-            || name.contains('/')
-            || name.contains('\\')
-            || name.contains('\0')
-            || text.len() > 500_000
-        {
+    // The deployed helper accepts exactly the 16-file manifest (set equality).
+    // A partial or extra bundle is rejected here, before it can retire a
+    // healthy worker and then fail to launch with missing files. The manifest
+    // names are all safe, so per-name traversal checks are subsumed.
+    if files.len() != worker_bundle::FILES.len()
+        || !worker_bundle::FILES
+            .iter()
+            .all(|name| files.contains_key(*name))
+    {
+        return Err(invalid());
+    }
+    for text in files.values() {
+        if text.len() > 500_000 {
             return Err(invalid());
         }
     }
@@ -491,14 +511,26 @@ mod tests {
         assert!(!valid_digest(&"A".repeat(64)));
         assert!(!valid_digest(&"a".repeat(63)));
         assert!(!valid_digest(""));
-        let files: BTreeMap<String, String> = [("chat_worker.py".to_string(), "x".into())].into();
-        assert!(validate_bundle(&files).is_ok());
+        // The deployed manifest is exactly these 16 files; anything else — a
+        // partial bundle, an extra file, a traversal name — is rejected before
+        // it can retire a healthy worker.
+        let manifest: BTreeMap<String, String> = worker_bundle::FILES
+            .iter()
+            .map(|name| (name.to_string(), "x".into()))
+            .collect();
+        assert!(validate_bundle(&manifest).is_ok());
+        let mut partial = manifest.clone();
+        partial.remove(worker_bundle::FILES[0]);
+        assert!(validate_bundle(&partial).is_err());
+        let mut extra = manifest.clone();
+        extra.insert("evil.py".to_string(), "x".into());
+        assert!(validate_bundle(&extra).is_err());
         for bad in ["../escape", "a/b", "", ".", ".."] {
             let files: BTreeMap<String, String> = [(bad.to_string(), "x".into())].into();
             assert!(validate_bundle(&files).is_err(), "{bad:?}");
         }
-        let oversized: BTreeMap<String, String> =
-            [("chat_worker.py".to_string(), "x".repeat(500_001))].into();
+        let mut oversized = manifest.clone();
+        oversized.insert(worker_bundle::FILES[0].to_string(), "x".repeat(500_001));
         assert!(validate_bundle(&oversized).is_err());
     }
 
@@ -523,5 +555,29 @@ mod tests {
                 io::ErrorKind::InvalidData
             );
         }
+    }
+
+    #[test]
+    fn owned_directory_creates_private_dirs_at_creation() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        // A fresh nested path: the private directory is born 0700 (created with
+        // the mode), not the default mode that create_dir_all would expose
+        // until a later chmod.
+        let nested = temp.path().join("a").join("b").join("worker");
+        owned_directory(&nested).unwrap();
+        let meta = std::fs::symlink_metadata(&nested).unwrap();
+        assert!(meta.is_dir());
+        assert_eq!(meta.mode() & 0o777, 0o700);
+        // Idempotent for an already-private directory.
+        owned_directory(&nested).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&nested).unwrap().mode() & 0o777,
+            0o700
+        );
+        // A path that is not a directory is rejected, never adopted.
+        let file = temp.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(owned_directory(&file).is_err());
     }
 }

@@ -299,6 +299,26 @@ async fn raw_command(root: &Path, command: &Value) -> Value {
     response["result"].clone()
 }
 
+/// Send a command straight to the worker socket and discard the reply without
+/// reading it: the client-side view of a connection that died after the worker
+/// durably accepted and dispatched the command.
+async fn drop_reply(root: &Path, command: &Value) {
+    use tokio::{io::AsyncWriteExt, net::UnixStream};
+    let mut stream = UnixStream::connect(root.join("worker.sock")).await.unwrap();
+    let mut body = serde_json::to_vec(&json!({
+        "protocolVersion": 1,
+        "action": "command",
+        "command": command,
+    }))
+    .unwrap();
+    assert!(body.len() <= WIRE_BYTES);
+    body.push(b'\n');
+    stream.write_all(&body).await.unwrap();
+    // Signal the command is complete, then drop the stream without reading:
+    // the worker accepts and dispatches, but this client never sees the reply.
+    stream.shutdown().await.ok();
+}
+
 fn deployed_chat(
     home: &Path,
     request: &Value,
@@ -431,7 +451,12 @@ fn capabilities_discovery_uses_the_deployed_provider_support_gate() {
     let fixture = serve_frozen(&root);
 
     let reports = rt
-        .block_on(worker::request(&root, worker::Read::Capabilities))
+        .block_on(worker::request(
+            &root,
+            worker::Read::Capabilities {
+                prepare_provider: None,
+            },
+        ))
         .unwrap();
     let providers: Vec<&str> = reports
         .as_array()
@@ -453,6 +478,46 @@ fn capabilities_discovery_uses_the_deployed_provider_support_gate() {
         "{refusal}"
     );
     agentc2_core::launch::require_chat_capability("codex", "terminal", &capabilities).unwrap();
+    drop(fixture);
+}
+
+#[test]
+fn prepare_provider_returns_the_full_set_and_validates_the_provider() {
+    let rt = runtime();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("worker");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let fixture = serve_frozen(&root);
+
+    // codex has no SDK package, so preparation is a no-op and the worker still
+    // returns the complete, unique provider set within the preparation deadline.
+    let reports = rt
+        .block_on(worker::request(
+            &root,
+            worker::Read::Capabilities {
+                prepare_provider: Some("codex"),
+            },
+        ))
+        .unwrap();
+    let providers: Vec<&str> = reports
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|report| report["provider"].as_str().unwrap())
+        .collect();
+    assert_eq!(providers, ["codex", "claude", "antigravity", "opencode"]);
+
+    // An unknown provider is rejected before the request reaches the worker.
+    let error = rt
+        .block_on(worker::request(
+            &root,
+            worker::Read::Capabilities {
+                prepare_provider: Some("gemini"),
+            },
+        ))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Invalid provider runtime");
     drop(fixture);
 }
 
@@ -647,6 +712,26 @@ fn upgrade_defers_while_work_is_pending_then_hands_off_idle_and_electron_returns
     );
     assert_eq!(electron["bootId"], handed_off.health.boot_id);
     assert_eq!(electron["pid"], handed_off.health.pid);
+
+    // Electron reads the very same transcript and receipt from the shared
+    // journal the Rust lifecycle preserved, so a client swap never rewrites
+    // history or re-dispatches an uncertain command.
+    let electron_history = deployed_chat(
+        &home,
+        &json!({"protocolVersion": 1, "action": "history", "sessionId": session, "after": 0, "limit": 500}),
+        &digest,
+        None,
+        true,
+    );
+    assert_eq!(electron_history["events"], after["events"]);
+    let electron_receipt = deployed_chat(
+        &home,
+        &json!({"protocolVersion": 1, "action": "receipt", "commandId": uncertain["commandId"]}),
+        &digest,
+        None,
+        true,
+    );
+    assert_eq!(electron_receipt["state"], "unknown");
 }
 
 #[test]
@@ -697,6 +782,69 @@ fn stale_snapshot_cannot_authorize_handoff_after_new_work() {
         .unwrap();
     assert_eq!(list.as_array().unwrap().len(), 1);
     drop(fixture);
+}
+
+#[test]
+fn preparation_alone_defers_handoff() {
+    let rt = runtime();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("worker");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(root.join("bootstrap.lock"))
+        .unwrap();
+    lock.set_permissions(fs::Permissions::from_mode(0o600))
+        .unwrap();
+    let legacy = serve_legacy(&root);
+    let baseline = health_of(&root, &rt);
+    let legacy_digest = "a".repeat(64);
+    assert_eq!(baseline["sourceDigest"], legacy_digest);
+
+    // Start an SDK preparation in the background. The legacy fixture's
+    // ensure_sdk blocks on `release-sdk`, so the worker stays in preparation
+    // while its journal owns nothing.
+    let preparing_root = root.clone();
+    let preparation = thread::spawn(move || {
+        let rt = runtime();
+        rt.block_on(worker::request(
+            &preparing_root,
+            worker::Read::Capabilities {
+                prepare_provider: Some("claude"),
+            },
+        ))
+    });
+    poll(|| root.join("sdk-preparing").exists().then_some(()));
+
+    // While preparation owns the worker — and nothing else does — a handoff to
+    // a newer bundle is deferred. Preparation is the sole reason: the journal
+    // is idle, yet the worker is kept instead of retired.
+    let frozen = frozen_bundle();
+    let frozen_digest = digest_of(&frozen);
+    let deferred = chat_lifecycle::ensure(&root, &frozen, &frozen_digest, true).unwrap();
+    assert_eq!(
+        deferred.health.boot_id,
+        baseline["bootId"].as_str().unwrap()
+    );
+    assert_eq!(deferred.health.source_digest, legacy_digest);
+
+    // Release preparation: the worker finishes, reports the full provider set,
+    // and the idle journal still owns nothing.
+    fs::write(root.join("release-sdk"), "").unwrap();
+    let reports = preparation.join().unwrap().unwrap();
+    assert_eq!(reports.as_array().unwrap().len(), 4);
+    assert_eq!(health_of(&root, &rt)["canRetire"], Value::Bool(true));
+
+    // The same handoff now proceeds: the idle legacy worker is retired for the
+    // frozen bundle, and the new worker serves the same journal.
+    let detached = Detached::new();
+    let handed = chat_lifecycle::ensure(&root, &frozen, &frozen_digest, true).unwrap();
+    *detached.pid() = Some(handed.health.pid);
+    assert_ne!(handed.health.boot_id, baseline["bootId"].as_str().unwrap());
+    assert_eq!(handed.health.source_digest, frozen_digest);
+    drop(legacy);
 }
 
 #[test]
@@ -766,6 +914,87 @@ fn worker_restart_reconnects_to_the_same_journal_without_resubmitting() {
         fs::read_to_string(root.join("dispatched.txt")).unwrap(),
         dispatched
     );
+    let history = rt
+        .block_on(worker::request(
+            &root,
+            worker::Read::History {
+                session_id: &session,
+                after: 0,
+                limit: 500,
+            },
+        ))
+        .unwrap();
+    assert_eq!(history["session"]["id"], session);
+    assert!(!history["events"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn dropped_reply_after_acceptance_recovers_by_command_id_without_resubmitting() {
+    let rt = runtime();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("worker");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(root.join("bootstrap.lock"))
+        .unwrap();
+    lock.set_permissions(fs::Permissions::from_mode(0o600))
+        .unwrap();
+    let mut fixture = serve_frozen(&root);
+    let baseline = health_of(&root, &rt);
+
+    let created = create_session(&root, &rt, temp.path(), [8; 16]);
+    let session = created["sessionId"].as_str().unwrap().to_string();
+    let provider_pid = created["result"]["pid"].as_u64().unwrap() as u32;
+    let uncertain = send_command(&session, "uncertain", [9; 16]);
+    let command_id = uncertain["commandId"].as_str().unwrap().to_string();
+
+    // The worker durably accepts and dispatches the command, but this client's
+    // reply is lost, so it holds no receipt and must not guess.
+    rt.block_on(drop_reply(&root, &uncertain));
+    poll(|| {
+        fs::read_to_string(root.join("dispatched.txt"))
+            .ok()
+            .filter(|text| text.lines().any(|line| line == command_id))
+            .map(|_| ())
+    });
+
+    // The worker dies. Reconnecting onto the same journal and resolving the
+    // lost command by its original ID is the only path — never a resubmit.
+    fixture.0.kill().unwrap();
+    fixture.0.wait().unwrap();
+    kill_provider(provider_pid);
+    let detached = Detached::new();
+    let frozen = frozen_bundle();
+    let digest = digest_of(&frozen);
+    let connection = chat_lifecycle::ensure(&root, &frozen, &digest, false).unwrap();
+    *detached.pid() = Some(connection.health.pid);
+    assert_ne!(
+        connection.health.boot_id,
+        baseline["bootId"].as_str().unwrap()
+    );
+    assert_eq!(connection.health.source_digest, digest);
+
+    let receipt = wait_receipt(&root, &rt, &command_id);
+    assert_eq!(receipt["state"], "unknown", "{receipt}");
+    // Resubmitting the same command returns the preserved receipt instead of
+    // dispatching again, and the journal still shows exactly one dispatch.
+    assert_eq!(
+        rt.block_on(worker::submit(&root, &uncertain)).unwrap()["state"],
+        "unknown"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("dispatched.txt"))
+            .unwrap()
+            .lines()
+            .filter(|line| *line == command_id)
+            .count(),
+        1,
+        "the uncertain command was dispatched exactly once"
+    );
+    // Cursor continuation: the session's history still replays the turn.
     let history = rt
         .block_on(worker::request(
             &root,

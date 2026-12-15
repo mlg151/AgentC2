@@ -10,13 +10,23 @@
 
 use std::{
     collections::BTreeMap,
-    io::{self, Write},
+    io::{self, Read, Write},
     process::{Child, Command, Output, Stdio},
+    sync::Arc,
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
+
+/// The deployed response bound: stdout past this many bytes is cut off and the
+/// helper killed (service.cjs `runRemote` kills at 20 MB), so a runaway or
+/// hostile response cannot grow the client's memory without limit.
+const MAX_RESPONSE_BYTES: usize = 20_000_000;
+/// Stderr only feeds the error message, so it is bounded smaller and never
+/// triggers the response overrun; excess is drained and discarded.
+const MAX_ERROR_BYTES: usize = 1_000_000;
 
 /// The deployed `action: "chat"` payload (service.cjs `runRemote`). Supplying
 /// `files` offers the worker bundle for bootstrap or upgrade; the deployed
@@ -124,9 +134,13 @@ fn ssh_args(target: &str, port: u16) -> io::Result<Vec<String>> {
 }
 
 /// Run the invocation and parse the deployed `{ok, result|error}` envelope.
-/// `configure` adjusts the `Command` before spawn (environment, etc.); the
-/// stdin pipe stays owned by this function. Past `timeout` the helper is
-/// killed and delivery is reported uncertain.
+/// `configure` adjusts the `Command` before spawn. The whole exchange — feeding
+/// stdin, draining stdout/stderr, and reaping — is covered by `timeout`, and
+/// the output streams are drained while input is written so neither side can
+/// deadlock the other: a stalled upload hits the deadline, and a large valid
+/// history page does not fill the stdout pipe and time out a healthy helper.
+/// Past `timeout` (or past the response bound) the helper is killed and
+/// delivery is reported uncertain.
 pub fn run(
     invocation: &Invocation,
     timeout: Duration,
@@ -141,28 +155,109 @@ pub fn run(
         .stderr(Stdio::piped());
     configure(&mut command);
     let mut child = command.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        // A failing remote may exit before reading; that surfaces as a nonzero
-        // status or invalid response, never as a write panic.
-        let _ = stdin.write_all(&invocation.stdin);
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let overrun = Arc::new(AtomicBool::new(false));
+
+    // Feed stdin on its own thread: a remote that exits before reading surfaces
+    // as a broken pipe, never as a write that blocks past the deadline.
+    let stdin_handle = stdin.map(|mut pipe| {
+        let data = invocation.stdin.clone();
+        thread::spawn(move || {
+            let _ = pipe.write_all(&data).and_then(|_| pipe.flush());
+        })
+    });
+    let stdout_handle = stdout.map(|mut pipe| {
+        let overrun = Arc::clone(&overrun);
+        thread::spawn(move || drain(&mut pipe, Some(&overrun), MAX_RESPONSE_BYTES))
+    });
+    let stderr_handle =
+        stderr.map(|mut pipe| thread::spawn(move || drain(&mut pipe, None, MAX_ERROR_BYTES)));
+
+    let start = Instant::now();
+    let status = loop {
+        if let Some(code) = child.try_wait()? {
+            break code;
+        }
+        if overrun.load(Ordering::Relaxed) {
+            // Bound the response the way the deployed helper does.
+            let _ = child.kill();
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdin_handle.map(|handle| handle.join());
+            let _ = stdout_handle.map(|handle| handle.join());
+            let _ = stderr_handle.map(|handle| handle.join());
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "Remote helper timed out after {} seconds; command delivery is unconfirmed. Inspect state before resubmitting.",
+                    timeout.as_secs()
+                ),
+            ));
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+
+    // The helper exited, so its pipes are closed and the I/O threads finish.
+    let stdout = join_drain(stdout_handle)?;
+    let stderr = join_drain(stderr_handle)?;
+    if let Some(handle) = stdin_handle {
+        let _ = handle.join();
     }
-    let output = wait_timeout(
-        child,
-        timeout,
-        &format!(
-            "Remote helper timed out after {} seconds; command delivery is unconfirmed. Inspect state before resubmitting.",
-            timeout.as_secs()
-        ),
-    )?;
-    if !output.status.success() {
-        let errors = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if overrun.load(Ordering::Relaxed) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Remote helper response exceeded the size bound",
+        ));
+    }
+    if !status.success() {
+        let errors = String::from_utf8_lossy(&stderr).trim().to_string();
         return Err(io::Error::other(if errors.is_empty() {
             failure.to_string()
         } else {
             errors
         }));
     }
-    parse_response(&output.stdout)
+    parse_response(&stdout)
+}
+
+/// Read a pipe to completion, storing at most `cap` bytes. A chunk that would
+/// push past the bound flags `overrun` (when given) and the helper is killed by
+/// the caller; reading continues either way so the helper is never blocked on a
+/// full pipe, and excess bytes are drained and discarded.
+fn drain(pipe: &mut impl Read, overrun: Option<&AtomicBool>, cap: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() + n > cap {
+                    if let Some(overrun) = overrun {
+                        overrun.store(true, Ordering::Relaxed);
+                    }
+                    let take = cap.saturating_sub(buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    continue;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(_) => break,
+        }
+    }
+    buf
+}
+
+fn join_drain(handle: Option<thread::JoinHandle<Vec<u8>>>) -> io::Result<Vec<u8>> {
+    match handle {
+        Some(handle) => handle
+            .join()
+            .map_err(|_| io::Error::other("Remote helper I/O thread failed")),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// Parse the deployed helper's one-line `{ok, result|error}` envelope.
@@ -371,5 +466,60 @@ mod tests {
             helper_source("remote-chunk", "entry"),
             "remote-chunk\nentry"
         );
+    }
+
+    #[test]
+    fn drain_bounds_storage_and_flags_overrun() {
+        let overrun = Arc::new(AtomicBool::new(false));
+        let data: Vec<u8> = (0..10).collect();
+        let mut cursor = std::io::Cursor::new(data);
+        let buf = drain(&mut cursor, Some(&overrun), 4);
+        // Stores only the bound, flags the overrun, and keeps reading so the
+        // helper is never blocked on a full pipe.
+        assert_eq!(buf.len(), 4);
+        assert!(overrun.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn drain_caps_without_flagging_when_no_overrun_sink() {
+        let data = vec![b'x'; 100];
+        let mut cursor = std::io::Cursor::new(data);
+        let buf = drain(&mut cursor, None, 10);
+        assert_eq!(buf.len(), 10);
+    }
+
+    #[test]
+    fn a_helper_that_never_reads_stdin_hits_the_deadline() {
+        // Regression for the write-before-deadline deadlock: the payload is
+        // larger than the pipe buffer, so the write cannot complete unless the
+        // helper reads. The deadline must still bound the exchange.
+        let invocation = Invocation {
+            binary: "python3".into(),
+            args: vec!["-c".into(), "import time; time.sleep(30)".into()],
+            stdin: vec![b'x'; 200_000],
+        };
+        let start = Instant::now();
+        let error = run(&invocation, Duration::from_millis(300), "stalled", |_| {}).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the deadline must bound a stalled upload, not the write"
+        );
+    }
+
+    #[test]
+    fn a_large_valid_response_is_drained_not_treated_as_a_timeout() {
+        // Regression for the stdout-fill deadlock: the helper prints a history
+        // page far larger than the pipe buffer, then exits. Draining stdout
+        // while it runs lets a healthy helper finish instead of filling the
+        // pipe and timing out.
+        let script = "import json,sys; sys.stdout.write(json.dumps({'ok':True,'result':{'events':[{'i':i} for i in range(20000)]}}))";
+        let invocation = Invocation {
+            binary: "python3".into(),
+            args: vec!["-c".into(), script.into()],
+            stdin: Vec::new(),
+        };
+        let result = run(&invocation, Duration::from_secs(10), "large", |_| {}).unwrap();
+        assert_eq!(result["events"].as_array().unwrap().len(), 20_000);
     }
 }

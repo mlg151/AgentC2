@@ -7,7 +7,7 @@ pub const WIRE_BYTES: usize = 1_048_576;
 pub(crate) const PAGE_LIMIT: u16 = 500;
 const TEXT_LIMIT: usize = 200_000;
 const ID_LIMIT: usize = 200;
-const PROVIDERS: &[&str] = &["codex", "claude", "antigravity", "opencode"];
+pub(crate) const PROVIDERS: &[&str] = &["codex", "claude", "antigravity", "opencode"];
 #[cfg(target_os = "linux")]
 const CAPABILITIES: [&str; 9] = [
     "streaming",
@@ -70,21 +70,23 @@ pub(crate) fn prefixed_hex(value: &str, prefix: &str, width: usize) -> bool {
         .is_some_and(|id| id.len() == width && id.bytes().all(hex))
 }
 
-pub(crate) fn session_id(value: &str) -> bool {
+pub fn session_id(value: &str) -> bool {
     prefixed_hex(value, "chat-", 32)
 }
 
-fn command_id(value: &Value) -> bool {
-    value.as_str().is_some_and(|s| {
-        s.len() == 36
-            && s.bytes().enumerate().all(|(i, byte)| {
-                if matches!(i, 8 | 13 | 18 | 23) {
-                    byte == b'-'
-                } else {
-                    hex(byte)
-                }
-            })
-    })
+pub fn command_id(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(i, byte)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                hex(byte)
+            }
+        })
+}
+
+fn command_id_value(value: &Value) -> bool {
+    value.as_str().is_some_and(command_id)
 }
 
 /// One deployed v1 provider capability report, as the worker returns it.
@@ -110,6 +112,25 @@ pub(crate) fn capabilities(value: &Value) -> bool {
                 || CAPABILITIES
                     .iter()
                     .all(|name| report[*name] == Value::Bool(false)))
+    })
+}
+
+/// The whole `capabilities` reply: exactly one well-formed report per deployed
+/// provider, with no duplicates. A worker that reports a subset — or repeats a
+/// provider — has not met the contract even when every element it did return is
+/// individually valid, so the client must reject it rather than treat the
+/// partial list as the provider set.
+#[cfg(target_os = "linux")]
+pub(crate) fn capabilities_response(reports: &Value) -> bool {
+    let Some(reports) = reports.as_array() else {
+        return false;
+    };
+    if reports.len() != PROVIDERS.len() {
+        return false;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    reports.iter().all(|report| {
+        capabilities(report) && seen.insert(report["provider"].as_str().unwrap_or_default())
     })
 }
 
@@ -188,7 +209,7 @@ pub(crate) fn checked_command_bytes(value: &Value) -> Result<Vec<u8>, InvalidCom
     if command["protocolVersion"].as_u64() != Some(VERSION) {
         return Err(Version);
     }
-    if !command_id(&command["commandId"]) {
+    if !command_id_value(&command["commandId"]) {
         return Err(Fields);
     }
     let action = command["operation"].as_str();
@@ -228,4 +249,62 @@ pub(crate) fn checked_command_bytes(value: &Value) -> Result<Vec<u8>, InvalidCom
         return Err(Size);
     }
     Ok(bytes)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn report(provider: &str) -> Value {
+        json!({
+            "provider": provider,
+            "version": "1.0",
+            "status": "supported",
+            "reason": null,
+            "streaming": true,
+            "history": true,
+            "resume": true,
+            "interrupt": true,
+            "approvals": true,
+            "questions": true,
+            "steering": true,
+            "forks": true,
+            "attachments": true
+        })
+    }
+
+    #[test]
+    fn complete_unique_provider_set_is_accepted() {
+        let reports = json!([
+            report("codex"),
+            report("claude"),
+            report("antigravity"),
+            report("opencode")
+        ]);
+        assert!(capabilities_response(&reports));
+    }
+
+    #[test]
+    fn partial_duplicate_or_malformed_sets_are_rejected() {
+        // A worker reporting only codex must not satisfy the contract.
+        assert!(!capabilities_response(&json!([report("codex")])));
+        // A repeated provider does not make a complete set.
+        assert!(!capabilities_response(&json!([
+            report("codex"),
+            report("codex"),
+            report("claude"),
+            report("antigravity")
+        ])));
+        // Not an array, and empty.
+        assert!(!capabilities_response(&json!({"provider": "codex"})));
+        assert!(!capabilities_response(&json!([])));
+        // An unknown provider is not a valid report.
+        assert!(!capabilities_response(&json!([
+            report("codex"),
+            report("claude"),
+            report("antigravity"),
+            report("gemini")
+        ])));
+    }
 }

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod chat_connect;
 mod chat_snapshot;
 #[cfg(target_os = "linux")]
 mod companion_health;
@@ -7,6 +8,7 @@ mod session_ops;
 mod terminal;
 mod workspace_source;
 
+use chat_connect::{chat_worker_connect, chat_worker_receipt, chat_worker_resume};
 use chat_snapshot::{ChatSnapshot, chat_args, chat_history, chat_rename_plan, chat_snapshot};
 use workspace_source::{WorkspaceSource, workspace_args};
 
@@ -90,6 +92,9 @@ fn with_terminal<R: tauri::Runtime>(
             chat_snapshot,
             chat_history,
             chat_rename_plan,
+            chat_worker_connect,
+            chat_worker_resume,
+            chat_worker_receipt,
             attention_inbox,
             attention_acknowledge,
             local_host_resources
