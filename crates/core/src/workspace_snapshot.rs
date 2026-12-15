@@ -11,7 +11,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
-const MAX_WORKSPACE_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_WORKSPACE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -351,7 +351,7 @@ impl Layout {
     }
 }
 
-fn valid_id(id: &str, limit: usize) -> bool {
+pub(crate) fn valid_id(id: &str, limit: usize) -> bool {
     !id.is_empty()
         && id.len() <= limit
         && id
@@ -359,7 +359,7 @@ fn valid_id(id: &str, limit: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
 
-fn valid_text(text: &str, limit: usize) -> bool {
+pub(crate) fn valid_text(text: &str, limit: usize) -> bool {
     text.encode_utf16().count() <= limit && !text.contains('\0')
 }
 

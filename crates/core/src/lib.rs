@@ -9,3 +9,4 @@ pub mod terminal;
 pub mod terminal_mirror;
 pub mod terminal_stream;
 pub mod workspace_snapshot;
+pub mod workspace_store;
