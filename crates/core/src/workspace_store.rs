@@ -166,6 +166,10 @@ impl WorkspaceStore {
         // preset later remains a user choice").
         if migrate_open_code_preset(&mut document)? {
             let bytes = serialize(&document)?;
+            // Keep the pre-migration generation, as every later save does.
+            if let Ok(current) = read_workspace(&file) {
+                let _ = write_atomic(&directory, &backup, &current);
+            }
             write_atomic(&directory, &file, &bytes)?;
         }
         Ok(Self {
@@ -1361,15 +1365,23 @@ fn validate_cached_units(units: &Value) -> io::Result<()> {
             {
                 return Err(invalid_data("Invalid cached unit"));
             }
-            js_text(entry.get("title").unwrap_or(&Value::Null), 150)?;
-            js_text(entry.get("cwd").unwrap_or(&Value::Null), 500)?;
-            js_text(entry.get("state").unwrap_or(&Value::Null), 40)?;
-            js_text(entry.get("presetName").unwrap_or(&Value::Null), 100)?;
-            js_text(entry.get("presetId").unwrap_or(&Value::Null), 80)?;
-            js_text(entry.get("branch").unwrap_or(&Value::Null), 200)?;
-            js_text(entry.get("repository").unwrap_or(&Value::Null), 500)?;
-            js_text(entry.get("worktreeOperation").unwrap_or(&Value::Null), 32)?;
-            if let Some(updated_at) = entry.get("updatedAt").filter(|value| !value.is_null()) {
+            // The deployed loader coerces these fields with `value || ''`:
+            // missing or falsy passes, a truthy non-string fails.
+            for (field, max) in [
+                ("title", 150),
+                ("cwd", 500),
+                ("state", 40),
+                ("presetName", 100),
+                ("presetId", 80),
+                ("branch", 200),
+                ("repository", 500),
+                ("worktreeOperation", 32),
+            ] {
+                if let Some(value) = entry.get(field).filter(|value| js_truthy(value)) {
+                    js_text(value, max)?;
+                }
+            }
+            if let Some(updated_at) = entry.get("updatedAt").filter(|value| js_truthy(value)) {
                 js_text(updated_at, 80)?;
             }
         }
