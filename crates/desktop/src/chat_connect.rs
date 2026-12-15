@@ -32,9 +32,16 @@ pub enum ChatHost {
 /// reported as uncertain delivery, never retried here.
 const HELPER_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// SDK preparation is the one exchange allowed to run for minutes: the deployed
+/// helper gives a `prepareProvider` capabilities call 300 s and service.cjs
+/// budgets 330 s, so preparation gets its own longer deadline. A stall there is
+/// still uncertain delivery, never retried here.
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(330);
+
 /// The deployed helper source: `chat_remote.py` plus `remote.py`, concatenated
-/// in the deployed order. Cached once per process.
-#[cfg(target_os = "linux")]
+/// in the deployed order. Cached once per process. Available on every desktop
+/// OS: the helper runs on the execution host, so an SSH desktop reaches a Linux
+/// worker with the same source it would use locally.
 fn helper() -> &'static str {
     static HELPER: OnceLock<String> = OnceLock::new();
     HELPER.get_or_init(|| {
@@ -47,7 +54,6 @@ fn helper() -> &'static str {
 
 /// The deployed v1 worker bundle, embedded at build time from `electron/` so
 /// the app offers exactly the worker it would run. Cached once per process.
-#[cfg(target_os = "linux")]
 fn worker_bundle() -> &'static BTreeMap<String, String> {
     static BUNDLE: OnceLock<BTreeMap<String, String>> = OnceLock::new();
     BUNDLE.get_or_init(|| {
@@ -121,7 +127,6 @@ fn worker_bundle() -> &'static BTreeMap<String, String> {
 }
 
 /// The deployed `sourceDigest` of the embedded bundle.
-#[cfg(target_os = "linux")]
 fn worker_digest() -> &'static str {
     static DIGEST: OnceLock<String> = OnceLock::new();
     DIGEST.get_or_init(|| {
@@ -136,9 +141,16 @@ fn worker_digest() -> &'static str {
 /// Build one deployed `chat` payload and run it through the helper on the
 /// selected host. `offer_bundle` supplies the worker bundle so the helper can
 /// bootstrap or upgrade; a read-only resume/receipt omits it and relies on the
-/// worker `chat_worker_connect` already established.
-#[cfg(target_os = "linux")]
-fn chat_request(host: &ChatHost, request: Value, offer_bundle: bool) -> Result<Value, String> {
+/// worker `chat_worker_connect` already established. `timeout` bounds the whole
+/// exchange. This compiles on every desktop OS: SSH reaches a Linux worker from
+/// any desktop, while the local worker's directory, socket, and lifecycle are
+/// the deployed Linux ones, so a local request is refused off Linux.
+fn chat_request(
+    host: &ChatHost,
+    request: Value,
+    offer_bundle: bool,
+    timeout: Duration,
+) -> Result<Value, String> {
     let files = worker_bundle();
     let payload = agentc2_host::chat_remote::chat_payload(
         &request,
@@ -148,33 +160,33 @@ fn chat_request(host: &ChatHost, request: Value, offer_bundle: bool) -> Result<V
     )
     .map_err(|error| error.to_string())?;
     let invocation = match host {
-        ChatHost::Local => agentc2_host::chat_remote::local_invocation(&payload, helper()),
         ChatHost::Ssh { target, port } => {
             agentc2_host::chat_remote::ssh_invocation(target, *port, &payload, helper())
                 .map_err(|error| error.to_string())?
         }
+        ChatHost::Local => {
+            let local = cfg!(target_os = "linux")
+                .then(|| agentc2_host::chat_remote::local_invocation(&payload, helper()));
+            local.ok_or_else(|| "The local persistent chat worker requires Linux".to_string())?
+        }
     };
-    agentc2_host::chat_remote::run(
-        &invocation,
-        HELPER_TIMEOUT,
-        "Chat worker request failed",
-        |_| {},
-    )
-    .map_err(|error| error.to_string())
+    agentc2_host::chat_remote::run(&invocation, timeout, "Chat worker request failed", |_| {})
+        .map_err(|error| error.to_string())
 }
 
 /// Run one chat request off the async executor: the helper exchange blocks on
 /// a subprocess, exactly like the other preview IPC that uses `spawn_blocking`.
-#[cfg(target_os = "linux")]
-async fn run_chat(host: ChatHost, request: Value, offer_bundle: bool) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || chat_request(&host, request, offer_bundle))
-        .await
-        .map_err(|_| "Chat worker request failed")?
-}
-
-#[cfg(not(target_os = "linux"))]
-async fn run_chat(_host: ChatHost, _request: Value, _offer_bundle: bool) -> Result<Value, String> {
-    Err("The persistent chat worker requires Linux".into())
+async fn run_chat(
+    host: ChatHost,
+    request: Value,
+    offer_bundle: bool,
+    timeout: Duration,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        chat_request(&host, request, offer_bundle, timeout)
+    })
+    .await
+    .map_err(|_| "Chat worker request failed")?
 }
 
 /// Establish or recover the persistent worker on the selected host and report
@@ -186,6 +198,7 @@ pub(super) async fn chat_worker_connect(host: ChatHost) -> Result<Value, String>
         host,
         json!({"protocolVersion": 1, "action": "health"}),
         true,
+        HELPER_TIMEOUT,
     )
     .await
 }
@@ -216,6 +229,7 @@ pub(super) async fn chat_worker_resume(
             "limit": limit,
         }),
         false,
+        HELPER_TIMEOUT,
     )
     .await
 }
@@ -236,8 +250,49 @@ pub(super) async fn chat_worker_receipt(
         host,
         json!({"protocolVersion": 1, "action": "receipt", "commandId": command_id}),
         false,
+        HELPER_TIMEOUT,
     )
     .await
+}
+
+/// Discover the worker's provider capability set and, optionally, prepare one
+/// provider's SDK. Preparation is the bundle-bearing launch path: it offers the
+/// worker bundle again — service.cjs `prepareLaunch` — so the helper can
+/// bootstrap or upgrade under its shared bootstrap lock before `ensure_sdk`
+/// runs, and it gets the deployed preparation deadline rather than the short
+/// read deadline. The reply must be the full four-provider report set; a subset
+/// or a repeated provider is rejected rather than treated as the provider set.
+#[tauri::command]
+pub(super) async fn chat_worker_capabilities(
+    host: ChatHost,
+    prepare_provider: Option<String>,
+) -> Result<Value, String> {
+    let (request, offer_bundle, timeout) = match prepare_provider.as_deref() {
+        Some(provider) => {
+            if !agentc2_host::chat_protocol::PROVIDERS.contains(&provider) {
+                return Err("Unknown chat provider".into());
+            }
+            (
+                json!({
+                    "protocolVersion": 1,
+                    "action": "capabilities",
+                    "prepareProvider": provider,
+                }),
+                true,
+                PREPARE_TIMEOUT,
+            )
+        }
+        None => (
+            json!({"protocolVersion": 1, "action": "capabilities"}),
+            false,
+            HELPER_TIMEOUT,
+        ),
+    };
+    let result = run_chat(host, request, offer_bundle, timeout).await?;
+    if !agentc2_host::chat_protocol::capabilities_response(&result) {
+        return Err("Worker did not report the full provider capability set".into());
+    }
+    Ok(result)
 }
 
 #[cfg(all(test, target_os = "linux"))]

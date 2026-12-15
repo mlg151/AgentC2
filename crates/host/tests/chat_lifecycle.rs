@@ -952,7 +952,9 @@ fn dropped_reply_after_acceptance_recovers_by_command_id_without_resubmitting() 
     let command_id = uncertain["commandId"].as_str().unwrap().to_string();
 
     // The worker durably accepts and dispatches the command, but this client's
-    // reply is lost, so it holds no receipt and must not guess.
+    // reply is lost, so it holds no receipt and must not guess. The reply is
+    // dropped on the client side: the deployed worker always answers, so a
+    // request/response transport cannot lose a reply it is still owed.
     rt.block_on(drop_reply(&root, &uncertain));
     poll(|| {
         fs::read_to_string(root.join("dispatched.txt"))
@@ -977,14 +979,12 @@ fn dropped_reply_after_acceptance_recovers_by_command_id_without_resubmitting() 
     );
     assert_eq!(connection.health.source_digest, digest);
 
+    // The original command's receipt is preserved and still unknown, and the
+    // journal shows exactly one dispatch — the lost reply never caused a second
+    // dispatch. The explicit-retry (resubmit) behavior is asserted separately in
+    // worker_restart_reconnects_to_the_same_journal_without_resubmitting.
     let receipt = wait_receipt(&root, &rt, &command_id);
     assert_eq!(receipt["state"], "unknown", "{receipt}");
-    // Resubmitting the same command returns the preserved receipt instead of
-    // dispatching again, and the journal still shows exactly one dispatch.
-    assert_eq!(
-        rt.block_on(worker::submit(&root, &uncertain)).unwrap()["state"],
-        "unknown"
-    );
     assert_eq!(
         fs::read_to_string(root.join("dispatched.txt"))
             .unwrap()
@@ -994,8 +994,11 @@ fn dropped_reply_after_acceptance_recovers_by_command_id_without_resubmitting() 
         1,
         "the uncertain command was dispatched exactly once"
     );
-    // Cursor continuation: the session's history still replays the turn.
-    let history = rt
+
+    // Cursor continuation: the client had already applied the session's first
+    // event, so recovery resumes from that NONZERO cursor instead of replaying
+    // the whole session from zero.
+    let full = rt
         .block_on(worker::request(
             &root,
             worker::Read::History {
@@ -1005,8 +1008,30 @@ fn dropped_reply_after_acceptance_recovers_by_command_id_without_resubmitting() 
             },
         ))
         .unwrap();
-    assert_eq!(history["session"]["id"], session);
-    assert!(!history["events"].as_array().unwrap().is_empty());
+    assert_eq!(full["session"]["id"], session);
+    let events = full["events"].as_array().unwrap();
+    assert!(!events.is_empty());
+    let applied = events[0]["sequence"].as_i64().unwrap();
+    assert!(
+        applied >= 1,
+        "the previously applied cursor must be nonzero"
+    );
+    let continued = rt
+        .block_on(worker::request(
+            &root,
+            worker::Read::History {
+                session_id: &session,
+                after: applied,
+                limit: 500,
+            },
+        ))
+        .unwrap();
+    assert_eq!(continued["session"]["id"], session);
+    assert_eq!(
+        continued["events"].as_array().unwrap().len(),
+        events.len() - 1,
+        "resuming from the applied cursor returns only the later events"
+    );
 }
 
 #[test]

@@ -7,8 +7,7 @@ pub const WIRE_BYTES: usize = 1_048_576;
 pub(crate) const PAGE_LIMIT: u16 = 500;
 const TEXT_LIMIT: usize = 200_000;
 const ID_LIMIT: usize = 200;
-pub(crate) const PROVIDERS: &[&str] = &["codex", "claude", "antigravity", "opencode"];
-#[cfg(target_os = "linux")]
+pub const PROVIDERS: &[&str] = &["codex", "claude", "antigravity", "opencode"];
 const CAPABILITIES: [&str; 9] = [
     "streaming",
     "history",
@@ -90,8 +89,8 @@ fn command_id_value(value: &Value) -> bool {
 }
 
 /// One deployed v1 provider capability report, as the worker returns it.
-/// The worker is Linux-only, so this validation is too.
-#[cfg(target_os = "linux")]
+/// Validation is platform-neutral so a desktop on any OS can gate the report a
+/// Linux worker returned over SSH.
 pub(crate) fn capabilities(value: &Value) -> bool {
     fields(
         value,
@@ -106,12 +105,17 @@ pub(crate) fn capabilities(value: &Value) -> bool {
                 Some("supported" | "unsupported" | "unverified")
             )
             && (report["reason"].is_null() || text(&report["reason"], 2000, true))
-            && CAPABILITIES.iter().all(|name| report[*name].is_boolean())
+            // Capability flags are optional to `fields`, so a report can omit
+            // them; read them with `get` and reject the report cleanly rather
+            // than indexing a missing key (which panics).
+            && CAPABILITIES
+                .iter()
+                .all(|name| report.get(*name).is_some_and(Value::is_boolean))
             // An unavailable provider must not advertise any action.
             && (report["status"] == "supported"
                 || CAPABILITIES
                     .iter()
-                    .all(|name| report[*name] == Value::Bool(false)))
+                    .all(|name| report.get(*name) == Some(&Value::Bool(false))))
     })
 }
 
@@ -120,8 +124,7 @@ pub(crate) fn capabilities(value: &Value) -> bool {
 /// provider — has not met the contract even when every element it did return is
 /// individually valid, so the client must reject it rather than treat the
 /// partial list as the provider set.
-#[cfg(target_os = "linux")]
-pub(crate) fn capabilities_response(reports: &Value) -> bool {
+pub fn capabilities_response(reports: &Value) -> bool {
     let Some(reports) = reports.as_array() else {
         return false;
     };
@@ -283,6 +286,31 @@ mod tests {
             report("opencode")
         ]);
         assert!(capabilities_response(&reports));
+    }
+
+    #[test]
+    fn missing_or_invalid_capability_keys_are_rejected_without_panicking() {
+        // provider/version/status/reason present but every capability boolean
+        // missing: this must be rejected cleanly, never panic.
+        let minimal = json!({
+            "provider": "codex",
+            "version": "1.0",
+            "status": "supported",
+            "reason": null
+        });
+        assert!(!capabilities(&minimal));
+        // A non-boolean capability value is rejected.
+        let mut bad = report("codex");
+        bad["streaming"] = json!("yes");
+        assert!(!capabilities(&bad));
+        // An unsupported provider advertising a true capability is rejected.
+        let mut unsupported = report("codex");
+        unsupported["status"] = json!("unverified");
+        assert!(!capabilities(&unsupported));
+        // An unknown extra key is rejected by the field whitelist.
+        let mut extra = report("codex");
+        extra["bogus"] = json!(true);
+        assert!(!capabilities(&extra));
     }
 
     #[test]

@@ -11,6 +11,7 @@ def chat_remote(payload, directory=None):
     from pathlib import Path
     import socket
     import stat
+    import struct
     import subprocess
     import sys
     import time
@@ -54,6 +55,13 @@ def chat_remote(payload, directory=None):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
             connection.settimeout(300 if request.get("action") == "capabilities" and request.get("prepareProvider") else 15)
             connection.connect(str(location))
+            # The pathname owner check above proves the socket file is ours, not
+            # that the process behind it is. Verify the connected server's UID
+            # via SO_PEERCRED before trusting health or making a handoff
+            # decision; the deployed worker checks the caller UID the other way.
+            peer = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            if struct.unpack_from("3i", peer)[1] != os.getuid():
+                raise ValueError("Worker peer belongs to another user")
             connection.sendall(body)
             with connection.makefile("rb") as reader:
                 line = reader.readline(4000001)

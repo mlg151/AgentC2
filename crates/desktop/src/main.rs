@@ -8,7 +8,9 @@ mod session_ops;
 mod terminal;
 mod workspace_source;
 
-use chat_connect::{chat_worker_connect, chat_worker_receipt, chat_worker_resume};
+use chat_connect::{
+    chat_worker_capabilities, chat_worker_connect, chat_worker_receipt, chat_worker_resume,
+};
 use chat_snapshot::{ChatSnapshot, chat_args, chat_history, chat_rename_plan, chat_snapshot};
 use workspace_source::{WorkspaceSource, workspace_args};
 
@@ -95,6 +97,7 @@ fn with_terminal<R: tauri::Runtime>(
             chat_worker_connect,
             chat_worker_resume,
             chat_worker_receipt,
+            chat_worker_capabilities,
             attention_inbox,
             attention_acknowledge,
             local_host_resources
@@ -907,6 +910,9 @@ mod tests {
                 "workspace_export_metadata" => InvokeBody::Json(
                     json!({"key":"local/tmux:plain-terminal","edit":{"project":"New project"}}),
                 ),
+                "chat_worker_capabilities" => {
+                    InvokeBody::Json(json!({"host":{"kind":"local"},"prepareProvider":"bogus"}))
+                }
                 _ => InvokeBody::default(),
             },
             headers: Default::default(),
@@ -1039,6 +1045,13 @@ mod tests {
             .deserialize::<serde_json::Value>()
             .unwrap();
         assert_eq!(renamed, json!({"title":"Renamed café"}));
+        // The worker IPC surface is granted to the main window: an invalid
+        // provider is rejected by the command itself, proving the command runs
+        // instead of being denied by the capability (the old dead-code state).
+        assert_eq!(
+            test::get_ipc_response(&main, request("chat_worker_capabilities", local)).unwrap_err(),
+            "Unknown chat provider"
+        );
         for (managed_name, title) in [
             ("hq-000000000001", "bad\ntitle"),
             ("hq-00000000000f", "Stale managed name"),
@@ -1127,6 +1140,10 @@ mod tests {
             "chat_snapshot",
             "chat_history",
             "chat_rename_plan",
+            "chat_worker_connect",
+            "chat_worker_resume",
+            "chat_worker_receipt",
+            "chat_worker_capabilities",
             "local_host_resources",
         ] {
             assert!(test::get_ipc_response(&other, request(cmd, local)).is_err());
