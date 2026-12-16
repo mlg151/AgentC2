@@ -21,9 +21,18 @@ pub const TERMINAL_FALLBACK: &str =
 /// lifecycle events visible without pretending to render provider internals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
-    Message { role: String, text: String },
-    Tool { name: String, phase: ToolPhase, detail: String },
-    Status { text: String },
+    Message {
+        role: String,
+        text: String,
+    },
+    Tool {
+        name: String,
+        phase: ToolPhase,
+        detail: String,
+    },
+    Status {
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,9 +74,10 @@ pub fn reduce(events: &[Value]) -> Vec<Item> {
                 // it replaces the open message of the same role instead of
                 // duplicating it, exactly as the deployed timeline does.
                 match items.last_mut() {
-                    Some(Item::Message { role: open, text: open_text }) if open == &role => {
-                        *open_text = text
-                    }
+                    Some(Item::Message {
+                        role: open,
+                        text: open_text,
+                    }) if open == &role => *open_text = text,
                     _ => items.push(Item::Message { role, text }),
                 }
             }
@@ -78,9 +88,10 @@ pub fn reduce(events: &[Value]) -> Vec<Item> {
                 // match; a role change starts a new one, as the deployed
                 // timeline reducer does.
                 match items.last_mut() {
-                    Some(Item::Message { role: open, text: open_text }) if open == &role => {
-                        open_text.push_str(&delta)
-                    }
+                    Some(Item::Message {
+                        role: open,
+                        text: open_text,
+                    }) if open == &role => open_text.push_str(&delta),
                     _ => items.push(Item::Message { role, text: delta }),
                 }
             }
@@ -145,7 +156,12 @@ pub fn model_command(command_id: &str, session_id: &str, model: &str) -> Value {
 }
 
 /// A steering message for the running turn, the deployed `steer` shape.
-pub fn steer_command(command_id: &str, session_id: &str, text: &str, expected_turn_id: &str) -> Value {
+pub fn steer_command(
+    command_id: &str,
+    session_id: &str,
+    text: &str,
+    expected_turn_id: &str,
+) -> Value {
     command(
         command_id,
         "steer",
@@ -216,7 +232,12 @@ pub fn pending_requests(page: &Value) -> Vec<Value> {
         .map(|requests| {
             requests
                 .iter()
-                .filter(|request| matches!(request["type"].as_str(), Some("approval.requested") | Some("question.requested")))
+                .filter(|request| {
+                    matches!(
+                        request["type"].as_str(),
+                        Some("approval.requested") | Some("question.requested")
+                    )
+                })
                 .cloned()
                 .collect()
         })
@@ -245,7 +266,9 @@ mod tests {
         assert!(TERMINAL_FALLBACK.starts_with("Structured chat"));
         assert!(structured_chat_supported(&json!({"status": "supported"})));
         assert!(!structured_chat_supported(&json!({"status": "unverified"})));
-        assert!(!structured_chat_supported(&json!({"status": "unsupported"})));
+        assert!(!structured_chat_supported(
+            &json!({"status": "unsupported"})
+        ));
         assert!(!structured_chat_supported(&json!({})));
     }
 
@@ -255,10 +278,19 @@ mod tests {
             event("message.completed", json!({"role": "user", "text": "hi"})),
             event("message.delta", json!({"role": "assistant", "text": "Hel"})),
             event("message.delta", json!({"role": "assistant", "text": "lo"})),
-            event("message.completed", json!({"role": "assistant", "text": "Hello"})),
+            event(
+                "message.completed",
+                json!({"role": "assistant", "text": "Hello"}),
+            ),
             event("tool.started", json!({"name": "shell", "input": "echo hi"})),
-            event("tool.completed", json!({"name": "shell", "output": "hi", "isError": false})),
-            event("tool.completed", json!({"name": "rm", "output": "no", "isError": true})),
+            event(
+                "tool.completed",
+                json!({"name": "shell", "output": "hi", "isError": false}),
+            ),
+            event(
+                "tool.completed",
+                json!({"name": "rm", "output": "no", "isError": true}),
+            ),
             event("turn.completed", json!({})),
             event("usage.updated", json!({"tokens": 10})),
             event("provider.event", json!({"raw": true})),
@@ -266,34 +298,74 @@ mod tests {
         assert_eq!(
             items,
             vec![
-                Item::Message { role: "user".into(), text: "hi".into() },
-                Item::Message { role: "assistant".into(), text: "Hello".into() },
-                Item::Tool { name: "shell".into(), phase: ToolPhase::Started, detail: "echo hi".into() },
-                Item::Tool { name: "shell".into(), phase: ToolPhase::Completed, detail: "hi".into() },
-                Item::Tool { name: "rm".into(), phase: ToolPhase::Failed, detail: "no".into() },
-                Item::Status { text: "Turn completed".into() },
+                Item::Message {
+                    role: "user".into(),
+                    text: "hi".into()
+                },
+                Item::Message {
+                    role: "assistant".into(),
+                    text: "Hello".into()
+                },
+                Item::Tool {
+                    name: "shell".into(),
+                    phase: ToolPhase::Started,
+                    detail: "echo hi".into()
+                },
+                Item::Tool {
+                    name: "shell".into(),
+                    phase: ToolPhase::Completed,
+                    detail: "hi".into()
+                },
+                Item::Tool {
+                    name: "rm".into(),
+                    phase: ToolPhase::Failed,
+                    detail: "no".into()
+                },
+                Item::Status {
+                    text: "Turn completed".into()
+                },
             ]
         );
     }
 
     #[test]
     fn a_delta_without_an_open_message_starts_one() {
-        let items = reduce(&[event("message.delta", json!({"role": "assistant", "text": "streamed"}))]);
+        let items = reduce(&[event(
+            "message.delta",
+            json!({"role": "assistant", "text": "streamed"}),
+        )]);
         assert_eq!(
             items,
-            vec![Item::Message { role: "assistant".into(), text: "streamed".into() }]
+            vec![Item::Message {
+                role: "assistant".into(),
+                text: "streamed".into()
+            }]
         );
     }
 
     #[test]
     fn the_labels_match_the_deployed_transcript() {
-        let message = Item::Message { role: "assistant".into(), text: "**bold**".into() };
-        let tool = Item::Tool { name: "shell".into(), phase: ToolPhase::Completed, detail: "<b>".into() };
+        let message = Item::Message {
+            role: "assistant".into(),
+            text: "**bold**".into(),
+        };
+        let tool = Item::Tool {
+            name: "shell".into(),
+            phase: ToolPhase::Completed,
+            detail: "<b>".into(),
+        };
         assert_eq!(tool.label(), "shell — done");
         assert_eq!(message.label(), "Agent");
-        let user = Item::Message { role: "user".into(), text: "hi".into() };
+        let user = Item::Message {
+            role: "user".into(),
+            text: "hi".into(),
+        };
         assert_eq!(user.label(), "You");
-        let started = Item::Tool { name: "shell".into(), phase: ToolPhase::Started, detail: String::new() };
+        let started = Item::Tool {
+            name: "shell".into(),
+            phase: ToolPhase::Started,
+            detail: String::new(),
+        };
         assert_eq!(started.label(), "shell — running");
     }
 

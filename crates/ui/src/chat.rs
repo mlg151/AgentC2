@@ -64,13 +64,17 @@ async fn call_rpc(function: &Function, args: &[JsValue]) -> Result<Value, String
     }
     let reply = function
         .apply(&JsValue::UNDEFINED, &array)
-        .map_err(|reason| reason.as_string().unwrap_or_else(|| "The live chat call failed".into()))?;
+        .map_err(|reason| {
+            reason
+                .as_string()
+                .unwrap_or_else(|| "The live chat call failed".into())
+        })?;
     match JsFuture::from(Promise::resolve(&reply)).await {
         Ok(value) => serde_json::from_str(&value.as_string().unwrap_or_default())
             .map_err(|_| "Invalid live chat response".into()),
-        Err(reason) => {
-            Err(reason.as_string().unwrap_or_else(|| "The live chat call failed".into()))
-        }
+        Err(reason) => Err(reason
+            .as_string()
+            .unwrap_or_else(|| "The live chat call failed".into())),
     }
 }
 
@@ -277,8 +281,10 @@ fn apply_page(open: &mut Open, page: &Value) {
             .unwrap_or(open.last_sequence);
     }
     if let Some(sequence) = events.first().and_then(|event| event["sequence"].as_i64()) {
-        open.first_sequence =
-            Some(open.first_sequence.map_or(sequence, |current| current.min(sequence)));
+        open.first_sequence = Some(
+            open.first_sequence
+                .map_or(sequence, |current| current.min(sequence)),
+        );
     }
     open.retained_from = page["retainedFrom"].as_i64().unwrap_or(open.retained_from);
     open.has_earlier = open.has_earlier || page["hasMore"].as_bool().unwrap_or(false);
@@ -304,8 +310,15 @@ fn apply_page(open: &mut Open, page: &Value) {
 /// The control state of one page or `take` reply: who may write, and whether
 /// the registry still hears the worker.
 fn apply_state(open: &mut Open, state: &serde_json::Map<String, Value>) {
-    open.connection = state.get("connection").and_then(Value::as_str).unwrap_or("connected").to_owned();
-    open.can_control = state.get("canControl").and_then(Value::as_bool).unwrap_or(false);
+    open.connection = state
+        .get("connection")
+        .and_then(Value::as_str)
+        .unwrap_or("connected")
+        .to_owned();
+    open.can_control = state
+        .get("canControl")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     open.controller = state
         .get("controller")
         .and_then(|controller| controller.get("name"))
@@ -332,9 +345,9 @@ fn live_load(state: RwSignal<Live>, rpc: LiveChat) {
         state.update(|live| {
             let (Ok(caps), Ok(sessions)) = (caps, sessions) else {
                 live.phase = 3;
-                live.error = Some(failure.unwrap_or_else(|| {
-                    "Could not read the live chat sessions.".into()
-                }));
+                live.error = Some(
+                    failure.unwrap_or_else(|| "Could not read the live chat sessions.".into()),
+                );
                 return;
             };
             let supported: BTreeMap<String, bool> = caps
@@ -359,8 +372,7 @@ fn live_load(state: RwSignal<Live>, rpc: LiveChat) {
                             let id = row["id"].as_str()?.to_owned();
                             let provider = row["provider"].as_str().unwrap_or_default().to_owned();
                             let title = row["title"].as_str().unwrap_or_default();
-                            let supported_flag =
-                                supported.get(&provider).copied().unwrap_or(false);
+                            let supported_flag = supported.get(&provider).copied().unwrap_or(false);
                             Some(LiveSession {
                                 id: id.clone(),
                                 title: if title.is_empty() {
@@ -419,7 +431,14 @@ fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value)
     });
     let submit = rpc.submit.clone();
     spawn_local(async move {
-        let result = call_rpc(&submit, &[JsValue::from_str(&handle), JsValue::from_str(&command.to_string())]).await;
+        let result = call_rpc(
+            &submit,
+            &[
+                JsValue::from_str(&handle),
+                JsValue::from_str(&command.to_string()),
+            ],
+        )
+        .await;
         state.update(|live| {
             if live.generation != generation {
                 return;
@@ -430,9 +449,7 @@ fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value)
             open.busy = false;
             match result {
                 Ok(_) => open.uncertain = None,
-                Err(error) => {
-                    open.uncertain = Some(json!({"command": command, "error": error}))
-                }
+                Err(error) => open.uncertain = Some(json!({"command": command, "error": error})),
             }
         });
     });
@@ -472,7 +489,10 @@ fn live_open(state: RwSignal<Live>, rpc: LiveChat, session: LiveSession) {
     spawn_local(async move {
         let opened = call_rpc(
             &open_rpc,
-            &[JsValue::from_str(&session.id), JsValue::from_str(&session.host_id)],
+            &[
+                JsValue::from_str(&session.id),
+                JsValue::from_str(&session.host_id),
+            ],
         )
         .await;
         let handle = match opened {
@@ -524,8 +544,8 @@ fn start_drain(state: RwSignal<Live>, drain: Function, generation: u64) {
     let holder = RwSignal::new((None::<js_sys::Function>, None::<JsValue>));
     let closure = Closure::<dyn Fn()>::new(move || {
         let current = state.with_untracked(|live| live.generation);
-        let handle = state
-            .with_untracked(|live| live.open.as_ref().map(|open| open.handle.clone()));
+        let handle =
+            state.with_untracked(|live| live.open.as_ref().map(|open| open.handle.clone()));
         let stale = current != generation || handle.is_none();
         if stale {
             if let (Some(clear), Some(id)) = holder.get_untracked() {
@@ -569,9 +589,7 @@ fn start_drain(state: RwSignal<Live>, drain: Function, generation: u64) {
 
 /// Take control of the open view, republishing the control state.
 fn live_take(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
-    let handle = state.with_untracked(|live| {
-        live.open.as_ref().map(|open| open.handle.clone())
-    });
+    let handle = state.with_untracked(|live| live.open.as_ref().map(|open| open.handle.clone()));
     let Some(handle) = handle else {
         return;
     };
@@ -693,7 +711,11 @@ fn live_receipt(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
     };
     let receipt = rpc.receipt.clone();
     spawn_local(async move {
-        let result = call_rpc(&receipt, &[JsValue::from_str(&handle), JsValue::from_str(&command_id)]).await;
+        let result = call_rpc(
+            &receipt,
+            &[JsValue::from_str(&handle), JsValue::from_str(&command_id)],
+        )
+        .await;
         state.update(|live| {
             if live.generation != generation {
                 return;
@@ -720,14 +742,18 @@ fn live_receipt(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
 
 /// One free-text turn, the deployed `send` shape.
 fn live_send(state: RwSignal<Live>, rpc: LiveChat, generation: u64, text: &str) {
-    let session_id = state.with_untracked(|live| {
-        live.open.as_ref().map(|open| open.session_id.clone())
-    });
+    let session_id =
+        state.with_untracked(|live| live.open.as_ref().map(|open| open.session_id.clone()));
     let Some(session_id) = session_id else {
         return;
     };
     let command_id = format!("ui-{}", js_rand());
-    submit(state, rpc, generation, chat_live::send_command(&command_id, &session_id, text));
+    submit(
+        state,
+        rpc,
+        generation,
+        chat_live::send_command(&command_id, &session_id, text),
+    );
 }
 
 /// A small non-cryptographic unique suffix for command IDs: the journal
@@ -738,10 +764,15 @@ fn js_rand() -> u32 {
 }
 
 /// A steering message for the running turn, the deployed `steer` shape.
-fn live_steer(state: RwSignal<Live>, rpc: LiveChat, generation: u64, text: &str, expected_turn_id: &str) {
-    let session_id = state.with_untracked(|live| {
-        live.open.as_ref().map(|open| open.session_id.clone())
-    });
+fn live_steer(
+    state: RwSignal<Live>,
+    rpc: LiveChat,
+    generation: u64,
+    text: &str,
+    expected_turn_id: &str,
+) {
+    let session_id =
+        state.with_untracked(|live| live.open.as_ref().map(|open| open.session_id.clone()));
     let Some(session_id) = session_id else {
         return;
     };
@@ -756,14 +787,18 @@ fn live_steer(state: RwSignal<Live>, rpc: LiveChat, generation: u64, text: &str,
 
 /// The next-turn model change, the deployed `model` shape.
 fn live_model(state: RwSignal<Live>, rpc: LiveChat, generation: u64, model: &str) {
-    let session_id = state.with_untracked(|live| {
-        live.open.as_ref().map(|open| open.session_id.clone())
-    });
+    let session_id =
+        state.with_untracked(|live| live.open.as_ref().map(|open| open.session_id.clone()));
     let Some(session_id) = session_id else {
         return;
     };
     let command_id = format!("ui-{}", js_rand());
-    submit(state, rpc, generation, chat_live::model_command(&command_id, &session_id, model));
+    submit(
+        state,
+        rpc,
+        generation,
+        chat_live::model_command(&command_id, &session_id, model),
+    );
 }
 
 /// An approval decision or the answers to one question request, both through
@@ -775,17 +810,14 @@ fn live_respond(
     request: &Value,
     answers: Option<&[(String, Vec<String>)]>,
 ) {
-    let session_id = state.with_untracked(|live| {
-        live.open.as_ref().map(|open| open.session_id.clone())
-    });
+    let session_id =
+        state.with_untracked(|live| live.open.as_ref().map(|open| open.session_id.clone()));
     let Some(session_id) = session_id else {
         return;
     };
     let command_id = format!("ui-{}", js_rand());
     let command = match answers {
-        Some(answers) => {
-            chat_live::answers_command(&command_id, &session_id, request, answers)
-        }
+        Some(answers) => chat_live::answers_command(&command_id, &session_id, request, answers),
         None => chat_live::approval_command(&command_id, &session_id, request, "allow"),
     };
     submit(state, rpc, generation, command);
@@ -793,9 +825,8 @@ fn live_respond(
 
 /// An approval denial, the deployed `respond` shape with `decision`.
 fn live_deny(state: RwSignal<Live>, rpc: LiveChat, generation: u64, request: &Value) {
-    let session_id = state.with_untracked(|live| {
-        live.open.as_ref().map(|open| open.session_id.clone())
-    });
+    let session_id =
+        state.with_untracked(|live| live.open.as_ref().map(|open| open.session_id.clone()));
     let Some(session_id) = session_id else {
         return;
     };
@@ -810,9 +841,7 @@ fn live_deny(state: RwSignal<Live>, rpc: LiveChat, generation: u64, request: &Va
 
 /// Remove the managed transcript, owner-only, after the deployed confirmation.
 fn live_prune(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
-    let handle = state.with_untracked(|live| {
-        live.open.as_ref().map(|open| open.handle.clone())
-    });
+    let handle = state.with_untracked(|live| live.open.as_ref().map(|open| open.handle.clone()));
     let Some(handle) = handle else {
         return;
     };
@@ -839,9 +868,6 @@ fn live_prune(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
         }
     });
 }
-
-
-
 
 /// The open live view: controls, transcript, pending requests, and composer.
 /// Everything reactive reads through signals so a push repaints the panel the
@@ -898,7 +924,7 @@ fn live_transcript(
                         <div class="chat-markdown" inner_html=html />
                     </li>
                 }
-                    .into_any()
+                .into_any()
             }
             item => {
                 let label = item.label();
@@ -912,7 +938,7 @@ fn live_transcript(
                         <pre tabindex="0">{detail}</pre>
                     </li>
                 }
-                    .into_any()
+                .into_any()
             }
         })
         .collect_view();
@@ -924,8 +950,14 @@ fn live_transcript(
         let request_id = request_id.to_owned();
         match request["type"].as_str() {
             Some("approval.requested") => {
-                let action = request["data"]["action"].as_str().unwrap_or_default().to_owned();
-                let detail = request["data"]["detail"].as_str().unwrap_or_default().to_owned();
+                let action = request["data"]["action"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let detail = request["data"]["detail"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
                 let (deny, allow) = (request.clone(), request.clone());
                 let rpc_deny = rpc.clone();
                 let rpc_allow = rpc.clone();
@@ -972,39 +1004,42 @@ fn live_transcript(
                         let option_label = option.clone();
                         let input_ref = NodeRef::<html::Input>::new();
                         let (request_id, multiple) = (request_id.clone(), multiple);
-                        option_inputs.push(view! {
-                            <label>
-                                <input
-                                    type=if multiple { "checkbox" } else { "radio" }
-                                    node_ref=input_ref
-                                    on:change=move |_| {
-                                        let checked = input_ref
-                                            .get_untracked()
-                                            .map(|input| input.checked())
-                                            .unwrap_or(false);
-                                        drafts.update(|all| {
-                                            let entry =
-                                                all.entry(request_id.clone()).or_default();
-                                            while entry.len() <= qi {
-                                                entry.push(QuestionDraft::default());
-                                            }
-                                            let draft = &mut entry[qi];
-                                            if checked {
-                                                if !multiple {
-                                                    draft.selected.clear();
+                        option_inputs.push(
+                            view! {
+                                <label>
+                                    <input
+                                        type=if multiple { "checkbox" } else { "radio" }
+                                        node_ref=input_ref
+                                        on:change=move |_| {
+                                            let checked = input_ref
+                                                .get_untracked()
+                                                .map(|input| input.checked())
+                                                .unwrap_or(false);
+                                            drafts.update(|all| {
+                                                let entry =
+                                                    all.entry(request_id.clone()).or_default();
+                                                while entry.len() <= qi {
+                                                    entry.push(QuestionDraft::default());
                                                 }
-                                                if !draft.selected.contains(&option) {
-                                                    draft.selected.push(option.clone());
+                                                let draft = &mut entry[qi];
+                                                if checked {
+                                                    if !multiple {
+                                                        draft.selected.clear();
+                                                    }
+                                                    if !draft.selected.contains(&option) {
+                                                        draft.selected.push(option.clone());
+                                                    }
+                                                } else {
+                                                    draft.selected.retain(|value| value != &option);
                                                 }
-                                            } else {
-                                                draft.selected.retain(|value| value != &option);
-                                            }
-                                        });
-                                    }
-                                />
-                                {option_label}
-                            </label>
-                        }.into_any());
+                                            });
+                                        }
+                                    />
+                                    {option_label}
+                                </label>
+                            }
+                            .into_any(),
+                        );
                     }
                     let written_ref = NodeRef::<html::Input>::new();
                     let request_id_written = request_id.clone();
