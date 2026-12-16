@@ -1230,3 +1230,270 @@ fn invalid_inputs_are_rejected_before_any_mutation() {
     assert!(!empty.join("worker.sock").exists());
     assert!(!empty.join("journal.sqlite3").exists());
 }
+
+#[test]
+fn interrupted_handoff_after_retirement_reconnects_to_the_same_journal() {
+    let rt = runtime();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("worker");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    // `worker::submit` requires the owned private bootstrap lock, and this test
+    // submits before any `ensure` call creates it — so seed it first, exactly
+    // like the restart-reconnect regression.
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(root.join("bootstrap.lock"))
+        .unwrap();
+    lock.set_permissions(fs::Permissions::from_mode(0o600))
+        .unwrap();
+    let fixture = serve_frozen(&root);
+    let baseline = health_of(&root, &rt);
+
+    // Settle work onto the journal, then stop the session so the worker owns
+    // nothing and a replacement is actually attempted — the same settle and
+    // stop sequence the idle-handoff regression uses.
+    let created = create_session(&root, &rt, temp.path(), [13; 16]);
+    let session = created["sessionId"].as_str().unwrap().to_string();
+    let provider_pid = created["result"]["pid"].as_u64().unwrap() as u32;
+    let uncertain = send_command(&session, "uncertain", [14; 16]);
+    rt.block_on(worker::submit(&root, &uncertain)).unwrap();
+    let uncertain_receipt = wait_receipt(&root, &rt, uncertain["commandId"].as_str().unwrap());
+    assert_eq!(uncertain_receipt["state"], "unknown", "{uncertain_receipt}");
+    let stopped = rt
+        .block_on(worker::submit(&root, &stop_command(&session, [15; 16])))
+        .unwrap();
+    let stopped_receipt = wait_receipt(&root, &rt, stopped["commandId"].as_str().unwrap());
+    assert_eq!(stopped_receipt["state"], "completed", "{stopped_receipt}");
+    poll(|| {
+        let page = rt
+            .block_on(worker::request(
+                &root,
+                worker::Read::History {
+                    session_id: &session,
+                    after: 0,
+                    limit: 1,
+                },
+            ))
+            .unwrap();
+        (page["session"]["state"] == "stopped").then_some(())
+    });
+    assert_eq!(health_of(&root, &rt)["canRetire"], Value::Bool(true));
+    let dispatched = fs::read_to_string(root.join("dispatched.txt")).unwrap();
+
+    // The journal's identity before the handoff. A replacement reuses the
+    // journal file; it never recreates it, so the inode survives any handoff.
+    let journal = root.join("journal.sqlite3");
+    let journal_inode = fs::symlink_metadata(&journal).unwrap().ino();
+
+    // Offer a replacement whose bundle write is interrupted mid-flight: the
+    // code directory already holds a non-empty `chat_claude_history.py`
+    // directory, so the deployed atomic write of that bundle file fails at the
+    // rename — after the running worker has been retired and after the first
+    // six bundle files have been written.
+    let frozen = frozen_bundle();
+    let upgraded = upgraded_bundle(&frozen);
+    let upgraded_digest = digest_of(&upgraded);
+    let blocked = root.join(&upgraded_digest).join("chat_claude_history.py");
+    fs::create_dir_all(&blocked).unwrap();
+    fs::write(blocked.join("blocker"), "").unwrap();
+
+    let _interrupted = chat_lifecycle::ensure_with_retire_hook(
+        &root,
+        &upgraded,
+        &upgraded_digest,
+        true,
+        None,
+        None,
+    )
+    .unwrap_err();
+    // The retirement happened and the bundle write failed: the worker is gone,
+    // its socket is gone, and the journal was never touched.
+    assert!(!root.join("worker.sock").exists(), "the worker was retired");
+    assert_eq!(fs::symlink_metadata(&journal).unwrap().ino(), journal_inode);
+
+    // Clear the obstruction and reconnect: the replacement completes onto the
+    // same journal — the new boot reads the same session and the same uncertain
+    // receipt, and never dispatches anything twice.
+    fs::remove_dir_all(&blocked).unwrap();
+    let detached = Detached::new();
+    let handed = chat_lifecycle::ensure(&root, &upgraded, &upgraded_digest, true).unwrap();
+    *detached.pid() = Some(handed.health.pid);
+    assert_ne!(handed.health.boot_id, baseline["bootId"].as_str().unwrap());
+    assert_eq!(handed.health.source_digest, upgraded_digest);
+    assert_eq!(fs::symlink_metadata(&journal).unwrap().ino(), journal_inode);
+
+    let history = rt
+        .block_on(worker::request(
+            &root,
+            worker::Read::History {
+                session_id: &session,
+                after: 0,
+                limit: 500,
+            },
+        ))
+        .unwrap();
+    assert_eq!(history["session"]["id"], session);
+    assert!(!history["events"].as_array().unwrap().is_empty());
+    let receipt = wait_receipt(&root, &rt, uncertain["commandId"].as_str().unwrap());
+    assert_eq!(receipt["state"], "unknown", "{receipt}");
+    assert_eq!(
+        fs::read_to_string(root.join("dispatched.txt")).unwrap(),
+        dispatched,
+        "the interrupted handoff never redispatched a command"
+    );
+    kill_provider(provider_pid);
+    drop(fixture);
+}
+
+#[test]
+fn desktop_transport_lost_reply_recovers_by_receipt_without_resubmitting() {
+    let rt = runtime();
+    let temp = tempfile::tempdir().unwrap();
+    let (home, root) = deployed_root(&temp);
+    fs::create_dir_all(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    // `worker::submit` requires the owned private bootstrap lock and the
+    // desktop-transport helper opens the same one, so seed it once before the
+    // fixture worker or the helper runs.
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(root.join("bootstrap.lock"))
+        .unwrap();
+    lock.set_permissions(fs::Permissions::from_mode(0o600))
+        .unwrap();
+
+    // The deployed fixture worker at the exact path the desktop transport
+    // resolves through HOME. Its disposable adapter dispatches without a
+    // provider CLI, so a command can be durably accepted and dispatched here.
+    let fixture = serve_frozen(&root);
+    let frozen = frozen_bundle();
+    let digest = digest_of(&frozen);
+    assert_eq!(digest, worker_bundle::FROZEN_DIGEST);
+
+    // A session and an uncertain command land in the journal, then the client's
+    // reply is lost: the worker durably accepted and dispatched, but this client
+    // never saw the receipt and must not guess or resend.
+    let created = create_session(&root, &rt, temp.path(), [16; 16]);
+    let session = created["sessionId"].as_str().unwrap().to_string();
+    let provider_pid = created["result"]["pid"].as_u64().unwrap() as u32;
+    let uncertain = send_command(&session, "uncertain", [17; 16]);
+    let command_id = uncertain["commandId"].as_str().unwrap().to_string();
+    rt.block_on(drop_reply(&root, &uncertain));
+    poll(|| {
+        fs::read_to_string(root.join("dispatched.txt"))
+            .ok()
+            .filter(|text| text.lines().any(|line| line == command_id))
+            .map(|_| ())
+    });
+
+    // The desktop's real recovery path: a receipt lookup through the same
+    // transport the app uses — the HOME-resolved deployed helper. It returns the
+    // original, still-unknown receipt; the lost reply never causes a resubmit.
+    let receipt = deployed_chat(
+        &home,
+        &json!({"protocolVersion": 1, "action": "receipt", "commandId": command_id}),
+        &digest,
+        None,
+        true,
+    );
+    assert_eq!(receipt["state"], "unknown", "{receipt}");
+    assert_eq!(
+        fs::read_to_string(root.join("dispatched.txt"))
+            .unwrap()
+            .lines()
+            .filter(|line| *line == command_id)
+            .count(),
+        1,
+        "the uncertain command was dispatched exactly once"
+    );
+    kill_provider(provider_pid);
+    drop(fixture);
+}
+
+/// Run one chat request through the deployed helper over SSH — the transport
+/// the desktop's SSH host route builds (`chat_connect::chat_request` for an
+/// SSH target). The helper and worker run on the remote host.
+fn ssh_chat(
+    target: &str,
+    port: u16,
+    request: &Value,
+    digest: &str,
+    files: Option<&BTreeMap<String, String>>,
+    timeout: Duration,
+) -> Value {
+    let payload = chat_remote::chat_payload(request, digest, files, true).unwrap();
+    let invocation = chat_remote::ssh_invocation(target, port, &payload, &helper_source()).unwrap();
+    chat_remote::run(&invocation, timeout, "Remote chat helper failed", |_| {}).unwrap()
+}
+
+/// The disposable SSH leg: the deployed helper over SSH to an isolated host,
+/// exactly like the desktop's SSH host route. It is skipped unless
+/// `AGENTC2_CHAT_SSH_TARGET` names a host; CI sets it to the `agentc2-ci` alias
+/// that `.github/scripts/setup-linux-ssh.sh` provisions on the disposable
+/// runner, so it runs there and cannot run in a local sandbox without SSH.
+#[test]
+fn ssh_helper_establishes_and_recovers_a_worker() {
+    let Ok(target) = std::env::var("AGENTC2_CHAT_SSH_TARGET") else {
+        eprintln!(
+            "skipping the SSH chat leg: set AGENTC2_CHAT_SSH_TARGET to a disposable host (CI uses the agentc2-ci alias)"
+        );
+        return;
+    };
+    let port: u16 = std::env::var("AGENTC2_CHAT_SSH_PORT")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(22);
+    let frozen = frozen_bundle();
+    let digest = digest_of(&frozen);
+
+    // Establish through the SSH transport with the bundle offered.
+    let established = ssh_chat(
+        &target,
+        port,
+        &json!({"protocolVersion": 1, "action": "health"}),
+        &digest,
+        Some(&frozen),
+        Duration::from_secs(120),
+    );
+    let pid = established["pid"].as_u64().unwrap() as u32;
+    assert!(pid > 0);
+
+    // Recovery is the same SSH invocation again: the healthy worker and its
+    // journal are reused, never replaced.
+    for _ in 0..3 {
+        let recovered = ssh_chat(
+            &target,
+            port,
+            &json!({"protocolVersion": 1, "action": "health"}),
+            &digest,
+            None,
+            Duration::from_secs(60),
+        );
+        assert_eq!(recovered["bootId"], established["bootId"]);
+        assert_eq!(recovered["pid"], established["pid"]);
+    }
+    let list = ssh_chat(
+        &target,
+        port,
+        &json!({"protocolVersion": 1, "action": "list"}),
+        &digest,
+        None,
+        Duration::from_secs(60),
+    );
+    assert_eq!(list, Value::Array(vec![]));
+
+    // Leave the disposable host as we found it.
+    let _ = Command::new("ssh")
+        .args([
+            "-o".to_string(),
+            "BatchMode=yes".to_string(),
+            "-p".to_string(),
+            port.to_string(),
+            target.clone(),
+            format!("kill {pid}"),
+        ])
+        .status();
+}
