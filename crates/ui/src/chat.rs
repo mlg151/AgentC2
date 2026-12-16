@@ -280,6 +280,26 @@ fn apply_page(open: &mut Open, page: &Value) {
             .max()
             .unwrap_or(open.last_sequence);
     }
+    // The journal is the source of truth for unsettled commands: a page
+    // resolves uncertainty only with a settled receipt, never by arrival.
+    if let Some(uncertain) = open.uncertain.as_ref()
+        && let Some(command_id) = uncertain["command"]["commandId"].as_str()
+    {
+        let settled = page["pendingCommands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|receipt| {
+                receipt["commandId"].as_str() == Some(command_id)
+                    && matches!(
+                        receipt["state"].as_str(),
+                        Some("completed") | Some("failed")
+                    )
+            });
+        if settled {
+            open.uncertain = None;
+        }
+    }
     if let Some(sequence) = events.first().and_then(|event| event["sequence"].as_i64()) {
         open.first_sequence = Some(
             open.first_sequence
@@ -406,7 +426,6 @@ fn apply_reply(state: RwSignal<Live>, generation: u64, page: Value) {
         };
         open.busy = false;
         open.error = None;
-        open.uncertain = None;
         apply_page(open, &page);
     });
 }
@@ -448,7 +467,15 @@ fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value)
             };
             open.busy = false;
             match result {
-                Ok(_) => open.uncertain = None,
+                Ok(receipt) => {
+                    open.uncertain = match receipt["state"].as_str() {
+                        // Only a settled receipt resolves the action; accepted and
+                        // dispatching still owe an outcome, so the panel keeps the
+                        // command visibly pending instead of inventing a resend.
+                        Some("completed") | Some("failed") => None,
+                        _ => Some(json!({"command": command, "error": Value::Null})),
+                    }
+                }
                 Err(error) => open.uncertain = Some(json!({"command": command, "error": error})),
             }
         });
@@ -724,9 +751,15 @@ fn live_receipt(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
                 return;
             };
             match result {
-                // A settled receipt clears the uncertainty; an unknown one
-                // stays visible and is never retried automatically.
-                Ok(receipt) if receipt["state"].as_str() != Some("unknown") => {
+                // Only a settled receipt clears the uncertainty; accepted and
+                // dispatching still owe an outcome, and an unknown one stays
+                // visible. None of them is ever retried automatically.
+                Ok(receipt)
+                    if matches!(
+                        receipt["state"].as_str(),
+                        Some("completed") | Some("failed")
+                    ) =>
+                {
                     open.uncertain = None
                 }
                 _ => {
@@ -747,20 +780,13 @@ fn live_send(state: RwSignal<Live>, rpc: LiveChat, generation: u64, text: &str) 
     let Some(session_id) = session_id else {
         return;
     };
-    let command_id = format!("ui-{}", js_rand());
+    let command_id = chat_live::new_command_id();
     submit(
         state,
         rpc,
         generation,
         chat_live::send_command(&command_id, &session_id, text),
     );
-}
-
-/// A small non-cryptographic unique suffix for command IDs: the journal
-/// deduplicates by ID, and collisions only ever merge two drafts.
-fn js_rand() -> u32 {
-    // Time-derived, which is unique enough for one client's drafts.
-    js_sys::Date::now() as u64 as u32 ^ (js_sys::Math::random() * 1_000_000.0) as u32
 }
 
 /// A steering message for the running turn, the deployed `steer` shape.
@@ -776,7 +802,7 @@ fn live_steer(
     let Some(session_id) = session_id else {
         return;
     };
-    let command_id = format!("ui-{}", js_rand());
+    let command_id = chat_live::new_command_id();
     submit(
         state,
         rpc,
@@ -792,7 +818,7 @@ fn live_model(state: RwSignal<Live>, rpc: LiveChat, generation: u64, model: &str
     let Some(session_id) = session_id else {
         return;
     };
-    let command_id = format!("ui-{}", js_rand());
+    let command_id = chat_live::new_command_id();
     submit(
         state,
         rpc,
@@ -815,7 +841,7 @@ fn live_respond(
     let Some(session_id) = session_id else {
         return;
     };
-    let command_id = format!("ui-{}", js_rand());
+    let command_id = chat_live::new_command_id();
     let command = match answers {
         Some(answers) => chat_live::answers_command(&command_id, &session_id, request, answers),
         None => chat_live::approval_command(&command_id, &session_id, request, "allow"),
@@ -830,7 +856,7 @@ fn live_deny(state: RwSignal<Live>, rpc: LiveChat, generation: u64, request: &Va
     let Some(session_id) = session_id else {
         return;
     };
-    let command_id = format!("ui-{}", js_rand());
+    let command_id = chat_live::new_command_id();
     submit(
         state,
         rpc,
@@ -1185,7 +1211,7 @@ fn live_transcript(
                     live_take(state, rpc_take.clone(), generation);
                 }>"Take control"</button>
                 <button type="button" disabled=!interruptable on:click=move |_| {
-                    let command_id = format!("ui-{}", js_rand());
+                    let command_id = chat_live::new_command_id();
                     submit(state, rpc_interrupt.clone(), generation,
                         chat_live::interrupt_command(&command_id, &sid_interrupt));
                 }>"Interrupt"</button>
@@ -1193,7 +1219,7 @@ fn live_transcript(
                     if !confirm(&format!("Stop “{title_stop}”? This ends its managed remote process.")) {
                         return;
                     }
-                    let command_id = format!("ui-{}", js_rand());
+                    let command_id = chat_live::new_command_id();
                     submit(state, rpc_stop.clone(), generation,
                         chat_live::stop_command(&command_id, &sid_stop));
                 }>"Stop"</button>

@@ -4,6 +4,8 @@
 //! test suite includes this file directly, the way `tests/commands.rs` does.
 
 use serde_json::{Value, json};
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::{JsCast, JsValue};
 
 /// Structured chat is offered only when the worker reports the provider as
 /// supported; every other verdict falls back to the terminal flow, exactly as
@@ -132,6 +134,46 @@ pub fn reduce(events: &[Value]) -> Vec<Item> {
         }
     }
     items
+}
+
+/// A fresh v4 command ID. The gateway validates the UUID shape before
+/// dispatch, so every action carries a protocol-shaped ID from birth.
+pub fn new_command_id() -> String {
+    let mut bytes = [0u8; 16];
+    #[cfg(target_arch = "wasm32")]
+    {
+        let array = js_sys::Uint8Array::new_with_length(16);
+        let key = |name: &str| JsValue::from_str(name);
+        let crypto = js_sys::Reflect::get(&js_sys::global(), &key("crypto"))
+            .ok()
+            .and_then(|value| value.dyn_into::<js_sys::Object>().ok());
+        let get_random = crypto.and_then(|crypto| {
+            js_sys::Reflect::get(&crypto, &key("getRandomValues"))
+                .ok()
+                .and_then(|value| value.dyn_into::<js_sys::Function>().ok())
+        });
+        if let Some(get_random) = get_random
+            && get_random.call1(&JsValue::UNDEFINED, &array).is_ok()
+        {
+            array.copy_to(&mut bytes);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Ok(mut source) = std::fs::File::open("/dev/urandom")
+            && std::io::Read::read_exact(&mut source, &mut bytes).is_ok()
+        {}
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let mut text = String::with_capacity(36);
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            text.push('-');
+        }
+        text.push_str(&format!("{byte:02x}"));
+    }
+    text
 }
 
 fn command(command_id: &str, operation: &str, session_id: &str, payload: Value) -> Value {
