@@ -213,7 +213,10 @@ impl Chats {
     }
 
     fn arc(&self) -> Arc<Chats> {
-        self.me.get().expect("Chats constructed through new").clone()
+        self.me
+            .get()
+            .expect("Chats constructed through new")
+            .clone()
     }
 
     /// Attach a connected client and hand back its push channel. The deployed
@@ -453,8 +456,9 @@ impl Chats {
                 .sessions
                 .get(&handle.key)
                 .ok_or_else(|| refused("Chat view is disconnected"))?;
-            let initial =
-                after.unwrap_or_else(|| std::cmp::max(record.retained_from - 1, record.latest_cursor - 200));
+            let initial = after.unwrap_or_else(|| {
+                std::cmp::max(record.retained_from - 1, record.latest_cursor - 200)
+            });
             (
                 handle.key.clone(),
                 record.host_id.clone(),
@@ -462,7 +466,9 @@ impl Chats {
                 initial,
             )
         };
-        let page = self.read(&host_id, &session_id, initial, DEFAULT_PAGE).await?;
+        let page = self
+            .read(&host_id, &session_id, initial, DEFAULT_PAGE)
+            .await?;
         let value = {
             let mut state = self.state.lock().await;
             // The deployed `ready` rechecks the handle after the read.
@@ -689,8 +695,9 @@ impl Chats {
         {
             let mut state = self.state.lock().await;
             if let Some(record) = state.sessions.get_mut(&key) {
-                record.retained_from =
-                    page["retainedFrom"].as_i64().unwrap_or(record.retained_from);
+                record.retained_from = page["retainedFrom"]
+                    .as_i64()
+                    .unwrap_or(record.retained_from);
             }
         }
         self.poll(&key).await;
@@ -801,11 +808,7 @@ impl Chats {
             if cursors.is_empty() {
                 return;
             }
-            (
-                record.host_id.clone(),
-                record.session_id.clone(),
-                cursors,
-            )
+            (record.host_id.clone(), record.session_id.clone(), cursors)
         };
         let after = cursors.iter().map(|(_, cursor)| *cursor).min().unwrap_or(0);
         match self.read(&host_id, &session_id, after, DEFAULT_PAGE).await {
@@ -822,10 +825,12 @@ impl Chats {
                     let restored = record.connection != Connection::Connected;
                     record.connection = Connection::Connected;
                     record.session = page["session"].clone();
-                    record.latest_cursor =
-                        page["latestCursor"].as_i64().unwrap_or(record.latest_cursor);
-                    record.retained_from =
-                        page["retainedFrom"].as_i64().unwrap_or(record.retained_from);
+                    record.latest_cursor = page["latestCursor"]
+                        .as_i64()
+                        .unwrap_or(record.latest_cursor);
+                    record.retained_from = page["retainedFrom"]
+                        .as_i64()
+                        .unwrap_or(record.retained_from);
                     record.poll_more = page["hasMore"].as_bool().unwrap_or(false);
                     restored
                 };
@@ -910,9 +915,9 @@ impl Chats {
             .iter()
             .filter_map(|id| {
                 let handle = state.handles.get(id)?;
-                handle.ready.then(|| {
-                    (id.clone(), handle.client.clone(), handle.cursor)
-                })
+                handle
+                    .ready
+                    .then(|| (id.clone(), handle.client.clone(), handle.cursor))
             })
             .collect()
     }
@@ -970,7 +975,10 @@ fn validate_page(page: &Value, identifier: &str, after: i64, limit: u16) -> io::
     if session.get("id").and_then(Value::as_str) != Some(identifier) {
         return Err(invalid());
     }
-    let events = page.get("events").and_then(Value::as_array).ok_or_else(invalid)?;
+    let events = page
+        .get("events")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?;
     if events.len() as u16 > limit {
         return Err(invalid());
     }
@@ -1035,13 +1043,7 @@ const EVENT_TYPES: [&str; 12] = [
 ];
 
 const SESSION_STATES: [&str; 7] = [
-    "starting",
-    "idle",
-    "running",
-    "waiting",
-    "stopped",
-    "failed",
-    "unknown",
+    "starting", "idle", "running", "waiting", "stopped", "failed", "unknown",
 ];
 
 /// One v1 event envelope plus its per-type data shape, the Rust port of
@@ -1077,10 +1079,16 @@ fn validate_event(event: &Value, identifier: &str) -> io::Result<()> {
     if event["sessionId"].as_str() != Some(identifier) {
         return Err(invalid());
     }
-    if event["sequence"].as_i64().is_none_or(|sequence| sequence < 1) {
+    if event["sequence"]
+        .as_i64()
+        .is_none_or(|sequence| sequence < 1)
+    {
         return Err(invalid());
     }
-    if event["timestamp"].as_str().is_none_or(|timestamp| timestamp.is_empty()) {
+    if event["timestamp"]
+        .as_str()
+        .is_none_or(|timestamp| timestamp.is_empty())
+    {
         return Err(invalid());
     }
     if !crate::chat_protocol::PROVIDERS.contains(&event["provider"].as_str().unwrap_or_default()) {
@@ -1141,12 +1149,17 @@ fn validate_event(event: &Value, identifier: &str) -> io::Result<()> {
                         && questions.iter().all(|question| {
                             question.as_object().is_some_and(|object| {
                                 object.keys().all(|key| {
-                                    matches!(key.as_str(), "id" | "question" | "options" | "multiple")
+                                    matches!(
+                                        key.as_str(),
+                                        "id" | "question" | "options" | "multiple"
+                                    )
                                 }) && text(&question["id"], 200, false)
                                     && text(&question["question"], 10_000, false)
                                     && question["options"].as_array().is_some_and(|options| {
                                         options.len() <= 100
-                                            && options.iter().all(|option| text(option, 10_000, false))
+                                            && options
+                                                .iter()
+                                                .all(|option| text(option, 10_000, false))
                                     })
                                     && question["multiple"].is_boolean()
                             })
@@ -1158,7 +1171,10 @@ fn validate_event(event: &Value, identifier: &str) -> io::Result<()> {
                 && text(&data["requestId"], 200, false)
                 && matches!(data["state"].as_str(), Some("resolved" | "expired"))
                 && (data["decision"].is_null()
-                    || matches!(data["decision"].as_str(), Some("allow" | "deny" | "answered")))
+                    || matches!(
+                        data["decision"].as_str(),
+                        Some("allow" | "deny" | "answered")
+                    ))
         }
         "usage.updated" => {
             fields(
@@ -1182,7 +1198,9 @@ fn validate_event(event: &Value, identifier: &str) -> io::Result<()> {
             .iter()
             .all(|key| {
                 data[key].is_null()
-                    || data[key].as_f64().is_some_and(|value| value.is_finite() && value >= 0.0)
+                    || data[key]
+                        .as_f64()
+                        .is_some_and(|value| value.is_finite() && value >= 0.0)
             })
         }
         "turn.completed" => {

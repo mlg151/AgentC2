@@ -538,21 +538,15 @@ async fn refuses_a_twenty_first_paired_device_like_the_deployed_gateway() {
         cookie: String::new(),
         task: tokio::spawn(serve(
             listener,
-
             access,
-
             bootstrap(),
-
-            None,
-
             None,
             None,
-
+            None,
             CompanionAssets::default(),
-
             None,
-
-            Some(invite))),
+            Some(invite),
+        )),
     };
     let response = pair(&fixture, ORIGIN, "/api/v1/pair", &token).await;
     assert!(response.starts_with("HTTP/1.1 409"), "{response}");
@@ -580,21 +574,15 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(serve(
             listener,
-
             access,
-
             bootstrap(),
-
-            None,
-
             None,
             None,
-
+            None,
             CompanionAssets::default(),
-
             Some(log),
-
-            invite));
+            invite,
+        ));
         Fixture { addr, cookie, task }
     };
     let issue = || {
@@ -677,20 +665,13 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
     assert_eq!(
         serve(
             listener,
-
             wrong_origin,
-
             bootstrap(),
-
-            None,
-
             None,
             None,
-
+            None,
             CompanionAssets::default(),
-
             Some(RevocationLog::open(directory.path()).unwrap()),
-
             None
         )
         .await
@@ -705,20 +686,13 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
     assert_eq!(
         serve(
             listener,
-
             same_origin,
-
             bootstrap(),
-
-            None,
-
             None,
             None,
-
+            None,
             CompanionAssets::default(),
-
             Some(RevocationLog::open(directory.path()).unwrap()),
-
             None
         )
         .await
@@ -775,21 +749,15 @@ async fn persisted_logout_survives_restart_with_the_original_pairing_snapshot() 
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(serve(
             listener,
-
             access,
-
             bootstrap(),
-
-            None,
-
             None,
             None,
-
+            None,
             CompanionAssets::default(),
-
             Some(log),
-
-            None));
+            None,
+        ));
         Fixture { addr, cookie, task }
     };
     let mut first = launch().await;
@@ -948,21 +916,15 @@ async fn bounds_the_authenticated_connection_count_and_disallows_wildcard_bind()
     assert_eq!(
         serve(
             listener,
-
             access,
-
             bootstrap(),
-
-            None,
-
             None,
             None,
-
+            None,
             CompanionAssets::default(),
-
             None,
-
-            None)
+            None
+        )
         .await
         .unwrap_err()
         .kind(),
@@ -1032,25 +994,19 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
     let addr = listener.local_addr().unwrap();
     let task = tokio::spawn(serve(
         listener,
-
         access,
-
         Bootstrap {
             settings: json!({"hosts": []}),
             metadata: json!({}),
             attention: json!([]),
         },
-
         Some(std::sync::Arc::clone(&store)),
-
         None,
-            None,
-
+        None,
         CompanionAssets::default(),
-
         None,
-
-        None));
+        None,
+    ));
 
     // The phone sees the seeded metadata live, not the empty startup copy.
     let mut request = format!("ws://{addr}/api/v1/socket")

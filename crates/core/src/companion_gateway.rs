@@ -7,7 +7,7 @@ mod observer;
 mod pairing;
 mod revocations;
 pub use assets::CompanionAssets;
-pub use chat::{CHAT_EVENTS, HANDLED as CHAT_HANDLED, ChatBackend, Chats, POLL_INTERVAL, Push};
+pub use chat::{CHAT_EVENTS, ChatBackend, Chats, HANDLED as CHAT_HANDLED, POLL_INTERVAL, Push};
 use observer::View;
 pub use observer::{ObservedTerminal, RenameSession, StopSession};
 use pairing::Pairing;
@@ -421,7 +421,9 @@ async fn connection(
     let client_id = format!("web:{}", Uuid::new_v4());
     let (chat_tx, chat_rx) = tokio::sync::mpsc::unbounded_channel();
     if let Some(chats) = &chats {
-        chats.register_client(&client_id, &client_name, chat_tx).await;
+        chats
+            .register_client(&client_id, &client_name, chat_tx)
+            .await;
     }
     connection_session(
         socket,
@@ -965,17 +967,16 @@ async fn handle_chat_request(
             }
             "chat:history" => {
                 let handle = handle()?;
-                let after = if args.get(1).is_some() {
-                    number(1)?
-                } else {
-                    0
-                };
+                let after = if args.get(1).is_some() { number(1)? } else { 0 };
                 let limit = if args.get(2).is_some() {
                     u16::try_from(number(2)?).unwrap_or(u16::MAX)
                 } else {
                     200
                 };
-                chats.history(client_id, &handle, after, limit).await.map(Some)
+                chats
+                    .history(client_id, &handle, after, limit)
+                    .await
+                    .map(Some)
             }
             "chat:take" => {
                 let handle = handle()?;
@@ -999,7 +1000,10 @@ async fn handle_chat_request(
                         "Invalid chat command ID",
                     ));
                 };
-                chats.receipt(client_id, &handle, command_id).await.map(Some)
+                chats
+                    .receipt(client_id, &handle, command_id)
+                    .await
+                    .map(Some)
             }
             "chat:prune" => {
                 let handle = handle()?;
@@ -1018,7 +1022,14 @@ async fn handle_chat_request(
     .await;
     match result {
         Ok(Some(value)) => {
-            send_json(socket, Message::Reply { id: &request.id, result: Some(value) }).await
+            send_json(
+                socket,
+                Message::Reply {
+                    id: &request.id,
+                    result: Some(value),
+                },
+            )
+            .await
         }
         Ok(None) => {
             send_json(
