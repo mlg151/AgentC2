@@ -379,7 +379,7 @@ pub fn mount_situation_room(
             help_open: RwSignal::new(false),
             mode: RwSignal::new(commands::CommandMode::idle()),
             mode_generation: RwSignal::new(0),
-            status: status.clone(),
+            status,
             fullscreen: RwSignal::new(false),
             panels_open: RwSignal::new(false),
             creating: RwSignal::new(false),

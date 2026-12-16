@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use js_sys::{Function, Promise, Reflect};
 use leptos::prelude::*;
 use leptos::{ev::KeyboardEvent, html};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
@@ -174,9 +174,11 @@ fn managed_sorted(units: &[RosterUnit]) -> Vec<RosterUnit> {
         .filter(|unit| unit.is_managed())
         .cloned()
         .collect();
-    overwatch::grid_order(&mut ordered, |unit| unit.callsign.as_deref(), |unit| unit
-        .key
-        .as_str());
+    overwatch::grid_order(
+        &mut ordered,
+        |unit| unit.callsign.as_deref(),
+        |unit| unit.key.as_str(),
+    );
     ordered
 }
 
@@ -188,6 +190,10 @@ fn grid_size(grid: usize) -> usize {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the room is built from explicit signals at the mount boundary"
+)]
 pub(super) fn situation_room(
     workspace: RwSignal<Workspace>,
     inventory: RwSignal<Inventory>,
@@ -326,8 +332,11 @@ pub(super) fn situation_room(
             dirty.set(false);
             return;
         }
-        let payload =
-            layout_payload(&workspace, &situation.get_untracked(), &tabs.get_untracked());
+        let payload = layout_payload(
+            &workspace,
+            &situation.get_untracked(),
+            &tabs.get_untracked(),
+        );
         let Ok(promise) = save_layout.call1(
             &JsValue::UNDEFINED,
             &JsValue::from_str(&payload.to_string()),
@@ -343,7 +352,9 @@ pub(super) fn situation_room(
                     status.set("Room state saved to the workspace file.".to_owned());
                 }
                 Err(_) => {
-                    status.set("Could not save the room state. The workspace is unchanged.".to_owned());
+                    status.set(
+                        "Could not save the room state. The workspace is unchanged.".to_owned(),
+                    );
                     dirty.set(false);
                 }
             }
@@ -353,12 +364,6 @@ pub(super) fn situation_room(
     // Open a unit in a pane, exactly as the deployed openInPane does, then
     // focus it: the live attachment follows the focused pane.
     let open_unit = {
-        let units = units.clone();
-        let situation = situation.clone();
-        let tabs = tabs.clone();
-        let dirty = dirty.clone();
-        let selection = selection.clone();
-        let status = status.clone();
         move |key: String, pane: Pane| {
             let (next_tabs, next) = situation::open_in_pane(
                 &tabs.get_untracked(),
@@ -383,12 +388,12 @@ pub(super) fn situation_room(
     };
 
     let cycle_target = {
-        let units = units.clone();
-        let situation = situation.clone();
-        let open_unit = open_unit.clone();
-        let status = status.clone();
         move |direction: i32| {
-            let next = situation::cycle_target(&units.get_untracked(), &situation.get_untracked(), direction);
+            let next = situation::cycle_target(
+                &units.get_untracked(),
+                &situation.get_untracked(),
+                direction,
+            );
             match next {
                 Some(key) => open_unit(key, Pane::Target),
                 None => status.set("No other unit to cycle to.".to_owned()),
@@ -397,18 +402,15 @@ pub(super) fn situation_room(
     };
 
     let focus_pane = {
-        let units = units.clone();
-        let situation = situation.clone();
-        let dirty = dirty.clone();
-        let selection = selection.clone();
         move |pane: Pane| {
             let key = slot_key(&situation.get_untracked(), pane).map(str::to_owned);
             situation.update(|situation| situation.focused_pane = pane);
             dirty.set(true);
             let roster_now = units.get_untracked();
-            match key.as_deref().and_then(|key| {
-                roster_now.iter().find(|unit| unit.key == key)
-            }) {
+            match key
+                .as_deref()
+                .and_then(|key| roster_now.iter().find(|unit| unit.key == key))
+            {
                 Some(unit) => selection.set(crate::TerminalAction::Attach(unit.id.clone())),
                 None => selection.set(crate::TerminalAction::Open),
             }
@@ -416,9 +418,6 @@ pub(super) fn situation_room(
     };
 
     let close_view = {
-        let situation = situation.clone();
-        let tabs = tabs.clone();
-        let dirty = dirty.clone();
         move |key: String| {
             let (next_tabs, next) =
                 situation::close_tab(&tabs.get_untracked(), &situation.get_untracked(), &key);
@@ -431,17 +430,6 @@ pub(super) fn situation_room(
     // The keyboard actions the preview serves. Unavailable ones report why,
     // exactly as the deployed command handler does.
     let execute = {
-        let situation = situation.clone();
-        let units = units.clone();
-        let open_unit = open_unit.clone();
-        let cycle_target = cycle_target.clone();
-        let focus_pane = focus_pane.clone();
-        let quick_open = quick_open.clone();
-        let overwatch_open = overwatch_open.clone();
-        let creating = creating.clone();
-        let status = status.clone();
-        let mode = mode.clone();
-        let mode_generation = mode_generation.clone();
         move |command: &CommandDef| {
             match command.id {
                 "commandMode" => {
@@ -452,9 +440,6 @@ pub(super) fn situation_room(
                     mode.update(CommandMode::arm);
                     status.set("Command mode: type a two-digit callsign or a chord.".to_owned());
                     spawn_local({
-                        let mode = mode.clone();
-                        let status = status.clone();
-                        let mode_generation = mode_generation.clone();
                         async move {
                             sleep_ms(1500).await;
                             if mode_generation.get_untracked() == generation
@@ -492,10 +477,7 @@ pub(super) fn situation_room(
                         None => status.set("No confirmed urgent unit to inspect.".to_owned()),
                     }
                 }
-                _ => status.set(format!(
-                    "{} is unavailable for this preview",
-                    command.label
-                )),
+                _ => status.set(format!("{} is unavailable for this preview", command.label)),
             }
         }
     };
@@ -503,14 +485,10 @@ pub(super) fn situation_room(
     // The command-mode buffer: two digits focus a callsign, a chord runs a
     // command, Escape cancels, and the timeout fires from the action above.
     let feed_mode = {
-        let mode = mode.clone();
-        let situation = situation.clone();
-        let units = units.clone();
-        let open_unit = open_unit.clone();
-        let execute = execute.clone();
-        let status = status.clone();
         move |key: &str, repeat: bool, modifier: bool| {
-            let event = mode.try_update(|mode| mode.feed(key, repeat, modifier)).flatten();
+            let event = mode
+                .try_update(|mode| mode.feed(key, repeat, modifier))
+                .flatten();
             match event {
                 Some(ModeEvent::Callsign(callsign)) => {
                     let key = units
@@ -546,16 +524,6 @@ pub(super) fn situation_room(
     // routing, including the editable-target skip and the command-mode
     // interception. Returns true when the event was consumed.
     let handle_key = {
-        let situation = situation.clone();
-        let units = units.clone();
-        let open_unit = open_unit.clone();
-        let quick_open = quick_open.clone();
-        let overwatch_open = overwatch_open.clone();
-        let overwatch_page = overwatch_page.clone();
-        let overwatch_grid = overwatch_grid.clone();
-        let mode = mode.clone();
-        let feed_mode = feed_mode.clone();
-        let execute = execute.clone();
         move |event: &KeyEvent| {
             if event.composing || event.alt_graph {
                 return false;
@@ -586,8 +554,7 @@ pub(super) fn situation_room(
                 }
                 match event.key.as_str() {
                     "ArrowRight" => {
-                        overwatch_page
-                            .update(|page| *page = overwatch::step_page(*page, pages, 1));
+                        overwatch_page.update(|page| *page = overwatch::step_page(*page, pages, 1));
                         return true;
                     }
                     "ArrowLeft" => {
@@ -644,7 +611,10 @@ pub(super) fn situation_room(
                     .unwrap_or(false)
             };
             let event = KeyEvent {
-                code: field("code").parse::<String>().ok().filter(|code| !code.is_empty()),
+                code: field("code")
+                    .parse::<String>()
+                    .ok()
+                    .filter(|code| !code.is_empty()),
                 key: field("key"),
                 ctrl: flag("ctrl"),
                 alt: flag("alt"),
@@ -659,7 +629,7 @@ pub(super) fn situation_room(
         let _ = Reflect::set(
             &js_sys::global(),
             &JsValue::from_str("_agentc2_key_event"),
-            &hook.as_ref().unchecked_ref::<js_sys::Function>(),
+            hook.as_ref().unchecked_ref::<js_sys::Function>(),
         );
         hook.forget();
     });
@@ -704,8 +674,9 @@ pub(super) fn situation_room(
                     continue;
                 };
                 if let Ok(reply) = JsFuture::from(Promise::resolve(&promise)).await
-                    && let Ok(rows) =
-                        serde_json::from_str::<Vec<PreviewRow>>(&reply.as_string().unwrap_or_default())
+                    && let Ok(rows) = serde_json::from_str::<Vec<PreviewRow>>(
+                        &reply.as_string().unwrap_or_default(),
+                    )
                 {
                     let json = reply.as_string().unwrap_or_default();
                     if json != last {
@@ -742,13 +713,21 @@ pub(super) fn situation_room(
                 format!(
                     "{} ({})",
                     command.label,
-                    if resolved.is_empty() { "—".to_owned() } else { resolved }
+                    if resolved.is_empty() {
+                        "—".to_owned()
+                    } else {
+                        resolved
+                    }
                 ),
                 command.id.to_owned(),
                 QuickKind::Command,
             ));
         }
-        entries.push((String::from("Attention inbox"), String::new(), QuickKind::Panels));
+        entries.push((
+            String::from("Attention inbox"),
+            String::new(),
+            QuickKind::Panels,
+        ));
         entries.push((String::from("Settings"), String::new(), QuickKind::Panels));
         if !words.is_empty() {
             entries.retain(|(label, _, _)| {
@@ -771,12 +750,6 @@ pub(super) fn situation_room(
     });
 
     let open_quick_entry = {
-        let open_unit = open_unit.clone();
-        let situation = situation.clone();
-        let quick_open = quick_open.clone();
-        let quick_index = quick_index.clone();
-        let panels_open = panels_open.clone();
-        let execute = execute.clone();
         move |entry: (String, String, QuickKind)| {
             quick_open.set(false);
             quick_index.set(0);
@@ -853,8 +826,6 @@ pub(super) fn situation_room(
                         status.set("Starting the managed session…".to_owned());
                         spawn_local({
                             let create_session = create_session.clone();
-                            let status = status.clone();
-                            let selection = selection.clone();
                             async move {
                                 let outcome = create_session.call1(&JsValue::UNDEFINED, &JsValue::from_str(&name));
                                 let result = match outcome {
@@ -911,13 +882,12 @@ pub(super) fn situation_room(
                         {move || {
                             let (groups, _total, remaining) = roster.get();
                             let collapsed_groups = situation.get().collapsed_groups.clone();
-                            let open_unit = open_unit.clone();
                             let mut nodes: Vec<AnyView> = Vec::new();
                             for group in groups {
                                 let collapsed = collapsed_groups.contains(&group.name);
                                 let toggle_name = group.name.clone();
                                 let group_units = group.units.clone();
-                                let open = open_unit.clone();
+                                let open = open_unit;
                                 let heading = view! {
                                     <button type="button" class="group-heading"
                                         aria-expanded=(!collapsed).to_string()
@@ -938,7 +908,6 @@ pub(super) fn situation_room(
                                 let list = (!collapsed).then(|| {
                                     let items = group_units.iter().map(|unit| {
                                         let unit = unit.clone();
-                                        let open = open.clone();
                                         let (code, label, tone, _) = situation::unit_state(&unit, false);
                                         let callsign = unit.callsign.clone().unwrap_or_else(|| "--".to_owned());
                                         let provider = provider_mark(&unit.provider);
@@ -1011,9 +980,8 @@ pub(super) fn situation_room(
                                 let (code, label, tone, _) = situation::unit_state(unit, false);
                                 let unit_id = unit.id.clone();
                                 let key_owned = key.to_owned();
-                                let cycle = cycle_target.clone();
-                                let close = close_view.clone();
-                                let selection = selection.clone();
+                                let cycle = cycle_target;
+                                let close = close_view;
                                 let pane_view = view! {
                                     <section class="session-pane" class:focused=focused class:hidden=hidden
                                         aria-label=format!("Pane {letter}: {}", unit.title)>
@@ -1120,7 +1088,6 @@ pub(super) fn situation_room(
                         let (visible, page, pages) = overwatch::page(&ordered, overwatch_page.get(), size);
                         let preview_map = previews.get();
                         let clock = now.get();
-                        let open_unit = open_unit.clone();
                         let focused_pane = situation.get().focused_pane;
                         let undock = undock_overwatch.clone();
                         view! {
@@ -1154,7 +1121,7 @@ pub(super) fn situation_room(
                                         let error = row.and_then(|row| row.error.clone());
                                         let sampled = row.map(|row| row.sampled_at);
                                         let preview_state = overwatch::snapshot_state(sampled, unit.stale, error.is_some(), clock);
-                                        let open = open_unit.clone();
+                                        let open = open_unit;
                                         let key = unit.key.clone();
                                         view! {
                                             <article class="overwatch-card" data-state=tone title=label>
@@ -1208,7 +1175,7 @@ pub(super) fn situation_room(
                     {move || quick_open.get().then(|| {
                         let entries = quick_entries.get();
                         let index = quick_index.get();
-                        let open_entry = open_quick_entry.clone();
+                        let open_entry = open_quick_entry;
                         let key_entries = entries.clone();
                         view! {
                             <div class="quick-switcher" role="dialog" aria-label="Quick Switcher">
@@ -1244,7 +1211,6 @@ pub(super) fn situation_room(
                                 <ul class="quick-list">
                                     {entries.clone().into_iter().enumerate().map(|(entry_index, entry)| {
                                         let selected = entry_index == index;
-                                        let open_entry = open_entry.clone();
                                         view! {
                                             <li class:selected=selected
                                                 on:click=move |_| open_entry(entry.clone())
