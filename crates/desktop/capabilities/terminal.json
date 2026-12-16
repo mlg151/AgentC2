@@ -1,6 +1,8 @@
 {
   "identifier": "terminal-preview",
-  "windows": ["main"],
+  "windows": [
+    "main"
+  ],
   "local": true,
   "permissions": [
     "allow-terminal-snapshot",
@@ -29,6 +31,9 @@
     "allow-chat-worker-selected-host",
     "allow-attention-inbox",
     "allow-attention-acknowledge",
-    "allow-local-host-resources"
+    "allow-local-host-resources",
+    "allow-terminal-previews",
+    "allow-overwatch-undock",
+    "allow-overwatch-dock"
   ]
 }

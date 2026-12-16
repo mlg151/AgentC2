@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
+#[derive(Clone)]
 pub(super) enum Inventory {
     Idle,
     Loading,
@@ -14,19 +15,67 @@ pub(super) enum Inventory {
     Ready(Vec<Session>),
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Session {
     id: String,
+    /// The inventory key (`tmux:{name}`), used to match cached roster units.
+    #[serde(default)]
+    key: String,
     kind: String,
     provider: String,
     state: String,
     attached: bool,
     exit_code: Option<u8>,
+    /// The saved display title (`@hq_title`); empty when never renamed.
+    #[serde(default)]
+    title: String,
     /// Output bytes per ten seconds, oldest first; only the attached session
     /// reports samples.
     #[serde(default)]
     activity: Vec<usize>,
+}
+
+impl Session {
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(super) fn inventory_key(&self) -> String {
+        if self.key.is_empty() {
+            format!("tmux:{}", self.id)
+        } else {
+            self.key.clone()
+        }
+    }
+
+    pub(super) fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub(super) fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    pub(super) fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    pub(super) fn state(&self) -> &str {
+        &self.state
+    }
+
+    pub(super) fn attached(&self) -> bool {
+        self.attached
+    }
+
+    pub(super) fn exit_code(&self) -> Option<u8> {
+        self.exit_code
+    }
+
+    pub(super) fn activity(&self) -> &[usize] {
+        &self.activity
+    }
 }
 
 impl Session {
@@ -150,7 +199,7 @@ pub(super) fn inventory_panel(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Workspace {
     #[serde(default)]
@@ -177,24 +226,140 @@ pub(super) struct Workspace {
     metadata_raw: Option<serde_json::Value>,
 }
 
-#[derive(Deserialize)]
-struct Metadata {
-    pinned: bool,
-    project: String,
+impl Workspace {
+    pub(super) fn tabs(&self) -> &[String] {
+        &self.tabs
+    }
+
+    pub(super) fn selected_key(&self) -> Option<&str> {
+        self.selected_key.as_deref()
+    }
+
+    pub(super) fn split_key(&self) -> Option<&str> {
+        self.split_key.as_deref()
+    }
+
+    /// Toggle a pin through the same surface the settings editor saves: the
+    /// typed metadata map and the verbatim `metadata_raw` stay in sync so a
+    /// layout save cannot drop the new state.
+    pub(super) fn set_pinned(&mut self, key: &str, pinned: bool) {
+        match self.metadata.get_mut(key) {
+            Some(entry) => entry.pinned = pinned,
+            None => {
+                self.metadata.insert(
+                    key.to_owned(),
+                    Metadata {
+                        pinned,
+                        project: String::new(),
+                    },
+                );
+            }
+        }
+        let project = self
+            .metadata
+            .get(key)
+            .map_or(String::new(), |entry| entry.project.clone());
+        if let Some(Value::Object(map)) = self.metadata_raw.as_mut() {
+            map.insert(
+                key.to_owned(),
+                json!({ "pinned": pinned, "project": project }),
+            );
+        }
+    }
+
+    pub(super) fn hosts(&self) -> &[Host] {
+        &self.hosts
+    }
+
+    pub(super) fn metadata(&self) -> &BTreeMap<String, Metadata> {
+        &self.metadata
+    }
+
+    pub(super) fn situation(&self) -> Option<&serde_json::Value> {
+        self.situation.as_ref()
+    }
+
+    pub(super) fn metadata_raw(&self) -> serde_json::Value {
+        self.metadata_raw.clone().unwrap_or_else(|| json!({}))
+    }
+
+    pub(super) fn writable(&self) -> bool {
+        self.writable
+    }
 }
 
-#[derive(Deserialize)]
-struct Host {
+#[derive(Deserialize, Clone)]
+pub(super) struct Metadata {
+    pub(super) pinned: bool,
+    pub(super) project: String,
+}
+
+#[derive(Deserialize, Clone)]
+pub(super) struct Host {
+    #[serde(default)]
+    id: String,
     name: String,
+    /// The deployed staleness flag: an unreachable host's cached units render
+    /// stale/UNKNOWN until a successful refresh replaces them.
+    #[serde(default)]
+    stale: bool,
     units: Vec<Unit>,
 }
 
-#[derive(Deserialize)]
-struct Unit {
+impl Host {
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(super) fn stale(&self) -> bool {
+        self.stale
+    }
+
+    pub(super) fn units(&self) -> &[Unit] {
+        &self.units
+    }
+}
+
+#[derive(Deserialize, Clone)]
+pub(super) struct Unit {
     key: String,
     id: String,
     title: String,
     provider: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    state: String,
+}
+
+impl Unit {
+    pub(super) fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(super) fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub(super) fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    pub(super) fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    pub(super) fn state(&self) -> &str {
+        &self.state
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
