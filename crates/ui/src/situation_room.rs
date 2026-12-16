@@ -128,7 +128,7 @@ fn unit_for<'a>(units: &'a [RosterUnit], key: Option<&str>) -> Option<&'a Roster
 /// A sleep for the command-mode timeout and the preview poll. The
 /// millisecond counts are fixed integers from this module, so the eval
 /// cannot carry anything but a number.
-async fn sleep_ms(ms: u32) {
+pub(super) async fn sleep_ms(ms: u32) {
     // ponytail: js_sys::eval keeps the web-sys dependency out of the crate;
     // the interpolated value is always a fixed integer from this file.
     if let Ok(promise) = js_sys::eval(&format!(
@@ -524,8 +524,13 @@ pub(super) fn situation_room(
     // routing, including the editable-target skip and the command-mode
     // interception. Returns true when the event was consumed.
     let handle_key = {
-        move |event: &KeyEvent| {
+        move |event: &KeyEvent, editable: bool| {
             if event.composing || event.alt_graph {
+                return false;
+            }
+            // The deployed handler skips editable targets; the Overwatch grid
+            // keeps its jump keys even while a field inside it has focus.
+            if editable && !overwatch_open.get_untracked() {
                 return false;
             }
             // Command mode consumes every key while armed.

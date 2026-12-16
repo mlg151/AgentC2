@@ -403,3 +403,140 @@ pub fn mount_situation_room(
     });
     Ok(())
 }
+
+/// Mount the undocked Overwatch window: a read-only snapshot grid that never
+/// takes control of a terminal, plus a Dock button. This is the deployed
+/// app's second window; closing the main window closes this one.
+#[wasm_bindgen]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit callbacks at the JS/WASM boundary"
+)]
+pub fn mount_overwatch(
+    load_previews: Function,
+    dock: Function,
+    snapshots_json: String,
+) -> Result<(), JsValue> {
+    let (workspace, _chat, _inbox): (Option<Workspace>, Option<ChatSnapshot>, Option<Inbox>) =
+        serde_json::from_str(&snapshots_json)
+            .map_err(|_| JsValue::from_str("Invalid preview snapshots"))?;
+    let workspace = workspace.unwrap_or_default();
+    let situation: situation::Situation = workspace
+        .situation()
+        .and_then(|value| serde_json::from_value::<situation::Situation>(value.clone()).ok())
+        .unwrap_or_default();
+    let units: Vec<situation::RosterUnit> = workspace
+        .hosts()
+        .iter()
+        .flat_map(|host| {
+            host.units().iter().map(|unit| {
+                let metadata = workspace.metadata().get(unit.key());
+                situation::RosterUnit {
+                    key: unit.key().to_owned(),
+                    id: unit.id().to_owned(),
+                    title: unit.title().to_owned(),
+                    provider: unit.provider().to_owned(),
+                    kind: unit.kind().to_owned(),
+                    state: unit.state().to_owned(),
+                    host: host.name().to_owned(),
+                    managed: unit.kind() == "managed",
+                    stale: host.stale(),
+                    missing: false,
+                    attached: false,
+                    exit_code: None,
+                    activity: Vec::new(),
+                    pinned: metadata.is_some_and(|entry| entry.pinned),
+                    project: metadata.map_or(String::new(), |entry| entry.project.clone()),
+                    callsign: situation.callsigns.get(&unit.key).cloned(),
+                }
+            })
+        })
+        .collect();
+    let mut ordered: Vec<situation::RosterUnit> =
+        units.into_iter().filter(|unit| unit.is_managed()).collect();
+    overwatch::grid_order(&mut ordered, |unit| unit.callsign.as_deref(), |unit| unit.key.as_str());
+    let previews: std::collections::BTreeMap<String, situation_room::PreviewRow> =
+        std::collections::BTreeMap::new();
+    mount_to_body(move || {
+        let previews = RwSignal::new(previews);
+        // Read-only polling: the same capture the docked overlay uses.
+        Effect::new(move |_| {
+            let load = load_previews.clone();
+            spawn_local(async move {
+                let keys: Vec<String> = ordered.iter().take(16).map(|unit| unit.key.clone()).collect();
+                loop {
+                    situation_room::sleep_ms(5000).await;
+                    if keys.is_empty() {
+                        continue;
+                    }
+                    let Ok(promise) = load.call1(
+                        &JsValue::UNDEFINED,
+                        &JsValue::from_str(&serde_json::to_string(&keys).unwrap_or_default()),
+                    ) else {
+                        continue;
+                    };
+                    if let Ok(reply) = JsFuture::from(Promise::resolve(&promise)).await
+                        && let Ok(rows) = serde_json::from_str::<Vec<situation_room::PreviewRow>>(
+                            &reply.as_string().unwrap_or_default(),
+                        ) {
+                        previews.set(rows.into_iter().map(|row| (row.key.clone(), row)).collect());
+                    }
+                }
+            });
+        });
+        view! {
+            <main class="overwatch-window">
+                <header class="overwatch-header">
+                    <h2>"OVERWATCH"</h2>
+                    <span class="overwatch-count">{format!("{}/{}", ordered.len(), "4×4")}</span>
+                    <span class="overwatch-hint">"Read-only window · snapshots never take control or resize terminals"</span>
+                    <button type="button" on:click=move |_| {
+                        let _ = dock.call0(&JsValue::UNDEFINED);
+                    }>"Dock window"</button>
+                </header>
+                <div class="overwatch-grid">
+                    {ordered.iter().take(overwatch::GRID_LARGE).enumerate().map(|(index, unit)| {
+                        let hint = overwatch::HINTS[index];
+                        let callsign = unit.callsign.clone().unwrap_or_else(|| "--".to_owned());
+                        let (code, label, tone, _) = situation::unit_state(unit, false);
+                        let row = previews.get().get(&unit.key).cloned();
+                        let text = row.as_ref().and_then(|row| row.text.clone());
+                        let error = row.as_ref().and_then(|row| row.error.clone());
+                        view! {
+                            <article class="overwatch-card" data-state=tone title=label>
+                                <kbd class="hint">{hint}</kbd>
+                                <div class="card-body">
+                                    <header>
+                                        <span class="callsign">{callsign}</span>
+                                        <span class="provider-mark">{match unit.provider.as_str() {
+                                            "codex" => "C",
+                                            "claude" => "✳",
+                                            "antigravity" => "A",
+                                            "opencode" => "O",
+                                            _ => ">_",
+                                        }}</span>
+                                        <strong class="state-code" data-tone=tone>{code}</strong>
+                                    </header>
+                                    <p class="card-title">{unit.title.clone()}</p>
+                                    <p class="card-host">{unit.host.clone()}</p>
+                                    {match (text, error) {
+                                        (Some(text), _) => view! {
+                                            <pre class="card-preview">{text}</pre>
+                                        }.into_any(),
+                                        (None, Some(error)) => view! {
+                                            <p class="card-status">{error}</p>
+                                        }.into_any(),
+                                        (None, None) => view! {
+                                            <p class="card-status">"Waiting for snapshot…"</p>
+                                        }.into_any(),
+                                    }}
+                                </div>
+                            </article>
+                        }
+                    }).collect::<Vec<_>>()}
+                </div>
+            </main>
+        }
+    });
+    Ok(())
+}
