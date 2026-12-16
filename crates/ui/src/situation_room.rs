@@ -629,7 +629,7 @@ pub(super) fn situation_room(
                 composing: flag("composing"),
                 alt_graph: flag("altGraph"),
             };
-            handle_key(&event)
+            handle_key(&event, flag("editable"))
         });
         let _ = Reflect::set(
             &js_sys::global(),

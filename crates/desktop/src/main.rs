@@ -30,7 +30,9 @@ use agentc2_core::{
     workspace_store::{MetadataField, WorkspaceStore},
 };
 use serde_json::{Value, json};
-use tauri::{Manager, Url, WebviewUrl, WebviewWindowBuilder, async_runtime, webview::NewWindowResponse};
+use tauri::{
+    Manager, Url, WebviewUrl, WebviewWindowBuilder, async_runtime, webview::NewWindowResponse,
+};
 use terminal::{
     Preview, Startup, terminal_attach, terminal_create, terminal_detach, terminal_history,
     terminal_input, terminal_inventory, terminal_poll, terminal_previews, terminal_reconnect,
@@ -616,18 +618,14 @@ fn overwatch_undock<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result<(), S
         let _ = window.set_focus();
         return Ok(());
     }
-    let window = WebviewWindowBuilder::new(
-        &app,
-        "overwatch",
-        WebviewUrl::App("index.html".into()),
-    )
-    .title("AgentC2 Overwatch")
-    .inner_size(1100.0, 720.0)
-    .initialization_script("window.__AGENTC2_OVERWATCH = true;")
-    .on_navigation(bundled_navigation)
-    .on_new_window(|_, _| NewWindowResponse::Deny)
-    .build()
-    .map_err(|error| error.to_string())?;
+    let window = WebviewWindowBuilder::new(&app, "overwatch", WebviewUrl::App("index.html".into()))
+        .title("AgentC2 Overwatch")
+        .inner_size(1100.0, 720.0)
+        .initialization_script("window.__AGENTC2_OVERWATCH = true;")
+        .on_navigation(bundled_navigation)
+        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .build()
+        .map_err(|error| error.to_string())?;
     if let Some(main) = app.get_webview_window("main") {
         let overwatch = window;
         main.on_window_event(move |event| {
@@ -877,11 +875,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(Mutex::new(export)),
     )
     .setup(move |app| {
-        let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-            .title("AgentC2 Rust Preview")
-            .on_navigation(bundled_navigation)
-            .on_new_window(|_, _| NewWindowResponse::Deny)
-            .on_download(|_, _| false);
+        let mut builder =
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                .title("AgentC2 Rust Preview")
+                .on_navigation(bundled_navigation)
+                .on_new_window(|_, _| NewWindowResponse::Deny)
+                .on_download(|_, _| false);
         if situation_room {
             builder = builder
                 .inner_size(1440.0, 900.0)
