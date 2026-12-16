@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod chat_bridge;
 mod chat_connect;
 mod chat_snapshot;
 #[cfg(target_os = "linux")]
@@ -8,6 +9,11 @@ mod session_ops;
 mod terminal;
 mod workspace_source;
 
+use chat_bridge::{
+    chat_live_capabilities, chat_live_close, chat_live_drain, chat_live_history, chat_live_list,
+    chat_live_open, chat_live_prune, chat_live_ready, chat_live_receipt, chat_live_submit,
+    chat_live_take,
+};
 use chat_connect::{
     ChatHost, chat_worker_capabilities, chat_worker_connect, chat_worker_receipt,
     chat_worker_resume,
@@ -95,6 +101,7 @@ fn with_terminal<R: tauri::Runtime>(
     chat: Option<ChatSnapshot>,
     inbox: Option<Inbox>,
     pin_export: WorkspaceExport,
+    chats: Option<Arc<agentc2_core::companion_gateway::Chats>>,
 ) -> tauri::Builder<R> {
     #[cfg(target_os = "linux")]
     let builder = builder.manage(LocalSampler::default());
@@ -104,6 +111,7 @@ fn with_terminal<R: tauri::Runtime>(
         .manage(chat)
         .manage(inbox)
         .manage(pin_export)
+        .manage(chats.map(chat_bridge::ChatBridge::new))
         .invoke_handler(tauri::generate_handler![
             terminal_snapshot,
             terminal_poll,
@@ -133,6 +141,17 @@ fn with_terminal<R: tauri::Runtime>(
             chat_worker_receipt,
             chat_worker_capabilities,
             chat_worker_selected_host,
+            chat_live_capabilities,
+            chat_live_list,
+            chat_live_open,
+            chat_live_ready,
+            chat_live_history,
+            chat_live_submit,
+            chat_live_take,
+            chat_live_close,
+            chat_live_receipt,
+            chat_live_prune,
+            chat_live_drain,
             attention_inbox,
             attention_acknowledge,
             local_host_resources
@@ -503,6 +522,7 @@ fn start_companion(
     share_health: bool,
     metadata: &BTreeMap<String, serde_json::Value>,
     workspace: Option<Arc<WorkspaceStore>>,
+    chats: Arc<agentc2_core::companion_gateway::Chats>,
 ) -> Result<async_runtime::JoinHandle<std::io::Result<()>>, Box<dyn std::error::Error>> {
     let access = load_companion_access(config)?;
     if !access.enabled() {
@@ -613,13 +633,6 @@ fn start_companion(
     };
     #[cfg(not(target_os = "linux"))]
     let _ = share_health;
-    // The live structured chat: the #97 worker behind the gateway's handle-and-
-    // subscription layer, on the host this preview targets. The deployed
-    // `Chats` polls the worker journal at the same 750 ms interval.
-    let chats = agentc2_core::companion_gateway::Chats::new(
-        crate::chat_connect::WorkerChatBackend::new(preview.chat_host()),
-        agentc2_core::companion_gateway::POLL_INTERVAL,
-    );
     Ok(async_runtime::spawn(serve(
         listener,
         access,
@@ -861,8 +874,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(WorkspaceHandle::Store(store)) => Some(Arc::clone(store)),
         _ => None,
     };
+    // The live structured chat: the #97 worker behind the gateway's handle-and-
+    // subscription layer, on the host this preview targets. One registry is
+    // shared by the companion's WebSocket gateway and the desktop's IPC
+    // bridge, so both clients see the same handles, owner, and receipts.
     let companion = companion
         .map(|(config, assets)| {
+            // `Chats::new` already returns the shared registry.
+            let chats = agentc2_core::companion_gateway::Chats::new(
+                crate::chat_connect::WorkerChatBackend::new(preview.chat_host()),
+                agentc2_core::companion_gateway::POLL_INTERVAL,
+            );
             start_companion(
                 &preview,
                 config,
@@ -872,9 +894,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 share_health,
                 &phone_metadata,
                 companion_workspace,
+                Arc::clone(&chats),
             )
+            .map(|task| (task, chats))
         })
         .transpose()?;
+    let bridge_chats = companion
+        .as_ref()
+        .map(|(_, chats)| Arc::clone(chats));
     // Attention state lives beside the preview data, in a private directory.
     let inbox = match attention {
         Some(directory) => {
@@ -904,6 +931,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         chat,
         inbox,
         Arc::new(Mutex::new(export)),
+        bridge_chats,
     )
     .setup(move |app| {
         let mut builder =
@@ -929,7 +957,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     })
     .run(tauri::generate_context!());
-    if let Some(task) = companion {
+    if let Some((task, _)) = companion {
         task.abort();
     }
     result?;
@@ -1108,6 +1136,7 @@ mod tests {
                 log: AttentionLog::open(&attention_dir).unwrap(),
                 cursors: Default::default(),
             }),
+            None,
             Arc::new(Mutex::new(Some((
                 workspace_bytes.to_vec(),
                 pin_path.clone(),
@@ -1440,6 +1469,7 @@ mod tests {
             None,
             None,
             Arc::new(Mutex::new(None)),
+            None,
         )
         .build(tauri::generate_context!())
         .unwrap();
