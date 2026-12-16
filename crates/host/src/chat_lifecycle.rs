@@ -15,7 +15,7 @@
 
 use std::{
     collections::BTreeMap,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs,
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
@@ -115,18 +115,20 @@ pub fn ensure(
     digest: &str,
     allow_upgrade: bool,
 ) -> io::Result<Connection> {
-    ensure_with_retire_hook(root, files, digest, allow_upgrade, None)
+    ensure_with_retire_hook(root, files, digest, allow_upgrade, None, None)
 }
 
 /// [`ensure`] with a test seam: `before_retire` runs after the exclusive-lock
 /// re-check and immediately before the retire RPC, mirroring the deployed
-/// upgrade regression's injected command. Production passes `None`.
+/// upgrade regression's injected command, and `env` overrides the launched
+/// worker's environment. Production passes `None` for both.
 pub fn ensure_with_retire_hook(
     root: &Path,
     files: &BTreeMap<String, String>,
     digest: &str,
     allow_upgrade: bool,
     before_retire: Option<&dyn Fn()>,
+    env: Option<&[(OsString, OsString)]>,
 ) -> io::Result<Connection> {
     if !valid_digest(digest) {
         return Err(io::Error::new(
@@ -172,7 +174,7 @@ pub fn ensure_with_retire_hook(
                 "Remote chat worker is unavailable; reconnect to bootstrap it again",
             ));
         }
-        None => launch(root, files, digest)?,
+        None => launch(root, files, digest, env)?,
     };
     Ok(Connection {
         root: root.to_path_buf(),
@@ -225,7 +227,12 @@ fn retire_for_handoff(
 
 /// Write the bundle under `root/<digest>/`, prepare the private runtime, and
 /// detach the worker through the deployed launcher, then poll health.
-fn launch(root: &Path, files: &BTreeMap<String, String>, digest: &str) -> io::Result<Health> {
+fn launch(
+    root: &Path,
+    files: &BTreeMap<String, String>,
+    digest: &str,
+    env: Option<&[(OsString, OsString)]>,
+) -> io::Result<Health> {
     let code = root.join(digest);
     owned_directory(&code)?;
     for (name, text) in files {
@@ -257,6 +264,7 @@ fn launch(root: &Path, files: &BTreeMap<String, String>, digest: &str) -> io::Re
             PathBuf::from(digest),
         ],
         log.try_clone()?,
+        env,
     );
     drop(log);
     result?;
@@ -426,13 +434,26 @@ fn run_capture(program: &str, args: &[impl AsRef<OsStr>], timeout: Duration) -> 
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-fn run_launcher(program: &str, args: &[impl AsRef<OsStr>], stderr: fs::File) -> io::Result<()> {
-    let status = Command::new(program)
+fn run_launcher(
+    program: &str,
+    args: &[impl AsRef<OsStr>],
+    stderr: fs::File,
+    env: Option<&[(OsString, OsString)]>,
+) -> io::Result<()> {
+    let mut command = Command::new(program);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::from(stderr))
-        .status()?;
+        .stderr(Stdio::from(stderr));
+    // A controlled environment lets a test pin the worker's provider-visible
+    // PATH; production passes None and inherits the caller's.
+    if let Some(env) = env {
+        for (key, value) in env {
+            command.env(key, value);
+        }
+    }
+    let status = command.status()?;
     if !status.success() {
         return Err(io::Error::other(
             "Chat worker launcher failed; inspect the private worker.log",

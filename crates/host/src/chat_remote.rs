@@ -168,13 +168,22 @@ pub fn run(
     let overrun = Arc::new(AtomicBool::new(false));
 
     // Feed stdin on its own thread: a remote that exits before reading surfaces
-    // as a broken pipe, never as a write that blocks past the deadline.
-    let stdin_handle = stdin.map(|mut pipe| {
-        let data = invocation.stdin.clone();
-        thread::spawn(move || {
-            let _ = pipe.write_all(&data).and_then(|_| pipe.flush());
-        })
-    });
+    // as a broken pipe, never as a write that blocks past the deadline. The
+    // writer reports completion over a channel so the post-exit wait can bound
+    // a writer that a descendant holding the read end would strand forever.
+    let (stdin_tx, stdin_rx) = mpsc::channel();
+    match stdin {
+        Some(mut pipe) => {
+            let data = invocation.stdin.clone();
+            thread::spawn(move || {
+                let _ = pipe.write_all(&data).and_then(|_| pipe.flush());
+                let _ = stdin_tx.send(());
+            });
+        }
+        None => {
+            let _ = stdin_tx.send(());
+        }
+    }
     // Drain stdout/stderr on their own threads, delivering each result over a
     // channel. The wait after the helper exits is then bounded: a descendant
     // that inherited a pipe would block EOF forever and strand a blocking join,
@@ -219,13 +228,14 @@ pub fn run(
         thread::sleep(Duration::from_millis(25));
     };
 
-    // The helper exited. Bound the post-exit drain so a descendant holding a
-    // pipe open cannot strand us past the grace period.
-    let stdout = recv_bounded(&stdout_rx)?;
-    let stderr = recv_bounded(&stderr_rx)?;
-    if let Some(handle) = stdin_handle {
-        let _ = handle.join();
-    }
+    // The helper exited. ONE deadline bounds the entire post-exit cleanup —
+    // the stdout and stderr drains and the stdin writer — so a descendant
+    // holding any pipe cannot strand us past a fresh grace per pipe or an
+    // unbounded join of the stdin writer.
+    let deadline = Instant::now() + DRAIN_GRACE;
+    let stdout = recv_bounded_until(&stdout_rx, deadline)?;
+    let stderr = recv_bounded_until(&stderr_rx, deadline)?;
+    recv_bounded_until(&stdin_rx, deadline)?;
     if overrun.load(Ordering::Relaxed) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -273,27 +283,19 @@ fn drain(pipe: &mut impl Read, overrun: Option<&AtomicBool>, cap: usize) -> Vec<
 /// Receive a reader thread's result, bounding the wait so a descendant holding
 /// a pipe open cannot strand the exchange past `DRAIN_GRACE`.
 fn recv_bounded<T>(rx: &mpsc::Receiver<T>) -> io::Result<T> {
-    rx.recv_timeout(DRAIN_GRACE).map_err(|_| {
+    recv_bounded_until(rx, Instant::now() + DRAIN_GRACE)
+}
+
+/// Receive a reader thread's result, bounding the wait to a shared `deadline`
+/// so several bounded waits cannot each spend a fresh grace and stack past it.
+fn recv_bounded_until<T>(rx: &mpsc::Receiver<T>, deadline: Instant) -> io::Result<T> {
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    rx.recv_timeout(timeout).map_err(|_| {
         io::Error::new(
             io::ErrorKind::TimedOut,
             "Remote helper output did not complete; a descendant may be holding a pipe open",
         )
     })
-}
-
-/// Read one pipe to EOF on a helper thread, bounding the wait so a descendant
-/// that inherited the pipe cannot strand the exchange past `DRAIN_GRACE`.
-fn read_bounded(pipe: Option<impl Read + Send + 'static>) -> io::Result<Vec<u8>> {
-    let Some(mut pipe) = pipe else {
-        return Ok(Vec::new());
-    };
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = pipe.read_to_end(&mut buf);
-        let _ = tx.send(buf);
-    });
-    recv_bounded(&rx)
 }
 
 /// Parse the deployed helper's one-line `{ok, result|error}` envelope.
@@ -325,18 +327,15 @@ pub(crate) fn wait_timeout(
     timeout: Duration,
     message: &str,
 ) -> io::Result<Output> {
+    // Drain both output pipes concurrently with the wait: a child that fills a
+    // pipe before exiting would otherwise block on a full pipe we never read,
+    // turning a quick exit into a timeout.
+    let stdout = child.stdout.take().map(spawn_reader);
+    let stderr = child.stderr.take().map(spawn_reader);
     let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait()? {
-            // The child exited. Read its output with a bound so a descendant
-            // that inherited a pipe cannot strand us past the grace period.
-            let stdout = read_bounded(child.stdout.take())?;
-            let stderr = read_bounded(child.stderr.take())?;
-            return Ok(Output {
-                status,
-                stdout,
-                stderr,
-            });
+    let status = loop {
+        if let Some(code) = child.try_wait()? {
+            break code;
         }
         if start.elapsed() >= timeout {
             let _ = child.kill();
@@ -344,7 +343,34 @@ pub(crate) fn wait_timeout(
             return Err(io::Error::new(io::ErrorKind::TimedOut, message));
         }
         thread::sleep(Duration::from_millis(25));
-    }
+    };
+    // The child exited. Collect the drained output with the same bounded wait,
+    // so a descendant that inherited a pipe cannot strand us past the grace.
+    let stdout = match stdout {
+        Some(rx) => recv_bounded(&rx)?,
+        None => Vec::new(),
+    };
+    let stderr = match stderr {
+        Some(rx) => recv_bounded(&rx)?,
+        None => Vec::new(),
+    };
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Read one pipe to EOF on a helper thread, delivering the result over a
+/// channel so the caller can drain concurrently with the wait.
+fn spawn_reader(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    rx
 }
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -585,6 +611,27 @@ mod tests {
         assert!(
             start.elapsed() < Duration::from_secs(8),
             "a descendant holding a pipe must not strand the exchange past the drain grace"
+        );
+    }
+
+    #[test]
+    fn a_descendant_inheriting_stdin_cannot_strand_the_exchange() {
+        // Regression for the unbounded stdin join: the helper exits without
+        // reading its stdin, but a descendant inherited the read end and holds
+        // it open, so the stdin writer blocks mid-write forever. ONE deadline
+        // must bound the post-exit cleanup instead of an unbounded join.
+        let script = "import subprocess,sys,os; subprocess.Popen([sys.executable,'-c','import time; time.sleep(6)'], stdin=sys.stdin); os._exit(0)";
+        let invocation = Invocation {
+            binary: "python3".into(),
+            args: vec!["-c".into(), script.into()],
+            stdin: vec![b'x'; 200_000],
+        };
+        let start = Instant::now();
+        let error = run(&invocation, Duration::from_secs(10), "descendant", |_| {}).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "a descendant holding stdin must not strand the exchange past the drain grace"
         );
     }
 }

@@ -3,6 +3,34 @@
 CHAT_WORKER_FILES = ("chat_worker.py", "chat_runtime.py", "chat_protocol.py", "chat_journal.py", "chat_adapters.py", "chat-protocol.json", "chat_format.py", "chat_codex.py", "chat_codex_schema.py", "chat-codex-schema.json", "chat_antigravity.py", "chat_antigravity_cli.py", "chat_claude.py", "chat_claude_history.py", "chat_launcher.py", "chat_opencode.py")
 
 
+def unix_peer_uid(connection):
+    """The connected server's effective UID, platform-appropriately.
+
+    Linux exposes SO_PEERCRED; Apple exposes getpeereid(). Either proves the
+    process behind the socket pathname is the caller's own before health or a
+    handoff decision is trusted; the deployed worker checks the caller UID the
+    other way. Raises when the platform offers no peer-credential mechanism,
+    so an unverifiable peer is never accepted.
+    """
+    import socket
+    import struct
+    import sys
+
+    if hasattr(socket, "SO_PEERCRED"):
+        credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        return struct.unpack_from("3i", credentials)[1]
+    if sys.platform == "darwin":
+        import ctypes
+
+        uid = ctypes.c_uint()
+        gid = ctypes.c_uint()
+        # getpeereid(fd, &euid, &egid) returns 0 on success.
+        if ctypes.CDLL(None).getpeereid(connection.fileno(), ctypes.byref(uid), ctypes.byref(gid)) != 0:
+            raise ValueError("Worker peer credentials are unavailable")
+        return uid.value
+    raise ValueError("Worker peer credentials are unavailable on this platform")
+
+
 def chat_remote(payload, directory=None):
     import fcntl
     import hashlib
@@ -57,10 +85,9 @@ def chat_remote(payload, directory=None):
             connection.connect(str(location))
             # The pathname owner check above proves the socket file is ours, not
             # that the process behind it is. Verify the connected server's UID
-            # via SO_PEERCRED before trusting health or making a handoff
-            # decision; the deployed worker checks the caller UID the other way.
-            peer = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-            if struct.unpack_from("3i", peer)[1] != os.getuid():
+            # before trusting health or making a handoff decision; the deployed
+            # worker checks the caller UID the other way.
+            if unix_peer_uid(connection) != os.getuid():
                 raise ValueError("Worker peer belongs to another user")
             connection.sendall(body)
             with connection.makefile("rb") as reader:

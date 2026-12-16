@@ -7,6 +7,7 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -392,6 +393,26 @@ fn reuses_a_healthy_deployed_worker_and_its_journal() {
     drop(fixture);
 }
 
+fn python3_path() -> PathBuf {
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap()) {
+        let candidate = dir.join("python3");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    panic!("python3 not found on PATH");
+}
+
+/// A worker environment whose PATH holds a python3 for the launcher but no
+/// provider CLI, so the capability gate's create refusal is deterministic
+/// instead of depending on which CLIs happen to be installed.
+fn controlled_provider_env(dir: &Path) -> Vec<(OsString, OsString)> {
+    let bin = dir.join("controlled-bin");
+    fs::create_dir(&bin).unwrap();
+    std::os::unix::fs::symlink(python3_path(), bin.join("python3")).unwrap();
+    vec![(OsString::from("PATH"), bin.into_os_string())]
+}
+
 #[test]
 fn bootstrap_uses_the_deployed_launcher_semantics() {
     let rt = runtime();
@@ -402,7 +423,10 @@ fn bootstrap_uses_the_deployed_launcher_semantics() {
     let frozen = frozen_bundle();
     let digest = digest_of(&frozen);
 
-    let connection = chat_lifecycle::ensure(&root, &frozen, &digest, false).unwrap();
+    let env = controlled_provider_env(temp.path());
+    let connection =
+        chat_lifecycle::ensure_with_retire_hook(&root, &frozen, &digest, false, None, Some(&env))
+            .unwrap();
     *detached.pid() = Some(connection.health.pid);
     assert_eq!(connection.health.source_digest, digest);
     assert!(connection.health.can_retire);
@@ -430,9 +454,9 @@ fn bootstrap_uses_the_deployed_launcher_semantics() {
     assert_eq!(again.health.pid, connection.health.pid);
 
     // Bootstrap created the lock, and the protocol client can talk to the
-    // worker through it: this provider has no chat CLI on this machine, so
-    // the deployed capability gate durably refuses the create instead of
-    // silently accepting work it cannot run.
+    // worker through it. The worker runs in a controlled environment with no
+    // provider CLI on its PATH, so the deployed capability gate durably
+    // refuses the create instead of silently accepting work it cannot run.
     let command = create_command([0x97; 16], temp.path());
     let error = rt.block_on(worker::submit(&root, &command)).unwrap_err();
     assert!(
@@ -759,7 +783,7 @@ fn stale_snapshot_cannot_authorize_handoff_after_new_work() {
         assert_eq!(receipt["state"], "accepted", "{receipt}");
     };
     let connection =
-        chat_lifecycle::ensure_with_retire_hook(&root, &frozen, &digest, true, Some(&hook))
+        chat_lifecycle::ensure_with_retire_hook(&root, &frozen, &digest, true, Some(&hook), None)
             .unwrap();
 
     // The refusal is reconciled against live state: the same boot keeps the
@@ -1141,9 +1165,14 @@ fn invalid_replacement_is_refused_while_the_original_worker_runs() {
 
     // An upgrade whose files do not hash to the offered digest is refused by
     // the lifecycle before it takes the bootstrap lock, so the running worker
-    // is never retired and keeps ownership of its journal.
+    // is never retired and keeps ownership of its journal. The offered digest
+    // is neither the running worker's nor the offered files' own hash, so
+    // can_handoff is true and only the pre-lock validation refuses the swap;
+    // retiring before validating would retire the worker and break the boot
+    // assertion below.
     let mismatched = upgraded_bundle(&frozen);
-    let error = chat_lifecycle::ensure(&root, &mismatched, &digest, true).unwrap_err();
+    let unrelated = digest_of(&upgraded_bundle(&mismatched));
+    let error = chat_lifecycle::ensure(&root, &mismatched, &unrelated, true).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert!(error.to_string().contains("digest mismatch"));
 
