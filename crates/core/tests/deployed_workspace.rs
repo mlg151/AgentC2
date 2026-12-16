@@ -34,6 +34,8 @@ fn treats_cached_capabilities_as_stale_and_does_not_restore_deleted_units() {
     expected["hosts"][0]["units"] = json!([]);
     expected["selectedKey"] = "local/tmux:plain-terminal".into();
     expected["splitKey"] = Value::Null;
+    // The situation room is carried verbatim in the snapshot now.
+    expected["situation"] = file["workspace"]["situation"].clone();
     let snapshot = WorkspaceSnapshot::parse(&to_vec(&file).unwrap()).unwrap();
     assert_eq!(to_value(snapshot).unwrap(), expected);
 }

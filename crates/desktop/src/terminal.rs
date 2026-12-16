@@ -82,6 +82,7 @@ impl Preview {
             managed: terminal.managed,
             stop: None,
             rename: None,
+            workspace_host_id: None,
         })
     }
 

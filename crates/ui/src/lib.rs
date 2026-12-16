@@ -55,6 +55,9 @@ pub fn mount_preview(
     plan_chat_rename: Function,
     capture_pane: Function,
     export_pin: Function,
+    reload_workspace: Function,
+    save_settings: Function,
+    save_layout: Function,
     load_resources: Function,
     acknowledge_attention: Function,
     stop_session: Function,
@@ -67,6 +70,24 @@ pub fn mount_preview(
             .map_err(|_| JsValue::from_str("Invalid preview snapshots"))?;
     // The inbox is a snapshot too: it gives the sidebar something to show.
     let has_snapshot = workspace.is_some() || chat.is_some() || inbox.is_some();
+    // Hoisted so the polling hook below can push external edits — a phone
+    // pin, another desktop's save — into the running panel.
+    let workspace_signal = workspace.map(RwSignal::new);
+    // ponytail: the preview has no tauri event plugin, so the JS side polls
+    // `workspace_snapshot` and pushes changes here; a native event channel
+    // replaces the poll if the preview ever ships one.
+    if let Some(signal) = workspace_signal {
+        let _ = js_sys::Reflect::set(
+            &js_sys::global(),
+            &JsValue::from_str("_agentc2_refresh_workspace"),
+            &Closure::<dyn Fn(String)>::new(move |snapshot: String| {
+                if let Ok(fresh) = serde_json::from_str::<Workspace>(&snapshot) {
+                    signal.set(fresh);
+                }
+            })
+            .into_js_value(),
+        );
+    }
     mount_to_body(move || {
         let status = RwSignal::new(String::from("Loading terminal preview…"));
         let terminal = NodeRef::<html::Div>::new();
@@ -207,7 +228,13 @@ pub fn mount_preview(
                                 selection.set(TerminalAction::Attach(id));
                             }
                         }))}
-                        {workspace.map(|workspace| workspace_panel(workspace, export_pin))}
+                        {workspace_signal.map(|workspace| workspace_panel(
+                            workspace,
+                            export_pin.clone(),
+                            reload_workspace.clone(),
+                            save_settings.clone(),
+                            save_layout.clone(),
+                        ))}
                         {inbox.filter(|inbox| !inbox.items.is_empty() || inbox.error).map(|inbox| {
                             let state = RwSignal::new(inbox);
                             let ack = acknowledge_attention.clone();

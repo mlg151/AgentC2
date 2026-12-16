@@ -1,0 +1,261 @@
+{
+  "attention": [
+    {
+      "at": "2026-01-01T00:00:00.000Z",
+      "detail": "fixture event",
+      "id": "attention-fixture-1",
+      "session": "primary/tmux:hq-abcdef012345",
+      "signature": "fixture-signature"
+    }
+  ],
+  "attentionCursors": {
+    "primary/tmux:hq-abcdef012345": "2026-01-01T00:00:01.000Z"
+  },
+  "cachedUnits": {
+    "local": [
+      {
+        "canAttach": true,
+        "canInterrupt": false,
+        "canResume": false,
+        "canStop": false,
+        "cwd": "/home/dev",
+        "exitCode": null,
+        "id": "plain-terminal",
+        "key": "local/tmux:plain-terminal",
+        "kind": "external-tmux",
+        "managed": false,
+        "presetId": "",
+        "presetName": "",
+        "provider": "terminal",
+        "repository": "",
+        "roeProfile": "unknown",
+        "state": "live",
+        "title": "Local terminal fixture",
+        "transport": "terminal",
+        "updatedAt": null,
+        "worktreeOperation": ""
+      }
+    ],
+    "primary": [
+      {
+        "branch": "main",
+        "canAttach": true,
+        "canInterrupt": true,
+        "canResume": true,
+        "canStop": true,
+        "cwd": "/srv/app",
+        "exitCode": null,
+        "id": "hq-abcdef012345",
+        "key": "primary/tmux:hq-abcdef012345",
+        "kind": "managed",
+        "managed": true,
+        "presetId": "codex",
+        "presetName": "Codex",
+        "provider": "codex",
+        "repository": "/srv/app",
+        "roeProfile": "gated",
+        "state": "live",
+        "title": "Managed fixture",
+        "transport": "terminal",
+        "updatedAt": "2026-01-05T09:00:00.000Z",
+        "worktreeOperation": ""
+      }
+    ]
+  },
+  "cleanupState": {
+    "lastRuns": {
+      "primary/codex": "2026-01-02T00:00:00.000Z"
+    },
+    "results": [
+      {
+        "at": "2026-01-02T00:00:00.000Z",
+        "automatic": true,
+        "bytes": 1024,
+        "detail": "removed 2 sessions",
+        "hostId": "primary",
+        "provider": "codex",
+        "status": "deleted"
+      }
+    ]
+  },
+  "deletedSessions": [
+    "primary/claude:forgotten"
+  ],
+  "exercises": [
+    {
+      "contestants": [
+        "primary/tmux:hq-abcdef012345"
+      ],
+      "id": "0123456789abcdef0123456789abcdef",
+      "version": 1
+    }
+  ],
+  "flashResolved": [
+    "abcdef0123456789abcdef0123456789"
+  ],
+  "futureSection": {
+    "items": [
+      1,
+      2,
+      3
+    ],
+    "nested": {
+      "flag": true
+    }
+  },
+  "loopState": {
+    "primary/tmux:hq-abcdef012345": {
+      "failures": 1,
+      "lastAt": "2026-01-03T00:00:00.000Z"
+    }
+  },
+  "opOrderConflicts": {
+    "order-1": {
+      "at": "2026-01-04T00:00:00.000Z",
+      "detail": "two orders claim the repository",
+      "hostId": "primary",
+      "id": "order-1"
+    }
+  },
+  "openCodePresetMigrated": true,
+  "settings": {
+    "cleanup": [
+      {
+        "days": 30,
+        "enabled": true,
+        "hostId": "primary",
+        "provider": "codex"
+      }
+    ],
+    "hosts": [
+      {
+        "autoForward": true,
+        "enabled": true,
+        "id": "primary",
+        "kind": "ssh",
+        "name": "Primary fixture",
+        "port": 2222,
+        "target": "fixture@not-a-real-host"
+      },
+      {
+        "autoForward": false,
+        "enabled": true,
+        "id": "local",
+        "kind": "local",
+        "name": "Local fixture",
+        "port": 22,
+        "target": "localhost"
+      }
+    ],
+    "notifications": true,
+    "opOrders": [],
+    "presets": [
+      {
+        "args": "",
+        "attentionHooks": true,
+        "command": "codex",
+        "cwd": "",
+        "fullPermissions": true,
+        "hostId": "",
+        "id": "codex",
+        "instructions": "",
+        "loopBreaker": {
+          "autoInterrupt": false,
+          "cooldownMinutes": 15,
+          "enabled": false,
+          "threshold": 4,
+          "windowMinutes": 10
+        },
+        "name": "Codex",
+        "provider": "codex",
+        "roeProfile": "full"
+      },
+      {
+        "args": "",
+        "attentionHooks": true,
+        "command": "claude",
+        "cwd": "",
+        "fullPermissions": true,
+        "hostId": "",
+        "id": "claude",
+        "instructions": "",
+        "loopBreaker": {
+          "autoInterrupt": false,
+          "cooldownMinutes": 15,
+          "enabled": false,
+          "threshold": 4,
+          "windowMinutes": 10
+        },
+        "name": "Claude",
+        "provider": "claude",
+        "roeProfile": ""
+      },
+      {
+        "args": "",
+        "attentionHooks": true,
+        "command": "claude3",
+        "cwd": "",
+        "fullPermissions": true,
+        "hostId": "",
+        "id": "claude-openrouter",
+        "instructions": "",
+        "loopBreaker": {
+          "autoInterrupt": false,
+          "cooldownMinutes": 15,
+          "enabled": false,
+          "threshold": 4,
+          "windowMinutes": 10
+        },
+        "name": "Claude (OpenRouter)",
+        "provider": "claude",
+        "roeProfile": "gated"
+      }
+    ],
+    "roe": {
+      "hostDefaults": {
+        "primary": "gated"
+      },
+      "version": 1
+    }
+  },
+  "workspace": {
+    "metadata": {
+      "local/tmux:plain-terminal": {
+        "color": "blue",
+        "notes": "",
+        "pinned": false,
+        "project": ""
+      },
+      "primary/tmux:hq-abcdef012345": {
+        "notes": "notes survive",
+        "pinned": true,
+        "project": "Fixture 🦀"
+      }
+    },
+    "selectedKey": "primary/tmux:hq-abcdef012345",
+    "splitKey": "local/tmux:plain-terminal",
+    "situation": {
+      "anchorKey": "primary/tmux:hq-abcdef012345",
+      "callsigns": {
+        "primary/tmux:hq-abcdef012345": "07"
+      },
+      "collapsedGroups": [],
+      "focusedPane": "anchor",
+      "groupBy": "host",
+      "ligatures": false,
+      "missionStartedAt": 1735689600000,
+      "rosterCollapsed": false,
+      "shortcuts": {
+        "primary/tmux:hq-abcdef012345": "F9"
+      },
+      "targetKey": "local/tmux:plain-terminal",
+      "urgentFirst": true,
+      "version": 1,
+      "zen": false
+    },
+    "tabs": [
+      "primary/tmux:hq-abcdef012345",
+      "local/tmux:plain-terminal"
+    ]
+  }
+}

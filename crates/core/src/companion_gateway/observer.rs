@@ -40,6 +40,11 @@ pub struct ObservedTerminal {
     pub input: Option<tokio::sync::mpsc::UnboundedSender<Input>>,
     /// True when this preview created the session, so the phone may stop it.
     pub managed: bool,
+    /// The workspace's configured host this preview's sessions belong to when
+    /// a writable store is shared, so pins use the real workspace identity
+    /// (the deployed rule requires the host to exist in settings.hosts).
+    /// `None` keeps the preview's own host id.
+    pub workspace_host_id: Option<String>,
     /// Ends the managed session on the host. Supplied by the desktop so the
     /// phone reuses its ownership checks instead of reimplementing them.
     pub stop: Option<StopSession>,
@@ -76,11 +81,22 @@ pub(super) fn inventory(
         // started `hq-` session is still not ours to end.
         let managed = source.managed;
         let kind = if managed { "managed" } else { "external-tmux" };
-        hosts.push(json!({"id": source.host_id, "name": "Preview terminal", "target": "", "connected": !closed}));
-        let key = format!("{}/{}", source.host_id, source.name);
+        // The real workspace identity: with a writable store shared, sessions
+        // are advertised under the store's first configured host, so the
+        // deployed eligibility rule (the host must exist in settings.hosts)
+        // accepts a pin on an advertised row. Without one, the preview host
+        // stands in. The key shape is the deployed `host/tmux:name`.
+        let host_id = source
+            .workspace_host_id
+            .as_deref()
+            .unwrap_or(source.host_id.as_str());
+        hosts.push(
+            json!({"id": host_id, "name": "Preview terminal", "target": "", "connected": !closed}),
+        );
+        let key = format!("{host_id}/tmux:{}", source.name);
         sessions.push(json!({
             "key": key,
-            "id": source.name, "hostId": source.host_id, "hostName": "Preview terminal",
+            "id": source.name, "hostId": host_id, "hostName": "Preview terminal",
             "provider": "terminal", "transport": "terminal", "title": source.name, "cwd": "", "updatedAt": null,
             // The PWA treats a row as managed when either flag says so, and its
             // attention inbox only shows managed sessions.
@@ -551,17 +567,6 @@ impl View {
                     }
                 }
             }
-            "session:pin" => {
-                // Pinning edits workspace.json, which this preview never writes:
-                // it only exports a changed copy. Name that instead of pretending
-                // the operation is unknown.
-                send_json_error(
-                    socket,
-                    Some(&request.id),
-                    "Pinning edits workspace.json, which the preview never writes. Pin from the desktop workspace, or use --workspace-pin-export.",
-                )
-                .await
-            }
             _ => {
                 send_json_error(socket, Some(&request.id), "Unsupported companion operation").await
             }
@@ -732,8 +737,10 @@ fn decode(pending: &mut Vec<u8>, bytes: &[u8]) -> String {
 /// Terminal methods the request router handles. Kept next to the match so the
 /// two are read together; the gateway's `TERMINAL_METHODS` is checked against it.
 /// Only the cross-side test reads it, so it exists for that check alone.
+/// `session:pin` is not here: the gateway commits pins through the shared
+/// workspace store in the connection loop.
 #[cfg(test)]
-pub(super) const HANDLED: [&str; 14] = [
+pub(super) const HANDLED: [&str; 13] = [
     "terminal:open",
     "terminal:ready",
     "terminal:state",
@@ -746,7 +753,6 @@ pub(super) const HANDLED: [&str; 14] = [
     "stop",
     "interrupt",
     "session:rename",
-    "session:pin",
     "create",
 ];
 
