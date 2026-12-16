@@ -382,7 +382,9 @@ pub fn mount_situation_room(
             if let Some(selected) = restored.selected_key() {
                 initial_tabs.push(selected.to_owned());
             }
-            if let Some(split) = restored.split_key() && !initial_tabs.iter().any(|tab| tab == split) {
+            if let Some(split) = restored.split_key()
+                && !initial_tabs.iter().any(|tab| tab == split)
+            {
                 initial_tabs.push(split.to_owned());
             }
         }
@@ -520,8 +522,7 @@ pub fn mount_overwatch(
                             &reply.as_string().unwrap_or_default(),
                         )
                     {
-                        previews
-                            .set(rows.into_iter().map(|row| (row.key.clone(), row)).collect());
+                        previews.set(rows.into_iter().map(|row| (row.key.clone(), row)).collect());
                     }
                 }
             });

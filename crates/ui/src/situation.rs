@@ -346,11 +346,7 @@ pub fn roster_view(
     // merges them here rather than expecting pre-filled units.
     let mut filtered: Vec<RosterUnit> = units
         .iter()
-        .filter(|unit| {
-            filter.host.is_empty()
-                || filter.host == "all"
-                || unit.host == filter.host
-        })
+        .filter(|unit| filter.host.is_empty() || filter.host == "all" || unit.host == filter.host)
         .filter(|unit| {
             filter.provider.is_empty()
                 || filter.provider == "all"

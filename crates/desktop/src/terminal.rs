@@ -274,6 +274,20 @@ pub(super) async fn terminal_attach(
     preview: State<'_, Preview>,
     id: String,
 ) -> Result<Vec<TmuxSession>, String> {
+    // The room selects by the workspace key (`host/session`): on the local
+    // route only a `local/` prefix may attach, so a same-named session on
+    // another host can never receive this route's keystrokes. On the SSH
+    // route the inventory is already that host's, so a prefix is stripped
+    // after validation.
+    let id = match id.split_once('/') {
+        Some((host, suffix)) if host == "local" || preview.ssh.is_some() => suffix.to_owned(),
+        Some((host, _)) => {
+            return Err(format!(
+                "This session belongs to host \"{host}\"; the preview route is local and cannot reach it"
+            ));
+        }
+        None => id,
+    };
     if id.is_empty() || id.len() > 80 {
         return Err("Invalid tmux session name".into());
     }

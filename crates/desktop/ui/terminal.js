@@ -110,7 +110,21 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
             await write(Uint8Array.from(event.bytes));
           }
         }
-        if (signal.aborted || gap || batch.disconnected) break;
+        if (signal.aborted || gap) break;
+        if (batch.disconnected) {
+          // The deployed client reconnects on its own: drop anything still
+          // in flight (never replayed) and re-attach once per outage.
+          pendingInput = 0;
+          inputQueue = Promise.resolve();
+          setStatus('Connection lost. Reconnecting terminal…');
+          try {
+            await invoke('terminal_reconnect');
+          } catch (error) {
+            setStatus(`Could not reconnect: ${error}`);
+            break;
+          }
+          continue;
+        }
         if (batch.ready && !acceptingInput) {
           acceptingInput = true;
           term.options.disableStdin = inputFailed;

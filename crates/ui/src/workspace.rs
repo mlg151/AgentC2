@@ -246,8 +246,13 @@ impl Workspace {
         match self.metadata.get_mut(key) {
             Some(entry) => entry.pinned = pinned,
             None => {
-                self.metadata
-                    .insert(key.to_owned(), Metadata { pinned, project: String::new() });
+                self.metadata.insert(
+                    key.to_owned(),
+                    Metadata {
+                        pinned,
+                        project: String::new(),
+                    },
+                );
             }
         }
         let project = self

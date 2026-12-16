@@ -461,19 +461,15 @@ pub(super) fn situation_room(
                 pane,
             );
             let (next, _, _) = situation::resolve_slots(&next_tabs, &next);
-            let roster_now = units.get_untracked();
-            let id = roster_now
-                .iter()
-                .find(|unit| unit.key == key)
-                .map(|unit| unit.id.clone());
             let owns_attachment = next.focused_pane == pane;
             tabs.set(next_tabs);
             situation.set(next);
             dirty.set(true);
-            // Only the pane that owns the live attachment replaces it; the
-            // other pane keeps a read-only snapshot, as deployed.
-            if owns_attachment && let Some(id) = id {
-                selection.set(crate::TerminalAction::Attach(id));
+            // Only the pane that owns the live attachment replaces it, and
+            // it is selected by the host-verified workspace key so a
+            // same-named session on another host can never take it.
+            if owns_attachment {
+                selection.set(crate::TerminalAction::Attach(key.clone()));
             }
             status.set(format!("Opened {key}"));
         }
@@ -503,7 +499,7 @@ pub(super) fn situation_room(
                 .as_deref()
                 .and_then(|key| roster_now.iter().find(|unit| unit.key == key))
             {
-                Some(unit) => selection.set(crate::TerminalAction::Attach(unit.id.clone())),
+                Some(unit) => selection.set(crate::TerminalAction::Attach(unit.key.clone())),
                 None => selection.set(crate::TerminalAction::Open),
             }
         }
@@ -529,7 +525,7 @@ pub(super) fn situation_room(
                 .as_deref()
                 .and_then(|key| roster_now.iter().find(|unit| unit.key == key))
             {
-                Some(unit) => selection.set(crate::TerminalAction::Attach(unit.id.clone())),
+                Some(unit) => selection.set(crate::TerminalAction::Attach(unit.key.clone())),
                 None => selection.set(crate::TerminalAction::Open),
             }
         }
@@ -1093,7 +1089,7 @@ pub(super) fn situation_room(
                                 let letter = match pane { Pane::Anchor => "A", Pane::Target => "B" };
                                 let callsign = unit.callsign.clone().unwrap_or_else(|| "--".to_owned());
                                 let (code, label, tone, _) = situation::unit_state(unit, false);
-                                let unit_id = unit.id.clone();
+                                let unit_key = unit.key.clone();
                                 let key_owned = key.to_owned();
                                 let cycle = cycle_target;
                                 let close = close_view;
@@ -1140,7 +1136,7 @@ pub(super) fn situation_room(
                                         </header>
                                         <div class="pane-toolbar">
                                             <button type="button" disabled=move || !can_attach.get()
-                                                on:click=move |_| selection.set(crate::TerminalAction::Attach(unit_id.clone()))>"Attach"</button>
+                                                on:click=move |_| selection.set(crate::TerminalAction::Attach(unit_key.clone()))>"Attach"</button>
                                             <button type="button" disabled=move || !can_detach.get()
                                                 on:click=move |_| selection.set(crate::TerminalAction::Detach)>"Detach terminal"</button>
                                             <button type="button" disabled=move || !can_reconnect.get()
