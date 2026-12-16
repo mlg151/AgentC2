@@ -320,10 +320,7 @@ pub fn provider_plan(
     });
     // The deployed transport rule: a terminal provider, an existing
     // background agent, or a custom command always runs in the terminal.
-    let transport = if provider == "terminal"
-        || request.agent_id.is_some()
-        || custom_command
-    {
+    let transport = if provider == "terminal" || request.agent_id.is_some() || custom_command {
         "terminal"
     } else {
         request.transport.as_deref().unwrap_or("chat")
@@ -413,7 +410,11 @@ pub fn provider_plan(
         provider: provider.to_owned(),
         cwd: request.cwd.clone(),
         title: launch::normalize_title(provider, request.title.as_deref().unwrap_or("")),
-        window: if transport == "chat" { "chat" } else { "terminal" },
+        window: if transport == "chat" {
+            "chat"
+        } else {
+            "terminal"
+        },
         launch,
         // An attach keeps the original process's mode, which the inventory
         // reports as unknown, exactly as deployed.
@@ -471,7 +472,16 @@ pub async fn create_provider(
     let wrapper = launch_wrapper_fragment(launch.launch);
     let setup_window = format!("{name}:setup");
     let steps: Vec<Vec<&str>> = vec![
-        vec!["new-session", "-d", "-s", name, "-n", "setup", "-c", launch.cwd],
+        vec![
+            "new-session",
+            "-d",
+            "-s",
+            name,
+            "-n",
+            "setup",
+            "-c",
+            launch.cwd,
+        ],
         vec!["set-option", "-t", name, "@hq_provider", launch.provider],
         vec!["set-option", "-t", name, "@hq_title", launch.title],
         vec!["set-option", "-t", name, "@hq_cwd", launch.cwd],
@@ -632,8 +642,7 @@ mod tests {
         assert_eq!(plan.roe_profile, "full");
         assert!(plan.preset_id.is_empty());
         assert_eq!(
-            plan.launch,
-            "bash -lic '/usr/bin/zsh -l -i'",
+            plan.launch, "bash -lic '/usr/bin/zsh -l -i'",
             "the deployed bash -lic wrapper carries the shell"
         );
     }
@@ -664,13 +673,19 @@ mod tests {
             ("antigravity", "--dangerously-skip-permissions"),
             ("opencode", "--auto"),
         ] {
-            let plan = provider_plan(&request(Some(provider), Some("terminal")), &[], "/bin/sh")
-                .unwrap();
-            assert!(plan.launch.contains(flag), "{provider} lost its full-permissions flag");
+            let plan =
+                provider_plan(&request(Some(provider), Some("terminal")), &[], "/bin/sh").unwrap();
+            assert!(
+                plan.launch.contains(flag),
+                "{provider} lost its full-permissions flag"
+            );
             let mut resume = request(Some(provider), Some("terminal"));
             resume.conversation_id = Some("00000000-0000-4000-8000-000000000000".into());
             let plan = provider_plan(&resume, &[], "/bin/sh").unwrap();
-            assert!(plan.launch.contains(flag), "{provider} resume lost the flag");
+            assert!(
+                plan.launch.contains(flag),
+                "{provider} resume lost the flag"
+            );
             assert!(
                 plan.launch.contains("00000000-0000-4000-8000-000000000000"),
                 "{provider} resume lost the conversation"
@@ -1130,10 +1145,18 @@ mod create_provider_proof {
             )
         };
         // The setup window is gone: one window carries the launch.
-        let (ok, value) =
-            tmux(&["display-message", "-p", "-t", name, "#{history_limit}|#{session_windows}"]);
+        let (ok, value) = tmux(&[
+            "display-message",
+            "-p",
+            "-t",
+            name,
+            "#{history_limit}|#{session_windows}",
+        ]);
         assert!(ok, "the created session must be readable by tmux");
-        assert_eq!(value, "50000|1", "the deployed history limit and window count");
+        assert_eq!(
+            value, "50000|1",
+            "the deployed history limit and window count"
+        );
         for (option, expected) in [
             ("@hq_provider", "codex"),
             ("@hq_title", "AgentC2 launch permissions test"),
@@ -1142,10 +1165,16 @@ mod create_provider_proof {
             ("@hq_roe", "full"),
         ] {
             let (ok, value) = tmux(&["show-options", "-qv", "-t", name, option]);
-            assert!(ok && value == expected, "{option} read back {value:?}, want {expected:?}");
+            assert!(
+                ok && value == expected,
+                "{option} read back {value:?}, want {expected:?}"
+            );
         }
         let (ok, value) = tmux(&["show-options", "-qv", "-t", name, "mouse"]);
-        assert!(ok && value == "off", "the deployed create turns mouse mode off");
+        assert!(
+            ok && value == "off",
+            "the deployed create turns mouse mode off"
+        );
         // The pane exits immediately; wait for the wrapper to record the status.
         let mut recorded = String::new();
         for _ in 0..50 {

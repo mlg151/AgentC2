@@ -47,9 +47,7 @@ fn submit_create(
             // so the launch dialog's refusals (capability gate, invalid
             // options) are visible instead of swallowed.
             Err(error) => {
-                let reason = error
-                    .as_string()
-                    .unwrap_or_else(|| format!("{error:?}"));
+                let reason = error.as_string().unwrap_or_else(|| format!("{error:?}"));
                 status.set(format!("Could not start the session: {reason}"));
             }
         }
@@ -88,9 +86,9 @@ async fn load_capability_reports(
     // The deployed default for a provider launch is chat; pick it only when
     // the worker supports the provider.
     if create_provider.get() != "terminal"
-        && reports.iter().any(|report| {
-            report.provider == create_provider.get() && report.status == "supported"
-        })
+        && reports
+            .iter()
+            .any(|report| report.provider == create_provider.get() && report.status == "supported")
     {
         create_transport.set(String::from("chat"));
     }

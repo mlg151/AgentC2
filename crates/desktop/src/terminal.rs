@@ -218,27 +218,21 @@ pub(super) async fn terminal_create(
     // A plain terminal launch runs the account's login shell, resolved on the
     // host; provider launches never need it.
     let shell = super::session_ops::login_shell(preview.route(), &preview.home).await;
-    let plan = super::session_ops::provider_plan(
-        &request,
-        &workspace_presets(workspace.inner()),
-        &shell,
-    )?;
+    let plan =
+        super::session_ops::provider_plan(&request, &workspace_presets(workspace.inner()), &shell)?;
     // Structured chat is offered only when the worker reports support; the
     // refusal names the Terminal fallback, exactly as deployed.
     if plan.window == "chat" {
         let host = preview.chat_host();
-        let reports =
-            crate::chat_connect::chat_worker_capabilities(host.clone(), None)
-                .await
-                .map_err(|error| {
-                    format!(
-                        "{error}. Select Terminal in the launch dialog to use the existing CLI flow."
-                    )
-                })?;
-        let reports: Vec<agentc2_core::launch::Capability> =
-            serde_json::from_value(reports).map_err(|_| {
-                "Worker did not report the full provider capability set".to_owned()
+        let reports = crate::chat_connect::chat_worker_capabilities(host.clone(), None)
+            .await
+            .map_err(|error| {
+                format!(
+                    "{error}. Select Terminal in the launch dialog to use the existing CLI flow."
+                )
             })?;
+        let reports: Vec<agentc2_core::launch::Capability> = serde_json::from_value(reports)
+            .map_err(|_| "Worker did not report the full provider capability set".to_owned())?;
         agentc2_core::launch::require_chat_capability(&plan.provider, "chat", &reports)?;
         // The deployed structured chat: a stamped placeholder plus one worker
         // command. The terminal view opens on the placeholder like any other

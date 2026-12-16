@@ -249,9 +249,7 @@ fn ssh_attachment_keeps_host_verification_and_rejects_command_syntax() {
     assert!(capture.get_argv().iter().any(|arg| arg == "-T"));
     assert_eq!(
         capture.get_argv()[12..],
-        [
-            "env TERM=xterm-256color tmux capture-pane -p -J -t =hq-012345abcdef: -S -50000"
-        ]
+        ["env TERM=xterm-256color tmux capture-pane -p -J -t =hq-012345abcdef: -S -50000"]
     );
     assert!(history::history_command(route, "name:other-window", Path::new(".")).is_err());
     for bad in ["", "bad;id", "$(id)", "two words", "bad\nname"] {

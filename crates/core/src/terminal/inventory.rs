@@ -70,7 +70,12 @@ pub async fn session_option(
     validate_name(name)?;
     // The deployed `tmux_option` syntax: `-qv` reads one option verbatim and
     // reports an unset option as empty instead of an error.
-    let command = tmux_command(route, home, false, &["show-options", "-qv", "-t", name, option])?;
+    let command = tmux_command(
+        route,
+        home,
+        false,
+        &["show-options", "-qv", "-t", name, option],
+    )?;
     let text = timeout(Duration::from_secs(15), read_tmux(&command, 64 * 1024))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux option read timed out"))??;
@@ -87,8 +92,12 @@ pub async fn set_session_title(
     title: &str,
 ) -> io::Result<()> {
     validate_name(name)?;
-    let command =
-        tmux_command(route, home, false, &["set-option", "-t", name, "--", "@hq_title", title])?;
+    let command = tmux_command(
+        route,
+        home,
+        false,
+        &["set-option", "-t", name, "--", "@hq_title", title],
+    )?;
     timeout(Duration::from_secs(15), read_tmux(&command, 64 * 1024))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux rename timed out"))?
@@ -123,16 +132,12 @@ pub async fn interrupt_session(route: Route<'_>, home: &Path, name: &str) -> io:
 /// arguments and process bounds as the tmux helpers, and return its stdout.
 /// The deployed create uses this shape of host call for the steps tmux cannot
 /// do (resolving the user's login shell); argv never passes through a shell.
-pub async fn run_host_command(
-    route: Route<'_>,
-    home: &Path,
-    argv: &[&str],
-) -> io::Result<String> {
+pub async fn run_host_command(route: Route<'_>, home: &Path, argv: &[&str]) -> io::Result<String> {
     let mut command = match route {
         Route::Local => {
-            let (program, args) = argv
-                .split_first()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Host command is empty"))?;
+            let (program, args) = argv.split_first().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "Host command is empty")
+            })?;
             let mut command = portable_pty::CommandBuilder::new(program);
             command.args(args);
             command.cwd(home);
@@ -186,8 +191,12 @@ pub async fn run_host_command(
     let text = timeout(Duration::from_secs(15), read_tmux(&command, 64 * 1024))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "host command timed out"))??;
-    String::from_utf8(text)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "host command output is not UTF-8"))
+    String::from_utf8(text).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "host command output is not UTF-8",
+        )
+    })
 }
 
 /// Run one tmux argv on the route, for commands the preview assembles itself
@@ -342,10 +351,9 @@ mod tests {
         assert_eq!(unescape_format(""), "");
         // The stamped metadata rides the same escaping: a cwd with a space and
         // a title with a delimiter both survive the round trip.
-        let stamped = session(
-            "hq-012345abcdef|0|0|codex|sh||12||My\\ title|full|/work\\ space|codex-preset",
-        )
-        .unwrap();
+        let stamped =
+            session("hq-012345abcdef|0|0|codex|sh||12||My\\ title|full|/work\\ space|codex-preset")
+                .unwrap();
         assert_eq!(stamped.title, "My title");
         assert_eq!(stamped.cwd, "/work space");
         assert_eq!(stamped.preset_id, "codex-preset");

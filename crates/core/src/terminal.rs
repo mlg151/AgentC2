@@ -141,7 +141,12 @@ async fn read_tmux(command: &CommandBuilder, limit: u64) -> io::Result<Vec<u8>> 
 fn attach_command(route: Route<'_>, name: &str, home: &Path) -> io::Result<CommandBuilder> {
     validate_name(name)?;
     // Exact targeting avoids falling through to another session on a stale name.
-    tmux_command(route, home, true, &["attach-session", "-t", &format!("={name}")])
+    tmux_command(
+        route,
+        home,
+        true,
+        &["attach-session", "-t", &format!("={name}")],
+    )
 }
 
 fn validate_name(name: &str) -> io::Result<()> {
