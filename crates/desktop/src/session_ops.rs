@@ -152,10 +152,17 @@ pub fn launch_wrapper(command: &[String]) -> String {
         .map(|part| shell_quote(part))
         .collect::<Vec<_>>()
         .join(" ");
+    launch_wrapper_fragment(&inner)
+}
+
+/// The deployed exit-recording wrapper around an already-assembled launch
+/// fragment. The provider plan's `bash -lic` string is shell-complete, so it
+/// goes into the `if` unquoted, exactly as the deployed create embeds it.
+pub fn launch_wrapper_fragment(launch: &str) -> String {
     format!(
         "tmux set-window-option -t \"$TMUX_PANE\" remain-on-exit on; \
          tmux set-option -pu -t \"$TMUX_PANE\" @hq_process_exit; \
-         if {inner}; then hq_exit=0; else hq_exit=$?; fi; \
+         if {launch}; then hq_exit=0; else hq_exit=$?; fi; \
          tmux set-option -p -t \"$TMUX_PANE\" @hq_process_exit \"$$:$hq_exit\" || :; \
          exit \"$hq_exit\""
     )
@@ -461,7 +468,7 @@ pub async fn create_provider(
     if !is_managed(name) {
         return Err("Only managed sessions can be created".into());
     }
-    let wrapper = launch_wrapper(&[launch.launch.to_owned()]);
+    let wrapper = launch_wrapper_fragment(launch.launch);
     let setup_window = format!("{name}:setup");
     let steps: Vec<Vec<&str>> = vec![
         vec!["new-session", "-d", "-s", name, "-n", "setup", "-c", launch.cwd],
@@ -1072,6 +1079,122 @@ mod launch_proof {
                 None => std::env::remove_var("TMUX_TMPDIR"),
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod create_provider_proof {
+    use super::*;
+
+    /// The deployed two-stage create under real tmux: the ownership metadata
+    /// the inventory reads back, `mouse off`, `history-limit` 50000 set before
+    /// the window exists, one window after the setup window is removed, and
+    /// the exit-recording wrapper — the same assertions the deployed
+    /// launch-modes check makes about a real provider launch.
+    #[test]
+    fn the_provider_create_stamps_metadata_and_records_the_exit() {
+        let scratch = tempfile::tempdir().unwrap();
+        // SAFETY: the shared lock serialises environment changes, and the
+        // previous value is restored before returning.
+        let _serial = super::tmux_env::lock();
+        let previous = std::env::var_os("TMUX_TMPDIR");
+        unsafe { std::env::set_var("TMUX_TMPDIR", scratch.path()) };
+        let name = "hq-fedcba987654";
+        // A failing command stands in for the provider CLI, which is not
+        // installed on this host; the create path never sees the difference.
+        let plan = ProviderLaunch {
+            provider: "codex",
+            cwd: "/tmp",
+            title: "AgentC2 launch permissions test",
+            window: "terminal",
+            launch: "bash -lic 'exit 7'",
+            roe_profile: "full",
+            preset_id: "codex-full",
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let created = runtime.block_on(create_provider(
+            agentc2_core::terminal::Route::Local,
+            scratch.path(),
+            name,
+            &plan,
+        ));
+        let tmux = |args: &[&str]| {
+            let output = std::process::Command::new("tmux")
+                .args(args)
+                .env_remove("TMUX")
+                .output()
+                .unwrap();
+            (
+                output.status.success(),
+                String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+            )
+        };
+        // The setup window is gone: one window carries the launch.
+        let (ok, value) =
+            tmux(&["display-message", "-p", "-t", name, "#{history_limit}|#{session_windows}"]);
+        assert!(ok, "the created session must be readable by tmux");
+        assert_eq!(value, "50000|1", "the deployed history limit and window count");
+        for (option, expected) in [
+            ("@hq_provider", "codex"),
+            ("@hq_title", "AgentC2 launch permissions test"),
+            ("@hq_cwd", "/tmp"),
+            ("@hq_preset_id", "codex-full"),
+            ("@hq_roe", "full"),
+        ] {
+            let (ok, value) = tmux(&["show-options", "-qv", "-t", name, option]);
+            assert!(ok && value == expected, "{option} read back {value:?}, want {expected:?}");
+        }
+        let (ok, value) = tmux(&["show-options", "-qv", "-t", name, "mouse"]);
+        assert!(ok && value == "off", "the deployed create turns mouse mode off");
+        // The pane exits immediately; wait for the wrapper to record the status.
+        let mut recorded = String::new();
+        for _ in 0..50 {
+            let (ok, value) =
+                // @hq_process_exit is a pane option: the `-p` scope read the
+                // launch proof uses, not the session-scope `-qv`.
+                tmux(&["show-options", "-p", "-t", name, "-v", "@hq_process_exit"]);
+            if ok && !value.is_empty() {
+                recorded = value;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let (_, status) = recorded
+            .split_once(':')
+            .unwrap_or_else(|| panic!("no exit recorded; got {recorded:?}"));
+        assert_eq!(status, "7", "the wrapper must record the real exit code");
+        // The inventory reads the stamped metadata back, so a later stop,
+        // rename, interrupt, and resume all classify the row.
+        let listed = runtime
+            .block_on(agentc2_core::terminal::list_sessions(
+                agentc2_core::terminal::Route::Local,
+                scratch.path(),
+            ))
+            .unwrap_or_else(|error| panic!("inventory failed: {error}"));
+        let _ = runtime.block_on(agentc2_core::terminal::kill_session(
+            agentc2_core::terminal::Route::Local,
+            scratch.path(),
+            name,
+        ));
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("TMUX_TMPDIR", value),
+                None => std::env::remove_var("TMUX_TMPDIR"),
+            }
+        }
+        assert!(created.is_ok(), "the create must succeed: {created:?}");
+        let row = listed
+            .iter()
+            .find(|row| row.id == name)
+            .expect("the created session must be listed");
+        assert_eq!(row.provider, "codex");
+        assert_eq!(row.kind, "managed");
+        assert_eq!(row.title, "AgentC2 launch permissions test");
+        assert_eq!(row.roe_profile, "full");
+        assert_eq!(row.cwd, "/tmp");
+        assert_eq!(row.preset_id, "codex-full");
+        assert_eq!(row.state, "exited");
+        assert_eq!(row.exit_code, Some(7));
     }
 }
 

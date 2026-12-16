@@ -68,7 +68,9 @@ pub async fn session_option(
     option: &str,
 ) -> io::Result<String> {
     validate_name(name)?;
-    let command = tmux_command(route, home, false, &["show-option", "-pv", "-t", name, option])?;
+    // The deployed `tmux_option` syntax: `-qv` reads one option verbatim and
+    // reports an unset option as empty instead of an error.
+    let command = tmux_command(route, home, false, &["show-options", "-qv", "-t", name, option])?;
     let text = timeout(Duration::from_secs(15), read_tmux(&command, 64 * 1024))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux option read timed out"))??;
@@ -207,6 +209,27 @@ async fn list(command: &CommandBuilder) -> io::Result<Vec<TmuxSession>> {
     Ok(text.lines().filter_map(session).collect())
 }
 
+/// Undo the tmux `q:` format escaping. tmux prefixes characters that could
+/// confuse a shell — space, quote, dollar, the delimiter itself — with a
+/// backslash, while the deployed inventory reads raw option values, so the
+/// Rust reader must strip them back. A value tmux never escaped passes
+/// through unchanged, and an older tmux that escapes fewer characters keeps
+/// working for the same reason.
+fn unescape_format(value: &str) -> String {
+    let mut unescaped = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(escaped) = chars.next() {
+                unescaped.push(escaped);
+            }
+        } else {
+            unescaped.push(ch);
+        }
+    }
+    unescaped
+}
+
 fn session(line: &str) -> Option<TmuxSession> {
     // Eight fields in older fixtures, nine once `@hq_title` is present, and
     // twelve once the launch metadata (`@hq_roe`, `@hq_cwd`, `@hq_preset_id`)
@@ -216,14 +239,18 @@ fn session(line: &str) -> Option<TmuxSession> {
         fields.next()?,
         fields.next()?,
         fields.next()?,
-        fields.next()?,
-        fields.next()?,
+        unescape_format(fields.next()?),
+        unescape_format(fields.next()?),
     );
-    let (status, pid, recorded) = (fields.next()?, fields.next()?, fields.next()?);
-    let title = fields.next().unwrap_or_default();
-    let roe_profile = fields.next().unwrap_or_default();
-    let cwd = fields.next().unwrap_or_default();
-    let preset_id = fields.next().unwrap_or_default();
+    let (status, pid, recorded) = (
+        fields.next()?,
+        fields.next()?,
+        unescape_format(fields.next()?),
+    );
+    let title = unescape_format(fields.next().unwrap_or_default());
+    let roe_profile = unescape_format(fields.next().unwrap_or_default());
+    let cwd = unescape_format(fields.next().unwrap_or_default());
+    let preset_id = unescape_format(fields.next().unwrap_or_default());
     if validate_name(name).is_err() || name.contains(':') {
         return None;
     }
@@ -238,7 +265,7 @@ fn session(line: &str) -> Option<TmuxSession> {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     });
-    let provider = match (managed, option) {
+    let provider = match (managed, option.as_str()) {
         (true, "terminal") => Some("terminal"),
         (true, "codex") => Some("codex"),
         (true, "claude") => Some("claude"),
@@ -249,7 +276,7 @@ fn session(line: &str) -> Option<TmuxSession> {
     let (provider, kind) = match provider {
         Some(provider) => (provider, "managed"),
         None => (
-            match command {
+            match command.as_str() {
                 "codex" => "codex",
                 "claude" => "claude",
                 "agy" => "antigravity",
@@ -297,6 +324,33 @@ fn session(line: &str) -> Option<TmuxSession> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_q_format_escaping_round_trips_titles_with_spaces() {
+        // tmux's `q:` escapes spaces, quotes, dollars, and delimiters with a
+        // backslash; the deployed reader sees raw values, so the parser must
+        // strip them back. What tmux never escaped passes through untouched.
+        assert_eq!(
+            unescape_format("AgentC2\\ launch\\ permissions\\ test"),
+            "AgentC2 launch permissions test"
+        );
+        assert_eq!(
+            unescape_format("a\\ b\\\\c\\\"d\\'e\\$f\\|g"),
+            "a b\\c\"d'e$f|g"
+        );
+        assert_eq!(unescape_format("plain"), "plain");
+        assert_eq!(unescape_format(""), "");
+        // The stamped metadata rides the same escaping: a cwd with a space and
+        // a title with a delimiter both survive the round trip.
+        let stamped = session(
+            "hq-012345abcdef|0|0|codex|sh||12||My\\ title|full|/work\\ space|codex-preset",
+        )
+        .unwrap();
+        assert_eq!(stamped.title, "My title");
+        assert_eq!(stamped.cwd, "/work space");
+        assert_eq!(stamped.preset_id, "codex-preset");
+        assert_eq!(stamped.roe_profile, "full");
+    }
 
     #[test]
     fn parses_deployed_provider_rules_and_quotes_remote_format() {
