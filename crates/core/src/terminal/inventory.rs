@@ -44,24 +44,14 @@ pub async fn list_sessions(route: Route<'_>, home: &Path) -> io::Result<Vec<Tmux
 }
 
 fn inventory_command(route: Route<'_>, home: &Path) -> io::Result<CommandBuilder> {
-    let mut command = tmux_command(route, home, false)?;
-    // OpenSSH joins remote arguments for the login shell. Quote only this
-    // static format; local tmux and WSL receive it as an argv element.
-    let format = if matches!(route, Route::Ssh { .. }) {
-        format!("'{FORMAT}'")
-    } else {
-        FORMAT.to_owned()
-    };
-    command.args(["list-sessions", "-F", &format]);
-    Ok(command)
+    tmux_command(route, home, false, &["list-sessions", "-F", FORMAT])
 }
 
 /// End a managed session on the host with `tmux kill-session`, as the deployed
 /// stop does. The caller owns the ownership checks; this only sends the command.
 pub async fn kill_session(route: Route<'_>, home: &Path, name: &str) -> io::Result<()> {
     validate_name(name)?;
-    let mut command = tmux_command(route, home, false)?;
-    command.args(["kill-session", "-t", name]);
+    let command = tmux_command(route, home, false, &["kill-session", "-t", name])?;
     timeout(Duration::from_secs(15), read_tmux(&command, 64 * 1024))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux stop timed out"))?
@@ -78,8 +68,8 @@ pub async fn set_session_title(
     title: &str,
 ) -> io::Result<()> {
     validate_name(name)?;
-    let mut command = tmux_command(route, home, false)?;
-    command.args(["set-option", "-t", name, "--", "@hq_title", title]);
+    let command =
+        tmux_command(route, home, false, &["set-option", "-t", name, "--", "@hq_title", title])?;
     timeout(Duration::from_secs(15), read_tmux(&command, 64 * 1024))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux rename timed out"))?
@@ -91,8 +81,7 @@ pub async fn set_session_title(
 pub async fn rename_session(route: Route<'_>, home: &Path, from: &str, to: &str) -> io::Result<()> {
     validate_name(from)?;
     validate_name(to)?;
-    let mut command = tmux_command(route, home, false)?;
-    command.args(["rename-session", "-t", from, to]);
+    let command = tmux_command(route, home, false, &["rename-session", "-t", from, to])?;
     timeout(Duration::from_secs(15), read_tmux(&command, 64 * 1024))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux rename timed out"))?
@@ -104,8 +93,7 @@ pub async fn rename_session(route: Route<'_>, home: &Path, from: &str, to: &str)
 /// session command: it signals whatever runs in the pane and never ends it.
 pub async fn interrupt_session(route: Route<'_>, home: &Path, name: &str) -> io::Result<()> {
     validate_name(name)?;
-    let mut command = tmux_command(route, home, false)?;
-    command.args(["send-keys", "-t", name, "C-c"]);
+    let command = tmux_command(route, home, false, &["send-keys", "-t", name, "C-c"])?;
     timeout(Duration::from_secs(15), read_tmux(&command, 64 * 1024))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux interrupt timed out"))?
@@ -121,12 +109,13 @@ pub async fn run_host_command(
     home: &Path,
     argv: &[&str],
 ) -> io::Result<String> {
-    let (program, args) = argv
-        .split_first()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Host command is empty"))?;
     let mut command = match route {
         Route::Local => {
+            let (program, args) = argv
+                .split_first()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Host command is empty"))?;
             let mut command = portable_pty::CommandBuilder::new(program);
+            command.args(args);
             command.cwd(home);
             command
         }
@@ -146,6 +135,16 @@ pub async fn run_host_command(
                     "Invalid SSH target or port",
                 ));
             }
+            // The same remote-line rule as tmux: OpenSSH joins argv without
+            // escaping, so every element is quoted for the remote shell and
+            // the whole command rides as one argument after the target.
+            let mut line = String::new();
+            for (index, arg) in argv.iter().enumerate() {
+                if index > 0 {
+                    line.push(' ');
+                }
+                line.push_str(&crate::launch::shlex_join(arg));
+            }
             let mut ssh = portable_pty::CommandBuilder::new(super::ssh_binary());
             ssh.args([
                 "-o",
@@ -159,11 +158,11 @@ pub async fn run_host_command(
                 "-T",
                 "--",
                 target,
+                &line,
             ]);
             ssh
         }
     };
-    command.args(args);
     command.env("TERM", super::TERM);
     let text = timeout(Duration::from_secs(15), read_tmux(&command, 64 * 1024))
         .await
@@ -175,8 +174,7 @@ pub async fn run_host_command(
 /// Run one tmux argv on the route, for commands the preview assembles itself
 /// (a launch), with the same transport rules as the rest of the terminal.
 pub async fn run_tmux(route: Route<'_>, home: &Path, args: &[&str]) -> io::Result<()> {
-    let mut command = tmux_command(route, home, false)?;
-    command.args(args);
+    let command = tmux_command(route, home, false, args)?;
     timeout(Duration::from_secs(30), read_tmux(&command, 256 * 1024))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux command timed out"))?
@@ -365,10 +363,10 @@ mod tests {
             Path::new("."),
         )
         .unwrap();
-        assert_eq!(
-            ssh.get_argv()[15..],
-            ["list-sessions", "-F", &format!("'{FORMAT}'")]
-        );
+        // The whole tmux invocation rides as one quoted remote line after the
+        // target, so the format string survives OpenSSH's unescaped join.
+        let expected = format!("env TERM=xterm-256color tmux list-sessions -F '{FORMAT}'");
+        assert_eq!(ssh.get_argv()[12..], [expected.as_str()]);
     }
 
     #[cfg(target_os = "linux")]

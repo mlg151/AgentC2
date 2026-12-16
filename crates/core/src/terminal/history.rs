@@ -71,19 +71,22 @@ pub(super) fn history_command(
             "Invalid tmux session name for history",
         ));
     }
-    let mut command = tmux_command(route, home, false)?;
     // Unlike attach-session, capture-pane requires the literal colon to treat
     // the target as an exact session and select its active pane.
-    command.args([
-        "capture-pane",
-        "-p",
-        "-J",
-        "-t",
-        &format!("={name}:"),
-        "-S",
-        "-50000",
-    ]);
-    Ok(command)
+    tmux_command(
+        route,
+        home,
+        false,
+        &[
+            "capture-pane",
+            "-p",
+            "-J",
+            "-t",
+            &format!("={name}:"),
+            "-S",
+            "-50000",
+        ],
+    )
 }
 
 /// The deployed helper returns the last 4,000,000 *code points* of the raw
