@@ -210,16 +210,21 @@ try {
   );
   assert.ok(Date.now() - waited >= 4500, 'the refusal waits out the deadline');
   fs.rmSync(lockFile, { force: true });
-  const readOnly = path.join(directory, 'read-only');
-  fs.mkdirSync(readOnly);
-  const readOnlyStore = new Store(readOnly);
-  fs.chmodSync(readOnly, 0o555);
-  assert.throws(
-    () => readOnlyStore.save('cleanupState', { lastRuns: {}, results: [] }),
-    /EACCES/,
-    'A lock failure that is not contention surfaces unchanged',
-  );
-  fs.chmodSync(readOnly, 0o755);
+  // POSIX-only: chmod does not make a directory read-only on Windows, so the
+  // non-contention EACCES lock-failure path is asserted only where directory
+  // permissions are actually enforced.
+  if (process.platform !== 'win32') {
+    const readOnly = path.join(directory, 'read-only');
+    fs.mkdirSync(readOnly);
+    const readOnlyStore = new Store(readOnly);
+    fs.chmodSync(readOnly, 0o555);
+    assert.throws(
+      () => readOnlyStore.save('cleanupState', { lastRuns: {}, results: [] }),
+      /EACCES/,
+      'A lock failure that is not contention surfaces unchanged',
+    );
+    fs.chmodSync(readOnly, 0o755);
+  }
   handoffStore.acquireCommitLock();
   fs.rmSync(lockFile, { force: true });
   handoffStore.releaseCommitLock();
