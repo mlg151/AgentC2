@@ -613,12 +613,20 @@ fn start_companion(
     };
     #[cfg(not(target_os = "linux"))]
     let _ = share_health;
+    // The live structured chat: the #97 worker behind the gateway's handle-and-
+    // subscription layer, on the host this preview targets. The deployed
+    // `Chats` polls the worker journal at the same 750 ms interval.
+    let chats = agentc2_core::companion_gateway::Chats::new(
+        crate::chat_connect::WorkerChatBackend::new(preview.chat_host()),
+        agentc2_core::companion_gateway::POLL_INTERVAL,
+    );
     Ok(async_runtime::spawn(serve(
         listener,
         access,
         bootstrap,
         workspace,
         Some(source),
+        Some(chats),
         assets,
         revocations,
         invitation,

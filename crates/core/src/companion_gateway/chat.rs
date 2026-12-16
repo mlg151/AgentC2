@@ -66,9 +66,9 @@ pub const CHAT_EVENTS: [&str; 2] = ["chat:state", "chat:events"];
 /// dyn-compatible for the shared registry.
 pub trait ChatBackend: Send + Sync + 'static {
     /// The full four-provider capability report set.
-    fn capabilities(&self) -> Pin<Box<dyn Future<Output = io::Result<Value>> + Send>>;
+    fn capabilities(&self) -> Pin<Box<dyn Future<Output = io::Result<Value>> + Send + '_>>;
     /// The worker's session inventory.
-    fn list(&self) -> Pin<Box<dyn Future<Output = io::Result<Value>> + Send>>;
+    fn list(&self) -> Pin<Box<dyn Future<Output = io::Result<Value>> + Send + '_>>;
     /// One history page after `after`, at most `limit` events.
     fn history(
         &self,
