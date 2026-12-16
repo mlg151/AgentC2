@@ -1,8 +1,136 @@
 use js_sys::{Function, Promise};
 use leptos::{html, prelude::*};
 use serde::Deserialize;
-use wasm_bindgen::JsValue;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
+
+use super::chat_live::{self, Item, TERMINAL_FALLBACK};
+
+/// The live-chat RPC surface the JS side hands the panel: one invoke wrapper
+/// per gateway chat RPC plus the push drain. Every call resolves with the JSON
+/// string the wrapper stringifies and rejects with the preview's error string,
+/// exactly like the offline reader's callbacks.
+#[derive(Clone)]
+pub(super) struct LiveChat {
+    capabilities: Function,
+    list: Function,
+    open: Function,
+    ready: Function,
+    history: Function,
+    submit: Function,
+    take: Function,
+    close: Function,
+    receipt: Function,
+    prune: Function,
+    drain: Function,
+}
+
+impl LiveChat {
+    /// Pull the eleven wrappers out of the object preview.js publishes. A
+    /// missing wrapper means no live chat in this build, and the panel simply
+    /// stays offline.
+    pub(super) fn from_js(value: &JsValue) -> Option<Self> {
+        fn function(object: &JsValue, key: &str) -> Option<Function> {
+            js_sys::Reflect::get(object, &JsValue::from_str(key))
+                .ok()?
+                .dyn_into::<Function>()
+                .ok()
+        }
+        let object = value.dyn_ref::<js_sys::Object>()?;
+        Some(Self {
+            capabilities: function(object, "capabilities")?,
+            list: function(object, "list")?,
+            open: function(object, "open")?,
+            ready: function(object, "ready")?,
+            history: function(object, "history")?,
+            submit: function(object, "submit")?,
+            take: function(object, "take")?,
+            close: function(object, "close")?,
+            receipt: function(object, "receipt")?,
+            prune: function(object, "prune")?,
+            drain: function(object, "drain")?,
+        })
+    }
+}
+
+/// Invoke one wrapper and await it: `Ok(value)` parses the JSON string it
+/// resolves with; `Err(message)` is the rejection the preview uses.
+async fn call_rpc(function: &Function, args: &[JsValue]) -> Result<Value, String> {
+    let array = js_sys::Array::new();
+    for arg in args {
+        array.push(arg);
+    }
+    let reply = function
+        .apply(&JsValue::UNDEFINED, &array)
+        .map_err(|reason| reason.as_string().unwrap_or_else(|| "The live chat call failed".into()))?;
+    match JsFuture::from(Promise::resolve(&reply)).await {
+        Ok(value) => serde_json::from_str(&value.as_string().unwrap_or_default())
+            .map_err(|_| "Invalid live chat response".into()),
+        Err(reason) => {
+            Err(reason.as_string().unwrap_or_else(|| "The live chat call failed".into()))
+        }
+    }
+}
+
+/// One live session row, gated on the worker's capability verdict for its
+/// provider: anything but `supported` falls back to Terminal.
+#[derive(Clone)]
+struct LiveSession {
+    id: String,
+    title: String,
+    provider: String,
+    state: String,
+    host_id: String,
+    supported: bool,
+}
+
+/// A question draft: selected options plus the written answer, by question
+/// position within one question request.
+#[derive(Default, Clone)]
+struct QuestionDraft {
+    selected: Vec<String>,
+    written: String,
+}
+
+#[derive(Default, Clone)]
+struct Open {
+    handle: String,
+    session_id: String,
+    title: String,
+    // The session view the last page carried: state, capabilities, the active
+    // turn, and whether the worker can still stop it.
+    session: Value,
+    items: Vec<Item>,
+    first_sequence: Option<i64>,
+    retained_from: i64,
+    has_earlier: bool,
+    truncated: bool,
+    // The control state the last push carried.
+    connection: String,
+    can_control: bool,
+    controller: Option<String>,
+    pending: Vec<Value>,
+    settling: Vec<Value>,
+    busy: bool,
+    error: Option<String>,
+    // The last submit whose outcome is uncertain: the same command ID can be
+    // retried (the journal deduplicates) but never a new one.
+    uncertain: Option<Value>,
+}
+
+#[derive(Default)]
+struct Live {
+    // 0 idle, 1 loading, 2 ready, 3 failed.
+    phase: u8,
+    sessions: Vec<LiveSession>,
+    open: Option<Open>,
+    error: Option<String>,
+    // Bumped on every open/close so a stale drain callback cannot repaint a
+    // closed view, the deployed `generation.current` guard.
+    generation: u64,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -111,6 +239,1102 @@ fn load(
 
 const UNKNOWN: &str = "Could not check that rename.";
 
+/// Reach the JS global `setInterval` through `js_sys`: the preview has no
+/// timer dependency, and the deployed client hears pushes on a fixed 750 ms
+/// rhythm, so a plain interval is the whole transport. Returns the interval
+/// function itself so the view can tear its interval down later.
+fn interval_function() -> Option<js_sys::Function> {
+    let window = js_sys::global().dyn_into::<js_sys::Object>().ok()?;
+    js_sys::Reflect::get(&window, &JsValue::from_str("setInterval"))
+        .ok()?
+        .dyn_into::<js_sys::Function>()
+        .ok()
+}
+
+/// Reduce one pushed or read page into the open view: fresh events join the
+/// transcript and the page's recovery metadata, control state, and pending
+/// requests/commands replace the view's.
+fn apply_page(open: &mut Open, page: &Value) {
+    let events = page["events"].as_array().cloned().unwrap_or_default();
+    if !events.is_empty() {
+        open.items.extend(chat_live::reduce(&events));
+    }
+    if let Some(sequence) = events.first().and_then(|event| event["sequence"].as_i64()) {
+        open.first_sequence =
+            Some(open.first_sequence.map_or(sequence, |current| current.min(sequence)));
+    }
+    open.retained_from = page["retainedFrom"].as_i64().unwrap_or(open.retained_from);
+    open.has_earlier = open.has_earlier || page["hasMore"].as_bool().unwrap_or(false);
+    open.truncated = page["truncated"].as_bool().unwrap_or(open.truncated);
+    if let Some(session) = page["session"].as_object() {
+        open.session = Value::Object(session.clone());
+    }
+    if let Some(state) = page["state"].as_object() {
+        apply_state(open, state);
+    }
+    open.pending = chat_live::pending_requests(page);
+    open.settling = chat_live::pending_commands(page)
+        .into_iter()
+        .filter(|command| {
+            matches!(
+                command["state"].as_str(),
+                Some("accepted") | Some("dispatching") | Some("unknown")
+            )
+        })
+        .collect();
+}
+
+/// The control state of one page or `take` reply: who may write, and whether
+/// the registry still hears the worker.
+fn apply_state(open: &mut Open, state: &serde_json::Map<String, Value>) {
+    open.connection = state.get("connection").and_then(Value::as_str).unwrap_or("connected").to_owned();
+    open.can_control = state.get("canControl").and_then(Value::as_bool).unwrap_or(false);
+    open.controller = state
+        .get("controller")
+        .and_then(|controller| controller.get("name"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+}
+
+/// Load the capability verdicts and the session list, gating each row on its
+/// provider's verdict: anything but `supported` falls back to Terminal.
+fn live_load(state: RwSignal<Live>, rpc: LiveChat) {
+    state.update(|live| {
+        live.phase = 1;
+        live.error = None;
+    });
+    let (capabilities, list) = (rpc.capabilities.clone(), rpc.list.clone());
+    spawn_local(async move {
+        let caps = call_rpc(&capabilities, &[]).await.ok();
+        let sessions = call_rpc(&list, &[]).await.ok();
+        state.update(|live| {
+            let (Some(caps), Some(sessions)) = (caps, sessions) else {
+                live.phase = 3;
+                live.error = Some("Could not read the live chat sessions.".into());
+                return;
+            };
+            let supported: BTreeMap<String, bool> = caps
+                .as_array()
+                .map(|reports| {
+                    reports
+                        .iter()
+                        .map(|report| {
+                            (
+                                report["provider"].as_str().unwrap_or_default().to_owned(),
+                                chat_live::structured_chat_supported(report),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            live.sessions = sessions
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|row| {
+                            let id = row["id"].as_str()?.to_owned();
+                            let provider = row["provider"].as_str().unwrap_or_default().to_owned();
+                            let title = row["title"].as_str().unwrap_or_default();
+                            let supported_flag =
+                                supported.get(&provider).copied().unwrap_or(false);
+                            Some(LiveSession {
+                                id: id.clone(),
+                                title: if title.is_empty() {
+                                    id
+                                } else {
+                                    title.to_owned()
+                                },
+                                provider,
+                                state: row["state"].as_str().unwrap_or_default().to_owned(),
+                                host_id: row["hostId"].as_str().unwrap_or("local").to_owned(),
+                                supported: supported_flag,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            live.phase = 2;
+        });
+    });
+}
+
+/// Apply one page returned by `ready`/`history`/`prune`, keeping the
+/// generation guard so a late reply cannot repaint a closed or replaced view.
+fn apply_reply(state: RwSignal<Live>, generation: u64, page: Value) {
+    state.update(|live| {
+        if live.generation != generation {
+            return;
+        }
+        let Some(open) = live.open.as_mut() else {
+            return;
+        };
+        open.busy = false;
+        open.error = None;
+        open.uncertain = None;
+        apply_page(open, &page);
+    });
+}
+
+/// One command submission under the open view's identity. A failed submit is
+/// reported as uncertain — the same command ID stays available for an explicit
+/// retry (the journal deduplicates it), and a fresh one is never invented.
+fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value) {
+    let handle = state.with_untracked(|live| {
+        if live.generation != generation {
+            return None;
+        }
+        live.open.as_ref().map(|open| open.handle.clone())
+    });
+    let Some(handle) = handle else {
+        return;
+    };
+    state.update(|live| {
+        if let Some(open) = live.open.as_mut() {
+            open.busy = true;
+        }
+    });
+    let submit = rpc.submit.clone();
+    spawn_local(async move {
+        let result = call_rpc(&submit, &[JsValue::from_str(&handle), JsValue::from_str(&command.to_string())]).await;
+        state.update(|live| {
+            if live.generation != generation {
+                return;
+            }
+            let Some(open) = live.open.as_mut() else {
+                return;
+            };
+            open.busy = false;
+            match result {
+                Ok(_) => open.uncertain = None,
+                Err(error) => {
+                    open.uncertain = Some(json!({"command": command, "error": error}))
+                }
+            }
+        });
+    });
+}
+
+/// Open one session: take a handle, read its first page, and start the push
+/// drain that keeps the transcript live.
+fn live_open(state: RwSignal<Live>, rpc: LiveChat, session: LiveSession) {
+    state.update(|live| {
+        if live.open.is_some() {
+            return;
+        }
+        live.open = Some(Open {
+            handle: String::new(),
+            session_id: session.id.clone(),
+            title: session.title.clone(),
+            session: json!({}),
+            items: Vec::new(),
+            first_sequence: None,
+            retained_from: 0,
+            has_earlier: false,
+            truncated: false,
+            connection: "connected".into(),
+            can_control: false,
+            controller: None,
+            pending: Vec::new(),
+            settling: Vec::new(),
+            busy: true,
+            error: None,
+            uncertain: None,
+        });
+        live.generation += 1;
+    });
+    let generation = state.with_untracked(|live| live.generation);
+    let (open_rpc, ready, drain) = (rpc.open.clone(), rpc.ready.clone(), rpc.drain.clone());
+    spawn_local(async move {
+        let opened = call_rpc(
+            &open_rpc,
+            &[JsValue::from_str(&session.id), JsValue::from_str(&session.host_id)],
+        )
+        .await;
+        let handle = match opened {
+            Ok(value) => value["handle"].as_str().unwrap_or_default().to_owned(),
+            Err(error) => {
+                state.update(|live| {
+                    if live.generation == generation
+                        && let Some(open) = live.open.as_mut()
+                    {
+                        open.busy = false;
+                        open.error = Some(error);
+                    }
+                });
+                return;
+            }
+        };
+        let page = call_rpc(&ready, &[JsValue::from_str(&handle), JsValue::NULL]).await;
+        state.update(|live| {
+            if live.generation != generation {
+                return;
+            }
+            match (live.open.as_mut(), page) {
+                (Some(open), Ok(page)) => {
+                    open.handle = handle.clone();
+                    open.busy = false;
+                    apply_page(open, &page);
+                }
+                (Some(open), Err(error)) => {
+                    open.handle = handle.clone();
+                    open.busy = false;
+                    open.error = Some(error);
+                }
+                _ => {}
+            }
+        });
+        if state.with_untracked(|live| live.open.is_some()) {
+            start_drain(state, drain, generation);
+        }
+    });
+}
+
+/// The push drain: poll the registry's pushes at the deployed 750 ms rhythm
+/// and apply them until the view closes or its generation moves on.
+fn start_drain(state: RwSignal<Live>, drain: Function, generation: u64) {
+    // ponytail: one interval per open view, torn down when the view closes;
+    // the preview has no timer dependency, so `setInterval` is reached
+    // through `js_sys` and the closure leaks with the page like the other
+    // preview polls.
+    let holder = RwSignal::new((None::<js_sys::Function>, None::<JsValue>));
+    let closure = Closure::<dyn Fn()>::new(move || {
+        let current = state.with_untracked(|live| live.generation);
+        let handle = state
+            .with_untracked(|live| live.open.as_ref().map(|open| open.handle.clone()));
+        let stale = current != generation || handle.is_none();
+        if stale {
+            if let (Some(clear), Some(id)) = holder.get_untracked() {
+                let _ = clear.call1(&JsValue::UNDEFINED, &id);
+                holder.set((None, None));
+            }
+            return;
+        }
+        let (drain, state, handle) = (drain.clone(), state, handle.unwrap());
+        spawn_local(async move {
+            let pushed = call_rpc(&drain, &[]).await.unwrap_or_default();
+            state.update(|live| {
+                if live.generation != current {
+                    return;
+                }
+                let Some(open) = live.open.as_mut() else {
+                    return;
+                };
+                for push in pushed.as_array().cloned().unwrap_or_default() {
+                    if push["event"].as_str() != Some("chat:events") {
+                        continue;
+                    }
+                    if push["value"]["id"].as_str() != Some(handle.as_str()) {
+                        continue;
+                    }
+                    apply_page(open, &push["value"]);
+                }
+            });
+        });
+    });
+    let Ok(self_fn) = closure.into_js_value().dyn_into::<js_sys::Function>() else {
+        return;
+    };
+    let Some(interval) = interval_function() else {
+        return;
+    };
+    if let Ok(id) = interval.call2(&JsValue::UNDEFINED, &self_fn, &JsValue::from_f64(750.0)) {
+        holder.set((Some(interval), Some(id)));
+    }
+}
+
+/// Take control of the open view, republishing the control state.
+fn live_take(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
+    let handle = state.with_untracked(|live| {
+        live.open.as_ref().map(|open| open.handle.clone())
+    });
+    let Some(handle) = handle else {
+        return;
+    };
+    state.update(|live| {
+        if let Some(open) = live.open.as_mut() {
+            open.busy = true;
+        }
+    });
+    let take = rpc.take.clone();
+    spawn_local(async move {
+        let result = call_rpc(&take, &[JsValue::from_str(&handle)]).await;
+        state.update(|live| {
+            if live.generation != generation {
+                return;
+            }
+            let Some(open) = live.open.as_mut() else {
+                return;
+            };
+            open.busy = false;
+            match result {
+                Ok(state) => {
+                    if let Some(object) = state.as_object() {
+                        apply_state(open, object);
+                    }
+                }
+                Err(error) => open.error = Some(error),
+            }
+        });
+    });
+}
+
+/// Close the open view: bump the generation, which stops the drain, and drop
+/// the handle through the registry's `close`.
+fn live_close(state: RwSignal<Live>, rpc: LiveChat) {
+    let handle = state.with_untracked(|live| live.open.as_ref().map(|open| open.handle.clone()));
+    state.update(|live| {
+        live.generation += 1;
+        live.open = None;
+    });
+    let Some(handle) = handle else {
+        return;
+    };
+    let close = rpc.close.clone();
+    spawn_local(async move {
+        let _ = call_rpc(&close, &[JsValue::from_str(&handle)]).await;
+    });
+}
+
+/// The deployed "Load earlier managed messages": one page back from the
+/// transcript's first sequence, prepended, capped at the deployed window.
+fn live_replay(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
+    let pending = state.with_untracked(|live| match live.open.as_ref() {
+        Some(open) if open.first_sequence.is_some() => {
+            let after = std::cmp::max(
+                open.retained_from - 1,
+                open.first_sequence.unwrap_or(1) - 201,
+            );
+            Some((open.handle.clone(), after))
+        }
+        _ => None,
+    });
+    let Some((handle, after)) = pending else {
+        return;
+    };
+    let history = rpc.history.clone();
+    spawn_local(async move {
+        let page = call_rpc(
+            &history,
+            &[
+                JsValue::from_str(&handle),
+                JsValue::from_f64(after as f64),
+                JsValue::from_f64(200.0),
+            ],
+        )
+        .await;
+        state.update(|live| {
+            if live.generation != generation {
+                return;
+            }
+            let Some(open) = live.open.as_mut() else {
+                return;
+            };
+            match page {
+                Ok(page) => {
+                    let events = page["events"].as_array().cloned().unwrap_or_default();
+                    let fresh = chat_live::reduce(&events);
+                    let mut items = fresh;
+                    items.extend(open.items.iter().cloned());
+                    open.items = items;
+                    if let Some(sequence) =
+                        events.first().and_then(|event| event["sequence"].as_i64())
+                    {
+                        open.first_sequence = Some(sequence);
+                    }
+                    open.has_earlier = page["hasMore"].as_bool().unwrap_or(false);
+                    open.truncated = page["truncated"].as_bool().unwrap_or(open.truncated);
+                    open.retained_from =
+                        page["retainedFrom"].as_i64().unwrap_or(open.retained_from);
+                }
+                Err(error) => open.error = Some(error),
+            }
+        });
+    });
+}
+
+/// Resolve one uncertain submit by its original command ID — the receipt,
+/// never a resubmission.
+fn live_receipt(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
+    let pending = state.with_untracked(|live| match live.open.as_ref() {
+        Some(open) => open
+            .uncertain
+            .as_ref()
+            .and_then(|uncertain| uncertain["command"]["commandId"].as_str())
+            .map(|command_id| (open.handle.clone(), command_id.to_owned())),
+        None => None,
+    });
+    let Some((handle, command_id)) = pending else {
+        return;
+    };
+    let receipt = rpc.receipt.clone();
+    spawn_local(async move {
+        let result = call_rpc(&receipt, &[JsValue::from_str(&handle), JsValue::from_str(&command_id)]).await;
+        state.update(|live| {
+            if live.generation != generation {
+                return;
+            }
+            let Some(open) = live.open.as_mut() else {
+                return;
+            };
+            match result {
+                // A settled receipt clears the uncertainty; an unknown one
+                // stays visible and is never retried automatically.
+                Ok(receipt) if receipt["state"].as_str() != Some("unknown") => {
+                    open.uncertain = None
+                }
+                _ => {
+                    if let Some(uncertain) = open.uncertain.as_mut() {
+                        uncertain["error"] =
+                            json!("The action is still uncertain; review the conversation and provider history before repeating it.");
+                    }
+                }
+            }
+        });
+    });
+}
+
+/// One free-text turn, the deployed `send` shape.
+fn live_send(state: RwSignal<Live>, rpc: LiveChat, generation: u64, text: &str) {
+    let session_id = state.with_untracked(|live| {
+        live.open.as_ref().map(|open| open.session_id.clone())
+    });
+    let Some(session_id) = session_id else {
+        return;
+    };
+    let command_id = format!("ui-{}", js_rand());
+    submit(state, rpc, generation, chat_live::send_command(&command_id, &session_id, text));
+}
+
+/// A small non-cryptographic unique suffix for command IDs: the journal
+/// deduplicates by ID, and collisions only ever merge two drafts.
+fn js_rand() -> u32 {
+    // Time-derived, which is unique enough for one client's drafts.
+    js_sys::Date::now() as u64 as u32 ^ (js_sys::Math::random() * 1_000_000.0) as u32
+}
+
+/// A steering message for the running turn, the deployed `steer` shape.
+fn live_steer(state: RwSignal<Live>, rpc: LiveChat, generation: u64, text: &str, expected_turn_id: &str) {
+    let session_id = state.with_untracked(|live| {
+        live.open.as_ref().map(|open| open.session_id.clone())
+    });
+    let Some(session_id) = session_id else {
+        return;
+    };
+    let command_id = format!("ui-{}", js_rand());
+    submit(
+        state,
+        rpc,
+        generation,
+        chat_live::steer_command(&command_id, &session_id, text, expected_turn_id),
+    );
+}
+
+/// The next-turn model change, the deployed `model` shape.
+fn live_model(state: RwSignal<Live>, rpc: LiveChat, generation: u64, model: &str) {
+    let session_id = state.with_untracked(|live| {
+        live.open.as_ref().map(|open| open.session_id.clone())
+    });
+    let Some(session_id) = session_id else {
+        return;
+    };
+    let command_id = format!("ui-{}", js_rand());
+    submit(state, rpc, generation, chat_live::model_command(&command_id, &session_id, model));
+}
+
+/// An approval decision or the answers to one question request, both through
+/// the deployed `respond` shape.
+fn live_respond(
+    state: RwSignal<Live>,
+    rpc: LiveChat,
+    generation: u64,
+    request: &Value,
+    answers: Option<&[(String, Vec<String>)]>,
+) {
+    let session_id = state.with_untracked(|live| {
+        live.open.as_ref().map(|open| open.session_id.clone())
+    });
+    let Some(session_id) = session_id else {
+        return;
+    };
+    let command_id = format!("ui-{}", js_rand());
+    let command = match answers {
+        Some(answers) => {
+            chat_live::answers_command(&command_id, &session_id, request, answers)
+        }
+        None => chat_live::approval_command(&command_id, &session_id, request, "allow"),
+    };
+    submit(state, rpc, generation, command);
+}
+
+/// An approval denial, the deployed `respond` shape with `decision`.
+fn live_deny(state: RwSignal<Live>, rpc: LiveChat, generation: u64, request: &Value) {
+    let session_id = state.with_untracked(|live| {
+        live.open.as_ref().map(|open| open.session_id.clone())
+    });
+    let Some(session_id) = session_id else {
+        return;
+    };
+    let command_id = format!("ui-{}", js_rand());
+    submit(
+        state,
+        rpc,
+        generation,
+        chat_live::approval_command(&command_id, &session_id, request, "deny"),
+    );
+}
+
+/// Remove the managed transcript, owner-only, after the deployed confirmation.
+fn live_prune(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
+    let handle = state.with_untracked(|live| {
+        live.open.as_ref().map(|open| open.handle.clone())
+    });
+    let Some(handle) = handle else {
+        return;
+    };
+    state.update(|live| {
+        if let Some(open) = live.open.as_mut() {
+            open.busy = true;
+        }
+    });
+    let prune = rpc.prune.clone();
+    spawn_local(async move {
+        let result = call_rpc(&prune, &[JsValue::from_str(&handle)]).await;
+        match result {
+            Ok(page) => apply_reply(state, generation, page),
+            Err(error) => state.update(|live| {
+                if live.generation == generation
+                    && let Some(open) = live.open.as_mut()
+                {
+                    open.busy = false;
+                    open.error = Some(format!(
+                        "Transcript removal could not be confirmed. {error}"
+                    ));
+                }
+            }),
+        }
+    });
+}
+
+
+
+
+/// The open live view: controls, transcript, pending requests, and composer.
+/// Everything reactive reads through signals so a push repaints the panel the
+/// same way the deployed ChatView does. Each button owns its own clone of the
+/// RPC surface, the pattern the offline reader already uses.
+fn live_transcript(
+    state: RwSignal<Live>,
+    rpc: LiveChat,
+    open: Open,
+    draft: RwSignal<String>,
+    model: RwSignal<String>,
+    drafts: RwSignal<BTreeMap<String, Vec<QuestionDraft>>>,
+) -> impl IntoView {
+    let generation = state.with_untracked(|live| live.generation);
+    let Open {
+        session_id,
+        title,
+        session,
+        items,
+        first_sequence,
+        retained_from,
+        has_earlier: _,
+        truncated,
+        connection,
+        can_control,
+        controller,
+        pending,
+        settling,
+        busy,
+        error,
+        uncertain,
+        ..
+    } = open;
+    let session_state = session["state"].as_str().unwrap_or("unknown").to_owned();
+    let capabilities = &session["capabilities"];
+    let steering = capabilities["steering"].as_bool().unwrap_or(false);
+    let interrupt_capable = capabilities["interrupt"].as_bool().unwrap_or(false);
+    let can_stop = session["canStop"].as_bool().unwrap_or(false);
+    let active_turn = session["activeTurnId"].as_str().map(str::to_owned);
+    let active = session_state == "running" || session_state == "waiting";
+    let writable = can_control && connection == "connected";
+    let unknown_settling = settling
+        .iter()
+        .any(|command| command["state"].as_str() == Some("unknown"));
+    let transcript_items = items
+        .into_iter()
+        .map(|item| match item {
+            Item::Message { role, text } => {
+                let html = markdown(&text);
+                let label = if role == "user" { "You" } else { "Agent" };
+                view! {
+                    <li class="chat-message">
+                        <small>{label}</small>
+                        <div class="chat-markdown" inner_html=html />
+                    </li>
+                }
+                    .into_any()
+            }
+            item => {
+                let label = item.label();
+                let detail = match &item {
+                    Item::Tool { detail, .. } => detail.clone(),
+                    _ => String::new(),
+                };
+                view! {
+                    <li class="chat-tool">
+                        <small>{label}</small>
+                        <pre tabindex="0">{detail}</pre>
+                    </li>
+                }
+                    .into_any()
+            }
+        })
+        .collect_view();
+    let mut request_cards: Vec<AnyView> = Vec::new();
+    for request in &pending {
+        let Some(request_id) = request["requestId"].as_str() else {
+            continue;
+        };
+        let request_id = request_id.to_owned();
+        match request["type"].as_str() {
+            Some("approval.requested") => {
+                let action = request["data"]["action"].as_str().unwrap_or_default().to_owned();
+                let detail = request["data"]["detail"].as_str().unwrap_or_default().to_owned();
+                let (deny, allow) = (request.clone(), request.clone());
+                let rpc_deny = rpc.clone();
+                let rpc_allow = rpc.clone();
+                request_cards.push(view! {
+                    <li class="chat-request" aria-label="Action approval">
+                        <p>"Action needs your approval: " {action}</p>
+                        <pre tabindex="0">{detail}</pre>
+                        <button type="button" disabled=move || busy
+                            on:click=move |_| {
+                                live_deny(state, rpc_deny.clone(), generation, &deny);
+                            }>"Deny"</button>
+                        <button type="button" disabled=move || busy
+                            on:click=move |_| {
+                                live_respond(state, rpc_allow.clone(), generation, &allow, None);
+                            }>"Allow once"</button>
+                    </li>
+                }.into_any());
+            }
+            Some("question.requested") => {
+                let Some(questions) = request["data"]["questions"].as_array() else {
+                    continue;
+                };
+                let questions = questions.clone();
+                let questions_len = questions.len();
+                let send_request = request.clone();
+                let rpc_qsend = rpc.clone();
+                let mut fields: Vec<AnyView> = Vec::new();
+                for (qi, question) in questions.iter().enumerate() {
+                    let prompt = question["question"].as_str().unwrap_or_default().to_owned();
+                    let multiple = question["multiple"].as_bool().unwrap_or(false);
+                    let options = question["options"]
+                        .as_array()
+                        .map(|options| {
+                            options
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    let mut option_inputs: Vec<AnyView> = Vec::new();
+                    for option in &options {
+                        let option = option.clone();
+                        let option_label = option.clone();
+                        let input_ref = NodeRef::<html::Input>::new();
+                        let (request_id, multiple) = (request_id.clone(), multiple);
+                        option_inputs.push(view! {
+                            <label>
+                                <input
+                                    type=if multiple { "checkbox" } else { "radio" }
+                                    node_ref=input_ref
+                                    on:change=move |_| {
+                                        let checked = input_ref
+                                            .get_untracked()
+                                            .map(|input| input.checked())
+                                            .unwrap_or(false);
+                                        drafts.update(|all| {
+                                            let entry =
+                                                all.entry(request_id.clone()).or_default();
+                                            while entry.len() <= qi {
+                                                entry.push(QuestionDraft::default());
+                                            }
+                                            let draft = &mut entry[qi];
+                                            if checked {
+                                                if !multiple {
+                                                    draft.selected.clear();
+                                                }
+                                                if !draft.selected.contains(&option) {
+                                                    draft.selected.push(option.clone());
+                                                }
+                                            } else {
+                                                draft.selected.retain(|value| value != &option);
+                                            }
+                                        });
+                                    }
+                                />
+                                {option_label}
+                            </label>
+                        }.into_any());
+                    }
+                    let written_ref = NodeRef::<html::Input>::new();
+                    let request_id_written = request_id.clone();
+                    fields.push(view! {
+                        <fieldset>
+                            <legend>{prompt}</legend>
+                            {option_inputs}
+                            <label>"Your answer"
+                                <input type="text" maxlength="10000" node_ref=written_ref
+                                    on:input=move |_| {
+                                        let value = written_ref
+                                            .get_untracked()
+                                            .map(|input| input.value())
+                                            .unwrap_or_default();
+                                        drafts.update(|all| {
+                                            let entry =
+                                                all.entry(request_id_written.clone()).or_default();
+                                            while entry.len() <= qi {
+                                                entry.push(QuestionDraft::default());
+                                            }
+                                            entry[qi].written = value;
+                                        });
+                                    }
+                                />
+                            </label>
+                        </fieldset>
+                    }.into_any());
+                }
+                let request_id_form = request_id.clone();
+                request_cards.push(view! {
+                    <li class="chat-request" aria-label="Agent questions">
+                        <p>"The agent has a question"</p>
+                        <form on:submit=move |event| {
+                            event.prevent_default();
+                            let answers: Vec<(String, Vec<String>)> = questions
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(qi, question)| {
+                                    let question_id = question["id"].as_str()?;
+                                    let entry = drafts
+                                        .with(|drafts| drafts.get(&request_id_form).cloned())?
+                                        .get(qi)
+                                        .cloned()?;
+                                    let mut items = entry.selected;
+                                    let written = entry.written.trim().to_owned();
+                                    if !written.is_empty() {
+                                        items.push(written);
+                                    }
+                                    if items.is_empty() {
+                                        return None;
+                                    }
+                                    Some((question_id.to_owned(), items))
+                                })
+                                .collect::<Vec<_>>();
+                            if answers.len() == questions_len {
+                                live_respond(state, rpc_qsend.clone(), generation, &send_request, Some(&answers));
+                            }
+                        }>
+                            {fields}
+                            <button type="submit" disabled=move || busy>"Send answers"</button>
+                        </form>
+                    </li>
+                }.into_any());
+            }
+            _ => {}
+        }
+    }
+    let request_cards = request_cards;
+    let composer_ref = NodeRef::<html::Textarea>::new();
+    let model_ref = NodeRef::<html::Input>::new();
+    let rpc_send = rpc.clone();
+    let send_draft = move || {
+        let text = composer_ref
+            .get_untracked()
+            .map(|field| field.value())
+            .unwrap_or_default();
+        draft.set(text.trim().to_string());
+        if draft.get_untracked().is_empty() || busy {
+            return;
+        }
+        live_send(state, rpc_send.clone(), generation, &draft.get_untracked());
+    };
+    let steer_turn = if steering { active_turn.clone() } else { None };
+    let rpc_steer = rpc.clone();
+    let rpc_take = rpc.clone();
+    let rpc_interrupt = rpc.clone();
+    let sid_interrupt = session_id.clone();
+    let rpc_stop = rpc.clone();
+    let sid_stop = session_id.clone();
+    let title_stop = title.clone();
+    let rpc_prune = rpc.clone();
+    let rpc_close = rpc.clone();
+    let rpc_replay = rpc.clone();
+    let rpc_receipt = rpc.clone();
+    let rpc_retry = rpc.clone();
+    let rpc_model = rpc.clone();
+    let sendable = writable && session_state == "idle" && !busy;
+    let stoppable = can_control && can_stop && session_state != "stopped" && !busy;
+    let interruptable = can_control && active && interrupt_capable && !busy;
+    let takeable = !can_control && connection == "connected" && !busy;
+    let controller_line = if can_control {
+        "You control this chat".to_owned()
+    } else if let Some(controller) = controller {
+        format!("{controller} has control")
+    } else {
+        "Read only".to_owned()
+    };
+    view! {
+        <section class="structured-chat" aria-label="Structured agent chat">
+            <h3>{format!("Live chat: {title}")}</h3>
+            <p role="status">
+                {format!("{} · {controller_line}", connection_label(&connection))}
+            </p>
+            {error.map(|error| view! { <p role="alert">{error}</p> })}
+            {uncertain.map(|uncertain| {
+                let error_text = uncertain["error"].as_str().unwrap_or_default().to_owned();
+                let retry_command = uncertain["command"].clone();
+                let rpc_check = rpc_receipt;
+                let rpc_retry = rpc_retry;
+                view! {
+                    <div class="chat-uncertain" role="alert">
+                        <p>{error_text}</p>
+                        <small>"The prompt will not be resent automatically."</small>
+                        <button type="button" on:click=move |_| {
+                            live_receipt(state, rpc_check.clone(), generation);
+                        }>"Check action status"</button>
+                        <button type="button" on:click=move |_| {
+                            // Reuses the original action ID, so the journal
+                            // deduplicates an accepted command.
+                            submit(state, rpc_retry.clone(), generation, retry_command.clone());
+                        }>"Retry same action"</button>
+                    </div>
+                }
+            })}
+            {unknown_settling.then(|| view! {
+                <div class="chat-uncertain" role="status">
+                    <strong>"A previous action has an uncertain outcome."</strong>
+                    <p>"Review this conversation and native provider history before repeating the action."</p>
+                </div>
+            })}
+            <div class="chat-control-buttons">
+                <button type="button" disabled=!takeable on:click=move |_| {
+                    live_take(state, rpc_take.clone(), generation);
+                }>"Take control"</button>
+                <button type="button" disabled=!interruptable on:click=move |_| {
+                    let command_id = format!("ui-{}", js_rand());
+                    submit(state, rpc_interrupt.clone(), generation,
+                        chat_live::interrupt_command(&command_id, &sid_interrupt));
+                }>"Interrupt"</button>
+                <button type="button" disabled=!stoppable on:click=move |_| {
+                    if !confirm(&format!("Stop “{title_stop}”? This ends its managed remote process.")) {
+                        return;
+                    }
+                    let command_id = format!("ui-{}", js_rand());
+                    submit(state, rpc_stop.clone(), generation,
+                        chat_live::stop_command(&command_id, &sid_stop));
+                }>"Stop"</button>
+                <button type="button" disabled=busy on:click=move |_| {
+                    if !confirm("Remove the managed transcript and tool/request content from this Host? Native provider history is separate and stays available.") {
+                        return;
+                    }
+                    live_prune(state, rpc_prune.clone(), generation);
+                }>"Prune transcript"</button>
+                <button type="button" on:click=move |_| {
+                    live_close(state, rpc_close.clone());
+                }>"Close"</button>
+            </div>
+            <ul class="chat-transcript" aria-label="Conversation messages">{transcript_items}</ul>
+            {request_cards}
+            {first_sequence.is_some_and(|first| first > retained_from).then(|| view! {
+                <button type="button" disabled=busy on:click=move |_| {
+                    live_replay(state, rpc_replay.clone(), generation);
+                }>"Load earlier managed messages"</button>
+            })}
+            {truncated.then(|| view! { <p>"Earlier history was pruned."</p> })}
+            <form class="chat-composer" on:submit=move |event| {
+                event.prevent_default();
+                send_draft();
+            }>
+                <label>"Message to agent"
+                    <textarea rows="3" maxlength="200000" node_ref=composer_ref
+                        placeholder=if !writable {
+                            "Take control to send a message"
+                        } else if session_state == "unknown" {
+                            "Inspect the uncertain session before resuming"
+                        } else {
+                            "Message your agent…"
+                        }
+                    />
+                </label>
+                <div>
+                    {steer_turn.map(|turn_id| view! {
+                        <button type="button"
+                            disabled=!writable || busy
+                            on:click=move |_| {
+                                let text = composer_ref
+                                    .get_untracked()
+                                    .map(|field| field.value())
+                                    .unwrap_or_default();
+                                if text.trim().is_empty() {
+                                    return;
+                                }
+                                live_steer(state, rpc_steer.clone(), generation, text.trim(), &turn_id);
+                            }>"Send to active turn"</button>
+                    })}
+                    <button type="submit" disabled=!sendable>"Send"</button>
+                </div>
+            </form>
+            <form on:submit=move |event| {
+                event.prevent_default();
+                let value = model_ref
+                    .get_untracked()
+                    .map(|field| field.value())
+                    .unwrap_or_default();
+                let trimmed = value.trim().to_string();
+                if trimmed.is_empty() || trimmed == model.get_untracked() {
+                    return;
+                }
+                model.set(trimmed.clone());
+                live_model(state, rpc_model.clone(), generation, &trimmed);
+            }>
+                <label>"Model"
+                    <input type="text" maxlength="200" node_ref=model_ref
+                        placeholder="Provider default" />
+                </label>
+                <button type="submit" disabled=busy>"Apply model"</button>
+            </form>
+        </section>
+    }
+}
+
+/// The deployed connection label: reconnecting reads differently from a clean
+/// connection, and the panel never hides that fact.
+fn connection_label(connection: &str) -> &str {
+    if connection == "reconnecting" {
+        "Reconnecting"
+    } else {
+        "Connected"
+    }
+}
+
+/// Render one message's markdown. pulldown-cmark never emits raw HTML unless
+/// explicitly enabled, so provider output cannot inject markup; the same
+/// default the deployed react-markdown gives.
+fn markdown(text: &str) -> String {
+    let parser = pulldown_cmark::Parser::new(text);
+    let mut html = String::new();
+    pulldown_cmark::html::push_html(&mut html, parser);
+    html
+}
+
+/// The deployed `window.confirm`, reached through `js_sys`; a headless build
+/// without a window answers "yes", the same way a missing timer disables the
+/// drain rather than crashing the panel.
+fn confirm(message: &str) -> bool {
+    let Ok(window) = js_sys::global().dyn_into::<js_sys::Object>() else {
+        return true;
+    };
+    let Ok(confirm) = js_sys::Reflect::get(&window, &JsValue::from_str("confirm")) else {
+        return true;
+    };
+    let Ok(confirm) = confirm.dyn_into::<js_sys::Function>() else {
+        return true;
+    };
+    confirm
+        .call1(&JsValue::UNDEFINED, &JsValue::from_str(message))
+        .ok()
+        .and_then(|value| value.as_bool())
+        .unwrap_or(true)
+}
+
+/// The live chat panel: capability-gated session list, one open view with
+/// markdown transcript, tool results, pending questions and approvals, model
+/// selection, replay, and the terminal fallback for unsupported providers.
+fn live_panel(state: RwSignal<Live>, rpc: LiveChat) -> impl IntoView {
+    let draft = RwSignal::new(String::new());
+    let model = RwSignal::new(String::new());
+    // Question drafts keyed by request id, so a replaced request can never
+    // apply stale selections to a new one.
+    let drafts = RwSignal::new(BTreeMap::<String, Vec<QuestionDraft>>::new());
+    let sessions_button = {
+        let rpc = rpc.clone();
+        move |_| {
+            let rpc = rpc.clone();
+            live_load(state, rpc);
+        }
+    };
+    view! {
+        <section aria-labelledby="live-chat-heading">
+            <h2 id="live-chat-heading">"Live chat sessions"</h2>
+            <p>"Structured chat from the worker on this host."</p>
+            <p role="status" hidden=move || state.with(|live| live.phase) != 1>
+                "Reading live chat sessions…"
+            </p>
+            <p role="alert" hidden=move || state.with(|live| live.phase) != 3>
+                {move || state.with(|live| live.error.clone())}
+            </p>
+            <button type="button" on:click=sessions_button>"Load live sessions"</button>
+            {let rpc_rows = rpc.clone(); move || state.with(|live| live.phase == 2).then(|| {
+                let sessions = state.with_untracked(|live| live.sessions.clone());
+                if sessions.is_empty() {
+                    return view! { <p>"No live chat sessions on this host."</p> }.into_any();
+                }
+                let mut rows: Vec<AnyView> = Vec::new();
+                for session in &sessions {
+                    let rpc_row = rpc_rows.clone();
+                    let line = format!("{} · {}", session.provider, session.state);
+                    let button_label = session.title.clone();
+                    let open_button = if session.supported {
+                        let (click_id, click_title, click_provider, click_state, click_host) = (
+                            session.id.clone(),
+                            session.title.clone(),
+                            session.provider.clone(),
+                            session.state.clone(),
+                            session.host_id.clone(),
+                        );
+                        Some(view! {
+                            <button type="button"
+                                on:click=move |_| {
+                                    live_open(state, rpc_row.clone(), LiveSession {
+                                        id: click_id.clone(),
+                                        title: click_title.clone(),
+                                        provider: click_provider.clone(),
+                                        state: click_state.clone(),
+                                        host_id: click_host.clone(),
+                                        supported: true,
+                                    });
+                                }
+                            >{button_label}</button>
+                        }.into_any())
+                    } else {
+                        None
+                    };
+                    let fallback = if !session.supported {
+                        view! { <small class="chat-fallback">{TERMINAL_FALLBACK}</small> }.into_any()
+                    } else {
+                        view! { <span></span> }.into_any()
+                    };
+                    rows.push(view! {
+                        <li>
+                            {open_button}
+                            <small>{line}</small>
+                            {fallback}
+                        </li>
+                    }.into_any());
+                }
+                view! { <ul>{rows}</ul> }.into_any()
+            })}
+            {let rpc_open = rpc.clone(); move || state.with_untracked(|live| live.open.clone()).map(|open| {
+                live_transcript(state, rpc_open.clone(), open, draft, model, drafts)
+            })}
+        </section>
+    }
+}
+
 /// Ask the native process whether the deployed worker would accept this title.
 /// Nothing is written; the worker still owns the rename.
 fn plan_rename(
@@ -155,6 +1379,7 @@ pub(super) fn chat_panel(
     fetch: Function,
     fetch_listing: Function,
     plan: Function,
+    live: Option<LiveChat>,
 ) -> impl IntoView {
     let state = RwSignal::new(Reader::default());
     let chat = RwSignal::new(chat);
@@ -211,8 +1436,11 @@ pub(super) fn chat_panel(
         }
     });
     let list_history = fetch.clone();
+    let live_section = live.map(|rpc| live_panel(RwSignal::new(Live::default()), rpc));
     view! {
-        <section aria-labelledby="chat-heading">
+        <>
+            {live_section}
+            <section aria-labelledby="chat-heading">
             <h2 id="chat-heading">"Offline chat sessions"</h2>
             <p>"Saved states from a read-only backup."</p>
             // Rendered at the component root: inside the transcript's reactive
@@ -310,6 +1538,7 @@ pub(super) fn chat_panel(
                     </section>
                 }
             }))}
-        </section>
+            </section>
+        </>
     }
 }

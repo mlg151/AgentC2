@@ -119,6 +119,21 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     }, 2000);
     return;
   }
+  // The live chat surface: one invoke wrapper per gateway chat RPC plus the
+  // push drain. Tauri maps these camelCase keys to the commands' parameters.
+  const liveChat = {
+    capabilities: () => invoke('chat_live_capabilities').then(JSON.stringify),
+    list: () => invoke('chat_live_list').then(JSON.stringify),
+    open: (sessionId, hostId) => invoke('chat_live_open', { sessionId, hostId }).then(JSON.stringify),
+    ready: (handle, after) => invoke('chat_live_ready', { handle, after: after ?? null }).then(JSON.stringify),
+    history: (handle, after, limit) => invoke('chat_live_history', { handle, after, limit }).then(JSON.stringify),
+    submit: (handle, command) => invoke('chat_live_submit', { handle, command: JSON.parse(command) }).then(JSON.stringify),
+    take: (handle) => invoke('chat_live_take', { handle }).then(JSON.stringify),
+    close: (handle) => invoke('chat_live_close', { handle }).then(JSON.stringify),
+    receipt: (handle, commandId) => invoke('chat_live_receipt', { handle, commandId }).then(JSON.stringify),
+    prune: (handle) => invoke('chat_live_prune', { handle }).then(JSON.stringify),
+    drain: () => invoke('chat_live_drain').then(JSON.stringify),
+  };
   mount_preview(startTerminal, () => invoke('terminal_inventory').then(JSON.stringify),
     (sessionId, after) => invoke('chat_history', { sessionId, after }).then(JSON.stringify),
     offset => invoke('chat_snapshot', { offset }).then(JSON.stringify),
@@ -137,7 +152,8 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     // maps its camelCase keys to the command's named parameters.
     (request) => invoke('terminal_create', request),
     () => chatEntryPoints.capabilities(),
-    snapshots);
+    snapshots,
+    liveChat);
   startup.remove();
   void establishChatWorker();
   // The preview has no push channel without the tauri event plugin: poll the
