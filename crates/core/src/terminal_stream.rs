@@ -77,6 +77,10 @@ struct Output {
     activity: VecDeque<(u64, usize)>,
     subscribers: Vec<(Weak<()>, SyncSender<Event>)>,
     exit_code: Option<i32>,
+    /// True only when the exit code is pane-exit evidence (a local tmux
+    /// attachment's client exit). An SSH client's exit or an unknown exit is
+    /// carried for display but never claimed as a managed-process failure.
+    exit_verified: bool,
     closed: watch::Sender<()>,
     // None once tmux has put its client TTY in raw mode, not merely opened it.
     startup_tail: Option<Vec<u8>>,
@@ -89,6 +93,7 @@ impl Output {
             activity: VecDeque::new(),
             subscribers: Vec::new(),
             exit_code: None,
+            exit_verified: false,
             closed: watch::Sender::new(()),
             startup_tail: Some(Vec::new()),
         }
@@ -195,10 +200,23 @@ impl Output {
     }
 
     fn close(&mut self, code: i32) {
+        self.close_inner(code, true);
+    }
+
+    /// Close with an exit code that is not pane-exit evidence: an SSH client's
+    /// own status, or an exit the probe could not confirm. The code travels
+    /// for display, but `exit_verified` stays false so no reader claims a
+    /// failed managed process.
+    fn close_unverified(&mut self, code: i32) {
+        self.close_inner(code, false);
+    }
+
+    fn close_inner(&mut self, code: i32, verified: bool) {
         if self.exit_code.is_some() {
             return;
         }
         self.exit_code = Some(code);
+        self.exit_verified = verified;
         // An ordered end marker distinguishes EOF from a dropped subscriber.
         // If the queue is full, the subscriber must still resynchronize.
         self.publish(Event::Closed { code });
@@ -253,6 +271,13 @@ impl TerminalObserver {
             output.exit_code,
         )
     }
+
+    /// Whether a closed attachment's exit code is pane-exit evidence. An SSH
+    /// client's own exit, or an exit the probe could not confirm, is carried
+    /// for display but is never a confirmed managed-process failure.
+    pub fn exit_verified(&self) -> bool {
+        self.0.lock().unwrap().exit_verified
+    }
 }
 
 impl TerminalStream {
@@ -273,6 +298,7 @@ impl TerminalStream {
     pub(crate) fn from_attachment(attachment: Attachment, cols: u16, rows: u16) -> PtyResult<Self> {
         let mut reader = attachment.reader()?;
         let exit_probe = attachment.exit_probe();
+        let verified_exit = attachment.verified_exit();
         let size = dimensions(cols, rows);
         let output = Arc::new(Mutex::new(Output::new(size.cols, size.rows)));
         let stream = Arc::clone(&output);
@@ -291,16 +317,26 @@ impl TerminalStream {
                 // PTY EOF can precede the child's wait status. Give it a short
                 // grace period without blocking shutdown on a child still running.
                 let deadline = Instant::now() + Duration::from_millis(100);
-                let code = loop {
+                let exited = loop {
                     match exit_probe() {
-                        Ok(Some(status)) => break status.exit_code() as i32,
+                        Ok(Some(status)) => break Some(status.exit_code() as i32),
                         Ok(None) if Instant::now() < deadline => {
                             thread::sleep(Duration::from_millis(5))
                         }
-                        _ => break 1,
+                        _ => break None,
                     }
                 };
-                stream.lock().unwrap().close(code);
+                // Only a local tmux attachment's confirmed client exit is
+                // pane-exit evidence; an SSH client's status, or an exit the
+                // probe could not confirm, is carried for display alone.
+                let verified = exited.is_some() && verified_exit;
+                let code = exited.unwrap_or(1);
+                let mut output = stream.lock().unwrap();
+                if verified {
+                    output.close(code);
+                } else {
+                    output.close_unverified(code);
+                }
             })?;
         Ok(Self {
             attachment: Some(attachment),

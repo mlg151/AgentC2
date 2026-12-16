@@ -72,6 +72,7 @@ pub(super) fn inventory(
     let mut hosts = Vec::new();
     if let Some(source) = source {
         let (_, _, ready, exit_code) = source.display.borrow().status();
+        let exit_verified = source.display.borrow().exit_verified();
         // The deployed v1 phone uses `live`/`exited` for terminal rows, and the
         // PWA picks its terminal label from those two values.
         let closed = exit_code.is_some();
@@ -103,12 +104,16 @@ pub(super) fn inventory(
             "kind": kind, "state": state, "canAttach": !closed, "stale": closed,
             "managed": managed, "canStop": managed, "canInterrupt": false, "canResume": false,
         }));
-        // The phone's Attention tab reads this list. Exit evidence is confirmed;
-        // prompt-looking output is inferred and says to verify in the terminal.
+        // The phone's Attention tab reads this list. Exit evidence is confirmed
+        // only when the attachment's exit code is pane-exit evidence — a
+        // dropped SSH connection or an unconfirmed exit is never claimed as a
+        // failed managed process; prompt-looking output is inferred and says
+        // to verify in the terminal.
+        let failure_evidence = exit_code.filter(|_| exit_verified);
         if let Some(signal) = crate::attention::classify(
             "terminal",
             state,
-            exit_code,
+            failure_evidence,
             &source.display.borrow().tail(),
         ) {
             // The id is stable for a given signal, so a refresh does not raise
@@ -122,11 +127,12 @@ pub(super) fn inventory(
             }));
         }
     }
-    // The phone acknowledged these ids for the life of this listener.
-    let all = acknowledged.contains("all");
+    // The phone acknowledged these ids for the life of this listener. A bulk
+    // "all" is committed as the concrete ids present at commit time, never a
+    // flag here that would hide future alerts.
     for item in &mut items {
         let id = item["id"].as_str().unwrap_or_default();
-        if all || acknowledged.contains(id) {
+        if acknowledged.contains(id) {
             item["acknowledged"] = Value::Bool(true);
         }
     }
@@ -815,7 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn marks_acknowledged_attention_and_honours_acknowledge_all() {
+    fn marks_acknowledged_attention_by_id_only() {
         let attention = json!([
             {"id":"a","acknowledged":false},
             {"id":"b","acknowledged":false},
@@ -824,10 +830,12 @@ mod tests {
         let items = inventory(None, &attention, one);
         assert_eq!(items["attention"][0]["acknowledged"], true);
         assert_eq!(items["attention"][1]["acknowledged"], false);
+        // An "all" flag never hides anything here: bulk acknowledgements are
+        // committed as the concrete ids present at commit time.
         let all: std::collections::HashSet<String> = ["all".to_owned()].into_iter().collect();
         let items = inventory(None, &attention, all);
-        assert_eq!(items["attention"][0]["acknowledged"], true);
-        assert_eq!(items["attention"][1]["acknowledged"], true);
+        assert_eq!(items["attention"][0]["acknowledged"], false);
+        assert_eq!(items["attention"][1]["acknowledged"], false);
         // With nothing acknowledged the caller's list passes through untouched.
         let items = inventory(None, &attention, Default::default());
         assert_eq!(items["attention"], attention);

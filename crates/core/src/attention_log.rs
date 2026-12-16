@@ -1,5 +1,5 @@
 //! Persisted attention state for the desktop inbox and the companion's phone
-//! acknowledgements.
+//! acknowledgements — one store, shared by both clients.
 //!
 //! Same private-artifact rules as the preview revocation log: a 0700 directory,
 //! a single-link 0600 file owned by the caller, an exclusive lock so two
@@ -15,11 +15,17 @@
 //! repeats an item across restarts: events are reduced once, the cursor
 //! advances past them, and a signature already itemised or acknowledged is
 //! never raised again.
+//!
+//! Writes are crash-safe: the state is serialized to a temp file in the same
+//! directory, fsynced, and renamed over the live file (the commit point), so
+//! an interrupted write leaves the previous state intact instead of truncating
+//! it. The lock lives in a separate `.lock` file because the state file is
+//! replaced, not modified in place.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     fs::{File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
@@ -30,15 +36,19 @@ use serde::{Deserialize, Serialize};
 use crate::hook_events::{self, HookEvent};
 
 pub const FILE: &str = "agentc2-preview-attention.v1.json";
-/// Phone acknowledgements for the companion listener, kept apart from the
-/// desktop inbox so a listener without `--attention-state` still degrades to
-/// memory-only instead of borrowing the desktop's file.
-pub const ACK_FILE: &str = "companion-attention-acks.v1.json";
+/// The exclusive lock for the state file. It lives apart from the state file
+/// because the state file is atomically replaced on every write.
+pub const LOCK_FILE: &str = "agentc2-preview-attention.v1.lock";
 const MAX_BYTES: u64 = 1024 * 1024;
 /// The deployed store keeps at most 500 attention items (`slice(-500)`).
 pub const MAX_ITEMS: usize = 500;
-/// Durable phone acknowledgement ids, newest kept.
-const MAX_ACK_IDS: usize = 1000;
+/// Acknowledgement records kept across all sessions, newest kept. Bounds the
+/// state so the size cap can never stall the inbox.
+const MAX_ACK_RECORDS: usize = 1000;
+/// Replay cursors kept across all sessions, newest kept.
+const MAX_CURSORS: usize = 512;
+/// The canonical empty state, seeded when the file is first created.
+const EMPTY_STATE: &[u8] = b"{\"acknowledged\":{},\"items\":[],\"cursors\":{}}";
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct AttentionState {
@@ -66,6 +76,10 @@ pub struct Record {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Item {
+    /// Stable item identity, as the deployed store's `crypto.randomUUID()`
+    /// ids: the phone acknowledges by it, and a restart keeps it.
+    #[serde(default)]
+    pub id: String,
     pub session: String,
     pub signature: String,
     pub kind: String,
@@ -78,6 +92,9 @@ pub struct Item {
     pub acknowledged: bool,
     #[serde(default, rename = "requestId")]
     pub request_id: Option<String>,
+    /// The provider that raised the signal, when the hook log names one.
+    #[serde(default)]
+    pub provider: String,
 }
 
 /// A session's replay resume point: the newest event id reduced, plus the
@@ -88,10 +105,10 @@ pub struct Cursor {
     pub at: String,
 }
 
-/// The shared private-artifact regime: a 0700 directory, a regular
-/// single-link file owned by the caller with 0600 modes, created with
-/// `initial` when absent, opened read-write, and exclusively locked.
-fn open_private(directory: &Path, filename: &str, initial: &[u8]) -> io::Result<File> {
+/// The shared private-artifact regime: a 0700 directory, a single-link 0600
+/// file owned by the caller, and an exclusive lock. Returns the opened file
+/// with the lock already held.
+fn open_private(directory: &Path, name: &str, initial: &[u8]) -> io::Result<File> {
     let folder = directory.symlink_metadata()?;
     if !folder.is_dir() {
         return Err(io::Error::new(
@@ -109,7 +126,7 @@ fn open_private(directory: &Path, filename: &str, initial: &[u8]) -> io::Result<
             ));
         }
     }
-    let path = directory.join(filename);
+    let path = directory.join(name);
     let mut options = OpenOptions::new();
     options.read(true).write(true);
     #[cfg(unix)]
@@ -117,6 +134,8 @@ fn open_private(directory: &Path, filename: &str, initial: &[u8]) -> io::Result<
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    // create_new refuses to follow a pre-existing symlink or foreign file:
+    // the regime checks below run on the path's own metadata.
     let file = match options.clone().create_new(true).open(&path) {
         Ok(mut file) => {
             file.write_all(initial)?;
@@ -125,7 +144,7 @@ fn open_private(directory: &Path, filename: &str, initial: &[u8]) -> io::Result<
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             let metadata = path.symlink_metadata()?;
-            if !metadata.is_file() {
+            if !metadata.is_file() || metadata.len() > MAX_BYTES {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "Expected a regular attention state file",
@@ -148,89 +167,143 @@ fn open_private(directory: &Path, filename: &str, initial: &[u8]) -> io::Result<
         }
         Err(error) => return Err(error),
     };
+    #[cfg(unix)]
     file.try_lock()
         .map_err(|error| io::Error::other(format!("Could not lock attention state: {error}")))?;
+    #[cfg(not(unix))]
+    file.lock()?;
     Ok(file)
 }
 
-fn read_limited(file: &mut File) -> io::Result<Vec<u8>> {
-    file.seek(SeekFrom::Start(0))?;
+/// Read the state file with the size cap, under the held lock.
+fn read_state(directory: &Path) -> io::Result<AttentionState> {
+    let path = directory.join(FILE);
+    let mut file = OpenOptions::new().read(true).open(&path)?;
     let mut bytes = Vec::new();
-    (&mut *file).take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    (&mut file)
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| io::Error::other("Attention state read failed"))?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Attention state exceeds its size limit",
+            "Attention state exceeds the size cap",
         ));
     }
-    Ok(bytes)
+    let mut state: AttentionState = serde_json::from_slice(&bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid attention state"))?;
+    // A file that predates a section still loads; defaulting keeps an upgrade
+    // from losing acknowledgements.
+    state.items.retain(|item| !item.session.is_empty());
+    Ok(state)
 }
 
-fn write_limited(file: &mut File, bytes: &[u8], directory: &Path) -> io::Result<()> {
+/// Serialize and atomically replace the state file: temp file, fsync, rename.
+/// The rename is the commit point, so an interrupted write before it leaves
+/// the previous state intact. The directory fsync is best-effort and Unix-only
+/// — Windows directory handles need `FILE_FLAG_BACKUP_SEMANTICS`, and a rename
+/// without it still survives a process crash, which is the threat this guards.
+fn write_state(directory: &Path, state: &AttentionState) -> io::Result<()> {
+    let bytes = serde_json::to_vec(state).map_err(io::Error::other)?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Attention state exceeds its size limit",
+            "Attention state exceeds the size cap",
         ));
     }
-    file.seek(SeekFrom::Start(0))?;
-    file.set_len(0)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    File::open(directory)?.sync_all()?;
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    temporary.write_all(&bytes)?;
+    temporary.as_file().sync_all()?;
+    #[cfg(test)]
+    if save_fault() == 1 {
+        // An interrupted write: the crash would abandon the temp file beside
+        // the state file, which the next open ignores.
+        return Err(io::Error::other(
+            "Injected attention write fault before rename",
+        ));
+    }
+    temporary
+        .persist(directory.join(FILE))
+        .map_err(|error| error.error)?;
+    #[cfg(unix)]
+    if let Ok(directory_file) = File::open(directory) {
+        let _ = directory_file.sync_all();
+    }
     Ok(())
 }
 
+// Test-only write fault, thread-local so parallel tests never see each
+// other's injected failure.
+#[cfg(test)]
+thread_local! {
+    static WRITE_FAULT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn save_fault() -> u8 {
+    WRITE_FAULT.with(|fault| fault.get())
+}
+
+#[cfg(test)]
+fn set_write_fault(value: u8) {
+    WRITE_FAULT.with(|fault| fault.set(value));
+}
+
+/// The durable inbox and its acknowledgements. One instance is shared by the
+/// desktop and the companion listener so both commit to a single store.
 pub struct AttentionLog {
     directory: PathBuf,
-    log: Mutex<File>,
+    /// The lock file, held locked for the lifetime of the process. The mutex
+    /// serializes transactions within the process; the flock excludes other
+    /// processes.
+    lock: Mutex<File>,
 }
 
 impl AttentionLog {
+    /// Open (or create) the shared state in a private directory. The directory
+    /// must already exist and be private; a malformed or oversized state file
+    /// is an error rather than a silent reset.
     pub fn open(directory: &Path) -> io::Result<Self> {
-        let log = open_private(directory, FILE, b"{}")?;
+        let lock = open_private(directory, LOCK_FILE, b"")?;
+        // Create or validate the state file through the same regime checks;
+        // an existing file keeps its contents. The lock stays held for the
+        // lifetime of this instance.
+        open_private(directory, FILE, EMPTY_STATE)?;
+        let directory = directory.canonicalize()?;
         Ok(Self {
-            directory: directory.canonicalize()?,
-            log: Mutex::new(log),
+            directory,
+            lock: Mutex::new(lock),
         })
     }
 
     fn locked(&self) -> io::Result<std::sync::MutexGuard<'_, File>> {
-        self.log
+        self.lock
             .lock()
-            .map_err(|_| io::Error::other("Attention state lock poisoned"))
+            .map_err(|_| io::Error::other("Attention log lock poisoned"))
     }
 
-    fn parse(bytes: &[u8]) -> io::Result<AttentionState> {
-        serde_json::from_slice(bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid attention state"))
-    }
-
+    /// Read the current state, under the held lock.
     pub fn load(&self) -> io::Result<AttentionState> {
-        let mut file = self.locked()?;
-        let bytes = read_limited(&mut file)?;
-        Self::parse(&bytes)
+        let _guard = self.locked()?;
+        read_state(&self.directory)
     }
 
-    /// One read-modify-write transaction: load the state, apply `apply`, and
-    /// persist the result. The file mutex serialises transactions inside this
-    /// process; the lock file serialises them across processes.
-    pub fn transaction<R>(
+    /// Apply a mutation and persist it atomically. The mutation sees the
+    /// current state; on error nothing is written.
+    pub fn transaction<T>(
         &self,
-        apply: impl FnOnce(&mut AttentionState) -> io::Result<R>,
-    ) -> io::Result<R> {
-        let mut file = self.locked()?;
-        let bytes = read_limited(&mut file)?;
-        let mut state = Self::parse(&bytes)?;
+        apply: impl FnOnce(&mut AttentionState) -> Result<T, io::Error>,
+    ) -> Result<T, io::Error> {
+        let _guard = self.locked()?;
+        let mut state = read_state(&self.directory)?;
         let result = apply(&mut state)?;
-        let body = serde_json::to_vec(&state).map_err(io::Error::other)?;
-        write_limited(&mut file, &body, &self.directory)?;
+        bound(&mut state);
+        write_state(&self.directory, &state)?;
         Ok(result)
     }
 
-    /// Record one acknowledged signature, keeping at most 500 per session so the
-    /// file cannot grow without bound, and mark any itemised inbox item with
-    /// the same signature acknowledged in the same transaction.
+    /// Acknowledge one session signature the deployed way: a durable record
+    /// plus the matching inbox item, so replay never raises it again.
     pub fn acknowledge(&self, session: &str, signature: &str, at: &str) -> io::Result<()> {
         if session.is_empty()
             || session.len() > 300
@@ -254,6 +327,80 @@ impl AttentionLog {
             Ok(())
         })
     }
+
+    /// Acknowledge inbox items by their stable ids — the phone's `acknowledge`
+    /// vocabulary. Each matched item is flagged and its signature recorded, so
+    /// replay never raises it again even after the item leaves the capped
+    /// inbox. Returns how many items matched; unknown ids are not errors, as
+    /// the deployed `acknowledge` is idempotent.
+    pub fn acknowledge_item_ids(&self, ids: &[String]) -> io::Result<Vec<String>> {
+        for id in ids {
+            if id.is_empty() || id.len() > 300 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid attention acknowledgement",
+                ));
+            }
+        }
+        self.transaction(|state| {
+            let at = now_iso_millis();
+            let mut matched = Vec::new();
+            for id in ids {
+                let target = state
+                    .items
+                    .iter()
+                    .find(|item| &item.id == id)
+                    .map(|item| (item.session.clone(), item.signature.clone()));
+                if let Some((session, signature)) = target {
+                    if let Some(item) = state.items.iter_mut().find(|item| &item.id == id) {
+                        item.acknowledged = true;
+                    }
+                    record_acknowledgement(state, &session, &signature, &at);
+                    matched.push(id.clone());
+                }
+            }
+            Ok(matched)
+        })
+    }
+}
+
+/// Keep the state inside the caps so a growth path can never stall the inbox
+/// on the size limit: the newest items, cursors, and acknowledgement records
+/// are kept.
+fn bound(state: &mut AttentionState) {
+    if state.items.len() > MAX_ITEMS {
+        let excess = state.items.len() - MAX_ITEMS;
+        state.items.drain(..excess);
+    }
+    if state.cursors.len() > MAX_CURSORS {
+        let mut entries: Vec<(String, Cursor)> =
+            std::mem::take(&mut state.cursors).into_iter().collect();
+        // ISO-8601 millisecond strings sort chronologically.
+        entries.sort_by(|a, b| a.1.at.cmp(&b.1.at));
+        let drop = entries.len() - MAX_CURSORS;
+        entries.drain(..drop);
+        state.cursors = entries.into_iter().collect();
+    }
+    let total: usize = state.acknowledged.values().map(Vec::len).sum();
+    if total > MAX_ACK_RECORDS {
+        let mut records: Vec<(String, Record)> = state
+            .acknowledged
+            .iter()
+            .flat_map(|(session, records)| {
+                records
+                    .iter()
+                    .map(|record| (session.clone(), record.clone()))
+            })
+            .collect();
+        records.sort_by(|a, b| a.1.at.cmp(&b.1.at));
+        let drop = records.len() - MAX_ACK_RECORDS;
+        records.drain(..drop);
+        state.acknowledged.clear();
+        for (session, record) in records {
+            state.acknowledged.entry(session).or_default().push(record);
+        }
+    }
+    state.acknowledged.retain(|_, records| !records.is_empty());
 }
 
 /// Append an acknowledgement record, deduplicated, newest 500 kept per session.
@@ -275,9 +422,11 @@ fn record_acknowledgement(state: &mut AttentionState, session: &str, signature: 
 /// durable cursor raise inbox items — deduplicated by signature, never twice —
 /// and the cursor advances to the newest event, so a restart resumes exactly
 /// where the last run stopped. An event older than the remembered cursor time
-/// cannot resurrect a stream whose cursor rotated out of the retained log,
-/// and a first run with no cursor remembers the newest hook item already on
-/// the books instead of replaying history.
+/// cannot resurrect a stream whose cursor rotated out of the retained log.
+///
+/// With no cursor — the first run — every retained candidate raises, exactly
+/// as the deployed reducer does: a session whose log predates the inbox shows
+/// its real history once, deduplicated against items already on the books.
 pub fn replay(state: &mut AttentionState, session: &str, events: &[HookEvent]) -> Vec<Item> {
     let cursor = state.cursors.get(session);
     let (cursor_id, remembered) = match cursor {
@@ -323,6 +472,7 @@ pub fn replay(state: &mut AttentionState, session: &str, events: &[HookEvent]) -
             continue;
         }
         added.push(Item {
+            id: uuid::Uuid::new_v4().to_string(),
             session: session.to_owned(),
             signature: candidate.signature,
             kind: candidate.kind.to_owned(),
@@ -335,6 +485,7 @@ pub fn replay(state: &mut AttentionState, session: &str, events: &[HookEvent]) -
             },
             acknowledged: false,
             request_id: candidate.request_id,
+            provider: candidate.provider.clone().unwrap_or_default(),
         });
     }
     // The deployed cursor advance: the newest retained event id, with the
@@ -394,8 +545,10 @@ pub fn millis_to_iso(millis: i64) -> String {
 
 /// Parse the RFC 3339 subset the port emits (`YYYY-MM-DDTHH:MM:SS`, optional
 /// fractional seconds, and a `Z` or `±HH:MM` offset; a missing offset is UTC)
-/// into milliseconds since the epoch. Anything else is `None`, which the
-/// deployed `Date.parse` callers treat as "no time".
+/// into milliseconds since the epoch. Fractional seconds longer than a
+/// millisecond — the deployed ISO output emits microseconds — are truncated,
+/// never rejected. Anything else is `None`, which the deployed `Date.parse`
+/// callers treat as "no time".
 pub fn parse_time_ms(value: &str) -> Option<i64> {
     let bytes = value.as_bytes();
     if bytes.len() < 19 {
@@ -421,13 +574,13 @@ pub fn parse_time_ms(value: &str) -> Option<i64> {
             return None;
         }
         // Millisecond precision, padded like the deployed parser: `.1` is
-        // 100 ms, not 1 ms.
+        // 100 ms, not 1 ms. Longer fractions are truncated to milliseconds.
         let taken = digits.len().min(3);
         for ch in digits.chars().take(taken) {
             fraction = fraction * 10 + ch.to_digit(10).unwrap() as i64;
         }
         fraction *= 10_i64.pow(3 - taken as u32);
-        rest = &rest[1 + taken..];
+        rest = &rest[1 + digits.len()..];
     }
     let offset = if rest.is_empty() || rest == "Z" || rest == "z" {
         0
@@ -484,71 +637,6 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let day = day_of_year - (153 * part + 2) / 5 + 1;
     let month = if part < 10 { part + 3 } else { part - 9 };
     (if month <= 2 { year + 1 } else { year }, month, day)
-}
-
-/// Durable acknowledgement ids for the companion's phone inbox, under the same
-/// private-artifact rules. Ids only; never message text.
-pub struct AckStore {
-    directory: PathBuf,
-    log: Mutex<File>,
-}
-
-impl AckStore {
-    pub fn open(directory: &Path) -> io::Result<Self> {
-        let log = open_private(directory, ACK_FILE, b"{\"ids\":[]}")?;
-        Ok(Self {
-            directory: directory.canonicalize()?,
-            log: Mutex::new(log),
-        })
-    }
-
-    fn locked(&self) -> io::Result<std::sync::MutexGuard<'_, File>> {
-        self.log
-            .lock()
-            .map_err(|_| io::Error::other("Acknowledgement store lock poisoned"))
-    }
-
-    pub fn load(&self) -> io::Result<HashSet<String>> {
-        let mut file = self.locked()?;
-        let bytes = read_limited(&mut file)?;
-        let state: AckState = serde_json::from_slice(&bytes).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "Invalid acknowledgement store")
-        })?;
-        Ok(state.ids.into_iter().collect())
-    }
-
-    /// Remember acknowledgement ids, newest kept, deduplicated.
-    pub fn remember(&self, ids: &[String]) -> io::Result<()> {
-        let mut file = self.locked()?;
-        let bytes = read_limited(&mut file)?;
-        let mut state: AckState = if bytes.is_empty() {
-            AckState::default()
-        } else {
-            serde_json::from_slice(&bytes).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "Invalid acknowledgement store")
-            })?
-        };
-        for id in ids {
-            if id.is_empty() || id.len() > 300 {
-                continue;
-            }
-            if !state.ids.iter().any(|known| known == id) {
-                state.ids.push(id.clone());
-            }
-        }
-        if state.ids.len() > MAX_ACK_IDS {
-            let excess = state.ids.len() - MAX_ACK_IDS;
-            state.ids.drain(..excess);
-        }
-        let body = serde_json::to_vec(&state).map_err(io::Error::other)?;
-        write_limited(&mut file, &body, &self.directory)
-    }
-}
-
-#[derive(Debug, Default, Deserialize, Serialize)]
-struct AckState {
-    #[serde(default)]
-    ids: Vec<String>,
 }
 
 #[cfg(test)]
@@ -658,6 +746,61 @@ mod tests {
         assert_eq!(records.last().unwrap().signature, "hook:0504");
     }
 
+    /// The crash-safety contract: a write interrupted before the rename leaves
+    /// the previous state intact, and the next transaction commits cleanly.
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupted_write_leaves_the_previous_state_intact() {
+        let directory = private_dir();
+        let log = AttentionLog::open(directory.path()).unwrap();
+        log.acknowledge("s", "hook:keep", "2026-01-01T00:00:00.000Z")
+            .unwrap();
+        let before = std::fs::read(directory.path().join(FILE)).unwrap();
+        set_write_fault(1);
+        let error = log.acknowledge("s", "hook:new", "2026-01-01T00:00:01.000Z");
+        set_write_fault(0);
+        assert!(
+            error.is_err(),
+            "the interrupted write must fail, not half-land"
+        );
+        let after = std::fs::read(directory.path().join(FILE)).unwrap();
+        assert_eq!(before, after, "the live state file must be untouched");
+        // The store still loads, and the next transaction succeeds.
+        let state = log.load().unwrap();
+        assert_eq!(state.acknowledged["s"].len(), 1);
+        log.acknowledge("s", "hook:new", "2026-01-01T00:00:01.000Z")
+            .unwrap();
+        let state = log.load().unwrap();
+        assert_eq!(state.acknowledged["s"].len(), 2);
+    }
+
+    /// Growth cannot stall the inbox on the size cap: the bound pass keeps the
+    /// state serializable no matter how many sessions acknowledge.
+    #[cfg(unix)]
+    #[test]
+    fn bounding_keeps_the_state_below_the_size_cap() {
+        let directory = private_dir();
+        let log = AttentionLog::open(directory.path()).unwrap();
+        for session in 0..40 {
+            for index in 0..60 {
+                log.acknowledge(
+                    &format!("session-{session:02}"),
+                    &format!("hook:{index:04}"),
+                    &format!("2026-01-01T00:{index:02}:00.000Z"),
+                )
+                .unwrap();
+            }
+        }
+        let state = log.load().unwrap();
+        let total: usize = state.acknowledged.values().map(Vec::len).sum();
+        assert_eq!(total, MAX_ACK_RECORDS, "the global record cap holds");
+        let body = serde_json::to_vec(&state).unwrap();
+        assert!(
+            (body.len() as u64) < MAX_BYTES,
+            "the bounded state stays under the size cap"
+        );
+    }
+
     #[test]
     fn a_v1_state_file_loads_with_empty_items_and_cursors() {
         // The original shape is still a valid state: older files parse with the
@@ -685,6 +828,94 @@ mod tests {
         }
     }
 
+    /// The deployed first run: with no cursor, every retained candidate
+    /// raises — a single-event log is not skipped, and old history shows once.
+    #[test]
+    fn a_first_run_replays_the_whole_retained_log() {
+        let mut state = AttentionState::default();
+        let events = vec![
+            hook_event("a", "working", "2026-01-01T00:00:00Z"),
+            hook_event("b", "completed", "2026-01-01T00:00:01Z"),
+            hook_event("c", "input", "2026-01-01T00:00:02Z"),
+        ];
+        let added = replay(&mut state, "s", &events);
+        let signatures: Vec<&str> = added.iter().map(|item| item.signature.as_str()).collect();
+        assert_eq!(
+            signatures,
+            ["hook:b", "hook:c"],
+            "working events never raise"
+        );
+        assert_eq!(state.cursors["s"].id, "c");
+        // Every item carries a stable id and a second replay is silent.
+        assert!(added.iter().all(|item| !item.id.is_empty()));
+        assert!(replay(&mut state, "s", &events).is_empty());
+    }
+
+    #[test]
+    fn a_single_event_log_raises_on_the_first_run() {
+        let mut state = AttentionState::default();
+        let events = vec![hook_event("only", "completed", "2026-01-01T00:00:00Z")];
+        let added = replay(&mut state, "s", &events);
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].signature, "hook:only");
+        // The cursor now sits on it, so later polls are silent.
+        assert!(replay(&mut state, "s", &events).is_empty());
+    }
+
+    #[test]
+    fn repeated_failure_categories_raise_once_per_event() {
+        // Two distinct Claude StopFailure events can share one
+        // `failureSignature`; the deployed signature is the stable event id,
+        // so acknowledging one failure never suppresses the next.
+        let mut state = AttentionState::default();
+        let first = HookEvent {
+            failure_signature: Some("api:rate_limit".into()),
+            failure_label: Some("rate limit".into()),
+            ..hook_event("f1", "failed", "2026-01-01T00:00:00Z")
+        };
+        let second = HookEvent {
+            failure_signature: Some("api:rate_limit".into()),
+            failure_label: Some("rate limit".into()),
+            ..hook_event("f2", "failed", "2026-01-01T00:01:00Z")
+        };
+        let added = replay(&mut state, "s", &[first, second.clone()]);
+        let signatures: Vec<&str> = added.iter().map(|item| item.signature.as_str()).collect();
+        assert_eq!(signatures, ["hook:f1", "hook:f2"]);
+        // The second event raises again after its first item is acknowledged.
+        state.items.retain(|item| item.signature != "hook:f2");
+        record_acknowledgement(&mut state, "s", "hook:f2", "2026-01-01T00:02:00Z");
+        state.cursors.clear();
+        assert!(replay(&mut state, "s", &[second]).is_empty());
+    }
+
+    #[test]
+    fn a_rotated_cursor_replays_from_the_start_without_duplicates() {
+        let mut state = AttentionState::default();
+        let events = vec![
+            hook_event("a", "completed", "2026-01-01T00:00:00Z"),
+            hook_event("b", "completed", "2026-01-01T00:00:01Z"),
+        ];
+        let added = replay(&mut state, "s", &events);
+        assert_eq!(added.len(), 2);
+        // The cursor event rotates out of the retained log: a full replay
+        // considers every event, but the itemised signatures suppress them.
+        state.cursors.insert(
+            "s".into(),
+            Cursor {
+                id: "gone".into(),
+                at: "2026-01-01T00:00:02.000Z".into(),
+            },
+        );
+        let rotated = vec![
+            hook_event("b", "completed", "2026-01-01T00:00:01Z"),
+            hook_event("c", "input", "2026-01-01T00:00:02Z"),
+        ];
+        let added = replay(&mut state, "s", &rotated);
+        let signatures: Vec<&str> = added.iter().map(|item| item.signature.as_str()).collect();
+        assert_eq!(signatures, ["hook:c"], "only the new event raises");
+        assert_eq!(state.cursors["s"].id, "c");
+    }
+
     #[test]
     fn replay_raises_each_candidate_once_and_advances_the_cursor() {
         let mut state = AttentionState::default();
@@ -693,8 +924,7 @@ mod tests {
             hook_event("b", "completed", "2026-01-01T00:00:01Z"),
             hook_event("c", "input", "2026-01-01T00:00:02Z"),
         ];
-        // First run with a seeded cursor (second-newest, as the desktop seeds):
-        // only the newest event raises, and the cursor lands on it.
+        // A cursor at `b` resumes past it: only the newest event raises.
         state.cursors.insert(
             "s".into(),
             Cursor {
@@ -777,33 +1007,6 @@ mod tests {
     }
 
     #[test]
-    fn ack_store_remembers_ids_across_reopening() {
-        #[cfg(unix)]
-        let directory = private_dir();
-        #[cfg(not(unix))]
-        let directory = tempfile::tempdir().unwrap();
-        let ids: Vec<String> = vec!["preview:completed:key".into(), "other".into()];
-        {
-            let store = AckStore::open(directory.path()).unwrap();
-            assert!(store.load().unwrap().is_empty());
-            store.remember(&ids).unwrap();
-        }
-        let reopened = AckStore::open(directory.path()).unwrap();
-        let loaded = reopened.load().unwrap();
-        assert!(loaded.contains("preview:completed:key"));
-        assert!(loaded.contains("other"));
-        // Re-remembering is idempotent, and the cap keeps the newest ids.
-        reopened.remember(&ids).unwrap();
-        for index in 0..MAX_ACK_IDS + 5 {
-            reopened.remember(&[format!("id-{index}")]).unwrap();
-        }
-        let loaded = reopened.load().unwrap();
-        assert_eq!(loaded.len(), MAX_ACK_IDS);
-        assert!(loaded.contains(&format!("id-{}", MAX_ACK_IDS + 4)));
-        assert!(!loaded.contains("id-0"));
-    }
-
-    #[test]
     fn time_parsing_round_trips_and_refuses_garbage() {
         assert_eq!(
             parse_time_ms("2026-01-01T00:00:00Z"),
@@ -811,6 +1014,16 @@ mod tests {
         );
         assert_eq!(
             parse_time_ms("2026-01-01T00:00:00.123Z"),
+            Some(1_767_225_600_123)
+        );
+        // Longer fractions — the deployed ISO output emits microseconds —
+        // truncate to milliseconds instead of failing.
+        assert_eq!(
+            parse_time_ms("2026-01-01T00:00:00.123456Z"),
+            Some(1_767_225_600_123)
+        );
+        assert_eq!(
+            parse_time_ms("2026-01-01T00:00:00.123456789Z"),
             Some(1_767_225_600_123)
         );
         assert_eq!(parse_time_ms("1969-12-31T23:59:59Z"), Some(-1000));

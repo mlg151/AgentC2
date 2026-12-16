@@ -73,6 +73,8 @@ pub struct Candidate {
     pub detail: String,
     pub request_id: Option<String>,
     pub at: String,
+    /// The provider the hook log names (`source`), carried onto inbox items.
+    pub provider: Option<String>,
 }
 
 /// Apply the deployed reducer to one session's events after `cursor`, returning
@@ -105,15 +107,10 @@ fn candidate(event: &HookEvent, kind: &'static str) -> Option<Candidate> {
     if event.id.is_empty() {
         return None;
     }
-    // `hook:<id>` is the deployed signature; the same event never notifies twice.
-    let signature = if event.kind == "failed" {
-        event.failure_signature.as_ref().map_or_else(
-            || format!("hook:{}", event.id),
-            |signature| signature.clone(),
-        )
-    } else {
-        format!("hook:{}", event.id)
-    };
+    // `hook:<id>` is the deployed signature for every event, failed ones
+    // included: distinct failures may share a `failureSignature`, and using it
+    // here would let one acknowledged failure suppress the next.
+    let signature = format!("hook:{}", event.id);
     let detail = match kind {
         "completed" => {
             "The provider reported that its turn finished. Review the result in chat.".to_owned()
@@ -133,6 +130,7 @@ fn candidate(event: &HookEvent, kind: &'static str) -> Option<Candidate> {
         detail,
         request_id: event.request_id.clone(),
         at: event.at.clone(),
+        provider: event.source.clone(),
     })
 }
 
@@ -217,7 +215,9 @@ mod tests {
         asked.request_id = Some("req-1".into());
         asked.tool = Some("Bash".into());
         let (candidates, _) = reduce(&[failed, asked], None);
-        assert_eq!(candidates[0].signature, "api:rate_limit");
+        // The deployed signature is the stable event id even for failures, so
+        // two events sharing `api:rate_limit` stay distinct.
+        assert_eq!(candidates[0].signature, "hook:f");
         assert!(candidates[0].detail.contains("rate_limit"));
         assert_eq!(candidates[1].signature, "hook:g");
         assert_eq!(candidates[1].request_id.as_deref(), Some("req-1"));

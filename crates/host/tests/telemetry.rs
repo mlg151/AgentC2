@@ -274,3 +274,22 @@ fn oversized_tails_are_bounded_and_long_lines_are_skipped() {
     assert_eq!(result["costUsd"], 1.5);
     assert_eq!(result["tokensPerMinute"], 3_600.0);
 }
+
+#[test]
+fn telemetry_timestamps_parse_with_the_readiness_parser() {
+    // The reader emits exactly millisecond fractions, and the readiness
+    // parser accepts longer ones too: neither side can reject the other's
+    // clock format anymore.
+    let at = agentc2_host::telemetry::epoch_to_iso(1_767_225_600.123456);
+    let text = at.as_str().expect("a timestamp string");
+    assert!(text.ends_with(".123Z"), "{text}");
+    assert_eq!(
+        agentc2_core::attention_log::parse_time_ms(text),
+        Some(1_767_225_600_123)
+    );
+    // The microsecond fractions the deployed isoformat emits still parse.
+    assert_eq!(
+        agentc2_core::attention_log::parse_time_ms("2026-01-01T00:00:00.123456Z"),
+        Some(1_767_225_600_123)
+    );
+}

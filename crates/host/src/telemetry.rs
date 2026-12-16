@@ -46,11 +46,13 @@ fn epoch(value: &Value) -> Option<f64> {
     Some(parsed.timestamp() as f64 + f64::from(parsed.timestamp_subsec_nanos()) / 1e9)
 }
 
-fn epoch_to_iso(seconds: f64) -> Value {
-    let whole = seconds.floor() as i64;
-    let nanos = ((seconds - whole as f64) * 1e9).round() as u32;
-    DateTime::from_timestamp(whole, nanos)
-        .map(|at| Value::String(at.to_rfc3339_opts(SecondsFormat::AutoSi, true)))
+pub fn epoch_to_iso(seconds: f64) -> Value {
+    // Millisecond precision, exactly the deployed `toISOString()` shape: the
+    // readiness parser takes millisecond fractions, and shorter or longer
+    // fractions would force it to guess.
+    let millis = (seconds * 1000.0).round() as i64;
+    DateTime::from_timestamp_millis(millis)
+        .map(|at| Value::String(at.to_rfc3339_opts(SecondsFormat::Millis, true)))
         .unwrap_or(Value::Null)
 }
 

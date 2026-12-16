@@ -24,7 +24,7 @@ use std::{
 };
 
 use agentc2_core::{
-    attention_log::{AttentionLog, Cursor},
+    attention_log::AttentionLog,
     companion_access::AccessState,
     companion_gateway::{Bootstrap, CompanionAssets, RevocationLog, serve},
     hook_events,
@@ -144,16 +144,9 @@ fn with_terminal<R: tauri::Runtime>(
 /// acknowledgements.
 struct Inbox {
     home: std::path::PathBuf,
-    log: AttentionLog,
-}
-
-/// Resume from the second-newest retained event: the most recent one is still
-/// reduced, but nothing older is replayed as a fresh alert on every start. A
-/// session with no retained events has no cursor and is skipped.
-fn attention_cursor(events: Vec<hook_events::HookEvent>) -> Option<String> {
-    events
-        .get(events.len().checked_sub(2)?)
-        .map(|event| event.id.clone())
+    /// Shared with the companion listener so phone and desktop acknowledgements
+    /// commit to one store.
+    log: Arc<AttentionLog>,
 }
 
 /// The durability contract from the brief: replay resumes from the persisted
@@ -179,6 +172,22 @@ mod durable_attention_tests {
         std::fs::write(hooks.join("events.jsonl"), events).unwrap();
     }
 
+    /// Opening can briefly lose a race against a just-closed handle under
+    /// parallel test load — the same transient the core tests document. Retry
+    /// briefly rather than depend on lock-release timing; the exclusivity
+    /// regime is unchanged.
+    fn reopen(attention: &Path) -> AttentionLog {
+        (0..50)
+            .find_map(|_| match AttentionLog::open(attention) {
+                Ok(log) => Some(log),
+                Err(_) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    None
+                }
+            })
+            .expect("attention log stays locked after its handle closed")
+    }
+
     #[test]
     fn replay_survives_restart_without_missing_or_repeating() {
         let home = private_dir();
@@ -187,11 +196,12 @@ mod durable_attention_tests {
         let two_events = "{\"id\":\"e1\",\"kind\":\"working\",\"at\":\"2026-01-01T00:00:00Z\"}\n\
                           {\"id\":\"e2\",\"kind\":\"completed\",\"at\":\"2026-01-01T00:00:01Z\"}\n";
         write_events(home.path(), session, two_events);
-        // First run: seed from the second-newest event, reduce only the newest.
+        // First run: the whole retained log replays, exactly as the deployed
+        // reducer does; working events never raise, so only the completion does.
         let items = {
             let inbox = Inbox {
                 home: home.path().to_path_buf(),
-                log: AttentionLog::open(attention.path()).unwrap(),
+                log: Arc::new(reopen(attention.path())),
             };
             let items = attention_items(&inbox).unwrap();
             assert_eq!(items.len(), 1);
@@ -204,7 +214,7 @@ mod durable_attention_tests {
         {
             let inbox = Inbox {
                 home: home.path().to_path_buf(),
-                log: AttentionLog::open(attention.path()).unwrap(),
+                log: Arc::new(reopen(attention.path())),
             };
             let again = attention_items(&inbox).unwrap();
             assert_eq!(again.len(), 1);
@@ -221,7 +231,7 @@ mod durable_attention_tests {
         {
             let inbox = Inbox {
                 home: home.path().to_path_buf(),
-                log: AttentionLog::open(attention.path()).unwrap(),
+                log: Arc::new(reopen(attention.path())),
             };
             let grown = attention_items(&inbox).unwrap();
             assert_eq!(grown.len(), 2);
@@ -232,7 +242,7 @@ mod durable_attention_tests {
         {
             let inbox = Inbox {
                 home: home.path().to_path_buf(),
-                log: AttentionLog::open(attention.path()).unwrap(),
+                log: Arc::new(reopen(attention.path())),
             };
             inbox
                 .log
@@ -242,7 +252,7 @@ mod durable_attention_tests {
         {
             let inbox = Inbox {
                 home: home.path().to_path_buf(),
-                log: AttentionLog::open(attention.path()).unwrap(),
+                log: Arc::new(reopen(attention.path())),
             };
             let restarted = attention_items(&inbox).unwrap();
             assert_eq!(restarted.len(), 2);
@@ -255,43 +265,6 @@ mod durable_attention_tests {
     }
 }
 
-#[cfg(test)]
-mod attention_cursor_tests {
-    use super::attention_cursor;
-
-    fn event(id: &str) -> agentc2_core::hook_events::HookEvent {
-        agentc2_core::hook_events::HookEvent {
-            id: id.into(),
-            kind: "completed".into(),
-            at: "2026-01-01T00:00:00Z".into(),
-            source: None,
-            session: None,
-            turn: None,
-            request_id: None,
-            tool: None,
-            failure_signature: None,
-            failure_label: None,
-        }
-    }
-
-    #[test]
-    fn resumes_before_the_newest_event_so_one_alert_still_shows() {
-        // The newest retained event is reduced; everything before it is skipped.
-        let cursor = attention_cursor(vec![event("a"), event("b"), event("c")]);
-        assert_eq!(cursor.as_deref(), Some("b"));
-        let cursor = attention_cursor(vec![event("only"), event("last")]);
-        assert_eq!(cursor.as_deref(), Some("only"));
-    }
-
-    #[test]
-    fn a_session_without_enough_history_has_no_cursor() {
-        // One event would already be replayable as a fresh alert, and zero has
-        // nothing to resume from; both are skipped rather than guessed.
-        assert_eq!(attention_cursor(vec![]), None);
-        assert_eq!(attention_cursor(vec![event("only")]), None);
-    }
-}
-
 /// Reduce every managed session's retained hook log from its durable cursor,
 /// persist the inbox and the cursors, and return the items for the renderer.
 ///
@@ -299,9 +272,10 @@ mod attention_cursor_tests {
 /// when its signature is neither itemised nor acknowledged already, and the
 /// cursor advances past every event reduced, so a restart resumes where the
 /// last run stopped instead of recomputing a resume point from the retained
-/// log. A session seen for the first time seeds its cursor from the
-/// second-newest retained event, so old history is never replayed as fresh
-/// alerts; a log with fewer than two events stays silent until it grows.
+/// log. A session seen for the first time replays its whole retained log
+/// once, exactly as the deployed reducer does — deduplication against the
+/// books is what keeps a restart from repeating an alert, never a seeded
+/// cursor that would silently skip older retained events.
 fn attention_items(inbox: &Inbox) -> Result<Vec<Value>, String> {
     let mut sessions: std::collections::BTreeSet<String> = inbox
         .log
@@ -325,18 +299,6 @@ fn attention_items(inbox: &Inbox) -> Result<Vec<Value>, String> {
                 let events = hook_events::read_events(&inbox.home, session);
                 if events.is_empty() {
                     continue;
-                }
-                if !state.cursors.contains_key(session) {
-                    let Some(id) = attention_cursor(events.clone()) else {
-                        continue;
-                    };
-                    state.cursors.insert(
-                        session.clone(),
-                        Cursor {
-                            id,
-                            at: String::new(),
-                        },
-                    );
                 }
                 agentc2_core::attention_log::replay(state, session, &events);
             }
@@ -631,7 +593,7 @@ fn start_companion(
     share_health: bool,
     metadata: &BTreeMap<String, serde_json::Value>,
     workspace: Option<Arc<WorkspaceStore>>,
-    attention_directory: Option<&Path>,
+    attention: Option<Arc<AttentionLog>>,
 ) -> Result<async_runtime::JoinHandle<std::io::Result<()>>, Box<dyn std::error::Error>> {
     let access = load_companion_access(config)?;
     if !access.enabled() {
@@ -742,12 +704,9 @@ fn start_companion(
     };
     #[cfg(not(target_os = "linux"))]
     let _ = share_health;
-    // Phone acknowledgements persist beside the desktop attention state when
-    // one is configured, so a phone that acknowledged an item before a
-    // restart still sees it acknowledged afterwards.
-    let ack_store = attention_directory
-        .map(agentc2_core::attention_log::AckStore::open)
-        .transpose()?;
+    // The listener shares the desktop's attention store, so phone and desktop
+    // acknowledgements commit to one inbox and a phone acknowledgement
+    // survives a desktop restart.
     Ok(async_runtime::spawn(serve(
         listener,
         access,
@@ -757,7 +716,7 @@ fn start_companion(
         assets,
         revocations,
         invitation,
-        ack_store,
+        attention,
     )))
 }
 
@@ -989,6 +948,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(WorkspaceHandle::Store(store)) => Some(Arc::clone(store)),
         _ => None,
     };
+    // Attention state lives beside the preview data, in a private directory.
+    // Items, cursors, and acknowledgements all persist there, so replay
+    // resumes across restarts without recomputing a resume point. The desktop
+    // and the companion share one store, so their acknowledgements commit
+    // together.
+    let attention_log = match attention {
+        Some(directory) => {
+            let directory = std::path::absolute(directory)?;
+            Some(Arc::new(AttentionLog::open(&directory)?))
+        }
+        None => None,
+    };
     let companion = companion
         .map(|(config, assets)| {
             start_companion(
@@ -1000,23 +971,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 share_health,
                 &phone_metadata,
                 companion_workspace,
-                attention,
+                attention_log.clone(),
             )
         })
         .transpose()?;
-    // Attention state lives beside the preview data, in a private directory.
-    // Items, cursors, and acknowledgements all persist there, so replay
-    // resumes across restarts without recomputing a resume point.
-    let inbox = match attention {
-        Some(directory) => {
-            let directory = std::path::absolute(directory)?;
-            Some(Inbox {
-                home: home.clone(),
-                log: AttentionLog::open(&directory)?,
-            })
-        }
-        None => None,
-    };
+    let inbox = attention_log.map(|log| Inbox {
+        home: home.clone(),
+        log,
+    });
     let result = with_terminal(
         tauri::Builder::default(),
         preview,
@@ -1225,7 +1187,7 @@ mod tests {
             Some(chat),
             Some(Inbox {
                 home: directory.path().to_path_buf(),
-                log: AttentionLog::open(&attention_dir).unwrap(),
+                log: Arc::new(AttentionLog::open(&attention_dir).unwrap()),
             }),
             Arc::new(Mutex::new(Some((
                 workspace_bytes.to_vec(),
