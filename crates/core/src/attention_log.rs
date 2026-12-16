@@ -1,28 +1,56 @@
-//! Persisted attention acknowledgements for the desktop inbox.
+//! Persisted attention state for the desktop inbox and the companion's phone
+//! acknowledgements.
 //!
 //! Same private-artifact rules as the preview revocation log: a 0700 directory,
 //! a single-link 0600 file owned by the caller, an exclusive lock so two
-//! processes cannot disagree, and a header that identifies the format.
-//! Only signatures and times are stored — never message text.
+//! processes cannot disagree, and a header that identifies the format. Only
+//! signatures and times are stored — never message text.
+//!
+//! The state file carries three sections. `acknowledged` is the original v1
+//! section (session key to acknowledged signatures) and stays first so older
+//! readers still parse it. `items` is the inbox itself — the deployed store
+//! persists its attention list the same way — and `cursors` is the durable
+//! replay resume point per session, exactly as `attention.cjs` persists
+//! `attentionCursors`. Together they give replay that neither misses nor
+//! repeats an item across restarts: events are reduced once, the cursor
+//! advances past them, and a signature already itemised or acknowledged is
+//! never raised again.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
 
-const FILE: &str = "agentc2-preview-attention.v1.json";
+use crate::hook_events::{self, HookEvent};
+
+pub const FILE: &str = "agentc2-preview-attention.v1.json";
+/// Phone acknowledgements for the companion listener, kept apart from the
+/// desktop inbox so a listener without `--attention-state` still degrades to
+/// memory-only instead of borrowing the desktop's file.
+pub const ACK_FILE: &str = "companion-attention-acks.v1.json";
 const MAX_BYTES: u64 = 1024 * 1024;
+/// The deployed store keeps at most 500 attention items (`slice(-500)`).
+pub const MAX_ITEMS: usize = 500;
+/// Durable phone acknowledgement ids, newest kept.
+const MAX_ACK_IDS: usize = 1000;
 
 #[derive(Debug, Default, Deserialize, Serialize)]
-pub struct Acknowledgements {
+pub struct AttentionState {
     /// Session key to the set of signatures the user has acknowledged.
     #[serde(default)]
     pub acknowledged: BTreeMap<String, Vec<Record>>,
+    /// The inbox itself, oldest first, capped at [`MAX_ITEMS`].
+    #[serde(default)]
+    pub items: Vec<Item>,
+    /// Durable replay cursors: session key to the newest event reduced.
+    #[serde(default)]
+    pub cursors: BTreeMap<String, Cursor>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -32,6 +60,126 @@ pub struct Record {
     pub at: String,
 }
 
+/// One inbox item. The shape is the deployed attention item's identifier
+/// fields only — never message text — and it serialises exactly as the
+/// renderer's `AttentionItem` parses it.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Item {
+    pub session: String,
+    pub signature: String,
+    pub kind: String,
+    pub detail: String,
+    /// `confirmed` for exit codes, structured states, and provider hooks;
+    /// `inferred` for terminal output that merely looks like a prompt.
+    pub confidence: String,
+    pub at: String,
+    #[serde(default)]
+    pub acknowledged: bool,
+    #[serde(default, rename = "requestId")]
+    pub request_id: Option<String>,
+}
+
+/// A session's replay resume point: the newest event id reduced, plus the
+/// newest event time seen, as the deployed `attentionCursors` entry.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Cursor {
+    pub id: String,
+    pub at: String,
+}
+
+/// The shared private-artifact regime: a 0700 directory, a regular
+/// single-link file owned by the caller with 0600 modes, created with
+/// `initial` when absent, opened read-write, and exclusively locked.
+fn open_private(directory: &Path, filename: &str, initial: &[u8]) -> io::Result<File> {
+    let folder = directory.symlink_metadata()?;
+    if !folder.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected a private directory for attention state",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if folder.mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Expected a private attention directory (0700)",
+            ));
+        }
+    }
+    let path = directory.join(filename);
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = match options.clone().create_new(true).open(&path) {
+        Ok(mut file) => {
+            file.write_all(initial)?;
+            file.sync_all()?;
+            file
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let metadata = path.symlink_metadata()?;
+            if !metadata.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Expected a regular attention state file",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.mode() & 0o077 != 0 || metadata.nlink() != 1 || metadata.uid() != folder.uid()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Expected a private attention state file",
+                    ));
+                }
+            }
+            options.open(&path)?
+        }
+        Err(error) => return Err(error),
+    };
+    file.try_lock().map_err(|error| {
+        io::Error::other(format!("Could not lock attention state: {error}"))
+    })?;
+    Ok(file)
+}
+
+fn read_limited(file: &mut File) -> io::Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    (&mut *file).take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Attention state exceeds its size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn write_limited(file: &mut File, bytes: &[u8], directory: &Path) -> io::Result<()> {
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Attention state exceeds its size limit",
+        ));
+    }
+    file.seek(SeekFrom::Start(0))?;
+    file.set_len(0)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
 pub struct AttentionLog {
     directory: PathBuf,
     log: Mutex<File>,
@@ -39,92 +187,50 @@ pub struct AttentionLog {
 
 impl AttentionLog {
     pub fn open(directory: &Path) -> io::Result<Self> {
-        let folder = directory.symlink_metadata()?;
-        if !folder.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Expected a private directory for attention state",
-            ));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if folder.mode() & 0o077 != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "Expected a private attention directory (0700)",
-                ));
-            }
-        }
-        let path = directory.join(FILE);
-        let mut options = OpenOptions::new();
-        options.read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = match options.clone().create_new(true).open(&path) {
-            Ok(mut file) => {
-                file.write_all(b"{}")?;
-                file.sync_all()?;
-                file
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let metadata = path.symlink_metadata()?;
-                if !metadata.is_file() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Expected a regular attention state file",
-                    ));
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    if metadata.mode() & 0o077 != 0
-                        || metadata.nlink() != 1
-                        || metadata.uid() != folder.uid()
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "Expected a private attention state file",
-                        ));
-                    }
-                }
-                options.open(&path)?
-            }
-            Err(error) => return Err(error),
-        };
-        file.try_lock().map_err(|error| {
-            io::Error::other(format!("Could not lock attention state: {error}"))
-        })?;
+        let log = open_private(directory, FILE, b"{}")?;
         Ok(Self {
             directory: directory.canonicalize()?,
-            log: Mutex::new(file),
+            log: Mutex::new(log),
         })
     }
 
-    pub fn load(&self) -> io::Result<Acknowledgements> {
-        let mut file = self
-            .log
+    fn locked(&self) -> io::Result<std::sync::MutexGuard<'_, File>> {
+        self.log
             .lock()
-            .map_err(|_| io::Error::other("Attention state lock poisoned"))?;
-        file.seek(SeekFrom::Start(0))?;
-        let mut bytes = Vec::new();
-        (&mut *file).take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Attention state exceeds its size limit",
-            ));
-        }
-        let state: Acknowledgements = serde_json::from_slice(&bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid attention state"))?;
-        Ok(state)
+            .map_err(|_| io::Error::other("Attention state lock poisoned"))
+    }
+
+    fn parse(bytes: &[u8]) -> io::Result<AttentionState> {
+        serde_json::from_slice(bytes).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "Invalid attention state")
+        })
+    }
+
+    pub fn load(&self) -> io::Result<AttentionState> {
+        let mut file = self.locked()?;
+        let bytes = read_limited(&mut file)?;
+        Self::parse(&bytes)
+    }
+
+    /// One read-modify-write transaction: load the state, apply `apply`, and
+    /// persist the result. The file mutex serialises transactions inside this
+    /// process; the lock file serialises them across processes.
+    pub fn transaction<R>(
+        &self,
+        apply: impl FnOnce(&mut AttentionState) -> io::Result<R>,
+    ) -> io::Result<R> {
+        let mut file = self.locked()?;
+        let bytes = read_limited(&mut file)?;
+        let mut state = Self::parse(&bytes)?;
+        let result = apply(&mut state)?;
+        let body = serde_json::to_vec(&state).map_err(io::Error::other)?;
+        write_limited(&mut file, &body, &self.directory)?;
+        Ok(result)
     }
 
     /// Record one acknowledged signature, keeping at most 500 per session so the
-    /// file cannot grow without bound.
+    /// file cannot grow without bound, and mark any itemised inbox item with
+    /// the same signature acknowledged in the same transaction.
     pub fn acknowledge(&self, session: &str, signature: &str, at: &str) -> io::Result<()> {
         if session.is_empty()
             || session.len() > 300
@@ -136,45 +242,324 @@ impl AttentionLog {
                 "Invalid attention acknowledgement",
             ));
         }
-        let mut file = self
-            .log
+        self.transaction(|state| {
+            record_acknowledgement(state, session, signature, at);
+            if let Some(item) = state
+                .items
+                .iter_mut()
+                .find(|item| item.session == session && item.signature == signature)
+            {
+                item.acknowledged = true;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Append an acknowledgement record, deduplicated, newest 500 kept per session.
+fn record_acknowledgement(state: &mut AttentionState, session: &str, signature: &str, at: &str) {
+    let records = state.acknowledged.entry(session.to_owned()).or_default();
+    if !records.iter().any(|record| record.signature == signature) {
+        records.push(Record {
+            signature: signature.to_owned(),
+            at: at.to_owned(),
+        });
+    }
+    if records.len() > 500 {
+        let excess = records.len() - 500;
+        records.drain(..excess);
+    }
+}
+
+/// The deployed `Attention.update` reducer, event half: candidates after the
+/// durable cursor raise inbox items — deduplicated by signature, never twice —
+/// and the cursor advances to the newest event, so a restart resumes exactly
+/// where the last run stopped. An event older than the remembered cursor time
+/// cannot resurrect a stream whose cursor rotated out of the retained log,
+/// and a first run with no cursor remembers the newest hook item already on
+/// the books instead of replaying history.
+pub fn replay(
+    state: &mut AttentionState,
+    session: &str,
+    events: &[HookEvent],
+) -> Vec<Item> {
+    let cursor = state.cursors.get(session);
+    let (cursor_id, remembered) = match cursor {
+        Some(cursor) => (Some(cursor.id.as_str()), parse_time_ms(&cursor.at).unwrap_or(0)),
+        None => (
+            None,
+            state
+                .items
+                .iter()
+                .filter(|item| item.session == session && item.signature.starts_with("hook:"))
+                .filter_map(|item| parse_time_ms(&item.at))
+                .max()
+                .unwrap_or(0),
+        ),
+    };
+    let start = cursor_id
+        .and_then(|id| events.iter().position(|event| event.id == id))
+        .map_or(0, |index| index + 1);
+    let (candidates, _) = hook_events::reduce(&events[start..], None);
+    let mut added = Vec::new();
+    for candidate in candidates {
+        // `eventAt < cursorAt - 1000` is the deployed staleness guard: a
+        // retained log that rotated the cursor away may only raise events at
+        // or after the last remembered time.
+        if let Some(event_at) = parse_time_ms(&candidate.at)
+            && event_at + 1000 < remembered
+        {
+            continue;
+        }
+        let itemised = state
+            .items
+            .iter()
+            .any(|item| item.session == session && item.signature == candidate.signature);
+        let acknowledged = state
+            .acknowledged
+            .get(session)
+            .is_some_and(|records| {
+                records
+                    .iter()
+                    .any(|record| record.signature == candidate.signature)
+            });
+        if itemised || acknowledged {
+            continue;
+        }
+        added.push(Item {
+            session: session.to_owned(),
+            signature: candidate.signature,
+            kind: candidate.kind.to_owned(),
+            detail: candidate.detail,
+            confidence: "confirmed".into(),
+            at: if candidate.at.is_empty() {
+                now_iso_millis()
+            } else {
+                candidate.at
+            },
+            acknowledged: false,
+            request_id: candidate.request_id,
+        });
+    }
+    // The deployed cursor advance: the newest retained event id, with the
+    // newest event time (or now when no event carries a parsable time).
+    if let Some(last) = events.last() {
+        let newest = events
+            .iter()
+            .filter_map(|event| parse_time_ms(&event.at))
+            .max()
+            .unwrap_or(0);
+        let at = std::cmp::max(remembered, newest);
+        state.cursors.insert(
+            session.to_owned(),
+            Cursor {
+                id: last.id.clone(),
+                at: if at > 0 { millis_to_iso(at) } else { now_iso_millis() },
+            },
+        );
+    }
+    state.items.extend(added.iter().cloned());
+    if state.items.len() > MAX_ITEMS {
+        let excess = state.items.len() - MAX_ITEMS;
+        state.items.drain(..excess);
+    }
+    added
+}
+
+/// Current time as RFC 3339 milliseconds, the deployed `new Date().toISOString()`
+/// shape used for `createdAt` and cursor times.
+pub fn now_iso_millis() -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as i64);
+    millis_to_iso(millis)
+}
+
+pub fn millis_to_iso(millis: i64) -> String {
+    let seconds = millis.div_euclid(1000);
+    let fraction = millis.rem_euclid(1000);
+    let (year, month, day) = civil_from_days(seconds.div_euclid(86_400));
+    let second_of_day = seconds.rem_euclid(86_400);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        year,
+        month,
+        day,
+        second_of_day / 3600,
+        (second_of_day % 3600) / 60,
+        second_of_day % 60,
+        fraction
+    )
+}
+
+/// Parse the RFC 3339 subset the port emits (`YYYY-MM-DDTHH:MM:SS`, optional
+/// fractional seconds, and a `Z` or `±HH:MM` offset; a missing offset is UTC)
+/// into milliseconds since the epoch. Anything else is `None`, which the
+/// deployed `Date.parse` callers treat as "no time".
+pub fn parse_time_ms(value: &str) -> Option<i64> {
+    let bytes = value.as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    let part = |range: std::ops::Range<usize>| value.get(range)?.parse::<i64>().ok();
+    let (year, month, day) = (part(0..4)?, part(5..7)?, part(8..10)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    if !matches!(bytes[4], b'-')
+        || !matches!(bytes[7], b'-')
+        || !matches!(bytes[10], b'T' | b't')
+    {
+        return None;
+    }
+    let (hour, minute, second) = (part(11..13)?, part(14..16)?, part(17..19)?);
+    if hour > 24 || minute > 59 || second > 60 {
+        return None;
+    }
+    let mut rest = &value[19..];
+    let mut fraction = 0_i64;
+    if let Some(stripped) = rest.strip_prefix('.') {
+        let digits: String = stripped.chars().take_while(char::is_ascii_digit).collect();
+        if digits.is_empty() {
+            return None;
+        }
+        // Millisecond precision, padded like the deployed parser: `.1` is
+        // 100 ms, not 1 ms.
+        let taken = digits.len().min(3);
+        for ch in digits.chars().take(taken) {
+            fraction = fraction * 10 + ch.to_digit(10).unwrap() as i64;
+        }
+        fraction *= 10_i64.pow(3 - taken as u32);
+        rest = &rest[1 + taken..];
+    }
+    let offset = if rest.is_empty() || rest == "Z" || rest == "z" {
+        0
+    } else if (rest.len() == 6) && (matches!(rest.as_bytes()[0], b'+' | b'-')) {
+        let (Some(sign), Some(hours), Some(minutes)) = (
+            rest.get(0..1),
+            rest.get(1..3).and_then(|text| text.parse::<i64>().ok()),
+            rest.get(4..6).and_then(|text| text.parse::<i64>().ok()),
+        ) else {
+            return None;
+        };
+        if hours > 23 || minutes > 59 {
+            return None;
+        }
+        // A `+HH:MM` local time is that many seconds ahead of UTC.
+        if sign == "+" {
+            hours * 3600 + minutes * 60
+        } else {
+            -(hours * 3600 + minutes * 60)
+        }
+    } else {
+        return None;
+    };
+    let days = days_from_civil(year, month, day);
+    let millis =
+        (days * 86_400 + hour * 3600 + minute * 60 + second - offset) * 1000 + fraction;
+    Some(millis)
+}
+
+/// Howard Hinnant's `days_from_civil`: days since 1970-01-01 for a valid
+/// Gregorian date.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let day_of_year =
+        (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// The inverse of [`days_from_civil`], for formatting cursor times.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 { shifted } else { shifted - 146_096 } / 146_097;
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let part = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * part + 2) / 5 + 1;
+    let month = if part < 10 { part + 3 } else { part - 9 };
+    (
+        if month <= 2 { year + 1 } else { year },
+        month,
+        day,
+    )
+}
+
+/// Durable acknowledgement ids for the companion's phone inbox, under the same
+/// private-artifact rules. Ids only; never message text.
+pub struct AckStore {
+    directory: PathBuf,
+    log: Mutex<File>,
+}
+
+impl AckStore {
+    pub fn open(directory: &Path) -> io::Result<Self> {
+        let log = open_private(directory, ACK_FILE, b"{\"ids\":[]}")?;
+        Ok(Self {
+            directory: directory.canonicalize()?,
+            log: Mutex::new(log),
+        })
+    }
+
+    fn locked(&self) -> io::Result<std::sync::MutexGuard<'_, File>> {
+        self.log
             .lock()
-            .map_err(|_| io::Error::other("Attention state lock poisoned"))?;
-        file.seek(SeekFrom::Start(0))?;
-        let mut bytes = Vec::new();
-        (&mut *file).take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-        let mut state: Acknowledgements = if bytes.is_empty() {
-            Acknowledgements::default()
+            .map_err(|_| io::Error::other("Acknowledgement store lock poisoned"))
+    }
+
+    pub fn load(&self) -> io::Result<HashSet<String>> {
+        let mut file = self.locked()?;
+        let bytes = read_limited(&mut file)?;
+        let state: AckState = serde_json::from_slice(&bytes).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid acknowledgement store",
+            )
+        })?;
+        Ok(state.ids.into_iter().collect())
+    }
+
+    /// Remember acknowledgement ids, newest kept, deduplicated.
+    pub fn remember(&self, ids: &[String]) -> io::Result<()> {
+        let mut file = self.locked()?;
+        let bytes = read_limited(&mut file)?;
+        let mut state: AckState = if bytes.is_empty() {
+            AckState::default()
         } else {
             serde_json::from_slice(&bytes).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "Invalid attention state")
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Invalid acknowledgement store",
+                )
             })?
         };
-        let records = state.acknowledged.entry(session.to_owned()).or_default();
-        if !records.iter().any(|record| record.signature == signature) {
-            records.push(Record {
-                signature: signature.to_owned(),
-                at: at.to_owned(),
-            });
+        for id in ids {
+            if id.is_empty() || id.len() > 300 {
+                continue;
+            }
+            if !state.ids.iter().any(|known| known == id) {
+                state.ids.push(id.clone());
+            }
         }
-        if records.len() > 500 {
-            let excess = records.len() - 500;
-            records.drain(..excess);
+        if state.ids.len() > MAX_ACK_IDS {
+            let excess = state.ids.len() - MAX_ACK_IDS;
+            state.ids.drain(..excess);
         }
         let body = serde_json::to_vec(&state).map_err(io::Error::other)?;
-        if body.len() as u64 > MAX_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Attention state exceeds its size limit",
-            ));
-        }
-        file.seek(SeekFrom::Start(0))?;
-        file.set_len(0)?;
-        file.write_all(&body)?;
-        file.sync_all()?;
-        File::open(&self.directory)?.sync_all()?;
-        Ok(())
+        write_limited(&mut file, &body, &self.directory)
     }
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct AckState {
+    #[serde(default)]
+    ids: Vec<String>,
 }
 
 #[cfg(test)]
@@ -282,5 +667,176 @@ mod tests {
         assert_eq!(records.len(), 500);
         assert_eq!(records.first().unwrap().signature, "hook:0005");
         assert_eq!(records.last().unwrap().signature, "hook:0504");
+    }
+
+    #[test]
+    fn a_v1_state_file_loads_with_empty_items_and_cursors() {
+        // The original shape is still a valid state: older files parse with the
+        // new sections defaulted, so an upgrade never loses acknowledgements.
+        let state: AttentionState =
+            serde_json::from_str(r#"{"acknowledged":{"s":[{"signature":"hook:a","at":"t"}]}}"#)
+                .unwrap();
+        assert_eq!(state.items.len(), 0);
+        assert!(state.cursors.is_empty());
+        assert_eq!(state.acknowledged["s"][0].signature, "hook:a");
+    }
+
+    fn hook_event(id: &str, kind: &str, at: &str) -> HookEvent {
+        HookEvent {
+            id: id.into(),
+            kind: kind.into(),
+            at: at.into(),
+            source: None,
+            session: None,
+            turn: None,
+            request_id: None,
+            tool: None,
+            failure_signature: None,
+            failure_label: None,
+        }
+    }
+
+    #[test]
+    fn replay_raises_each_candidate_once_and_advances_the_cursor() {
+        let mut state = AttentionState::default();
+        let events = vec![
+            hook_event("a", "working", "2026-01-01T00:00:00Z"),
+            hook_event("b", "completed", "2026-01-01T00:00:01Z"),
+            hook_event("c", "input", "2026-01-01T00:00:02Z"),
+        ];
+        // First run with a seeded cursor (second-newest, as the desktop seeds):
+        // only the newest event raises, and the cursor lands on it.
+        state.cursors.insert(
+            "s".into(),
+            Cursor {
+                id: "b".into(),
+                at: String::new(),
+            },
+        );
+        let added = replay(&mut state, "s", &events);
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].signature, "hook:c");
+        assert_eq!(added[0].confidence, "confirmed");
+        assert_eq!(state.cursors["s"].id, "c");
+        // A restart with the same retained log raises nothing: the cursor is
+        // durable, so replay resumes past what was already reduced.
+        let again = replay(&mut state, "s", &events);
+        assert!(again.is_empty());
+        // A new event after the restart raises exactly once.
+        let mut grown = events.clone();
+        grown.push(hook_event("d", "completed", "2026-01-01T00:00:03Z"));
+        let added = replay(&mut state, "s", &grown);
+        let signatures: Vec<&str> = added.iter().map(|item| item.signature.as_str()).collect();
+        assert_eq!(signatures, ["hook:d"]);
+        assert_eq!(state.cursors["s"].id, "d");
+        // Replaying the grown log again is still silent.
+        assert!(replay(&mut state, "s", &grown).is_empty());
+    }
+
+    #[test]
+    fn replay_never_repeats_an_itemised_or_acknowledged_signature() {
+        let mut state = AttentionState::default();
+        let events = vec![hook_event("a", "failed", "2026-01-01T00:00:01Z")];
+        // No cursor at all: the first run remembers nothing and raises the
+        // candidate, exactly as the deployed reducer does on a fresh store.
+        let added = replay(&mut state, "s", &events);
+        assert_eq!(added.len(), 1);
+        assert_eq!(state.cursors["s"].id, "a");
+        assert!(replay(&mut state, "s", &events).is_empty());
+        // An acknowledged signature is never raised again even if the cursor
+        // rotates out and the item itself falls off the capped inbox.
+        state.items.clear();
+        record_acknowledgement(&mut state, "s", "hook:a", "2026-01-01T00:00:00Z");
+        state.cursors.clear();
+        // Rotate the cursor away: a log that no longer contains it replays
+        // from the start, but the acknowledgement still suppresses the alert.
+        let rotated = vec![
+            hook_event("z", "working", "2026-01-02T00:00:00Z"),
+            hook_event("a", "failed", "2026-01-01T00:00:01Z"),
+        ];
+        assert!(replay(&mut state, "s", &rotated).is_empty());
+    }
+
+    #[test]
+    fn replay_skips_events_older_than_the_remembered_cursor_time() {
+        let mut state = AttentionState::default();
+        // The deployed stale-cursor guard: `{id: 'no-longer-retained', at: T}`
+        // may only raise events at or after T (minus the one-second slack).
+        state.cursors.insert(
+            "s".into(),
+            Cursor {
+                id: "no-longer-retained".into(),
+                at: "2026-01-01T01:00:00.000Z".into(),
+            },
+        );
+        let stale = hook_event("old", "completed", "2026-01-01T00:00:00Z");
+        assert!(replay(&mut state, "s", &[stale]).is_empty());
+        let fresh = hook_event("new", "completed", "2026-01-01T01:00:00Z");
+        assert_eq!(replay(&mut state, "s", &[fresh]).len(), 1);
+    }
+
+    #[test]
+    fn replay_caps_the_inbox_at_five_hundred_items() {
+        let mut state = AttentionState::default();
+        for index in 0..(MAX_ITEMS + 10) {
+            let event = hook_event(&format!("e{index}"), "completed", "2026-01-01T00:00:00Z");
+            replay(&mut state, "s", &[event]);
+        }
+        assert_eq!(state.items.len(), MAX_ITEMS);
+        assert_eq!(state.items.first().unwrap().signature, "hook:e10");
+        assert_eq!(state.items.last().unwrap().signature, "hook:e509");
+    }
+
+    #[test]
+    fn ack_store_remembers_ids_across_reopening() {
+        #[cfg(unix)]
+        let directory = private_dir();
+        #[cfg(not(unix))]
+        let directory = tempfile::tempdir().unwrap();
+        let ids: Vec<String> = vec!["preview:completed:key".into(), "other".into()];
+        {
+            let store = AckStore::open(directory.path()).unwrap();
+            assert!(store.load().unwrap().is_empty());
+            store.remember(&ids).unwrap();
+        }
+        let reopened = AckStore::open(directory.path()).unwrap();
+        let loaded = reopened.load().unwrap();
+        assert!(loaded.contains("preview:completed:key"));
+        assert!(loaded.contains("other"));
+        // Re-remembering is idempotent, and the cap keeps the newest ids.
+        reopened.remember(&ids).unwrap();
+        for index in 0..MAX_ACK_IDS + 5 {
+            reopened.remember(&[format!("id-{index}")]).unwrap();
+        }
+        let loaded = reopened.load().unwrap();
+        assert_eq!(loaded.len(), MAX_ACK_IDS);
+        assert!(loaded.contains(&format!("id-{}", MAX_ACK_IDS + 4)));
+        assert!(!loaded.contains("id-0"));
+    }
+
+    #[test]
+    fn time_parsing_round_trips_and_refuses_garbage() {
+        assert_eq!(
+            parse_time_ms("2026-01-01T00:00:00Z"),
+            Some(1_767_225_600_000)
+        );
+        assert_eq!(
+            parse_time_ms("2026-01-01T00:00:00.123Z"),
+            Some(1_767_225_600_123)
+        );
+        assert_eq!(
+            parse_time_ms("1969-12-31T23:59:59Z"),
+            Some(-1000)
+        );
+        assert_eq!(parse_time_ms("2026-01-01T00:00:00+01:00"), Some(1_767_225_600_000 - 3_600_000));
+        for garbage in ["", "2026-01-01", "not a time", "2026-13-01T00:00:00Z", "2026-01-01T25:00:00Z", "2026-01-01T00:00:61Z", "2026-01-01T00:00:00+99:00", "2026-01-01T00:00:00.X"] {
+            assert_eq!(parse_time_ms(garbage), None, "{garbage:?}");
+        }
+        assert_eq!(millis_to_iso(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(
+            millis_to_iso(parse_time_ms("2026-10-21T18:00:00Z").unwrap()),
+            "2026-10-21T18:00:00.000Z"
+        );
+        assert_eq!(now_iso_millis().len(), "2026-01-01T00:00:00.000Z".len());
     }
 }

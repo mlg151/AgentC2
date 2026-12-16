@@ -40,6 +40,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
+    attention_log::AckStore,
     companion_access::{AccessError, AccessState, Invitation},
     companion_wire::{MAX_MESSAGE_BYTES, Message, Request, SOCKET_PATH},
     terminal::MAX_HISTORY_CHARS,
@@ -89,8 +90,13 @@ struct Gateway {
     stopped: watch::Receiver<()>,
     terminal: Option<ObservedTerminal>,
     assets: CompanionAssets,
-    /// Attention ids the phone acknowledged for the life of this listener.
+    /// Attention ids the phone acknowledged. With an ack store configured
+    /// these survive a listener restart; without one they last for this
+    /// listener's lifetime only.
     acknowledged: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Durable backing for `acknowledged`, when the caller supplies a private
+    /// directory. Ids only; never message text.
+    ack_store: Option<AckStore>,
 }
 
 /// The phone-safe bootstrap with live workspace metadata: when the gateway
@@ -155,6 +161,7 @@ pub async fn serve(
     assets: CompanionAssets,
     revocation_log: Option<RevocationLog>,
     invitation: Option<Invitation>,
+    ack_store: Option<AckStore>,
 ) -> io::Result<()> {
     if listener.local_addr()?.ip() != Ipv4Addr::LOCALHOST {
         return Err(io::Error::new(
@@ -193,6 +200,12 @@ pub async fn serve(
             )
         })
         .collect();
+    // A configured ack store makes phone acknowledgements durable: restart
+    // restores what the phone acknowledged before it went away.
+    let mut acknowledged = std::collections::HashSet::new();
+    if let Some(store) = &ack_store {
+        acknowledged = store.load()?;
+    }
     let router = Router::new()
         .route(STATE_PATH, get(http_state))
         .route("/api/v1/pair", post(pairing::pair).fallback(static_asset))
@@ -205,7 +218,8 @@ pub async fn serve(
             revoked,
             revocation_log,
             pairing: invitation.map(Pairing::new).map(Mutex::new),
-            acknowledged: std::sync::Mutex::new(std::collections::HashSet::new()),
+            acknowledged: std::sync::Mutex::new(acknowledged),
+            ack_store,
             bootstrap,
             workspace,
             events: events_tx,
@@ -380,12 +394,14 @@ async fn upgrade(
                 gateway.stopped.clone(),
                 gateway.terminal.as_ref(),
                 &gateway.acknowledged,
+                gateway.ack_store.as_ref(),
                 gateway.events.clone(),
             )
             .await;
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 async fn connection(
     mut socket: WebSocket,
@@ -396,6 +412,7 @@ async fn connection(
     mut stopped: watch::Receiver<()>,
     terminal: Option<&ObservedTerminal>,
     acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
+    ack_store: Option<&AckStore>,
     events_tx: broadcast::Sender<(String, Value)>,
 ) {
     let mut events = events_tx.subscribe();
@@ -636,6 +653,33 @@ async fn connection(
                         ids.insert("all".into());
                     } else {
                         ids.insert(target.to_owned());
+                    }
+                    if let Some(store) = ack_store {
+                        // "all" acknowledges the items the phone can see right
+                        // now; newer items stay unacknowledged, exactly as the
+                        // deployed store does. Persist the concrete ids — not
+                        // the "all" flag — so a restart restores the same view
+                        // without swallowing future items.
+                        let mut durable = Vec::new();
+                        if target == "all" {
+                            let inventory = observer::inventory(
+                                terminal,
+                                &bootstrap.attention,
+                                Default::default(),
+                            );
+                            if let Some(items) =
+                                inventory.get("attention").and_then(Value::as_array)
+                            {
+                                durable.extend(items.iter().filter_map(|item| {
+                                    item.get("id")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned)
+                                }));
+                            }
+                        } else {
+                            durable.push(target.to_owned());
+                        }
+                        let _ = store.remember(&durable);
                     }
                 }
                 send_json(

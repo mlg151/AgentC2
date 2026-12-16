@@ -68,7 +68,7 @@ impl Fixture {
             None,
             assets,
             None,
-            None,
+            None, None
         ));
         Self { addr, cookie, task }
     }
@@ -419,7 +419,7 @@ async fn claims_one_invitation_and_pairs_only_one_temporary_device() {
         None,
         CompanionAssets::default(),
         None,
-        Some(invitation),
+        Some(invitation), None
     ));
     let server = Fixture { addr, cookie, task };
     let path = "/api/v1/pair";
@@ -542,7 +542,7 @@ async fn refuses_a_twenty_first_paired_device_like_the_deployed_gateway() {
             None,
             CompanionAssets::default(),
             None,
-            Some(invite),
+            Some(invite), None
         )),
     };
     let response = pair(&fixture, ORIGIN, "/api/v1/pair", &token).await;
@@ -577,7 +577,7 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             None,
             CompanionAssets::default(),
             Some(log),
-            invite,
+            invite, None
         ));
         Fixture { addr, cookie, task }
     };
@@ -667,7 +667,7 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             None,
             CompanionAssets::default(),
             Some(RevocationLog::open(directory.path()).unwrap()),
-            None
+            None, None
         )
         .await
         .unwrap_err()
@@ -687,7 +687,7 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             None,
             CompanionAssets::default(),
             Some(RevocationLog::open(directory.path()).unwrap()),
-            None
+            None, None
         )
         .await
         .unwrap_err()
@@ -749,7 +749,7 @@ async fn persisted_logout_survives_restart_with_the_original_pairing_snapshot() 
             None,
             CompanionAssets::default(),
             Some(log),
-            None,
+            None, None
         ));
         Fixture { addr, cookie, task }
     };
@@ -915,7 +915,7 @@ async fn bounds_the_authenticated_connection_count_and_disallows_wildcard_bind()
             None,
             CompanionAssets::default(),
             None,
-            None,
+            None, None
         )
         .await
         .unwrap_err()
@@ -996,7 +996,7 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
         None,
         CompanionAssets::default(),
         None,
-        None,
+        None, None
     ));
 
     // The phone sees the seeded metadata live, not the empty startup copy.
@@ -1089,4 +1089,122 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
     let entry = store.document().unwrap()["workspace"]["metadata"][key].clone();
     assert_eq!(entry["pinned"], json!(true));
     assert_eq!(entry["project"], json!("desktop project"));
+}
+
+#[cfg(unix)]
+async fn connect_ws(addr: SocketAddr, cookie: &str) -> Socket {
+    let mut request = format!("ws://{addr}/api/v1/socket")
+        .into_client_request()
+        .unwrap();
+    let headers = request.headers_mut();
+    headers.insert("host", HOST.parse().unwrap());
+    headers.insert("origin", ORIGIN.parse().unwrap());
+    headers.insert("cookie", cookie.parse().unwrap());
+    connect_async(request).await.unwrap().0
+}
+
+#[cfg(unix)]
+fn attention_fixture() -> Value {
+    json!([
+        {"id": "item-1", "sessionKey": "default/tmux:hq-aaaaaaaaaaaa", "title": "First", "detail": "Turn finished.", "kind": "completed", "confidence": "confirmed", "createdAt": "2026-01-01T00:00:00Z", "acknowledged": false},
+        {"id": "item-2", "sessionKey": "default/tmux:hq-aaaaaaaaaaaa", "title": "Second", "detail": "Check the terminal.", "kind": "input", "confidence": "inferred", "createdAt": "2026-01-01T00:00:01Z", "acknowledged": false},
+    ])
+}
+
+#[cfg(unix)]
+fn private_attention_dir() -> tempfile::TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    directory
+}
+
+#[cfg(unix)]
+async fn start_listener(
+    access: AccessState,
+    attention: Value,
+    ack_store: agentc2_core::attention_log::AckStore,
+) -> (SocketAddr, JoinHandle<std::io::Result<()>>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bootstrap = Bootstrap {
+        settings: json!({"hosts": []}),
+        metadata: json!({}),
+        attention,
+    };
+    let task = tokio::spawn(serve(
+        listener,
+        access,
+        bootstrap,
+        None,
+        None,
+        CompanionAssets::default(),
+        None,
+        None,
+        Some(ack_store),
+    ));
+    (addr, task)
+}
+
+/// A phone acknowledgement must survive a listener restart: the durable ack
+/// store restores it, and "all" persists the concrete ids it acknowledged
+/// rather than a flag that would swallow future items.
+#[cfg(unix)]
+#[tokio::test]
+async fn phone_acknowledgements_survive_a_listener_restart() {
+    let directory = private_attention_dir();
+    let (access, cookie) = access_fixture();
+
+    // First run: acknowledge one item, then acknowledge the rest.
+    let ack_store = agentc2_core::attention_log::AckStore::open(directory.path()).unwrap();
+    let (addr, task) = start_listener(access, attention_fixture(), ack_store).await;
+    let mut socket = connect_ws(addr, &cookie).await;
+    assert_eq!(message(&mut socket).await["event"], "connected");
+    socket
+        .send(Message::Text(
+            json!({"id": "ack-1", "method": "acknowledge", "args": ["item-1"]}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let reply = message(&mut socket).await;
+    assert_eq!(reply["id"], "ack-1");
+    let items = reply["result"]["attention"].as_array().unwrap();
+    assert_eq!(items[0]["id"], "item-1");
+    assert_eq!(items[0]["acknowledged"], true);
+    assert_eq!(items[1]["acknowledged"], false, "only the acknowledged item flips");
+    socket
+        .send(Message::Text(
+            json!({"id": "ack-2", "method": "acknowledge", "args": ["all"]}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let reply = message(&mut socket).await;
+    assert_eq!(reply["id"], "ack-2");
+    drop(socket);
+    task.abort();
+    let _ = task.await;
+
+    // Restart: the same private directory restores both acknowledgements.
+    let (access, _) = access_fixture();
+    let ack_store = agentc2_core::attention_log::AckStore::open(directory.path()).unwrap();
+    let (addr, task) = start_listener(access, attention_fixture(), ack_store).await;
+    let mut socket = connect_ws(addr, &cookie).await;
+    assert_eq!(message(&mut socket).await["event"], "connected");
+    socket
+        .send(Message::Text(
+            json!({"id": "inventory", "method": "inventory", "args": []}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let reply = message(&mut socket).await;
+    assert_eq!(reply["id"], "inventory");
+    let items = reply["result"]["attention"].as_array().unwrap();
+    assert_eq!(items[0]["acknowledged"], true, "a restart restores item-1");
+    assert_eq!(
+        items[1]["acknowledged"], true,
+        "\"all\" persisted the concrete id it acknowledged"
+    );
+    drop(socket);
+    task.abort();
+    let _ = task.await;
 }
