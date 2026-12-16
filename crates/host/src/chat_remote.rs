@@ -11,13 +11,18 @@
 use std::{
     collections::BTreeMap,
     io::{self, Read, Write},
-    process::{Child, Command, Output, Stdio},
+    process::{Command, Stdio},
     sync::Arc,
     sync::atomic::{AtomicBool, Ordering},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
+// `wait_timeout` and the `Child`/`Output` plumbing it alone uses are reachable
+// only from the Linux-only `chat_lifecycle` module (see lib.rs), so they are
+// gated to the same platform and stay dead-code-free on macOS/Windows.
+#[cfg(target_os = "linux")]
+use std::process::{Child, Output};
 
 use serde_json::{Value, json};
 
@@ -282,6 +287,7 @@ fn drain(pipe: &mut impl Read, overrun: Option<&AtomicBool>, cap: usize) -> Vec<
 
 /// Receive a reader thread's result, bounding the wait so a descendant holding
 /// a pipe open cannot strand the exchange past `DRAIN_GRACE`.
+#[cfg(target_os = "linux")]
 fn recv_bounded<T>(rx: &mpsc::Receiver<T>) -> io::Result<T> {
     recv_bounded_until(rx, Instant::now() + DRAIN_GRACE)
 }
@@ -322,6 +328,7 @@ pub fn parse_response(stdout: &[u8]) -> io::Result<Value> {
 
 /// Wait for a child, killing it past `timeout`. Shared by the remote helper
 /// driver and the local worker launcher.
+#[cfg(target_os = "linux")]
 pub(crate) fn wait_timeout(
     mut child: Child,
     timeout: Duration,
@@ -363,6 +370,7 @@ pub(crate) fn wait_timeout(
 
 /// Read one pipe to EOF on a helper thread, delivering the result over a
 /// channel so the caller can drain concurrently with the wait.
+#[cfg(target_os = "linux")]
 fn spawn_reader(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
