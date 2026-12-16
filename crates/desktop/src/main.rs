@@ -882,9 +882,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .on_new_window(|_, _| NewWindowResponse::Deny)
                 .on_download(|_, _| false);
         if situation_room {
-            builder = builder.inner_size(1440.0, 900.0).initialization_script(
-                "window.__AGENTC2_SITUATION = true;",
-            );
+            builder = builder
+                .inner_size(1440.0, 900.0)
+                .initialization_script("window.__AGENTC2_SITUATION = true;");
             if let Some(name) = initial_session {
                 builder = builder.initialization_script(&format!(
                     "window.__AGENTC2_INITIAL_SESSION = {};",
