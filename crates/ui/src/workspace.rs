@@ -231,6 +231,14 @@ impl Workspace {
         &self.tabs
     }
 
+    pub(super) fn selected_key(&self) -> Option<&str> {
+        self.selected_key.as_deref()
+    }
+
+    pub(super) fn split_key(&self) -> Option<&str> {
+        self.split_key.as_deref()
+    }
+
     pub(super) fn hosts(&self) -> &[Host] {
         &self.hosts
     }

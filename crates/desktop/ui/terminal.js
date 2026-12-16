@@ -164,7 +164,12 @@ export async function startTerminal(container, setStatus, setCanAttach, setCanDe
         const rows = await invoke('terminal_attach', { id });
         if (rows) setRows(JSON.stringify(rows));
       } catch (error) {
-        issue = `Could not attach: ${error}`;
+        // A failed attach must not fall through to the backend's current
+        // attachment, which may be a different session under this pane.
+        setStatus(`Could not attach: ${error}`);
+        setCanAttach(true);
+        setCanDetach(true, true);
+        return;
       }
     }
     try {

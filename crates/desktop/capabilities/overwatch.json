@@ -1,0 +1,12 @@
+{
+  "identifier": "overwatch-preview",
+  "windows": [
+    "overwatch"
+  ],
+  "local": true,
+  "permissions": [
+    "allow-terminal-previews",
+    "allow-workspace-snapshot",
+    "allow-overwatch-dock"
+  ]
+}

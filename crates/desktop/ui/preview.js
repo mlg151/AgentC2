@@ -75,6 +75,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     mount_overwatch(
       (keys) => invoke('terminal_previews', { keys }).then(JSON.stringify),
       () => invoke('overwatch_dock'),
+      () => invoke('workspace_snapshot'),
       snapshots,
     );
     startup.remove();
@@ -89,7 +90,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
       mount_situation_room(startTerminal,
       () => invoke('terminal_inventory').then(JSON.stringify),
       (keys) => invoke('terminal_previews', { keys }).then(JSON.stringify),
-      (layout) => invoke('workspace_save_layout', { layout }),
+      (layout) => invoke('workspace_save_layout', { layout: JSON.parse(layout) }),
       (cwd) => invoke('terminal_create', { cwd }),
       () => invoke('overwatch_undock'),
       initial,

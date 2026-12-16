@@ -129,13 +129,37 @@ fn unit_for<'a>(units: &'a [RosterUnit], key: Option<&str>) -> Option<&'a Roster
 /// millisecond counts are fixed integers from this module, so the eval
 /// cannot carry anything but a number.
 pub(super) async fn sleep_ms(ms: u32) {
-    // ponytail: js_sys::eval keeps the web-sys dependency out of the crate;
-    // the interpolated value is always a fixed integer from this file.
-    if let Ok(promise) = js_sys::eval(&format!(
-        "new Promise(resolve => setTimeout(resolve, {ms}))"
-    )) {
-        let _ = JsFuture::from(Promise::resolve(&promise)).await;
-    }
+    // The packaged CSP blocks `eval`, so the timer is reached through global
+    // property access. The promise stays pending when the timer is missing:
+    // an await on a pending promise yields to the executor, which is what the
+    // clock and preview loops need instead of a silent immediate return.
+    let promise = Promise::new(&mut |resolve, _reject| {
+        let callback = Closure::once_into_js(move || {
+            let _ = resolve.call1(&JsValue::NULL, &JsValue::NULL);
+        });
+        if let Ok(timer) = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("setTimeout"))
+            .and_then(|value| value.dyn_into::<js_sys::Function>())
+        {
+            let args = js_sys::Array::new();
+            args.push(&callback);
+            args.push(&JsValue::from_f64(ms as f64));
+            let _ = timer.apply(&js_sys::global(), &args);
+        }
+    });
+    let _ = JsFuture::from(promise).await;
+}
+
+/// CSP-safe platform detection: `navigator` property access, never `eval`.
+pub(super) fn is_mac() -> bool {
+    let navigator = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("navigator")).ok();
+    let read = |name: &str| {
+        navigator
+            .as_ref()
+            .and_then(|nav| js_sys::Reflect::get(nav, &JsValue::from_str(name)).ok())
+            .and_then(|value| value.as_string())
+            .unwrap_or_default()
+    };
+    read("userAgent").contains("Mac") || read("platform").contains("Mac")
 }
 
 fn now_ms() -> i64 {
@@ -371,11 +395,12 @@ pub(super) fn situation_room(
     // Save the layout whenever the room is dirty: the situation section,
     // tabs, and resolved slots go through the shared writable store.
     let save_layout = bridge.save_layout.clone();
+    let workspace_sig = workspace;
     Effect::new(move |_| {
         if !dirty.get() {
             return;
         }
-        let workspace = workspace.get();
+        let workspace = workspace_sig.get();
         if !workspace.writable() {
             dirty.set(false);
             return;
@@ -385,6 +410,7 @@ pub(super) fn situation_room(
             &situation.get_untracked(),
             &tabs.get_untracked(),
         );
+        let saved = payload.clone();
         let Ok(promise) = save_layout.call1(
             &JsValue::UNDEFINED,
             &JsValue::from_str(&payload.to_string()),
@@ -393,11 +419,24 @@ pub(super) fn situation_room(
             dirty.set(false);
             return;
         };
+        let workspace_sig = workspace_sig;
         spawn_local(async move {
             match JsFuture::from(Promise::resolve(&promise)).await {
                 Ok(_) => {
-                    dirty.set(false);
-                    status.set("Room state saved to the workspace file.".to_owned());
+                    // Clear the dirty flag only when nothing newer landed
+                    // after this save started; otherwise keep it pending.
+                    let workspace = workspace_sig.get();
+                    let current = layout_payload(
+                        &workspace,
+                        &situation.get_untracked(),
+                        &tabs.get_untracked(),
+                    );
+                    dirty.set(current != saved);
+                    status.set(if current == saved {
+                        "Room state saved to the workspace file.".to_owned()
+                    } else {
+                        "Room state saved; newer edits are still pending.".to_owned()
+                    });
                 }
                 Err(_) => {
                     status.set(
@@ -425,11 +464,16 @@ pub(super) fn situation_room(
                 .iter()
                 .find(|unit| unit.key == key)
                 .map(|unit| unit.id.clone());
+            let owns_attachment = next.focused_pane == pane;
             tabs.set(next_tabs);
             situation.set(next);
             dirty.set(true);
-            if let Some(id) = id {
-                selection.set(crate::TerminalAction::Attach(id));
+            // Only the pane that owns the live attachment replaces it; the
+            // other pane keeps a read-only snapshot, as deployed.
+            if owns_attachment {
+                if let Some(id) = id {
+                    selection.set(crate::TerminalAction::Attach(id));
+                }
             }
             status.set(format!("Opened {key}"));
         }
@@ -472,6 +516,22 @@ pub(super) fn situation_room(
             tabs.set(next_tabs);
             situation.set(next);
             dirty.set(true);
+            // The attachment follows the tabs: re-point it at the surviving
+            // focused slot so closing a view never leaves a dead terminal
+            // attached under the new layout.
+            let focused = slot_key(
+                &situation.get_untracked(),
+                situation.get_untracked().focused_pane,
+            )
+            .map(str::to_owned);
+            let roster_now = units.get_untracked();
+            match focused
+                .as_deref()
+                .and_then(|key| roster_now.iter().find(|unit| unit.key == key))
+            {
+                Some(unit) => selection.set(crate::TerminalAction::Attach(unit.id.clone())),
+                None => selection.set(crate::TerminalAction::Open),
+            }
         }
     };
 
@@ -628,12 +688,7 @@ pub(super) fn situation_room(
             }
             // Command bindings: overrides win over defaults, per command.
             let overrides = situation.get_untracked().shortcuts;
-            let mac = js_sys::eval(
-                "(navigator.userAgentData && navigator.userAgentData.platform === 'Mac') || /Mac OS X|Macintosh|Mac PowerPC/.test(navigator.platform || '')",
-            )
-            .ok()
-            .map(|value| value.as_bool().unwrap_or(false))
-            .unwrap_or(false);
+            let mac = is_mac();
             for command in commands::COMMANDS {
                 let binding = commands::command_binding(command.id, &overrides);
                 if binding.is_empty() {
@@ -709,10 +764,11 @@ pub(super) fn situation_room(
                 if keys.is_empty() {
                     continue;
                 }
-                let Ok(promise) = load.call1(
-                    &JsValue::UNDEFINED,
-                    &JsValue::from_str(&serde_json::to_string(&keys).unwrap_or_default()),
-                ) else {
+                let keys_js = js_sys::Array::new();
+                for key in &keys {
+                    keys_js.push(&JsValue::from_str(key));
+                }
+                let Ok(promise) = load.call1(&JsValue::UNDEFINED, &keys_js) else {
                     continue;
                 };
                 if let Ok(reply) = JsFuture::from(Promise::resolve(&promise)).await
@@ -1289,14 +1345,7 @@ fn keyboard_help(
     let dialog = NodeRef::<html::Dialog>::new();
     let draft = RwSignal::new(BTreeMap::<String, String>::new());
     let error = RwSignal::new(String::new());
-    let mac = || {
-        js_sys::eval(
-            "(navigator.userAgentData && navigator.userAgentData.platform === 'Mac') || /Mac OS X|Macintosh|Mac PowerPC/.test(navigator.platform || '')",
-        )
-        .ok()
-        .map(|value| value.as_bool().unwrap_or(false))
-        .unwrap_or(false)
-    };
+    let mac = is_mac;
     let binding_of = move |command: &CommandDef| {
         draft
             .get()
