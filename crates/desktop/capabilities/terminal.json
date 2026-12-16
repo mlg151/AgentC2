@@ -18,6 +18,7 @@
     "allow-terminal-history",
     "allow-terminal-create",
     "allow-terminal-stop",
+    "allow-terminal-interrupt",
     "allow-terminal-rename",
     "allow-chat-snapshot",
     "allow-chat-history",

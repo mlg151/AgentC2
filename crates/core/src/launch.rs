@@ -440,13 +440,55 @@ pub fn shlex_join(argument: &str) -> String {
     }
 }
 
-fn shlex_join_all(items: &[String]) -> String {
+/// Join already-split shell words into one command line.
+pub fn shlex_join_all(items: &[String]) -> String {
     items
         .iter()
         .map(String::as_str)
         .map(shlex_join)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The deployed create's deterministic chat identities, derived from the
+/// session name: a UUID-shaped command ID, so a same-name retry resolves
+/// through the worker's durable receipt instead of replaying a launch, and
+/// the `chat-` identity the placeholder session carries.
+pub fn chat_command_id(name: &str) -> String {
+    let hex = sha256_hex(&format!("agentc2-managed:{name}"));
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+/// The placeholder's `@hq_chat_session_id` value, in the deployed `chat-`
+/// identity shape the chat protocol validates.
+pub fn chat_session_id(name: &str) -> String {
+    format!("chat-{}", &sha256_hex(name)[..32])
+}
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The deployed `bash -lic` wrapper: every launch runs through a login,
+/// interactive bash, which is what supports the user's aliases and functions
+/// such as a `claude3` profile.
+pub fn bash_login_wrapper(invocation: &str) -> String {
+    shlex_join_all(&[
+        "bash".to_owned(),
+        "-lic".to_owned(),
+        invocation.to_owned(),
+    ])
 }
 
 /// POSIX `shlex.split` for preset arguments: quotes, escapes, and whitespace,
@@ -623,7 +665,7 @@ pub fn launch_string(
     } else {
         shlex_join_all(command)
     };
-    shlex_join_all(&["bash".to_owned(), "-lic".to_owned(), invocation])
+    bash_login_wrapper(&invocation)
 }
 
 /// The deployed `hook_arguments`, without its file side effect: the extra argv
@@ -806,6 +848,32 @@ mod tests {
         }
         identified.launch_id = None;
         assert!(validate(&identified).is_ok());
+    }
+
+    #[test]
+    fn the_chat_identities_are_deterministic_and_protocol_valid() {
+        // The deployed identities: a UUID-shaped command ID derived from the
+        // session name and the `chat-` placeholder identity. Both are stable,
+        // so a same-name retry resolves through the worker's receipt instead
+        // of replaying a launch. The shapes match the chat protocol's
+        // validators: 36 hex characters with dashes, and `chat-` plus 32.
+        let name = "hq-012345abcdef";
+        let command_id = chat_command_id(name);
+        assert_eq!(command_id, chat_command_id(name));
+        assert_ne!(command_id, chat_command_id("hq-012345abcdeg"));
+        assert_eq!(command_id.len(), 36);
+        assert!(command_id.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()
+            }
+        }));
+        let session_id = chat_session_id(name);
+        assert_eq!(session_id, chat_session_id(name));
+        assert!(session_id.strip_prefix("chat-").is_some_and(|hex| {
+            hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }));
     }
 
     #[test]

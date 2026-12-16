@@ -104,6 +104,15 @@ impl Preview {
         self.ssh.clone()
     }
 
+    /// The same host as a chat-worker target, for the launch capability gate.
+    pub(super) fn chat_host(&self) -> crate::chat_connect::ChatHost {
+        self.ssh
+            .clone()
+            .map_or(crate::chat_connect::ChatHost::Local, |(target, port)| {
+                crate::chat_connect::ChatHost::Ssh { target, port }
+            })
+    }
+
     fn route(&self) -> Route<'_> {
         self.ssh
             .as_ref()
@@ -137,25 +146,129 @@ fn ensure_unshared(shared: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Create and attach a managed terminal session running `command` in `cwd`.
-/// The preview names it and owns the launch; the provider's own invocation
-/// stays with the operator, who passes the command they want to run.
+/// The saved presets the launch dialog can offer, from the workspace surface
+/// the preview was started with. A snapshot or a live store both expose the
+/// deployed settings section; an invalid entry is skipped, never fatal.
+fn workspace_presets(
+    workspace: &Option<crate::WorkspaceHandle>,
+) -> Vec<agentc2_core::launch::Preset> {
+    let settings = match workspace {
+        Some(crate::WorkspaceHandle::Snapshot(snapshot)) => Some(snapshot.settings.clone()),
+        Some(crate::WorkspaceHandle::Store(store)) => {
+            store.snapshot().map(|snapshot| snapshot.settings).ok()
+        }
+        None => None,
+    };
+    settings
+        .as_ref()
+        .and_then(|settings| settings.get("presets"))
+        .and_then(serde_json::Value::as_array)
+        .map(|presets| {
+            presets
+                .iter()
+                .filter_map(|preset| serde_json::from_value(preset.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Create and attach a managed session: the plain login shell by default, or
+/// a configured provider preset with the deployed launch rules (ROE profile,
+/// resume path, starting instructions). The preview names it and owns the
+/// launch; the host resolves the account's login shell and runs the command.
 #[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the deployed launch request is a flat object at the IPC boundary"
+)]
 pub(super) async fn terminal_create(
     preview: State<'_, Preview>,
+    workspace: State<'_, Option<crate::WorkspaceHandle>>,
     cwd: String,
+    provider: Option<String>,
+    preset_id: Option<String>,
+    command: Option<String>,
+    args: Option<String>,
+    title: Option<String>,
+    instructions: Option<String>,
+    conversation_id: Option<String>,
+    agent_id: Option<String>,
+    transport: Option<String>,
+    roe_profile: Option<String>,
 ) -> Result<String, String> {
     let shared = preview
         .lock()?
         .as_ref()
         .is_some_and(|terminal| terminal.shared.is_some());
     ensure_unshared(shared)?;
+    let request = super::session_ops::CreateRequest {
+        provider,
+        preset_id,
+        command,
+        args,
+        cwd,
+        title,
+        instructions,
+        conversation_id,
+        agent_id,
+        transport,
+        roe_profile,
+    };
     let name = super::session_ops::new_session_name()?;
-    // A managed terminal session runs the operator's shell; the worker owns the
-    // provider launch, so the preview does not guess a provider command.
-    let command = vec!["sh".to_owned(), "-l".to_owned()];
-    let launch = super::session_ops::launch_plan(&name, "terminal", &cwd, &command)?;
-    super::session_ops::create(preview.route(), &preview.home, &launch).await?;
+    // A plain terminal launch runs the account's login shell, resolved on the
+    // host; provider launches never need it.
+    let shell = super::session_ops::login_shell(preview.route(), &preview.home).await;
+    let plan = super::session_ops::provider_plan(
+        &request,
+        &workspace_presets(workspace.inner()),
+        &shell,
+    )?;
+    // Structured chat is offered only when the worker reports support; the
+    // refusal names the Terminal fallback, exactly as deployed.
+    if plan.window == "chat" {
+        let host = preview.chat_host();
+        let reports =
+            crate::chat_connect::chat_worker_capabilities(host.clone(), None)
+                .await
+                .map_err(|error| {
+                    format!(
+                        "{error}. Select Terminal in the launch dialog to use the existing CLI flow."
+                    )
+                })?;
+        let reports: Vec<agentc2_core::launch::Capability> =
+            serde_json::from_value(reports).map_err(|_| {
+                "Worker did not report the full provider capability set".to_owned()
+            })?;
+        agentc2_core::launch::require_chat_capability(&plan.provider, "chat", &reports)?;
+        // The deployed structured chat: a stamped placeholder plus one worker
+        // command. The terminal view opens on the placeholder like any other
+        // managed session.
+        super::session_ops::create_chat_session(
+            preview.route(),
+            &preview.home,
+            &name,
+            &plan,
+            host,
+            request.conversation_id.as_deref(),
+            request.instructions.as_deref().unwrap_or(""),
+        )
+        .await?;
+        if let Some(terminal) = preview.lock()?.as_mut() {
+            terminal.managed = true;
+        }
+        terminal_attach(preview, name.clone()).await?;
+        return Ok(name);
+    }
+    let launch = super::session_ops::ProviderLaunch {
+        provider: &plan.provider,
+        cwd: &plan.cwd,
+        title: &plan.title,
+        window: plan.window,
+        launch: &plan.launch,
+        roe_profile: &plan.roe_profile,
+        preset_id: &plan.preset_id,
+    };
+    super::session_ops::create_provider(preview.route(), &preview.home, &name, &launch).await?;
     // Attach through the same path as an existing session, so control and the
     // phone work. Do not pre-seed the attachment: `terminal_attach` validates
     // against the live inventory and a pre-seeded entry would look unshared but
@@ -164,10 +277,34 @@ pub(super) async fn terminal_create(
     if let Some(terminal) = preview.lock()?.as_mut() {
         terminal.managed = true;
     }
-    let name = launch.name.clone();
     terminal_attach(preview, name.clone()).await?;
     // The view opens when the selected name changes, so hand the name back.
     Ok(name)
+}
+
+/// Interrupt the attached managed session's foreground process with `C-c`,
+/// exactly as the deployed interrupt does. Ownership mirrors stop: only a
+/// managed session this preview attached may be interrupted.
+#[tauri::command]
+pub(super) async fn terminal_interrupt(preview: State<'_, Preview>) -> Result<(), String> {
+    // Read the name in its own scope: a guard held across an await is not Send.
+    let name = {
+        let state = preview.lock()?;
+        match state.as_ref() {
+            Some(terminal) => terminal.name.clone(),
+            None => return Err("No terminal session selected".into()),
+        }
+    };
+    let provider = preview
+        .inventory()
+        .await?
+        .into_iter()
+        .find(|row| row.id == name)
+        .map(|row| row.provider);
+    super::session_ops::interrupt_target(Some(name.as_str()), name.as_str(), provider)?;
+    agentc2_core::terminal::interrupt_session(preview.route(), &preview.home, &name)
+        .await
+        .map_err(|_| "The session could not be interrupted".to_owned())
 }
 
 /// End the attached managed tmux session. Stopping the client is detach and is

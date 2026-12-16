@@ -58,6 +58,23 @@ pub async fn kill_session(route: Route<'_>, home: &Path, name: &str) -> io::Resu
         .map(|_| ())
 }
 
+/// Read one tmux session option verbatim, as the deployed create does before
+/// stamping a chat placeholder. An unset option reads back empty; a missing
+/// session is an error, so the caller never stamps a session it cannot see.
+pub async fn session_option(
+    route: Route<'_>,
+    home: &Path,
+    name: &str,
+    option: &str,
+) -> io::Result<String> {
+    validate_name(name)?;
+    let command = tmux_command(route, home, false, &["show-option", "-pv", "-t", name, option])?;
+    let text = timeout(Duration::from_secs(15), read_tmux(&command, 64 * 1024))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux option read timed out"))??;
+    Ok(String::from_utf8_lossy(&text).trim().to_owned())
+}
+
 /// Set the display title of a managed session. This is a tmux *option*
 /// (`@hq_title`), not `rename-session`: the deployed rename keeps the session
 /// name stable and changes only what the list shows.

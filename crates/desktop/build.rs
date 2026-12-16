@@ -25,6 +25,7 @@ fn main() {
             "terminal_history",
             "terminal_create",
             "terminal_stop",
+            "terminal_interrupt",
             "terminal_rename",
             "chat_snapshot",
             "chat_history",

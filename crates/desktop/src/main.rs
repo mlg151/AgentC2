@@ -38,8 +38,8 @@ use serde_json::{Value, json};
 use tauri::{Url, WebviewUrl, WebviewWindowBuilder, async_runtime, webview::NewWindowResponse};
 use terminal::{
     Preview, Startup, terminal_attach, terminal_create, terminal_detach, terminal_history,
-    terminal_input, terminal_inventory, terminal_poll, terminal_reconnect, terminal_rename,
-    terminal_resize, terminal_snapshot, terminal_stop,
+    terminal_input, terminal_interrupt, terminal_inventory, terminal_poll, terminal_reconnect,
+    terminal_rename, terminal_resize, terminal_snapshot, terminal_stop,
 };
 use tokio::net::TcpListener;
 
@@ -66,7 +66,7 @@ type LocalSampler = Arc<Mutex<agentc2_host::health::LocalSampler>>;
 /// (`--workspace-snapshot` / `--discover-workspace`) or the live store
 /// (`--discover-workspace --workspace-writable`), whose metadata edits are
 /// real, atomically saved writes to the deployed file.
-enum WorkspaceHandle {
+pub(crate) enum WorkspaceHandle {
     Snapshot(WorkspaceSnapshot),
     Store(Arc<WorkspaceStore>),
 }
@@ -114,6 +114,7 @@ fn with_terminal<R: tauri::Runtime>(
             terminal_history,
             terminal_create,
             terminal_stop,
+            terminal_interrupt,
             terminal_rename,
             workspace_snapshot,
             workspace_export_metadata,
@@ -1256,6 +1257,7 @@ mod tests {
         );
         for (cmd, body) in [
             ("terminal_stop", InvokeBody::default()),
+            ("terminal_interrupt", InvokeBody::default()),
             (
                 "terminal_rename",
                 InvokeBody::Json(json!({"to": "hq-abcdef012345"})),
