@@ -40,54 +40,18 @@ pub fn stop_plan<'a>(
     }
 }
 
-/// Validates and builds the `rename-session` invocation for a managed session.
-pub fn rename_plan<'a>(
-    attached: Option<&'a str>,
-    from: &'a str,
-    to: &'a str,
-) -> Result<(&'a str, &'a str), String> {
-    if attached != Some(from) {
-        return Err("Select the managed session before renaming it".into());
+/// The deployed session-title rule: 1–100 characters without control
+/// characters, trimmed. A rename updates this title and keeps the session
+/// name stable, so the title is the only user-facing rename surface.
+pub fn validate_title(title: &str) -> Result<String, String> {
+    let trimmed = title.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|ch| ch.is_control())
+        || trimmed.encode_utf16().count() > 100
+    {
+        return Err("Use a session title of 1–100 characters without control characters".into());
     }
-    if !is_managed(from) || !is_managed(to) {
-        return Err("Only managed sessions can be renamed".into());
-    }
-    if from == to {
-        return Err("The session already has that name".into());
-    }
-    Ok((from, to))
-}
-
-/// Rename runs `tmux rename-session` on the host, like stop, and also requires
-/// the deployed AgentC2 ownership option.
-pub fn rename_target<'a>(
-    attached: Option<&'a str>,
-    from: &'a str,
-    to: &'a str,
-    provider: Option<&str>,
-) -> Result<(&'a str, &'a str), String> {
-    rename_plan(attached, from, to)?;
-    match provider {
-        Some("codex" | "claude" | "antigravity" | "opencode" | "terminal") => Ok((from, to)),
-        _ => Err("This action is only available for AgentC2 sessions".into()),
-    }
-}
-
-/// A fresh managed name from the OS entropy source: `hq-` plus twelve hex
-/// digits, the shape the inventory recognises.
-pub fn new_session_name() -> Result<String, String> {
-    use std::io::Read;
-    let mut bytes = [0u8; 6];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut bytes))
-        .map_err(|_| "No entropy source for a session name".to_owned())?;
-    Ok(format!(
-        "hq-{}",
-        bytes
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    ))
+    Ok(trimmed.to_owned())
 }
 
 /// The deployed exit-recording wrapper around an already-assembled launch
@@ -95,11 +59,7 @@ pub fn new_session_name() -> Result<String, String> {
 /// goes into the `if` unquoted, exactly as the deployed create embeds it.
 pub fn launch_wrapper_fragment(launch: &str) -> String {
     format!(
-        "tmux set-window-option -t \"$TMUX_PANE\" remain-on-exit on; \
-         tmux set-option -pu -t \"$TMUX_PANE\" @hq_process_exit; \
-         if {launch}; then hq_exit=0; else hq_exit=$?; fi; \
-         tmux set-option -p -t \"$TMUX_PANE\" @hq_process_exit \"$$:$hq_exit\" || :; \
-         exit \"$hq_exit\""
+        "tmux set-window-option -t \"$TMUX_PANE\" remain-on-exit on;          tmux set-option -pu -t \"$TMUX_PANE\" @hq_process_exit;          if {launch}; then hq_exit=0; else hq_exit=$?; fi;          tmux set-option -p -t \"$TMUX_PANE\" @hq_process_exit \"$$:$hq_exit\" || :;          exit \"$hq_exit\""
     )
 }
 
@@ -122,6 +82,9 @@ pub struct CreateRequest {
     pub agent_id: Option<String>,
     pub transport: Option<String>,
     pub roe_profile: Option<String>,
+    /// The deployed launch identity: one per dialog operation, so a retry of
+    /// the same launch keeps one managed name instead of minting a second.
+    pub launch_id: Option<String>,
 }
 
 /// The validated launch inputs, resolved exactly as the deployed
@@ -137,6 +100,9 @@ pub struct ProviderPlan {
     pub launch: String,
     pub roe_profile: String,
     pub preset_id: String,
+    /// The starting instructions actually launched: the request's, else the
+    /// preset's, exactly as the deployed dialog seeds its fields.
+    pub instructions: String,
 }
 
 /// The deployed launch rule set: validation, preset resolution, the ROE
@@ -147,6 +113,7 @@ pub fn provider_plan(
     request: &CreateRequest,
     presets: &[agentc2_core::launch::Preset],
     login_shell: &str,
+    host_roe_default: Option<&str>,
 ) -> Result<ProviderPlan, String> {
     use agentc2_core::launch::{self, Preset};
     let provider = request.provider.as_deref().unwrap_or("terminal");
@@ -176,7 +143,10 @@ pub fn provider_plan(
     {
         return Err("Invalid background agent ID".into());
     }
-    if !request.cwd.starts_with('/') || request.cwd.len() > 4096 {
+    // Empty means "the host's home directory", as deployed; a supplied path
+    // must be absolute here and must exist on the host before anything is
+    // launched, so a missing directory can never fall back to home silently.
+    if !request.cwd.is_empty() && (!request.cwd.starts_with('/') || request.cwd.len() > 4096) {
         return Err("Invalid working directory".into());
     }
     // A saved preset by id, else an inline custom command, else none.
@@ -200,10 +170,32 @@ pub fn provider_plan(
                 ..Preset::default()
             }),
     };
-    // The deployed resolution order, then the Gated constraints. The preview
-    // has no host-id-keyed settings, so the SSH host default stays unset.
-    let profile =
-        launch::resolve_roe_profile(request.roe_profile.as_deref(), preset.as_ref(), None)?;
+    // The deployed resolution order: override, preset profile, the saved host
+    // default, then the legacy preset behavior. A configured Gated host must
+    // not launch with Full permissions because the default was dropped.
+    let profile = launch::resolve_roe_profile(
+        request.roe_profile.as_deref(),
+        preset.as_ref(),
+        host_roe_default,
+    )?;
+    // The deployed dialog seeds cwd and instructions from the selected
+    // preset; an explicit request value always wins.
+    let cwd = if request.cwd.is_empty() {
+        preset
+            .as_ref()
+            .map_or("", |preset| preset.cwd.as_str())
+            .to_owned()
+    } else {
+        request.cwd.clone()
+    };
+    let instructions = if request.instructions.as_deref().unwrap_or("").is_empty() {
+        preset
+            .as_ref()
+            .map_or("", |preset| preset.instructions.as_str())
+            .to_owned()
+    } else {
+        request.instructions.clone().unwrap_or_default()
+    };
     let custom_command = preset.as_ref().is_some_and(|preset| {
         preset.command != launch::provider_binary(provider).unwrap_or_default()
             || !preset.args.trim().is_empty()
@@ -232,12 +224,13 @@ pub fn provider_plan(
         ]));
         return Ok(ProviderPlan {
             provider: provider.to_owned(),
-            cwd: request.cwd.clone(),
+            cwd: cwd.clone(),
             title: launch::normalize_title(provider, request.title.as_deref().unwrap_or("")),
             window: "terminal",
             launch,
             roe_profile: profile,
             preset_id: String::new(),
+            instructions: instructions.clone(),
         });
     }
     if transport == "chat" {
@@ -255,12 +248,13 @@ pub fn provider_plan(
         }
         return Ok(ProviderPlan {
             provider: provider.to_owned(),
-            cwd: request.cwd.clone(),
+            cwd: cwd.clone(),
             title: launch::normalize_title(provider, request.title.as_deref().unwrap_or("")),
             window: "chat",
             launch: String::new(),
             roe_profile: profile,
             preset_id: preset.map(|preset| preset.id).unwrap_or_default(),
+            instructions: instructions.clone(),
         });
     }
     let command = launch::agent_command(
@@ -268,7 +262,7 @@ pub fn provider_plan(
         request.conversation_id.as_deref(),
         request.agent_id.as_deref(),
         preset.as_ref(),
-        request.instructions.as_deref().unwrap_or(""),
+        &instructions,
         &profile,
     )?;
     // The deployed extra-argument placement: with a preset the hook arguments
@@ -298,7 +292,7 @@ pub fn provider_plan(
     let launch = launch::launch_string(provider, preset.as_ref(), &command, &profile);
     Ok(ProviderPlan {
         provider: provider.to_owned(),
-        cwd: request.cwd.clone(),
+        cwd,
         title: launch::normalize_title(provider, request.title.as_deref().unwrap_or("")),
         window: if transport == "chat" {
             "chat"
@@ -314,21 +308,56 @@ pub fn provider_plan(
             profile
         },
         preset_id: preset.map(|preset| preset.id).unwrap_or_default(),
+        instructions,
     })
 }
 
-/// The deployed interrupt ownership rule: the same managed-session test as
-/// stop — the preview must own the attachment, and the row must be one of ours.
-pub fn interrupt_target<'a>(
-    attached: Option<&'a str>,
-    target: &'a str,
-    provider: Option<&str>,
-) -> Result<&'a str, String> {
-    can_stop(attached, target)?;
-    match provider.as_deref() {
-        Some("codex" | "claude" | "antigravity" | "opencode" | "terminal") => Ok(target),
+/// The deployed ownership test, read from the session itself: only a session
+/// carrying a known `@hq_provider` option may be stopped, interrupted, or
+/// renamed. An inventory row's provider can be inferred for an unowned pane,
+/// so it never authorizes a mutation.
+pub async fn verify_owner(
+    route: agentc2_core::terminal::Route<'_>,
+    home: &std::path::Path,
+    name: &str,
+) -> Result<String, String> {
+    match agentc2_core::terminal::session_option(route, home, name, "@hq_provider").await {
+        Some(provider)
+            if matches!(
+                provider.as_str(),
+                "codex" | "claude" | "antigravity" | "opencode" | "terminal"
+            ) =>
+        {
+            Ok(provider)
+        }
         _ => Err("This action is only available for AgentC2 sessions".into()),
     }
+}
+
+/// Route a structured chat stop or interrupt through the worker: the placeholder
+/// pane only hosts the chat session, so Ctrl-C or kill-session on it would
+/// leave the provider running under worker control.
+pub async fn chat_control(
+    host: crate::chat_connect::ChatHost,
+    chat_session_id: &str,
+    operation: &str,
+) -> Result<(), String> {
+    crate::chat_connect::submit_chat_command(
+        host,
+        serde_json::json!({
+            "protocolVersion": 1,
+            "action": "command",
+            "command": {
+                "protocolVersion": 1,
+                "commandId": agentc2_core::launch::new_command_id(),
+                "operation": operation,
+                "sessionId": chat_session_id,
+                "payload": {},
+            },
+        }),
+    )
+    .await
+    .map(|_| ())
 }
 
 /// The full launch the host receives: the `bash -lic` command the window
@@ -359,31 +388,63 @@ pub async fn create_provider(
     if !is_managed(name) {
         return Err("Only managed sessions can be created".into());
     }
+    // Retry reconciliation: a previous attempt with this operation identity
+    // may already have created the session, or may have died midway. A session
+    // carrying our ownership marker is reused as-is; a partial one is cleaned
+    // before a fresh launch so nothing half-built survives a retry.
+    if let Some(provider) =
+        agentc2_core::terminal::session_option(route, home, name, "@hq_provider").await
+        && matches!(
+            provider.as_str(),
+            "codex" | "claude" | "antigravity" | "opencode" | "terminal"
+        )
+    {
+        return Ok(());
+    }
+    if agentc2_core::terminal::session_exists(route, home, name)
+        .await
+        .map_err(|error| format!("The session could not be reconciled: {error}"))?
+    {
+        agentc2_core::terminal::kill_session(route, home, name)
+            .await
+            .map_err(|error| format!("The partial session could not be cleaned: {error}"))?;
+    }
     let wrapper = launch_wrapper_fragment(launch.launch);
     let setup_window = format!("{name}:setup");
-    let steps: Vec<Vec<&str>> = vec![
-        vec![
-            "new-session",
-            "-d",
-            "-s",
-            name,
-            "-n",
-            "setup",
-            "-c",
-            launch.cwd,
-        ],
-        vec!["set-option", "-t", name, "@hq_provider", launch.provider],
-        vec!["set-option", "-t", name, "@hq_title", launch.title],
-        vec!["set-option", "-t", name, "@hq_cwd", launch.cwd],
-        vec!["set-option", "-t", name, "@hq_preset_id", launch.preset_id],
-        vec!["set-option", "-t", name, "@hq_roe", launch.roe_profile],
-        vec!["set-option", "-t", name, "mouse", "off"],
-        vec!["set-option", "-t", name, "history-limit", "50000"],
-        vec!["set-window-option", "-t", name, "remain-on-exit", "on"],
+    let mut steps: Vec<Vec<&str>> = vec![vec![
+        "new-session",
+        "-d",
+        "-s",
+        name,
+        "-n",
+        "setup",
+        "-c",
+        launch.cwd,
+    ]];
+    // The create step runs first; every mutation after it binds to the
+    // session's unique tmux id, because tmux 3.6 rejects the `=` exact-match
+    // prefix for `set-option` and a bare name could resolve to another target.
+    if let Err(error) = agentc2_core::terminal::run_tmux(route, home, &steps[0]).await {
+        let _ = agentc2_core::terminal::kill_session(route, home, name).await;
+        return Err(format!("The session could not be started: {error}"));
+    }
+    let id = agentc2_core::terminal::session_id(route, home, name)
+        .await
+        .map_err(|error| format!("The session could not be identified: {error}"))?
+        .ok_or_else(|| "The created session could not be identified".to_owned())?;
+    steps.extend([
+        vec!["set-option", "-t", &id, "@hq_provider", launch.provider],
+        vec!["set-option", "-t", &id, "@hq_title", launch.title],
+        vec!["set-option", "-t", &id, "@hq_cwd", launch.cwd],
+        vec!["set-option", "-t", &id, "@hq_preset_id", launch.preset_id],
+        vec!["set-option", "-t", &id, "@hq_roe", launch.roe_profile],
+        vec!["set-option", "-t", &id, "mouse", "off"],
+        vec!["set-option", "-t", &id, "history-limit", "50000"],
+        vec!["set-window-option", "-t", &id, "remain-on-exit", "on"],
         vec![
             "new-window",
             "-t",
-            name,
+            &id,
             "-n",
             launch.window,
             "-c",
@@ -391,8 +452,8 @@ pub async fn create_provider(
             &wrapper,
         ],
         vec!["kill-window", "-t", &setup_window],
-    ];
-    for step in &steps {
+    ]);
+    for step in &steps[1..] {
         if let Err(error) = agentc2_core::terminal::run_tmux(route, home, step).await {
             // Never leave a session the inventory cannot classify, or a
             // half-created pane behind.
@@ -416,47 +477,54 @@ pub async fn create_chat_session(
     plan: &ProviderPlan,
     host: crate::chat_connect::ChatHost,
     conversation_id: Option<&str>,
-    instructions: &str,
 ) -> Result<(), String> {
     if !is_managed(name) {
         return Err("Only managed sessions can be created".into());
     }
     let chat_session_id = agentc2_core::launch::chat_session_id(name);
     // An existing placeholder keeps its identity, exactly as deployed: never
-    // re-stamp it, and a different identity means the session changed.
-    let existing = agentc2_core::terminal::session_option(route, home, name, "@hq_chat_session_id")
-        .await
-        .map_err(|_| "The chat placeholder could not be read".to_owned())?;
-    if !existing.is_empty() {
-        if existing != chat_session_id {
-            return Err("Managed session identity changed".into());
-        }
-        return Ok(());
-    }
-    let wrapper = "printf 'AgentC2 structured chat session. Open Chat to interact.\\n'; while :; do sleep 86400; done";
-    agentc2_core::terminal::run_tmux(
-        route,
-        home,
-        &["new-session", "-d", "-s", name, "-c", &plan.cwd, wrapper],
-    )
-    .await
-    .map_err(|error| format!("The chat session could not be started: {error}"))?;
-    for (key, value) in [
-        ("provider", plan.provider.as_str()),
-        ("title", plan.title.as_str()),
-        ("cwd", plan.cwd.as_str()),
-        ("preset_id", plan.preset_id.as_str()),
-        ("worktree", ""),
-        ("roe", plan.roe_profile.as_str()),
-        ("chat_session_id", chat_session_id.as_str()),
-    ] {
+    // re-stamp it, and a different identity means the session changed. A clean
+    // host with no tmux server reads as absent and takes the create path, as
+    // the deployed helper does.
+    let existing =
+        agentc2_core::terminal::session_option(route, home, name, "@hq_chat_session_id").await;
+    if existing.as_deref() == Some(chat_session_id.as_str()) {
+        // Same identity: skip the placeholder, but still submit the command.
+        // The worker's durable receipt answers the retry instead of a launch.
+    } else if existing.is_some() {
+        return Err("Managed session identity changed".into());
+    } else {
+        let wrapper = "printf 'AgentC2 structured chat session. Open Chat to interact.\\n'; while :; do sleep 86400; done";
         agentc2_core::terminal::run_tmux(
             route,
             home,
-            &["set-option", "-t", name, &format!("@hq_{key}"), value],
+            &["new-session", "-d", "-s", name, "-c", &plan.cwd, wrapper],
         )
         .await
-        .map_err(|error| format!("The chat session could not be stamped: {error}"))?;
+        .map_err(|error| format!("The chat session could not be started: {error}"))?;
+        // Stamp through the session's unique id: set-option rejects the `=`
+        // exact-match prefix, and a bare name could drift to another target.
+        let id = agentc2_core::terminal::session_id(route, home, name)
+            .await
+            .map_err(|error| format!("The session could not be identified: {error}"))?
+            .ok_or_else(|| "The created session could not be identified".to_owned())?;
+        for (key, value) in [
+            ("provider", plan.provider.as_str()),
+            ("title", plan.title.as_str()),
+            ("cwd", plan.cwd.as_str()),
+            ("preset_id", plan.preset_id.as_str()),
+            ("worktree", ""),
+            ("roe", plan.roe_profile.as_str()),
+            ("chat_session_id", chat_session_id.as_str()),
+        ] {
+            agentc2_core::terminal::run_tmux(
+                route,
+                home,
+                &["set-option", "-t", &id, &format!("@hq_{key}"), value],
+            )
+            .await
+            .map_err(|error| format!("The chat session could not be stamped: {error}"))?;
+        }
     }
     // One v1 create command, submitted exactly once. A lost acknowledgement is
     // resolved by receipt lookup, never by resubmission.
@@ -466,7 +534,7 @@ pub async fn create_chat_session(
         "title": plan.title,
         "roeProfile": plan.roe_profile,
         "managedName": name,
-        "instructions": instructions,
+        "instructions": plan.instructions.as_str(),
     });
     if let Some(conversation_id) = conversation_id {
         payload["providerSessionId"] = serde_json::Value::from(conversation_id);
@@ -526,7 +594,7 @@ mod tests {
     fn a_plain_terminal_launch_runs_the_login_shell_under_bash_lic() {
         // The deployed plain launch: the account's shell, interactively, with
         // no permission flag and the terminal window name.
-        let plan = provider_plan(&request(None, None), &[], "/usr/bin/zsh").unwrap();
+        let plan = provider_plan(&request(None, None), &[], "/usr/bin/zsh", None).unwrap();
         assert_eq!(plan.provider, "terminal");
         assert_eq!(plan.window, "terminal");
         assert_eq!(plan.roe_profile, "full");
@@ -541,7 +609,7 @@ mod tests {
     fn a_provider_launch_defaults_to_chat_and_a_terminal_launch_carries_the_flag() {
         // The deployed transport default for a provider launch is chat, and a
         // chat plan carries the placeholder metadata instead of a CLI argv.
-        let plan = provider_plan(&request(Some("codex"), None), &[], "/bin/sh").unwrap();
+        let plan = provider_plan(&request(Some("codex"), None), &[], "/bin/sh", None).unwrap();
         assert_eq!(plan.window, "chat");
         assert_eq!(plan.roe_profile, "full");
         assert!(plan.launch.is_empty());
@@ -551,7 +619,7 @@ mod tests {
         let mut custom_chat = request(Some("codex"), Some("chat"));
         custom_chat.command = Some("my-codex".into());
         assert_eq!(
-            provider_plan(&custom_chat, &[], "/bin/sh").unwrap_err(),
+            provider_plan(&custom_chat, &[], "/bin/sh", None).unwrap_err(),
             "This launch requires terminal mode because it uses a custom command or an existing background agent"
         );
         // A terminal-transport launch puts the permission flag after the
@@ -563,15 +631,20 @@ mod tests {
             ("antigravity", "--dangerously-skip-permissions"),
             ("opencode", "--auto"),
         ] {
-            let plan =
-                provider_plan(&request(Some(provider), Some("terminal")), &[], "/bin/sh").unwrap();
+            let plan = provider_plan(
+                &request(Some(provider), Some("terminal")),
+                &[],
+                "/bin/sh",
+                None,
+            )
+            .unwrap();
             assert!(
                 plan.launch.contains(flag),
                 "{provider} lost its full-permissions flag"
             );
             let mut resume = request(Some(provider), Some("terminal"));
             resume.conversation_id = Some("00000000-0000-4000-8000-000000000000".into());
-            let plan = provider_plan(&resume, &[], "/bin/sh").unwrap();
+            let plan = provider_plan(&resume, &[], "/bin/sh", None).unwrap();
             assert!(
                 plan.launch.contains(flag),
                 "{provider} resume lost the flag"
@@ -588,7 +661,7 @@ mod tests {
         // Codex gated: sandbox read-only with on-request approval, no bypass.
         let mut codex = request(Some("codex"), Some("terminal"));
         codex.roe_profile = Some("gated".into());
-        let plan = provider_plan(&codex, &[], "/bin/sh").unwrap();
+        let plan = provider_plan(&codex, &[], "/bin/sh", None).unwrap();
         assert_eq!(plan.roe_profile, "gated");
         assert!(plan.launch.contains("--sandbox read-only"));
         assert!(plan.launch.contains("--ask-for-approval on-request"));
@@ -597,7 +670,7 @@ mod tests {
         // builtin command shape the deployed gated launch uses.
         let mut claude = request(Some("claude"), Some("terminal"));
         claude.roe_profile = Some("gated".into());
-        let plan = provider_plan(&claude, &[], "/bin/sh").unwrap();
+        let plan = provider_plan(&claude, &[], "/bin/sh", None).unwrap();
         assert!(plan.launch.contains("builtin command claude"));
         assert!(plan.launch.contains("--permission-mode default"));
         assert!(plan.launch.contains("\"ask\""));
@@ -606,14 +679,14 @@ mod tests {
         // A Gated antigravity launch is chat-only, exactly as deployed.
         let mut agy = request(Some("antigravity"), Some("terminal"));
         agy.roe_profile = Some("gated".into());
-        assert!(provider_plan(&agy, &[], "/bin/sh").is_err());
+        assert!(provider_plan(&agy, &[], "/bin/sh", None).is_err());
         let mut agy_chat = request(Some("antigravity"), Some("chat"));
         agy_chat.roe_profile = Some("gated".into());
-        assert!(provider_plan(&agy_chat, &[], "/bin/sh").is_ok());
+        assert!(provider_plan(&agy_chat, &[], "/bin/sh", None).is_ok());
         // Gated opencode and terminal launches are refused.
         let mut opencode = request(Some("opencode"), Some("terminal"));
         opencode.roe_profile = Some("gated".into());
-        assert!(provider_plan(&opencode, &[], "/bin/sh").is_err());
+        assert!(provider_plan(&opencode, &[], "/bin/sh", None).is_err());
     }
 
     #[test]
@@ -623,20 +696,20 @@ mod tests {
         // those is refused with the deployed message.
         let mut custom = request(Some("claude"), Some("chat"));
         custom.command = Some("claude3".into());
-        let error = provider_plan(&custom, &[], "/bin/sh").unwrap_err();
+        let error = provider_plan(&custom, &[], "/bin/sh", None).unwrap_err();
         assert_eq!(
             error,
             "This launch requires terminal mode because it uses a custom command or an existing background agent"
         );
         custom.transport = None;
-        let plan = provider_plan(&custom, &[], "/bin/sh").unwrap();
+        let plan = provider_plan(&custom, &[], "/bin/sh", None).unwrap();
         assert_eq!(plan.window, "terminal");
         assert!(plan.launch.contains("claude3"));
         // An existing agent keeps its original mode: no new permission flag
         // and unknown ROE metadata, as deployed.
         let mut attach = request(Some("claude"), Some("terminal"));
         attach.agent_id = Some("agent-1".into());
-        let plan = provider_plan(&attach, &[], "/bin/sh").unwrap();
+        let plan = provider_plan(&attach, &[], "/bin/sh", None).unwrap();
         assert_eq!(plan.roe_profile, "unknown");
         assert!(plan.launch.contains("attach agent-1"));
         assert!(!plan.launch.contains("dangerously"));
@@ -644,7 +717,7 @@ mod tests {
         let mut terminal = request(None, None);
         terminal.instructions = Some("do the thing".into());
         assert_eq!(
-            provider_plan(&terminal, &[], "/bin/sh").unwrap_err(),
+            provider_plan(&terminal, &[], "/bin/sh", None).unwrap_err(),
             "Terminal sessions do not accept agent launch options"
         );
         // Invalid resume and attach identifiers are refused before any host
@@ -652,7 +725,7 @@ mod tests {
         let mut bad = request(Some("codex"), Some("terminal"));
         bad.conversation_id = Some("not an id; rm -rf".into());
         assert_eq!(
-            provider_plan(&bad, &[], "/bin/sh").unwrap_err(),
+            provider_plan(&bad, &[], "/bin/sh", None).unwrap_err(),
             "Invalid conversation ID"
         );
     }
@@ -669,15 +742,48 @@ mod tests {
         };
         let mut launch = request(Some("codex"), Some("terminal"));
         launch.preset_id = Some("codex-full".into());
-        let plan = provider_plan(&launch, &[preset.clone()], "/bin/sh").unwrap();
+        let plan = provider_plan(&launch, &[preset.clone()], "/bin/sh", None).unwrap();
         assert_eq!(plan.preset_id, "codex-full");
         assert!(plan.launch.contains("codex"));
         // A preset of another provider is unavailable, as deployed.
         launch.provider = Some("claude".into());
         assert_eq!(
-            provider_plan(&launch, &[preset], "/bin/sh").unwrap_err(),
+            provider_plan(&launch, &[preset], "/bin/sh", None).unwrap_err(),
             "Launch preset is unavailable"
         );
+    }
+
+    #[test]
+    fn preset_defaults_and_host_roe_default_apply() {
+        // The deployed dialog seeds cwd and instructions from the selected
+        // preset, and the saved host ROE default outranks a legacy Full
+        // preset: a configured Gated host must not launch with Full.
+        let preset = agentc2_core::launch::Preset {
+            id: "gated-codex".into(),
+            provider: "codex".into(),
+            command: "codex".into(),
+            cwd: "/work/preset".into(),
+            instructions: "preset instructions".into(),
+            full_permissions: true,
+            ..agentc2_core::launch::Preset::default()
+        };
+        let mut launch = request(Some("codex"), Some("terminal"));
+        launch.preset_id = Some("gated-codex".into());
+        launch.cwd = String::new();
+        let plan = provider_plan(&launch, &[preset.clone()], "/bin/sh", Some("gated")).unwrap();
+        assert_eq!(plan.cwd, "/work/preset");
+        assert_eq!(plan.instructions, "preset instructions");
+        assert_eq!(plan.roe_profile, "gated");
+        // An explicit request value still wins over the preset default, and
+        // a one-launch override outranks everything.
+        let mut explicit = request(Some("codex"), Some("terminal"));
+        explicit.preset_id = Some("gated-codex".into());
+        explicit.cwd = "/work/explicit".to_owned();
+        explicit.instructions = Some("explicit instructions".into());
+        let plan = provider_plan(&explicit, &[preset], "/bin/sh", Some("gated")).unwrap();
+        assert_eq!(plan.cwd, "/work/explicit");
+        assert_eq!(plan.instructions, "explicit instructions");
+        assert_eq!(plan.roe_profile, "gated");
     }
 
     #[test]
@@ -707,37 +813,21 @@ mod tests {
     }
 
     #[test]
-    fn rename_requires_the_attached_session_and_a_different_managed_name() {
-        let (from, to) = rename_plan(
-            Some("hq-012345abcdef"),
-            "hq-012345abcdef",
-            "hq-abcdef012345",
-        )
-        .unwrap();
-        assert_eq!((from, to), ("hq-012345abcdef", "hq-abcdef012345"));
-        assert_eq!(
-            rename_plan(None, "hq-012345abcdef", "hq-abcdef012345").unwrap_err(),
-            "Select the managed session before renaming it"
-        );
-        assert_eq!(
-            rename_plan(Some("hq-012345abcdef"), "hq-012345abcdef", "preview-1").unwrap_err(),
-            "Only managed sessions can be renamed"
-        );
-        assert_eq!(
-            rename_plan(
-                Some("hq-012345abcdef"),
-                "hq-012345abcdef",
-                "hq-012345abcdef"
-            )
-            .unwrap_err(),
-            "The session already has that name"
-        );
+    fn titles_follow_the_deployed_validation() {
+        // The deployed rule: 1–100 characters, no control characters, trimmed.
+        assert_eq!(validate_title("  My title  ").unwrap(), "My title");
+        assert!(validate_title("").is_err());
+        assert!(validate_title("   ").is_err());
+        assert!(validate_title("bad\u{7}title").is_err());
+        assert_eq!(validate_title(&"x".repeat(100)).unwrap().len(), 100);
+        assert!(validate_title(&"x".repeat(101)).is_err());
     }
 
     #[test]
     fn generated_names_are_unique_and_the_shape_the_inventory_accepts() {
-        let names: std::collections::HashSet<String> =
-            (0..64).map(|_| new_session_name().unwrap()).collect();
+        let names: std::collections::HashSet<String> = (0..64)
+            .map(|_| agentc2_core::launch::new_session_name().unwrap())
+            .collect();
         assert_eq!(names.len(), 64, "names must not repeat");
         for name in &names {
             assert!(is_managed(name), "{name}");
@@ -764,35 +854,6 @@ mod tests {
         );
         // Ownership checks still come first.
         assert!(stop_plan(None, "hq-012345abcdef", Some("codex")).is_err());
-        // Rename needs the same ownership evidence and a managed target.
-        assert_eq!(
-            rename_target(
-                Some("hq-012345abcdef"),
-                "hq-012345abcdef",
-                "hq-abcdef012345",
-                Some("codex")
-            ),
-            Ok(("hq-012345abcdef", "hq-abcdef012345"))
-        );
-        assert_eq!(
-            rename_target(
-                Some("hq-012345abcdef"),
-                "hq-012345abcdef",
-                "hq-abcdef012345",
-                None
-            )
-            .unwrap_err(),
-            "This action is only available for AgentC2 sessions"
-        );
-        assert!(
-            rename_target(
-                Some("preview-1"),
-                "preview-1",
-                "hq-abcdef012345",
-                Some("codex")
-            )
-            .is_err()
-        );
     }
 }
 
@@ -845,6 +906,11 @@ mod create_provider_proof {
             name,
             &plan,
         ));
+        // A create that failed must say so; the host reads below only make
+        // sense once the session actually exists.
+        if let Err(error) = &created {
+            panic!("the create failed: {error}");
+        }
         let tmux = |args: &[&str]| {
             let output = std::process::Command::new("tmux")
                 .args(args)

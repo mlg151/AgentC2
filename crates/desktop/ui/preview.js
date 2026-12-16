@@ -82,7 +82,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     (session, signature) => invoke('attention_acknowledge', { session, signature }),
     () => { mark('stop called'); return invoke('terminal_stop'); },
     () => invoke('terminal_interrupt'),
-    (name) => invoke('terminal_rename', { to: name }),
+    (title) => invoke('terminal_rename', { title }),
     // The launch dialog sends the full createSession request object; tauri
     // maps its camelCase keys to the command's named parameters.
     (request) => invoke('terminal_create', request),

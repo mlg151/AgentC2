@@ -1260,7 +1260,7 @@ mod tests {
             ("terminal_interrupt", InvokeBody::default()),
             (
                 "terminal_rename",
-                InvokeBody::Json(json!({"to": "hq-abcdef012345"})),
+                InvokeBody::Json(json!({"title": "Renamed session"})),
             ),
         ] {
             let mut call = request(cmd, local);
@@ -1272,7 +1272,7 @@ mod tests {
             );
         }
         let mut rename = request("terminal_rename", local);
-        rename.body = InvokeBody::Json(json!({"to": "preview-1"}));
+        rename.body = InvokeBody::Json(json!({"title": "preview-1"}));
         assert!(test::get_ipc_response(&main, rename).is_err());
         // The inbox reduces a managed session's hook log and acknowledges a
         // signature durably; a second read reports it acknowledged.
