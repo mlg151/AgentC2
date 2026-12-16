@@ -50,13 +50,10 @@ impl ChatBridge {
 
 /// The managed bridge, with the companion's absence reported as the preview's
 /// string errors: live chat only exists while the companion runs.
-fn bridge<'a>(
-    state: tauri::State<'a, Option<ChatBridge>>,
-) -> Result<&'a ChatBridge, String> {
-    state
-        .inner()
-        .as_ref()
-        .ok_or_else(|| "Live chat needs the companion; restart the preview with --companion".to_string())
+fn bridge<'a>(state: tauri::State<'a, Option<ChatBridge>>) -> Result<&'a ChatBridge, String> {
+    state.inner().as_ref().ok_or_else(|| {
+        "Live chat needs the companion; restart the preview with --companion".to_string()
+    })
 }
 
 /// Run one chat RPC under the desktop client identity, mapping the registry's
@@ -70,7 +67,10 @@ where
     T: Into<Value>,
 {
     bridge.ensure_registered().await;
-    future.await.map(Into::into).map_err(|error| error.to_string())
+    future
+        .await
+        .map(Into::into)
+        .map_err(|error| error.to_string())
 }
 
 // The commands below are deliberately thin: validation, ownership, cursors,
@@ -86,9 +86,7 @@ pub async fn chat_live_capabilities(
 }
 
 #[tauri::command]
-pub async fn chat_live_list(
-    state: tauri::State<'_, Option<ChatBridge>>,
-) -> Result<Value, String> {
+pub async fn chat_live_list(state: tauri::State<'_, Option<ChatBridge>>) -> Result<Value, String> {
     let bridge = bridge(state)?;
     call(bridge, bridge.chats.list()).await
 }
@@ -127,7 +125,11 @@ pub async fn chat_live_history(
     limit: u16,
 ) -> Result<Value, String> {
     let bridge = bridge(state)?;
-    call(bridge, bridge.chats.history(DESKTOP_CLIENT, &handle, after, limit)).await
+    call(
+        bridge,
+        bridge.chats.history(DESKTOP_CLIENT, &handle, after, limit),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -137,7 +139,11 @@ pub async fn chat_live_submit(
     command: Value,
 ) -> Result<Value, String> {
     let bridge = bridge(state)?;
-    call(bridge, bridge.chats.submit(DESKTOP_CLIENT, &handle, &command)).await
+    call(
+        bridge,
+        bridge.chats.submit(DESKTOP_CLIENT, &handle, &command),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -171,7 +177,11 @@ pub async fn chat_live_receipt(
     command_id: String,
 ) -> Result<Value, String> {
     let bridge = bridge(state)?;
-    call(bridge, bridge.chats.receipt(DESKTOP_CLIENT, &handle, &command_id)).await
+    call(
+        bridge,
+        bridge.chats.receipt(DESKTOP_CLIENT, &handle, &command_id),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -188,9 +198,7 @@ pub async fn chat_live_prune(
 /// rhythm the deployed client hears pushes at. An empty list means "nothing
 /// new", never an error.
 #[tauri::command]
-pub async fn chat_live_drain(
-    state: tauri::State<'_, Option<ChatBridge>>,
-) -> Result<Value, String> {
+pub async fn chat_live_drain(state: tauri::State<'_, Option<ChatBridge>>) -> Result<Value, String> {
     let bridge = bridge(state)?;
     let mut rx = bridge.rx.lock().await;
     let mut pushed = Vec::new();

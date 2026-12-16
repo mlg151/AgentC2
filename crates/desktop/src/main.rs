@@ -899,9 +899,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|task| (task, chats))
         })
         .transpose()?;
-    let bridge_chats = companion
-        .as_ref()
-        .map(|(_, chats)| Arc::clone(chats));
+    let bridge_chats = companion.as_ref().map(|(_, chats)| Arc::clone(chats));
     // Attention state lives beside the preview data, in a private directory.
     let inbox = match attention {
         Some(directory) => {
@@ -1136,11 +1134,11 @@ mod tests {
                 log: AttentionLog::open(&attention_dir).unwrap(),
                 cursors: Default::default(),
             }),
-            None,
             Arc::new(Mutex::new(Some((
                 workspace_bytes.to_vec(),
                 pin_path.clone(),
             )))),
+            None,
         )
         .build(tauri::generate_context!())
         .unwrap();
