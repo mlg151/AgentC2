@@ -1006,9 +1006,10 @@ store.save('settings', store.data.settings);
 /// the stale cache. Order A: Electron commits first, and the Rust store
 /// rebases on its next save. Both orders run through the real deployed
 /// Store against a live tmux session.
-// The live-session check needs tmux, which Windows runners do not have;
-// the cross-process write-order coverage stays on Unix.
-#[cfg(unix)]
+// The live-session check needs tmux, node, and flock behavior provisioned
+// together, which only the Linux runners have; the cross-process write-order
+// coverage stays there.
+#[cfg(target_os = "linux")]
 #[test]
 fn both_write_orders_survive_across_processes_with_a_live_session() {
     let dir = tempfile::tempdir().unwrap();
@@ -1148,7 +1149,7 @@ store.save('settings', store.data.settings);
     assert!(status.success(), "could not clean up the fixture session");
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn live_session(session: &str) -> bool {
     std::process::Command::new("tmux")
         .args(["has-session", "-t", session])
