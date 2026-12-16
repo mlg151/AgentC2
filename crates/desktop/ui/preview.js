@@ -81,8 +81,12 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     () => invoke('local_host_resources').then(JSON.stringify),
     (session, signature) => invoke('attention_acknowledge', { session, signature }),
     () => { mark('stop called'); return invoke('terminal_stop'); },
+    () => invoke('terminal_interrupt'),
     (name) => invoke('terminal_rename', { to: name }),
-    (cwd) => invoke('terminal_create', { cwd }),
+    // The launch dialog sends the full createSession request object; tauri
+    // maps its camelCase keys to the command's named parameters.
+    (request) => invoke('terminal_create', request),
+    () => chatEntryPoints.capabilities(),
     JSON.stringify([workspace, chat, inbox]));
   startup.remove();
   void establishChatWorker();

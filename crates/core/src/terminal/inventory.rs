@@ -313,11 +313,11 @@ fn session(line: &str) -> Option<TmuxSession> {
         state,
         attached,
         exit_code,
-        title: title.into(),
+        title,
         activity: [0; 5],
-        roe_profile: roe_profile.into(),
-        cwd: cwd.into(),
-        preset_id: preset_id.into(),
+        roe_profile,
+        cwd,
+        preset_id,
     })
 }
 

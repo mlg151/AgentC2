@@ -27,17 +27,108 @@ enum TerminalAction {
 
 /// Start a session, then select it once the command resolves. The JS callback
 /// returns a Promise, so the name only exists after awaiting it.
-fn submit_create(create: &Function, cwd: String, selection: RwSignal<TerminalAction>) {
-    let Ok(reply) = create.call1(&JsValue::UNDEFINED, &JsValue::from_str(&cwd)) else {
+fn submit_create(
+    create: &Function,
+    request: JsValue,
+    selection: RwSignal<TerminalAction>,
+    status: RwSignal<String>,
+) {
+    let Ok(reply) = create.call1(&JsValue::UNDEFINED, &request) else {
         return;
     };
     spawn_local(async move {
-        if let Ok(value) = JsFuture::from(Promise::resolve(&reply)).await
-            && let Some(name) = value.as_string()
-        {
-            selection.set(TerminalAction::Attach(name));
+        match JsFuture::from(Promise::resolve(&reply)).await {
+            Ok(value) => {
+                if let Some(name) = value.as_string() {
+                    selection.set(TerminalAction::Attach(name));
+                }
+            }
+            // The IPC error travels back as the rejection reason; surface it
+            // so the launch dialog's refusals (capability gate, invalid
+            // options) are visible instead of swallowed.
+            Err(error) => {
+                let reason = error
+                    .as_string()
+                    .unwrap_or_else(|| format!("{error:?}"));
+                status.set(format!("Could not start the session: {reason}"));
+            }
         }
     });
+}
+
+/// One worker capability report, as the chat worker returns it. Only the
+/// provider and its verdict matter for offering structured chat.
+#[derive(serde::Deserialize)]
+struct CapabilityReport {
+    provider: String,
+    status: String,
+}
+
+/// Fetch the worker's capability verdicts when the launch dialog opens. A
+/// failed fetch leaves every provider without structured chat, which is the
+/// safe side: the backend gate stays authoritative either way.
+async fn load_capability_reports(
+    load_capabilities: Function,
+    capabilities: RwSignal<Vec<CapabilityReport>>,
+    create_provider: RwSignal<String>,
+    create_transport: RwSignal<String>,
+) {
+    let Ok(reply) = load_capabilities.call0(&JsValue::UNDEFINED) else {
+        return;
+    };
+    let Ok(value) = JsFuture::from(Promise::resolve(&reply)).await else {
+        return;
+    };
+    let Some(json) = value.as_string() else {
+        return;
+    };
+    let Ok(reports) = serde_json::from_str::<Vec<CapabilityReport>>(&json) else {
+        return;
+    };
+    // The deployed default for a provider launch is chat; pick it only when
+    // the worker supports the provider.
+    if create_provider.get() != "terminal"
+        && reports.iter().any(|report| {
+            report.provider == create_provider.get() && report.status == "supported"
+        })
+    {
+        create_transport.set(String::from("chat"));
+    }
+    capabilities.set(reports);
+}
+
+/// The launch dialog's request: the deployed createSession fields the preview
+/// can collect. Empty optional fields are left out so the backend applies its
+/// own defaults (the deployed transport default, the ROE resolution order).
+fn create_request(
+    provider: &str,
+    transport: &str,
+    roe_profile: &str,
+    title: &str,
+    instructions: &str,
+    conversation_id: &str,
+    cwd: &str,
+) -> JsValue {
+    let request = js_sys::Object::new();
+    let set = |key: &str, value: &str| {
+        let _ = js_sys::Reflect::set(&request, &JsValue::from_str(key), &JsValue::from_str(value));
+    };
+    set("cwd", cwd);
+    set("provider", provider);
+    set("transport", transport);
+    if !roe_profile.is_empty() {
+        set("roeProfile", roe_profile);
+    }
+    if !title.is_empty() {
+        set("title", title);
+    }
+    if !instructions.is_empty() {
+        set("instructions", instructions);
+    }
+    if !conversation_id.is_empty() {
+        set("conversationId", conversation_id);
+    }
+    request.into()
 }
 
 /// Mount the shared Rust UI. The JS callback owns xterm and its transport;
@@ -61,8 +152,10 @@ pub fn mount_preview(
     load_resources: Function,
     acknowledge_attention: Function,
     stop_session: Function,
+    interrupt_session: Function,
     rename_session: Function,
     create_session: Function,
+    load_capabilities: Function,
     snapshots_json: String,
 ) -> Result<(), JsValue> {
     let (workspace, chat, inbox): (Option<Workspace>, Option<ChatSnapshot>, Option<Inbox>) =
@@ -98,6 +191,31 @@ pub fn mount_preview(
         let selection = RwSignal::new(TerminalAction::Open);
         let create_open = RwSignal::new(false);
         let create_cwd = RwSignal::new(String::new());
+        let create_provider = RwSignal::new(String::from("terminal"));
+        let create_transport = RwSignal::new(String::from("terminal"));
+        let create_roe = RwSignal::new(String::new());
+        let create_title = RwSignal::new(String::new());
+        let create_instructions = RwSignal::new(String::new());
+        let create_conversation = RwSignal::new(String::new());
+        // The worker's capability verdicts, fetched when the dialog opens. A
+        // failed fetch leaves every provider without structured chat, which
+        // is the safe side: the backend gate stays authoritative either way.
+        let capabilities = RwSignal::new(Vec::<CapabilityReport>::new());
+        let chat_supported = move |provider: &str| {
+            capabilities.with(|reports| {
+                reports
+                    .iter()
+                    .any(|report| report.provider == provider && report.status == "supported")
+            })
+        };
+        let fetch_capabilities = move || {
+            spawn_local(load_capability_reports(
+                load_capabilities.clone(),
+                capabilities,
+                create_provider,
+                create_transport,
+            ));
+        };
 
         let show_sidebar =
             move || has_snapshot || inventory.with(|state| !matches!(state, Inventory::Idle));
@@ -167,10 +285,12 @@ pub fn mount_preview(
                     <button type="button" aria-label="Create a managed terminal session"
                         on:click=move |_| {
                             // Inline rather than a modal prompt: a blocking
-                            // dialog cannot be driven by keyboard automation,
-                            // and the working directory is the only input.
+                            // dialog cannot be driven by keyboard automation.
                             let showing = create_open.get();
                             create_open.set(!showing);
+                            if !showing {
+                                fetch_capabilities();
+                            }
                         }>"Create session"</button>
                     <button type="button" hidden=move || !can_detach.get()
                         aria-label="Rename the managed session"
@@ -192,10 +312,63 @@ pub fn mount_preview(
                                 status.set(String::from("The session could not be stopped"));
                             }
                         }>"Stop session"</button>
+                    <button type="button" hidden=move || !can_detach.get()
+                        aria-label="Interrupt the managed session"
+                        on:click=move |_| {
+                            if interrupt_session.call0(&JsValue::UNDEFINED).is_ok() {
+                                status.set(String::from("Interrupting the managed session…"));
+                            } else {
+                                status.set(String::from("The session could not be interrupted"));
+                            }
+                        }>"Interrupt session"</button>
                     {host_resources::resources_dialog(load_resources)}
                 </header>
                 <div class="create-session" hidden=move || !create_open.get()>
                     {let create = create_session.clone(); view! {
+                    <select aria-label="Launch provider"
+                        on:change=move |event| {
+                            let provider = event_target_value(&event);
+                            // A terminal launch never offers structured chat.
+                            if provider == "terminal" {
+                                create_transport.set(String::from("terminal"));
+                            }
+                            create_provider.set(provider);
+                        }
+                    >
+                        <option value="terminal">"Terminal (plain shell)"</option>
+                        <option value="codex">"Codex"</option>
+                        <option value="claude">"Claude"</option>
+                        <option value="antigravity">"Antigravity"</option>
+                        <option value="opencode">"OpenCode"</option>
+                    </select>
+                    <select aria-label="Launch transport"
+                        disabled=move || create_provider.get() == "terminal"
+                        on:change=move |event| create_transport.set(event_target_value(&event))
+                    >
+                        <option value="terminal">"Terminal"</option>
+                        <option value="chat"
+                            disabled=move || {
+                                create_provider.get() == "terminal"
+                                    || !chat_supported(&create_provider.get())
+                            }
+                        >"Structured chat"</option>
+                    </select>
+                    <select aria-label="Permissions profile"
+                        on:change=move |event| create_roe.set(event_target_value(&event))
+                    >
+                        <option value="">"Permissions: preset default"</option>
+                        <option value="full">"Full permissions"</option>
+                        <option value="gated">"Gated"</option>
+                    </select>
+                    <input type="text" aria-label="Session title" maxlength="100"
+                        placeholder="Title (optional)"
+                        on:input=move |event| create_title.set(event_target_value(&event)) />
+                    <input type="text" aria-label="Starting instructions" maxlength="20000"
+                        placeholder="Starting instructions (optional)"
+                        on:input=move |event| create_instructions.set(event_target_value(&event)) />
+                    <input type="text" aria-label="Conversation ID to resume" maxlength="100"
+                        placeholder="Resume conversation ID (optional)"
+                        on:input=move |event| create_conversation.set(event_target_value(&event)) />
                     <input type="text" class="create-session-cwd" maxlength="4096"
                         aria-label="Working directory for the new session"
                         placeholder="Working directory, then Enter (for example /tmp)"
@@ -206,7 +379,15 @@ pub fn mount_preview(
                             }
                             event.prevent_default();
                             create_open.set(false);
-                            submit_create(&create, create_cwd.get_untracked(), selection);
+                            submit_create(&create, create_request(
+                                &create_provider.get_untracked(),
+                                &create_transport.get_untracked(),
+                                &create_roe.get_untracked(),
+                                &create_title.get_untracked(),
+                                &create_instructions.get_untracked(),
+                                &create_conversation.get_untracked(),
+                                &create_cwd.get_untracked(),
+                            ), selection, status);
                         } />}}
                     <button type="button" on:click={
                         let create = create_session.clone();
@@ -214,7 +395,15 @@ pub fn mount_preview(
                             // The command returns the new name; selecting it is what
                             // makes the terminal effect open the view.
                             create_open.set(false);
-                            submit_create(&create, create_cwd.get_untracked(), selection);
+                            submit_create(&create, create_request(
+                                &create_provider.get_untracked(),
+                                &create_transport.get_untracked(),
+                                &create_roe.get_untracked(),
+                                &create_title.get_untracked(),
+                                &create_instructions.get_untracked(),
+                                &create_conversation.get_untracked(),
+                                &create_cwd.get_untracked(),
+                            ), selection, status);
                         }
                     }>"Start"</button>
                 </div>

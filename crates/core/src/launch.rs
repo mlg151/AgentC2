@@ -380,7 +380,7 @@ pub fn validate_roe_launch(
     if profile != "gated" {
         return Ok(());
     }
-    if !matches!(provider, "codex" | "claude") && !(provider == "antigravity" && transport == "chat")
+    if !(matches!(provider, "codex" | "claude") || provider == "antigravity" && transport == "chat")
     {
         return Err("Provider has no verified session-scoped gated mode".into());
     }
@@ -597,11 +597,13 @@ pub fn agent_command(
             .ok_or("Unsupported provider")?
             .to_owned()],
     };
-    if provider == "claude" && agent_id.is_some() {
-        // Attach opens an already-running agent; its launch settings belong to
-        // that process. No new agent is started by this command.
+    // Attach opens an already-running agent; its launch settings belong to
+    // that process. No new agent is started by this command.
+    if provider == "claude"
+        && let Some(agent_id) = agent_id
+    {
         command.push("attach".to_owned());
-        command.push(agent_id.expect("checked above").to_owned());
+        command.push(agent_id.to_owned());
         return Ok(command);
     }
     match roe_profile {
@@ -680,7 +682,7 @@ pub fn hook_arguments(
     hook_source: Option<&str>,
     hook_path: Option<&str>,
 ) -> Vec<String> {
-    let enabled = preset.map_or(true, |preset| preset.attention_hooks);
+    let enabled = preset.is_none_or(|preset| preset.attention_hooks);
     let gated_claude = provider == "claude" && roe_profile == "gated" && agent_id.is_none();
     if !enabled
         || !matches!(provider, "codex" | "claude")
