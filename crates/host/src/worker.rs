@@ -20,14 +20,21 @@ use tokio::{
 };
 
 use crate::chat_protocol::{
-    VERSION, WIRE_BYTES, capabilities as valid_capabilities, validate_command,
+    PROVIDERS, VERSION, WIRE_BYTES, capabilities_response, validate_command,
 };
 
 const RESPONSE_LIMIT: u64 = 4_000_000;
 
 pub enum Read<'a> {
     Health,
-    Capabilities,
+    /// Ask the worker for the full provider capability set. `prepare_provider`
+    /// asks the worker to prepare that provider's SDK first (the deployed
+    /// `prepareProvider`), which the worker treats as live work: it reports
+    /// `canRetire: false` while preparing, so a handoff defers, and the reply
+    /// is given the long preparation deadline instead of the short read one.
+    Capabilities {
+        prepare_provider: Option<&'a str>,
+    },
     List,
     History {
         session_id: &'a str,
@@ -42,6 +49,11 @@ pub enum Read<'a> {
     Prune {
         session_id: &'a str,
     },
+    /// Asks the running worker to stop after its current work settles. The
+    /// worker refuses while it owns live sessions, accepted or dispatching
+    /// commands, or in-memory SDK preparation; callers must reconcile that
+    /// refusal against the worker's live state, never a stale snapshot.
+    Retire,
 }
 
 pub async fn request(root: &Path, read: Read<'_>) -> io::Result<Value> {
@@ -56,10 +68,26 @@ pub async fn request(root: &Path, read: Read<'_>) -> io::Result<Value> {
     // Prune is the one mutating action here; it must never be retried, because
     // an uncertain reply leaves the worker's transcript state unknown.
     let health = matches!(read, Read::Health);
-    let capabilities = matches!(read, Read::Capabilities);
+    let is_capabilities = matches!(read, Read::Capabilities { .. });
+    let prepare_provider = match &read {
+        Read::Capabilities { prepare_provider } => *prepare_provider,
+        _ => None,
+    };
     let message = match read {
         Read::Health => json!({"protocolVersion": VERSION, "action": "health"}),
-        Read::Capabilities => json!({"protocolVersion": VERSION, "action": "capabilities"}),
+        Read::Capabilities { prepare_provider } => {
+            let mut message = json!({"protocolVersion": VERSION, "action": "capabilities"});
+            if let Some(provider) = prepare_provider {
+                if !PROVIDERS.contains(&provider) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Invalid provider runtime",
+                    ));
+                }
+                message["prepareProvider"] = json!(provider);
+            }
+            message
+        }
         Read::List => json!({"protocolVersion": VERSION, "action": "list"}),
         Read::History {
             session_id,
@@ -74,19 +102,24 @@ pub async fn request(root: &Path, read: Read<'_>) -> io::Result<Value> {
         Read::Prune { session_id } => {
             json!({"protocolVersion": VERSION, "action": "prune", "sessionId": session_id})
         }
+        Read::Retire => json!({"protocolVersion": VERSION, "action": "retire"}),
     };
-    let result = exchange(&worker_socket(root)?, encode(&message)?).await?;
+    // SDK preparation is live work on the worker, so the reply gets the
+    // deployed preparation deadline (service.cjs's 330s) instead of the short
+    // read timeout; every other action keeps the short read timeout.
+    let deadline = if prepare_provider.is_some() {
+        Duration::from_secs(330)
+    } else {
+        Duration::from_secs(15)
+    };
+    let result = exchange(&worker_socket(root)?, encode(&message)?, deadline).await?;
     if health && result.get("protocolVersion").and_then(Value::as_u64) != Some(VERSION) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Unsupported chat worker protocol",
         ));
     }
-    if capabilities
-        && !result
-            .as_array()
-            .is_some_and(|reports| reports.iter().all(valid_capabilities))
-    {
+    if is_capabilities && !capabilities_response(&result) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Invalid chat worker provider capabilities",
@@ -121,7 +154,9 @@ pub async fn submit(root: &Path, command: &Value) -> io::Result<Value> {
             "Worker bootstrap lock unavailable; command was not sent: {e}"
         ))
     })?;
-    let receipt = exchange(&socket, body).await.map_err(|error| {
+    let receipt = exchange(&socket, body, Duration::from_secs(15))
+        .await
+        .map_err(|error| {
         io::Error::new(error.kind(), format!("No confirmed receipt for {id}: {error}; query the receipt, do not automatically resubmit"))
     })?;
     let created_session;
@@ -159,7 +194,7 @@ fn encode(message: &Value) -> io::Result<Vec<u8>> {
     Ok(body)
 }
 
-fn private(metadata: &fs::Metadata) -> bool {
+pub(crate) fn private(metadata: &fs::Metadata) -> bool {
     metadata.uid() == getuid().as_raw() && metadata.mode() & 0o077 == 0
 }
 
@@ -180,8 +215,8 @@ fn worker_socket(root: &Path) -> io::Result<PathBuf> {
     Ok(socket_path)
 }
 
-async fn exchange(socket_path: &Path, body: Vec<u8>) -> io::Result<Value> {
-    timeout(Duration::from_secs(15), async {
+async fn exchange(socket_path: &Path, body: Vec<u8>, deadline: Duration) -> io::Result<Value> {
+    timeout(deadline, async {
         let mut stream = UnixStream::connect(socket_path).await?;
         if socket_peercred(&stream)?.uid != getuid() {
             return Err(io::Error::new(

@@ -97,6 +97,13 @@ impl Preview {
         (self.ssh.clone(), self.home.clone())
     }
 
+    /// The host the selected persistent chat worker targets: `None` is the
+    /// local worker, `Some((target, port))` is the SSH worker this preview
+    /// started with.
+    pub(super) fn selected_chat_host(&self) -> Option<(String, u16)> {
+        self.ssh.clone()
+    }
+
     fn route(&self) -> Route<'_> {
         self.ssh
             .as_ref()

@@ -53,7 +53,9 @@ fn worker(
     }
     let read = match (action, args) {
         (Some("health"), []) => Read::Health,
-        (Some("capabilities"), []) => Read::Capabilities,
+        (Some("capabilities"), []) => Read::Capabilities {
+            prepare_provider: None,
+        },
         (Some("list"), []) => Read::List,
         (Some("history"), [id, after, limit]) => Read::History {
             session_id: text(id)?,
