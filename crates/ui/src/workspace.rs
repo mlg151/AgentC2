@@ -239,6 +239,29 @@ impl Workspace {
         self.split_key.as_deref()
     }
 
+    /// Toggle a pin through the same surface the settings editor saves: the
+    /// typed metadata map and the verbatim `metadata_raw` stay in sync so a
+    /// layout save cannot drop the new state.
+    pub(super) fn set_pinned(&mut self, key: &str, pinned: bool) {
+        match self.metadata.get_mut(key) {
+            Some(entry) => entry.pinned = pinned,
+            None => {
+                self.metadata
+                    .insert(key.to_owned(), Metadata { pinned, project: String::new() });
+            }
+        }
+        let project = self
+            .metadata
+            .get(key)
+            .map_or(String::new(), |entry| entry.project.clone());
+        if let Some(Value::Object(map)) = self.metadata_raw.as_mut() {
+            map.insert(
+                key.to_owned(),
+                json!({ "pinned": pinned, "project": project }),
+            );
+        }
+    }
+
     pub(super) fn hosts(&self) -> &[Host] {
         &self.hosts
     }

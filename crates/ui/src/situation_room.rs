@@ -210,7 +210,7 @@ struct KeyEventJson {
     repeat: bool,
     #[serde(default)]
     composing: bool,
-    #[serde(default)]
+    #[serde(default, rename = "altGraph")]
     alt_graph: bool,
     #[serde(default)]
     editable: bool,
@@ -371,6 +371,7 @@ pub(super) fn situation_room(
             provider: &provider.get(),
             state: &state.get(),
             pinned_only: pinned_only.get(),
+            host: &host.get(),
         };
         situation::roster_view(&units.get(), &situation.get(), filter, |_| false, 150)
     });
@@ -470,10 +471,8 @@ pub(super) fn situation_room(
             dirty.set(true);
             // Only the pane that owns the live attachment replaces it; the
             // other pane keeps a read-only snapshot, as deployed.
-            if owns_attachment {
-                if let Some(id) = id {
-                    selection.set(crate::TerminalAction::Attach(id));
-                }
+            if owns_attachment && let Some(id) = id {
+                selection.set(crate::TerminalAction::Attach(id));
             }
             status.set(format!("Opened {key}"));
         }
@@ -559,6 +558,7 @@ pub(super) fn situation_room(
                     });
                 }
                 "search" => quick_open.set(true),
+                "help" => help_open.update(|open| *open = !*open),
                 "overwatch" => overwatch_open.update(|open| *open = !*open),
                 "cycleNext" => cycle_target(1),
                 "cyclePrevious" => cycle_target(-1),
@@ -599,11 +599,12 @@ pub(super) fn situation_room(
                 .flatten();
             match event {
                 Some(ModeEvent::Callsign(callsign)) => {
-                    let key = units
+                    let key = situation
                         .get_untracked()
+                        .callsigns
                         .iter()
-                        .find(|unit| unit.callsign.as_deref() == Some(callsign.as_str()))
-                        .map(|unit| unit.key.clone());
+                        .find(|(_, value)| value.as_str() == callsign.as_str())
+                        .map(|(key, _)| key.clone());
                     match key {
                         Some(key) => {
                             let pane = situation.get_untracked().focused_pane;
@@ -791,10 +792,12 @@ pub(super) fn situation_room(
         let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
         let mut entries: Vec<(String, String, QuickKind)> = Vec::new();
         for unit in &units.get() {
-            if !unit.is_managed() {
-                continue;
-            }
-            let callsign = unit.callsign.as_deref().unwrap_or("--");
+            let callsign = situation
+                .get_untracked()
+                .callsigns
+                .get(&unit.key)
+                .cloned()
+                .unwrap_or_else(|| "--".to_owned());
             let label = format!(
                 "{callsign} {} · {} · {}",
                 unit.title, unit.provider, unit.host
@@ -1011,6 +1014,8 @@ pub(super) fn situation_room(
                                         let provider = provider_mark(&unit.provider);
                                         let spark = sparkline(&unit.activity);
                                         let title = format!("{} · {} · {}", unit.title, unit.host, label);
+                                        let pin_key = unit.key.clone();
+                                        let pin_pinned = unit.pinned;
                                         view! {
                                             <li class="roster-unit" class:stale=unit.stale>
                                                 <button type="button" class="unit-button" title=title
@@ -1023,7 +1028,17 @@ pub(super) fn situation_room(
                                                     {(!spark.is_empty()).then(|| view! {
                                                         <span class="sparkline" aria-label="Output activity">{spark}</span>
                                                     })}
-                                                    {unit.pinned.then(|| view! { <span class="pin-mark" title="Pinned">"★"</span> })}
+                                                    {view! {
+                                                        <button type="button" class="pin-mark"
+                                                            title=if pin_pinned { "Unpin this unit" } else { "Pin this unit" }
+                                                            aria-pressed=pin_pinned
+                                                            on:click=move |_| {
+                                                            workspace.update(|workspace| {
+                                                                workspace.set_pinned(&pin_key, !pin_pinned);
+                                                            });
+                                                            dirty.set(true);
+                                                        }>{if pin_pinned { "★" } else { "☆" }}</button>
+                                                    }}
                                                 </button>
                                             </li>
                                         }

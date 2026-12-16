@@ -380,10 +380,8 @@ pub fn mount_situation_room(
             if let Some(selected) = restored.selected_key() {
                 initial_tabs.push(selected.to_owned());
             }
-            if let Some(split) = restored.split_key() {
-                if !initial_tabs.iter().any(|tab| tab == split) {
-                    initial_tabs.push(split.to_owned());
-                }
+            if let Some(split) = restored.split_key() && !initial_tabs.iter().any(|tab| tab == split) {
+                initial_tabs.push(split.to_owned());
             }
         }
         let room = situation_room::Room {
@@ -496,7 +494,6 @@ pub fn mount_overwatch(
         // keys taken from the live roster each tick.
         Effect::new(move |_| {
             let load = load_previews.clone();
-            let ordered = ordered.clone();
             spawn_local(async move {
                 loop {
                     situation_room::sleep_ms(5000).await;

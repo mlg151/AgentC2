@@ -320,6 +320,8 @@ pub struct RosterFilter<'a> {
     /// `all`, `live`, or `saved` (the deployed state filter).
     pub state: &'a str,
     pub pinned_only: bool,
+    /// `all` or a host name (the deployed theater filter).
+    pub host: &'a str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -328,7 +330,8 @@ pub struct RosterGroup {
     pub units: Vec<RosterUnit>,
 }
 
-/// The deployed roster view: managed units only, filtered, sorted, grouped
+/// The deployed roster view: every unit (managed and external), filtered,
+/// sorted, grouped
 /// (first-seen group order over the sorted units), and capped like the
 /// deployed 150-row page with a "show more" remainder.
 pub fn roster_view(
@@ -343,7 +346,11 @@ pub fn roster_view(
     // merges them here rather than expecting pre-filled units.
     let mut filtered: Vec<RosterUnit> = units
         .iter()
-        .filter(|unit| unit.is_managed())
+        .filter(|unit| {
+            filter.host.is_empty()
+                || filter.host == "all"
+                || unit.host == filter.host
+        })
         .filter(|unit| {
             filter.provider.is_empty()
                 || filter.provider == "all"
