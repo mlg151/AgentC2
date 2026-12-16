@@ -259,6 +259,9 @@ pub struct KeyEvent {
     pub alt: bool,
     pub shift: bool,
     pub meta: bool,
+    /// Key auto-repeat; the wasm key hook reads this, host code does not.
+    #[allow(dead_code)]
+    pub repeat: bool,
     pub composing: bool,
     pub alt_graph: bool,
 }

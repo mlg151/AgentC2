@@ -8,8 +8,12 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 mod attention;
 mod chat;
+mod commands;
 mod history_search;
 mod host_resources;
+mod overwatch;
+mod situation;
+mod situation_room;
 mod terminal_history;
 mod workspace;
 use attention::{Inbox, attention_panel};
@@ -259,6 +263,143 @@ pub fn mount_preview(
                 </div>
             </main>
         }
+    });
+    Ok(())
+}
+
+/// Mount the production Situation Room: the deployed desktop experience
+/// (header, ORBAT roster, A/B panes, Overwatch, Quick Switcher, command
+/// mode, remapping). The preview shell above stays the default surface so
+/// the packaged-preview fixtures keep their labels; the desktop selects this
+/// mount with `window.__AGENTC2_SITUATION`.
+#[wasm_bindgen]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit callbacks at the JS/WASM boundary"
+)]
+pub fn mount_situation_room(
+    start_terminal: Function,
+    load_inventory: Function,
+    load_previews: Function,
+    save_layout: Function,
+    create_session: Function,
+    undock_overwatch: Function,
+    initial_session: String,
+    snapshots_json: String,
+) -> Result<(), JsValue> {
+    let (workspace, _chat, _inbox): (Option<Workspace>, Option<ChatSnapshot>, Option<Inbox>) =
+        serde_json::from_str(&snapshots_json)
+            .map_err(|_| JsValue::from_str("Invalid preview snapshots"))?;
+    let workspace = workspace.map(RwSignal::new).unwrap_or_default();
+    let _ = js_sys::Reflect::set(
+        &js_sys::global(),
+        &JsValue::from_str("_agentc2_refresh_workspace"),
+        &Closure::<dyn Fn(String)>::new(move |snapshot: String| {
+            if let Ok(fresh) = serde_json::from_str::<Workspace>(&snapshot) {
+                workspace.set(fresh);
+            }
+        })
+        .into_js_value(),
+    );
+    mount_to_body(move || {
+        let status = RwSignal::new(String::from("Loading situation room…"));
+        let terminal = NodeRef::<html::Div>::new();
+        let inventory = RwSignal::new(Inventory::Idle);
+        let can_attach = RwSignal::new(false);
+        let can_detach = RwSignal::new(false);
+        let can_reconnect = RwSignal::new(false);
+        let selection = RwSignal::new(if initial_session.is_empty() {
+            TerminalAction::Open
+        } else {
+            TerminalAction::Attach(initial_session)
+        });
+
+        // The same terminal effect the preview shell uses: the focused pane
+        // hosts the one live xterm attachment.
+        Effect::new(move |_| {
+            let Some(container) = terminal.get() else {
+                return;
+            };
+            let set_status = Closure::<dyn FnMut(String)>::new(move |message| status.set(message));
+            let set_can_attach =
+                Closure::<dyn FnMut(bool)>::new(move |allowed| can_attach.set(allowed));
+            let set_rows = Closure::<dyn FnMut(String)>::new(move |rows: String| {
+                if let Ok(sessions) = serde_json::from_str::<Vec<Session>>(&rows) {
+                    inventory.set(Inventory::Ready(sessions));
+                }
+            });
+            let set_can_detach = Closure::<dyn FnMut(bool, bool)>::new(move |detach, reconnect| {
+                can_detach.set(detach);
+                can_reconnect.set(reconnect);
+            });
+            let selected = selection.with(|action| match action {
+                TerminalAction::Open => JsValue::UNDEFINED,
+                TerminalAction::Detach => JsValue::NULL,
+                TerminalAction::Reconnect => JsValue::TRUE,
+                TerminalAction::Attach(id) => JsValue::from_str(id),
+            });
+            if start_terminal
+                .call6(
+                    &JsValue::UNDEFINED,
+                    container.as_ref(),
+                    &set_status.into_js_value(),
+                    &set_can_attach.into_js_value(),
+                    &set_can_detach.into_js_value(),
+                    &selected,
+                    &set_rows.into_js_value(),
+                )
+                .is_err()
+            {
+                status.set("Could not initialize xterm".into());
+            }
+        });
+
+        let bridge = situation_room::Bridge {
+            load_inventory: load_inventory.clone(),
+            load_previews,
+            save_layout: save_layout.clone(),
+            create_session,
+            undock_overwatch,
+        };
+        let room = situation_room::Room {
+            situation: RwSignal::new(situation::Situation::default()),
+            tabs: RwSignal::new(Vec::new()),
+            dirty: RwSignal::new(false),
+            query: RwSignal::new(String::new()),
+            provider: RwSignal::new(String::from("all")),
+            state: RwSignal::new(String::from("all")),
+            pinned_only: RwSignal::new(false),
+            host: RwSignal::new(String::new()),
+            overwatch_open: RwSignal::new(false),
+            overwatch_page: RwSignal::new(0),
+            overwatch_grid: RwSignal::new(overwatch::GRID_SMALL),
+            quick_open: RwSignal::new(false),
+            quick_query: RwSignal::new(String::new()),
+            quick_index: RwSignal::new(0),
+            help_open: RwSignal::new(false),
+            mode: RwSignal::new(commands::CommandMode::idle()),
+            mode_generation: RwSignal::new(0),
+            status: status.clone(),
+            fullscreen: RwSignal::new(false),
+            panels_open: RwSignal::new(false),
+            creating: RwSignal::new(false),
+            create_name: RwSignal::new(String::new()),
+            create_busy: RwSignal::new(false),
+            now: RwSignal::new(0),
+            previews: RwSignal::new(std::collections::BTreeMap::new()),
+        };
+        situation_room::situation_room(
+            workspace,
+            inventory,
+            terminal,
+            selection,
+            can_attach,
+            can_detach,
+            can_reconnect,
+            status,
+            bridge,
+            room,
+        )
     });
     Ok(())
 }
