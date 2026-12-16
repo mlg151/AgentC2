@@ -641,10 +641,11 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 
 #[cfg(test)]
 mod tests {
-    // The private-artifact permission and locking regime these tests exercise
+    // The private-artifact permission and locking regime some tests exercise
     // is POSIX-only; on Windows the store deliberately skips mode enforcement,
-    // so the whole test module stays on Unix rather than failing on the lock.
-    #[cfg(unix)]
+    // so those tests stay gated on Unix. The replay, cursor, and timestamp
+    // logic is platform-independent and runs everywhere, so the import is
+    // unconditional.
     use super::*;
 
     #[cfg(unix)]
@@ -748,10 +749,18 @@ mod tests {
 
     /// The crash-safety contract: a write interrupted before the rename leaves
     /// the previous state intact, and the next transaction commits cleanly.
-    #[cfg(unix)]
+    /// The atomic temp+rename replacement is platform-independent; tempfile
+    /// creates the directory 0700 on Unix, and on Windows the store
+    /// deliberately skips mode enforcement, so the same body runs everywhere.
     #[test]
     fn an_interrupted_write_leaves_the_previous_state_intact() {
-        let directory = private_dir();
+        let directory = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
         let log = AttentionLog::open(directory.path()).unwrap();
         log.acknowledge("s", "hook:keep", "2026-01-01T00:00:00.000Z")
             .unwrap();
