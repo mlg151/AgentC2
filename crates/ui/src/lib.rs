@@ -400,6 +400,7 @@ pub fn mount_situation_room(
             bridge,
             room,
         )
+        .into_any()
     });
     Ok(())
 }

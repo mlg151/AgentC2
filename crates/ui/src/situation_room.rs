@@ -167,6 +167,46 @@ fn situation_from(value: Option<&Value>) -> Situation {
     situation
 }
 
+/// Wire shape of the JSON string preview.js forwards for every keydown.
+#[derive(serde::Deserialize, Default)]
+struct KeyEventJson {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    ctrl: bool,
+    #[serde(default)]
+    alt: bool,
+    #[serde(default)]
+    shift: bool,
+    #[serde(default)]
+    meta: bool,
+    #[serde(default)]
+    repeat: bool,
+    #[serde(default)]
+    composing: bool,
+    #[serde(default)]
+    alt_graph: bool,
+    #[serde(default)]
+    editable: bool,
+}
+
+/// Page the Overwatch grid without nesting a closure inside a view!
+/// attribute (the macro tokenizer chokes on inline `|page|` pipes).
+fn step_page_signal(sig: RwSignal<usize>, pages: usize, delta: i32) {
+    sig.update(|page| *page = overwatch::step_page(*page, pages, delta));
+}
+
+/// The workspace key (`host/session`) maps to the tmux inventory key the
+/// capture commands accept.
+fn inventory_key(unit_key: &str) -> String {
+    let suffix = unit_key
+        .rsplit_once('/')
+        .map_or(unit_key, |(_, suffix)| suffix);
+    format!("tmux:{suffix}")
+}
+
 /// The deployed grid order over managed units.
 fn managed_sorted(units: &[RosterUnit]) -> Vec<RosterUnit> {
     let mut ordered: Vec<RosterUnit> = units
@@ -314,7 +354,15 @@ pub(super) fn situation_room(
     // Auto-assign callsigns to managed sessions, as the deployed inventory
     // sync does; the assignment persists with the next layout save.
     Effect::new(move |_| {
-        if let Some(callsigns) = situation::assign_callsigns(&units.get()) {
+        let mut units_now = units.get();
+        // Saved callsigns survive reassignment; only missing ones get numbers.
+        let existing = situation.get_untracked().callsigns.clone();
+        for unit in &mut units_now {
+            if unit.callsign.is_none() {
+                unit.callsign = existing.get(&unit.key).cloned();
+            }
+        }
+        if let Some(callsigns) = situation::assign_callsigns(&units_now) {
             situation.update(|situation| situation.callsigns = callsigns);
             dirty.set(true);
         }
@@ -530,9 +578,6 @@ pub(super) fn situation_room(
             }
             // The deployed handler skips editable targets; the Overwatch grid
             // keeps its jump keys even while a field inside it has focus.
-            if editable && !overwatch_open.get_untracked() {
-                return false;
-            }
             // Command mode consumes every key while armed.
             if mode.get_untracked().armed() {
                 let modifier = matches!(
@@ -578,6 +623,9 @@ pub(super) fn situation_room(
                 quick_open.set(false);
                 return true;
             }
+            if editable && !overwatch_open.get_untracked() {
+                return false;
+            }
             // Command bindings: overrides win over defaults, per command.
             let overrides = situation.get_untracked().shortcuts;
             let mac = js_sys::eval(
@@ -603,33 +651,22 @@ pub(super) fn situation_room(
     // Register the JS hook so preview.js can forward keydown events here.
     Effect::new(move |_| {
         let hook = Closure::<dyn Fn(JsValue) -> bool>::new(move |value: JsValue| {
-            let field = |name: &str| {
-                Reflect::get(&value, &JsValue::from_str(name))
-                    .ok()
-                    .and_then(|item| item.as_string())
-                    .unwrap_or_default()
-            };
-            let flag = |name: &str| {
-                Reflect::get(&value, &JsValue::from_str(name))
-                    .ok()
-                    .map(|item| item.as_bool().unwrap_or(false))
-                    .unwrap_or(false)
-            };
+            // preview.js forwards a JSON string; parse it instead of reading
+            // properties off a string primitive.
+            let parsed: KeyEventJson =
+                serde_json::from_str(&value.as_string().unwrap_or_default()).unwrap_or_default();
             let event = KeyEvent {
-                code: field("code")
-                    .parse::<String>()
-                    .ok()
-                    .filter(|code| !code.is_empty()),
-                key: field("key"),
-                ctrl: flag("ctrl"),
-                alt: flag("alt"),
-                shift: flag("shift"),
-                meta: flag("meta"),
-                repeat: flag("repeat"),
-                composing: flag("composing"),
-                alt_graph: flag("altGraph"),
+                code: parsed.code.filter(|code| !code.is_empty()),
+                key: parsed.key,
+                ctrl: parsed.ctrl,
+                alt: parsed.alt,
+                shift: parsed.shift,
+                meta: parsed.meta,
+                repeat: parsed.repeat,
+                composing: parsed.composing,
+                alt_graph: parsed.alt_graph,
             };
-            handle_key(&event, flag("editable"))
+            handle_key(&event, parsed.editable)
         });
         let _ = Reflect::set(
             &js_sys::global(),
@@ -655,7 +692,7 @@ pub(super) fn situation_room(
                     let ordered = managed_sorted(&units.get_untracked());
                     let (visible, _, _) =
                         overwatch::page(&ordered, overwatch_page.get_untracked(), size);
-                    keys.extend(visible.iter().map(|unit| unit.key.clone()));
+                    keys.extend(visible.iter().map(|unit| inventory_key(&unit.key)));
                 } else {
                     // The non-focused pane shows a read-only preview.
                     let current = situation.get_untracked();
@@ -664,7 +701,7 @@ pub(super) fn situation_room(
                         Pane::Target => current.anchor_key.as_deref(),
                     };
                     if let Some(unit) = unit_for(&units.get_untracked(), other) {
-                        keys.push(unit.key.clone());
+                        keys.push(inventory_key(&unit.key));
                     }
                 }
                 keys.dedup();
@@ -1045,7 +1082,7 @@ pub(super) fn situation_room(
                                                 <div id="terminal" class="pane-terminal" aria-label="tmux terminal" node_ref=terminal></div>
                                             })}
                                             {(!focused).then(|| {
-                                                let row = previews_now.get(key).cloned();
+                                                let row = previews_now.get(inventory_key(key).as_str()).cloned();
                                                 let text = row.as_ref().and_then(|row| row.text.clone());
                                                 let error = row.as_ref().and_then(|row| row.error.clone());
                                                 let sampled = row.map(|row| row.sampled_at);
@@ -1091,6 +1128,8 @@ pub(super) fn situation_room(
                         let ordered = managed_sorted(&units.get());
                         let size = grid_size(overwatch_grid.get());
                         let (visible, page, pages) = overwatch::page(&ordered, overwatch_page.get(), size);
+                        let first_page = page == 0;
+                        let last_page = page + 1 >= pages;
                         let preview_map = previews.get();
                         let clock = now.get();
                         let focused_pane = situation.get().focused_pane;
@@ -1121,7 +1160,7 @@ pub(super) fn situation_room(
                                         let hint = overwatch::HINTS[index];
                                         let callsign = unit.callsign.clone().unwrap_or_else(|| "--".to_owned());
                                         let (code, label, tone, _) = situation::unit_state(unit, false);
-                                        let row = preview_map.get(&unit.key);
+                                        let row = preview_map.get(inventory_key(&unit.key).as_str());
                                         let text = row.and_then(|row| row.text.clone());
                                         let error = row.and_then(|row| row.error.clone());
                                         let sampled = row.map(|row| row.sampled_at);
@@ -1165,11 +1204,11 @@ pub(super) fn situation_room(
                                     }).collect::<Vec<_>>()}
                                 </div>
                                 <footer class="overwatch-footer">
-                                    <button type="button" disabled=page == 0
-                                        on:click=move |_| overwatch_page.update(|page| *page = overwatch::step_page(*page, pages, -1))>"◀ Previous page"</button>
+                                    <button type="button" disabled=first_page
+                                        on:click=move |_| step_page_signal(overwatch_page, pages, -1)>"◀ Previous page"</button>
                                     <span>{format!("Page {}/{}", page + 1, pages)}</span>
-                                    <button type="button" disabled=page + 1 >= pages
-                                        on:click=move |_| overwatch_page.update(|page| *page = overwatch::step_page(*page, pages, 1))>"Next page ▶"</button>
+                                    <button type="button" disabled=last_page
+                                        on:click=move |_| step_page_signal(overwatch_page, pages, 1)>"Next page ▶"</button>
                                     <span class="overwatch-hint">
                                         "Snapshots never take control or resize terminals · select a unit to inspect"
                                     </span>

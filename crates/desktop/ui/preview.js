@@ -28,7 +28,8 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     const initial = typeof window.__AGENTC2_INITIAL_SESSION === 'string'
       ? window.__AGENTC2_INITIAL_SESSION
       : '';
-    mount_situation_room(startTerminal,
+    try {
+      mount_situation_room(startTerminal,
       () => invoke('terminal_inventory').then(JSON.stringify),
       (keys) => invoke('terminal_previews', { keys }).then(JSON.stringify),
       (layout) => invoke('workspace_save_layout', { layout }),
@@ -36,6 +37,10 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
       () => invoke('overwatch_undock'),
       initial,
       snapshots);
+    } catch (error) {
+      if (startup) startup.textContent = 'MOUNT-ERR: ' + error;
+      return;
+    }
     startup.remove();
     // The same shared-snapshot poll keeps the room synced with edits from
     // another device while the room itself is not mid-save.
