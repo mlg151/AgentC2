@@ -44,7 +44,10 @@
 //! size) with what the store last loaded or wrote; an external change is
 //! rebased — the pending edit is re-applied on the fresh document — instead of
 //! silently clobbering the other writer, and an unreadable external state is
-//! refused rather than overwritten. All Rust writes (desktop IPC and the
+//! refused rather than overwritten. The identity check plus the replacement
+//! are guarded by an O_EXCL commit mutex the deployed Electron writer also
+//! takes (electron/config.cjs `update`), so neither writer can land between
+//! the other's check and its replacement. All Rust writes (desktop IPC and the
 //! companion gateway) route through one locked store instance per process, so
 //! within the app there is exactly one writer.
 
@@ -55,6 +58,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::Mutex,
+    time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
@@ -65,6 +69,17 @@ use crate::workspace_snapshot::{
 
 /// Lock file beside `workspace.json`; held exclusively for the store's life.
 const LOCK_FILE: &str = "workspace.json.lock";
+/// Cross-process commit mutex: an O_EXCL sidecar (`workspace.json.commit.lock`)
+/// that the deployed Electron writer also takes around its updates
+/// (electron/config.cjs `update`). The lifetime lock above only arbitrates
+/// Rust stores against each other; this one arbitrates Rust commits against
+/// Electron writes, so neither writer can land between the other's check and
+/// its replacement.
+const COMMIT_LOCK_SUFFIX: &str = ".commit.lock";
+/// A commit lock older than this belongs to a crashed writer and is stolen.
+const COMMIT_LOCK_STALE: Duration = Duration::from_secs(10);
+/// How long a commit waits for the other writer to finish before refusing.
+const COMMIT_LOCK_WAIT: Duration = Duration::from_secs(5);
 /// Previous-generation backup beside `workspace.json` (torn-write recovery).
 const BACKUP_FILE: &str = "workspace.json.bak";
 
@@ -145,9 +160,12 @@ impl WorkspaceStore {
     /// Open (or, on first launch, create) the deployed workspace file at
     /// `path`, holding the single-writer lock until the store is dropped.
     ///
-    /// A malformed main file with no valid backup fails here with every file
-    /// untouched; a malformed main file with a valid `workspace.json.bak`
-    /// recovers from the backup instead.
+    /// A corrupt main file (a torn write) with no valid backup fails here
+    /// with every file untouched; a corrupt main file with a valid
+    /// `workspace.json.bak` recovers from the backup instead. A main file
+    /// that parses but breaks the deployed rules is refused the way the
+    /// deployed loader refuses it — every file stays untouched, because
+    /// falling back to an older generation would discard the user's file.
     pub fn open(path: &Path) -> io::Result<Self> {
         let directory = path
             .parent()
@@ -159,8 +177,17 @@ impl WorkspaceStore {
         let file = path.to_path_buf();
         let backup = directory.join(BACKUP_FILE);
         let (mut document, recovered) = match read_workspace_with_limit(&file, MAX_WRITABLE_BYTES) {
-            Ok(bytes) => match parse_document(&bytes) {
-                Ok(document) => (document, false),
+            Ok(bytes) => match parse_json_lossy(&bytes) {
+                Ok(document) => match validate_document(&document) {
+                    Ok(()) => (document, false),
+                    // A file that parses but breaks the deployed rules is
+                    // refused the way the deployed loader refuses it: falling
+                    // back to an older generation would discard the user's
+                    // file, so every file stays untouched here.
+                    Err(error) => return Err(error),
+                },
+                // Corruption (a torn write): the last good generation is the
+                // safe recovery.
                 Err(_) => match load_backup(&backup)? {
                     Some(document) => (document, true),
                     None => {
@@ -191,6 +218,10 @@ impl WorkspaceStore {
                     }
                     None => {
                         let document = default_document()?;
+                        // Validate before writing: a default this store would
+                        // refuse on the next open (an empty environment host
+                        // target, say) must never reach disk in the first place.
+                        validate_document(&document)?;
                         let bytes = serialize(&document)?;
                         write_atomic(&directory, &file, &bytes)?;
                         (document, false)
@@ -469,6 +500,44 @@ impl WorkspaceStore {
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
+            // A layout write must not create eligibility for itself: an entry
+            // for a session the workspace does not know (unknown host, or a
+            // session that is neither already known nor in the live cached
+            // inventory) is dropped, exactly as the companion's pin would
+            // refuse it. Entries the workspace already knows still merge per
+            // the deployed saveWorkspace rule below.
+            let host_ids: HashSet<String> = document
+                .get("settings")
+                .and_then(|settings| settings.get("hosts"))
+                .and_then(Value::as_array)
+                .map(|hosts| {
+                    hosts
+                        .iter()
+                        .filter_map(|host| host.get("id").and_then(Value::as_str))
+                        .filter(|id| valid_id(id, 80))
+                        .map(|id| id.to_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cached: HashSet<String> = document
+                .get("cachedUnits")
+                .and_then(Value::as_object)
+                .map(|units| {
+                    units
+                        .values()
+                        .filter_map(Value::as_array)
+                        .flatten()
+                        .filter_map(|entry| {
+                            entry.get("key").and_then(Value::as_str).map(str::to_owned)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            metadata.retain(|key, _| {
+                existing.contains_key(key)
+                    || (host_ids.contains(key.split('/').next().unwrap_or_default())
+                        && cached.contains(key))
+            });
             // Metadata mutations have their own API; a stale layout snapshot
             // cannot overwrite them (deployed saveWorkspace rule).
             for (key, entry) in metadata.iter_mut() {
@@ -493,11 +562,40 @@ impl WorkspaceStore {
         })
     }
 
+    /// Publish the live inventory rows for one host the way the deployed app
+    /// does when its inventory sync runs (`config.cjs` `setCachedUnits`), so
+    /// a session the preview is watching is eligible for pin/project/notes
+    /// edits like any other live session. Identical rows are a no-op: the
+    /// file is only written when the inventory actually changed.
+    pub fn sync_cached_units(&self, host_id: &str, rows: Vec<Value>) -> io::Result<()> {
+        if !valid_id(host_id, 80) {
+            return Err(invalid_data("Invalid cached theater inventory"));
+        }
+        self.commit(|document| {
+            let mut units = document
+                .get("cachedUnits")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if units.get(host_id).and_then(Value::as_array) == Some(&rows) {
+                return Ok(());
+            }
+            units.insert(host_id.to_owned(), Value::Array(rows));
+            validate_cached_units(&Value::Object(units.clone()))?;
+            document["cachedUnits"] = Value::Object(units);
+            Ok(())
+        })
+    }
+
     fn commit(&self, mutate: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Result<()> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| io::Error::other("Workspace store lock poisoned"))?;
+        // Cross-process handoff: hold the O_EXCL commit mutex through the
+        // identity check and the replacement, so the deployed Electron
+        // writer cannot land between them.
+        let _commit_lock = self.acquire_commit_lock()?;
         // Conflict-safe boundary: detect an external writer before staging.
         self.sync_external(&mut state)?;
         // Stage the edit on a candidate document: a rejected mutation, a failed
@@ -546,26 +644,36 @@ impl WorkspaceStore {
         if current == recorded {
             return Ok(());
         }
-        match read_workspace_with_limit(&self.file, MAX_WRITABLE_BYTES)
-            .and_then(|bytes| parse_document(&bytes))
-        {
-            Ok(fresh) => {
-                state.document = fresh;
-                state.recovered = false;
-                state.identity = Some(current);
-                Ok(())
-            }
-            Err(_) => match load_backup(&self.directory.join(BACKUP_FILE))? {
-                Some(document) => {
-                    state.document = document;
-                    state.recovered = true;
-                    state.identity = Some(current);
-                    Ok(())
-                }
-                None => Err(invalid_data(
-                    "The workspace changed on disk and could not be read; refusing to overwrite it. Close the other application writing this file and retry.",
-                )),
+        match read_workspace_with_limit(&self.file, MAX_WRITABLE_BYTES) {
+            Ok(bytes) => match parse_json_lossy(&bytes) {
+                Ok(document) => match validate_document(&document) {
+                    Ok(()) => {
+                        state.document = document;
+                        state.recovered = false;
+                        state.identity = Some(current);
+                        Ok(())
+                    }
+                    // A file that parses but breaks the rules is not
+                    // corruption: refuse the save instead of rebasing onto it
+                    // or replacing it with an older generation.
+                    Err(error) => Err(error),
+                },
+                // Corruption: the backup generation is the safe rebase.
+                Err(_) => match load_backup(&self.directory.join(BACKUP_FILE))? {
+                    Some(document) => {
+                        state.document = document;
+                        state.recovered = true;
+                        state.identity = Some(current);
+                        Ok(())
+                    }
+                    None => Err(invalid_data(
+                        "The workspace changed on disk and could not be read; refusing to overwrite it. Close the other application writing this file and retry.",
+                    )),
+                },
             },
+            // An oversized external replacement is not corruption either:
+            // the save refuses rather than overwriting it from a backup.
+            Err(error) => Err(error),
         }
     }
 }
@@ -580,6 +688,56 @@ fn file_identity(path: &Path) -> Option<(u128, u64)> {
     Some((elapsed.as_nanos(), metadata.len()))
 }
 
+/// Releases the O_EXCL commit mutex when the guard drops.
+struct CommitLockGuard(PathBuf);
+
+impl Drop for CommitLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl WorkspaceStore {
+    /// Take the cross-process commit mutex: an O_EXCL sidecar file the
+    /// deployed Electron writer takes the same way. A lock older than
+    /// `COMMIT_LOCK_STALE` belongs to a crashed writer and is stolen; a live
+    /// one is waited out for `COMMIT_LOCK_WAIT` and then refused rather than
+    /// written over.
+    fn acquire_commit_lock(&self) -> io::Result<CommitLockGuard> {
+        let lock = self.file.with_file_name(format!(
+            "{}{COMMIT_LOCK_SUFFIX}",
+            self.file
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("workspace")
+        ));
+        let deadline = Instant::now() + COMMIT_LOCK_WAIT;
+        loop {
+            match OpenOptions::new().write(true).create_new(true).open(&lock) {
+                Ok(_) => return Ok(CommitLockGuard(lock)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&lock)
+                        .ok()
+                        .and_then(|metadata| metadata.modified().ok())
+                        .and_then(|modified| modified.elapsed().ok())
+                        .is_some_and(|age| age >= COMMIT_LOCK_STALE);
+                    if stale {
+                        let _ = std::fs::remove_file(&lock);
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::other(
+                            "Another process is writing this workspace; close the other application and retry.",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
 fn acquire_lock(directory: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
@@ -589,9 +747,28 @@ fn acquire_lock(directory: &Path) -> io::Result<File> {
         options.mode(0o600);
     }
     let file = options.open(directory.join(LOCK_FILE))?;
-    file.try_lock()
-        .map_err(|_| io::Error::other("Another process already owns this workspace file"))?;
-    Ok(file)
+    // A cleared holder (a crashed writer's flock released mid-call, or a
+    // momentary exhaustion of the system lock table) must not read as
+    // contention, so lock failures are retried briefly first; a holder that
+    // outlives the retry is the real single-writer boundary.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(error) => {
+                let error: std::io::Error = error.into();
+                let contention = error.kind() == std::io::ErrorKind::WouldBlock;
+                if Instant::now() >= deadline {
+                    return Err(if contention {
+                        io::Error::other("Another process already owns this workspace file")
+                    } else {
+                        error
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
 }
 
 fn serialize(document: &Value) -> io::Result<Vec<u8>> {
@@ -665,19 +842,118 @@ fn load_backup(backup: &Path) -> io::Result<Option<Value>> {
 }
 
 fn parse_document(bytes: &[u8]) -> Result<Value, io::Error> {
-    let document: Value =
-        serde_json::from_slice(bytes).map_err(|_| invalid_data("Invalid workspace JSON"))?;
+    let document = parse_json_lossy(bytes)?;
     validate_document(&document)?;
     Ok(document)
+}
+
+/// Parse the raw JSON of a deployed file. A JSON-level failure is corruption
+/// (a torn write); a rule violation is a validation failure, which callers
+/// must treat differently: a torn file recovers from the last good
+/// generation, but a file that parses and merely breaks the rules is refused
+/// rather than discarded in favour of older data.
+fn parse_json_lossy(bytes: &[u8]) -> Result<Value, io::Error> {
+    if let Ok(document) = serde_json::from_slice(bytes) {
+        return Ok(document);
+    }
+    // The deployed writer truncates by UTF-16 unit and can leave a lone
+    // surrogate inside a JSON string: JavaScript accepts those, serde_json
+    // rejects them. Replace only the unpaired escapes with U+FFFD — the
+    // closest character a Rust string can hold — so the rest of the file is
+    // read verbatim instead of being mistaken for corruption.
+    let repaired = repair_lone_surrogates(bytes);
+    serde_json::from_slice(&repaired).map_err(|_| invalid_data("Invalid workspace JSON"))
+}
+
+fn repair_lone_surrogates(bytes: &[u8]) -> Vec<u8> {
+    // A `\uXXXX` escape starting at `index`, or the code point it names.
+    let escape_at = |bytes: &[u8], index: usize| -> Option<u32> {
+        if !bytes[index..].starts_with(b"\\u") || index + 6 > bytes.len() {
+            return None;
+        }
+        std::str::from_utf8(&bytes[index + 2..index + 6])
+            .ok()
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+    };
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match escape_at(bytes, index) {
+            // A high surrogate escapes its pair only when a low surrogate
+            // escape follows; anything else is a lone surrogate.
+            Some(code) if (0xD800..0xDC00).contains(&code) => {
+                let paired = escape_at(bytes, index + 6)
+                    .is_some_and(|next| (0xDC00..0xE000).contains(&next));
+                if paired {
+                    out.push(bytes[index]);
+                    index += 1;
+                } else {
+                    out.extend_from_slice(b"\\ufffd");
+                    index += 6;
+                }
+            }
+            // A low surrogate never starts a pair here.
+            Some(code) if (0xDC00..0xE000).contains(&code) => {
+                out.extend_from_slice(b"\\ufffd");
+                index += 6;
+            }
+            _ => {
+                out.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Node's `path.posix.normalize` for repository paths: collapse repeated
+/// slashes, drop '.' segments, resolve '..' against the segments before it,
+/// and keep a single trailing slash — Node preserves it, and the deployed
+/// OpOrder rule compares against that exact shape.
+fn posix_normalize(repository: &str) -> String {
+    let absolute = repository.starts_with('/');
+    let trailing = repository.len() > 1 && repository.ends_with('/');
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in repository.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if segments.last().copied() == Some("..") {
+                    segments.push(segment);
+                } else {
+                    segments.pop();
+                }
+            }
+            other => segments.push(other),
+        }
+    }
+    let joined = segments.join("/");
+    let mut normalized = String::new();
+    if absolute {
+        normalized.push('/');
+    }
+    normalized.push_str(&joined);
+    if trailing && !joined.is_empty() {
+        normalized.push('/');
+    }
+    normalized
 }
 
 /// The deployed default shape for a first launch (`config.cjs` defaults()
 /// plus the default workspace), including the migration flag a fresh file
 /// always carries.
 fn default_document() -> io::Result<Value> {
-    let target = std::env::var("AGENTC2_HOST")
-        .or_else(|_| std::env::var("AGENT_HQ_HOST"))
-        .unwrap_or_else(|_| "your-ssh-host".into());
+    // An empty or blank override loses to the next source, exactly as the
+    // deployed `||` chain treats an empty string: setting AGENTC2_HOST=""
+    // must not create a default the store would refuse on the next open.
+    let host_env = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    };
+    let target = host_env("AGENTC2_HOST")
+        .or_else(|| host_env("AGENT_HQ_HOST"))
+        .unwrap_or_else(|| "your-ssh-host".into());
     let presets = PROVIDERS
         .iter()
         .map(|provider| {
@@ -1232,12 +1508,15 @@ fn validate_settings(settings: &Value) -> io::Result<()> {
             return Err(invalid_data("Host IDs must be unique"));
         }
         js_text(host.get("name").unwrap_or(&Value::Null), 100)?;
-        let kind = host.get("kind").and_then(Value::as_str);
-        if let Some(kind) = kind
-            && !matches!(kind, "ssh" | "local")
-        {
+        // `h.kind !== undefined && !['ssh', 'local'].includes(h.kind)`: kind
+        // may be absent, but null is not undefined — the deployed validator
+        // rejects it, and a stale cache can still carry one.
+        if host.get("kind").is_some_and(
+            |value| !matches!(value, Value::String(kind) if kind == "ssh" || kind == "local"),
+        ) {
             return Err(invalid_data("Invalid host connection type"));
         }
+        let kind = host.get("kind").and_then(Value::as_str);
         if kind == Some("local") {
             if local {
                 return Err(invalid_data("Configure only one local host"));
@@ -1463,21 +1742,17 @@ fn validate_op_orders(orders: &Value, host_ids: &HashSet<&str>) -> io::Result<()
             .and_then(Value::as_str)
             .filter(|repository| valid_text(repository, 4096) && repository.starts_with('/'))
             .ok_or_else(|| invalid_data("Invalid OpOrder scope"))?;
-        // The deployed rule is `normalize(repository) !==
-        // repository.replace(/\/$/, '')` plus the '/' and '/..' checks. For
-        // an already-normalized path that equality holds, so rejecting every
-        // shape normalize would change ('.', '..', '//', a bare '/') is the
-        // same test; one trailing slash is normalized away and allowed.
-        let trimmed = repository.strip_suffix('/').unwrap_or(repository);
-        let normalized = trimmed != "/"
-            && trimmed
-                .split('/')
-                .skip(1)
-                .all(|segment| !segment.is_empty() && segment != "." && segment != "..");
-        if !normalized {
+        // The deployed clause is exact: `path.posix.normalize(repository)` —
+        // which keeps a trailing slash — compared against the repository with
+        // one trailing slash stripped, plus a bare '/' and '/..' rejection. A
+        // trailing slash therefore never survives: normalize keeps it while
+        // the stripped form does not, so '/srv/app/' is refused.
+        let stripped = repository.strip_suffix('/').unwrap_or(repository);
+        let normalized = posix_normalize(repository);
+        if normalized == "/" || normalized != stripped || normalized.contains("/../") {
             return Err(invalid_data("Invalid OpOrder repository"));
         }
-        if !locations.insert(format!("{host_id}:{trimmed}")) {
+        if !locations.insert(format!("{host_id}:{normalized}")) {
             return Err(invalid_data("Only one OpOrder may own a host repository"));
         }
         // `text(order.instructions || '', 40000)`: absent or falsy is the
@@ -2043,10 +2318,27 @@ mod tests {
         (dir, store)
     }
 
-    /// Give a session a metadata entry through the layout API, so the
-    /// eligibility rules (which mirror the deployed service) accept later
-    /// edits to it.
+    /// Give a session a metadata entry the way a live inventory would: first
+    /// publish the cached unit row (the deployed app's inventory sync does
+    /// exactly this, and a layout write must not create eligibility for an
+    /// unknown session), then the layout write carries the entry.
     fn seed_session(store: &WorkspaceStore, key: &str) {
+        let (host, name) = key.split_once('/').unwrap();
+        let name = name.strip_prefix("tmux:").unwrap_or(name);
+        store
+            .sync_cached_units(
+                host,
+                vec![json!({
+                    "key": key,
+                    "id": name,
+                    "provider": "terminal",
+                    "kind": "external-tmux",
+                    "title": "seed",
+                    "cwd": "",
+                    "state": "idle",
+                })],
+            )
+            .unwrap();
         let mut layout = store.document().unwrap()["workspace"].clone();
         layout["metadata"][key] = json!({"pinned": false, "project": "", "notes": ""});
         store.save_workspace(&layout).unwrap();
@@ -2263,6 +2555,160 @@ mod tests {
             "Deployed workspace exceeds the supported size limit"
         );
         assert_eq!(read_workspace_with_limit(&path, 20).unwrap(), b"0123456789");
+    }
+
+    #[test]
+    fn the_deployed_rule_rejects_null_kind_and_trailing_slash_repositories() {
+        let (dir, store) = test_store();
+        let _ = dir;
+        // `kind: null` is not undefined: the deployed validator rejects it
+        // (a stale cache can carry one).
+        let mut settings = store.document().unwrap()["settings"].clone();
+        settings["hosts"][0]["kind"] = json!(Value::Null);
+        assert!(store.save_settings(&settings).is_err());
+        settings["hosts"][0]["kind"] = json!("bogus");
+        assert!(store.save_settings(&settings).is_err());
+        // The deployed repository clause: normalize (which keeps a trailing
+        // slash) must equal the repository with one trailing slash stripped.
+        let order = |repository: &str| {
+            json!({
+                "version": 1,
+                "id": "0123456789abcdef0123456789abcdef",
+                "hostId": store.document().unwrap()["settings"]["hosts"][0]["id"],
+                "repository": repository,
+                "enabled": true,
+                "instructions": "",
+                "overrides": {},
+                "mcp": [],
+            })
+        };
+        let mut base = store.document().unwrap()["settings"].clone();
+        base["opOrders"] = json!([order("/srv/app/")]);
+        assert!(store.save_settings(&base).is_err());
+        base["opOrders"] = json!([order("/srv//app")]);
+        assert!(store.save_settings(&base).is_err());
+        base["opOrders"] = json!([order("/")]);
+        assert!(store.save_settings(&base).is_err());
+        base["opOrders"] = json!([order("/srv/app")]);
+        store.save_settings(&base).unwrap();
+    }
+
+    #[test]
+    fn a_lone_surrogate_is_repaired_rather_than_treating_the_file_as_corruption() {
+        // The deployed writer truncates by UTF-16 unit and can leave a lone
+        // surrogate escape in a JSON string: JavaScript accepts it, strict
+        // serde_json rejects it. The store must read the file, not fall back.
+        let document = parse_json_lossy(br#"{"title":"x\ud800y","n":1}"#).unwrap();
+        assert_eq!(document["title"], "x\u{FFFD}y");
+        // A proper surrogate pair still decodes.
+        let paired = parse_json_lossy(br#"{"title":"\ud83e\udd80"}"#).unwrap();
+        assert_eq!(paired["title"], "🦀");
+        // Genuine corruption still fails.
+        assert!(parse_json_lossy(br#"{"title":}"#).is_err());
+    }
+
+    #[test]
+    fn a_file_with_a_lone_surrogate_opens_instead_of_falling_back() {
+        let (dir, store) = test_store();
+        let path = dir.path().join("workspace.json");
+        // Splice a lone surrogate escape into the first-launch file the way
+        // the deployed writer's UTF-16 truncation would leave it.
+        let text = String::from_utf8(std::fs::read(&path).unwrap()).unwrap();
+        let replaced = text.replacen("\"command\": \"codex\"", "\"command\": \"cod\\ud800\"", 1);
+        assert_ne!(text, replaced);
+        std::fs::write(&path, replaced).unwrap();
+        drop(store);
+        let reopened = WorkspaceStore::open(&path).unwrap();
+        let document = reopened.document().unwrap();
+        let command = document["settings"]["presets"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(command.starts_with("cod"));
+        assert!(command.contains('\u{FFFD}'));
+        // No backup was consulted or written: the file is the user's.
+        assert!(!dir.path().join("workspace.json.bak").exists());
+    }
+
+    #[test]
+    fn an_unsupported_version_is_refused_and_never_recovered_from_a_backup() {
+        let (dir, store) = test_store();
+        let path = dir.path().join("workspace.json");
+        let backup = dir.path().join("workspace.json.bak");
+        // A valid older generation sits in the backup; the main file then
+        // carries a Situation Room version this build does not support.
+        std::fs::copy(&path, &backup).unwrap();
+        let text = String::from_utf8(std::fs::read(&path).unwrap()).unwrap();
+        let mut document: Value = serde_json::from_str(&text).unwrap();
+        document["workspace"]["situation"]["version"] = json!(2);
+        let injected = serde_json::to_string(&document).unwrap();
+        assert_ne!(text, injected);
+        std::fs::write(&path, injected.clone()).unwrap();
+        drop(store);
+        let error = WorkspaceStore::open(&path).err().unwrap();
+        assert_eq!(error.to_string(), "Unsupported Situation Room workspace");
+        // The incompatible file is untouched, not replaced by the backup.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), injected);
+    }
+
+    #[test]
+    fn a_save_refuses_an_external_file_that_parses_but_breaks_the_rules() {
+        let (dir, store) = test_store();
+        let path = dir.path().join("workspace.json");
+        let key = "default/tmux:unit-000000000000";
+        seed_session(&store, key);
+        let backup = dir.path().join("workspace.json.bak");
+        std::fs::copy(&path, &backup).unwrap();
+        // An external writer leaves a file that parses but violates the
+        // deployed rules: the save must refuse, not rebase onto it and not
+        // overwrite it from the backup.
+        let text = String::from_utf8(std::fs::read(&path).unwrap()).unwrap();
+        let mut document: Value = serde_json::from_str(&text).unwrap();
+        document["workspace"]["situation"]["version"] = json!(2);
+        let injected = serde_json::to_string(&document).unwrap();
+        std::fs::write(&path, injected.clone()).unwrap();
+        let error = store
+            .set_session_metadata(key, MetadataField::Project, json!("kept"))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Unsupported Situation Room workspace");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), injected);
+    }
+
+    #[test]
+    fn a_layout_write_cannot_create_eligibility_for_an_unknown_session() {
+        let (dir, store) = test_store();
+        let _ = dir;
+        let unknown = "default/tmux:never-seen-00000000";
+        let bogus_host = "nowhere/tmux:some-session";
+        // A layout write carrying entries for sessions the workspace does
+        // not know drops them: the entry must not become proof of existence.
+        let mut layout = store.document().unwrap()["workspace"].clone();
+        layout["metadata"][unknown] = json!({"pinned": true, "project": "invented"});
+        layout["metadata"][bogus_host] = json!({"pinned": true, "project": "invented host"});
+        store.save_workspace(&layout).unwrap();
+        let document = store.document().unwrap();
+        let metadata = document["workspace"]["metadata"].as_object().unwrap();
+        assert!(!metadata.contains_key(unknown));
+        assert!(!metadata.contains_key(bogus_host));
+        // A cached session is still eligible, and the pin handler accepts it.
+        seed_session(&store, "default/tmux:unit-000000000000");
+        store
+            .set_session_metadata(
+                "default/tmux:unit-000000000000",
+                MetadataField::Project,
+                json!("real"),
+            )
+            .unwrap();
+        // A deleted session stays dropped through both paths.
+        let mut layout = store.document().unwrap()["workspace"].clone();
+        layout["metadata"][unknown] = json!({"pinned": true, "project": "invented"});
+        store.save_workspace(&layout).unwrap();
+        let metadata = store.document().unwrap();
+        assert!(
+            !metadata["workspace"]["metadata"]
+                .as_object()
+                .unwrap()
+                .contains_key(unknown)
+        );
     }
 
     #[test]

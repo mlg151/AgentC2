@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use js_sys::{Function, Promise};
 use leptos::prelude::*;
 use serde::Deserialize;
+use serde_json::{Value, json};
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
@@ -163,6 +164,17 @@ pub(super) struct Workspace {
     split_key: Option<String>,
     hosts: Vec<Host>,
     metadata: BTreeMap<String, Metadata>,
+    /// The deployed settings section verbatim: the settings editor edits
+    /// this and saves it back through the store.
+    #[serde(default)]
+    settings: Option<serde_json::Value>,
+    /// The situation room verbatim, so a layout save cannot lose it.
+    #[serde(default)]
+    situation: Option<serde_json::Value>,
+    /// The metadata map verbatim (notes included), so a layout save cannot
+    /// drop what the typed roster view does not carry.
+    #[serde(default)]
+    metadata_raw: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -193,6 +205,16 @@ enum Export {
     Failed,
 }
 
+/// Status of the settings and layout saves: same shape as `Export`, kept
+/// separate so a metadata save and a settings save never block each other.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SectionStatus {
+    Ready,
+    Saving,
+    Saved,
+    Failed,
+}
+
 enum MetadataEdit {
     Pinned(bool),
     Project(String),
@@ -203,8 +225,185 @@ pub(super) fn workspace_panel(
     workspace: RwSignal<Workspace>,
     export_metadata: Function,
     reload_workspace: Function,
+    save_settings_fn: Function,
+    save_layout_fn: Function,
 ) -> impl IntoView {
     let export = RwSignal::new(Export::Ready);
+    // Writable settings + layout editing: the draft settings round-trip
+    // through the store verbatim, and the layout save carries the verbatim
+    // metadata and situation so neither is lost.
+    let settings_draft: RwSignal<Option<Value>> =
+        RwSignal::new(workspace.with_untracked(|workspace| workspace.settings.clone()));
+    let layout_selected: RwSignal<Option<String>> =
+        RwSignal::new(workspace.with_untracked(|workspace| workspace.selected_key.clone()));
+    let settings_status = RwSignal::new(SectionStatus::Ready);
+    let layout_status = RwSignal::new(SectionStatus::Ready);
+    let section_busy = move || {
+        matches!(
+            settings_status.get(),
+            SectionStatus::Saving | SectionStatus::Saved
+        ) || matches!(
+            layout_status.get(),
+            SectionStatus::Saving | SectionStatus::Saved
+        )
+    };
+    // One save flow for both section commands: invoke, reload the live
+    // snapshot, re-arm. A rejected save leaves the file untouched and says so.
+    let save_section = |status: RwSignal<SectionStatus>,
+                        command: Function,
+                        payload: Value,
+                        reload: Function,
+                        workspace: RwSignal<Workspace>| {
+        status.set(SectionStatus::Saving);
+        let reply = serde_json::to_string(&payload)
+            .ok()
+            .and_then(|text| js_sys::JSON::parse(&text).ok())
+            .map(|value| command.call1(&JsValue::UNDEFINED, &value));
+        let Some(Ok(reply)) = reply else {
+            status.set(SectionStatus::Failed);
+            return;
+        };
+        spawn_local(async move {
+            if JsFuture::from(Promise::resolve(&reply)).await.is_err() {
+                status.set(SectionStatus::Failed);
+                return;
+            }
+            status.set(SectionStatus::Saved);
+            if let Ok(reply) = reload.call0(&JsValue::UNDEFINED)
+                && let Ok(value) = JsFuture::from(Promise::resolve(&reply)).await
+                && let Some(text) = value.as_string()
+                && let Ok(fresh) = serde_json::from_str::<Workspace>(&text)
+            {
+                workspace.set(fresh);
+            }
+            status.set(SectionStatus::Ready);
+        });
+    };
+    // Two save callbacks each need their own handle on the reload function;
+    // js_sys::Function is Clone but not Copy, so clone before the captures.
+    let reload_for_settings = reload_workspace.clone();
+    let reload_for_layout = reload_workspace.clone();
+    let save_settings = Callback::new(move |()| {
+        let Some(draft) = settings_draft.get_untracked() else {
+            return;
+        };
+        save_section(
+            settings_status,
+            save_settings_fn.clone(),
+            draft,
+            reload_for_settings.clone(),
+            workspace,
+        );
+    });
+    let save_layout = Callback::new(move |()| {
+        let payload = workspace.with_untracked(|workspace| {
+            let mut layout = serde_json::Map::new();
+            layout.insert("tabs".into(), json!(workspace.tabs));
+            layout.insert(
+                "selectedKey".into(),
+                layout_selected
+                    .get_untracked()
+                    .map(|selected| json!(selected))
+                    .unwrap_or(Value::Null),
+            );
+            layout.insert(
+                "splitKey".into(),
+                workspace
+                    .split_key
+                    .clone()
+                    .map(|selected| json!(selected))
+                    .unwrap_or(Value::Null),
+            );
+            layout.insert(
+                "metadata".into(),
+                workspace.metadata_raw.clone().unwrap_or_else(|| json!({})),
+            );
+            if let Some(situation) = workspace.situation.clone() {
+                layout.insert("situation".into(), situation);
+            }
+            Value::Object(layout)
+        });
+        save_section(
+            layout_status,
+            save_layout_fn.clone(),
+            payload,
+            reload_for_layout.clone(),
+            workspace,
+        );
+    });
+    // Draft mutations for the settings editor: every input writes straight
+    // into the draft, so "Save settings" sends exactly what is on screen.
+    let edit_setting = move |array_key: &str, index: usize, field: &str, new_value: Value| {
+        settings_draft.update(|draft| {
+            if let Some(value) = draft
+                .as_mut()
+                .and_then(|draft| draft.get_mut(array_key))
+                .and_then(Value::as_array_mut)
+                .and_then(|items| items.get_mut(index))
+                .and_then(|item| item.get_mut(field))
+            {
+                *value = new_value;
+            }
+        });
+    };
+    let add_host = move |_| {
+        settings_draft.update(|draft| {
+            if let Some(hosts) = draft
+                .as_mut()
+                .and_then(|draft| draft.get_mut("hosts"))
+                .and_then(Value::as_array_mut)
+                && hosts.len() < 30
+            {
+                hosts.push(json!({
+                    "id": format!("host-{}", hosts.len() + 1),
+                    "name": "New host",
+                    "target": "",
+                    "port": 22,
+                    "enabled": true,
+                    "kind": "ssh",
+                }));
+            }
+        });
+    };
+    let remove_setting = move |array_key: &str, index: usize| {
+        settings_draft.update(|draft| {
+            if let Some(items) = draft
+                .as_mut()
+                .and_then(|draft| draft.get_mut(array_key))
+                .and_then(Value::as_array_mut)
+                && index < items.len()
+            {
+                items.remove(index);
+            }
+        });
+    };
+    let add_preset = move |_| {
+        settings_draft.update(|draft| {
+            if let Some(presets) = draft
+                .as_mut()
+                .and_then(|draft| draft.get_mut("presets"))
+                .and_then(Value::as_array_mut)
+                && presets.len() < 100
+            {
+                presets.push(json!({
+                    "id": format!("preset-{}", presets.len() + 1),
+                    "name": "New preset",
+                    "provider": "codex",
+                    "command": "codex",
+                }));
+            }
+        });
+    };
+    let set_notifications = move |event: leptos::ev::Event| {
+        let enabled = event_target_checked(&event);
+        settings_draft.update(|draft| {
+            if let Some(draft) = draft.as_mut()
+                && let Some(object) = draft.as_object_mut()
+            {
+                object.insert("notifications".into(), json!(enabled));
+            }
+        });
+    };
     let can_export = workspace.with_untracked(|workspace| workspace.can_export_metadata);
     let writable = workspace.with_untracked(|workspace| workspace.writable);
     let busy = move || matches!(export.get(), Export::Saving | Export::Saved);
@@ -265,14 +464,24 @@ pub(super) fn workspace_panel(
                 .tabs
                 .iter()
                 .map(|key| {
-                    let current = workspace.selected_key.as_ref() == Some(key);
+                    let current = layout_selected.with(|selected| selected.as_ref() == Some(key));
                     let split = workspace.split_key.as_ref() == Some(key);
                     let title = titles
                         .get(key.as_str())
                         .copied()
                         .unwrap_or(key.as_str())
                         .to_owned();
-                    view! { <li aria-current=current.then_some("true")>{title}<small>{if current { " (selected)" } else if split { " (split)" } else { "" }}</small></li> }
+                    let selection = key.clone();
+                    let tab_label = format!("Select the tab {title}");
+                    view! {
+                        <li aria-current=current.then_some("true")>
+                            <button type="button" disabled=section_busy
+                                aria-label=tab_label
+                                on:click=move |_| layout_selected.set(Some(selection.clone()))>
+                                {title}<small>{if current { " (selected)" } else if split { " (split)" } else { "" }}</small>
+                            </button>
+                        </li>
+                    }
                 })
                 .collect_view()
         })
@@ -360,11 +569,121 @@ pub(super) fn workspace_panel(
             })
         })
     };
+    let notifications_on = move || {
+        settings_draft
+            .with(|draft| {
+                draft
+                    .as_ref()
+                    .and_then(|draft| draft.get("notifications"))
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(false)
+    };
+    let host_rows = move || {
+        let settings = settings_draft.get()?;
+        let hosts = settings.get("hosts").and_then(Value::as_array)?;
+        Some(hosts
+            .iter()
+            .enumerate()
+            .map(|(index, host)| {
+                let name = host
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let target = host
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let port = host
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(22)
+                    .to_string();
+                let enabled = host
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let name_input = format!("host-{index}-name");
+                let target_input = format!("host-{index}-target");
+                let port_input = format!("host-{index}-port");
+                let name_for = name_input.clone();
+                let target_for = target_input.clone();
+                let port_for = port_input.clone();
+                view! {
+                    <li>
+                        <label for=name_for>"Name "
+                            <input id=name_input type="text" maxlength="100" prop:value=name
+                                on:input=move |event| {
+                                    edit_setting("hosts", index, "name", json!(event_target_value(&event)));
+                                } /></label>
+                        <label for=target_for>"Target "
+                            <input id=target_input type="text" maxlength="500" prop:value=target
+                                on:input=move |event| {
+                                    edit_setting("hosts", index, "target", json!(event_target_value(&event)));
+                                } /></label>
+                        <label for=port_for>"Port "
+                            <input id=port_input type="number" min="1" max="65535" prop:value=port
+                                on:input=move |event| {
+                                    if let Ok(port) = event_target_value(&event).parse::<u64>() {
+                                        edit_setting("hosts", index, "port", json!(port));
+                                    }
+                                } /></label>
+                        <label><input type="checkbox" prop:checked=enabled
+                            on:change=move |event| {
+                                edit_setting("hosts", index, "enabled", json!(event_target_checked(&event)));
+                            } />"Enabled"</label>
+                        <button type="button" on:click=move |_| remove_setting("hosts", index)>"Remove host"</button>
+                    </li>
+                }
+            })
+            .collect_view())
+    };
+    let preset_rows = move || {
+        let settings = settings_draft.get()?;
+        let presets = settings.get("presets").and_then(Value::as_array)?;
+        Some(presets
+            .iter()
+            .enumerate()
+            .map(|(index, preset)| {
+                let name = preset
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let command = preset
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let name_input = format!("preset-{index}-name");
+                let command_input = format!("preset-{index}-command");
+                let name_for = name_input.clone();
+                let command_for = command_input.clone();
+                view! {
+                    <li>
+                        <label for=name_for>"Name "
+                            <input id=name_input type="text" maxlength="100" prop:value=name
+                                on:input=move |event| {
+                                    edit_setting("presets", index, "name", json!(event_target_value(&event)));
+                                } /></label>
+                        <label for=command_for>"Command "
+                            <input id=command_input type="text" maxlength="200" prop:value=command
+                                on:input=move |event| {
+                                    edit_setting("presets", index, "command", json!(event_target_value(&event)));
+                                } /></label>
+                        <button type="button" on:click=move |_| remove_setting("presets", index)>"Remove preset"</button>
+                    </li>
+                }
+            })
+            .collect_view())
+    };
     view! {
         <section aria-labelledby="workspace-heading">
             <h2 id="workspace-heading">"Offline workspace"</h2>
             <p>{if writable {
-                "Writable workspace. Cached sessions are offline history; pin, project, and notes edits save to the workspace file."
+                "Writable workspace. Cached sessions are offline history; pin, project, and notes edits save to the workspace file, and the settings and layout editors save through the same store."
             } else {
                 "Read-only snapshot. Cached sessions are offline."
             }}</p>
@@ -387,12 +706,50 @@ pub(super) fn workspace_panel(
             })}
             <h3>"Saved tabs"</h3>
             <ol>{tabs}</ol>
+            {writable.then(|| view! {
+                <button type="button" disabled=section_busy
+                    aria-label="Save the workspace layout"
+                    on:click=move |_| save_layout.run(())>"Save layout"</button>
+                <p role="status">{move || match layout_status.get() {
+                    SectionStatus::Ready => "Select a tab, then save to commit the layout to the workspace file.",
+                    SectionStatus::Saving => "Saving the workspace layout…",
+                    SectionStatus::Saved => "Workspace layout saved.",
+                    SectionStatus::Failed => "Could not save the layout. The workspace is unchanged.",
+                }}</p>
+            })}
             <h3>"Cached roster"</h3>
             <input class="inventory-filter" type="search" aria-label="Search cached sessions"
                 placeholder="Search cached sessions…" maxlength="120"
                 on:input=move |event| query.set(event_target_value(&event).trim().to_lowercase()) />
             <label><input type="checkbox" on:change=move |event| pinned_only.set(event_target_checked(&event)) />"Pinned only"</label>
             {hosts}
+            {writable.then(|| view! {
+                <form aria-labelledby="settings-heading"
+                    on:submit=move |event| {
+                        event.prevent_default();
+                        save_settings.run(());
+                    }>
+                    <h3 id="settings-heading">"Workspace settings"</h3>
+                    <p>"Hosts, notifications, and presets edit the deployed settings section; saving commits it to the workspace file."</p>
+                    <h4>"Hosts"</h4>
+                    <ol>{host_rows}</ol>
+                    <button type="button" disabled=section_busy
+                        on:click=add_host>"Add host"</button>
+                    <label><input type="checkbox" prop:checked=notifications_on on:change=set_notifications />"Notifications"</label>
+                    <h4>"Presets"</h4>
+                    <ol>{preset_rows}</ol>
+                    <button type="button" disabled=section_busy
+                        on:click=add_preset>"Add preset"</button>
+                    <button type="submit" disabled=section_busy
+                        aria-label="Save the workspace settings">"Save settings"</button>
+                    <p role="status">{move || match settings_status.get() {
+                        SectionStatus::Ready => "Settings changes save to the workspace file.",
+                        SectionStatus::Saving => "Saving the workspace settings…",
+                        SectionStatus::Saved => "Workspace settings saved.",
+                        SectionStatus::Failed => "Could not save the settings. The workspace is unchanged.",
+                    }}</p>
+                </form>
+            })}
         </section>
     }
 }

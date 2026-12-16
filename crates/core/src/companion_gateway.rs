@@ -34,7 +34,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::{
     net::TcpListener,
-    sync::{Semaphore, watch},
+    sync::{Semaphore, broadcast, watch},
     time::{Instant, interval_at, timeout},
 };
 use uuid::Uuid;
@@ -81,6 +81,10 @@ struct Gateway {
     /// metadata and its pins go through the same locked writer the desktop
     /// uses. None keeps the read-only startup-copy behavior.
     workspace: Option<Arc<WorkspaceStore>>,
+    /// Fan-out for events every connected device must see (a pin, then the
+    /// refreshed shared state), the way the deployed gateway broadcasts
+    /// `session:pinned` and `state:updated` to all sockets.
+    events: broadcast::Sender<(String, Value)>,
     connections: Arc<Semaphore>,
     stopped: watch::Receiver<()>,
     terminal: Option<ObservedTerminal>,
@@ -105,6 +109,34 @@ fn live_bootstrap(bootstrap: &Bootstrap, workspace: Option<&Arc<WorkspaceStore>>
         metadata,
         attention: bootstrap.attention.clone(),
     }
+}
+
+/// The phone's inventory view, with the live rows published to the shared
+/// store the way the deployed inventory sync does (`config.cjs`
+/// `setCachedUnits`): a session the preview is watching becomes eligible for
+/// pin/project/notes edits like any other live session, under the real
+/// workspace identity. Without a store the inventory is served unchanged.
+fn observed_inventory(
+    terminal: Option<&ObservedTerminal>,
+    bootstrap: &Bootstrap,
+    acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
+    workspace: Option<&Arc<WorkspaceStore>>,
+) -> Value {
+    let inventory = observer::inventory(
+        terminal,
+        &bootstrap.attention,
+        acknowledged_ids(acknowledged),
+    );
+    if let (Some(terminal), Some(workspace)) = (terminal, workspace)
+        && let Some(rows) = inventory.get("sessions").and_then(Value::as_array)
+    {
+        let host_id = terminal
+            .workspace_host_id
+            .as_deref()
+            .unwrap_or(terminal.host_id.as_str());
+        let _ = workspace.sync_cached_units(host_id, rows.clone());
+    }
+    inventory
 }
 
 /// Serves the pairing snapshot until stopped. Logout lasts for this listener's
@@ -151,6 +183,7 @@ pub async fn serve(
     }
     // Dropping the serve future also wakes established WebSocket connections.
     let (_lifetime, stopped) = watch::channel(());
+    let (events_tx, _events_keepalive) = broadcast::channel::<(String, Value)>(64);
     let revoked = access
         .device_ids()
         .map(|id| {
@@ -175,6 +208,7 @@ pub async fn serve(
             acknowledged: std::sync::Mutex::new(std::collections::HashSet::new()),
             bootstrap,
             workspace,
+            events: events_tx,
             connections: Arc::new(Semaphore::new(CONNECTION_LIMIT)),
             stopped,
             terminal,
@@ -346,6 +380,7 @@ async fn upgrade(
                 gateway.stopped.clone(),
                 gateway.terminal.as_ref(),
                 &gateway.acknowledged,
+                gateway.events.clone(),
             )
             .await;
         })
@@ -361,7 +396,9 @@ async fn connection(
     mut stopped: watch::Receiver<()>,
     terminal: Option<&ObservedTerminal>,
     acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
+    events_tx: broadcast::Sender<(String, Value)>,
 ) {
+    let mut events = events_tx.subscribe();
     if stopped.has_changed().is_err() {
         return;
     }
@@ -418,6 +455,27 @@ async fn connection(
                 close_disabled(&mut socket).await;
                 break;
             }
+            push = events.recv() => {
+                match push {
+                    Ok((event, value)) => {
+                        if expired(&mut socket, expires_at).await
+                            || !send_json(
+                                &mut socket,
+                                Message::Event {
+                                    event: event.as_str(),
+                                    value,
+                                },
+                            )
+                            .await
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                }
+                continue;
+            }
             _ = &mut deadline => {
                 close_expired(&mut socket).await;
                 break;
@@ -473,11 +531,7 @@ async fn connection(
                     &mut socket,
                     Message::Event {
                         event: "inventory:updated",
-                        value: observer::inventory(
-                            terminal,
-                            &bootstrap.attention,
-                            acknowledged_ids(acknowledged),
-                        ),
+                        value: observed_inventory(terminal, bootstrap, acknowledged, workspace),
                     },
                 ).await { break; }
                 continue;
@@ -554,17 +608,18 @@ async fn connection(
                 .await
             }
             Ok(request) if request.method == "session:pin" => {
-                handle_session_pin(&mut socket, &request, workspace).await
+                handle_session_pin(&mut socket, &request, workspace, bootstrap, &events_tx).await
             }
             Ok(request) if request.method == "inventory" => {
                 send_json(
                     &mut socket,
                     Message::Reply {
                         id: &request.id,
-                        result: Some(observer::inventory(
+                        result: Some(observed_inventory(
                             terminal,
-                            &bootstrap.attention,
-                            acknowledged_ids(acknowledged),
+                            bootstrap,
+                            acknowledged,
+                            workspace,
                         )),
                     },
                 )
@@ -769,6 +824,8 @@ async fn handle_session_pin(
     socket: &mut WebSocket,
     request: &Request,
     workspace: Option<&Arc<WorkspaceStore>>,
+    bootstrap: &Bootstrap,
+    events: &broadcast::Sender<(String, Value)>,
 ) -> bool {
     let (Some(key), Some(pinned)) = (
         request.args.first().and_then(Value::as_str),
@@ -786,6 +843,23 @@ async fn handle_session_pin(
     };
     match workspace.set_session_metadata(key, MetadataField::Pinned, json!(pinned)) {
         Ok(()) => {
+            // The deployed service emits `session:pinned` and then
+            // `state:updated` after a successful pin; every connected device
+            // learns of the pin without polling, and the PWA refreshes its
+            // shared state on the latter.
+            let _ = events.send((
+                "session:pinned".to_owned(),
+                json!({"key": key, "pinned": pinned}),
+            ));
+            let state = live_bootstrap(bootstrap, Some(workspace));
+            let _ = events.send((
+                "state:updated".to_owned(),
+                json!({
+                    "settings": state.settings,
+                    "metadata": state.metadata,
+                    "attention": state.attention,
+                }),
+            ));
             send_json(
                 socket,
                 Message::Reply {

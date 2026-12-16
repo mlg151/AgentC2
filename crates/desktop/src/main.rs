@@ -489,6 +489,24 @@ fn start_companion(
         log.validate_device(&access)?;
     }
     let mut source = preview.observe()?;
+    // The real workspace identity: when the writable store is shared, the
+    // companion advertises the preview's sessions under the store's first
+    // configured host, so a pin on an advertised row passes the deployed
+    // eligibility rule (the host must exist in settings.hosts). Without a
+    // store, the preview host id stands in.
+    let workspace_host_id = workspace
+        .as_ref()
+        .and_then(|store| store.document().ok())
+        .and_then(|document| {
+            document
+                .get("settings")?
+                .get("hosts")?
+                .get(0)?
+                .get("id")?
+                .as_str()
+                .map(str::to_owned)
+        });
+    source.workspace_host_id = workspace_host_id.clone();
     // The phone stops a session through the desktop's own ownership checks.
     let (stop, mut stops) = tokio::sync::mpsc::unbounded_channel();
     let (renames, mut rename_queue): (agentc2_core::companion_gateway::RenameSession, _) =
@@ -538,7 +556,9 @@ fn start_companion(
     let bootstrap = Bootstrap {
         settings: json!({
             "hosts": [{
-                "id": source.host_id,
+                "id": workspace_host_id
+                    .clone()
+                    .unwrap_or_else(|| source.host_id.clone()),
                 "kind": "local",
                 "name": "Preview terminal",
                 "target": "",
@@ -1375,8 +1395,10 @@ mod tests {
         );
         // Settings and layout saves are the production write paths: they go
         // through the same validated, atomic store the phone pins use.
+        let original: serde_json::Value = serde_json::from_slice(workspace_bytes).unwrap();
         let mut settings = store.document().unwrap()["settings"].clone();
         settings["notifications"] = json!(true);
+        settings["hosts"][0]["name"] = json!("Renamed by the UI");
         test::get_ipc_response(
             &main,
             request(
@@ -1388,6 +1410,18 @@ mod tests {
         let file: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&workspace_file).unwrap()).unwrap();
         assert_eq!(file["settings"]["notifications"], json!(true));
+        assert_eq!(
+            file["settings"]["hosts"][0]["name"],
+            json!("Renamed by the UI")
+        );
+        // The editor's save preserves everything it did not touch: the whole
+        // settings section minus the two edits, and every section outside it.
+        let mut expected_settings = original["settings"].clone();
+        expected_settings["notifications"] = json!(true);
+        expected_settings["hosts"][0]["name"] = json!("Renamed by the UI");
+        assert_eq!(file["settings"], expected_settings);
+        assert_eq!(file["cachedUnits"], original["cachedUnits"]);
+        assert_eq!(file["deletedSessions"], original["deletedSessions"]);
         // Invalid settings are refused before anything reaches disk.
         let mut invalid = settings.clone();
         invalid["hosts"][0]["id"] = json!("not a valid id!");
@@ -1406,14 +1440,21 @@ mod tests {
         assert_eq!(file["settings"]["notifications"], json!(true));
         // A layout save commits tabs and metadata through the same store.
         // Metadata mutations have their own API (the deployed rule): a stale
-        // layout snapshot cannot overwrite an existing entry, but it can add
-        // a new one — with `pinned` taken from the existing entry, not the
-        // input.
+        // layout snapshot cannot overwrite an existing entry, and a layout
+        // write must not create eligibility for a session the workspace does
+        // not know — an invented entry is dropped, while a cached session
+        // (in the live inventory) still lands, with `pinned` taken from the
+        // existing entry, not the input.
         let mut layout = store.document().unwrap()["workspace"].clone();
+        // The UI's layout save carries the tab selection; the deployed rule
+        // keeps the situation room's fields, only clearing deleted ones.
+        layout["selectedKey"] = json!("local/tmux:plain-terminal");
         layout["metadata"]["local/tmux:plain-terminal"] =
             json!({"pinned": true, "project": "stale layout"});
         layout["metadata"]["local/tmux:brand-new"] =
             json!({"pinned": true, "project": "layout save"});
+        layout["metadata"]["paused/tmux:unavailable"] =
+            json!({"pinned": true, "project": "cached session"});
         test::get_ipc_response(
             &main,
             request(
@@ -1428,14 +1469,24 @@ mod tests {
             file["workspace"]["metadata"]["local/tmux:plain-terminal"]["project"],
             json!("written by the preview")
         );
-        assert_eq!(
-            file["workspace"]["metadata"]["local/tmux:brand-new"]["project"],
-            json!("layout save")
+        assert!(
+            file["workspace"]["metadata"]
+                .get("local/tmux:brand-new")
+                .is_none()
         );
         assert_eq!(
-            file["workspace"]["metadata"]["local/tmux:brand-new"]["pinned"],
+            file["workspace"]["metadata"]["paused/tmux:unavailable"]["project"],
+            json!("cached session")
+        );
+        assert_eq!(
+            file["workspace"]["metadata"]["paused/tmux:unavailable"]["pinned"],
             json!(false)
         );
+        assert_eq!(
+            file["workspace"]["selectedKey"],
+            json!("local/tmux:plain-terminal")
+        );
+        assert!(file["workspace"]["situation"].is_object());
         // The snapshot reflects the layout save without a restart.
         let snapshot =
             test::get_ipc_response(&main, request("workspace_snapshot", InvokeBody::default()))
@@ -1443,9 +1494,14 @@ mod tests {
                 .deserialize::<serde_json::Value>()
                 .unwrap();
         assert_eq!(
-            snapshot["metadata"]["local/tmux:brand-new"]["project"],
-            json!("layout save")
+            snapshot["metadata"]["paused/tmux:unavailable"]["project"],
+            json!("cached session")
         );
+        assert!(snapshot["metadata"].get("local/tmux:brand-new").is_none());
+        // Restart persistence is verified through fresh stores in
+        // `the_desktop_entry_point_survives_first_launch_recovery_and_restart`
+        // (workspace_source): the test app keeps this store's lock alive, and
+        // everything a restart would read is asserted above at the file level.
     }
 
     #[test]

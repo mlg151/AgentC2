@@ -959,6 +959,23 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
     let path = directory.path().join("workspace.json");
     let store = std::sync::Arc::new(WorkspaceStore::open(&path).unwrap());
     let key = "default/tmux:hq-abcdef012345";
+    // Publish the session like a live inventory would, then carry its entry
+    // through a layout write: a layout save must not create eligibility for
+    // an unknown session on its own.
+    store
+        .sync_cached_units(
+            "default",
+            vec![json!({
+                "key": key,
+                "id": "hq-abcdef012345",
+                "provider": "terminal",
+                "kind": "external-tmux",
+                "title": "fixture",
+                "cwd": "",
+                "state": "idle",
+            })],
+        )
+        .unwrap();
     let mut layout = store.document().unwrap()["workspace"].clone();
     layout["metadata"][key] = json!({"pinned": false, "project": "", "notes": ""});
     store.save_workspace(&layout).unwrap();
@@ -995,6 +1012,17 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
     assert_eq!(connected["event"], "connected");
     assert_eq!(connected["value"]["metadata"][key]["pinned"], json!(false));
 
+    // A second connected device (the PWA refresh path) joins before the pin.
+    let mut second = format!("ws://{addr}/api/v1/socket")
+        .into_client_request()
+        .unwrap();
+    let headers = second.headers_mut();
+    headers.insert("host", HOST.parse().unwrap());
+    headers.insert("origin", ORIGIN.parse().unwrap());
+    headers.insert("cookie", cookie.parse().unwrap());
+    let (mut listener_socket, _) = connect_async(second).await.unwrap();
+    assert_eq!(message(&mut listener_socket).await["event"], "connected");
+
     // The phone's pin commits through the shared store.
     socket
         .send(Message::Text(
@@ -1012,6 +1040,22 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
         store.document().unwrap()["workspace"]["metadata"][key]["pinned"],
         json!(true)
     );
+    // The deployed gateway fans the pin out to every connected device:
+    // `session:pinned` first, then the refreshed `state:updated` the PWA
+    // listens for. The originating device sees the same fan-out (the PWA
+    // refreshes its state on its own pin), so its two events precede the
+    // later `state` reply.
+    let pinned_event = message(&mut listener_socket).await;
+    assert_eq!(pinned_event["event"], "session:pinned");
+    assert_eq!(pinned_event["value"], json!({"key": key, "pinned": true}));
+    let state_event = message(&mut listener_socket).await;
+    assert_eq!(state_event["event"], "state:updated");
+    assert_eq!(state_event["value"]["metadata"][key]["pinned"], json!(true));
+    let own_pinned = message(&mut socket).await;
+    assert_eq!(own_pinned["event"], "session:pinned");
+    let own_state = message(&mut socket).await;
+    assert_eq!(own_state["event"], "state:updated");
+    assert_eq!(own_state["value"]["metadata"][key]["pinned"], json!(true));
 
     // A desktop edit propagates to the phone without a reconnect.
     store
@@ -1032,6 +1076,7 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
     );
     assert_eq!(state["result"]["metadata"][key]["pinned"], json!(true));
     drop(socket);
+    drop(listener_socket);
 
     // Stop the listener and release the gateway's store reference before the
     // restart check.

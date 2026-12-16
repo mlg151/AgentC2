@@ -561,6 +561,7 @@ fn check_phone_observer(
                 history: history.into(),
                 health: None,
                 input: Some(input),
+                workspace_host_id: None,
             };
             let bootstrap = Bootstrap {
                 settings: json!({}),

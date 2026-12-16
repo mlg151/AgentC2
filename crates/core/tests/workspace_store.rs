@@ -375,9 +375,14 @@ fn malformed_files_fail_recoverably_without_touching_them() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_file(dir.path(), &bytes);
         let error = WorkspaceStore::open(&path).err().unwrap();
-        assert_eq!(
-            error.kind(),
-            std::io::ErrorKind::InvalidData,
+        // Validation errors now propagate with their own kind instead of a
+        // single masked message: the contract is that the file fails without
+        // being touched, not that every rejection shares one kind.
+        assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput
+            ),
             "{label} must fail recoverably"
         );
         // The malformed file is never rewritten, and no backup was invented.
@@ -692,6 +697,22 @@ fn rust_written_files_pass_the_deployed_validation_rules() {
     let store = WorkspaceStore::open(&path).unwrap();
     assert!(deployed::validate_document(&store.document().unwrap()).is_ok());
     let full = from_slice::<Value>(FULL).unwrap();
+    // Publish the fixture session like a live inventory would: a layout
+    // write must not create eligibility for a session on its own.
+    store
+        .sync_cached_units(
+            "primary",
+            vec![json!({
+                "key": "primary/tmux:hq-abcdef012345",
+                "id": "hq-abcdef012345",
+                "provider": "terminal",
+                "kind": "external-tmux",
+                "title": "fixture",
+                "cwd": "",
+                "state": "idle",
+            })],
+        )
+        .unwrap();
     store.save_workspace(&full["workspace"]).unwrap();
     store.save_settings(&full["settings"]).unwrap();
     store
@@ -930,9 +951,22 @@ fn an_electron_write_between_rust_load_and_save_is_rebased() {
     // The Rust store opens first (first launch creates the defaults).
     let store = WorkspaceStore::open(&path).unwrap();
     let key = "default/tmux:roundtrip-000000000000";
-    let mut layout = store.document().unwrap()["workspace"].clone();
-    layout["metadata"][key] = json!({"pinned": false, "project": "", "notes": ""});
-    store.save_workspace(&layout).unwrap();
+    // Publish the session like a live inventory would; the layout API must
+    // not create eligibility for a session on its own.
+    store
+        .sync_cached_units(
+            "default",
+            vec![json!({
+                "key": key,
+                "id": "roundtrip-000000000000",
+                "provider": "terminal",
+                "kind": "external-tmux",
+                "title": "roundtrip",
+                "cwd": "",
+                "state": "idle",
+            })],
+        )
+        .unwrap();
     // A separate Electron process writes the same file while the Rust store
     // is alive.
     run_deployed_script(
@@ -963,6 +997,160 @@ store.save('settings', store.data.settings);
         store.document().unwrap()["settings"]["hosts"][0]["name"],
         json!("Renamed by Electron process")
     );
+}
+
+/// Both cross-process write orders survive while a managed session keeps
+/// running. Order B: a long-lived Electron process holds a cache loaded
+/// before a Rust commit, then saves settings — the fresh reload inside the
+/// deployed `update` must keep the Rust edit instead of clobbering it from
+/// the stale cache. Order A: Electron commits first, and the Rust store
+/// rebases on its next save. Both orders run through the real deployed
+/// Store against a live tmux session.
+#[test]
+fn both_write_orders_survive_across_processes_with_a_live_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let store = WorkspaceStore::open(&path).unwrap();
+    let key = "default/tmux:roundtrip-000000000000";
+    store
+        .sync_cached_units(
+            "default",
+            vec![json!({
+                "key": key,
+                "id": "roundtrip-000000000000",
+                "provider": "terminal",
+                "kind": "external-tmux",
+                "title": "roundtrip",
+                "cwd": "",
+                "state": "idle",
+            })],
+        )
+        .unwrap();
+
+    // The managed session keeps running through both orders.
+    let session = format!("agentc2-f1-{}", std::process::id());
+    let status = std::process::Command::new("tmux")
+        .args(["new-session", "-d", "-s", &session, "sleep", "300"])
+        .status()
+        .expect("tmux must be available for the live-session check");
+    assert!(status.success(), "could not start the live fixture session");
+
+    // ---- Order B: Rust commits while a long-lived Electron cache is stale ----
+    let markers = tempfile::tempdir().unwrap();
+    let script_path = markers.path().join("stale-electron.cjs");
+    std::fs::write(
+        &script_path,
+        r#"
+const path = require('node:path');
+const fs = require('node:fs');
+const { Store } = require(path.join(process.argv[3], 'electron', 'config.cjs'));
+const store = new Store(process.argv[2]);
+// The cache is loaded. Signal readiness, then wait for the Rust commit.
+fs.writeFileSync(path.join(process.argv[4], 'electron-ready'), 'ready');
+const deadline = Date.now() + 15000;
+while (!fs.existsSync(path.join(process.argv[4], 'rust-committed'))) {
+  if (Date.now() > deadline) process.exit(1);
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+}
+store.data.settings.hosts[0].name = 'Renamed by Electron process';
+store.save('settings', store.data.settings);
+fs.writeFileSync(path.join(process.argv[4], 'electron-saved'), 'saved');
+"#,
+    )
+    .unwrap();
+    let mut electron = std::process::Command::new("node");
+    electron.arg(&script_path);
+    electron.arg(dir.path());
+    electron.arg(REPO_ROOT);
+    electron.arg(markers.path());
+    let electron = electron.spawn().unwrap_or_else(|error| {
+        panic!("the both-orders test needs node on PATH: {error}");
+    });
+
+    // Wait for the Electron cache to load, then commit the Rust edit.
+    let ready = markers.path().join("electron-ready");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !ready.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the Electron process never became ready"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    store
+        .set_session_metadata(key, MetadataField::Notes, json!("rust before electron"))
+        .unwrap();
+    std::fs::write(markers.path().join("rust-committed"), "committed").unwrap();
+    let output = electron.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "the stale-cache Electron save failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let saved: Value = from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        saved["settings"]["hosts"][0]["name"],
+        json!("Renamed by Electron process")
+    );
+    // The stale cache did not clobber the Rust edit: the fresh reload inside
+    // `update` preserved it.
+    assert_eq!(
+        saved["workspace"]["metadata"][key]["notes"],
+        json!("rust before electron")
+    );
+    assert!(
+        live_session(&session),
+        "the managed session must survive order B"
+    );
+    // The commit mutex is released after the write.
+    assert!(!dir.path().join("workspace.json.commit.lock").exists());
+
+    // ---- Order A: Electron commits first, Rust rebases on the next save ----
+    run_deployed_script(
+        r#"
+const path = require('node:path');
+const { Store } = require(path.join(process.argv[3], 'electron', 'config.cjs'));
+const store = new Store(process.argv[2]);
+store.data.settings.hosts[0].name = 'Renamed by Electron process A';
+store.save('settings', store.data.settings);
+"#,
+        &[dir.path()],
+    );
+    store
+        .set_session_metadata(key, MetadataField::Notes, json!("rust after electron"))
+        .unwrap();
+    let saved: Value = from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        saved["settings"]["hosts"][0]["name"],
+        json!("Renamed by Electron process A")
+    );
+    assert_eq!(
+        saved["workspace"]["metadata"][key]["notes"],
+        json!("rust after electron")
+    );
+    // The live document rebased as well, so the next save cannot clobber it.
+    assert_eq!(
+        store.document().unwrap()["settings"]["hosts"][0]["name"],
+        json!("Renamed by Electron process A")
+    );
+    assert!(
+        live_session(&session),
+        "the managed session must survive order A"
+    );
+
+    let status = std::process::Command::new("tmux")
+        .args(["kill-session", "-t", &session])
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not clean up the fixture session");
+}
+
+fn live_session(session: &str) -> bool {
+    std::process::Command::new("tmux")
+        .args(["has-session", "-t", session])
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
 }
 
 mod deployed {

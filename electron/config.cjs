@@ -226,12 +226,54 @@ class Store extends EventEmitter {
     return value;
   }
   update(patch, source) {
-    const next = { ...this.data, ...patch };
-    const temporary = this.file + '.tmp';
-    fs.writeFileSync(temporary, JSON.stringify(next, null, 2), { mode: 0o600 });
-    fs.renameSync(temporary, this.file);
-    this.data = next;
-    this.emit('updated', source);
+    // Conflict-safe handoff with the Rust store (agentc2-core workspace_store):
+    // the O_EXCL commit lock serializes writers across processes, and sections
+    // this patch does not touch are reloaded from disk instead of trusted from
+    // a cache that may be stale — a completed Rust save must not be clobbered
+    // by this process's older view.
+    this.acquireCommitLock();
+    try {
+      const data = { ...this.data };
+      try {
+        const saved = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+        for (const key of Object.keys(saved)) {
+          if (!Object.hasOwn(patch, key)) data[key] = saved[key];
+        }
+      } catch {
+        // An unreadable main file keeps the cached data (the deployed
+        // behavior) instead of failing the update.
+      }
+      const next = { ...data, ...patch };
+      const temporary = this.file + '.tmp';
+      fs.writeFileSync(temporary, JSON.stringify(next, null, 2), { mode: 0o600 });
+      fs.renameSync(temporary, this.file);
+      this.data = next;
+      this.emit('updated', source);
+    } finally {
+      this.releaseCommitLock();
+    }
+  }
+  acquireCommitLock() {
+    const lock = this.file + '.commit.lock';
+    const deadline = Date.now() + 5000;
+    for (;;) {
+      try {
+        fs.closeSync(fs.openSync(lock, 'wx'));
+        return;
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        // A lock older than the staleness bound belongs to a crashed writer:
+        // steal it and retry.
+        try {
+          if (Date.now() - fs.statSync(lock).mtimeMs > 10000) fs.unlinkSync(lock);
+        } catch {}
+        if (Date.now() > deadline) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+      }
+    }
+  }
+  releaseCommitLock() {
+    try { fs.unlinkSync(this.file + '.commit.lock'); } catch {}
   }
   saveWorkspace(input) {
     const workspace = validateWorkspace(input);

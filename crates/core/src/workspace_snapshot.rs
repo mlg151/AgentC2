@@ -21,6 +21,15 @@ pub struct WorkspaceSnapshot {
     pub split_key: Option<String>,
     pub metadata: BTreeMap<String, Metadata>,
     pub hosts: Vec<HostSummary>,
+    /// The deployed settings section verbatim, so a writable desktop UI can
+    /// edit and save it back through the store. The phone never sees this;
+    /// its bootstrap is the separate phone-safe projection.
+    pub settings: Value,
+    /// The situation room verbatim, for layout saves that must not lose it.
+    pub situation: Value,
+    /// The metadata map verbatim (including notes and any future fields),
+    /// for layout saves that must not lose what the typed view drops.
+    pub metadata_raw: Value,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -100,12 +109,16 @@ impl WorkspaceSnapshot {
         if bytes.len() as u64 > limit {
             return Err(invalid());
         }
+        // One parse for the typed view, one verbatim pass for the raw
+        // sections the writable UI round-trips (settings, situation,
+        // metadata). Both passes reject the same malformed input.
+        let verbatim: Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
         let Saved {
             settings,
             mut workspace,
             mut cached_units,
             deleted_sessions,
-        } = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        } = serde_json::from_value(verbatim.clone()).map_err(|_| invalid())?;
         if settings.hosts.is_empty()
             || settings.hosts.len() > 30
             || cached_units.len() > 30
@@ -172,12 +185,26 @@ impl WorkspaceSnapshot {
                 }
             })
             .collect();
+        let workspace_section = verbatim
+            .get("workspace")
+            .filter(|workspace| workspace.is_object())
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Default::default()));
         Ok(Self {
             tabs: workspace.tabs,
             selected_key,
             split_key,
             metadata: workspace.metadata,
             hosts,
+            settings: verbatim.get("settings").cloned().unwrap_or(Value::Null),
+            situation: workspace_section
+                .get("situation")
+                .cloned()
+                .unwrap_or(Value::Null),
+            metadata_raw: workspace_section
+                .get("metadata")
+                .cloned()
+                .unwrap_or(Value::Null),
         })
     }
 }

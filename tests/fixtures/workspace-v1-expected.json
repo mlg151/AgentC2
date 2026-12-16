@@ -7,8 +7,8 @@
   "splitKey": "local/tmux:plain-terminal",
   "metadata": {
     "primary/tmux:hq-012345abcdef": {
-      "project": "Fixture 🦀",
-      "pinned": true
+      "pinned": true,
+      "project": "Fixture 🦀"
     }
   },
   "hosts": [
@@ -44,5 +44,41 @@
         }
       ]
     }
-  ]
+  ],
+  "settings": {
+    "hosts": [
+      {
+        "enabled": true,
+        "id": "primary",
+        "name": "Primary fixture",
+        "port": 2222,
+        "target": "fixture@not-a-real-host"
+      },
+      {
+        "enabled": true,
+        "id": "local",
+        "kind": "local",
+        "name": "Local fixture",
+        "port": 22,
+        "target": "localhost"
+      },
+      {
+        "enabled": false,
+        "id": "paused",
+        "name": "Disabled fixture",
+        "port": 22,
+        "target": "disabled.invalid"
+      }
+    ],
+    "notifications": false,
+    "presets": []
+  },
+  "situation": null,
+  "metadataRaw": {
+    "primary/tmux:hq-012345abcdef": {
+      "notes": "local notes not included in the preview projection",
+      "pinned": true,
+      "project": "Fixture 🦀"
+    }
+  }
 }
