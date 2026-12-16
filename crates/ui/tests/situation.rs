@@ -456,3 +456,25 @@ fn roster_merge_replaces_cached_units_and_keeps_uncovered_ones_stale() {
     assert_eq!(live_only[0].key, "tmux:scratch");
     assert!(!live_only[0].is_managed());
 }
+
+#[test]
+fn capture_fixture_situation_deserializes() {
+    let json = r#"{
+      "version": 1,
+      "anchorKey": "local/hq-alpha",
+      "targetKey": "alpha-ssh/hq-alpha",
+      "focusedPane": "target",
+      "callsigns": { "local/hq-alpha": "01" },
+      "groupBy": "host",
+      "collapsedGroups": [],
+      "urgentFirst": false,
+      "rosterCollapsed": false,
+      "zen": false,
+      "ligatures": false,
+      "shortcuts": {},
+      "missionStartedAt": 1765900000000
+    }"#;
+    let situation: crate::situation::Situation =
+        serde_json::from_str(json).expect("situation deserialized");
+    assert_eq!(situation.anchor_key.as_deref(), Some("local/hq-alpha"));
+}

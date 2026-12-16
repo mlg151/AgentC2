@@ -211,3 +211,19 @@ fn command_lookup_and_overrides_follow_the_deployed_helpers() {
     assert_eq!(command_binding("overwatch", &edited), "Ctrl+Shift+G");
     assert_eq!(command_binding("help", &edited), "F1");
 }
+
+#[test]
+fn ctrl_g_matches_overwatch_binding() {
+    let event = crate::commands::KeyEvent {
+        code: Some(std::string::String::from("KeyG")),
+        key: std::string::String::from("g"),
+        ctrl: true,
+        alt: false,
+        shift: false,
+        meta: false,
+        repeat: false,
+        composing: false,
+        alt_graph: false,
+    };
+    assert!(crate::commands::binding_matches(&event, "Ctrl+G", false));
+}
