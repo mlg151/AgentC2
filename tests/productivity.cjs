@@ -163,6 +163,72 @@ try {
   assert.deepEqual(new Store(directory).data.flashResolved, [requestId]);
   assert.equal(new Attention(new Store(directory)).update([{ ...eventSession, key: 'default/tmux:another', events: [flashEvent] }])[0].acknowledged, true);
   console.log('PASS settings, host validation, workspace persistence, attention confidence, transitions, acknowledgement, restart deduplication, and host isolation');
+  // The cross-process handoff: an external writer's sections are re-read
+  // instead of trusted from a stale cache, in-process normalizations survive
+  // an update that does not carry the section, and the commit mutex steals a
+  // crashed writer's lock but refuses a live one.
+  const handoffPath = legacyStore('handoff', legacyPresets);
+  const handoffFile = path.join(handoffPath, 'workspace.json');
+  const handoffStore = new Store(handoffPath);
+  const external = JSON.parse(fs.readFileSync(handoffFile, 'utf8'));
+  external.workspace = { ...external.workspace, selectedKey: 'external/tmux:handoff' };
+  fs.writeFileSync(handoffFile, JSON.stringify(external));
+  handoffStore.save('cleanupState', { lastRuns: {}, results: [] });
+  assert.equal(handoffStore.data.workspace.selectedKey, 'external/tmux:handoff', 'An external write is re-read instead of trusted from cache');
+  handoffStore.save('settings', {
+    ...handoffStore.data.settings,
+    hosts: [{ ...handoffStore.data.settings.hosts[0], name: 'Renamed locally' }],
+  });
+  assert.equal(
+    JSON.parse(fs.readFileSync(handoffFile, 'utf8')).settings.hosts[0].name,
+    'Renamed locally',
+    'The patched section still wins the merge',
+  );
+  fs.writeFileSync(handoffFile, '{not json');
+  handoffStore.save('cleanupState', { lastRuns: {}, results: [] });
+  assert.equal(handoffStore.data.workspace.selectedKey, 'external/tmux:handoff', 'Unreadable external content keeps the cached data');
+  const lockFile = path.join(handoffPath, 'workspace.json.commit.lock');
+  fs.writeFileSync(lockFile, 'crashed writer');
+  const oldLockTime = new Date(Date.now() - 60000);
+  fs.utimesSync(lockFile, oldLockTime, oldLockTime);
+  handoffStore.save('cleanupState', { lastRuns: {}, results: [] });
+  assert.equal(fs.existsSync(lockFile), false, 'A stale commit lock is stolen');
+  fs.mkdirSync(lockFile);
+  fs.utimesSync(lockFile, oldLockTime, oldLockTime);
+  assert.throws(
+    () => handoffStore.save('cleanupState', { lastRuns: {}, results: [] }),
+    /EEXIST/,
+    'An unlinkable commit lock is still refused',
+  );
+  fs.rmSync(lockFile, { recursive: true, force: true });
+  fs.writeFileSync(lockFile, 'live writer');
+  const waited = Date.now();
+  assert.throws(
+    () => handoffStore.save('cleanupState', { lastRuns: {}, results: [] }),
+    /EEXIST/,
+    'A live commit lock is waited on, not stolen',
+  );
+  assert.ok(Date.now() - waited >= 4500, 'the refusal waits out the deadline');
+  fs.rmSync(lockFile, { force: true });
+  // POSIX-only: chmod does not make a directory read-only on Windows, so the
+  // non-contention EACCES lock-failure path is asserted only where directory
+  // permissions are actually enforced.
+  if (process.platform !== 'win32') {
+    const readOnly = path.join(directory, 'read-only');
+    fs.mkdirSync(readOnly);
+    const readOnlyStore = new Store(readOnly);
+    fs.chmodSync(readOnly, 0o555);
+    assert.throws(
+      () => readOnlyStore.save('cleanupState', { lastRuns: {}, results: [] }),
+      /EACCES/,
+      'A lock failure that is not contention surfaces unchanged',
+    );
+    fs.chmodSync(readOnly, 0o755);
+  }
+  handoffStore.acquireCommitLock();
+  fs.rmSync(lockFile, { force: true });
+  handoffStore.releaseCommitLock();
+  console.log('PASS the cross-process commit handoff and its mutex');
 } finally {
   fs.rmSync(directory, { recursive: true, force: true });
 }

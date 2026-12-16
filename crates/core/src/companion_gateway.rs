@@ -34,7 +34,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::{
     net::TcpListener,
-    sync::{Semaphore, watch},
+    sync::{Semaphore, broadcast, watch},
     time::{Instant, interval_at, timeout},
 };
 use uuid::Uuid;
@@ -43,6 +43,7 @@ use crate::{
     companion_access::{AccessError, AccessState, Invitation},
     companion_wire::{MAX_MESSAGE_BYTES, Message, Request, SOCKET_PATH},
     terminal::MAX_HISTORY_CHARS,
+    workspace_store::{MetadataField, WorkspaceStore},
 };
 
 const STATE_PATH: &str = "/api/v1/state";
@@ -52,8 +53,10 @@ const HEARTBEAT: Duration = Duration::from_secs(15);
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Only the fields exposed to a v1 phone. Supply the phone-safe projection,
-/// never the desktop's on-disk state or provider credentials.
-#[derive(Serialize)]
+/// never the desktop's on-disk state or provider credentials. When the
+/// gateway shares the desktop's writable store, the metadata served is the
+/// live projection rather than this startup copy.
+#[derive(Clone, Serialize)]
 pub struct Bootstrap {
     pub settings: Value,
     pub metadata: Value,
@@ -74,6 +77,14 @@ struct Gateway {
     revocation_log: Option<RevocationLog>,
     pairing: Option<Mutex<Pairing>>,
     bootstrap: Bootstrap,
+    /// The desktop's writable workspace store, shared so the phone sees live
+    /// metadata and its pins go through the same locked writer the desktop
+    /// uses. None keeps the read-only startup-copy behavior.
+    workspace: Option<Arc<WorkspaceStore>>,
+    /// Fan-out for events every connected device must see (a pin, then the
+    /// refreshed shared state), the way the deployed gateway broadcasts
+    /// `session:pinned` and `state:updated` to all sockets.
+    events: broadcast::Sender<(String, Value)>,
     connections: Arc<Semaphore>,
     stopped: watch::Receiver<()>,
     terminal: Option<ObservedTerminal>,
@@ -82,13 +93,64 @@ struct Gateway {
     acknowledged: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
+/// The phone-safe bootstrap with live workspace metadata: when the gateway
+/// shares the writable store, the metadata the phone sees reflects the store
+/// rather than a startup copy, so desktop edits propagate to the phone. An
+/// unreadable store falls back to the startup copy.
+fn live_bootstrap(bootstrap: &Bootstrap, workspace: Option<&Arc<WorkspaceStore>>) -> Bootstrap {
+    let Some(workspace) = workspace else {
+        return bootstrap.clone();
+    };
+    let metadata = workspace
+        .metadata_summary()
+        .unwrap_or_else(|_| bootstrap.metadata.clone());
+    Bootstrap {
+        settings: bootstrap.settings.clone(),
+        metadata,
+        attention: bootstrap.attention.clone(),
+    }
+}
+
+/// The phone's inventory view, with the live rows published to the shared
+/// store the way the deployed inventory sync does (`config.cjs`
+/// `setCachedUnits`): a session the preview is watching becomes eligible for
+/// pin/project/notes edits like any other live session, under the real
+/// workspace identity. Without a store the inventory is served unchanged.
+fn observed_inventory(
+    terminal: Option<&ObservedTerminal>,
+    bootstrap: &Bootstrap,
+    acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
+    workspace: Option<&Arc<WorkspaceStore>>,
+) -> Value {
+    let inventory = observer::inventory(
+        terminal,
+        &bootstrap.attention,
+        acknowledged_ids(acknowledged),
+    );
+    if let (Some(terminal), Some(workspace)) = (terminal, workspace)
+        && let Some(rows) = inventory.get("sessions").and_then(Value::as_array)
+    {
+        let host_id = terminal
+            .workspace_host_id
+            .as_deref()
+            .unwrap_or(terminal.host_id.as_str());
+        let _ = workspace.sync_cached_units(host_id, rows.clone());
+    }
+    inventory
+}
+
 /// Serves the pairing snapshot until stopped. Logout lasts for this listener's
 /// lifetime or is saved to the optional preview log. Do not start this
 /// preview listener alongside a production gateway using the same state.
+/// The optional writable workspace store is shared with the desktop: the
+/// phone sees live metadata and its pins commit through the same locked
+/// writer.
+#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     listener: TcpListener,
     mut access: AccessState,
     bootstrap: Bootstrap,
+    workspace: Option<Arc<WorkspaceStore>>,
     terminal: Option<ObservedTerminal>,
     assets: CompanionAssets,
     revocation_log: Option<RevocationLog>,
@@ -121,6 +183,7 @@ pub async fn serve(
     }
     // Dropping the serve future also wakes established WebSocket connections.
     let (_lifetime, stopped) = watch::channel(());
+    let (events_tx, _events_keepalive) = broadcast::channel::<(String, Value)>(64);
     let revoked = access
         .device_ids()
         .map(|id| {
@@ -144,6 +207,8 @@ pub async fn serve(
             pairing: invitation.map(Pairing::new).map(Mutex::new),
             acknowledged: std::sync::Mutex::new(std::collections::HashSet::new()),
             bootstrap,
+            workspace,
+            events: events_tx,
             connections: Arc::new(Semaphore::new(CONNECTION_LIMIT)),
             stopped,
             terminal,
@@ -259,7 +324,11 @@ async fn http_state(State(gateway): State<Arc<Gateway>>, uri: Uri, headers: Head
         return http_error(StatusCode::SERVICE_UNAVAILABLE, "Remote access disabled");
     }
     match gateway.authorize(&headers, false) {
-        Ok(_) if uri.query().is_none() => Json(&gateway.bootstrap).into_response(),
+        Ok(_) if uri.query().is_none() => Json(live_bootstrap(
+            &gateway.bootstrap,
+            gateway.workspace.as_ref(),
+        ))
+        .into_response(),
         Ok(_) => http_error(StatusCode::NOT_FOUND, "Unknown endpoint"),
         Err(error) => access_error(error),
     }
@@ -305,25 +374,31 @@ async fn upgrade(
             connection(
                 socket,
                 &gateway.bootstrap,
+                gateway.workspace.as_ref(),
                 expires_at,
                 revocation,
                 gateway.stopped.clone(),
                 gateway.terminal.as_ref(),
                 &gateway.acknowledged,
+                gateway.events.clone(),
             )
             .await;
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connection(
     mut socket: WebSocket,
     bootstrap: &Bootstrap,
+    workspace: Option<&Arc<WorkspaceStore>>,
     expires_at: u64,
     mut revocation: watch::Receiver<bool>,
     mut stopped: watch::Receiver<()>,
     terminal: Option<&ObservedTerminal>,
     acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
+    events_tx: broadcast::Sender<(String, Value)>,
 ) {
+    let mut events = events_tx.subscribe();
     if stopped.has_changed().is_err() {
         return;
     }
@@ -338,6 +413,7 @@ async fn connection(
     });
     // One identity per socket, announced once and reused for every control frame.
     let client_id = format!("web:{}", Uuid::new_v4());
+    let connected = live_bootstrap(bootstrap, workspace);
     if expired(&mut socket, expires_at).await
         || !send_json(
             &mut socket,
@@ -345,7 +421,7 @@ async fn connection(
                 event: "connected",
                 value: Connected {
                     client_id: client_id.clone(),
-                    bootstrap,
+                    bootstrap: &connected,
                 },
             },
         )
@@ -378,6 +454,27 @@ async fn connection(
             _ = stopped.changed() => {
                 close_disabled(&mut socket).await;
                 break;
+            }
+            push = events.recv() => {
+                match push {
+                    Ok((event, value)) => {
+                        if expired(&mut socket, expires_at).await
+                            || !send_json(
+                                &mut socket,
+                                Message::Event {
+                                    event: event.as_str(),
+                                    value,
+                                },
+                            )
+                            .await
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                }
+                continue;
             }
             _ = &mut deadline => {
                 close_expired(&mut socket).await;
@@ -434,11 +531,7 @@ async fn connection(
                     &mut socket,
                     Message::Event {
                         event: "inventory:updated",
-                        value: observer::inventory(
-                            terminal,
-                            &bootstrap.attention,
-                            acknowledged_ids(acknowledged),
-                        ),
+                        value: observed_inventory(terminal, bootstrap, acknowledged, workspace),
                     },
                 ).await { break; }
                 continue;
@@ -504,24 +597,29 @@ async fn connection(
                 .await
             }
             Ok(request) if request.method == "state" => {
+                // Live metadata: the phone sees desktop edits without a reconnect.
                 send_json(
                     &mut socket,
                     Message::Reply {
                         id: &request.id,
-                        result: Some(bootstrap),
+                        result: Some(live_bootstrap(bootstrap, workspace)),
                     },
                 )
                 .await
+            }
+            Ok(request) if request.method == "session:pin" => {
+                handle_session_pin(&mut socket, &request, workspace, bootstrap, &events_tx).await
             }
             Ok(request) if request.method == "inventory" => {
                 send_json(
                     &mut socket,
                     Message::Reply {
                         id: &request.id,
-                        result: Some(observer::inventory(
+                        result: Some(observed_inventory(
                             terminal,
-                            &bootstrap.attention,
-                            acknowledged_ids(acknowledged),
+                            bootstrap,
+                            acknowledged,
+                            workspace,
                         )),
                     },
                 )
@@ -632,8 +730,10 @@ fn now_iso() -> String {
 
 /// Terminal methods routed to the observer. The observer's match must handle
 /// every entry; `routed_terminal_methods_are_all_handled_by_the_observer`
-/// fails if a method is added to one side and not the other.
-const TERMINAL_METHODS: [&str; 14] = [
+/// fails if a method is added to one side and not the other. `session:pin`
+/// is not here: it commits through the shared workspace store in the
+/// connection loop, not through the terminal observer.
+const TERMINAL_METHODS: [&str; 13] = [
     "terminal:open",
     "terminal:ready",
     "terminal:state",
@@ -646,7 +746,6 @@ const TERMINAL_METHODS: [&str; 14] = [
     "stop",
     "interrupt",
     "session:rename",
-    "session:pin",
     "create",
 ];
 
@@ -714,6 +813,64 @@ async fn close_expired(socket: &mut WebSocket) {
         })),
     )
     .await;
+}
+
+/// The phone's pin request: commit through the shared writable store, the
+/// same locked writer the desktop uses, so the pin propagates to the desktop
+/// and survives a restart. The deployed service eligibility applies inside
+/// the store (host exists, deleted sessions refused, unknown sessions must be
+/// cached); the live deletion flight stays with the caller that owns it.
+async fn handle_session_pin(
+    socket: &mut WebSocket,
+    request: &Request,
+    workspace: Option<&Arc<WorkspaceStore>>,
+    bootstrap: &Bootstrap,
+    events: &broadcast::Sender<(String, Value)>,
+) -> bool {
+    let (Some(key), Some(pinned)) = (
+        request.args.first().and_then(Value::as_str),
+        request.args.get(1).and_then(Value::as_bool),
+    ) else {
+        return send_json_error(socket, Some(&request.id), "Invalid session pin").await;
+    };
+    let Some(workspace) = workspace else {
+        return send_json_error(
+            socket,
+            Some(&request.id),
+            "Pinning needs the writable workspace store; start the companion from the desktop workspace.",
+        )
+        .await;
+    };
+    match workspace.set_session_metadata(key, MetadataField::Pinned, json!(pinned)) {
+        Ok(()) => {
+            // The deployed service emits `session:pinned` and then
+            // `state:updated` after a successful pin; every connected device
+            // learns of the pin without polling, and the PWA refreshes its
+            // shared state on the latter.
+            let _ = events.send((
+                "session:pinned".to_owned(),
+                json!({"key": key, "pinned": pinned}),
+            ));
+            let state = live_bootstrap(bootstrap, Some(workspace));
+            let _ = events.send((
+                "state:updated".to_owned(),
+                json!({
+                    "settings": state.settings,
+                    "metadata": state.metadata,
+                    "attention": state.attention,
+                }),
+            ));
+            send_json(
+                socket,
+                Message::Reply {
+                    id: &request.id,
+                    result: Some(json!(pinned)),
+                },
+            )
+            .await
+        }
+        Err(error) => send_json_error(socket, Some(&request.id), &error.to_string()).await,
+    }
 }
 
 async fn send_json_error(socket: &mut WebSocket, id: Option<&str>, error: &str) -> bool {

@@ -9,6 +9,8 @@
     "allow-terminal-resize",
     "allow-workspace-snapshot",
     "allow-workspace-export-metadata",
+    "allow-workspace-save-settings",
+    "allow-workspace-save-layout",
     "allow-terminal-inventory",
     "allow-terminal-attach",
     "allow-terminal-detach",

@@ -203,6 +203,7 @@ class Store extends EventEmitter {
       const saved = JSON.parse(fs.readFileSync(this.file, 'utf8'));
       this.data = { ...this.data, settings: validateSettings(saved.settings), workspace: validateWorkspace(saved.workspace), attention: Array.isArray(saved.attention) ? saved.attention.slice(-500) : [], attentionCursors: saved.attentionCursors || {}, deletedSessions: Array.isArray(saved.deletedSessions) ? saved.deletedSessions.slice(-10000).map((key) => text(key, 300)) : [], cleanupState: validateCleanupState(saved.cleanupState || this.data.cleanupState), cachedUnits: validateCachedUnits(saved.cachedUnits || {}), exercises: Array.isArray(saved.exercises) ? saved.exercises.filter((item) => item?.version === 1 && /^[a-f0-9]{32}$/.test(item.id) && Array.isArray(item.contestants)).slice(0, 50) : [], flashResolved: Array.isArray(saved.flashResolved) ? saved.flashResolved.filter((id) => /^[a-f0-9]{32}$/.test(id)).slice(-1000) : [], loopState: saved.loopState && typeof saved.loopState === 'object' && !Array.isArray(saved.loopState) ? Object.fromEntries(Object.entries(saved.loopState).filter(([key, value]) => /^[A-Za-z0-9_-]{1,80}\/tmux:hq-[a-f0-9]{12}$/.test(key) && value && typeof value === 'object').slice(-500)) : {}, opOrderConflicts: saved.opOrderConflicts && typeof saved.opOrderConflicts === 'object' && !Array.isArray(saved.opOrderConflicts) ? Object.fromEntries(Object.entries(saved.opOrderConflicts).filter(([id, item]) => ID.test(id) && item?.id === id && ID.test(item.hostId || '') && typeof item.detail === 'string' && item.detail.length <= 300 && Number.isFinite(Date.parse(item.at || ''))).slice(-50)) : {} };
       this.data.openCodePresetMigrated = saved.openCodePresetMigrated === true;
+      this.identity = this.fileIdentity();
       if (!this.data.openCodePresetMigrated) {
         const presets = this.data.settings.presets;
         const hasOpenCode = presets.some((preset) => preset.provider === 'opencode');
@@ -219,6 +220,15 @@ class Store extends EventEmitter {
       }
     } else {
       this.data.openCodePresetMigrated = true;
+      this.identity = null;
+    }
+  }
+  fileIdentity() {
+    try {
+      const stats = fs.statSync(this.file);
+      return `${stats.mtimeMs}:${stats.size}`;
+    } catch {
+      return null;
     }
   }
   save(key, value) {
@@ -226,12 +236,63 @@ class Store extends EventEmitter {
     return value;
   }
   update(patch, source) {
-    const next = { ...this.data, ...patch };
-    const temporary = this.file + '.tmp';
-    fs.writeFileSync(temporary, JSON.stringify(next, null, 2), { mode: 0o600 });
-    fs.renameSync(temporary, this.file);
-    this.data = next;
-    this.emit('updated', source);
+    // Conflict-safe handoff with the Rust store (agentc2-core workspace_store):
+    // the O_EXCL commit lock serializes writers across processes, and sections
+    // this patch does not touch are reloaded from disk instead of trusted from
+    // a cache that may be stale — a completed Rust save must not be clobbered
+    // by this process's older view.
+    this.acquireCommitLock();
+    try {
+      const data = { ...this.data };
+      const current = this.fileIdentity();
+      if (current !== null && current !== this.identity) {
+        // Another process wrote since this process last saw the file:
+        // refresh the sections the patch does not touch instead of trusting
+        // a cache that may be stale. In-process normalizations (the
+        // constructor's preset migration) are not external writes, so they
+        // survive an update that does not carry the section.
+        try {
+          const saved = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+          for (const key of Object.keys(saved)) {
+            if (!Object.hasOwn(patch, key)) data[key] = saved[key];
+          }
+        } catch {
+          // An unreadable main file keeps the cached data (the deployed
+          // behavior) instead of failing the update.
+        }
+      }
+      const next = { ...data, ...patch };
+      const temporary = this.file + '.tmp';
+      fs.writeFileSync(temporary, JSON.stringify(next, null, 2), { mode: 0o600 });
+      fs.renameSync(temporary, this.file);
+      this.data = next;
+      this.identity = this.fileIdentity();
+      this.emit('updated', source);
+    } finally {
+      this.releaseCommitLock();
+    }
+  }
+  acquireCommitLock() {
+    const lock = this.file + '.commit.lock';
+    const deadline = Date.now() + 5000;
+    for (;;) {
+      try {
+        fs.closeSync(fs.openSync(lock, 'wx'));
+        return;
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        // A lock older than the staleness bound belongs to a crashed writer:
+        // steal it and retry.
+        try {
+          if (Date.now() - fs.statSync(lock).mtimeMs > 10000) fs.unlinkSync(lock);
+        } catch {}
+        if (Date.now() > deadline) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+      }
+    }
+  }
+  releaseCommitLock() {
+    try { fs.unlinkSync(this.file + '.commit.lock'); } catch {}
   }
   saveWorkspace(input) {
     const workspace = validateWorkspace(input);

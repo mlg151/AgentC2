@@ -16,6 +16,8 @@ fn main() {
             "terminal_resize",
             "workspace_snapshot",
             "workspace_export_metadata",
+            "workspace_save_settings",
+            "workspace_save_layout",
             "terminal_inventory",
             "terminal_attach",
             "terminal_detach",

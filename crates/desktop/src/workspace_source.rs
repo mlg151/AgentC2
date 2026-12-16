@@ -1,14 +1,36 @@
 use std::{
-    ffi::OsString,
     io,
     path::{Path, PathBuf},
 };
 
 use agentc2_core::workspace_snapshot::WorkspaceSnapshot;
+use agentc2_core::workspace_store::{discover, discover_writable};
 
 pub(super) enum WorkspaceSource<'a> {
     Copy(&'a Path),
     Discover,
+    /// `--discover-workspace --workspace-writable`: the store owns the
+    /// discovered file, so pin/project/notes edits are real writes.
+    DiscoverWritable,
+}
+
+/// The deployed workspace file: explicit overrides first, then the platform
+/// configuration roots under the packaged and legacy application names.
+pub(super) fn discovered_workspace_path() -> io::Result<PathBuf> {
+    discover(
+        dirs::config_dir().as_deref(),
+        ["AGENTC2_DATA_DIR", "AGENT_HQ_DATA_DIR"].map(std::env::var_os),
+    )
+}
+
+/// The writable workspace file: the same resolution, but first-launch and
+/// backup-only directories are reachable, so the store creates the file where
+/// the deployed app would have created it instead of failing on a missing one.
+pub(super) fn discovered_writable_workspace_path() -> io::Result<PathBuf> {
+    discover_writable(
+        dirs::config_dir().as_deref(),
+        ["AGENTC2_DATA_DIR", "AGENT_HQ_DATA_DIR"].map(std::env::var_os),
+    )
 }
 
 impl WorkspaceSource<'_> {
@@ -16,11 +38,8 @@ impl WorkspaceSource<'_> {
         let discovered;
         let path = match self {
             Self::Copy(path) => path,
-            Self::Discover => {
-                discovered = discover(
-                    dirs::config_dir().as_deref(),
-                    ["AGENTC2_DATA_DIR", "AGENT_HQ_DATA_DIR"].map(std::env::var_os),
-                )?;
+            Self::Discover | Self::DiscoverWritable => {
+                discovered = discovered_workspace_path()?;
                 &discovered
             }
         };
@@ -38,6 +57,10 @@ pub(super) fn workspace_args<'a>(
             *args = rest;
             Ok(Some(WorkspaceSource::Copy(Path::new(path))))
         }
+        ["--discover-workspace", "--workspace-writable", rest @ ..] => {
+            *args = rest;
+            Ok(Some(WorkspaceSource::DiscoverWritable))
+        }
         ["--discover-workspace", rest @ ..] => {
             *args = rest;
             Ok(Some(WorkspaceSource::Discover))
@@ -45,81 +68,123 @@ pub(super) fn workspace_args<'a>(
         ["--workspace-snapshot", ..] => {
             Err("Usage: --workspace-snapshot WORKSPACE_JSON before the other options")
         }
+        ["--workspace-writable", ..] => {
+            Err("Usage: --workspace-writable requires --discover-workspace")
+        }
         _ => Ok(None),
     }
-}
-
-fn discover(app_data: Option<&Path>, overrides: [Option<OsString>; 2]) -> io::Result<PathBuf> {
-    const FILE: &str = "workspace.json";
-    if let Some(directory) = overrides
-        .into_iter()
-        .flatten()
-        .find(|value| !value.is_empty())
-    {
-        // Electron never silently falls back if an explicit override is set.
-        return Ok(PathBuf::from(directory).join(FILE));
-    }
-    if let Some(base) = app_data {
-        // Packaged name first; also accept the source checkout's app.getName().
-        for name in ["AgentC2", "agentc2", "agent-hq", "Agent HQ"] {
-            let path = base.join(name).join(FILE);
-            match path.symlink_metadata() {
-                Ok(_) => return Ok(path),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "No deployed workspace found; use --workspace-snapshot to select a copy",
-    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agentc2_core::workspace_store::WorkspaceStore;
 
+    const FIXTURE: &[u8] = include_bytes!("../../../tests/fixtures/workspace-v1.json");
+
+    /// The desktop entry point through first launch, backup-only recovery,
+    /// and restart — with both data-dir overrides isolated, and finally with
+    /// them removed so the deployed config-root branch is exercised too.
+    ///
+    /// Edition 2024 makes env writes unsafe and process-global, so every
+    /// override-dependent assertion lives in this one test; the original
+    /// values are restored before it finishes. The deployed-name resolution
+    /// is asserted but never opened: first launch there would write into the
+    /// real configuration root.
     #[test]
-    fn discovers_linux_case_variants_and_legacy_names_after_environment_overrides() {
-        let root = tempfile::tempdir().unwrap();
-        let base = root.path();
-        assert_eq!(
-            discover(Some(base), [None, None]).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
-        for name in ["Agent HQ", "agent-hq", "agentc2", "AgentC2"] {
-            let directory = base.join(name);
-            std::fs::create_dir_all(&directory).unwrap();
-            let file = directory.join("workspace.json");
-            std::fs::write(&file, b"{}").unwrap();
-            // Case-insensitive hosts may report the same file via packaged casing.
-            assert_eq!(
-                discover(Some(base), [None, None])
-                    .unwrap()
-                    .canonicalize()
-                    .unwrap(),
-                file.canonicalize().unwrap()
-            );
+    fn the_desktop_entry_point_survives_first_launch_recovery_and_restart() {
+        let original: [(&str, Option<std::ffi::OsString>); 2] = [
+            ("AGENTC2_DATA_DIR", std::env::var_os("AGENTC2_DATA_DIR")),
+            ("AGENT_HQ_DATA_DIR", std::env::var_os("AGENT_HQ_DATA_DIR")),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let override_dir = dir.path().join("data");
+        let legacy_dir = dir.path().join("legacy");
+        // Both overrides isolated: neither may point at a real workspace.
+        unsafe {
+            std::env::set_var("AGENTC2_DATA_DIR", &override_dir);
+            std::env::set_var("AGENT_HQ_DATA_DIR", &legacy_dir);
         }
+
+        // First launch: the store creates the file where the deployed app
+        // would, validated before it lands on disk.
+        let path = discovered_writable_workspace_path().unwrap();
+        assert_eq!(path, override_dir.join("workspace.json"));
+        let store = WorkspaceStore::open(&path).unwrap();
+        assert!(store.document().is_ok());
+        drop(store);
+        // Restart reads the created file back.
+        assert!(WorkspaceStore::open(&path).unwrap().document().is_ok());
+
+        // A settings edit through the store preserves everything the editor
+        // did not touch, and survives a restart through a fresh store.
+        let store = WorkspaceStore::open(&path).unwrap();
+        let before = store.document().unwrap()["settings"].clone();
+        let mut settings = before.clone();
+        settings["hosts"][0]["name"] = serde_json::json!("Renamed by the UI");
+        store.save_settings(&settings).unwrap();
+        drop(store);
+        let restarted = WorkspaceStore::open(&path).unwrap();
+        let document = restarted.document().unwrap();
+        let mut expected = before;
+        expected["hosts"][0]["name"] = serde_json::json!("Renamed by the UI");
+        assert_eq!(document["settings"], expected);
+        drop(restarted);
+
+        // Backup-only recovery: a directory holding only workspace.json.bak
+        // resolves and recovers instead of being skipped.
+        let backup_only = dir.path().join("backup-only");
+        std::fs::create_dir_all(&backup_only).unwrap();
+        std::fs::write(backup_only.join("workspace.json.bak"), FIXTURE).unwrap();
+        unsafe {
+            std::env::set_var("AGENTC2_DATA_DIR", &backup_only);
+        }
+        let path = discovered_writable_workspace_path().unwrap();
+        assert_eq!(path, backup_only.join("workspace.json"));
+        let store = WorkspaceStore::open(&path).unwrap();
+        let document = store.document().unwrap();
         assert_eq!(
-            discover(
-                Some(base),
-                [Some("".into()), Some("legacy override".into())]
-            )
-            .unwrap(),
-            PathBuf::from("legacy override").join("workspace.json")
+            document["workspace"]["metadata"]["primary/tmux:hq-012345abcdef"]["pinned"],
+            serde_json::json!(true)
         );
-        assert_eq!(
-            discover(
-                None,
-                [
-                    Some("current override".into()),
-                    Some("legacy override".into())
-                ]
-            )
-            .unwrap(),
-            PathBuf::from("current override").join("workspace.json")
-        );
+        drop(store);
+        // The recovered generation survived a restart.
+        assert!(WorkspaceStore::open(&path).unwrap().document().is_ok());
+
+        // With both overrides removed, the entry point still resolves the
+        // deployed config root under one of the packaged/legacy application
+        // names. Assert the shape, not the exact name: which one wins depends
+        // on what already exists on this machine, and this test never opens
+        // the resolved path (first launch there would write into the real
+        // configuration root).
+        unsafe {
+            std::env::remove_var("AGENTC2_DATA_DIR");
+            std::env::remove_var("AGENT_HQ_DATA_DIR");
+        }
+        if let Some(config_dir) = dirs::config_dir() {
+            let path = discovered_writable_workspace_path().unwrap();
+            assert_eq!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("workspace.json")
+            );
+            assert_eq!(
+                path.parent().and_then(|parent| parent.parent()),
+                Some(config_dir.as_path())
+            );
+            assert!(matches!(
+                path.parent().and_then(|parent| parent.file_name()).and_then(|name| name.to_str()),
+                Some(name) if matches!(name, "AgentC2" | "agentc2" | "agent-hq" | "Agent HQ")
+            ));
+        }
+
+        // Restore the original environment for any later reader.
+        unsafe {
+            for (name, value) in original {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
     }
 }

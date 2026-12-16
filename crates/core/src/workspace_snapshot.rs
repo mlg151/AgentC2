@@ -11,7 +11,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
-const MAX_WORKSPACE_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_WORKSPACE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,6 +21,15 @@ pub struct WorkspaceSnapshot {
     pub split_key: Option<String>,
     pub metadata: BTreeMap<String, Metadata>,
     pub hosts: Vec<HostSummary>,
+    /// The deployed settings section verbatim, so a writable desktop UI can
+    /// edit and save it back through the store. The phone never sees this;
+    /// its bootstrap is the separate phone-safe projection.
+    pub settings: Value,
+    /// The situation room verbatim, for layout saves that must not lose it.
+    pub situation: Value,
+    /// The metadata map verbatim (including notes and any future fields),
+    /// for layout saves that must not lose what the typed view drops.
+    pub metadata_raw: Value,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -90,15 +99,26 @@ impl WorkspaceSnapshot {
     }
 
     pub fn parse(bytes: &[u8]) -> io::Result<Self> {
-        if bytes.len() as u64 > MAX_WORKSPACE_BYTES {
+        Self::parse_with_limit(bytes, MAX_WORKSPACE_BYTES)
+    }
+
+    /// Parse with an explicit size ceiling: the writable store serves workspaces
+    /// the read-only projection's 64 MiB preview cap would reject, while the
+    /// deployed model limits (tabs, metadata, hosts) still apply.
+    pub fn parse_with_limit(bytes: &[u8], limit: u64) -> io::Result<Self> {
+        if bytes.len() as u64 > limit {
             return Err(invalid());
         }
+        // One parse for the typed view, one verbatim pass for the raw
+        // sections the writable UI round-trips (settings, situation,
+        // metadata). Both passes reject the same malformed input.
+        let verbatim: Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
         let Saved {
             settings,
             mut workspace,
             mut cached_units,
             deleted_sessions,
-        } = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        } = serde_json::from_value(verbatim.clone()).map_err(|_| invalid())?;
         if settings.hosts.is_empty()
             || settings.hosts.len() > 30
             || cached_units.len() > 30
@@ -165,24 +185,50 @@ impl WorkspaceSnapshot {
                 }
             })
             .collect();
+        let workspace_section = verbatim
+            .get("workspace")
+            .filter(|workspace| workspace.is_object())
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Default::default()));
         Ok(Self {
             tabs: workspace.tabs,
             selected_key,
             split_key,
             metadata: workspace.metadata,
             hosts,
+            settings: verbatim.get("settings").cloned().unwrap_or(Value::Null),
+            situation: workspace_section
+                .get("situation")
+                .cloned()
+                .unwrap_or(Value::Null),
+            metadata_raw: workspace_section
+                .get("metadata")
+                .cloned()
+                .unwrap_or(Value::Null),
         })
     }
 }
 
 pub fn read_workspace(path: &Path) -> io::Result<Vec<u8>> {
+    read_workspace_with_limit(path, MAX_WORKSPACE_BYTES)
+}
+
+/// Read a workspace file with an explicit size ceiling. A file larger than
+/// `limit` fails with a distinct "exceeds" error so callers can tell an
+/// oversized (but otherwise valid) input from corruption before offering any
+/// recovery path.
+pub fn read_workspace_with_limit(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     if !path.metadata()?.is_file() {
         return Err(invalid());
     }
     let mut bytes = Vec::new();
-    File::open(path)?
-        .take(MAX_WORKSPACE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Deployed workspace exceeds the supported size limit",
+        ));
+    }
     Ok(bytes)
 }
 
@@ -351,7 +397,7 @@ impl Layout {
     }
 }
 
-fn valid_id(id: &str, limit: usize) -> bool {
+pub(crate) fn valid_id(id: &str, limit: usize) -> bool {
     !id.is_empty()
         && id.len() <= limit
         && id
@@ -359,7 +405,7 @@ fn valid_id(id: &str, limit: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
 
-fn valid_text(text: &str, limit: usize) -> bool {
+pub(crate) fn valid_text(text: &str, limit: usize) -> bool {
     text.encode_utf16().count() <= limit && !text.contains('\0')
 }
 

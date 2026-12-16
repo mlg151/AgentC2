@@ -65,6 +65,7 @@ impl Fixture {
             access,
             bootstrap(),
             None,
+            None,
             assets,
             None,
             None,
@@ -415,6 +416,7 @@ async fn claims_one_invitation_and_pairs_only_one_temporary_device() {
         access,
         bootstrap(),
         None,
+        None,
         CompanionAssets::default(),
         None,
         Some(invitation),
@@ -537,6 +539,7 @@ async fn refuses_a_twenty_first_paired_device_like_the_deployed_gateway() {
             access,
             bootstrap(),
             None,
+            None,
             CompanionAssets::default(),
             None,
             Some(invite),
@@ -570,6 +573,7 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             listener,
             access,
             bootstrap(),
+            None,
             None,
             CompanionAssets::default(),
             Some(log),
@@ -660,6 +664,7 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             wrong_origin,
             bootstrap(),
             None,
+            None,
             CompanionAssets::default(),
             Some(RevocationLog::open(directory.path()).unwrap()),
             None
@@ -678,6 +683,7 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             listener,
             same_origin,
             bootstrap(),
+            None,
             None,
             CompanionAssets::default(),
             Some(RevocationLog::open(directory.path()).unwrap()),
@@ -739,6 +745,7 @@ async fn persisted_logout_survives_restart_with_the_original_pairing_snapshot() 
             listener,
             access,
             bootstrap(),
+            None,
             None,
             CompanionAssets::default(),
             Some(log),
@@ -905,6 +912,7 @@ async fn bounds_the_authenticated_connection_count_and_disallows_wildcard_bind()
             access,
             bootstrap(),
             None,
+            None,
             CompanionAssets::default(),
             None,
             None,
@@ -936,4 +944,149 @@ async fn bounds_the_authenticated_connection_count_and_disallows_wildcard_bind()
     assert!(
         matches!(close, Some(Ok(Message::Close(Some(frame)))) if u16::from(frame.code) == 4000)
     );
+}
+
+/// The desktop and the companion share one writable store: the phone sees
+/// live metadata (not a startup copy), its pin commits through the same
+/// locked writer the desktop uses, a desktop edit propagates to the phone
+/// without a reconnect, and everything survives a restart.
+#[tokio::test]
+async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() {
+    use agentc2_core::workspace_store::{MetadataField, WorkspaceStore};
+
+    // The desktop's writable store, seeded with a session its host knows.
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("workspace.json");
+    let store = std::sync::Arc::new(WorkspaceStore::open(&path).unwrap());
+    let key = "default/tmux:hq-abcdef012345";
+    // Publish the session like a live inventory would, then carry its entry
+    // through a layout write: a layout save must not create eligibility for
+    // an unknown session on its own.
+    store
+        .sync_cached_units(
+            "default",
+            vec![json!({
+                "key": key,
+                "id": "hq-abcdef012345",
+                "provider": "terminal",
+                "kind": "external-tmux",
+                "title": "fixture",
+                "cwd": "",
+                "state": "idle",
+            })],
+        )
+        .unwrap();
+    let mut layout = store.document().unwrap()["workspace"].clone();
+    layout["metadata"][key] = json!({"pinned": false, "project": "", "notes": ""});
+    store.save_workspace(&layout).unwrap();
+
+    // The companion gateway shares that store instead of a startup copy.
+    let (access, cookie) = access_fixture();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(serve(
+        listener,
+        access,
+        Bootstrap {
+            settings: json!({"hosts": []}),
+            metadata: json!({}),
+            attention: json!([]),
+        },
+        Some(std::sync::Arc::clone(&store)),
+        None,
+        CompanionAssets::default(),
+        None,
+        None,
+    ));
+
+    // The phone sees the seeded metadata live, not the empty startup copy.
+    let mut request = format!("ws://{addr}/api/v1/socket")
+        .into_client_request()
+        .unwrap();
+    let headers = request.headers_mut();
+    headers.insert("host", HOST.parse().unwrap());
+    headers.insert("origin", ORIGIN.parse().unwrap());
+    headers.insert("cookie", cookie.parse().unwrap());
+    let (mut socket, _) = connect_async(request).await.unwrap();
+    let connected = message(&mut socket).await;
+    assert_eq!(connected["event"], "connected");
+    assert_eq!(connected["value"]["metadata"][key]["pinned"], json!(false));
+
+    // A second connected device (the PWA refresh path) joins before the pin.
+    let mut second = format!("ws://{addr}/api/v1/socket")
+        .into_client_request()
+        .unwrap();
+    let headers = second.headers_mut();
+    headers.insert("host", HOST.parse().unwrap());
+    headers.insert("origin", ORIGIN.parse().unwrap());
+    headers.insert("cookie", cookie.parse().unwrap());
+    let (mut listener_socket, _) = connect_async(second).await.unwrap();
+    assert_eq!(message(&mut listener_socket).await["event"], "connected");
+
+    // The phone's pin commits through the shared store.
+    socket
+        .send(Message::Text(
+            json!({"id": "pin", "method": "session:pin", "args": [key, true]})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        message(&mut socket).await,
+        json!({"id": "pin", "result": true})
+    );
+    assert_eq!(
+        store.document().unwrap()["workspace"]["metadata"][key]["pinned"],
+        json!(true)
+    );
+    // The deployed gateway fans the pin out to every connected device:
+    // `session:pinned` first, then the refreshed `state:updated` the PWA
+    // listens for. The originating device sees the same fan-out (the PWA
+    // refreshes its state on its own pin), so its two events precede the
+    // later `state` reply.
+    let pinned_event = message(&mut listener_socket).await;
+    assert_eq!(pinned_event["event"], "session:pinned");
+    assert_eq!(pinned_event["value"], json!({"key": key, "pinned": true}));
+    let state_event = message(&mut listener_socket).await;
+    assert_eq!(state_event["event"], "state:updated");
+    assert_eq!(state_event["value"]["metadata"][key]["pinned"], json!(true));
+    let own_pinned = message(&mut socket).await;
+    assert_eq!(own_pinned["event"], "session:pinned");
+    let own_state = message(&mut socket).await;
+    assert_eq!(own_state["event"], "state:updated");
+    assert_eq!(own_state["value"]["metadata"][key]["pinned"], json!(true));
+
+    // A desktop edit propagates to the phone without a reconnect.
+    store
+        .set_session_metadata(key, MetadataField::Project, json!("desktop project"))
+        .unwrap();
+    socket
+        .send(Message::Text(
+            json!({"id": "state", "method": "state", "args": []})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let state = message(&mut socket).await;
+    assert_eq!(
+        state["result"]["metadata"][key]["project"],
+        json!("desktop project")
+    );
+    assert_eq!(state["result"]["metadata"][key]["pinned"], json!(true));
+    drop(socket);
+    drop(listener_socket);
+
+    // Stop the listener and release the gateway's store reference before the
+    // restart check.
+    task.abort();
+    let _ = task.await;
+    drop(store);
+
+    // After a restart, the pin and the project label survive in the store.
+    let store = WorkspaceStore::open(&path).unwrap();
+    let entry = store.document().unwrap()["workspace"]["metadata"][key].clone();
+    assert_eq!(entry["pinned"], json!(true));
+    assert_eq!(entry["project"], json!("desktop project"));
 }
