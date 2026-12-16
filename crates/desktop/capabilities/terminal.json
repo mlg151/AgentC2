@@ -24,6 +24,7 @@
     "allow-chat-worker-resume",
     "allow-chat-worker-receipt",
     "allow-chat-worker-capabilities",
+    "allow-chat-worker-selected-host",
     "allow-attention-inbox",
     "allow-attention-acknowledge",
     "allow-local-host-resources"

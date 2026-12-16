@@ -31,6 +31,7 @@ fn main() {
             "chat_worker_resume",
             "chat_worker_receipt",
             "chat_worker_capabilities",
+            "chat_worker_selected_host",
             "attention_inbox",
             "attention_acknowledge",
             "local_host_resources",

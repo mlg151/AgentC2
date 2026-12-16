@@ -14,13 +14,15 @@
 
 use std::{collections::BTreeMap, sync::OnceLock, time::Duration};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// The host the persistent worker runs on. `Local` is this machine's deployed
 /// worker directory; `Ssh` is a remote host reached with the deployed strict,
-/// non-interactive SSH arguments (host-key checking on).
-#[derive(Deserialize)]
+/// non-interactive SSH arguments (host-key checking on). Serializable so the
+/// renderer can discover the app's selected host and route every chat
+/// operation back through it.
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ChatHost {
     Local,
