@@ -9,7 +9,8 @@ use super::{Route, read_tmux, tmux_command, validate_name};
 // tmux substitutes underscores for tabs in the C locale (common over SSH).
 const FORMAT: &str = concat!(
     "#{q:session_name}|#{session_attached}|#{pane_dead}|#{q:@hq_provider}|#{q:pane_current_command}|",
-    "#{pane_dead_status}|#{pane_pid}|#{q:@hq_process_exit}|#{q:@hq_title}",
+    "#{pane_dead_status}|#{pane_pid}|#{q:@hq_process_exit}|#{q:@hq_title}|",
+    "#{q:@hq_roe}|#{q:@hq_cwd}|#{q:@hq_preset_id}",
 );
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -27,6 +28,13 @@ pub struct TmuxSession {
     /// Output bytes per ten-second bucket for the attached session, oldest
     /// first. Read-only rows the preview is not attached to report zeros.
     pub activity: [usize; 5],
+    /// The launch's Rules of Engagement profile (`@hq_roe`); empty for rows
+    /// the deployed helper never stamped.
+    pub roe_profile: String,
+    /// The launch's working directory (`@hq_cwd`); empty when never stamped.
+    pub cwd: String,
+    /// The launch preset's id (`@hq_preset_id`); empty for a plain launch.
+    pub preset_id: String,
 }
 
 /// Inventory of AgentC2-managed and provider-owned tmux sessions on an explicit
@@ -36,28 +44,109 @@ pub async fn list_sessions(route: Route<'_>, home: &Path) -> io::Result<Vec<Tmux
 }
 
 fn inventory_command(route: Route<'_>, home: &Path) -> io::Result<CommandBuilder> {
-    let mut command = tmux_command(route, home, false)?;
-    // OpenSSH joins remote arguments for the login shell. Quote only this
-    // static format; local tmux and WSL receive it as an argv element.
-    let format = if matches!(route, Route::Ssh { .. }) {
-        format!("'{FORMAT}'")
-    } else {
-        FORMAT.to_owned()
-    };
-    command.args(["list-sessions", "-F", &format]);
-    Ok(command)
+    tmux_command(route, home, false, &["list-sessions", "-F", FORMAT])
 }
 
 /// End a managed session on the host with `tmux kill-session`, as the deployed
 /// stop does. The caller owns the ownership checks; this only sends the command.
 pub async fn kill_session(route: Route<'_>, home: &Path, name: &str) -> io::Result<()> {
-    validate_name(name)?;
-    let mut command = tmux_command(route, home, false)?;
-    command.args(["kill-session", "-t", name]);
+    // The session's unique id binds the kill to the exact session: a bare or
+    // `=`-prefixed name can resolve to another target once this one is gone.
+    let id = match session_id(route, home, name).await? {
+        Some(id) => id,
+        None => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the tmux session no longer exists",
+            ));
+        }
+    };
+    let command = tmux_command(route, home, false, &["kill-session", "-t", &id])?;
     timeout(Duration::from_secs(15), read_tmux(&command, 64 * 1024))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux stop timed out"))?
         .map(|_| ())
+}
+
+/// The tmux session's unique numeric id, or `None` when no session has this
+/// exact name. The id is resolved through `list-sessions`, which matches
+/// names exactly: that avoids both the prefix ambiguity of a bare tmux
+/// target and tmux 3.6's patchy `=` exact-match support (which `set-option`,
+/// `send-keys`, and `display-message` formats do not honour). Session ids
+/// are unique per server and never reused by a live session, so a mutation
+/// bound to one can never redirect to another target.
+pub async fn session_id(route: Route<'_>, home: &Path, name: &str) -> io::Result<Option<String>> {
+    validate_name(name)?;
+    let command = tmux_command(
+        route,
+        home,
+        false,
+        &["list-sessions", "-F", "#{session_id}\t#{session_name}"],
+    )?;
+    let text = match timeout(Duration::from_secs(15), read_tmux(&command, 64 * 1024)).await {
+        // A clean host with no tmux server reads as absent, exactly as the
+        // deployed `tmux_option` does; only a timeout is an error.
+        Ok(Ok(text)) => text,
+        Ok(Err(_)) => return Ok(None),
+        Err(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "tmux session listing timed out",
+            ));
+        }
+    };
+    for line in String::from_utf8_lossy(&text).lines() {
+        let Some((id, session_name)) = line.split_once('\t') else {
+            continue;
+        };
+        // tmux prints session ids with a `$` prefix, like `%` for panes, and
+        // targets accept that prefixed form directly.
+        if session_name == name
+            && id.strip_prefix('$').is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        {
+            return Ok(Some(id.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether a session with this exact name exists right now. Retries and
+/// cleanup reconcile with this instead of assuming the previous attempt failed.
+pub async fn session_exists(route: Route<'_>, home: &Path, name: &str) -> io::Result<bool> {
+    Ok(session_id(route, home, name).await?.is_some())
+}
+
+/// Read one tmux session option verbatim, as the deployed create does before
+/// stamping a chat placeholder. Mirrors the deployed `tmux_option`: an unset
+/// option, a missing session, and an unreachable host all read back as absent,
+/// so a clean host with no tmux server still takes the create path and the
+/// error surfaces from the command that actually needs the session.
+pub async fn session_option(
+    route: Route<'_>,
+    home: &Path,
+    name: &str,
+    option: &str,
+) -> Option<String> {
+    // The id binds the read to the exact session; an unreachable host, a
+    // missing session, and an unset option all read as absent, as deployed.
+    let id = session_id(route, home, name).await.ok()??;
+    // The deployed `tmux_option` syntax: `-qv` reads one option verbatim and
+    // reports an unset option as empty instead of an error.
+    let command = tmux_command(
+        route,
+        home,
+        false,
+        &["show-options", "-qv", "-t", &id, option],
+    )
+    .ok()?;
+    let text = timeout(Duration::from_secs(15), read_tmux(&command, 64 * 1024))
+        .await
+        .ok()?
+        .ok()?;
+    let value = String::from_utf8_lossy(&text).trim().to_owned();
+    (!value.is_empty()).then_some(value)
 }
 
 /// Set the display title of a managed session. This is a tmux *option*
@@ -69,33 +158,127 @@ pub async fn set_session_title(
     name: &str,
     title: &str,
 ) -> io::Result<()> {
-    validate_name(name)?;
-    let mut command = tmux_command(route, home, false)?;
-    command.args(["set-option", "-t", name, "--", "@hq_title", title]);
+    // set-option does not accept the `=` prefix either: the title lands on
+    // the session's unique id, never on a same-name replacement.
+    let id = match session_id(route, home, name).await? {
+        Some(id) => id,
+        None => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the tmux session no longer exists",
+            ));
+        }
+    };
+    let command = tmux_command(
+        route,
+        home,
+        false,
+        &["set-option", "-t", &id, "--", "@hq_title", title],
+    )?;
     timeout(Duration::from_secs(15), read_tmux(&command, 64 * 1024))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux rename timed out"))?
         .map(|_| ())
 }
 
-/// Rename a managed session on the host with `tmux rename-session`. Keystrokes
-/// would be swallowed by whatever runs in the pane, exactly as for stop.
-pub async fn rename_session(route: Route<'_>, home: &Path, from: &str, to: &str) -> io::Result<()> {
-    validate_name(from)?;
-    validate_name(to)?;
-    let mut command = tmux_command(route, home, false)?;
-    command.args(["rename-session", "-t", from, to]);
+/// Interrupt the foreground process in a managed session with `C-c`, exactly
+/// as the deployed `managed_action` interrupt does. A keystroke, not a tmux
+/// session command: it signals whatever runs in the pane and never ends it.
+pub async fn interrupt_session(route: Route<'_>, home: &Path, name: &str) -> io::Result<()> {
+    // send-keys targets a pane and does not accept the `=` prefix, so the
+    // keystroke rides the session's unique id: a session that died since the
+    // lookup can never redirect C-c to another target.
+    let id = match session_id(route, home, name).await? {
+        Some(id) => id,
+        None => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the tmux session no longer exists",
+            ));
+        }
+    };
+    let command = tmux_command(route, home, false, &["send-keys", "-t", &id, "C-c"])?;
     timeout(Duration::from_secs(15), read_tmux(&command, 64 * 1024))
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux rename timed out"))?
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux interrupt timed out"))?
         .map(|_| ())
+}
+
+/// Run one non-tmux command on the route's host with the same strict SSH
+/// arguments and process bounds as the tmux helpers, and return its stdout.
+/// The deployed create uses this shape of host call for the steps tmux cannot
+/// do (resolving the user's login shell); argv never passes through a shell.
+pub async fn run_host_command(route: Route<'_>, home: &Path, argv: &[&str]) -> io::Result<String> {
+    let mut command = match route {
+        Route::Local => {
+            let (program, args) = argv.split_first().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "Host command is empty")
+            })?;
+            let mut command = portable_pty::CommandBuilder::new(program);
+            command.args(args);
+            command.cwd(home);
+            command
+        }
+        Route::Ssh { target, port } => {
+            if port == 0
+                || target.len() > 255
+                || !target
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                || !target
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.@:[]-".contains(&b))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid SSH target or port",
+                ));
+            }
+            // The same remote-line rule as tmux: OpenSSH joins argv without
+            // escaping, so every element is quoted for the remote shell and
+            // the whole command rides as one argument after the target.
+            let mut line = String::new();
+            for (index, arg) in argv.iter().enumerate() {
+                if index > 0 {
+                    line.push(' ');
+                }
+                line.push_str(&crate::launch::shlex_join(arg));
+            }
+            let mut ssh = portable_pty::CommandBuilder::new(super::ssh_binary());
+            ssh.args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-p",
+                &port.to_string(),
+                "-T",
+                "--",
+                target,
+                &line,
+            ]);
+            ssh
+        }
+    };
+    command.env("TERM", super::TERM);
+    let text = timeout(Duration::from_secs(15), read_tmux(&command, 64 * 1024))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "host command timed out"))??;
+    String::from_utf8(text).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "host command output is not UTF-8",
+        )
+    })
 }
 
 /// Run one tmux argv on the route, for commands the preview assembles itself
 /// (a launch), with the same transport rules as the rest of the terminal.
 pub async fn run_tmux(route: Route<'_>, home: &Path, args: &[&str]) -> io::Result<()> {
-    let mut command = tmux_command(route, home, false)?;
-    command.args(args);
+    let command = tmux_command(route, home, false, args)?;
     timeout(Duration::from_secs(30), read_tmux(&command, 256 * 1024))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux command timed out"))?
@@ -111,18 +294,74 @@ async fn list(command: &CommandBuilder) -> io::Result<Vec<TmuxSession>> {
     Ok(text.lines().filter_map(session).collect())
 }
 
+/// Undo the tmux `q:` format escaping. tmux prefixes characters that could
+/// confuse a shell — space, quote, dollar, the delimiter itself — with a
+/// backslash, while the deployed inventory reads raw option values, so the
+/// Rust reader must strip them back. A value tmux never escaped passes
+/// through unchanged, and an older tmux that escapes fewer characters keeps
+/// working for the same reason.
+/// Split a tmux format line on at most `count` unescaped `|` delimiters. A
+/// backslash escapes the next byte, so `\|` inside a field stays in it.
+fn split_unescaped(line: &str, count: usize) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut fields = Vec::new();
+    let mut start = 0;
+    let mut index = 0;
+    while index < bytes.len() && fields.len() + 1 < count {
+        match bytes[index] {
+            b'\\' if index + 1 < bytes.len() => index += 2,
+            b'|' => {
+                fields.push(&line[start..index]);
+                start = index + 1;
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    fields.push(&line[start..]);
+    fields
+}
+
+fn unescape_format(value: &str) -> String {
+    let mut unescaped = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(escaped) = chars.next() {
+                unescaped.push(escaped);
+            }
+        } else {
+            unescaped.push(ch);
+        }
+    }
+    unescaped
+}
+
 fn session(line: &str) -> Option<TmuxSession> {
-    // Eight fields in older fixtures, nine once `@hq_title` is present.
-    let mut fields = line.splitn(9, '|');
+    // Eight fields in older fixtures, nine once `@hq_title` is present, and
+    // twelve once the launch metadata (`@hq_roe`, `@hq_cwd`, `@hq_preset_id`)
+    // is stamped. Older rows keep empty metadata.
+    // Split on unescaped `|` only: tmux escapes a literal pipe inside a field
+    // as `\|`, so a naive split lets a title containing a pipe shift every
+    // following metadata field.
+    let fields = split_unescaped(line, 12);
+    let mut fields = fields.into_iter();
     let (name, attached, dead, option, command) = (
         fields.next()?,
         fields.next()?,
         fields.next()?,
-        fields.next()?,
-        fields.next()?,
+        unescape_format(fields.next()?),
+        unescape_format(fields.next()?),
     );
-    let (status, pid, recorded) = (fields.next()?, fields.next()?, fields.next()?);
-    let title = fields.next().unwrap_or_default();
+    let (status, pid, recorded) = (
+        fields.next()?,
+        fields.next()?,
+        unescape_format(fields.next()?),
+    );
+    let title = unescape_format(fields.next().unwrap_or_default());
+    let roe_profile = unescape_format(fields.next().unwrap_or_default());
+    let cwd = unescape_format(fields.next().unwrap_or_default());
+    let preset_id = unescape_format(fields.next().unwrap_or_default());
     if validate_name(name).is_err() || name.contains(':') {
         return None;
     }
@@ -137,7 +376,7 @@ fn session(line: &str) -> Option<TmuxSession> {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     });
-    let provider = match (managed, option) {
+    let provider = match (managed, option.as_str()) {
         (true, "terminal") => Some("terminal"),
         (true, "codex") => Some("codex"),
         (true, "claude") => Some("claude"),
@@ -148,7 +387,7 @@ fn session(line: &str) -> Option<TmuxSession> {
     let (provider, kind) = match provider {
         Some(provider) => (provider, "managed"),
         None => (
-            match command {
+            match command.as_str() {
                 "codex" => "codex",
                 "claude" => "claude",
                 "agy" => "antigravity",
@@ -185,14 +424,53 @@ fn session(line: &str) -> Option<TmuxSession> {
         state,
         attached,
         exit_code,
-        title: title.into(),
+        title,
         activity: [0; 5],
+        roe_profile,
+        cwd,
+        preset_id,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_q_format_escaping_round_trips_titles_with_spaces() {
+        // tmux's `q:` escapes spaces, quotes, dollars, and delimiters with a
+        // backslash; the deployed reader sees raw values, so the parser must
+        // strip them back. What tmux never escaped passes through untouched.
+        assert_eq!(
+            unescape_format("AgentC2\\ launch\\ permissions\\ test"),
+            "AgentC2 launch permissions test"
+        );
+        assert_eq!(
+            unescape_format("a\\ b\\\\c\\\"d\\'e\\$f\\|g"),
+            "a b\\c\"d'e$f|g"
+        );
+        assert_eq!(unescape_format("plain"), "plain");
+        assert_eq!(unescape_format(""), "");
+        // The stamped metadata rides the same escaping: a cwd with a space and
+        // a title with a delimiter both survive the round trip.
+        let stamped =
+            session("hq-012345abcdef|0|0|codex|sh||12||My\\ title|full|/work\\ space|codex-preset")
+                .unwrap();
+        assert_eq!(stamped.title, "My title");
+        assert_eq!(stamped.cwd, "/work space");
+        assert_eq!(stamped.preset_id, "codex-preset");
+        assert_eq!(stamped.roe_profile, "full");
+        // A literal pipe inside a field arrives escaped (`\|`): the split must
+        // not treat it as a delimiter, or every later field shifts.
+        let piped = session(
+            "hq-012345abcdef|0|0|codex|sh||12||My\\ title\\|with\\ pipe|full|/work|codex-preset",
+        )
+        .unwrap();
+        assert_eq!(piped.title, "My title|with pipe");
+        assert_eq!(piped.roe_profile, "full");
+        assert_eq!(piped.cwd, "/work");
+        assert_eq!(piped.preset_id, "codex-preset");
+    }
 
     #[test]
     fn parses_deployed_provider_rules_and_quotes_remote_format() {
@@ -208,6 +486,9 @@ mod tests {
                 exit_code: Some(37),
                 title: String::new(),
                 activity: [0; 5],
+                roe_profile: String::new(),
+                cwd: String::new(),
+                preset_id: String::new(),
             }
         );
         // A ninth field carries the saved title; an eight-field line leaves it empty.
@@ -217,6 +498,12 @@ mod tests {
                 .title,
             "Rust client"
         );
+        // The launch metadata fields ride along when the helper stamps them.
+        let stamped =
+            session("hq-012345abcdef|0|0|codex|sh||12||Title|gated|/work|codex-preset").unwrap();
+        assert_eq!(stamped.roe_profile, "gated");
+        assert_eq!(stamped.cwd, "/work");
+        assert_eq!(stamped.preset_id, "codex-preset");
         let external = session("external|0|0|codex|agy||12|").unwrap();
         assert_eq!(
             (
@@ -267,10 +554,10 @@ mod tests {
             Path::new("."),
         )
         .unwrap();
-        assert_eq!(
-            ssh.get_argv()[15..],
-            ["list-sessions", "-F", &format!("'{FORMAT}'")]
-        );
+        // The whole tmux invocation rides as one quoted remote line after the
+        // target, so the format string survives OpenSSH's unescaped join.
+        let expected = format!("env TERM=xterm-256color tmux list-sessions -F '{FORMAT}'");
+        assert_eq!(ssh.get_argv()[12..], [expected.as_str()]);
     }
 
     #[cfg(target_os = "linux")]

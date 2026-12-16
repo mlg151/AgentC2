@@ -94,6 +94,36 @@ fn resolves_the_ssh_binary_like_the_deployed_helper_on_every_platform() {
 }
 
 #[test]
+fn remote_lines_quote_arguments_that_carry_spaces_and_metacharacters() {
+    // The deployed helper never put a multi-word command through ssh argv;
+    // the preview does for launches, renames, and inventory, so a title,
+    // path, or wrapper with a space must survive OpenSSH's unescaped join.
+    let route = Route::Ssh {
+        target: "qa@localhost",
+        port: 22,
+    };
+    let command = tmux_command(
+        route,
+        Path::new("."),
+        false,
+        &[
+            "set-option",
+            "-t",
+            "hq-012345abcdef",
+            "@hq_title",
+            "My 'quoted' $title",
+        ],
+    )
+    .unwrap();
+    let line = command.get_argv().last().unwrap().to_str().unwrap();
+    assert_eq!(
+        line,
+        "env TERM=xterm-256color tmux set-option -t hq-012345abcdef @hq_title 'My '\\''quoted'\\'' $title'",
+        "{line}"
+    );
+}
+
+#[test]
 fn ssh_attachment_keeps_host_verification_and_rejects_command_syntax() {
     let route = Route::Ssh {
         target: "user@dev-box",
@@ -120,12 +150,10 @@ fn ssh_attachment_keeps_host_verification_and_rejects_command_syntax() {
             "-tt",
             "--",
             "user@dev-box",
-            "env",
-            "TERM=xterm-256color",
-            "tmux",
-            "attach-session",
-            "-t",
-            "=hq-012345abcdef",
+            // One remote line: OpenSSH joins argv without escaping, so every
+            // tmux argument is quoted for the remote shell before it rides
+            // after the target.
+            "env TERM=xterm-256color tmux attach-session -t =hq-012345abcdef",
         ]
     );
     // A non-tty helper call never adds the interactive liveness options.
@@ -207,7 +235,10 @@ fn ssh_attachment_keeps_host_verification_and_rejects_command_syntax() {
     // than a session. Attaching still names it exactly, so tmux never treats the
     // suffix as a pane or window selector.
     let windowed = attach_command(route, "hq:0.1", Path::new(".")).unwrap();
-    assert_eq!(windowed.get_argv().last().unwrap(), "=hq:0.1");
+    assert_eq!(
+        windowed.get_argv().last().unwrap(),
+        "env TERM=xterm-256color tmux attach-session -t =hq:0.1"
+    );
     let capture = history::history_command(route, "hq-012345abcdef", Path::new(".")).unwrap();
     assert!(
         capture
@@ -217,16 +248,8 @@ fn ssh_attachment_keeps_host_verification_and_rejects_command_syntax() {
     );
     assert!(capture.get_argv().iter().any(|arg| arg == "-T"));
     assert_eq!(
-        capture.get_argv()[15..],
-        [
-            "capture-pane",
-            "-p",
-            "-J",
-            "-t",
-            "=hq-012345abcdef:",
-            "-S",
-            "-50000"
-        ]
+        capture.get_argv()[12..],
+        ["env TERM=xterm-256color tmux capture-pane -p -J -t =hq-012345abcdef: -S -50000"]
     );
     assert!(history::history_command(route, "name:other-window", Path::new(".")).is_err());
     for bad in ["", "bad;id", "$(id)", "two words", "bad\nname"] {

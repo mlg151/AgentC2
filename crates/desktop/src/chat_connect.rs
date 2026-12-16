@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 /// operation back through it.
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
+#[derive(Clone)]
 pub enum ChatHost {
     Local,
     Ssh { target: String, port: u16 },
@@ -189,6 +190,13 @@ async fn run_chat(
     })
     .await
     .map_err(|_| "Chat worker request failed")?
+}
+
+/// Submit one v1 command to the worker on this host. The launch dialog's
+/// structured-chat create uses this for its single create command; a lost
+/// acknowledgement is resolved by receipt lookup, never resubmission.
+pub(super) async fn submit_chat_command(host: ChatHost, request: Value) -> Result<Value, String> {
+    run_chat(host, request, false, HELPER_TIMEOUT).await
 }
 
 /// Establish or recover the persistent worker on the selected host and report

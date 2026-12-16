@@ -12,7 +12,8 @@ mod inventory;
 pub(crate) use history::MAX_HISTORY_CHARS;
 pub use history::{RetainedHistory, TerminalHistory};
 pub use inventory::{
-    TmuxSession, kill_session, list_sessions, rename_session, run_tmux, set_session_title,
+    TmuxSession, interrupt_session, kill_session, list_sessions, run_host_command, run_tmux,
+    session_exists, session_id, session_option, set_session_title,
 };
 
 const TERM: &str = "xterm-256color";
@@ -139,10 +140,13 @@ async fn read_tmux(command: &CommandBuilder, limit: u64) -> io::Result<Vec<u8>> 
 
 fn attach_command(route: Route<'_>, name: &str, home: &Path) -> io::Result<CommandBuilder> {
     validate_name(name)?;
-    let mut command = tmux_command(route, home, true)?;
     // Exact targeting avoids falling through to another session on a stale name.
-    command.args(["attach-session", "-t", &format!("={name}")]);
-    Ok(command)
+    tmux_command(
+        route,
+        home,
+        true,
+        &["attach-session", "-t", &format!("={name}")],
+    )
 }
 
 fn validate_name(name: &str) -> io::Result<()> {
@@ -160,7 +164,12 @@ fn validate_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn tmux_command(route: Route<'_>, home: &Path, tty: bool) -> io::Result<CommandBuilder> {
+fn tmux_command(
+    route: Route<'_>,
+    home: &Path,
+    tty: bool,
+    args: &[&str],
+) -> io::Result<CommandBuilder> {
     let mut command = match route {
         Route::Local => local_tmux(home),
         Route::Ssh { target, port } => {
@@ -200,22 +209,39 @@ fn tmux_command(route: Route<'_>, home: &Path, tty: bool) -> io::Result<CommandB
                     "ServerAliveCountMax=2",
                 ]);
             }
+            // OpenSSH joins its command arguments into one remote line without
+            // escaping them, so quote every tmux argument for a POSIX shell
+            // and hand the whole line over as a single argument after the
+            // target. Without this, a title, path, or launch wrapper carrying
+            // a space is re-split by the remote shell before tmux sees it.
             ssh.args([
                 "-p",
                 &port.to_string(),
                 if tty { "-tt" } else { "-T" },
                 "--",
                 target,
-                "env",
-                "TERM=xterm-256color",
-                "tmux",
+                &remote_tmux_line(args),
             ]);
             ssh
         }
     };
+    if matches!(route, Route::Local) {
+        command.args(args);
+    }
     command.env("TERM", TERM);
     command.cwd(home);
     Ok(command)
+}
+
+/// The remote command line for one tmux argv: the environment tmux needs,
+/// then every argument quoted so the remote shell yields it unchanged.
+fn remote_tmux_line(args: &[&str]) -> String {
+    let mut line = String::from("env TERM=xterm-256color tmux");
+    for arg in args {
+        line.push(' ');
+        line.push_str(&crate::launch::shlex_join(arg));
+    }
+    line
 }
 
 #[cfg(target_os = "windows")]

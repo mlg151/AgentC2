@@ -40,8 +40,8 @@ use tauri::{
 };
 use terminal::{
     Preview, Startup, terminal_attach, terminal_create, terminal_detach, terminal_history,
-    terminal_input, terminal_inventory, terminal_poll, terminal_previews, terminal_reconnect,
-    terminal_rename, terminal_resize, terminal_snapshot, terminal_stop,
+    terminal_input, terminal_interrupt, terminal_inventory, terminal_poll, terminal_previews,
+    terminal_reconnect, terminal_rename, terminal_resize, terminal_snapshot, terminal_stop,
 };
 use tokio::net::TcpListener;
 
@@ -68,7 +68,7 @@ type LocalSampler = Arc<Mutex<agentc2_host::health::LocalSampler>>;
 /// (`--workspace-snapshot` / `--discover-workspace`) or the live store
 /// (`--discover-workspace --workspace-writable`), whose metadata edits are
 /// real, atomically saved writes to the deployed file.
-enum WorkspaceHandle {
+pub(crate) enum WorkspaceHandle {
     Snapshot(WorkspaceSnapshot),
     Store(Arc<WorkspaceStore>),
 }
@@ -116,6 +116,7 @@ fn with_terminal<R: tauri::Runtime>(
             terminal_history,
             terminal_create,
             terminal_stop,
+            terminal_interrupt,
             terminal_rename,
             terminal_previews,
             overwatch_undock,
@@ -1319,9 +1320,10 @@ mod tests {
         );
         for (cmd, body) in [
             ("terminal_stop", InvokeBody::default()),
+            ("terminal_interrupt", InvokeBody::default()),
             (
                 "terminal_rename",
-                InvokeBody::Json(json!({"to": "hq-abcdef012345"})),
+                InvokeBody::Json(json!({"title": "Renamed session"})),
             ),
         ] {
             let mut call = request(cmd, local);
@@ -1333,7 +1335,7 @@ mod tests {
             );
         }
         let mut rename = request("terminal_rename", local);
-        rename.body = InvokeBody::Json(json!({"to": "preview-1"}));
+        rename.body = InvokeBody::Json(json!({"title": "preview-1"}));
         assert!(test::get_ipc_response(&main, rename).is_err());
         // The inbox reduces a managed session's hook log and acknowledges a
         // signature durably; a second read reports it acknowledged.

@@ -104,6 +104,15 @@ impl Preview {
         self.ssh.clone()
     }
 
+    /// The same host as a chat-worker target, for the launch capability gate.
+    pub(super) fn chat_host(&self) -> crate::chat_connect::ChatHost {
+        self.ssh
+            .clone()
+            .map_or(crate::chat_connect::ChatHost::Local, |(target, port)| {
+                crate::chat_connect::ChatHost::Ssh { target, port }
+            })
+    }
+
     fn route(&self) -> Route<'_> {
         self.ssh
             .as_ref()
@@ -137,44 +146,325 @@ fn ensure_unshared(shared: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Create and attach a managed terminal session running `command` in `cwd`.
-/// The preview names it and owns the launch; the provider's own invocation
-/// stays with the operator, who passes the command they want to run.
+/// The saved presets the launch dialog can offer, from the workspace surface
+/// the preview was started with. A snapshot or a live store both expose the
+/// deployed settings section; an invalid entry is skipped, never fatal.
+fn workspace_presets(
+    workspace: &Option<crate::WorkspaceHandle>,
+) -> Vec<agentc2_core::launch::Preset> {
+    let settings = match workspace {
+        Some(crate::WorkspaceHandle::Snapshot(snapshot)) => Some(snapshot.settings.clone()),
+        Some(crate::WorkspaceHandle::Store(store)) => {
+            store.snapshot().map(|snapshot| snapshot.settings).ok()
+        }
+        None => None,
+    };
+    settings
+        .as_ref()
+        .and_then(|settings| settings.get("presets"))
+        .and_then(serde_json::Value::as_array)
+        .map(|presets| {
+            presets
+                .iter()
+                .filter_map(|preset| serde_json::from_value(preset.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Create and attach a managed session: the plain login shell by default, or
+/// a configured provider preset with the deployed launch rules (ROE profile,
+/// resume path, starting instructions). The preview names it and owns the
+/// launch; the host resolves the account's login shell and runs the command.
 #[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the deployed launch request is a flat object at the IPC boundary"
+)]
 pub(super) async fn terminal_create(
     preview: State<'_, Preview>,
+    workspace: State<'_, Option<crate::WorkspaceHandle>>,
     cwd: String,
-) -> Result<String, String> {
+    provider: Option<String>,
+    preset_id: Option<String>,
+    command: Option<String>,
+    args: Option<String>,
+    title: Option<String>,
+    instructions: Option<String>,
+    conversation_id: Option<String>,
+    agent_id: Option<String>,
+    transport: Option<String>,
+    roe_profile: Option<String>,
+    launch_id: Option<String>,
+) -> Result<CreateOutcome, String> {
     let shared = preview
         .lock()?
         .as_ref()
         .is_some_and(|terminal| terminal.shared.is_some());
     ensure_unshared(shared)?;
-    let name = super::session_ops::new_session_name()?;
-    // A managed terminal session runs the operator's shell; the worker owns the
-    // provider launch, so the preview does not guess a provider command.
-    let command = vec!["sh".to_owned(), "-l".to_owned()];
-    let launch = super::session_ops::launch_plan(&name, "terminal", &cwd, &command)?;
-    super::session_ops::create(preview.route(), &preview.home, &launch).await?;
-    // Attach through the same path as an existing session, so control and the
-    // phone work. Do not pre-seed the attachment: `terminal_attach` validates
-    // against the live inventory and a pre-seeded entry would look unshared but
-    // also un-attached.
-    // This preview created the session, so it may stop it.
-    if let Some(terminal) = preview.lock()?.as_mut() {
-        terminal.managed = true;
+    let request = super::session_ops::CreateRequest {
+        provider,
+        preset_id,
+        command,
+        args,
+        cwd,
+        title,
+        instructions,
+        conversation_id,
+        agent_id,
+        transport,
+        roe_profile,
+        launch_id: launch_id.clone(),
+    };
+    // One operation identity through retry: the dialog's launch ID fixes the
+    // managed name, so a retry reconciles the same session instead of minting
+    // a fresh one while a partial launch may still be running.
+    let name = match launch_id.as_deref() {
+        Some(launch_id) => agentc2_core::launch::managed_name_from_launch_id(launch_id)?,
+        None => agentc2_core::launch::new_session_name()?,
+    };
+    // A plain terminal launch runs the account's login shell, resolved on the
+    // host; provider launches never need it.
+    let shell = super::session_ops::login_shell(preview.route(), &preview.home).await;
+    let plan = super::session_ops::provider_plan(
+        &request,
+        &workspace_presets(workspace.inner()),
+        &shell,
+        workspace_roe_default(workspace.inner()).as_deref(),
+    )?;
+    // The deployed create resolves an empty working directory to the host's
+    // home and refuses a directory that does not exist; never fall back to
+    // home for a path the user supplied.
+    let mut plan = plan;
+    if plan.cwd.is_empty() {
+        plan.cwd = preview.home.to_string_lossy().into_owned();
     }
-    let name = launch.name.clone();
-    terminal_attach(preview, name.clone()).await?;
-    // The view opens when the selected name changes, so hand the name back.
-    Ok(name)
+    check_workdir(preview.route(), &preview.home, &plan.cwd).await?;
+    // Structured chat is offered only when the worker reports support; the
+    // refusal names the Terminal fallback, exactly as deployed.
+    if plan.window == "chat" {
+        let host = preview.chat_host();
+        let reports = crate::chat_connect::chat_worker_capabilities(host.clone(), None)
+            .await
+            .map_err(|error| {
+                format!(
+                    "{error}. Select Terminal in the launch dialog to use the existing CLI flow."
+                )
+            })?;
+        let reports: Vec<agentc2_core::launch::Capability> = serde_json::from_value(reports)
+            .map_err(|_| "Worker did not report the full provider capability set".to_owned())?;
+        agentc2_core::launch::require_chat_capability(&plan.provider, "chat", &reports)?;
+        // The deployed structured chat: a stamped placeholder plus one worker
+        // command. The terminal view opens on the placeholder like any other
+        // managed session.
+        super::session_ops::create_chat_session(
+            preview.route(),
+            &preview.home,
+            &name,
+            &plan,
+            host,
+            request.conversation_id.as_deref(),
+        )
+        .await?;
+        // A created session is reported even when the attach fails: the user
+        // must never retry a launch that already exists on the host.
+        let attached = attach_session(&preview, &name, true).await.is_ok();
+        return Ok(CreateOutcome {
+            name,
+            attached,
+            error: None,
+        });
+    }
+    let launch = super::session_ops::ProviderLaunch {
+        provider: &plan.provider,
+        cwd: &plan.cwd,
+        title: &plan.title,
+        window: plan.window,
+        launch: &plan.launch,
+        roe_profile: &plan.roe_profile,
+        preset_id: &plan.preset_id,
+    };
+    super::session_ops::create_provider(preview.route(), &preview.home, &name, &launch).await?;
+    // Attach through the same path as an existing session, so control and the
+    // phone work. Do not pre-seed the attachment: the attach validates against
+    // the live inventory. This preview created the session, so the attachment
+    // carries the managed flag that authorizes stopping it.
+    match attach_session(&preview, &name, true).await {
+        Ok(_) => Ok(CreateOutcome {
+            name,
+            attached: true,
+            error: None,
+        }),
+        Err(error) => Ok(CreateOutcome {
+            name,
+            attached: false,
+            error: Some(error),
+        }),
+    }
+}
+
+/// The create result: the session name always, plus whether this preview
+/// attached to it. A created-but-unattached session is a success with a note,
+/// never a launch failure that would invite a duplicate create.
+#[derive(Serialize)]
+pub struct CreateOutcome {
+    pub name: String,
+    pub attached: bool,
+    pub error: Option<String>,
+}
+
+/// The host's saved ROE default for the preview's single host, exactly as the
+/// deployed `resolveRoeProfile` reads `settings.roe.hostDefaults[hostId]`.
+fn workspace_roe_default(workspace: &Option<crate::WorkspaceHandle>) -> Option<String> {
+    let settings = match workspace {
+        Some(crate::WorkspaceHandle::Snapshot(snapshot)) => Some(snapshot.settings.clone()),
+        Some(crate::WorkspaceHandle::Store(store)) => {
+            store.snapshot().map(|snapshot| snapshot.settings).ok()
+        }
+        None => None,
+    };
+    settings?
+        .get("roe")?
+        .get("hostDefaults")?
+        .get("default")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// The deployed working-directory check: the directory must exist on the host
+/// before anything launches. A missing directory is an error, never a silent
+/// fallback to the home directory.
+async fn check_workdir(route: Route<'_>, home: &Path, cwd: &str) -> Result<(), String> {
+    let missing = || "The working directory does not exist".to_owned();
+    match route {
+        Route::Local => {
+            if Path::new(cwd).is_dir() {
+                Ok(())
+            } else {
+                Err(missing())
+            }
+        }
+        Route::Ssh { .. } => {
+            agentc2_core::terminal::run_host_command(route, home, &["test", "-d", cwd])
+                .await
+                .map(|_| ())
+                .map_err(|_| missing())
+        }
+    }
+}
+
+/// Interrupt the attached managed session's foreground process with `C-c`,
+/// exactly as the deployed interrupt does. Ownership mirrors stop: only a
+/// managed session this preview attached may be interrupted.
+#[tauri::command]
+pub(super) async fn terminal_interrupt(preview: State<'_, Preview>) -> Result<(), String> {
+    // Read the name in its own scope: a guard held across an await is not Send.
+    let name = {
+        let state = preview.lock()?;
+        match state.as_ref() {
+            Some(terminal) => terminal.name.clone(),
+            None => return Err("No terminal session selected".into()),
+        }
+    };
+    interrupt_session(&preview, &name).await
+}
+
+/// The deployed stop forgets the session from the workspace: tab, metadata,
+/// and selection entries referencing it are removed so the persisted state
+/// matches the confirmed end state. Provider history (journal, receipts) is
+/// retained, exactly as `Store.forgetSessions` does.
+fn forget_stopped_session(workspace: &Option<crate::WorkspaceHandle>, name: &str) {
+    let Some(crate::WorkspaceHandle::Store(store)) = workspace else {
+        return;
+    };
+    let Ok(mut document) = store.document() else {
+        return;
+    };
+    let references = |key: &str| {
+        key.rsplit_once(':')
+            .is_some_and(|(_, session)| session == name)
+    };
+    if let Some(tabs) = document
+        .get_mut("tabs")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        tabs.retain(|tab| tab.as_str().is_none_or(|key| !references(key)));
+    }
+    if let Some(metadata) = document
+        .get_mut("metadata")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        metadata.retain(|key, _| !references(key));
+    }
+    for field in ["selected_key", "split_key"] {
+        let referenced = document
+            .get(field)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|key| references(key));
+        if referenced {
+            document[field] = serde_json::Value::Null;
+        }
+    }
+    let _ = store.save_workspace(&document);
+}
+
+/// Interrupt the managed session's foreground process. A structured chat
+/// session is interrupted through the worker; an inventory row's provider can
+/// be inferred for an unowned pane, so ownership is read from the session's
+/// own `@hq_provider` option, never from the row.
+async fn interrupt_session(preview: &Preview, name: &str) -> Result<(), String> {
+    if let Some(chat_session_id) = agentc2_core::terminal::session_option(
+        preview.route(),
+        &preview.home,
+        name,
+        "@hq_chat_session_id",
+    )
+    .await
+    {
+        return super::session_ops::chat_control(
+            preview.chat_host(),
+            &chat_session_id,
+            "interrupt",
+        )
+        .await;
+    }
+    // Interrupt is idempotent by end state: a session already gone has nothing
+    // to interrupt, and a retry must not report failure for it.
+    if !agentc2_core::terminal::session_exists(preview.route(), &preview.home, name)
+        .await
+        .map_err(|error| format!("The session state could not be read: {error}"))?
+    {
+        return Ok(());
+    }
+    super::session_ops::verify_owner(preview.route(), &preview.home, name).await?;
+    match agentc2_core::terminal::interrupt_session(preview.route(), &preview.home, name).await {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // The acknowledgement may have been lost after the keystroke
+            // landed; reconcile before reporting failure so a retry never
+            // repeats an uncertain mutation blindly.
+            if agentc2_core::terminal::session_exists(preview.route(), &preview.home, name)
+                .await
+                .map_err(|_| "The session could not be reconciled after the interrupt".to_owned())?
+            {
+                Err(format!(
+                    "The interrupt outcome is uncertain: {error}. Retry re-checks the session state before interrupting again."
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
 }
 
 /// End the attached managed tmux session. Stopping the client is detach and is
 /// a separate command, so this never closes the view by accident.
 #[tauri::command]
-pub(super) async fn terminal_stop(preview: State<'_, Preview>) -> Result<(), String> {
-    stop_attached(&preview).await
+pub(super) async fn terminal_stop(
+    preview: State<'_, Preview>,
+    workspace: State<'_, Option<crate::WorkspaceHandle>>,
+) -> Result<(), String> {
+    stop_attached(&preview, workspace.inner()).await
 }
 
 /// Stop one named managed session on an explicit route. Used by the phone, which
@@ -202,7 +492,10 @@ pub(super) async fn stop_session(
 
 /// Stop the attached managed session. Shared by the desktop command and the
 /// phone, so both end a session the same way and with the same ownership checks.
-pub(super) async fn stop_attached(preview: &Preview) -> Result<(), String> {
+pub(super) async fn stop_attached(
+    preview: &Preview,
+    workspace: &Option<crate::WorkspaceHandle>,
+) -> Result<(), String> {
     // Read the name in its own scope: a guard held across an await is not Send.
     let name = {
         let state = preview.lock()?;
@@ -211,16 +504,48 @@ pub(super) async fn stop_attached(preview: &Preview) -> Result<(), String> {
             None => return Err("No terminal session selected".into()),
         }
     };
-    let provider = preview
-        .inventory()
-        .await?
-        .into_iter()
-        .find(|row| row.id == name)
-        .map(|row| row.provider);
-    super::session_ops::stop_plan(Some(&name), &name, provider)?;
-    agentc2_core::terminal::kill_session(preview.route(), &preview.home, &name)
+    // A structured chat session is stopped through the worker: killing the
+    // placeholder pane would leave the provider running under worker control.
+    if let Some(chat_session_id) = agentc2_core::terminal::session_option(
+        preview.route(),
+        &preview.home,
+        &name,
+        "@hq_chat_session_id",
+    )
+    .await
+    {
+        return super::session_ops::chat_control(preview.chat_host(), &chat_session_id, "stop")
+            .await;
+    }
+    // Stop is idempotent by end state: a session already gone is stopped, and
+    // the workspace forgets it the same way a confirmed stop does.
+    if !agentc2_core::terminal::session_exists(preview.route(), &preview.home, &name)
         .await
-        .map_err(|_| "The session could not be stopped".to_owned())?;
+        .map_err(|error| format!("The session state could not be read: {error}"))?
+    {
+        forget_stopped_session(workspace, &name);
+        return Ok(());
+    }
+    // Ownership comes from the session's own option, never from an inferred
+    // inventory row: an external pane with a managed-shaped name must not pass.
+    let provider = super::session_ops::verify_owner(preview.route(), &preview.home, &name).await?;
+    super::session_ops::stop_plan(Some(&name), &name, Some(&provider))?;
+    match agentc2_core::terminal::kill_session(preview.route(), &preview.home, &name).await {
+        Ok(()) => forget_stopped_session(workspace, &name),
+        Err(error) => {
+            // The acknowledgement may have been lost after the kill landed;
+            // reconcile before reporting failure so a retry never repeats an
+            // uncertain mutation blindly.
+            if agentc2_core::terminal::session_exists(preview.route(), &preview.home, &name)
+                .await
+                .map_err(|_| "The session could not be reconciled after the stop".to_owned())?
+            {
+                return Err(format!(
+                    "The stop outcome is uncertain: {error}. Retry re-checks the session state before stopping it again."
+                ));
+            }
+        }
+    }
     // Take the attachment out under the lock, then drop it outside the guard.
     let previous = preview.lock()?.take();
     if let Some(previous) = previous {
@@ -231,7 +556,10 @@ pub(super) async fn stop_attached(preview: &Preview) -> Result<(), String> {
 
 /// Rename the attached managed session on the host; the view follows the new name.
 #[tauri::command]
-pub(super) async fn terminal_rename(preview: State<'_, Preview>, to: String) -> Result<(), String> {
+pub(super) async fn terminal_rename(
+    preview: State<'_, Preview>,
+    title: String,
+) -> Result<(), String> {
     let name = {
         let state = preview.lock()?;
         match state.as_ref() {
@@ -239,19 +567,16 @@ pub(super) async fn terminal_rename(preview: State<'_, Preview>, to: String) -> 
             None => return Err("No terminal session selected".into()),
         }
     };
-    let provider = preview
-        .inventory()
-        .await?
-        .into_iter()
-        .find(|row| row.id == name)
-        .map(|row| row.provider);
-    let (from, to) = super::session_ops::rename_target(Some(&name), &name, &to, provider)?;
-    agentc2_core::terminal::rename_session(preview.route(), &preview.home, from, to)
+    // The deployed rename updates the display title and keeps the session
+    // name stable: the session key (inventory id, attachment, resume target)
+    // must not change under a rename.
+    super::session_ops::validate_title(&title)?;
+    super::session_ops::verify_owner(preview.route(), &preview.home, &name).await?;
+    agentc2_core::terminal::set_session_title(preview.route(), &preview.home, &name, &title)
         .await
-        .map_err(|_| "The session could not be renamed".to_owned())?;
-    // The client keeps running; only its tmux name changed, so history is stale.
+        .map_err(|_| "The session title could not be updated".to_owned())?;
+    // The client keeps running; only the title changed, so history is stale.
     if let Some(terminal) = preview.lock()?.as_mut() {
-        terminal.name = to.to_owned();
         terminal.history = None;
     }
     Ok(())
@@ -288,6 +613,17 @@ pub(super) async fn terminal_attach(
         }
         None => id,
     };
+    attach_session(&preview, &id, false).await
+}
+
+/// Attach to a live session. `managed` marks an attachment this preview
+/// created, which is what authorizes stopping it; re-attaching to a session
+/// this preview already manages keeps that authority.
+async fn attach_session(
+    preview: &Preview,
+    id: &str,
+    managed: bool,
+) -> Result<Vec<TmuxSession>, String> {
     if id.is_empty() || id.len() > 80 {
         return Err("Invalid tmux session name".into());
     }
@@ -319,7 +655,15 @@ pub(super) async fn terminal_attach(
     if already_attached {
         return Ok(with_activity(&preview, sessions));
     }
-    let mut terminal = Terminal::new(id);
+    // A session this preview created keeps its managed flag across a detach
+    // and re-attach: the flag authorizes stop, and dropping it on re-attach
+    // would strand a session the preview owns.
+    let carry = preview
+        .lock()?
+        .as_ref()
+        .is_some_and(|terminal| terminal.name == id && terminal.managed);
+    let mut terminal = Terminal::new(id.to_owned());
+    terminal.managed = managed || carry;
     let observer = terminal.stream(preview.route(), &preview.home)?.observer();
     if !wait_until_ready(&observer).await {
         let _ = tauri::async_runtime::spawn_blocking(move || drop(terminal)).await;
