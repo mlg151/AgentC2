@@ -93,6 +93,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
       (layout) => invoke('workspace_save_layout', { layout: JSON.parse(layout) }),
       (cwd) => invoke('terminal_create', { cwd }),
       () => invoke('overwatch_undock'),
+      () => invoke('terminal_history').then(JSON.stringify),
       initial,
       snapshots);
     } catch (error) {

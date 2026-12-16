@@ -44,6 +44,7 @@ pub(super) struct Bridge {
     pub save_layout: Function,
     pub create_session: Function,
     pub undock_overwatch: Function,
+    pub history: Function,
 }
 
 /// All mutable room state. Signals so every panel re-renders from one place.
@@ -871,7 +872,7 @@ pub(super) fn situation_room(
     let undock_overwatch = bridge.undock_overwatch.clone();
 
     view! {
-        <main class="situation-room" class:zen=move || situation.get().zen>
+        <main class="situation-room" class:zen=move || situation.get().zen class:fullscreen=move || fullscreen.get()>
             <header class="situation-header">
                 <button type="button" class="header-icon" aria-label="Toggle the ORBAT roster"
                     on:click=move |_| {
@@ -890,6 +891,7 @@ pub(super) fn situation_room(
                 </span>
                 <button type="button" class="header-search" title="Search units and retained history (Ctrl+K)"
                     on:click=move |_| { quick_open.set(true); quick_query.set(String::new()); quick_index.set(0); }>"⌕ Search"</button>
+                    {crate::terminal_history::history_dialog(bridge.history.clone())}
                 <select aria-label="Theater filter" prop:value=move || host.get()
                     on:change=move |event| host.set(event_target_value(&event))>
                     <option value="">"All theaters"</option>

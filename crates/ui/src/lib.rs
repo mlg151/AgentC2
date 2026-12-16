@@ -284,6 +284,7 @@ pub fn mount_situation_room(
     save_layout: Function,
     create_session: Function,
     undock_overwatch: Function,
+    history: Function,
     initial_session: String,
     snapshots_json: String,
 ) -> Result<(), JsValue> {
@@ -374,6 +375,7 @@ pub fn mount_situation_room(
             save_layout: save_layout.clone(),
             create_session,
             undock_overwatch,
+            history,
         };
         let mut initial_tabs = restored.tabs().to_vec();
         if initial_tabs.is_empty() {

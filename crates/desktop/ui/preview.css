@@ -158,3 +158,6 @@ main.overwatch-window { box-sizing: border-box; height: 100dvh; display: flex; f
   .pane-grid { grid-template-columns: minmax(0, 1fr); }
   .situation-header .room-label, .situation-header .theater-count { display: none; }
 }
+main.situation-room.fullscreen .situation-header, main.situation-room.fullscreen .orbat-rail { display: none; }
+main.situation-room.fullscreen { grid-template-rows: minmax(0, 1fr) auto auto; }
+main.situation-room.fullscreen .room-body { grid-template-columns: minmax(0, 1fr); }
