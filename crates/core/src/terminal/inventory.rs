@@ -9,7 +9,8 @@ use super::{Route, read_tmux, tmux_command, validate_name};
 // tmux substitutes underscores for tabs in the C locale (common over SSH).
 const FORMAT: &str = concat!(
     "#{q:session_name}|#{session_attached}|#{pane_dead}|#{q:@hq_provider}|#{q:pane_current_command}|",
-    "#{pane_dead_status}|#{pane_pid}|#{q:@hq_process_exit}|#{q:@hq_title}",
+    "#{pane_dead_status}|#{pane_pid}|#{q:@hq_process_exit}|#{q:@hq_title}|",
+    "#{q:@hq_roe}|#{q:@hq_cwd}|#{q:@hq_preset_id}",
 );
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -27,6 +28,13 @@ pub struct TmuxSession {
     /// Output bytes per ten-second bucket for the attached session, oldest
     /// first. Read-only rows the preview is not attached to report zeros.
     pub activity: [usize; 5],
+    /// The launch's Rules of Engagement profile (`@hq_roe`); empty for rows
+    /// the deployed helper never stamped.
+    pub roe_profile: String,
+    /// The launch's working directory (`@hq_cwd`); empty when never stamped.
+    pub cwd: String,
+    /// The launch preset's id (`@hq_preset_id`); empty for a plain launch.
+    pub preset_id: String,
 }
 
 /// Inventory of AgentC2-managed and provider-owned tmux sessions on an explicit
@@ -91,6 +99,79 @@ pub async fn rename_session(route: Route<'_>, home: &Path, from: &str, to: &str)
         .map(|_| ())
 }
 
+/// Interrupt the foreground process in a managed session with `C-c`, exactly
+/// as the deployed `managed_action` interrupt does. A keystroke, not a tmux
+/// session command: it signals whatever runs in the pane and never ends it.
+pub async fn interrupt_session(route: Route<'_>, home: &Path, name: &str) -> io::Result<()> {
+    validate_name(name)?;
+    let mut command = tmux_command(route, home, false)?;
+    command.args(["send-keys", "-t", name, "C-c"]);
+    timeout(Duration::from_secs(15), read_tmux(&command, 64 * 1024))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux interrupt timed out"))?
+        .map(|_| ())
+}
+
+/// Run one non-tmux command on the route's host with the same strict SSH
+/// arguments and process bounds as the tmux helpers, and return its stdout.
+/// The deployed create uses this shape of host call for the steps tmux cannot
+/// do (resolving the user's login shell); argv never passes through a shell.
+pub async fn run_host_command(
+    route: Route<'_>,
+    home: &Path,
+    argv: &[&str],
+) -> io::Result<String> {
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Host command is empty"))?;
+    let mut command = match route {
+        Route::Local => {
+            let mut command = portable_pty::CommandBuilder::new(program);
+            command.cwd(home);
+            command
+        }
+        Route::Ssh { target, port } => {
+            if port == 0
+                || target.len() > 255
+                || !target
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                || !target
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.@:[]-".contains(&b))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid SSH target or port",
+                ));
+            }
+            let mut ssh = portable_pty::CommandBuilder::new(super::ssh_binary());
+            ssh.args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-p",
+                &port.to_string(),
+                "-T",
+                "--",
+                target,
+            ]);
+            ssh
+        }
+    };
+    command.args(args);
+    command.env("TERM", super::TERM);
+    let text = timeout(Duration::from_secs(15), read_tmux(&command, 64 * 1024))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "host command timed out"))??;
+    String::from_utf8(text)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "host command output is not UTF-8"))
+}
+
 /// Run one tmux argv on the route, for commands the preview assembles itself
 /// (a launch), with the same transport rules as the rest of the terminal.
 pub async fn run_tmux(route: Route<'_>, home: &Path, args: &[&str]) -> io::Result<()> {
@@ -112,8 +193,10 @@ async fn list(command: &CommandBuilder) -> io::Result<Vec<TmuxSession>> {
 }
 
 fn session(line: &str) -> Option<TmuxSession> {
-    // Eight fields in older fixtures, nine once `@hq_title` is present.
-    let mut fields = line.splitn(9, '|');
+    // Eight fields in older fixtures, nine once `@hq_title` is present, and
+    // twelve once the launch metadata (`@hq_roe`, `@hq_cwd`, `@hq_preset_id`)
+    // is stamped. Older rows keep empty metadata.
+    let mut fields = line.splitn(12, '|');
     let (name, attached, dead, option, command) = (
         fields.next()?,
         fields.next()?,
@@ -123,6 +206,9 @@ fn session(line: &str) -> Option<TmuxSession> {
     );
     let (status, pid, recorded) = (fields.next()?, fields.next()?, fields.next()?);
     let title = fields.next().unwrap_or_default();
+    let roe_profile = fields.next().unwrap_or_default();
+    let cwd = fields.next().unwrap_or_default();
+    let preset_id = fields.next().unwrap_or_default();
     if validate_name(name).is_err() || name.contains(':') {
         return None;
     }
@@ -187,6 +273,9 @@ fn session(line: &str) -> Option<TmuxSession> {
         exit_code,
         title: title.into(),
         activity: [0; 5],
+        roe_profile: roe_profile.into(),
+        cwd: cwd.into(),
+        preset_id: preset_id.into(),
     })
 }
 
@@ -208,6 +297,9 @@ mod tests {
                 exit_code: Some(37),
                 title: String::new(),
                 activity: [0; 5],
+                roe_profile: String::new(),
+                cwd: String::new(),
+                preset_id: String::new(),
             }
         );
         // A ninth field carries the saved title; an eight-field line leaves it empty.
@@ -217,6 +309,12 @@ mod tests {
                 .title,
             "Rust client"
         );
+        // The launch metadata fields ride along when the helper stamps them.
+        let stamped =
+            session("hq-012345abcdef|0|0|codex|sh||12||Title|gated|/work|codex-preset").unwrap();
+        assert_eq!(stamped.roe_profile, "gated");
+        assert_eq!(stamped.cwd, "/work");
+        assert_eq!(stamped.preset_id, "codex-preset");
         let external = session("external|0|0|codex|agy||12|").unwrap();
         assert_eq!(
             (
