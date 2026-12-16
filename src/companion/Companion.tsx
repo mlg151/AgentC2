@@ -46,7 +46,11 @@ export default function Companion() {
   const [alert, setAlert] = useState<AttentionItem | null>(null);
   const seenAttention = useRef<Set<string> | null>(null);
   const connected = connection === 'connected';
-  const managedKeys = useMemo(() => new Set((inventory?.sessions || []).filter(isManaged).map((session) => session.key)), [inventory]);
+  // The inbox shows attention for every session the phone can see, not only
+  // managed ones: an attached external session still raises alerts, while its
+  // rows keep attachment-only status and destructive controls stay gated by
+  // `managed`/`canStop` below.
+  const visibleKeys = useMemo(() => new Set((inventory?.sessions || []).map((session) => session.key)), [inventory]);
   const refresh = useCallback(() => { void client.request<Inventory>('inventory').then(setInventory).catch((cause) => setError(String(cause))); }, [client]);
   useEffect(() => {
     const off = [
@@ -92,11 +96,11 @@ export default function Companion() {
     if (!state) return;
     const next = new Set(state.attention.map((item) => item.id));
     if (seenAttention.current) {
-      const fresh = state.attention.filter((item) => managedKeys.has(item.sessionKey) && !item.acknowledged && !seenAttention.current!.has(item.id));
+      const fresh = state.attention.filter((item) => visibleKeys.has(item.sessionKey) && !item.acknowledged && !seenAttention.current!.has(item.id));
       if (fresh.length) setAlert(fresh[fresh.length - 1]);
     }
     seenAttention.current = next;
-  }, [state?.attention, managedKeys]);
+  }, [state?.attention, visibleKeys]);
   useEffect(() => { if (!alert) return; const timer = setTimeout(() => setAlert(null), 15000); return () => clearTimeout(timer); }, [alert]);
   async function pair(event: React.FormEvent) {
     event.preventDefault(); setBusy(true); setError('');
@@ -156,9 +160,9 @@ export default function Companion() {
     return isManaged(session);
   });
   const selected = selectedKey ? known[selectedKey] : null;
-  const managedAttention = (state?.attention || []).filter((item) => managedKeys.has(item.sessionKey));
-  const unread = managedAttention.filter((item) => !item.acknowledged);
-  const attention = showAcknowledged ? managedAttention : unread;
+  const visibleAttention = (state?.attention || []).filter((item) => visibleKeys.has(item.sessionKey));
+  const unread = visibleAttention.filter((item) => !item.acknowledged);
+  const attention = showAcknowledged ? visibleAttention : unread;
   if (!paired) return <main className="phone-pair"><div className="phone-brand"><TerminalSquare size={27} />AgentC2</div><h1>Your agents, within reach.</h1><p>Connect this phone to AgentC2 on your computer.</p>{pairToken ? <form onSubmit={(event) => void pair(event)}><label>Device name<input value={deviceName} onChange={(e) => setDeviceName(e.target.value)} maxLength={80} required /></label><button className="button-primary" disabled={busy} type="submit">{busy ? 'Pairing…' : 'Pair this device'}</button></form> : <div className="phone-empty">Open Settings → Remote access on desktop, choose Pair a device, and scan the QR code. Connect both devices to Tailscale first.</div>}{error ? <p className="phone-error" role="alert">{error}</p> : null}</main>;
   return <div className="phone-app">
     <header className="phone-header"><div className="phone-brand"><TerminalSquare size={23} />AgentC2</div><span className={`phone-connection ${connected ? '' : 'offline'}`} role="status">{connected ? 'Connected' : connection === 'connecting' ? 'Connecting…' : 'Desktop offline'}</span></header>

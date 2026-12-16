@@ -402,7 +402,6 @@ async fn upgrade(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 async fn connection(
     mut socket: WebSocket,
     bootstrap: &Bootstrap,
@@ -671,9 +670,7 @@ async fn connection(
                                 inventory.get("attention").and_then(Value::as_array)
                             {
                                 durable.extend(items.iter().filter_map(|item| {
-                                    item.get("id")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_owned)
+                                    item.get("id").and_then(Value::as_str).map(str::to_owned)
                                 }));
                             }
                         } else {

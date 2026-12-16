@@ -68,7 +68,8 @@ impl Fixture {
             None,
             assets,
             None,
-            None, None
+            None,
+            None,
         ));
         Self { addr, cookie, task }
     }
@@ -419,7 +420,8 @@ async fn claims_one_invitation_and_pairs_only_one_temporary_device() {
         None,
         CompanionAssets::default(),
         None,
-        Some(invitation), None
+        Some(invitation),
+        None,
     ));
     let server = Fixture { addr, cookie, task };
     let path = "/api/v1/pair";
@@ -542,7 +544,8 @@ async fn refuses_a_twenty_first_paired_device_like_the_deployed_gateway() {
             None,
             CompanionAssets::default(),
             None,
-            Some(invite), None
+            Some(invite),
+            None,
         )),
     };
     let response = pair(&fixture, ORIGIN, "/api/v1/pair", &token).await;
@@ -577,7 +580,8 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             None,
             CompanionAssets::default(),
             Some(log),
-            invite, None
+            invite,
+            None,
         ));
         Fixture { addr, cookie, task }
     };
@@ -667,7 +671,8 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             None,
             CompanionAssets::default(),
             Some(RevocationLog::open(directory.path()).unwrap()),
-            None, None
+            None,
+            None
         )
         .await
         .unwrap_err()
@@ -687,7 +692,8 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             None,
             CompanionAssets::default(),
             Some(RevocationLog::open(directory.path()).unwrap()),
-            None, None
+            None,
+            None
         )
         .await
         .unwrap_err()
@@ -749,7 +755,8 @@ async fn persisted_logout_survives_restart_with_the_original_pairing_snapshot() 
             None,
             CompanionAssets::default(),
             Some(log),
-            None, None
+            None,
+            None,
         ));
         Fixture { addr, cookie, task }
     };
@@ -915,7 +922,8 @@ async fn bounds_the_authenticated_connection_count_and_disallows_wildcard_bind()
             None,
             CompanionAssets::default(),
             None,
-            None, None
+            None,
+            None
         )
         .await
         .unwrap_err()
@@ -996,7 +1004,8 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
         None,
         CompanionAssets::default(),
         None,
-        None, None
+        None,
+        None,
     ));
 
     // The phone sees the seeded metadata live, not the empty startup copy.
@@ -1162,7 +1171,9 @@ async fn phone_acknowledgements_survive_a_listener_restart() {
     assert_eq!(message(&mut socket).await["event"], "connected");
     socket
         .send(Message::Text(
-            json!({"id": "ack-1", "method": "acknowledge", "args": ["item-1"]}).to_string().into(),
+            json!({"id": "ack-1", "method": "acknowledge", "args": ["item-1"]})
+                .to_string()
+                .into(),
         ))
         .await
         .unwrap();
@@ -1171,10 +1182,15 @@ async fn phone_acknowledgements_survive_a_listener_restart() {
     let items = reply["result"]["attention"].as_array().unwrap();
     assert_eq!(items[0]["id"], "item-1");
     assert_eq!(items[0]["acknowledged"], true);
-    assert_eq!(items[1]["acknowledged"], false, "only the acknowledged item flips");
+    assert_eq!(
+        items[1]["acknowledged"], false,
+        "only the acknowledged item flips"
+    );
     socket
         .send(Message::Text(
-            json!({"id": "ack-2", "method": "acknowledge", "args": ["all"]}).to_string().into(),
+            json!({"id": "ack-2", "method": "acknowledge", "args": ["all"]})
+                .to_string()
+                .into(),
         ))
         .await
         .unwrap();
@@ -1192,7 +1208,9 @@ async fn phone_acknowledgements_survive_a_listener_restart() {
     assert_eq!(message(&mut socket).await["event"], "connected");
     socket
         .send(Message::Text(
-            json!({"id": "inventory", "method": "inventory", "args": []}).to_string().into(),
+            json!({"id": "inventory", "method": "inventory", "args": []})
+                .to_string()
+                .into(),
         ))
         .await
         .unwrap();

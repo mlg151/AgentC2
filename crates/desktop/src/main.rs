@@ -167,13 +167,14 @@ mod durable_attention_tests {
     fn private_dir() -> tempfile::TempDir {
         let directory = tempfile::tempdir().unwrap();
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
-            .unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         directory
     }
 
     fn write_events(home: &Path, session: &str, events: &str) {
-        let hooks = home.join(agentc2_core::hook_events::HOOK_ROOT).join(session);
+        let hooks = home
+            .join(agentc2_core::hook_events::HOOK_ROOT)
+            .join(session);
         std::fs::create_dir_all(&hooks).unwrap();
         std::fs::write(hooks.join("events.jsonl"), events).unwrap();
     }
@@ -348,9 +349,7 @@ fn attention_items(inbox: &Inbox) -> Result<Vec<Value>, String> {
         .map_err(|_| "Could not read attention state")?;
     let mut items = Vec::new();
     for item in &state.items {
-        items.push(
-            serde_json::to_value(item).map_err(|_| "Could not read attention state")?,
-        );
+        items.push(serde_json::to_value(item).map_err(|_| "Could not read attention state")?);
     }
     Ok(items)
 }

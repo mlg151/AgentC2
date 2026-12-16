@@ -297,52 +297,52 @@ pub fn fleet_readiness(
             continue;
         }
         let title = text(unit, "title").unwrap_or_default().to_owned();
-        if text(unit, "transport") == Some("chat") {
-            if let Some(chat_state) = text(unit, "chatState") {
-                let updated = text(unit, "updatedAt").map(str::to_owned);
-                match chat_state {
-                    "unknown" | "starting" => {
-                        unknown = true;
-                        add_reason(
-                            &mut sources,
-                            "unknown",
-                            &title,
-                            if chat_state == "starting" {
-                                "Provider is starting or importing history".into()
-                            } else {
-                                "Provider state is uncertain; inspect before resuming".into()
-                            },
-                            None,
-                        );
-                    }
-                    "failed" => add_reason(
+        if text(unit, "transport") == Some("chat")
+            && let Some(chat_state) = text(unit, "chatState")
+        {
+            let updated = text(unit, "updatedAt").map(str::to_owned);
+            match chat_state {
+                "unknown" | "starting" => {
+                    unknown = true;
+                    add_reason(
                         &mut sources,
-                        "fault",
+                        "unknown",
                         &title,
-                        "Structured provider session failed".into(),
+                        if chat_state == "starting" {
+                            "Provider is starting or importing history".into()
+                        } else {
+                            "Provider state is uncertain; inspect before resuming".into()
+                        },
                         None,
-                    ),
-                    "waiting" => add_reason(
-                        &mut sources,
-                        "approval",
-                        &title,
-                        "Provider has a pending decision or question".into(),
-                        updated,
-                    ),
-                    "running" => {
-                        active += 1;
-                        add_reason(
-                            &mut sources,
-                            "active",
-                            &title,
-                            "Provider reports an active turn".into(),
-                            updated,
-                        );
-                    }
-                    _ => idle += 1,
+                    );
                 }
-                continue;
+                "failed" => add_reason(
+                    &mut sources,
+                    "fault",
+                    &title,
+                    "Structured provider session failed".into(),
+                    None,
+                ),
+                "waiting" => add_reason(
+                    &mut sources,
+                    "approval",
+                    &title,
+                    "Provider has a pending decision or question".into(),
+                    updated,
+                ),
+                "running" => {
+                    active += 1;
+                    add_reason(
+                        &mut sources,
+                        "active",
+                        &title,
+                        "Provider reports an active turn".into(),
+                        updated,
+                    );
+                }
+                _ => idle += 1,
             }
+            continue;
         }
         if text(unit, "state") != Some("live") {
             idle += 1;
@@ -362,7 +362,9 @@ pub fn fleet_readiness(
                     "active",
                     &title,
                     format!("Provider {} event", kind.replace('_', " ")),
-                    latest.and_then(|event| text(event, "at")).map(str::to_owned),
+                    latest
+                        .and_then(|event| text(event, "at"))
+                        .map(str::to_owned),
                 );
             }
             Some("completed" | "failed") => idle += 1,
@@ -459,10 +461,10 @@ pub fn fleet_readiness(
         if !reported {
             continue;
         }
-        if let Some(sampled) = metric.and_then(|metric| text(metric, "sampledAt")) {
-            if newest.as_deref().is_none_or(|newest| sampled > newest) {
-                newest = Some(sampled.to_owned());
-            }
+        if let Some(sampled) = metric.and_then(|metric| text(metric, "sampledAt"))
+            && newest.as_deref().is_none_or(|newest| sampled > newest)
+        {
+            newest = Some(sampled.to_owned());
         }
         let valid = |key: &str| {
             metric
@@ -530,7 +532,7 @@ pub fn elapsed_clock(started_at: Option<&serde_json::Value>, now_ms: i64) -> Str
 #[cfg(test)]
 mod tests {
     use super::fleet_readiness;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     fn now_ms() -> i64 {
         crate::attention_log::parse_time_ms("2026-10-21T18:00:00Z").unwrap()
@@ -589,7 +591,10 @@ mod tests {
             .level,
             Some(1)
         );
-        assert_eq!(evaluate(json!({"faults": [fault()]}), json!([])).level, Some(2));
+        assert_eq!(
+            evaluate(json!({"faults": [fault()]}), json!([])).level,
+            Some(2)
+        );
         assert_eq!(
             evaluate(
                 json!({"conflicts": [{"id": "order", "hostId": "default", "detail": "managed file changed", "at": "2026-10-21T17:59:59Z"}]}),
@@ -612,7 +617,8 @@ mod tests {
         );
         assert_eq!(evaluate(json!({}), json!([request(true)])).level, Some(3));
         let mut completed = unit();
-        completed["events"] = json!([{"id": "2", "kind": "completed", "at": "2026-10-21T17:59:30Z"}]);
+        completed["events"] =
+            json!([{"id": "2", "kind": "completed", "at": "2026-10-21T17:59:30Z"}]);
         assert_eq!(
             evaluate(json!({"sessions": [completed]}), json!([request(false)])).level,
             None
@@ -639,8 +645,12 @@ mod tests {
         }
         assert_eq!(evaluate(json!({}), json!([])).level, Some(4));
         let mut idle_unit = unit();
-        idle_unit["events"] = json!([{"id": "2", "kind": "completed", "at": "2026-10-21T17:59:30Z"}]);
-        assert_eq!(evaluate(json!({"sessions": [idle_unit]}), json!([])).level, Some(5));
+        idle_unit["events"] =
+            json!([{"id": "2", "kind": "completed", "at": "2026-10-21T17:59:30Z"}]);
+        assert_eq!(
+            evaluate(json!({"sessions": [idle_unit]}), json!([])).level,
+            Some(5)
+        );
         let mut quiet = unit();
         quiet["events"] = json!([]);
         assert_eq!(
@@ -679,15 +689,17 @@ mod tests {
         same_b["key"] = json!("default/tmux:hq-cccccccccccc");
         same_b["providerSessionId"] = json!("same");
         assert_eq!(
-            evaluate(
-                json!({"sessions": [unit(), same_a, same_b]}),
-                json!([]),
-            )
-            .cost_usd,
+            evaluate(json!({"sessions": [unit(), same_a, same_b]}), json!([]),).cost_usd,
             Some(2.4),
             "Repeated provider session is counted once"
         );
-        for invalid in [Value::Null, json!("2"), json!(f64::NAN), json!(f64::INFINITY), json!(-1)] {
+        for invalid in [
+            Value::Null,
+            json!("2"),
+            json!(f64::NAN),
+            json!(f64::INFINITY),
+            json!(-1),
+        ] {
             let mut broken = unit();
             broken["telemetry"]["costUsd"] = invalid.clone();
             broken["telemetry"]["totalTokens"] = invalid;
@@ -712,7 +724,10 @@ mod tests {
         ] {
             let mut aged = unit();
             aged["telemetry"] = telemetry;
-            assert_eq!(evaluate(json!({"sessions": [aged]}), json!([])).sampled_at, None);
+            assert_eq!(
+                evaluate(json!({"sessions": [aged]}), json!([])).sampled_at,
+                None
+            );
         }
         let mut older = unit();
         older["key"] = json!("second");
@@ -721,12 +736,9 @@ mod tests {
         newest_unit["key"] = json!("third");
         newest_unit["telemetry"]["sampledAt"] = json!("2026-10-21T17:59:50Z");
         assert_eq!(
-            evaluate(
-                json!({"sessions": [unit(), older, newest_unit]}),
-                json!([]),
-            )
-            .sampled_at
-            .as_deref(),
+            evaluate(json!({"sessions": [unit(), older, newest_unit]}), json!([]),)
+                .sampled_at
+                .as_deref(),
             Some("2026-10-21T17:59:50Z")
         );
         // The deployed reader bounds its spend pass at 1000 units.
@@ -782,7 +794,9 @@ mod tests {
             chat_unit["updatedAt"] = json!("2026-10-21T17:59:30Z");
             chat_unit["events"] = json!([]);
             assert_eq!(
-                evaluate(json!({"sessions": [chat_unit]}), json!([])).reasons[0].at.as_deref(),
+                evaluate(json!({"sessions": [chat_unit]}), json!([])).reasons[0]
+                    .at
+                    .as_deref(),
                 Some("2026-10-21T17:59:30Z")
             );
         }
@@ -790,16 +804,18 @@ mod tests {
 
     #[test]
     fn attention_alerts_and_disconnected_requests_shape_readiness() {
-        let input_alert = || json!({
-            "id": "input",
-            "sessionKey": "default/tmux:hq-aaaaaaaaaaaa",
-            "title": "Decision",
-            "detail": "Review question",
-            "createdAt": "2026-10-21T17:59:30Z",
-            "acknowledged": false,
-            "kind": "input",
-            "confidence": "confirmed",
-        });
+        let input_alert = || {
+            json!({
+                "id": "input",
+                "sessionKey": "default/tmux:hq-aaaaaaaaaaaa",
+                "title": "Decision",
+                "detail": "Review question",
+                "createdAt": "2026-10-21T17:59:30Z",
+                "acknowledged": false,
+                "kind": "input",
+                "confidence": "confirmed",
+            })
+        };
         assert_eq!(
             evaluate(json!({"attention": [input_alert()]}), json!([])).level,
             Some(3)
@@ -810,7 +826,11 @@ mod tests {
             json!([{"key": "default/tmux:hq-aaaaaaaaaaaa", "hostId": "default", "provider": "claude", "kind": "managed", "title": "Active QA", "state": "exited", "events": []}]),
         ] {
             assert!(
-                evaluate(json!({"attention": [input_alert()], "sessions": sessions}), json!([])).uncertain
+                evaluate(
+                    json!({"attention": [input_alert()], "sessions": sessions}),
+                    json!([])
+                )
+                .uncertain
             );
         }
         for change in [
@@ -819,7 +839,10 @@ mod tests {
             json!({"requestId": "r"}),
         ] {
             let mut alert = input_alert();
-            alert.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            alert
+                .as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
             assert_eq!(
                 evaluate(json!({"attention": [alert]}), json!([])).level,
                 Some(4)
@@ -829,9 +852,7 @@ mod tests {
             let mut failed = input_alert();
             failed["kind"] = json!("failed");
             failed["signature"] = signature;
-            assert!(
-                evaluate(json!({"attention": [failed]}), json!([])).uncertain
-            );
+            assert!(evaluate(json!({"attention": [failed]}), json!([])).uncertain);
         }
         let mut looped = input_alert();
         looped["kind"] = json!("failed");
@@ -874,10 +895,16 @@ mod tests {
 
     #[test]
     fn request_identity_and_created_at_shapes() {
-        for created in [json!(f64::NAN), json!(1_792_605_600_000_i64), json!(1_792_605_600_i64)] {
+        for created in [
+            json!(f64::NAN),
+            json!(1_792_605_600_000_i64),
+            json!(1_792_605_600_i64),
+        ] {
             let result = fleet_readiness(
                 Some(&json!({"sessions": [], "hosts": [], "attention": []})),
-                &[json!({"state": "pending", "connected": true, "createdAt": created, "hostId": "host", "name": "unit"})],
+                &[
+                    json!({"state": "pending", "connected": true, "createdAt": created, "hostId": "host", "name": "unit"}),
+                ],
                 now_ms(),
             );
             assert_eq!(result.level, Some(3));
@@ -907,9 +934,18 @@ mod tests {
     #[test]
     fn elapsed_clock_matches_the_deployed_format() {
         let now = now_ms();
-        assert_eq!(super::elapsed_clock(Some(&json!(now - 3_661_000)), now), "01:01:01");
+        assert_eq!(
+            super::elapsed_clock(Some(&json!(now - 3_661_000)), now),
+            "01:01:01"
+        );
         assert_eq!(super::elapsed_clock(Some(&json!("bad")), now), "—");
-        for start in [Value::Null, json!(0), json!(f64::NAN), json!(f64::INFINITY), json!(now + 1)] {
+        for start in [
+            Value::Null,
+            json!(0),
+            json!(f64::NAN),
+            json!(f64::INFINITY),
+            json!(now + 1),
+        ] {
             assert_eq!(super::elapsed_clock(Some(&start), now), "—");
         }
         assert_eq!(

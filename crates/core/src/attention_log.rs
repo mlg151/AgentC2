@@ -134,7 +134,9 @@ fn open_private(directory: &Path, filename: &str, initial: &[u8]) -> io::Result<
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                if metadata.mode() & 0o077 != 0 || metadata.nlink() != 1 || metadata.uid() != folder.uid()
+                if metadata.mode() & 0o077 != 0
+                    || metadata.nlink() != 1
+                    || metadata.uid() != folder.uid()
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -146,9 +148,8 @@ fn open_private(directory: &Path, filename: &str, initial: &[u8]) -> io::Result<
         }
         Err(error) => return Err(error),
     };
-    file.try_lock().map_err(|error| {
-        io::Error::other(format!("Could not lock attention state: {error}"))
-    })?;
+    file.try_lock()
+        .map_err(|error| io::Error::other(format!("Could not lock attention state: {error}")))?;
     Ok(file)
 }
 
@@ -201,9 +202,8 @@ impl AttentionLog {
     }
 
     fn parse(bytes: &[u8]) -> io::Result<AttentionState> {
-        serde_json::from_slice(bytes).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "Invalid attention state")
-        })
+        serde_json::from_slice(bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid attention state"))
     }
 
     pub fn load(&self) -> io::Result<AttentionState> {
@@ -278,14 +278,13 @@ fn record_acknowledgement(state: &mut AttentionState, session: &str, signature: 
 /// cannot resurrect a stream whose cursor rotated out of the retained log,
 /// and a first run with no cursor remembers the newest hook item already on
 /// the books instead of replaying history.
-pub fn replay(
-    state: &mut AttentionState,
-    session: &str,
-    events: &[HookEvent],
-) -> Vec<Item> {
+pub fn replay(state: &mut AttentionState, session: &str, events: &[HookEvent]) -> Vec<Item> {
     let cursor = state.cursors.get(session);
     let (cursor_id, remembered) = match cursor {
-        Some(cursor) => (Some(cursor.id.as_str()), parse_time_ms(&cursor.at).unwrap_or(0)),
+        Some(cursor) => (
+            Some(cursor.id.as_str()),
+            parse_time_ms(&cursor.at).unwrap_or(0),
+        ),
         None => (
             None,
             state
@@ -315,14 +314,11 @@ pub fn replay(
             .items
             .iter()
             .any(|item| item.session == session && item.signature == candidate.signature);
-        let acknowledged = state
-            .acknowledged
-            .get(session)
-            .is_some_and(|records| {
-                records
-                    .iter()
-                    .any(|record| record.signature == candidate.signature)
-            });
+        let acknowledged = state.acknowledged.get(session).is_some_and(|records| {
+            records
+                .iter()
+                .any(|record| record.signature == candidate.signature)
+        });
         if itemised || acknowledged {
             continue;
         }
@@ -354,7 +350,11 @@ pub fn replay(
             session.to_owned(),
             Cursor {
                 id: last.id.clone(),
-                at: if at > 0 { millis_to_iso(at) } else { now_iso_millis() },
+                at: if at > 0 {
+                    millis_to_iso(at)
+                } else {
+                    now_iso_millis()
+                },
             },
         );
     }
@@ -406,10 +406,7 @@ pub fn parse_time_ms(value: &str) -> Option<i64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
-    if !matches!(bytes[4], b'-')
-        || !matches!(bytes[7], b'-')
-        || !matches!(bytes[10], b'T' | b't')
-    {
+    if !matches!(bytes[4], b'-') || !matches!(bytes[7], b'-') || !matches!(bytes[10], b'T' | b't') {
         return None;
     }
     let (hour, minute, second) = (part(11..13)?, part(14..16)?, part(17..19)?);
@@ -455,8 +452,7 @@ pub fn parse_time_ms(value: &str) -> Option<i64> {
         return None;
     };
     let days = days_from_civil(year, month, day);
-    let millis =
-        (days * 86_400 + hour * 3600 + minute * 60 + second - offset) * 1000 + fraction;
+    let millis = (days * 86_400 + hour * 3600 + minute * 60 + second - offset) * 1000 + fraction;
     Some(millis)
 }
 
@@ -466,8 +462,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = if year >= 0 { year } else { year - 399 } / 400;
     let year_of_era = year - era * 400;
-    let day_of_year =
-        (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
 }
@@ -475,7 +470,11 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 /// The inverse of [`days_from_civil`], for formatting cursor times.
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let shifted = days + 719_468;
-    let era = if shifted >= 0 { shifted } else { shifted - 146_096 } / 146_097;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
     let day_of_era = shifted - era * 146_097;
     let year_of_era =
         (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
@@ -484,11 +483,7 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let part = (5 * day_of_year + 2) / 153;
     let day = day_of_year - (153 * part + 2) / 5 + 1;
     let month = if part < 10 { part + 3 } else { part - 9 };
-    (
-        if month <= 2 { year + 1 } else { year },
-        month,
-        day,
-    )
+    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 /// Durable acknowledgement ids for the companion's phone inbox, under the same
@@ -517,10 +512,7 @@ impl AckStore {
         let mut file = self.locked()?;
         let bytes = read_limited(&mut file)?;
         let state: AckState = serde_json::from_slice(&bytes).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Invalid acknowledgement store",
-            )
+            io::Error::new(io::ErrorKind::InvalidData, "Invalid acknowledgement store")
         })?;
         Ok(state.ids.into_iter().collect())
     }
@@ -533,10 +525,7 @@ impl AckStore {
             AckState::default()
         } else {
             serde_json::from_slice(&bytes).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Invalid acknowledgement store",
-                )
+                io::Error::new(io::ErrorKind::InvalidData, "Invalid acknowledgement store")
             })?
         };
         for id in ids {
@@ -824,12 +813,21 @@ mod tests {
             parse_time_ms("2026-01-01T00:00:00.123Z"),
             Some(1_767_225_600_123)
         );
+        assert_eq!(parse_time_ms("1969-12-31T23:59:59Z"), Some(-1000));
         assert_eq!(
-            parse_time_ms("1969-12-31T23:59:59Z"),
-            Some(-1000)
+            parse_time_ms("2026-01-01T00:00:00+01:00"),
+            Some(1_767_225_600_000 - 3_600_000)
         );
-        assert_eq!(parse_time_ms("2026-01-01T00:00:00+01:00"), Some(1_767_225_600_000 - 3_600_000));
-        for garbage in ["", "2026-01-01", "not a time", "2026-13-01T00:00:00Z", "2026-01-01T25:00:00Z", "2026-01-01T00:00:61Z", "2026-01-01T00:00:00+99:00", "2026-01-01T00:00:00.X"] {
+        for garbage in [
+            "",
+            "2026-01-01",
+            "not a time",
+            "2026-13-01T00:00:00Z",
+            "2026-01-01T25:00:00Z",
+            "2026-01-01T00:00:61Z",
+            "2026-01-01T00:00:00+99:00",
+            "2026-01-01T00:00:00.X",
+        ] {
             assert_eq!(parse_time_ms(garbage), None, "{garbage:?}");
         }
         assert_eq!(millis_to_iso(0), "1970-01-01T00:00:00.000Z");
