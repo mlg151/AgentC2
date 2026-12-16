@@ -118,6 +118,8 @@ struct Open {
     // The last submit whose outcome is uncertain: the same command ID can be
     // retried (the journal deduplicates) but never a new one.
     uncertain: Option<Value>,
+    // The highest event sequence applied to this view; pages never repeat it.
+    last_sequence: i64,
 }
 
 #[derive(Default)]
@@ -256,8 +258,23 @@ fn interval_function() -> Option<js_sys::Function> {
 /// requests/commands replace the view's.
 fn apply_page(open: &mut Open, page: &Value) {
     let events = page["events"].as_array().cloned().unwrap_or_default();
+    // The deployed reader never repeats an event the client already has: a
+    // re-applied page contributes only the tail past the last sequence.
+    let events: Vec<Value> = events
+        .into_iter()
+        .filter(|event| {
+            event["sequence"]
+                .as_i64()
+                .is_some_and(|sequence| sequence > open.last_sequence)
+        })
+        .collect();
     if !events.is_empty() {
         open.items.extend(chat_live::reduce(&events));
+        open.last_sequence = events
+            .iter()
+            .filter_map(|event| event["sequence"].as_i64())
+            .max()
+            .unwrap_or(open.last_sequence);
     }
     if let Some(sequence) = events.first().and_then(|event| event["sequence"].as_i64()) {
         open.first_sequence =
@@ -305,12 +322,19 @@ fn live_load(state: RwSignal<Live>, rpc: LiveChat) {
     });
     let (capabilities, list) = (rpc.capabilities.clone(), rpc.list.clone());
     spawn_local(async move {
-        let caps = call_rpc(&capabilities, &[]).await.ok();
-        let sessions = call_rpc(&list, &[]).await.ok();
+        let caps = call_rpc(&capabilities, &[]).await;
+        let sessions = call_rpc(&list, &[]).await;
+        let failure = caps
+            .as_ref()
+            .err()
+            .or_else(|| sessions.as_ref().err())
+            .cloned();
         state.update(|live| {
-            let (Some(caps), Some(sessions)) = (caps, sessions) else {
+            let (Ok(caps), Ok(sessions)) = (caps, sessions) else {
                 live.phase = 3;
-                live.error = Some("Could not read the live chat sessions.".into());
+                live.error = Some(failure.unwrap_or_else(|| {
+                    "Could not read the live chat sessions.".into()
+                }));
                 return;
             };
             let supported: BTreeMap<String, bool> = caps
@@ -439,6 +463,7 @@ fn live_open(state: RwSignal<Live>, rpc: LiveChat, session: LiveSession) {
             busy: true,
             error: None,
             uncertain: None,
+            last_sequence: 0,
         });
         live.generation += 1;
     });
@@ -1328,7 +1353,7 @@ fn live_panel(state: RwSignal<Live>, rpc: LiveChat) -> impl IntoView {
                 }
                 view! { <ul>{rows}</ul> }.into_any()
             })}
-            {let rpc_open = rpc.clone(); move || state.with_untracked(|live| live.open.clone()).map(|open| {
+            {let rpc_open = rpc.clone(); move || state.with(|live| live.open.clone()).map(|open| {
                 live_transcript(state, rpc_open.clone(), open, draft, model, drafts)
             })}
         </section>

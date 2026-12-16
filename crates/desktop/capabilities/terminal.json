@@ -35,6 +35,17 @@
     "allow-local-host-resources",
     "allow-terminal-previews",
     "allow-overwatch-undock",
-    "allow-overwatch-dock"
+    "allow-overwatch-dock",
+    "allow-chat-live-capabilities",
+    "allow-chat-live-list",
+    "allow-chat-live-open",
+    "allow-chat-live-ready",
+    "allow-chat-live-history",
+    "allow-chat-live-submit",
+    "allow-chat-live-take",
+    "allow-chat-live-close",
+    "allow-chat-live-receipt",
+    "allow-chat-live-prune",
+    "allow-chat-live-drain"
   ]
 }
