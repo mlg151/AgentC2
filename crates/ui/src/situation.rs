@@ -467,3 +467,120 @@ pub fn elapsed_clock(started_at_ms: Option<i64>, now_ms: i64) -> String {
         seconds % 60
     )
 }
+
+/// One live tmux inventory row, as `terminal_inventory` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveRow {
+    pub id: String,
+    /// The inventory key (`tmux:{name}`).
+    pub key: String,
+    pub provider: String,
+    pub kind: String,
+    pub state: String,
+    pub attached: bool,
+    pub exit_code: Option<u8>,
+    pub title: String,
+    pub activity: Vec<usize>,
+}
+
+/// One cached workspace unit, as the snapshot reports it, with its host's
+/// staleness already applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedRow {
+    pub key: String,
+    pub id: String,
+    pub provider: String,
+    pub kind: String,
+    pub title: String,
+    pub state: String,
+    pub stale: bool,
+}
+
+/// Merge the live inventory over the cached roster, the way the deployed app
+/// reconciles a host refresh: a live row replaces its cached unit (matched by
+/// the workspace key suffix after the host id), a cached unit the live route
+/// does not cover keeps its last known state, and a live row with no cached
+/// unit joins with its own key. Metadata (pinned/project) lands on the merged
+/// unit; callsigns are merged later by `roster_view`.
+pub fn merge_roster(
+    live: &[LiveRow],
+    cached: &[CachedRow],
+    metadata: &BTreeMap<String, (bool, String)>,
+) -> Vec<RosterUnit> {
+    let mut units: Vec<RosterUnit> = cached
+        .iter()
+        .map(|unit| RosterUnit {
+            key: unit.key.clone(),
+            id: unit.id.clone(),
+            title: unit.title.clone(),
+            provider: unit.provider.clone(),
+            kind: unit.kind.clone(),
+            state: unit.state.clone(),
+            host: unit
+                .key
+                .split_once('/')
+                .map_or(String::new(), |(host, _)| host.to_owned()),
+            managed: unit.kind == "managed",
+            stale: unit.stale,
+            missing: false,
+            attached: false,
+            exit_code: None,
+            activity: Vec::new(),
+            pinned: metadata.get(&unit.key).is_some_and(|(pinned, _)| *pinned),
+            project: metadata
+                .get(&unit.key)
+                .map_or(String::new(), |(_, project)| project.clone()),
+            callsign: None,
+        })
+        .collect();
+    for row in live {
+        // The workspace key is `{host}/{inventory key}`; a cached unit
+        // matches when its suffix is this row's key.
+        let matched = units.iter_mut().find(|unit| {
+            unit.key == row.key
+                || unit
+                    .key
+                    .rsplit_once('/')
+                    .is_some_and(|(_, suffix)| suffix == row.key)
+        });
+        match matched {
+            Some(unit) => {
+                unit.id = row.id.clone();
+                unit.title = if row.title.is_empty() {
+                    unit.title.clone()
+                } else {
+                    row.title.clone()
+                };
+                unit.provider = row.provider.clone();
+                unit.kind = row.kind.clone();
+                unit.state = row.state.clone();
+                unit.attached = row.attached;
+                unit.exit_code = row.exit_code;
+                unit.activity = row.activity.clone();
+                unit.managed = row.kind == "managed";
+                unit.stale = false;
+            }
+            None => units.push(RosterUnit {
+                key: row.key.clone(),
+                id: row.id.clone(),
+                title: row.title.clone(),
+                provider: row.provider.clone(),
+                kind: row.kind.clone(),
+                state: row.state.clone(),
+                host: String::new(),
+                managed: row.kind == "managed",
+                stale: false,
+                missing: false,
+                attached: row.attached,
+                exit_code: row.exit_code,
+                activity: row.activity.clone(),
+                pinned: metadata.get(&row.key).is_some_and(|(pinned, _)| *pinned),
+                project: metadata
+                    .get(&row.key)
+                    .map_or(String::new(), |(_, project)| project.clone()),
+                callsign: None,
+            }),
+        }
+    }
+    units
+}

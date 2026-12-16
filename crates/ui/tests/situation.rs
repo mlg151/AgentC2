@@ -371,3 +371,88 @@ fn mission_clock_matches_the_deployed_format_and_guards_the_future() {
     assert_eq!(elapsed_clock(Some(1_000), 999), String::from("—"));
     assert_eq!(elapsed_clock(None, 5), String::from("—"));
 }
+
+#[test]
+fn roster_merge_replaces_cached_units_and_keeps_uncovered_ones_stale() {
+    use situation::{CachedRow, LiveRow, merge_roster};
+    let cached = vec![
+        CachedRow {
+            key: String::from("primary/tmux:hq-aaa"),
+            id: String::from("hq-aaa"),
+            provider: String::from("codex"),
+            kind: String::from("managed"),
+            title: String::from("Saved title"),
+            state: String::from("live"),
+            stale: true,
+        },
+        CachedRow {
+            key: String::from("backup/tmux:hq-bbb"),
+            id: String::from("hq-bbb"),
+            provider: String::from("claude"),
+            kind: String::from("managed"),
+            title: String::new(),
+            state: String::from("live"),
+            stale: true,
+        },
+    ];
+    let live = vec![LiveRow {
+        id: String::from("hq-aaa"),
+        key: String::from("tmux:hq-aaa"),
+        provider: String::from("codex"),
+        kind: String::from("managed"),
+        state: String::from("exited"),
+        attached: true,
+        exit_code: Some(0),
+        title: String::from("Renamed title"),
+        activity: vec![1, 2, 3],
+    }];
+    let mut metadata = BTreeMap::new();
+    metadata.insert(
+        String::from("primary/tmux:hq-aaa"),
+        (true, String::from("repo-x")),
+    );
+    let units = merge_roster(&live, &cached, &metadata);
+    assert_eq!(units.len(), 2);
+    let refreshed = units
+        .iter()
+        .find(|unit| unit.key == "primary/tmux:hq-aaa")
+        .expect("cached unit refreshed");
+    // The live row replaces the cached state, keeps the workspace key, and
+    // the unit is no longer stale.
+    assert_eq!(refreshed.state, "exited");
+    assert_eq!(refreshed.exit_code, Some(0));
+    assert!(refreshed.attached);
+    assert!(!refreshed.stale);
+    assert_eq!(refreshed.title, "Renamed title");
+    assert_eq!(refreshed.activity, vec![1, 2, 3]);
+    assert!(refreshed.pinned);
+    assert_eq!(refreshed.project, "repo-x");
+    // The host the live route does not cover keeps its last known state.
+    let covered = units
+        .iter()
+        .find(|unit| unit.key == "backup/tmux:hq-bbb")
+        .expect("uncovered unit kept");
+    assert!(covered.stale);
+    assert_eq!(covered.state, "live");
+    // An empty live title keeps the cached one; a live-only row joins under
+    // its own key.
+    assert_eq!(covered.title, String::new());
+    let live_only = merge_roster(
+        &[LiveRow {
+            id: String::from("scratch"),
+            key: String::from("tmux:scratch"),
+            provider: String::from("terminal"),
+            kind: String::from("external"),
+            state: String::from("live"),
+            attached: false,
+            exit_code: None,
+            title: String::from("scratch"),
+            activity: Vec::new(),
+        }],
+        &[],
+        &BTreeMap::new(),
+    );
+    assert_eq!(live_only.len(), 1);
+    assert_eq!(live_only[0].key, "tmux:scratch");
+    assert!(!live_only[0].is_managed());
+}
