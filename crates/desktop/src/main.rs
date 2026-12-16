@@ -41,8 +41,7 @@ use tauri::{
 use terminal::{
     Preview, Startup, terminal_attach, terminal_create, terminal_detach, terminal_history,
     terminal_input, terminal_interrupt, terminal_inventory, terminal_poll, terminal_previews,
-    terminal_reconnect,
-    terminal_rename, terminal_resize, terminal_snapshot, terminal_stop,
+    terminal_reconnect, terminal_rename, terminal_resize, terminal_snapshot, terminal_stop,
 };
 use tokio::net::TcpListener;
 
