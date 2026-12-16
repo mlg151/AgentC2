@@ -455,21 +455,42 @@ pub fn shlex_join_all(items: &[String]) -> String {
 /// through the worker's durable receipt instead of replaying a launch, and
 /// the `chat-` identity the placeholder session carries.
 pub fn chat_command_id(name: &str) -> String {
-    let hex = sha256_hex(&format!("agentc2-managed:{name}"));
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32]
+    // The deployed derivation: RFC 4122 UUIDv5 over the URL namespace and the
+    // managed name. The v1 worker derives its session id from this id, so a
+    // different hash here would fork every receipt.
+    uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_URL,
+        format!("agentc2-managed:{name}").as_bytes(),
     )
+    .to_string()
 }
 
-/// The placeholder's `@hq_chat_session_id` value, in the deployed `chat-`
-/// identity shape the chat protocol validates.
+/// The placeholder's `@hq_chat_session_id` value: the worker session id the
+/// v1 journal records (`chat-` plus the command id without dashes), so the
+/// placeholder, the worker session, and the receipt all name one identity.
 pub fn chat_session_id(name: &str) -> String {
-    format!("chat-{}", &sha256_hex(name)[..32])
+    format!("chat-{}", chat_command_id(name).replace('-', ""))
+}
+
+/// The deployed chat `managedName` for a launch: `hq-` plus the first twelve
+/// hex digits of the SHA-256 of the launch ID, so a retry of one operation
+/// keeps one identity instead of minting a second session.
+pub fn managed_name_from_launch_id(launch_id: &str) -> Result<String, String> {
+    if launch_id.len() != 32
+        || !launch_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err("Invalid launch ID".into());
+    }
+    let hex = sha256_hex(launch_id);
+    Ok(format!("hq-{}", &hex[..12]))
+}
+
+/// A fresh worker command ID for operations the deployed service generates per
+/// call (stop, interrupt): a UUIDv4, deduplicated by the journal on receipt.
+pub fn new_command_id() -> String {
+    uuid::Uuid::new_v4().to_string()
 }
 
 fn sha256_hex(text: &str) -> String {
@@ -478,6 +499,21 @@ fn sha256_hex(text: &str) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// A fresh managed name from the OS entropy source: `hq-` plus twelve hex
+/// digits, the shape the inventory recognises. Cross-platform: `getrandom`
+/// reads the CSPRNG on Windows too, where `/dev/urandom` does not exist.
+pub fn new_session_name() -> Result<String, String> {
+    let mut bytes = [0u8; 6];
+    getrandom::fill(&mut bytes).map_err(|_| "No entropy source for a session name".to_owned())?;
+    Ok(format!(
+        "hq-{}",
+        bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    ))
 }
 
 /// The deployed `bash -lic` wrapper: every launch runs through a login,
@@ -870,6 +906,28 @@ mod tests {
     }
 
     #[test]
+    fn launch_id_names_are_stable_and_well_formed() {
+        // One operation identity keeps one managed name across retries.
+        let id = "0123456789abcdef0123456789abcdef";
+        let name = managed_name_from_launch_id(id).unwrap();
+        assert_eq!(name, managed_name_from_launch_id(id).unwrap());
+        assert_ne!(
+            name,
+            managed_name_from_launch_id("ffffffffffffffffffffffffffffffff").unwrap()
+        );
+        assert!(name.strip_prefix("hq-").is_some_and(|hex| {
+            hex.len() == 12
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }));
+        assert!(managed_name_from_launch_id("short").is_err());
+        assert!(managed_name_from_launch_id(&"0".repeat(31)).is_err());
+        assert!(managed_name_from_launch_id(&"0".repeat(33)).is_err());
+        assert!(managed_name_from_launch_id(&"g".repeat(32)).is_err());
+    }
+
+    #[test]
     fn the_chat_identities_are_deterministic_and_protocol_valid() {
         // The deployed identities: a UUID-shaped command ID derived from the
         // session name and the `chat-` placeholder identity. Both are stable,
@@ -880,6 +938,17 @@ mod tests {
         let command_id = chat_command_id(name);
         assert_eq!(command_id, chat_command_id(name));
         assert_ne!(command_id, chat_command_id("hq-012345abcdeg"));
+        // The deployed derivation is RFC 4122 UUIDv5 over NAMESPACE_URL, which
+        // is what Electron and the v1 worker compute; a local hash fork would
+        // mismatch every receipt.
+        assert_eq!(
+            command_id,
+            uuid::Uuid::new_v5(
+                &uuid::Uuid::NAMESPACE_URL,
+                format!("agentc2-managed:{name}").as_bytes()
+            )
+            .to_string()
+        );
         assert_eq!(command_id.len(), 36);
         assert!(command_id.bytes().enumerate().all(|(index, byte)| {
             if matches!(index, 8 | 13 | 18 | 23) {
@@ -890,6 +959,9 @@ mod tests {
         }));
         let session_id = chat_session_id(name);
         assert_eq!(session_id, chat_session_id(name));
+        // The worker derives its session id from the command id: `chat-` plus
+        // the command id without dashes.
+        assert_eq!(session_id, format!("chat-{}", command_id.replace('-', "")));
         assert!(session_id.strip_prefix("chat-").is_some_and(|hex| {
             hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
         }));
