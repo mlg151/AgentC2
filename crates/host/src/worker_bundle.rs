@@ -29,6 +29,14 @@ pub const FILES: [&str; 16] = [
 /// Digest of the bundle frozen in `tests/fixtures/chat-worker-v1`.
 pub const FROZEN_DIGEST: &str = "5df000490525748b55fda17ecca902b69729daf4ffe47058a20ca74b96afc43f";
 
+/// The deployed `sourceDigest`: SHA-256 of the bundle's canonical
+/// `json.dumps`-compatible form. Callers offering a bundle must send this with
+/// it so the helper can verify the upgrade target.
+pub fn digest<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(canonical(files)))
+}
+
 fn push_escaped(out: &mut Vec<u8>, text: &str) {
     // `json.dumps` escapes the same characters in keys and values.
     for byte in text.bytes() {
