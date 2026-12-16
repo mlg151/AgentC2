@@ -599,6 +599,20 @@ pub(super) async fn terminal_attach(
     preview: State<'_, Preview>,
     id: String,
 ) -> Result<Vec<TmuxSession>, String> {
+    // The room selects by the workspace key (`host/session`): on the local
+    // route only a `local/` prefix may attach, so a same-named session on
+    // another host can never receive this route's keystrokes. On the SSH
+    // route the inventory is already that host's, so a prefix is stripped
+    // after validation.
+    let id = match id.split_once('/') {
+        Some((host, suffix)) if host == "local" || preview.ssh.is_some() => suffix.to_owned(),
+        Some((host, _)) => {
+            return Err(format!(
+                "This session belongs to host \"{host}\"; the preview route is local and cannot reach it"
+            ));
+        }
+        None => id,
+    };
     attach_session(&preview, &id, false).await
 }
 
@@ -790,6 +804,76 @@ pub(super) async fn terminal_history(
         std::io::ErrorKind::TimedOut => "Terminal history timed out".into(),
         _ => "Terminal history unavailable".into(),
     })
+}
+
+/// One read-only Overwatch/pane preview row. The capture never attaches,
+/// resizes, or enters copy mode on a terminal; it only reads retained
+/// history, so a snapshot cannot disturb a live session.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PreviewRow {
+    pub key: String,
+    pub sampled_at: i64,
+    pub text: Option<String>,
+    pub error: Option<String>,
+}
+
+fn sampled_at() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as i64)
+}
+
+/// Capture read-only previews for the requested session keys (`tmux:{name}`),
+/// in order, without taking control of any terminal. Captures run sequentially
+/// so a grid refresh cannot stack tmux clients against one session.
+#[tauri::command]
+pub(super) async fn terminal_previews(
+    preview: State<'_, Preview>,
+    keys: Vec<String>,
+) -> Result<Vec<PreviewRow>, String> {
+    let mut rows = Vec::new();
+    let mut requested = Vec::new();
+    for key in keys.into_iter().take(16) {
+        let name = key.strip_prefix("tmux:").unwrap_or(key.as_str()).to_owned();
+        if name.is_empty() || name.len() > 80 {
+            rows.push(PreviewRow {
+                key,
+                sampled_at: sampled_at(),
+                text: None,
+                error: Some("Invalid tmux session name".into()),
+            });
+            continue;
+        }
+        requested.push((key, name));
+    }
+    for (key, name) in requested {
+        let sampled_at = sampled_at();
+        let row = match TerminalHistory::new(preview.route(), &name, &preview.home) {
+            Ok(history) => match history.capture().await {
+                Ok(capture) => PreviewRow {
+                    key,
+                    sampled_at,
+                    text: Some(capture.text),
+                    error: None,
+                },
+                Err(_) => PreviewRow {
+                    key,
+                    sampled_at,
+                    text: None,
+                    error: Some("Snapshot unavailable".into()),
+                },
+            },
+            Err(_) => PreviewRow {
+                key,
+                sampled_at,
+                text: None,
+                error: Some("Snapshot unavailable".into()),
+            },
+        };
+        rows.push(row);
+    }
+    Ok(rows)
 }
 
 impl Terminal {

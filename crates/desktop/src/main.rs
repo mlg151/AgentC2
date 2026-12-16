@@ -35,10 +35,13 @@ use agentc2_core::{
     workspace_store::{MetadataField, WorkspaceStore},
 };
 use serde_json::{Value, json};
-use tauri::{Url, WebviewUrl, WebviewWindowBuilder, async_runtime, webview::NewWindowResponse};
+use tauri::{
+    Manager, Url, WebviewUrl, WebviewWindowBuilder, async_runtime, webview::NewWindowResponse,
+};
 use terminal::{
     Preview, Startup, terminal_attach, terminal_create, terminal_detach, terminal_history,
-    terminal_input, terminal_interrupt, terminal_inventory, terminal_poll, terminal_reconnect,
+    terminal_input, terminal_interrupt, terminal_inventory, terminal_poll, terminal_previews,
+    terminal_reconnect,
     terminal_rename, terminal_resize, terminal_snapshot, terminal_stop,
 };
 use tokio::net::TcpListener;
@@ -116,6 +119,9 @@ fn with_terminal<R: tauri::Runtime>(
             terminal_stop,
             terminal_interrupt,
             terminal_rename,
+            terminal_previews,
+            overwatch_undock,
+            overwatch_dock,
             workspace_snapshot,
             workspace_export_metadata,
             workspace_save_settings,
@@ -628,6 +634,42 @@ fn print_json(value: &impl serde::Serialize) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+/// Undock the Overwatch overlay into its own read-only window. Closing the
+/// main window closes the overwatch window with it, as the deployed app does.
+#[tauri::command]
+fn overwatch_undock<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("overwatch") {
+        let _ = window.set_focus();
+        return Ok(());
+    }
+    let window = WebviewWindowBuilder::new(&app, "overwatch", WebviewUrl::App("index.html".into()))
+        .title("AgentC2 Overwatch")
+        .inner_size(1100.0, 720.0)
+        .initialization_script("window.__AGENTC2_OVERWATCH = true;")
+        .on_navigation(bundled_navigation)
+        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .build()
+        .map_err(|error| error.to_string())?;
+    if let Some(main) = app.get_webview_window("main") {
+        let overwatch = window;
+        main.on_window_event(move |event| {
+            if let tauri::WindowEvent::CloseRequested { .. } = event {
+                let _ = overwatch.close();
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Dock the undocked Overwatch window back into the main overlay.
+#[tauri::command]
+fn overwatch_dock<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("overwatch") {
+        window.close().map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args_os()
         .skip(1)
@@ -756,6 +798,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("--companion-invitation requires --companion".into());
     }
     let attention = attention_args(&mut session_args)?;
+    // `--situation-room` selects the production Situation Room surface; the
+    // preview shell stays the default so its fixtures keep their labels.
+    let situation_room = session_args.first() == Some(&"--situation-room");
+    if situation_room {
+        session_args = &session_args[1..];
+    }
     let startup = parse_session(session_args)?;
     if share_health
         && (!cfg!(target_os = "linux")
@@ -791,6 +839,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let chat = chat.map(ChatSnapshot::load).transpose()?;
     let home = std::env::home_dir().ok_or("No home directory")?;
+    // The Situation Room attaches the startup session itself; the preview
+    // shell keeps the attachment inside the Rust side.
+    let initial_session = startup.name.clone();
     let preview = Preview::new(startup, home.clone());
     let phone_metadata: BTreeMap<String, serde_json::Value> = match workspace.as_ref() {
         Some(WorkspaceHandle::Snapshot(snapshot)) => metadata_summary(snapshot),
@@ -847,14 +898,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         inbox,
         Arc::new(Mutex::new(export)),
     )
-    .setup(|app| {
-        WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-            .title("AgentC2 Rust Preview")
-            .inner_size(1000.0, 650.0)
-            .on_navigation(bundled_navigation)
-            .on_new_window(|_, _| NewWindowResponse::Deny)
-            .on_download(|_, _| false)
-            .build()?;
+    .setup(move |app| {
+        let mut builder =
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                .title("AgentC2 Rust Preview")
+                .on_navigation(bundled_navigation)
+                .on_new_window(|_, _| NewWindowResponse::Deny)
+                .on_download(|_, _| false);
+        if situation_room {
+            builder = builder
+                .inner_size(1440.0, 900.0)
+                .initialization_script("window.__AGENTC2_SITUATION = true;");
+            if let Some(name) = initial_session {
+                builder = builder.initialization_script(&format!(
+                    "window.__AGENTC2_INITIAL_SESSION = {};",
+                    serde_json::to_string(&name).unwrap_or_default()
+                ));
+            }
+        } else {
+            builder = builder.inner_size(1000.0, 650.0);
+        }
+        builder.build()?;
         Ok(())
     })
     .run(tauri::generate_context!());
