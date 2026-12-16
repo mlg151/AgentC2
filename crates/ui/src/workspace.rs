@@ -18,6 +18,10 @@ pub(super) enum Inventory {
 #[serde(rename_all = "camelCase")]
 pub(super) struct Session {
     id: String,
+    /// The display title stamped at create; the deployed list shows this
+    /// rather than the raw session key when a title exists.
+    #[serde(default)]
+    title: String,
     kind: String,
     provider: String,
     state: String,
@@ -40,7 +44,8 @@ impl Session {
 
     fn matches(&self, query: &str) -> bool {
         query.split_whitespace().all(|word| {
-            self.id.to_ascii_lowercase().contains(word)
+            self.title.to_ascii_lowercase().contains(word)
+                || self.id.to_ascii_lowercase().contains(word)
                 || self.provider.contains(word)
                 || self.kind_label().to_ascii_lowercase().contains(word)
                 || self.state.contains(word)
@@ -123,7 +128,13 @@ pub(super) fn inventory_panel(
                     let live = session.state == "live";
                     let action = move || if has_terminal.get() { "Switch" } else { "Attach" };
                     let selection = id.clone();
-                    let label = id.clone();
+                    // The deployed list shows the title when one exists; the
+                    // session key remains the attach and stop target.
+                    let label = if session.title.is_empty() {
+                        id.clone()
+                    } else {
+                        session.title.clone()
+                    };
                     // The deployed sparkline labels itself "output activity, not
                     // token usage"; keep that distinction in the accessible name.
                     let samples = session.activity.clone();
@@ -137,7 +148,7 @@ pub(super) fn inventory_panel(
                             }).collect_view()}
                         </span>
                     });
-                    view! { <li><strong>{id}</strong><small>{details}</small>{spark}
+                    view! { <li><strong>{label.clone()}</strong><small>{details}</small>{spark}
                         <button type="button" hidden=move || !live || !can_attach.get() aria-label=move || format!("{} to {label}", action())
                             on:click=move |_| {
                                 attach.run(selection.clone());
@@ -175,6 +186,62 @@ pub(super) struct Workspace {
     /// drop what the typed roster view does not carry.
     #[serde(default)]
     metadata_raw: Option<serde_json::Value>,
+}
+
+/// One saved launch preset, reduced to what the launch dialog needs: the id
+/// it submits and the defaults it seeds (provider, cwd, instructions), exactly
+/// as the deployed dialog initialises its fields from the selected preset.
+#[derive(Clone)]
+pub(super) struct LaunchPresetOption {
+    pub id: String,
+    pub label: String,
+    pub provider: String,
+    pub cwd: String,
+    pub instructions: String,
+}
+
+impl Workspace {
+    /// The saved presets, in file order. Malformed entries are skipped: one
+    /// bad preset never hides the rest of the launch dialog.
+    pub fn launch_presets(&self) -> Vec<LaunchPresetOption> {
+        self.settings
+            .as_ref()
+            .and_then(|settings| settings.get("presets"))
+            .and_then(serde_json::Value::as_array)
+            .map(|presets| {
+                presets
+                    .iter()
+                    .filter_map(|preset| {
+                        let id = preset.get("id")?.as_str()?;
+                        Some(LaunchPresetOption {
+                            label: preset
+                                .get("name")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|name| !name.is_empty())
+                                .unwrap_or(id)
+                                .to_owned(),
+                            id: id.to_owned(),
+                            provider: preset
+                                .get("provider")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("terminal")
+                                .to_owned(),
+                            cwd: preset
+                                .get("cwd")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
+                            instructions: preset
+                                .get("instructions")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Deserialize)]

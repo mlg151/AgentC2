@@ -27,6 +27,21 @@ enum TerminalAction {
 
 /// Start a session, then select it once the command resolves. The JS callback
 /// returns a Promise, so the name only exists after awaiting it.
+/// A fresh operation identity: wall-clock nanoseconds plus a per-session
+/// counter, as 32 lowercase hex characters. Not a secret — it only has to be
+/// unique enough that one dialog opening keeps one managed name across
+/// retries, which the counter plus nanosecond clock guarantees.
+fn next_launch_id() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or_default();
+    format!("{nanos:016x}{counter:016x}")
+}
+
 fn submit_create(
     create: &Function,
     request: JsValue,
@@ -39,8 +54,28 @@ fn submit_create(
     spawn_local(async move {
         match JsFuture::from(Promise::resolve(&reply)).await {
             Ok(value) => {
-                if let Some(name) = value.as_string() {
-                    selection.set(TerminalAction::Attach(name));
+                // The create reply is an outcome object: the name always, plus
+                // whether this preview attached. A created-but-unattached
+                // session is a success with a note, never a failure that would
+                // invite a duplicate launch next to a running one.
+                let name = js_sys::Reflect::get(&value, &JsValue::from_str("name"))
+                    .ok()
+                    .and_then(|name| name.as_string());
+                let attached = js_sys::Reflect::get(&value, &JsValue::from_str("attached"))
+                    .ok()
+                    .and_then(|attached| attached.as_bool())
+                    .unwrap_or(true);
+                if let Some(name) = name {
+                    selection.set(TerminalAction::Attach(name.clone()));
+                    if !attached {
+                        let error = js_sys::Reflect::get(&value, &JsValue::from_str("error"))
+                            .ok()
+                            .and_then(|error| error.as_string())
+                            .unwrap_or_else(|| "unknown error".to_owned());
+                        status.set(format!(
+                            "Created {name}, but attaching failed: {error}. Select it in the inventory to attach it."
+                        ));
+                    }
                 }
             }
             // The IPC error travels back as the rejection reason; surface it
@@ -98,6 +133,10 @@ async fn load_capability_reports(
 /// The launch dialog's request: the deployed createSession fields the preview
 /// can collect. Empty optional fields are left out so the backend applies its
 /// own defaults (the deployed transport default, the ROE resolution order).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the deployed launch request is a flat object at the IPC boundary"
+)]
 fn create_request(
     provider: &str,
     transport: &str,
@@ -106,6 +145,8 @@ fn create_request(
     instructions: &str,
     conversation_id: &str,
     cwd: &str,
+    preset_id: &str,
+    launch_id: &str,
 ) -> JsValue {
     let request = js_sys::Object::new();
     let set = |key: &str, value: &str| {
@@ -125,6 +166,15 @@ fn create_request(
     }
     if !conversation_id.is_empty() {
         set("conversationId", conversation_id);
+    }
+    if !preset_id.is_empty() {
+        set("presetId", preset_id);
+    }
+    // One operation identity: the backend derives the managed name from this,
+    // so a retry of the same launch reconciles one session instead of
+    // minting a second next to a possibly-running partial one.
+    if !launch_id.is_empty() {
+        set("launchId", launch_id);
     }
     request.into()
 }
@@ -195,6 +245,11 @@ pub fn mount_preview(
         let create_title = RwSignal::new(String::new());
         let create_instructions = RwSignal::new(String::new());
         let create_conversation = RwSignal::new(String::new());
+        let create_preset = RwSignal::new(String::new());
+        // One identity per dialog opening: every retry of the same launch
+        // reuses it, so the backend can reconcile instead of relaunching.
+        let create_launch_id = RwSignal::new(String::new());
+        let regenerate_launch_id = move || create_launch_id.set(next_launch_id());
         // The worker's capability verdicts, fetched when the dialog opens. A
         // failed fetch leaves every provider without structured chat, which
         // is the safe side: the backend gate stays authoritative either way.
@@ -288,6 +343,7 @@ pub fn mount_preview(
                             create_open.set(!showing);
                             if !showing {
                                 fetch_capabilities();
+                                regenerate_launch_id();
                             }
                         }>"Create session"</button>
                     <button type="button" hidden=move || !can_detach.get()
@@ -295,10 +351,12 @@ pub fn mount_preview(
                         on:click=move |_| {
                             // The native command validates the new name; the
                             // prompt only collects it.
-                            let prompted = window().prompt_with_message("New tmux session name (hq-…)");
-                            if let Ok(Some(name)) = prompted {
+                            // Rename updates the display title; the session
+                            // name (its key) stays stable, as deployed.
+                            let prompted = window().prompt_with_message("New display title");
+                            if let Ok(Some(title)) = prompted {
                                 let rename = rename_session.clone();
-                                let _ = rename.call1(&JsValue::UNDEFINED, &JsValue::from_str(&name));
+                                let _ = rename.call1(&JsValue::UNDEFINED, &JsValue::from_str(&title));
                             }
                         }>"Rename session"</button>
                     <button type="button" hidden=move || !can_detach.get()
@@ -323,6 +381,41 @@ pub fn mount_preview(
                 </header>
                 <div class="create-session" hidden=move || !create_open.get()>
                     {let create = create_session.clone(); view! {
+                    <select aria-label="Launch preset"
+                        on:change=move |event| {
+                            let preset_id = event_target_value(&event);
+                            create_preset.set(preset_id.clone());
+                            // The deployed dialog seeds provider, cwd, and
+                            // instructions from the selected preset; explicit
+                            // user edits after the change still win at submit.
+                            if let Some(preset) = workspace_signal.as_ref().and_then(|signal| {
+                                signal.with(|workspace| {
+                                    workspace
+                                        .launch_presets()
+                                        .into_iter()
+                                        .find(|preset| preset.id == preset_id)
+                                })
+                            })
+                            {
+                                if preset.provider != "terminal" {
+                                    create_provider.set(preset.provider);
+                                }
+                                create_cwd.set(preset.cwd);
+                                create_instructions.set(preset.instructions);
+                            }
+                        }
+                    >
+                        <option value="">"Preset (none)"</option>
+                        {move || workspace_signal
+                            .as_ref()
+                            .map(|signal| signal.with(|workspace| workspace.launch_presets()))
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|preset| {
+                                view! { <option value=preset.id.clone()>{preset.label}</option> }
+                            })
+                            .collect_view()}
+                    </select>
                     <select aria-label="Launch provider"
                         on:change=move |event| {
                             let provider = event_target_value(&event);
@@ -385,6 +478,8 @@ pub fn mount_preview(
                                 &create_instructions.get_untracked(),
                                 &create_conversation.get_untracked(),
                                 &create_cwd.get_untracked(),
+                                &create_preset.get_untracked(),
+                                &create_launch_id.get_untracked(),
                             ), selection, status);
                         } />}}
                     <button type="button" on:click={
@@ -401,6 +496,8 @@ pub fn mount_preview(
                                 &create_instructions.get_untracked(),
                                 &create_conversation.get_untracked(),
                                 &create_cwd.get_untracked(),
+                                &create_preset.get_untracked(),
+                                &create_launch_id.get_untracked(),
                             ), selection, status);
                         }
                     }>"Start"</button>
