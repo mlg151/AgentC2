@@ -458,7 +458,7 @@ fn send_command(command_id: &str, text: &str) -> Value {
     })
 }
 
-async fn open_ready(fixture: &Fixture, client: &mut Client) -> String {
+async fn open_ready(client: &mut Client) -> String {
     let open = client.send("chat:open", json!([SESSION, HOST_ID])).await;
     assert!(open.get("result").is_some(), "{open}");
     let handle = open["result"].as_str().unwrap().to_owned();
@@ -471,7 +471,7 @@ async fn open_ready(fixture: &Fixture, client: &mut Client) -> String {
 async fn live_submission_reaches_the_journal_and_the_poll_pushes_it() {
     let fixture = Fixture::start(2).await;
     let mut client = connect(&fixture).await;
-    let handle = open_ready(&fixture, &mut client).await;
+    let handle = open_ready(&mut client).await;
 
     // The ready snapshot carries the saved transcript and the client state.
     let ready = client.send("chat:ready", json!([handle.clone(), 0])).await;
@@ -526,7 +526,7 @@ async fn live_submission_reaches_the_journal_and_the_poll_pushes_it() {
 async fn reconnect_resumes_by_cursor_and_never_replays_a_submit() {
     let fixture = Fixture::start(2).await;
     let mut client = connect(&fixture).await;
-    let handle = open_ready(&fixture, &mut client).await;
+    let handle = open_ready(&mut client).await;
     client.send("chat:take", json!([handle.clone()])).await;
     client
         .send(
@@ -546,7 +546,7 @@ async fn reconnect_resumes_by_cursor_and_never_replays_a_submit() {
     // the new handle resumes from the saved cursor.
     client.send("chat:close", json!([handle.clone()])).await;
     let calls_before = fixture.worker.history_calls();
-    let handle = open_ready(&fixture, &mut client).await;
+    let handle = open_ready(&mut client).await;
     let ready = client.send("chat:ready", json!([handle, 3])).await;
     let events = ready["result"]["events"].as_array().unwrap();
     assert_eq!(
@@ -566,7 +566,7 @@ async fn reconnect_resumes_by_cursor_and_never_replays_a_submit() {
 async fn one_controller_per_session_and_ownership_follows_the_handles() {
     let fixture = Fixture::start(1).await;
     let mut phone = connect(&fixture).await;
-    let handle = open_ready(&fixture, &mut phone).await;
+    let handle = open_ready(&mut phone).await;
 
     // A phone does not own an unowned record: commands are refused.
     let refused = phone
@@ -588,7 +588,7 @@ async fn one_controller_per_session_and_ownership_follows_the_handles() {
 
     // A second device sees the controller and cannot submit.
     let mut second = connect(&fixture).await;
-    let second_handle = open_ready(&fixture, &mut second).await;
+    let second_handle = open_ready(&mut second).await;
     let state = second
         .send("chat:ready", json!([second_handle.clone(), 0]))
         .await;
@@ -616,8 +616,8 @@ async fn multiple_devices_share_one_record_and_both_receive_events() {
     let fixture = Fixture::start(1).await;
     let mut first = connect(&fixture).await;
     let mut second = connect(&fixture).await;
-    let first_handle = open_ready(&fixture, &mut first).await;
-    let second_handle = open_ready(&fixture, &mut second).await;
+    let first_handle = open_ready(&mut first).await;
+    let second_handle = open_ready(&mut second).await;
     assert_ne!(first_handle, second_handle);
 
     // Both handles are ready on the same record; one submission reaches both.
@@ -649,7 +649,7 @@ async fn multiple_devices_share_one_record_and_both_receive_events() {
 async fn an_uncertain_submit_resolves_by_receipt_and_is_never_repeated() {
     let fixture = Fixture::start(1).await;
     let mut client = connect(&fixture).await;
-    let handle = open_ready(&fixture, &mut client).await;
+    let handle = open_ready(&mut client).await;
     client.send("chat:take", json!([handle.clone()])).await;
 
     // The worker accepts the command but the acknowledgement is lost: the
@@ -700,7 +700,7 @@ async fn an_uncertain_submit_resolves_by_receipt_and_is_never_repeated() {
 async fn a_failing_journal_marks_reconnecting_and_recovers() {
     let fixture = Fixture::start(1).await;
     let mut client = connect(&fixture).await;
-    let handle = open_ready(&fixture, &mut client).await;
+    let handle = open_ready(&mut client).await;
 
     fixture.worker.set(false, true);
     let reconnecting = client
@@ -738,8 +738,8 @@ async fn prune_is_owner_only_and_refreshes_every_viewers_retention() {
     let fixture = Fixture::start(2).await;
     let mut owner = connect(&fixture).await;
     let mut viewer = connect(&fixture).await;
-    let owner_handle = open_ready(&fixture, &mut owner).await;
-    let viewer_handle = open_ready(&fixture, &mut viewer).await;
+    let owner_handle = open_ready(&mut owner).await;
+    let viewer_handle = open_ready(&mut viewer).await;
 
     // The viewer cannot prune someone else's transcript.
     let refused = viewer
@@ -767,7 +767,7 @@ async fn view_caps_and_disposal_follow_the_deployed_rules() {
     let mut client = connect(&fixture).await;
     let mut handles = Vec::new();
     for _ in 0..4 {
-        handles.push(open_ready(&fixture, &mut client).await);
+        handles.push(open_ready(&mut client).await);
     }
     // The deployed per-client cap: a fifth view is refused.
     let fifth = client.send("chat:open", json!([SESSION, HOST_ID])).await;
@@ -787,7 +787,7 @@ async fn view_caps_and_disposal_follow_the_deployed_rules() {
     for handle in &handles[1..] {
         client.send("chat:close", json!([handle.clone()])).await;
     }
-    let handle = open_ready(&fixture, &mut client).await;
+    let handle = open_ready(&mut client).await;
     let ready = client.send("chat:ready", json!([handle, 0])).await;
     assert_eq!(ready["result"]["events"].as_array().unwrap().len(), 1);
 }
@@ -797,8 +797,8 @@ async fn a_socket_disconnect_closes_every_handle_it_held() {
     let fixture = Fixture::start(1).await;
     let mut first = connect(&fixture).await;
     let mut second = connect(&fixture).await;
-    let first_handle = open_ready(&fixture, &mut first).await;
-    let second_handle = open_ready(&fixture, &mut second).await;
+    let first_handle = open_ready(&mut first).await;
+    let second_handle = open_ready(&mut second).await;
     first.send("chat:take", json!([first_handle])).await;
 
     // The socket drops mid-session: the gateway closes its handles and releases
@@ -840,7 +840,7 @@ async fn the_wire_contract_rejects_invalid_identities_and_commands() {
         .await;
     assert!(open.get("error").is_some());
 
-    let handle = open_ready(&fixture, &mut client).await;
+    let handle = open_ready(&mut client).await;
 
     // A malformed command is refused by the shared v1 validator.
     let submit = client
