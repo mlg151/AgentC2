@@ -13,7 +13,7 @@ const path = require('node:path');
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-companion-filters-'));
   const store = new Store(directory), events = new EventEmitter();
   const unit = (id, title, extra = {}) => ({ key: `default/tmux:${id}`, id, title, provider: 'codex', hostId: 'default', hostName: 'Alpha host', cwd: '/workspace', kind: 'managed', managed: true, state: 'live', updatedAt: null, ...extra });
-  const sessions = [unit('hq-111111111111', 'Alpha managed'), unit('hq-222222222222', 'Beta managed', { key: 'beta/tmux:hq-222222222222', hostId: 'beta', hostName: 'Beta host', provider: 'claude' }), unit('hq-333333333333', 'Unknown managed', { state: 'unknown', stale: true }), unit('external', 'External session', { kind: 'external-tmux', managed: false }), unit('saved', 'Saved history', { key: 'default/codex:saved', kind: 'conversation', managed: false })];
+  const sessions = [unit('hq-111111111111', 'Alpha managed', { canStop: true }), unit('hq-222222222222', 'Beta managed', { key: 'beta/tmux:hq-222222222222', hostId: 'beta', hostName: 'Beta host', provider: 'claude' }), unit('hq-333333333333', 'Unknown managed', { state: 'unknown', stale: true }), unit('external', 'External session', { kind: 'external-tmux', managed: false, canAttach: true, canStop: false, canInterrupt: false }), unit('saved', 'Saved history', { key: 'default/codex:saved', kind: 'conversation', managed: false })];
   store.data.settings.hosts = [{ id: 'default', name: 'Alpha host', target: 'fixture.invalid', port: 22, enabled: true }, { id: 'beta', name: 'Beta host', target: 'fixture.invalid', port: 22, enabled: true }];
   store.data.workspace.metadata = { [sessions[0].key]: { pinned: true, project: 'Managed project', notes: '' }, [sessions[3].key]: { pinned: false, project: 'External project', notes: '' } };
   store.data.attention = [0, 3].map((index) => ({ id: String(index), sessionKey: sessions[index].key, hostId: 'default', title: sessions[index].title, provider: 'codex', createdAt: new Date().toISOString(), acknowledged: false, signature: 'fixture', kind: 'input', confidence: 'confirmed', detail: 'Fixture input request' }));
@@ -63,7 +63,22 @@ const path = require('node:path');
     await page.getByRole('button', { name: 'Managed only', exact: true }).click(); assert.equal(await rows.count(), 5);
     await page.getByRole('combobox', { name: 'Filter project' }).selectOption('External project'); assert.equal(await rows.count(), 1);
     await page.getByRole('combobox', { name: 'Filter project' }).selectOption(''); await page.getByRole('button', { name: 'Managed only', exact: true }).click();
-    await page.getByRole('button', { name: /^Attention/ }).click(); assert.equal(await page.locator('.phone-attention').count(), 1); assert.equal(await page.locator('.phone-attention').filter({ hasText: 'External session' }).count(), 0);
+    await page.getByRole('button', { name: /^Attention/ }).click();
+    // External sessions raise inbox items too — the phone sees every session
+    // it can see — while staying attachment-only; managed items keep the
+    // destructive controls external sessions never get.
+    assert.equal(await page.locator('.phone-attention').count(), 2);
+    assert.equal(await page.locator('.phone-attention').filter({ hasText: 'External session' }).count(), 1);
+    assert.equal(await page.locator('.phone-attention').filter({ hasText: 'Alpha managed' }).count(), 1);
+    await page.locator('.phone-attention').filter({ hasText: 'External session' }).getByRole('button', { name: 'Open session' }).click();
+    await page.locator('.phone-session-heading').filter({ hasText: 'External session' }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Stop', exact: true }).count(), 0, 'external sessions stay attachment-only');
+    assert.equal(await page.getByRole('button', { name: 'Rename', exact: true }).count(), 0, 'destructive controls stay managed-only');
+    await page.getByRole('button', { name: /^Attention/ }).click();
+    await page.locator('.phone-attention').filter({ hasText: 'Alpha managed' }).getByRole('button', { name: 'Open session' }).click();
+    await page.locator('.phone-session-heading').filter({ hasText: 'Alpha managed' }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Stop', exact: true }).count(), 1, 'managed sessions keep Stop');
+    assert.equal(await page.getByRole('button', { name: 'Rename', exact: true }).count(), 1, 'managed sessions keep Rename');
     await page.getByRole('button', { name: 'Tools', exact: true }).click();
     await page.screenshot({ path: path.join(screenshots, 'phone-tools.png'), fullPage: true });
     await page.getByRole('button', { name: 'Settings & remote access', exact: true }).click();
