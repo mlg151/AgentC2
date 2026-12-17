@@ -75,6 +75,9 @@ const HEARTBEAT: Duration = Duration::from_secs(15);
 const MAX_BACKOFF_MS: u64 = 60_000;
 const SYNC_PATH: &str = "/peer-sync";
 const MAX_TABS_PER_FRAME: usize = 100;
+/// The single failure the deployed `dial()` surfaces for any pairing or
+/// authentication problem, however it happened.
+const DIAL_FAILED: &str = "Desktop pairing or authentication failed. Check the address and code.";
 
 // ---------------------------------------------------------------------------
 // Configuration and endpoint validation (mirrors peer-sync.cjs config/endpoint)
@@ -153,7 +156,7 @@ pub fn private_address(value: &str) -> bool {
 /// credentials, query, fragment, or unexpected path. The path is normalised to
 /// `/peer-sync`.
 pub fn endpoint(value: &str) -> Result<String, String> {
-    let url = url::Url::parse(value).map_err(|_| {
+    let mut url = url::Url::parse(value).map_err(|_| {
         "Use ws:// with a literal private LAN, VPN, or loopback IPv4 address".to_owned()
     })?;
     if url.scheme() != "ws"
@@ -168,11 +171,11 @@ pub fn endpoint(value: &str) -> Result<String, String> {
             "Use ws:// with a literal private LAN, VPN, or loopback IPv4 address".to_owned(),
         );
     }
-    let port = url.port().unwrap_or(80);
-    Ok(format!(
-        "ws://{}:{port}{SYNC_PATH}",
-        url.host_str().unwrap_or_default()
-    ))
+    // Mirror the deployed endpoint(): normalise the pathname and return the
+    // URL's serialised href, which omits the default port exactly as the
+    // WHATWG URL serialisation the Electron side relies on does.
+    url.set_path(SYNC_PATH);
+    Ok(url.to_string())
 }
 
 fn invalid_config() -> String {
@@ -480,7 +483,8 @@ struct Handshake {
     id: String,
     name: String,
     nonce: String,
-    #[serde(default)]
+    // Required, not defaulted: the deployed accept() rejects a handshake
+    // whose `pair` is not a boolean.
     pair: bool,
     #[serde(default)]
     proof: String,
@@ -1158,12 +1162,11 @@ impl Inner {
     ) -> Result<(), String> {
         let (stream, _response) = connect_async(url)
             .await
-            .map_err(|error| format!("Cannot reach the paired desktop: {error}"))?;
+            .map_err(|_| DIAL_FAILED.to_owned())?;
         let mut wire = Wire::Client(stream);
-        let hello: Hello = recv_json(&mut wire, AUTH_TIMEOUT).await?;
-        if !is_hex(&hello.id, 32) {
-            return Err("Invalid peer identity".to_owned());
-        }
+        let hello: Hello = recv_json(&mut wire, AUTH_TIMEOUT)
+            .await
+            .map_err(|_| DIAL_FAILED.to_owned())?;
         let (id, name) = {
             let state = self
                 .state
@@ -1171,6 +1174,25 @@ impl Inner {
                 .map_err(|_| "State lock poisoned".to_owned())?;
             (state.id.clone(), state.config.device_name.clone())
         };
+        // The deployed dial() rejects a self-hello, a malformed identity, a
+        // wrong target, and a pairing code for an already-paired desktop
+        // before it authenticates anything.
+        let duplicate = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| "State lock poisoned".to_owned())?;
+            code.is_some() && state.peers.contains_key(&hello.id)
+        };
+        if !is_hex(&hello.id, 32)
+            || hello.id == id
+            || !is_hex(&hello.nonce, 64)
+            || hello.name.len() > 80
+            || peer_id.is_some_and(|expected| hello.id != expected)
+            || duplicate
+        {
+            return Err(DIAL_FAILED.to_owned());
+        }
         let request = Handshake {
             id,
             name,
@@ -1182,7 +1204,7 @@ impl Inner {
         let secret = match code {
             Some(code) => code.to_owned(),
             None => {
-                let target = peer_id.ok_or_else(|| "No paired desktop to reconnect".to_owned())?;
+                let target = peer_id.ok_or_else(|| DIAL_FAILED.to_owned())?;
                 let state = self
                     .state
                     .lock()
@@ -1191,7 +1213,7 @@ impl Inner {
                     .peers
                     .get(target)
                     .map(|peer| peer.secret.clone())
-                    .ok_or_else(|| "Unknown paired desktop".to_owned())?
+                    .ok_or_else(|| DIAL_FAILED.to_owned())?
             }
         };
         let proof = mac_hex(&secret, &format!("client:{transcript_str}"));
@@ -1201,10 +1223,12 @@ impl Inner {
         });
         wire.send_text(&outgoing.to_string())
             .await
-            .map_err(|_| "Cannot send the peer handshake".to_owned())?;
-        let server: ServerProof = recv_json(&mut wire, AUTH_TIMEOUT).await?;
+            .map_err(|_| DIAL_FAILED.to_owned())?;
+        let server: ServerProof = recv_json(&mut wire, AUTH_TIMEOUT)
+            .await
+            .map_err(|_| DIAL_FAILED.to_owned())?;
         if !verify_proof(&secret, &format!("server:{transcript_str}"), &server.proof) {
-            return Err("The paired desktop rejected the pairing credential".to_owned());
+            return Err(DIAL_FAILED.to_owned());
         }
         let credential = if code.is_some() {
             hex_encode(&hkdf_32(&secret, &transcript_str, "paired credential"))
@@ -1228,6 +1252,14 @@ impl Inner {
             } else if let Some(peer) = state.peers.get_mut(&hello.id) {
                 peer.name = hello.name.clone();
                 peer.url = url.to_owned();
+            }
+            // The deployed dial() refuses to attach once the peer is gone,
+            // sync is off, or the service has closed.
+            if !state.peers.contains_key(&hello.id)
+                || !state.config.enabled
+                || self.closed.load(Ordering::SeqCst)
+            {
+                return Err(DIAL_FAILED.to_owned());
             }
         }
         self.persist()?;
@@ -1257,12 +1289,24 @@ impl Inner {
             Ok(request) => request,
             Err(_) => return,
         };
-        if !is_hex(&request.id, 32) || request.name.len() > 80 {
+        // The deployed accept() rejects a self-hello, a malformed nonce, and a
+        // blank or oversized name before it authenticates anything.
+        if !is_hex(&request.id, 32)
+            || request.id == hello.id
+            || !is_hex(&request.nonce, 64)
+            || request.name.len() > 80
+            || request.name.trim().is_empty()
+        {
             return;
         }
         let (secret, pairing) = {
             let state = self.state.lock().expect("State lock");
             if request.pair {
+                // A pairing code never re-pairs a known desktop, and the fleet
+                // is capped, exactly as the deployed accept() does.
+                if state.peers.contains_key(&request.id) || state.peers.len() >= MAX_PEERS {
+                    return;
+                }
                 let pairing = self.pairing.lock().expect("Pairing lock");
                 match pairing.as_ref() {
                     Some(candidate) if candidate.expires_at > now_ms() => {
