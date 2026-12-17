@@ -218,15 +218,13 @@ impl Fixture {
 }
 
 #[test]
-fn ssh_helper_only_reads_the_selected_host() {
+fn ssh_helper_refuses_unisolated_git_reads_and_writes() {
     use agentc2_host::worktree_remote::{MODE, protocol};
     use std::{io::Write, process::Stdio};
 
     let mut fixture = Fixture::new();
     let home = fixture.root.path().join("host-a");
-    let other_home = fixture.root.path().join("host-b");
     std::fs::create_dir(&home).unwrap();
-    std::fs::create_dir(&other_home).unwrap();
     fixture.service = Service::open(home.join(".cache/agent-hq/worktrees"));
     let record = fixture.service.prepare(&fixture.payload(0x707)).unwrap()["worktree"].clone();
     let helper = |home: &Path, version: &str, action: &str, payload: &Value| -> Value {
@@ -249,13 +247,13 @@ fn ssh_helper_only_reads_the_selected_host() {
         assert!(output.status.success());
         serde_json::from_slice(&output.stdout).unwrap()
     };
-    let list = helper(&home, protocol(), "list", &Value::Null);
-    assert_eq!(list["result"][0]["operationId"], record["operationId"]);
-    assert_eq!(
-        helper(&other_home, protocol(), "list", &Value::Null)["result"],
-        json!([])
-    );
-    let payload = json!({"operationId": record["operationId"], "expectedHeadCommit": list["result"][0]["status"]["headCommit"]});
+    let payload = json!({"operationId": record["operationId"]});
+    for action in ["list", "files", "detail", "inspect"] {
+        assert_eq!(
+            helper(&home, protocol(), action, &payload)["error"],
+            "SSH worktree review is disabled until Git subprocesses can be isolated"
+        );
+    }
     assert!(
         helper(&home, "v0-unmatched", "list", &Value::Null)["error"]
             .as_str()
@@ -279,7 +277,7 @@ fn ssh_helper_only_reads_the_selected_host() {
 #[test]
 #[ignore = "requires the isolated Linux SSH CI fixture and preinstalled matching helper"]
 fn live_ssh_worktree_fixture() {
-    use agentc2_host::worktree_remote::{Action, request};
+    use agentc2_host::worktree_remote::{Action, MODE, protocol, request};
     use std::{io::Write, process::Stdio};
 
     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
@@ -342,58 +340,33 @@ fn live_ssh_worktree_fixture() {
             .any(|line| line.starts_with("proxycommand ") || line.starts_with("proxyjump ")),
         "disposable SSH fixture must not use a proxy"
     );
-    request(TARGET, 22, Action::List, &Value::Null)
-        .expect("match the fixture helper before preparing a repository");
-
-    let setup = r#"
-import json, os, pathlib, pwd, subprocess, tempfile, uuid
-assert pwd.getpwuid(os.getuid()).pw_name == 'agentc2-qa' and os.environ['HOME'] == '/home/agentc2-qa'
-repo = pathlib.Path(tempfile.mkdtemp(prefix='agentc2-worktree-ci-', dir=os.environ['HOME']))
-def git(*args):
-    subprocess.run(['git', '-C', str(repo), *args], check=True)
-git('init', '-q')
-(repo / 'README').write_text('Disposable SSH worktree CI fixture\n')
-git('add', 'README')
-git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Base')
-payload = {'operationId': uuid.uuid4().hex, 'repository': str(repo), 'slug': 'ssh-ci', 'provider': 'codex'}
-subprocess.run(['agentc2-host', 'worktree', 'prepare'], input=json.dumps(payload), text=True, check=True)
-"#;
-    let mut child = Command::new("ssh")
-        .args(OPTS)
-        .args(["--", TARGET, "python3", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(setup.as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "disposable repository preparation failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let prepared: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let id = &prepared["worktree"]["operationId"];
-    let records = request(TARGET, 22, Action::List, &Value::Null).unwrap();
-    let record = records
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| &row["operationId"] == id)
-        .unwrap();
-    assert_eq!(record["status"]["owned"], true);
-    for action in [Action::Archive, Action::Hunk] {
-        assert_eq!(
-            request(TARGET, 22, action, &json!({"operationId": id})).unwrap_err(),
-            "SSH worktree review is read-only"
-        );
+    for (action, error) in [
+        (
+            "list",
+            "SSH worktree review is disabled until Git subprocesses can be isolated",
+        ),
+        ("archive", "SSH worktree review is read-only"),
+        ("hunk", "SSH worktree review is read-only"),
+    ] {
+        let mut child = Command::new("ssh")
+            .args(OPTS)
+            .args(["--", TARGET, "agentc2-host", MODE, protocol(), action])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"null").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["protocol"], protocol());
+        assert_eq!(reply["error"], error);
     }
+    // Typed requests are refused even before validating the destination.
+    assert_eq!(
+        request("", 0, Action::List, &Value::Null).unwrap_err(),
+        "SSH worktree review is disabled until Git subprocesses can be isolated"
+    );
 }
 
 #[test]

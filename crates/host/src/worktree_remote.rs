@@ -15,6 +15,11 @@ const INPUT_LIMIT: usize = 16 * 1024;
 const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 pub const HOST_DEADLINE: Duration = Duration::from_secs(45);
+// ponytail: Git review is paused until an execution policy can prevent
+// configured programs and supervise the entire subprocess scope.
+const SSH_GIT_REVIEW_ENABLED: bool = false;
+const GIT_REVIEW_DISABLED: &str =
+    "SSH worktree review is disabled until Git subprocesses can be isolated";
 const UNAVAILABLE: &str = "SSH worktree helper unavailable; install the matching agentc2-host on the configured host's PATH";
 
 /// The private route protocol and the source fingerprint for its worktree implementation.
@@ -120,6 +125,9 @@ pub fn request(target: &str, port: u16, action: Action, payload: &Value) -> Resu
     if action.mutates() {
         return Err("SSH worktree review is read-only".to_owned());
     }
+    if !SSH_GIT_REVIEW_ENABLED {
+        return Err(GIT_REVIEW_DISABLED.to_owned());
+    }
     let invocation = invocation(target, port, action, payload)?;
     let unavailable = |detail: &str| format!("{UNAVAILABLE}: {detail}");
     let output = run_output(&invocation, Duration::from_secs(75), UNAVAILABLE, |_| {})
@@ -157,6 +165,14 @@ pub fn serve(version: &str, action: &str, input: impl std::io::Read) -> Value {
         }
         let payload: Value =
             serde_json::from_slice(&bytes).map_err(|_| "Invalid worktree request".to_owned())?;
+        match action {
+            "archive" | "hunk" => return Err("SSH worktree review is read-only".to_owned()),
+            "list" | "files" | "detail" | "inspect" if !SSH_GIT_REVIEW_ENABLED => {
+                return Err(GIT_REVIEW_DISABLED.to_owned());
+            }
+            "list" | "files" | "detail" | "inspect" => {}
+            _ => return Err("Unsupported SSH worktree action".to_owned()),
+        }
         let root = crate::worktree::default_root().ok_or("Worktree storage is unavailable")?;
         let service = crate::worktree::Service::open(root);
         match action {
@@ -164,7 +180,6 @@ pub fn serve(version: &str, action: &str, input: impl std::io::Read) -> Value {
             "files" => service.files(&payload),
             "detail" => service.detail(&payload),
             "inspect" => service.inspect(&payload),
-            "archive" | "hunk" => Err("SSH worktree review is read-only".to_owned()),
             _ => Err("Unsupported SSH worktree action".to_owned()),
         }
     };
