@@ -419,7 +419,13 @@ async fn claims_one_invitation_and_pairs_only_one_temporary_device() {
     // Windows: std::fs::rename may move the directory, so do not assert it stays.
     #[cfg(unix)]
     assert!(wrong_kind.is_dir());
+    // The removal is cleanup, not an assertion: on Windows the failed claim
+    // may have moved the directory onto the claim's temp path, so it is not
+    // always there to remove. Either way the name is free for the issue below.
+    #[cfg(unix)]
     std::fs::remove_dir(&wrong_kind).unwrap();
+    #[cfg(not(unix))]
+    let _ = std::fs::remove_dir(&wrong_kind);
     // The endpoint reads the current invitation file on demand and retires it
     // only with a valid token, so the pending link below survives until use.
     let link = access.issue_invitation(directory.path()).unwrap();
