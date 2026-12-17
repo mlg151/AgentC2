@@ -28,7 +28,11 @@ async function main() {
   assert.ok(binaryArg && assetsArg && !rest.length && process.env.DISPLAY, 'Use --deb PACKAGE or BINARY PWA_BUILD and a disposable Xvfb display.');
   const packaged = binaryArg === '--deb';
   const packagePath = realpathSync(assetsArg);
-  run('openbox', '--version'); // Fail before allocating the fixture if the window manager is missing.
+  // Missing executables are setup failures, not an unresponsive window.
+  for (const tool of ['openbox', 'xprop', 'xwininfo', 'xdotool', 'import', 'convert', 'tesseract', 'tmux', 'python3', ...(packaged ? ['dpkg-deb'] : [])]) {
+    const probe = spawnSync(tool, ['--version'], { stdio: 'ignore', timeout: 3000 });
+    if (probe.error) throw new Error(`Cannot run Debian production smoke prerequisite: ${tool}`, { cause: probe.error });
+  }
   const fixture = mkdtempSync(prefix);
   const extracted = path.join(fixture, 'package');
   const binary = packaged ? path.join(extracted, 'usr/bin/agentc2-rust-preview') : realpathSync(binaryArg);
