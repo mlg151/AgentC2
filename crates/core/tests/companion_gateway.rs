@@ -1781,7 +1781,9 @@ async fn production_remote_methods_configure_pair_and_revoke() {
             "remote:pair",
             "remote:revoke",
             "remote:tailscale",
-            "session-tools:desktop-only"
+            "session-tools:desktop-only",
+            "metadata:read",
+            "metadata:update"
         ])
     );
 
