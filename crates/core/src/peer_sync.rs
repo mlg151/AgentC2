@@ -1,0 +1,1545 @@
+//! Trusted desktop peer sync — the Rust port of `electron/peer-sync.cjs`.
+//!
+//! Pair trusted AgentC2 desktops and exchange the shared fleet configuration
+//! over a literal private LAN/VPN/loopback WebSocket path, with the deployed
+//! trust, conflict-resolution, and reconciliation semantics:
+//!
+//! * a 256-bit random pairing code proves possession through a mutual
+//!   HMAC-SHA256 challenge and is never transmitted;
+//! * a per-pair credential is derived with HKDF-SHA256, and reconnects derive
+//!   separate send/receive keys from fresh challenges;
+//! * AES-256-GCM frames carry strictly increasing sequence numbers, so tampering,
+//!   replay, and cross-connection reuse are rejected;
+//! * credentials, revision records, and the last applied snapshot persist
+//!   atomically in `peer-sync.json` (mode 0600 on POSIX), so an upgrade, a
+//!   disconnect, or a restart reconciles without losing data or duplicating a
+//!   peer.
+//!
+//! The shared-entity reconciliation itself lives in [`crate::peer_state`]; this
+//! module is the trust store, transport, and reconciliation driver around it.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    io,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use aes_gcm::{
+    Aes256Gcm,
+    aead::{Aead, KeyInit, generic_array::GenericArray},
+};
+use aes_gcm::aead::generic_array::typenum::U12;
+use axum::{
+    Router,
+    extract::{
+        State, WebSocketUpgrade,
+        ws::{Message as WsMessage, WebSocket},
+    },
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use base64::Engine as _;
+use futures_util::{SinkExt as _, StreamExt as _};
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use subtle::ConstantTimeEq as _;
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::{Semaphore, mpsc, watch},
+    task::JoinHandle,
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::Message as TungsteniteMessage,
+};
+
+use crate::{
+    attention_log::now_iso_millis,
+    peer_state::{self, RecordRow},
+    workspace_store::{WorkspaceStore, valid_session_pin},
+};
+
+const PAIRING_TTL_MS: u64 = 15 * 60 * 1000;
+const MAX_PEERS: usize = 8;
+const MAX_SLOTS: usize = 16;
+const MAX_PAYLOAD_BYTES: usize = 6_000_000;
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+const HEARTBEAT: Duration = Duration::from_secs(15);
+const MAX_BACKOFF_MS: u64 = 60_000;
+const SYNC_PATH: &str = "/peer-sync";
+const MAX_TABS_PER_FRAME: usize = 100;
+
+// ---------------------------------------------------------------------------
+// Configuration and endpoint validation (mirrors peer-sync.cjs config/endpoint)
+// ---------------------------------------------------------------------------
+
+/// Desktop sync settings: the enabled flag, the private bind address, the port,
+/// and the device name. Validated exactly like the deployed `config()`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PeerSyncConfig {
+    pub enabled: bool,
+    pub bind_address: String,
+    pub port: u16,
+    pub device_name: String,
+}
+
+impl Default for PeerSyncConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind_address: "127.0.0.1".to_owned(),
+            port: 43128,
+            device_name: default_device_name(),
+        }
+    }
+}
+
+fn default_device_name() -> String {
+    let trimmed: String = hostname().chars().take(80).collect();
+    if trimmed.trim().is_empty() {
+        "Desktop".to_owned()
+    } else {
+        trimmed
+    }
+}
+
+fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|name| name.trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// The deployed `privateAddress`: a literal private IPv4 (loopback, 10/8,
+/// 172.16/12, 192.168/16, or 100.64/10 CGNAT). Wildcard, public, DNS, and
+/// malformed addresses are rejected.
+pub fn private_address(value: &str) -> bool {
+    let octets: Vec<&str> = value.split('.').collect();
+    if octets.len() != 4 {
+        return false;
+    }
+    let mut parts = [0u16; 4];
+    for (slot, octet) in parts.iter_mut().zip(octets.iter()) {
+        if octet.is_empty() || octet.len() > 3 || !octet.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        if octet.len() > 1 && octet.starts_with('0') {
+            return false;
+        }
+        let Ok(number) = octet.parse::<u16>() else {
+            return false;
+        };
+        if number > 255 {
+            return false;
+        }
+        *slot = number;
+    }
+    let [a, b, _, _] = parts;
+    a == 127
+        || a == 10
+        || (a == 192 && b == 168)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 100 && (64..=127).contains(&b))
+}
+
+/// The deployed `endpoint`: a `ws://` URL on a literal private IPv4 with no
+/// credentials, query, fragment, or unexpected path. The path is normalised to
+/// `/peer-sync`.
+pub fn endpoint(value: &str) -> Result<String, String> {
+    let url = url::Url::parse(value).map_err(|_| {
+        "Use ws:// with a literal private LAN, VPN, or loopback IPv4 address".to_owned()
+    })?;
+    if url.scheme() != "ws"
+        || !private_address(url.host_str().unwrap_or_default())
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.path(), "/" | "/peer-sync")
+    {
+        return Err(
+            "Use ws:// with a literal private LAN, VPN, or loopback IPv4 address".to_owned(),
+        );
+    }
+    let port = url.port().unwrap_or(80);
+    Ok(format!(
+        "ws://{}:{port}{SYNC_PATH}",
+        url.host_str().unwrap_or_default()
+    ))
+}
+
+fn invalid_config() -> String {
+    "Choose a device name, private IPv4 bind address, and port between 0 and 65535".to_owned()
+}
+
+fn validate_config(input: &Value) -> Result<PeerSyncConfig, String> {
+    let enabled = input
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .ok_or_else(invalid_config)?;
+    let bind_address = input
+        .get("bindAddress")
+        .and_then(Value::as_str)
+        .filter(|address| private_address(address))
+        .ok_or_else(invalid_config)?;
+    let port = input
+        .get("port")
+        .and_then(Value::as_u64)
+        .filter(|port| *port <= u64::from(u16::MAX))
+        .ok_or_else(invalid_config)?
+        as u16;
+    let device_name = input
+        .get("deviceName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && name.len() <= 80 && !name.bytes().any(|b| b < 0x20))
+        .ok_or_else(invalid_config)?;
+    Ok(PeerSyncConfig {
+        enabled,
+        bind_address: bind_address.to_owned(),
+        port,
+        device_name: device_name.to_owned(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Cryptography (mirrors peer-sync.cjs mac/derive/channel)
+// ---------------------------------------------------------------------------
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut buffer = vec![0u8; bytes];
+    getrandom::fill(&mut buffer).expect("entropy source for peer sync");
+    hex_encode(&buffer)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from_digit(u32::from(byte >> 4), 16).unwrap());
+        out.push(char::from_digit(u32::from(byte & 0xf), 16).unwrap());
+    }
+    out
+}
+
+fn is_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn hex_decode(value: &str) -> Option<Vec<u8>> {
+    if value.len() % 2 != 0 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..value.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&value[index..index + 2], 16).ok())
+        .collect()
+}
+
+/// `mac(secret, text)` — HMAC-SHA256 over `text` keyed by the raw bytes of the
+/// hex `secret`, hex-encoded.
+fn mac_hex(secret_hex: &str, text: &str) -> String {
+    let key = hex_decode(secret_hex).unwrap_or_default();
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key)
+        .expect("HMAC accepts any key length");
+    mac.update(text.as_bytes());
+    hex_encode(&mac.finalize().into_bytes())
+}
+
+/// `verify(secret, text, proof)` — a constant-time HMAC-SHA256 comparison.
+fn verify_proof(secret_hex: &str, text: &str, proof: &str) -> bool {
+    if !is_hex(proof, 64) {
+        return false;
+    }
+    let expected = hex_decode(&mac_hex(secret_hex, text)).unwrap_or_default();
+    let given = hex_decode(proof).unwrap_or_default();
+    expected.ct_eq(&given).unwrap_u8() == 1
+}
+
+/// `derive(secret, transcript, purpose)` — HKDF-SHA256 with the SHA-256 of the
+/// transcript as the salt, producing 32 key bytes.
+fn hkdf_32(secret_hex: &str, transcript: &str, purpose: &str) -> [u8; 32] {
+    let ikm = hex_decode(secret_hex).unwrap_or_default();
+    let salt = Sha256::digest(transcript);
+    let hkdf = hkdf::Hkdf::<Sha256>::new(Some(&salt), &ikm);
+    let mut okm = [0u8; 32];
+    hkdf.expand(purpose.as_bytes(), &mut okm)
+        .expect("a 32-byte output always fits one HKDF block");
+    okm
+}
+
+fn nonce_for(sequence: u64) -> GenericArray<u8, U12> {
+    let mut bytes = [0u8; 12];
+    bytes[4..].copy_from_slice(&sequence.to_be_bytes());
+    GenericArray::from(bytes)
+}
+
+/// The deployed `channel`: an AES-256-GCM frame cipher with per-direction keys
+/// and strictly increasing sequence numbers.
+pub struct Channel {
+    send_key: [u8; 32],
+    recv_key: [u8; 32],
+    sent: u64,
+    received: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SealedFrame {
+    sequence: u64,
+    body: String,
+    tag: String,
+}
+
+impl Channel {
+    /// `channel(secret, transcript, client)` — the server sends with the
+    /// "server frames" key and the client with the "client frames" key, so the
+    /// two directions never share a key.
+    fn new(credential_hex: &str, transcript: &str, client: bool) -> Self {
+        let send_purpose = if client { "client frames" } else { "server frames" };
+        let recv_purpose = if client { "server frames" } else { "client frames" };
+        Self {
+            send_key: hkdf_32(credential_hex, transcript, send_purpose),
+            recv_key: hkdf_32(credential_hex, transcript, recv_purpose),
+            sent: 0,
+            received: 0,
+        }
+    }
+
+    /// `seal(value)` — encrypt a JSON value into `{sequence, body, tag}`.
+    fn seal(&mut self, value: &Value) -> Result<String, String> {
+        self.sent += 1;
+        let cipher = Aes256Gcm::new(GenericArray::from_slice(&self.send_key));
+        let plaintext =
+            serde_json::to_string(value).map_err(|_| "Cannot serialise peer frame".to_owned())?;
+        let sealed = cipher
+            .encrypt(&nonce_for(self.sent), plaintext.as_bytes())
+            .map_err(|_| "Cannot seal peer frame".to_owned())?;
+        let (body, tag) = sealed.split_at(sealed.len() - 16);
+        serde_json::to_string(&SealedFrame {
+            sequence: self.sent,
+            body: base64::engine::general_purpose::STANDARD.encode(body),
+            tag: hex_encode(tag),
+        })
+        .map_err(|_| "Cannot serialise peer frame".to_owned())
+    }
+
+    /// `open(frame)` — decrypt and authenticate a frame, rejecting a replayed
+    /// or out-of-order sequence and any tampered payload.
+    fn open(&mut self, frame: &SealedFrame) -> Result<Value, String> {
+        if frame.sequence != self.received + 1 || !is_hex(&frame.tag, 32) {
+            return Err("Invalid or replayed peer frame".to_owned());
+        }
+        let body = base64::engine::general_purpose::STANDARD
+            .decode(&frame.body)
+            .map_err(|_| "Invalid or replayed peer frame".to_owned())?;
+        let tag =
+            hex_decode(&frame.tag).ok_or_else(|| "Invalid or replayed peer frame".to_owned())?;
+        let mut ciphertext = body;
+        ciphertext.extend_from_slice(&tag);
+        let cipher = Aes256Gcm::new(GenericArray::from_slice(&self.recv_key));
+        let plaintext = cipher
+            .decrypt(&nonce_for(frame.sequence), ciphertext.as_slice())
+            .map_err(|_| "Invalid or replayed peer frame".to_owned())?;
+        self.received += 1;
+        serde_json::from_slice(&plaintext).map_err(|_| "Invalid peer frame".to_owned())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persisted state and handshake shapes
+// ---------------------------------------------------------------------------
+
+/// One paired desktop. `secret` is the per-pair credential (hex); `url` is the
+/// last known outbound endpoint, empty for a peer that only ever called in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PeerEntry {
+    pub name: String,
+    pub secret: String,
+    pub url: String,
+}
+
+/// The atomically persisted desktop-sync state: identity, config, the trust
+/// store, the revision records, the monotonic clock, and the last applied local
+/// snapshot used to reconcile offline edits on restart.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SyncState {
+    pub version: u8,
+    pub id: String,
+    pub config: PeerSyncConfig,
+    pub peers: BTreeMap<String, PeerEntry>,
+    pub records: BTreeMap<String, RecordRow>,
+    pub clock: u64,
+    #[serde(default)]
+    pub baseline: Option<BTreeMap<String, Value>>,
+}
+
+impl SyncState {
+    fn fresh() -> Self {
+        Self {
+            version: 1,
+            id: random_hex(16),
+            config: PeerSyncConfig::default(),
+            peers: BTreeMap::new(),
+            records: BTreeMap::new(),
+            clock: 0,
+            baseline: None,
+        }
+    }
+
+    fn load(path: &Path) -> Result<Self, String> {
+        let Ok(bytes) = std::fs::read(path) else {
+            return Ok(Self::fresh());
+        };
+        let saved: SyncState = serde_json::from_slice(&bytes)
+            .map_err(|_| "Invalid saved desktop sync state".to_owned())?;
+        if saved.version != 1
+            || !is_hex(&saved.id, 32)
+            || saved.peers.len() > MAX_PEERS
+            || saved.clock > crate::peer_state::MAX_CLOCK
+        {
+            return Err("Invalid saved desktop sync state".to_owned());
+        }
+        for (id, peer) in &saved.peers {
+            if !is_hex(id, 32)
+                || !is_hex(&peer.secret, 64)
+                || peer.name.len() > 80
+                || (!peer.url.is_empty() && endpoint(&peer.url) != Ok(peer.url.clone()))
+            {
+                return Err("Invalid saved desktop peer".to_owned());
+            }
+        }
+        peer_state::validate_records(&saved.records)?;
+        Ok(saved)
+    }
+}
+
+/// A live pairing invitation: a single-use 256-bit code with an expiry.
+#[derive(Clone, Debug)]
+pub struct Pairing {
+    pub code: String,
+    pub expires_at: u64,
+}
+
+/// The last tabs a peer reported, with the time they were received.
+#[derive(Clone, Debug)]
+struct PeerView {
+    tabs: Vec<String>,
+    at: String,
+}
+
+/// A connection failure with exponential backoff.
+#[derive(Clone, Debug)]
+struct Failure {
+    error: String,
+    count: u32,
+    retry_at: u64,
+}
+
+/// The decrypted frame a peer sends: a `state` snapshot or a lighter `view`.
+#[derive(Deserialize)]
+struct PeerFrame {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    records: BTreeMap<String, RecordRow>,
+    #[serde(default)]
+    tabs: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Hello {
+    id: String,
+    name: String,
+    nonce: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Handshake {
+    id: String,
+    name: String,
+    nonce: String,
+    #[serde(default)]
+    pair: bool,
+    #[serde(default)]
+    proof: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ServerProof {
+    proof: String,
+}
+
+/// The canonical transcript both sides hash: `[hello, {id, name, nonce, pair}]`
+/// with the fields in a fixed order so the two computations match byte for byte.
+fn transcript(hello: &Hello, request: &Handshake) -> String {
+    #[derive(Serialize)]
+    struct HelloPart<'a> {
+        id: &'a str,
+        name: &'a str,
+        nonce: &'a str,
+    }
+    #[derive(Serialize)]
+    struct RequestPart<'a> {
+        id: &'a str,
+        name: &'a str,
+        nonce: &'a str,
+        pair: bool,
+    }
+    // Serialise the two parts separately and join them, so the array holds two
+    // different struct types and the field order is the declared one — matching
+    // the deployed `JSON.stringify([hello, { id, name, nonce, pair }])` exactly.
+    let hello_part = serde_json::to_string(&HelloPart {
+        id: &hello.id,
+        name: &hello.name,
+        nonce: &hello.nonce,
+    })
+    .expect("hello transcript part serialises");
+    let request_part = serde_json::to_string(&RequestPart {
+        id: &request.id,
+        name: &request.name,
+        nonce: &request.nonce,
+        pair: request.pair,
+    })
+    .expect("request transcript part serialises");
+    format!("[{hello_part},{request_part}]")
+}
+
+// ---------------------------------------------------------------------------
+// The shared service state
+// ---------------------------------------------------------------------------
+
+/// One live peer connection's outbound side.
+struct ConnectionHandle {
+    tx: mpsc::UnboundedSender<Value>,
+    cancel: watch::Sender<bool>,
+}
+
+/// The state every peer-sync task shares. Wrapped in an `Arc` so the axum
+/// router, the outbound dialers, and the public handle all reach one trust
+/// store, one record set, and one connection registry.
+struct Inner {
+    directory: PathBuf,
+    store: Arc<WorkspaceStore>,
+    state: Mutex<SyncState>,
+    pairing: Mutex<Option<Pairing>>,
+    /// The last extract of the shared document, so `capture` can diff local
+    /// edits and `apply` can mark its own writes as already reconciled.
+    previous: Mutex<BTreeMap<String, Value>>,
+    /// peer id -> the live connection's outbound queue and cancel signal.
+    outbound: Mutex<HashMap<String, ConnectionHandle>>,
+    views: Mutex<HashMap<String, PeerView>>,
+    failures: Mutex<HashMap<String, Failure>>,
+    connections: Arc<Semaphore>,
+    applying: AtomicBool,
+    closed: AtomicBool,
+    server: Mutex<Option<JoinHandle<()>>>,
+    /// The port the listener actually bound, which differs from the requested
+    /// port when the caller asked for an ephemeral (0) bind.
+    bound_port: Mutex<u16>,
+    stopped: watch::Sender<()>,
+}
+
+/// The public handle to the desktop-sync service.
+#[derive(Clone)]
+pub struct PeerSync {
+    inner: Arc<Inner>,
+}
+
+impl PeerSync {
+    /// Open (or create) the desktop-sync state beside a workspace store. The
+    /// caller supplies the shared writable store the reconciliation reads and
+    /// writes.
+    pub fn open(directory: &Path, store: Arc<WorkspaceStore>) -> Result<Self, String> {
+        std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+        let state = SyncState::load(&directory.join("peer-sync.json"))?;
+        let previous = state.baseline.clone().unwrap_or_default();
+        let (stopped, _receiver) = watch::channel(());
+        Ok(Self {
+            inner: Arc::new(Inner {
+                directory: directory.to_path_buf(),
+                store,
+                state: Mutex::new(state),
+                pairing: Mutex::new(None),
+                previous: Mutex::new(previous),
+                outbound: Mutex::new(HashMap::new()),
+                views: Mutex::new(HashMap::new()),
+                failures: Mutex::new(HashMap::new()),
+                connections: Arc::new(Semaphore::new(MAX_SLOTS)),
+                applying: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
+                server: Mutex::new(None),
+                bound_port: Mutex::new(0),
+                stopped,
+            }),
+        })
+    }
+
+    /// The current identity, config, and per-peer connection summary.
+    pub fn status(&self) -> Value {
+        let inner = &self.inner;
+        let state = inner.state.lock().expect("State lock");
+        let views = inner.views.lock().expect("Views lock");
+        let failures = inner.failures.lock().expect("Failures lock");
+        let outbound = inner.outbound.lock().expect("Outbound lock");
+        let peers: Vec<Value> = state
+            .peers
+            .iter()
+            .map(|(id, peer)| {
+                let view = views.get(id);
+                json!({
+                    "id": id,
+                    "name": peer.name,
+                    "url": peer.url,
+                    "direction": if peer.url.is_empty() { "inbound" } else { "outbound" },
+                    "connected": outbound.contains_key(id),
+                    "lastSyncedAt": view.map(|view| view.at.clone()),
+                    "remoteTabs": view.map(|view| view.tabs.clone()).unwrap_or_default(),
+                    "error": failures.get(id).map(|failure| failure.error.clone()).unwrap_or_default(),
+                })
+            })
+            .collect();
+        json!({
+            "enabled": state.config.enabled,
+            "bindAddress": state.config.bind_address,
+            "port": *inner.bound_port.lock().expect("Bound port lock"),
+            "deviceName": state.config.device_name,
+            "id": state.id,
+            "running": inner.server.lock().expect("Server lock").is_some(),
+            "address": inner.address(),
+            "error": "",
+            "peers": peers,
+        })
+    }
+
+    /// `configure(input)` — validate, stop the current listener, and start a new
+    /// one when enabled. Disabling closes every peer connection but keeps
+    /// recording local revisions for a later reconnect.
+    pub async fn configure(&self, input: &Value) -> Result<Value, String> {
+        let config = validate_config(input)?;
+        self.stop_network();
+        {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .map_err(|_| "State lock poisoned".to_owned())?;
+            state.config = config.clone();
+        }
+        self.inner.persist()?;
+        if config.enabled {
+            self.start().await?;
+        }
+        Ok(self.status())
+    }
+
+    /// `start()` — bind the private listener and spawn the serve task and the
+    /// reconciliation loop.
+    pub async fn start(&self) -> Result<(), String> {
+        let inner = &self.inner;
+        if inner.server.lock().expect("Server lock").is_some()
+            || inner.closed.load(Ordering::SeqCst)
+        {
+            return Ok(());
+        }
+        let (bind, port, enabled) = {
+            let state = inner.state.lock().map_err(|_| "State lock poisoned".to_owned())?;
+            (
+                state.config.bind_address.clone(),
+                state.config.port,
+                state.config.enabled,
+            )
+        };
+        if !enabled {
+            return Ok(());
+        }
+        let listener = TcpListener::bind((bind.as_str(), port))
+            .await
+            .map_err(|error| format!("Cannot listen on {bind}:{port}: {error}"))?;
+        let bound = listener.local_addr().map_err(|error| error.to_string())?;
+        *inner.bound_port.lock().expect("Bound port lock") = bound.port();
+        let router =
+            Router::new().route(SYNC_PATH, get(peer_sync_upgrade)).with_state(Arc::clone(inner));
+        let stopped = inner.stopped.subscribe();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+            let _ = stopped;
+        });
+        *inner.server.lock().expect("Server lock") = Some(handle);
+        self.spawn_reconciler();
+        Arc::clone(&self.inner).reconnect();
+        Ok(())
+    }
+
+    fn spawn_reconciler(&self) {
+        let inner = Arc::clone(&self.inner);
+        let mut stopped = inner.stopped.subscribe();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = stopped.changed() => break,
+                    _ = ticker.tick() => {
+                        if inner.closed.load(Ordering::SeqCst) { break; }
+                        Arc::clone(&inner).reconnect();
+                        if let Err(error) = inner.capture() {
+                            eprintln!("peer-sync capture failed: {error}");
+                        }
+                        if let Err(error) = inner.apply().await {
+                            eprintln!("peer-sync apply failed: {error}");
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// `pair()` — mint a fresh single-use pairing code bound to the listener's
+    /// current address.
+    pub fn pair(&self) -> Result<Value, String> {
+        let inner = &self.inner;
+        if inner.server.lock().expect("Server lock").is_none() {
+            return Err("Enable desktop sync before pairing".to_owned());
+        }
+        let pairing = Pairing {
+            code: random_hex(32),
+            expires_at: now_ms() + PAIRING_TTL_MS,
+        };
+        let url = inner.address();
+        *inner
+            .pairing
+            .lock()
+            .map_err(|_| "Pairing lock poisoned".to_owned())? = Some(pairing.clone());
+        Ok(json!({ "code": pairing.code, "expiresAt": pairing.expires_at, "url": url }))
+    }
+
+    fn stop_network(&self) {
+        let inner = &self.inner;
+        *inner.pairing.lock().unwrap_or_else(|error| error.into_inner()) = None;
+        if let Ok(mut outbound) = inner.outbound.lock() {
+            for handle in outbound.values() {
+                let _ = handle.cancel.send(true);
+            }
+            outbound.clear();
+        }
+        if let Ok(mut views) = inner.views.lock() {
+            views.clear();
+        }
+        let _ = inner.stopped.send(());
+        if let Ok(mut server) = inner.server.lock() {
+            if let Some(handle) = server.take() {
+                handle.abort();
+            }
+        }
+    }
+
+    /// Close the service for good.
+    pub fn close(&self) {
+        self.inner.closed.store(true, Ordering::SeqCst);
+        self.stop_network();
+    }
+
+    /// `connect(url, code)` — dial a peer and complete the pairing handshake.
+    pub async fn connect(&self, url: &str, code: &str) -> Result<Value, String> {
+        let inner = &self.inner;
+        if !inner
+            .state
+            .lock()
+            .map_err(|_| "State lock poisoned".to_owned())?
+            .config
+            .enabled
+        {
+            return Err("Enable desktop sync before connecting".to_owned());
+        }
+        if !is_hex(code, 64)
+            || inner.state.lock().map_err(|_| "State lock poisoned".to_owned())?.peers.len()
+                >= MAX_PEERS
+        {
+            return Err(
+                "Enter a valid pairing code; at most eight desktops can be paired".to_owned(),
+            );
+        }
+        let url = endpoint(url)?;
+        Arc::clone(inner).dial(&url, Some(code), None).await?;
+        Ok(self.status())
+    }
+
+    /// `revoke(id)` — drop a paired peer, disconnect it, and invalidate its
+    /// credential on this computer.
+    pub fn revoke(&self, id: &str) -> Result<Value, String> {
+        let inner = &self.inner;
+        if !is_hex(id, 32) {
+            return Err("Unknown paired desktop".to_owned());
+        }
+        {
+            let mut state = inner
+                .state
+                .lock()
+                .map_err(|_| "State lock poisoned".to_owned())?;
+            if !state.peers.contains_key(id) {
+                return Err("Unknown paired desktop".to_owned());
+            }
+            state.peers.remove(id);
+        }
+        self.inner.persist()?;
+        if let Ok(mut outbound) = inner.outbound.lock() {
+            if let Some(handle) = outbound.remove(id) {
+                let _ = handle.cancel.send(true);
+            }
+        }
+        if let Ok(mut views) = inner.views.lock() {
+            views.remove(id);
+        }
+        if let Ok(mut failures) = inner.failures.lock() {
+            failures.remove(id);
+        }
+        Ok(self.status())
+    }
+
+    /// `pull_tabs(id)` — replace this desktop's open tabs with the peer's last
+    /// received remote-session tabs and select the first one.
+    pub fn pull_tabs(&self, id: &str) -> Result<Value, String> {
+        let inner = &self.inner;
+        {
+            let state = inner
+                .state
+                .lock()
+                .map_err(|_| "State lock poisoned".to_owned())?;
+            if !state.peers.contains_key(id) {
+                return Err("Connect this desktop before pulling its tabs".to_owned());
+            }
+        }
+        let tabs = {
+            let views = inner
+                .views
+                .lock()
+                .map_err(|_| "Views lock poisoned".to_owned())?;
+            let view = views
+                .get(id)
+                .ok_or_else(|| "Connect this desktop before pulling its tabs".to_owned())?;
+            view.tabs.clone()
+        };
+        let document = inner.store.document().map_err(|error| error.to_string())?;
+        let remote_hosts: HashSet<String> = document
+            .get("settings")
+            .and_then(|settings| settings.get("hosts"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|host| host.get("kind").and_then(Value::as_str) != Some("local"))
+            .filter_map(|host| host.get("id").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect();
+        let deleted: HashSet<&str> = document
+            .get("deletedSessions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let tabs: Vec<String> = tabs
+            .into_iter()
+            .filter(|key| {
+                remote_hosts.contains(key.split('/').next().unwrap_or_default())
+                    && !deleted.contains(key.as_str())
+            })
+            .collect();
+        let selected = tabs.first().cloned();
+        let selected_value = selected
+            .as_ref()
+            .map(|tab| Value::String(tab.clone()))
+            .unwrap_or(Value::Null);
+        let mut workspace = document.get("workspace").cloned().unwrap_or_else(|| json!({}));
+        workspace["tabs"] = Value::Array(tabs.iter().map(|tab| Value::String(tab.clone())).collect());
+        workspace["selectedKey"] = selected_value.clone();
+        workspace["splitKey"] = Value::Null;
+        if let Some(situation) = workspace.get_mut("situation").and_then(Value::as_object_mut) {
+            situation.insert("anchorKey".to_owned(), selected_value);
+            situation.insert("targetKey".to_owned(), Value::Null);
+            situation.insert("focusedPane".to_owned(), Value::String("anchor".to_owned()));
+        }
+        inner
+            .store
+            .save_workspace(&workspace)
+            .map_err(|error| error.to_string())?;
+        Ok(workspace)
+    }
+
+}
+
+// ---------------------------------------------------------------------------
+// Reconciliation, dialing, and the connection loop (on Inner)
+// ---------------------------------------------------------------------------
+
+impl Inner {
+    fn file(&self) -> PathBuf {
+        self.directory.join("peer-sync.json")
+    }
+
+    fn persist(&self) -> Result<(), String> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "State lock poisoned".to_owned())?;
+        let bytes =
+            serde_json::to_vec_pretty(&*state).map_err(|_| "Cannot serialise state".to_owned())?;
+        drop(state);
+        self.write_private(&bytes)
+    }
+
+    fn write_private(&self, bytes: &[u8]) -> Result<(), String> {
+        let target = self.file();
+        let temporary = target.with_extension("json.tmp");
+        std::fs::write(&temporary, bytes).map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
+                .map_err(|error| error.to_string())?;
+        }
+        std::fs::rename(&temporary, &target).map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    fn address(&self) -> String {
+        let state = self.state.lock().expect("State lock");
+        let port = *self.bound_port.lock().expect("Bound port lock");
+        if state.config.enabled && port > 0 {
+            format!("ws://{}:{port}{SYNC_PATH}", state.config.bind_address)
+        } else {
+            String::new()
+        }
+    }
+
+    /// `reconnect()` — dial every paired peer with a known URL that is not
+    /// already connected and not in exponential backoff.
+    fn reconnect(self: Arc<Self>) {
+        let peers: Vec<(String, String)> = {
+            let state = self.state.lock().expect("State lock");
+            let failures = self.failures.lock().expect("Failures lock");
+            let outbound = self.outbound.lock().expect("Outbound lock");
+            let now = now_ms();
+            state
+                .peers
+                .iter()
+                .filter(|(_, peer)| !peer.url.is_empty())
+                .filter(|(id, _)| !outbound.contains_key(*id))
+                .filter(|(id, _)| {
+                    failures
+                        .get(*id)
+                        .map(|failure| failure.retry_at <= now)
+                        .unwrap_or(true)
+                })
+                .map(|(id, peer)| (id.clone(), peer.url.clone()))
+                .collect()
+        };
+        for (id, url) in peers {
+            let inner = Arc::clone(&self);
+            tokio::spawn(async move {
+                if let Err(error) = Arc::clone(&inner).dial(&url, None, Some(&id)).await {
+                    inner.note_failure(&id, &error);
+                }
+            });
+        }
+    }
+
+    /// `capture()` — diff the shared document against the last extract, record
+    /// every local change as a revision, and broadcast when anything moved.
+    fn capture(&self) -> Result<bool, String> {
+        let document = self.store.document().map_err(|error| error.to_string())?;
+        let next = peer_state::extract(&document)?;
+        let mut changed = false;
+        {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| "State lock poisoned".to_owned())?;
+            let mut previous = self
+                .previous
+                .lock()
+                .map_err(|_| "Previous lock poisoned".to_owned())?;
+            let keys: HashSet<String> = next.keys().chain(previous.keys()).cloned().collect();
+            for key in keys {
+                let current_value = next.get(&key);
+                let old_value = previous.get(&key);
+                if current_value == old_value {
+                    continue;
+                }
+                if current_value.is_none() {
+                    // A removal of a monotonic deleted/ack row is ignored; those
+                    // sets only grow.
+                    if let Some(kind) = key_kind(&key) {
+                        if kind == "deleted" || kind == "ack" {
+                            continue;
+                        }
+                    }
+                }
+                let clock = now_ms().max(state.clock + 1);
+                let peer_id = state.id.clone();
+                state.clock = clock;
+                state.records.insert(
+                    key,
+                    RecordRow {
+                        clock,
+                        peer: peer_id,
+                        deleted: current_value.is_none(),
+                        value: current_value.cloned(),
+                    },
+                );
+                changed = true;
+            }
+            *previous = next.clone();
+            state.baseline = Some(next);
+        }
+        if changed {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| "State lock poisoned".to_owned())?;
+            peer_state::validate_records(&state.records)?;
+            drop(state);
+            self.persist()?;
+            self.broadcast();
+        }
+        Ok(changed)
+    }
+
+    fn snapshot(&self) -> Value {
+        let state = self.state.lock().expect("State lock");
+        let document = self.store.document().expect("Workspace document");
+        let local = local_host_ids(&document);
+        let tabs: Vec<Value> = document
+            .get("workspace")
+            .and_then(|workspace| workspace.get("tabs"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|key| {
+                key.as_str()
+                    .is_some_and(|key| !local.contains(key.split('/').next().unwrap_or_default()))
+            })
+            .cloned()
+            .collect();
+        json!({ "type": "state", "records": state.records, "tabs": tabs })
+    }
+
+    fn broadcast(&self) {
+        let snapshot = self.snapshot();
+        if let Ok(outbound) = self.outbound.lock() {
+            for handle in outbound.values() {
+                let _ = handle.tx.send(snapshot.clone());
+            }
+        }
+    }
+
+    /// `apply()` — project the records onto the store and commit the combined
+    /// configuration when it differs from what is on disk.
+    async fn apply(&self) -> Result<(), String> {
+        if self.applying.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let result = self.apply_inner();
+        self.applying.store(false, Ordering::SeqCst);
+        result
+    }
+
+    fn apply_inner(&self) -> Result<(), String> {
+        let document = self.store.document().map_err(|error| error.to_string())?;
+        let projection = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| "State lock poisoned".to_owned())?;
+            peer_state::project(&document, &state.records)?
+        };
+        let deleted = Value::Array(
+            projection
+                .deleted_sessions
+                .iter()
+                .map(|session| Value::String(session.clone()))
+                .collect::<Vec<_>>(),
+        );
+        let changed = document.get("settings") != Some(&projection.settings)
+            || document.get("workspace") != Some(&projection.workspace)
+            || document.get("deletedSessions") != Some(&deleted);
+        if changed {
+            self.store
+                .apply_peer_sync(
+                    &projection.settings,
+                    &projection.workspace,
+                    &projection.deleted_sessions,
+                    &projection.attention,
+                )
+                .map_err(|error| error.to_string())?;
+            // Mark the write as already reconciled so the next capture does not
+            // re-record it as a local edit.
+            let applied = self.store.document().map_err(|error| error.to_string())?;
+            let next = peer_state::extract(&applied)?;
+            if let Ok(mut previous) = self.previous.lock() {
+                *previous = next;
+            }
+        }
+        Ok(())
+    }
+
+    fn note_failure(&self, id: &str, error: &str) {
+        if let Ok(mut failures) = self.failures.lock() {
+            let count = failures
+                .get(id)
+                .map(|failure| failure.count + 1)
+                .unwrap_or(1);
+            let backoff = 1000u64.saturating_mul(2u64.pow(count.min(6)));
+            failures.insert(
+                id.to_owned(),
+                Failure {
+                    error: error.to_owned(),
+                    count,
+                    retry_at: now_ms() + backoff.min(MAX_BACKOFF_MS),
+                },
+            );
+        }
+    }
+
+    /// `dial(url, code, peer_id)` — connect to a peer, complete the client half
+    /// of the handshake, and keep the encrypted connection alive.
+    async fn dial(
+        self: Arc<Self>,
+        url: &str,
+        code: Option<&str>,
+        peer_id: Option<&str>,
+    ) -> Result<(), String> {
+        let (stream, _response) = connect_async(url)
+            .await
+            .map_err(|error| format!("Cannot reach the paired desktop: {error}"))?;
+        let mut wire = Wire::Client(stream);
+        let hello: Hello = recv_json(&mut wire, AUTH_TIMEOUT).await?;
+        if !is_hex(&hello.id, 32) {
+            return Err("Invalid peer identity".to_owned());
+        }
+        let (id, name) = {
+            let state = self.state.lock().map_err(|_| "State lock poisoned".to_owned())?;
+            (state.id.clone(), state.config.device_name.clone())
+        };
+        let request = Handshake {
+            id,
+            name,
+            nonce: random_hex(32),
+            pair: code.is_some(),
+            proof: String::new(),
+        };
+        let transcript_str = transcript(&hello, &request);
+        let secret = match code {
+            Some(code) => code.to_owned(),
+            None => {
+                let target = peer_id.ok_or_else(|| "No paired desktop to reconnect".to_owned())?;
+                let state = self.state.lock().map_err(|_| "State lock poisoned".to_owned())?;
+                state
+                    .peers
+                    .get(target)
+                    .map(|peer| peer.secret.clone())
+                    .ok_or_else(|| "Unknown paired desktop".to_owned())?
+            }
+        };
+        let proof = mac_hex(&secret, &format!("client:{transcript_str}"));
+        let outgoing = json!({
+            "id": request.id, "name": request.name, "nonce": request.nonce,
+            "pair": request.pair, "proof": proof,
+        });
+        wire.send_text(&outgoing.to_string())
+            .await
+            .map_err(|_| "Cannot send the peer handshake".to_owned())?;
+        let server: ServerProof = recv_json(&mut wire, AUTH_TIMEOUT).await?;
+        if !verify_proof(&secret, &format!("server:{transcript_str}"), &server.proof) {
+            return Err("The paired desktop rejected the pairing credential".to_owned());
+        }
+        let credential = if code.is_some() {
+            hex_encode(&hkdf_32(&secret, &transcript_str, "paired credential"))
+        } else {
+            secret
+        };
+        {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| "State lock poisoned".to_owned())?;
+            if code.is_some() {
+                state.peers.insert(
+                    hello.id.clone(),
+                    PeerEntry {
+                        name: hello.name.clone(),
+                        secret: credential.clone(),
+                        url: url.to_owned(),
+                    },
+                );
+            } else if let Some(peer) = state.peers.get_mut(&hello.id) {
+                peer.name = hello.name.clone();
+                peer.url = url.to_owned();
+            }
+        }
+        self.persist()?;
+        let channel = Channel::new(&credential, &transcript_str, true);
+        let initial = self.snapshot();
+        tokio::spawn(run_connection(self, hello.id, wire, channel, Some(initial)));
+        Ok(())
+    }
+
+    /// The server half of the handshake, run for each accepted connection.
+    async fn accept(self: Arc<Self>, socket: WebSocket) {
+        let (id, name) = {
+            let state = self.state.lock().expect("State lock");
+            (state.id.clone(), state.config.device_name.clone())
+        };
+        let hello = Hello {
+            id,
+            name,
+            nonce: random_hex(32),
+        };
+        let mut wire = Wire::Server(socket);
+        let hello_text = serde_json::to_string(&hello).expect("hello serialises");
+        if wire.send_text(&hello_text).await.is_err() {
+            return;
+        }
+        let request: Handshake = match recv_json(&mut wire, AUTH_TIMEOUT).await {
+            Ok(request) => request,
+            Err(_) => return,
+        };
+        if !is_hex(&request.id, 32) || request.name.len() > 80 {
+            return;
+        }
+        let (secret, pairing) = {
+            let state = self.state.lock().expect("State lock");
+            if request.pair {
+                let pairing = self.pairing.lock().expect("Pairing lock");
+                match pairing.as_ref() {
+                    Some(candidate) if candidate.expires_at > now_ms() => {
+                        (candidate.code.clone(), true)
+                    }
+                    _ => return,
+                }
+            } else {
+                match state.peers.get(&request.id) {
+                    Some(peer) => (peer.secret.clone(), false),
+                    None => return,
+                }
+            }
+        };
+        let transcript_str = transcript(&hello, &request);
+        if !verify_proof(&secret, &format!("client:{transcript_str}"), &request.proof) {
+            return;
+        }
+        let credential = if pairing {
+            hex_encode(&hkdf_32(&secret, &transcript_str, "paired credential"))
+        } else {
+            secret.clone()
+        };
+        let server_proof = ServerProof {
+            proof: mac_hex(&secret, &format!("server:{transcript_str}")),
+        };
+        let server_text =
+            serde_json::to_string(&server_proof).expect("server proof serialises");
+        if wire.send_text(&server_text).await.is_err() {
+            return;
+        }
+        {
+            let mut state = self.state.lock().expect("State lock");
+            if pairing {
+                state.peers.insert(
+                    request.id.clone(),
+                    PeerEntry {
+                        name: request.name.clone(),
+                        secret: credential.clone(),
+                        url: String::new(),
+                    },
+                );
+                // The code is consumed once.
+                *self.pairing.lock().expect("Pairing lock") = None;
+            } else if let Some(peer) = state.peers.get_mut(&request.id) {
+                peer.name = request.name.clone();
+            }
+        }
+        if self.persist().is_err() {
+            return;
+        }
+        let channel = Channel::new(&credential, &transcript_str, false);
+        let initial = self.snapshot();
+        run_connection(self, request.id, wire, channel, Some(initial)).await;
+    }
+
+    /// Process one decrypted inbound frame from a peer.
+    async fn handle_inbound(&self, peer_id: &str, frame: &PeerFrame) -> Result<(), String> {
+        if (frame.kind != "state" && frame.kind != "view") || frame.tabs.len() > MAX_TABS_PER_FRAME
+        {
+            return Err("Invalid peer snapshot".to_owned());
+        }
+        for key in &frame.tabs {
+            if !valid_session_pin(key) {
+                return Err("Invalid peer snapshot".to_owned());
+            }
+        }
+        if frame.kind == "state" {
+            let merged = {
+                let state = self.state.lock().map_err(|_| "State lock poisoned".to_owned())?;
+                peer_state::merge_records(&state.records, &frame.records)?
+            };
+            // Validate the materialized configuration before accepting it.
+            let document = self.store.document().map_err(|error| error.to_string())?;
+            peer_state::project(&document, &merged)?;
+            {
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| "State lock poisoned".to_owned())?;
+                if merged != state.records {
+                    let latest = merged.values().map(|row| row.clock).max();
+                    state.clock = state.clock.max(latest.unwrap_or(state.clock));
+                    state.records = merged;
+                }
+            }
+            self.persist()?;
+            self.broadcast();
+            self.apply().await?;
+        }
+        if let Ok(mut views) = self.views.lock() {
+            views.insert(
+                peer_id.to_owned(),
+                PeerView {
+                    tabs: frame.tabs.clone(),
+                    at: now_iso_millis(),
+                },
+            );
+        }
+        Ok(())
+    }
+}
+
+fn key_kind(key: &str) -> Option<String> {
+    let parts: Vec<Value> = serde_json::from_str(key).ok()?;
+    if parts.len() == 2 {
+        parts[0].as_str().map(str::to_owned)
+    } else {
+        None
+    }
+}
+
+fn local_host_ids(document: &Value) -> HashSet<String> {
+    document
+        .get("settings")
+        .and_then(|settings| settings.get("hosts"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|host| host.get("kind").and_then(Value::as_str) == Some("local"))
+        .filter_map(|host| host.get("id").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn recv_json<T: DeserializeOwned>(wire: &mut Wire, timeout: Duration) -> Result<T, String> {
+    let text = tokio::time::timeout(timeout, wire.recv_text())
+        .await
+        .map_err(|_| "The peer did not complete authentication in time".to_owned())?
+        .map_err(|error| error.to_string())?;
+    let text = text.ok_or_else(|| "The peer connection closed during authentication".to_owned())?;
+    serde_json::from_str(&text).map_err(|_| "Invalid peer handshake".to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Transport
+// ---------------------------------------------------------------------------
+
+/// One end of an established peer connection: either the accepted side (an axum
+/// WebSocket) or the dialed side (a tokio-tungstenite stream).
+enum Wire {
+    Server(WebSocket),
+    Client(WebSocketStream<MaybeTlsStream<TcpStream>>),
+}
+
+impl Wire {
+    async fn send_text(&mut self, text: &str) -> io::Result<()> {
+        match self {
+            Wire::Server(socket) => socket
+                .send(WsMessage::Text(text.to_owned().into()))
+                .await
+                .map_err(|error| io::Error::other(error.to_string())),
+            Wire::Client(stream) => stream
+                .send(TungsteniteMessage::Text(text.to_owned().into()))
+                .await
+                .map_err(|error| io::Error::other(error.to_string())),
+        }
+    }
+
+    async fn recv_text(&mut self) -> io::Result<Option<String>> {
+        match self {
+            Wire::Server(socket) => loop {
+                match socket.recv().await {
+                    Some(Ok(WsMessage::Text(text))) => return Ok(Some(text.as_str().to_owned())),
+                    Some(Ok(WsMessage::Binary(bytes))) => {
+                        return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+                    }
+                    Some(Ok(WsMessage::Ping(_))) | Some(Ok(WsMessage::Pong(_))) => continue,
+                    Some(Ok(WsMessage::Close(_))) | None => return Ok(None),
+                    Some(Err(error)) => {
+                        return Err(io::Error::other(error.to_string()));
+                    }
+                }
+            },
+            Wire::Client(stream) => loop {
+                match stream.next().await {
+                    Some(Ok(TungsteniteMessage::Text(text))) => {
+                        return Ok(Some(text.as_str().to_owned()))
+                    }
+                    Some(Ok(TungsteniteMessage::Binary(bytes))) => {
+                        return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+                    }
+                    Some(Ok(TungsteniteMessage::Ping(_)))
+                    | Some(Ok(TungsteniteMessage::Pong(_)))
+                    | Some(Ok(TungsteniteMessage::Frame(_))) => continue,
+                    Some(Ok(TungsteniteMessage::Close(_))) | None => return Ok(None),
+                    Some(Err(error)) => return Err(io::Error::other(error.to_string())),
+                }
+            },
+        }
+    }
+
+    async fn send_ping(&mut self) -> io::Result<()> {
+        match self {
+            Wire::Server(socket) => socket
+                .send(WsMessage::Ping(Default::default()))
+                .await
+                .map_err(|error| io::Error::other(error.to_string())),
+            Wire::Client(stream) => stream
+                .send(TungsteniteMessage::Ping(Default::default()))
+                .await
+                .map_err(|error| io::Error::other(error.to_string())),
+        }
+    }
+}
+
+/// The axum upgrade handler: reject browser origins, bound the socket count, and
+/// hand the upgraded socket to the server handshake.
+async fn peer_sync_upgrade(
+    State(inner): State<Arc<Inner>>,
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+) -> Response {
+    if headers.contains_key(header::ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(permit) = Arc::clone(&inner.connections).try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let service = Arc::clone(&inner);
+    ws.max_message_size(MAX_PAYLOAD_BYTES)
+        .max_frame_size(MAX_PAYLOAD_BYTES)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            service.accept(socket).await;
+        })
+}
+
+/// Keep one encrypted peer connection alive: forward outbound snapshots, apply
+/// inbound state, and tear down cleanly when the peer or a revoke ends it.
+async fn run_connection(
+    inner: Arc<Inner>,
+    peer_id: String,
+    mut wire: Wire,
+    mut channel: Channel,
+    initial: Option<Value>,
+) {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    {
+        let mut outbound = inner.outbound.lock().expect("Outbound lock");
+        if let Some(old) = outbound.insert(peer_id.clone(), ConnectionHandle { tx: tx.clone(), cancel: cancel_tx }) {
+            let _ = old.cancel.send(true);
+        }
+    }
+    if let Some(value) = initial {
+        if let Ok(frame) = channel.seal(&value) {
+            if wire.send_text(&frame).await.is_err() {
+                cleanup(&inner, &peer_id, &tx);
+                return;
+            }
+        }
+    }
+    let mut heartbeat = tokio::time::interval(HEARTBEAT);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = cancelled(cancel_rx.clone()) => break,
+            inbound = wire.recv_text() => match inbound {
+                Ok(Some(text)) => {
+                    let sealed: SealedFrame = match serde_json::from_str(&text) {
+                        Ok(sealed) => sealed,
+                        Err(_) => break,
+                    };
+                    let frame = match channel.open(&sealed) {
+                        Ok(frame) => frame,
+                        Err(_) => break,
+                    };
+                    let peer: PeerFrame = match serde_json::from_value(frame) {
+                        Ok(peer) => peer,
+                        Err(_) => continue,
+                    };
+                    if let Err(error) = inner.handle_inbound(&peer_id, &peer).await {
+                        eprintln!("peer-sync inbound failed: {error}");
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            },
+            outbound = rx.recv() => match outbound {
+                Some(value) => {
+                    if let Ok(frame) = channel.seal(&value) {
+                        if wire.send_text(&frame).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                None => break,
+            },
+            _ = heartbeat.tick() => {
+                if wire.send_ping().await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    cleanup(&inner, &peer_id, &tx);
+}
+
+fn cleanup(inner: &Inner, peer_id: &str, tx: &mpsc::UnboundedSender<Value>) {
+    if let Ok(mut outbound) = inner.outbound.lock() {
+        if let Some(handle) = outbound.get(peer_id) {
+            if handle.tx.same_channel(tx) {
+                outbound.remove(peer_id);
+            }
+        }
+    }
+}
+
+async fn cancelled(mut rx: watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}

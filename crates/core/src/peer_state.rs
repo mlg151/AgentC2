@@ -34,7 +34,7 @@ const KINDS: [&str; 9] = [
 const MAX_RECORDS: usize = 30_000;
 const MAX_RECORD_BYTES: usize = 4_000_000;
 /// `Number.MAX_SAFE_INTEGER` minus the deployed one-million-millisecond slack.
-const MAX_CLOCK: u64 = 9_007_199_254_740_991 - 1_000_000;
+pub(crate) const MAX_CLOCK: u64 = 9_007_199_254_740_991 - 1_000_000;
 
 /// One persisted revision. `value` is absent only for a deletion tombstone of a
 /// shared entity; the `deleted`/`ack` kinds always carry `Some(true)`.
@@ -622,7 +622,6 @@ pub fn project(
 mod tests {
     use super::*;
 
-    const PEER_A: &str = "a";
     fn peer_a() -> String {
         "a".repeat(32)
     }

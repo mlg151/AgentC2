@@ -422,6 +422,49 @@ impl WorkspaceStore {
         })
     }
 
+    /// Apply a projected peer-sync configuration atomically: settings,
+    /// workspace, deleted sessions, and attention are written together, and
+    /// cached units for deleted sessions are dropped, mirroring the deployed
+    /// peer-sync `apply` write (which bypasses saveWorkspace normalization).
+    pub fn apply_peer_sync(
+        &self,
+        settings: &Value,
+        workspace: &Value,
+        deleted_sessions: &[String],
+        attention: &Value,
+    ) -> io::Result<()> {
+        validate_settings(settings)?;
+        validate_workspace(workspace)?;
+        self.commit(|document| {
+            document["settings"] = settings.clone();
+            document["workspace"] = workspace.clone();
+            document["deletedSessions"] = Value::Array(
+                deleted_sessions
+                    .iter()
+                    .map(|session| Value::String(session.clone()))
+                    .collect(),
+            );
+            if attention.is_array() {
+                document["attention"] = attention.clone();
+            }
+            let deleted: HashSet<&str> = deleted_sessions.iter().map(String::as_str).collect();
+            if let Some(units) = document
+                .get_mut("cachedUnits")
+                .and_then(Value::as_object_mut)
+            {
+                for rows in units.values_mut() {
+                    if let Some(list) = rows.as_array_mut() {
+                        list.retain(|unit| {
+                            !deleted
+                                .contains(unit.get("key").and_then(Value::as_str).unwrap_or_default())
+                        });
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Replace the `workspace` layout after the deployed `saveWorkspace`
     /// rules: deleted sessions leave tabs, metadata, selection, anchor,
     /// target, and callsigns; existing metadata entries win over a stale
