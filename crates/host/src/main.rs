@@ -14,7 +14,7 @@ use agentc2_host::{
     opencode,
 };
 
-const USAGE: &str = "Usage: agentc2-host journal SNAPSHOT (sessions OFFSET LIMIT | history CHAT_ID AFTER LIMIT | receipt COMMAND_ID | check-receipt | rename CHAT_ID MANAGED_NAME | retirement-blockers)\n       agentc2-host worker DIRECTORY (health | capabilities | list | history CHAT_ID AFTER LIMIT | receipt COMMAND_ID | prune CHAT_ID | submit-once) [Linux]\n       agentc2-host opencode SNAPSHOT sessions\n       agentc2-host codex SNAPSHOT sessions OFFSET LIMIT\n       agentc2-host antigravity SNAPSHOT_DIRECTORY sessions\n       agentc2-host claude PROJECTS_SNAPSHOT (sessions | sessions-with-agents < AGENTS_JSON)\n       agentc2-host inventory processes list [WORKER_DIRECTORY] [Linux]\n       agentc2-host inventory health sample [--include-gpu] [Linux]";
+const USAGE: &str = "Usage: agentc2-host journal SNAPSHOT (sessions OFFSET LIMIT | history CHAT_ID AFTER LIMIT | receipt COMMAND_ID | check-receipt | rename CHAT_ID MANAGED_NAME | retirement-blockers)\n       agentc2-host worker DIRECTORY (health | capabilities | list | history CHAT_ID AFTER LIMIT | receipt COMMAND_ID | prune CHAT_ID | submit-once) [Linux]\n       agentc2-host opencode SNAPSHOT sessions\n       agentc2-host codex SNAPSHOT sessions OFFSET LIMIT\n       agentc2-host antigravity SNAPSHOT_DIRECTORY sessions\n       agentc2-host claude PROJECTS_SNAPSHOT (sessions | sessions-with-agents < AGENTS_JSON)\n       agentc2-host inventory processes list [WORKER_DIRECTORY] [Linux]\n       agentc2-host inventory health sample [--include-gpu] [Linux]\n       agentc2-host worktree (list | state | prepare | confirm | archive | files | detail | hunk | artifact) < PAYLOAD_JSON [Linux]";
 
 fn text(arg: &OsStr) -> Result<&str, Box<dyn std::error::Error>> {
     arg.to_str().ok_or("Invalid chat argument encoding".into())
@@ -73,8 +73,57 @@ fn worker(
     Ok(runtime.block_on(request(path, read))?)
 }
 
+#[cfg(target_os = "linux")]
+fn worktree_mode(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> {
+    use agentc2_host::worktree::{Service, default_root};
+    let [action] = args else {
+        return Err(USAGE.into());
+    };
+    let action = text(action)?;
+    let root = default_root().ok_or("HOME is unset; cannot locate the worktree root")?;
+    let service = Service::open(root);
+    let payload = if action == "list" {
+        serde_json::Value::Null
+    } else {
+        stdin_command()?
+    };
+    let result = match (action, &payload) {
+        ("list", _) => serde_json::json!({"units": service.list()?}),
+        ("state", _) => {
+            let operation_id = payload
+                .get("operationId")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("Invalid worktree operation ID")?;
+            let record = service
+                .load_record(operation_id)?
+                .ok_or("Owned worktree is unavailable")?;
+            let detailed = payload
+                .get("detailed")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            serde_json::json!({"status": service.state(&record, detailed)?})
+        }
+        ("prepare", _) => service.prepare(&payload)?,
+        ("confirm", _) => service.confirm(&payload)?,
+        ("archive", _) => service.archive(&payload)?,
+        ("files", _) => service.files(&payload)?,
+        ("detail", _) => service.detail(&payload)?,
+        ("hunk", _) => service.hunk_action(&payload)?,
+        ("artifact", _) => service.artifact_read(&payload)?,
+        _ => return Err(USAGE.into()),
+    };
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, &result)?;
+    writeln!(out)?;
+    Ok(())
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
+    #[cfg(target_os = "linux")]
+    if args.first().and_then(|arg| arg.to_str()) == Some("worktree") {
+        return worktree_mode(&args[1..]);
+    }
     let [mode, path, action, args @ ..] = args.as_slice() else {
         return Err(USAGE.into());
     };

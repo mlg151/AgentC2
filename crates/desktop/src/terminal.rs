@@ -18,7 +18,7 @@ use tokio::sync::watch;
 pub(super) struct Preview {
     terminal: Mutex<Option<Terminal>>,
     ssh: Option<(String, u16)>,
-    home: PathBuf,
+    pub(super) home: PathBuf,
     // Readers share; attach, detach, and reconnect take it exclusively so a
     // listing can never overlap a selection change.
     listing: tokio::sync::RwLock<()>,
@@ -83,6 +83,8 @@ impl Preview {
             stop: None,
             rename: None,
             workspace_host_id: None,
+            worktree_operation: None,
+            worktree: None,
             controller: std::sync::Mutex::new(None),
         })
     }
@@ -114,7 +116,7 @@ impl Preview {
             })
     }
 
-    fn route(&self) -> Route<'_> {
+    pub(super) fn route(&self) -> Route<'_> {
         self.ssh
             .as_ref()
             .map_or(Route::Local, |(target, port)| Route::Ssh {
@@ -173,6 +175,33 @@ fn workspace_presets(
         .unwrap_or_default()
 }
 
+/// The deployed fingerprint covers the full preset object from settings,
+/// so the worktree request carries the same raw JSON the deployed create
+/// fingerprints, matched by id and provider exactly like the dialog does.
+fn workspace_preset_raw(
+    workspace: &Option<crate::WorkspaceHandle>,
+    preset_id: &str,
+    provider: &str,
+) -> Option<serde_json::Value> {
+    let settings = match workspace {
+        Some(crate::WorkspaceHandle::Snapshot(snapshot)) => Some(snapshot.settings.clone()),
+        Some(crate::WorkspaceHandle::Store(store)) => {
+            store.snapshot().map(|snapshot| snapshot.settings).ok()
+        }
+        None => None,
+    };
+    settings
+        .as_ref()
+        .and_then(|settings| settings.get("presets"))
+        .and_then(serde_json::Value::as_array)?
+        .iter()
+        .find(|preset| {
+            preset.get("id").and_then(serde_json::Value::as_str) == Some(preset_id)
+                && preset.get("provider").and_then(serde_json::Value::as_str) == Some(provider)
+        })
+        .cloned()
+}
+
 /// Create and attach a managed session: the plain login shell by default, or
 /// a configured provider preset with the deployed launch rules (ROE profile,
 /// resume path, starting instructions). The preview names it and owns the
@@ -198,6 +227,7 @@ pub(super) async fn terminal_create(
     transport: Option<String>,
     roe_profile: Option<String>,
     launch_id: Option<String>,
+    worktree: Option<serde_json::Value>,
 ) -> Result<CreateOutcome, String> {
     // The deployed createSession coordinates with history cleanup in both
     // directions: a launch cannot start while a cleanup batch is running,
@@ -220,6 +250,13 @@ pub(super) async fn terminal_create(
         .as_ref()
         .is_some_and(|terminal| terminal.shared.is_some());
     ensure_unshared(shared)?;
+    // The deployed createSession holds the host's history lock for the
+    // whole action. The worktree provision, the session create, and the
+    // confirmation are one serialized unit on the execution host, so a
+    // concurrent launch, archive, or cleanup can never interleave with
+    // them: two callers can never both receive `ready`, and archive can
+    // never remove a directory between prepare and create.
+    let _history_lock = super::session_ops::acquire_history_lock(&preview.route(), &preview.home)?;
     let request = super::session_ops::CreateRequest {
         provider,
         preset_id,
@@ -233,6 +270,7 @@ pub(super) async fn terminal_create(
         transport,
         roe_profile,
         launch_id: launch_id.clone(),
+        worktree,
     };
     // One operation identity through retry: the dialog's launch ID fixes the
     // managed name, so a retry reconciles the same session instead of minting
@@ -254,6 +292,79 @@ pub(super) async fn terminal_create(
     // home and refuses a directory that does not exist; never fall back to
     // home for a path the user supplied.
     let mut plan = plan;
+    // Isolated launch: provision or reconcile the owned worktree before the
+    // session exists. The record fixes the session cwd, and `launched` means
+    // an active session already carries it, so no second agent is created.
+    // A retry re-runs prepare, which only reads state; an uncertain mutation
+    // is never replayed.
+    let worktree_operation = match request.worktree.as_ref() {
+        None => None,
+        Some(worktree) => {
+            let operation_id = worktree
+                .get("operationId")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("Invalid isolated task".to_owned())?;
+            // The managed name is derived from the launch ID; a different
+            // operation identity would name a session the record cannot
+            // reconcile.
+            if launch_id.as_deref() != Some(operation_id) {
+                return Err("Invalid isolated task".into());
+            }
+            Some(operation_id.to_owned())
+        }
+    };
+    if let Some(operation_id) = &worktree_operation {
+        let worktree = request
+            .worktree
+            .as_ref()
+            .expect("operation id came from the worktree object");
+        // An SSH selection is refused before any local state is touched:
+        // the worktree service runs where the host binary runs, and the SSH
+        // host does not have the Rust binary yet. This keeps an SSH launch
+        // from provisioning a local worktree before failing on the remote
+        // path.
+        crate::worktree_ops::dispatch_host_id(&preview.route())?;
+        let preset = (!plan.preset_id.is_empty())
+            .then(|| workspace_preset_raw(workspace.inner(), &plan.preset_id, &plan.provider))
+            .flatten();
+        // The deployed payload fingerprints the raw title sliced to 100
+        // UTF-16 units and the raw instructions sliced to 20000, not the
+        // normalized session title, so a retry of the same dialog input
+        // reconciles the same record instead of failing the digest.
+        let raw_title =
+            agentc2_core::launch::slice_utf16_units(request.title.as_deref().unwrap_or(""), 100);
+        let raw_instructions = agentc2_core::launch::slice_utf16_units(
+            request.instructions.as_deref().unwrap_or(""),
+            20000,
+        );
+        let prepared = super::worktree_ops::prepare_launch(
+            operation_id,
+            worktree,
+            &plan.provider,
+            &raw_title,
+            preset.as_ref(),
+            &raw_instructions,
+            if plan.window == "chat" {
+                "chat"
+            } else {
+                "terminal"
+            },
+        )?;
+        if prepared.get("launched") == Some(&serde_json::Value::Bool(true)) {
+            // The managed session already exists and is active: attach to it
+            // instead of creating a second agent.
+            let attached = attach_session(&preview, &name, true).await.is_ok();
+            return Ok(CreateOutcome {
+                name,
+                attached,
+                error: None,
+            });
+        }
+        plan.cwd = prepared["worktree"]["path"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+    }
     if plan.cwd.is_empty() {
         plan.cwd = preview.home.to_string_lossy().into_owned();
     }
@@ -280,10 +391,37 @@ pub(super) async fn terminal_create(
             &preview.home,
             &name,
             &plan,
-            host,
+            host.clone(),
             request.conversation_id.as_deref(),
+            worktree_operation.as_deref(),
         )
         .await?;
+        if let Some(operation_id) = &worktree_operation {
+            // A stamped placeholder can exist before the worker command was
+            // delivered. For structured chat the durable receipt decides
+            // whether the create is real: only a settled receipt confirms
+            // the launch, an unknown receipt stays resolvable by retry, and
+            // a failed receipt surfaces the error. The command is never
+            // replayed.
+            let receipt = crate::chat_connect::create_receipt_state(
+                host.clone(),
+                &agentc2_core::launch::chat_command_id(&name),
+            )
+            .await?;
+            match receipt.as_deref() {
+                Some("accepted") | Some("dispatching") | Some("completed") => {}
+                Some("failed") => {
+                    return Err(
+                        "The structured chat create failed; inspect the session before retrying"
+                            .into(),
+                    );
+                }
+                _ => {
+                    return Err("The structured chat create is unresolved; the placeholder stays ready until the worker's journal settles it. Retry to resolve it — the command is never replayed.".into());
+                }
+            }
+            super::worktree_ops::confirm(operation_id, &name)?;
+        }
         // A created session is reported even when the attach fails: the user
         // must never retry a launch that already exists on the host.
         let attached = attach_session(&preview, &name, true).await.is_ok();
@@ -301,8 +439,12 @@ pub(super) async fn terminal_create(
         launch: &plan.launch,
         roe_profile: &plan.roe_profile,
         preset_id: &plan.preset_id,
+        worktree: worktree_operation.as_deref(),
     };
     super::session_ops::create_provider(preview.route(), &preview.home, &name, &launch).await?;
+    if let Some(operation_id) = &worktree_operation {
+        super::worktree_ops::confirm(operation_id, &name)?;
+    }
     // Attach through the same path as an existing session, so control and the
     // phone work. Do not pre-seed the attachment: the attach validates against
     // the live inventory. This preview created the session, so the attachment
@@ -421,7 +563,7 @@ fn forget_stopped_session(workspace: &Option<crate::WorkspaceHandle>, name: &str
         let referenced = document
             .get(field)
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|key| references(key));
+            .is_some_and(&references);
         if referenced {
             document[field] = serde_json::Value::Null;
         }
@@ -720,7 +862,7 @@ async fn attach_session(
         .as_ref()
         .is_some_and(|terminal| terminal.name == id && terminal.stream.is_some());
     if already_attached {
-        return Ok(with_activity(&preview, sessions));
+        return Ok(with_activity(preview, sessions));
     }
     // A session this preview created keeps its managed flag across a detach
     // and re-attach: the flag authorizes stop, and dropping it on re-attach
@@ -752,7 +894,7 @@ async fn attach_session(
     // The samples come from the observer this attach created, because output
     // that arrived before the shared handle was published still belongs here.
     let activity = observer.activity();
-    Ok(with_activity_samples(sessions, &preview, activity))
+    Ok(with_activity_samples(sessions, preview, activity))
 }
 
 /// Stamp the attached row with activity samples; every other row has none.

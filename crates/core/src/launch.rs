@@ -5,9 +5,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::worktree;
+
 pub const PROVIDERS: [&str; 5] = ["codex", "claude", "antigravity", "opencode", "terminal"];
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaunchRequest {
     pub provider: String,
@@ -109,8 +111,54 @@ pub fn validate(request: &LaunchRequest) -> Result<(), String> {
     {
         return Err("Invalid launch ID".into());
     }
-    if request.worktree.is_some() {
-        return Err("Isolated task launches are not available in the preview".into());
+    if let Some(worktree) = &request.worktree {
+        validate_worktree(request, worktree)?;
+    }
+    Ok(())
+}
+
+/// The deployed `createSession` isolation pre-check: one structural error
+/// before the worktree service sees the request. The host service then runs
+/// the deployed `worktree_launch_locked` rules with real git, tmux, and
+/// record state, and reports its detailed errors from there.
+fn validate_worktree(request: &LaunchRequest, worktree: &Value) -> Result<(), String> {
+    let invalid = || "Invalid isolated task".to_owned();
+    if request.provider == "terminal"
+        || request
+            .conversation_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty())
+        || request.agent_id.as_deref().is_some_and(|id| !id.is_empty())
+    {
+        return Err(invalid());
+    }
+    let operation_id = worktree
+        .get("operationId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !worktree::valid_operation_id(operation_id) {
+        return Err(invalid());
+    }
+    let slug = worktree
+        .get("slug")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !worktree::valid_slug(slug) {
+        return Err(invalid());
+    }
+    let repository = worktree
+        .get("repository")
+        .and_then(Value::as_str)
+        .ok_or_else(invalid)?;
+    if repository.len() > 4096 {
+        return Err(invalid());
+    }
+    let base_ref = worktree
+        .get("baseRef")
+        .and_then(Value::as_str)
+        .ok_or_else(invalid)?;
+    if base_ref.len() > 200 {
+        return Err(invalid());
     }
     Ok(())
 }
@@ -842,6 +890,22 @@ pub fn normalize_title(provider: &str, title: &str) -> String {
     }
 }
 
+/// The deployed string slice: JavaScript `.slice(0, units)` counts UTF-16
+/// code units, so a non-BMP character counts as two and is never split.
+pub fn slice_utf16_units(text: &str, units: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let width = ch.len_utf16();
+        if used + width > units {
+            break;
+        }
+        out.push(ch);
+        used += width;
+    }
+    out
+}
+
 /// The deployed `provider.title()`: the first character uppercased.
 pub fn provider_title(provider: &str) -> String {
     let mut chars = provider.chars();
@@ -1016,9 +1080,56 @@ mod tests {
             validate(&terminal),
             Err("Terminal sessions do not accept agent launch options".into())
         );
+        let valid_worktree = serde_json::json!({
+            "operationId": "a".repeat(32),
+            "repository": "/repo",
+            "baseRef": "HEAD",
+            "slug": "task"
+        });
         let mut isolated = request("codex");
         isolated.worktree = Some(serde_json::json!({"slug": "x"}));
-        assert!(validate(&isolated).is_err());
+        assert_eq!(validate(&isolated), Err("Invalid isolated task".into()));
+        isolated.worktree = Some(valid_worktree.clone());
+        assert_eq!(validate(&isolated), Ok(()));
+        let mut resumed = isolated.clone();
+        resumed.conversation_id = Some("conversation".into());
+        assert_eq!(validate(&resumed), Err("Invalid isolated task".into()));
+        let mut agent = isolated.clone();
+        agent.agent_id = Some("agent-1".into());
+        assert_eq!(validate(&agent), Err("Invalid isolated task".into()));
+        let mut terminal = isolated.clone();
+        terminal.provider = "terminal".into();
+        assert_eq!(validate(&terminal), Err("Invalid isolated task".into()));
+        let mut bad_slug = isolated.clone();
+        bad_slug.worktree = Some(serde_json::json!({
+            "operationId": "a".repeat(32),
+            "repository": "/repo",
+            "baseRef": "HEAD",
+            "slug": "Task"
+        }));
+        assert_eq!(validate(&bad_slug), Err("Invalid isolated task".into()));
+        let mut no_repo = isolated.clone();
+        no_repo.worktree = Some(serde_json::json!({
+            "operationId": "a".repeat(32),
+            "baseRef": "HEAD",
+            "slug": "task"
+        }));
+        assert_eq!(validate(&no_repo), Err("Invalid isolated task".into()));
+        let mut no_base = isolated.clone();
+        no_base.worktree = Some(serde_json::json!({
+            "operationId": "a".repeat(32),
+            "repository": "/repo",
+            "slug": "task"
+        }));
+        assert_eq!(validate(&no_base), Err("Invalid isolated task".into()));
+        let mut long_repo = isolated.clone();
+        long_repo.worktree = Some(serde_json::json!({
+            "operationId": "a".repeat(32),
+            "repository": "x".repeat(4097),
+            "baseRef": "HEAD",
+            "slug": "task"
+        }));
+        assert_eq!(validate(&long_repo), Err("Invalid isolated task".into()));
         assert!(validate(&request("terminal")).is_ok());
     }
 
@@ -1593,6 +1704,15 @@ mod provider_command_tests {
         assert_eq!(normalize_title("codex", "  my   session "), "my session");
         assert_eq!(normalize_title("codex", ""), "Codex session");
         assert_eq!(normalize_title("antigravity", ""), "Antigravity session");
+        assert_eq!(slice_utf16_units("  raw   title ", 100), "  raw   title ");
+        assert_eq!(slice_utf16_units(&"a".repeat(150), 100).len(), 100);
+        // A non-BMP character is two UTF-16 units and never split.
+        assert_eq!(
+            slice_utf16_units(&"\u{1F600}".repeat(60), 100)
+                .chars()
+                .count(),
+            50
+        );
         assert_eq!(normalize_title("opencode", ""), "Opencode session");
         assert_eq!(
             normalize_title("codex", &"x".repeat(120)).chars().count(),

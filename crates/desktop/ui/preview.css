@@ -161,3 +161,17 @@ main.overwatch-window { box-sizing: border-box; height: 100dvh; display: flex; f
 main.situation-room.fullscreen .situation-header, main.situation-room.fullscreen .orbat-rail { display: none; }
 main.situation-room.fullscreen { grid-template-rows: minmax(0, 1fr) auto auto; }
 main.situation-room.fullscreen .room-body { grid-template-columns: minmax(0, 1fr); }
+
+/* Issue 101: isolated-worktree launch input and the live diff drawer. */
+.worktree-records { display: flex; flex-direction: column; gap: 0.4rem; flex-basis: 100%; }
+.worktree-row { display: flex; align-items: center; gap: 0.5rem; border: 1px solid #365752; border-radius: 0.3rem; padding: 0.3rem 0.4rem; }
+.worktree-row span { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+.worktree-row code { font-size: 0.8rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.worktree-row small { color: #7fa39c; font-size: 0.75rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.diff-drawer { border-top: 1px solid #365752; padding: 0.5rem; display: flex; flex-direction: column; gap: 0.5rem; }
+.diff-header { display: flex; align-items: center; gap: 0.5rem; }
+.diff-header em { color: #7fa39c; font-size: 0.8rem; }
+.diff-files { display: flex; gap: 0.4rem; flex-wrap: wrap; }
+.diff-content { display: flex; flex-direction: column; gap: 0.4rem; min-width: 0; }
+.diff-content pre { overflow-x: auto; margin: 0; }
+.diff-hunk-actions { display: flex; gap: 0.4rem; }

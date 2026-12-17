@@ -1,0 +1,298 @@
+//! Isolated worktree operations for the desktop, adapted from the deployed
+//! dispatch actions (`worktree_list`, `worktree_launch`, `worktree_archive`,
+//! `diff_files`, `diff_detail`, `diff_hunk`, `artifact_read`).
+//!
+//! The host worktree service owns the records, provisioning, and diff
+//! review; this module only adapts it to the desktop's process-local
+//! storage. The deployed flow runs the same Python on the target host over
+//! SSH; the Rust port keeps the worktree on the local host, and a session
+//! on another host reviews it through its own record. Isolation therefore
+//! needs the Linux host service; every other platform refuses before
+//! touching a record.
+
+use serde_json::{Value, json};
+
+#[cfg(not(target_os = "linux"))]
+const UNSUPPORTED: &str = "Isolated worktree launches are only available on Linux";
+
+/// The dispatch refusal for an SSH selection: the worktree service runs
+/// where the host binary runs, and the SSH host does not have the Rust
+/// binary yet. Refusing here — before any local state is touched — is what
+/// keeps an SSH launch from provisioning a local worktree before failing on
+/// the remote path.
+pub(super) const SSH_GAP: &str = "Isolated worktree tasks run where the host binary runs; the selected SSH host does not have the Rust worktree service yet. Use a local host for isolated tasks in this build.";
+
+/// The hunk mutation binds to the session that demonstrably carries the
+/// record: the named session must exist on the selected route and its
+/// worktree marker must name this operation. A stale or foreign session
+/// never receives a mutation. This is the desktop's answer to the deployed
+/// `assertManagedOwner` on the write path — the host service alone cannot
+/// tell which session the user is reviewing, and identical diffs in two
+/// worktrees share identical file, hunk, and revision ids.
+pub(super) async fn assert_hunk_owner(
+    route: &agentc2_core::terminal::Route<'_>,
+    home: &std::path::Path,
+    name: &str,
+    operation_id: &str,
+) -> Result<(), String> {
+    match agentc2_core::terminal::session_presence(*route, home, name).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return Err(
+                "This session is no longer available; refresh the review before acting".to_owned(),
+            );
+        }
+        Err(error) => return Err(format!("The session could not be verified: {error}")),
+    }
+    let marker = agentc2_core::terminal::session_option(*route, home, name, "@hq_worktree")
+        .await
+        .unwrap_or_default();
+    if marker != operation_id {
+        return Err("This hunk cannot be changed here".to_owned());
+    }
+    Ok(())
+}
+
+/// The dispatch's host identity for the local route, or the SSH refusal.
+/// The desktop stamps this into every worktree dispatch so the review scope
+/// names the host the records live on.
+pub(super) fn dispatch_host_id(
+    route: &agentc2_core::terminal::Route<'_>,
+) -> Result<String, String> {
+    match route {
+        agentc2_core::terminal::Route::Local => Ok("local".to_owned()),
+        agentc2_core::terminal::Route::Ssh { .. } => Err(SSH_GAP.to_owned()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn service() -> Result<agentc2_host::worktree::Service, String> {
+    let root = agentc2_host::worktree::default_root()
+        .ok_or("Worktree storage is unavailable; set HOME or WORKTREE_ROOT".to_owned())?;
+    Ok(agentc2_host::worktree::Service::open(root))
+}
+
+/// Provision or reconcile the owned worktree for an isolated launch, before
+/// the session exists. The record fixes the session cwd and name;
+/// `launched` means an active tmux session already carries this worktree,
+/// so the caller must not create a second one. A retry re-runs this call,
+/// which only reads state: an uncertain mutation is never replayed.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_launch(
+    operation_id: &str,
+    worktree: &Value,
+    provider: &str,
+    title: &str,
+    preset: Option<&Value>,
+    instructions: &str,
+    transport: &str,
+) -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let payload = json!({
+            "operationId": operation_id,
+            "repository": worktree.get("repository").cloned().unwrap_or(Value::Null),
+            "baseRef": worktree.get("baseRef").cloned().unwrap_or(Value::Null),
+            "slug": worktree.get("slug").cloned().unwrap_or(Value::Null),
+            "provider": provider,
+            "title": title,
+            "preset": preset.cloned().unwrap_or(Value::Null),
+            "instructions": instructions,
+            "transport": transport,
+            "sitrep": worktree.get("sitrep").cloned().unwrap_or(Value::Null),
+            "expectedWorktreeRevision": worktree
+                .get("expectedWorktreeRevision")
+                .cloned()
+                .unwrap_or(Value::Null),
+            "recoverSitrep": worktree.get("recoverSitrep").cloned().unwrap_or(Value::Null),
+        });
+        service()?.prepare(&payload)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (
+            operation_id,
+            worktree,
+            provider,
+            title,
+            preset,
+            instructions,
+            transport,
+        );
+        Err(UNSUPPORTED.to_owned())
+    }
+}
+
+/// Mark the launch confirmed once the caller's session create produced a
+/// tmux session carrying the worktree identity options.
+pub fn confirm(operation_id: &str, name: &str) -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    {
+        service()?.confirm(&json!({"operationId": operation_id, "name": name}))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (operation_id, name);
+        Err(UNSUPPORTED.to_owned())
+    }
+}
+
+/// The deployed `worktree_list`: every record plus its live status.
+pub fn list() -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Value::Array(service()?.list()?))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(UNSUPPORTED.to_owned())
+    }
+}
+
+/// The deployed `worktree_archive`.
+pub fn archive(payload: &Value) -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    {
+        service()?.archive(payload)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = payload;
+        Err(UNSUPPORTED.to_owned())
+    }
+}
+
+/// The deployed `diff_files`.
+pub fn files(payload: &Value) -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    {
+        service()?.files(payload)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = payload;
+        Err(UNSUPPORTED.to_owned())
+    }
+}
+
+/// The deployed `diff_detail`.
+pub fn detail(payload: &Value) -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    {
+        service()?.detail(payload)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = payload;
+        Err(UNSUPPORTED.to_owned())
+    }
+}
+
+/// The deployed `diff_hunk`.
+pub fn hunk(payload: &Value) -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    {
+        service()?.hunk_action(payload)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = payload;
+        Err(UNSUPPORTED.to_owned())
+    }
+}
+
+/// The deployed `artifact_read`.
+pub fn artifact(payload: &Value) -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    {
+        service()?.artifact_read(payload)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = payload;
+        Err(UNSUPPORTED.to_owned())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod ownership_proof {
+    use super::*;
+
+    /// The hunk mutation binds to the session carrying the record: a session
+    /// without the marker, a session carrying another operation's record, and
+    /// a session that no longer exists are all refused, and only the carrier
+    /// session receives the mutation.
+    #[test]
+    fn the_hunk_mutation_binds_to_the_carrier_session() {
+        let scratch = tempfile::tempdir().unwrap();
+        // SAFETY: the shared lock serialises environment changes, and the
+        // previous value is restored before returning.
+        let _serial = crate::session_ops::tmux_env::lock();
+        let previous = std::env::var_os("TMUX_TMPDIR");
+        unsafe { std::env::set_var("TMUX_TMPDIR", scratch.path()) };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let name = "hq-eeeeeeeeeeee";
+        let operation = "0".repeat(32);
+        let tmux = |args: &[&str]| {
+            std::process::Command::new("tmux")
+                .args(args)
+                .env_remove("TMUX")
+                .output()
+                .unwrap();
+        };
+        // A session that exists but carries no worktree marker.
+        tmux(&["new-session", "-d", "-s", name, "sleep", "300"]);
+        let missing = runtime.block_on(assert_hunk_owner(
+            &agentc2_core::terminal::Route::Local,
+            scratch.path(),
+            name,
+            &operation,
+        ));
+        assert_eq!(
+            missing.unwrap_err(),
+            "This hunk cannot be changed here",
+            "a markerless session never receives the mutation"
+        );
+        // A session carrying another operation's record.
+        tmux(&["set-option", "-t", name, "@hq_worktree", &"1".repeat(32)]);
+        let foreign = runtime.block_on(assert_hunk_owner(
+            &agentc2_core::terminal::Route::Local,
+            scratch.path(),
+            name,
+            &operation,
+        ));
+        assert_eq!(
+            foreign.unwrap_err(),
+            "This hunk cannot be changed here",
+            "another operation's session never receives the mutation"
+        );
+        // The carrier session receives the mutation.
+        tmux(&["set-option", "-t", name, "@hq_worktree", &operation]);
+        runtime
+            .block_on(assert_hunk_owner(
+                &agentc2_core::terminal::Route::Local,
+                scratch.path(),
+                name,
+                &operation,
+            ))
+            .expect("the carrier session receives the mutation");
+        // A session that no longer exists is never a mutation target.
+        tmux(&["kill-session", "-t", name]);
+        let gone = runtime.block_on(assert_hunk_owner(
+            &agentc2_core::terminal::Route::Local,
+            scratch.path(),
+            name,
+            &operation,
+        ));
+        assert_eq!(
+            gone.unwrap_err(),
+            "This session is no longer available; refresh the review before acting"
+        );
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("TMUX_TMPDIR", value),
+                None => std::env::remove_var("TMUX_TMPDIR"),
+            }
+        }
+    }
+}

@@ -85,6 +85,9 @@ pub struct CreateRequest {
     /// The deployed launch identity: one per dialog operation, so a retry of
     /// the same launch keeps one managed name instead of minting a second.
     pub launch_id: Option<String>,
+    /// The deployed isolated-task input: `worktree` carries the operationId,
+    /// repository, baseRef, and slug the worktree service provisions from.
+    pub worktree: Option<serde_json::Value>,
 }
 
 /// The validated launch inputs, resolved exactly as the deployed
@@ -126,9 +129,9 @@ pub fn provider_plan(
         conversation_id: request.conversation_id.clone(),
         agent_id: request.agent_id.clone(),
         instructions: request.instructions.clone(),
-        worktree: None,
+        worktree: request.worktree.clone(),
         roe_profile: request.roe_profile.clone(),
-        launch_id: None,
+        launch_id: request.launch_id.clone(),
     })?;
     if provider == "terminal" && request.command.is_some() {
         return Err("Terminal sessions do not accept agent launch options".into());
@@ -371,6 +374,9 @@ pub struct ProviderLaunch<'a> {
     pub launch: &'a str,
     pub roe_profile: &'a str,
     pub preset_id: &'a str,
+    /// The isolated worktree operation this session belongs to; stamped as
+    /// `@hq_worktree` so the worktree service can reconcile the session.
+    pub worktree: Option<&'a str>,
 }
 
 /// The deployed two-stage create: a detached setup session carries the
@@ -382,7 +388,7 @@ pub struct ProviderLaunch<'a> {
 /// The execution host's history lock for one launch: the local flock on
 /// this machine (Unix) or the default WSL distribution (Windows), and the
 /// remote holder over the deployed strict ssh arguments for SSH hosts.
-fn acquire_history_lock(
+pub(super) fn acquire_history_lock(
     route: &agentc2_core::terminal::Route<'_>,
     home: &std::path::Path,
 ) -> Result<agentc2_host::history_lock::HistoryLock, String> {
@@ -406,28 +412,34 @@ pub async fn create_provider(
     if !is_managed(name) {
         return Err("Only managed sessions can be created".into());
     }
-    // The deployed `create` holds the host's history lock for its whole
-    // action: a Rust launch and another desktop's cleanup must never
-    // interleave on the same execution host.
-    let _history_lock = acquire_history_lock(&route, home)?;
+    // The caller holds the host's history lock for the whole launch: a Rust
+    // launch and another desktop's cleanup must never interleave on the same
+    // execution host.
     // Retry reconciliation: a previous attempt with this operation identity
-    // may already have created the session, or may have died midway. A session
-    // carrying our ownership marker is reused as-is; a partial one is cleaned
-    // before a fresh launch so nothing half-built survives a retry.
-    if let Some(provider) =
-        agentc2_core::terminal::session_option(route, home, name, "@hq_provider").await
-        && matches!(
-            provider.as_str(),
-            "codex" | "claude" | "antigravity" | "opencode" | "terminal"
-        )
-    {
-        return Ok(());
-    }
-    if agentc2_core::terminal::session_exists(route, home, name)
+    // may already have created the session, or may have died midway. The
+    // presence read distinguishes a confirmed absence from an unknown state;
+    // an unknown state is never a cleanup licence. A session carrying our
+    // ownership marker is reused as-is; a markerless one is cleaned before a
+    // fresh launch, bound to the resolved id.
+    let presence = agentc2_core::terminal::session_presence(route, home, name)
         .await
-        .map_err(|error| format!("The session could not be reconciled: {error}"))?
-    {
-        agentc2_core::terminal::kill_session(route, home, name)
+        .map_err(|error| format!("The session could not be reconciled: {error}"))?;
+    if let Some(id) = presence {
+        let marker =
+            agentc2_core::terminal::session_option_checked(route, home, &id, "@hq_provider")
+                .await
+                .map_err(|error| format!("The session could not be reconciled: {error}"))?;
+        if matches!(
+            marker.as_deref(),
+            Some("codex")
+                | Some("claude")
+                | Some("antigravity")
+                | Some("opencode")
+                | Some("terminal")
+        ) {
+            return Ok(());
+        }
+        agentc2_core::terminal::kill_session_by_id(route, home, &id)
             .await
             .map_err(|error| format!("The partial session could not be cleaned: {error}"))?;
     }
@@ -447,7 +459,10 @@ pub async fn create_provider(
     // session's unique tmux id, because tmux 3.6 rejects the `=` exact-match
     // prefix for `set-option` and a bare name could resolve to another target.
     if let Err(error) = agentc2_core::terminal::run_tmux(route, home, &steps[0]).await {
-        let _ = agentc2_core::terminal::kill_session(route, home, name).await;
+        // A failed new-session proves nothing about who owns the name — the
+        // duplicate-session error means another attempt or the user holds it.
+        // Only this attempt's own session, once its id resolves below, is
+        // ever cleaned up; never kill by name here.
         return Err(format!("The session could not be started: {error}"));
     }
     let id = agentc2_core::terminal::session_id(route, home, name)
@@ -475,11 +490,19 @@ pub async fn create_provider(
         ],
         vec!["kill-window", "-t", &setup_window],
     ]);
+    // The isolated session carries its worktree identity, exactly as the
+    // deployed create stamps it; the worktree service reconciles against
+    // these options and never adopts a mismatched name.
+    if let Some(operation_id) = launch.worktree {
+        steps.push(vec!["set-option", "-t", &id, "@hq_worktree", operation_id]);
+    }
     for step in &steps[1..] {
         if let Err(error) = agentc2_core::terminal::run_tmux(route, home, step).await {
             // Never leave a session the inventory cannot classify, or a
-            // half-created pane behind.
-            let _ = agentc2_core::terminal::kill_session(route, home, name).await;
+            // half-created pane behind. This attempt demonstrably created
+            // the session — the id resolved above — so the cleanup binds to
+            // that id, never to a name that could resolve elsewhere.
+            let _ = agentc2_core::terminal::kill_session_by_id(route, home, &id).await;
             return Err(format!("The session could not be started: {error}"));
         }
     }
@@ -499,14 +522,14 @@ pub async fn create_chat_session(
     plan: &ProviderPlan,
     host: crate::chat_connect::ChatHost,
     conversation_id: Option<&str>,
+    worktree: Option<&str>,
 ) -> Result<(), String> {
     if !is_managed(name) {
         return Err("Only managed sessions can be created".into());
     }
-    // The deployed `create` holds the host's history lock for its whole
-    // action: a Rust launch and another desktop's cleanup must never
-    // interleave on the same execution host.
-    let _history_lock = acquire_history_lock(&route, home)?;
+    // The caller holds the host's history lock for the whole launch: a Rust
+    // launch and another desktop's cleanup must never interleave on the same
+    // execution host.
     let chat_session_id = agentc2_core::launch::chat_session_id(name);
     // An existing placeholder keeps its identity, exactly as deployed: never
     // re-stamp it, and a different identity means the session changed. A clean
@@ -539,7 +562,7 @@ pub async fn create_chat_session(
             ("title", plan.title.as_str()),
             ("cwd", plan.cwd.as_str()),
             ("preset_id", plan.preset_id.as_str()),
-            ("worktree", ""),
+            ("worktree", worktree.unwrap_or_default()),
             ("roe", plan.roe_profile.as_str()),
             ("chat_session_id", chat_session_id.as_str()),
         ] {
@@ -884,11 +907,11 @@ mod tests {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod tmux_env {
+pub(super) mod tmux_env {
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
     /// `TMUX_TMPDIR` is process-wide, so tests that set it take this lock.
-    pub(super) fn lock() -> MutexGuard<'static, ()> {
+    pub(crate) fn lock() -> MutexGuard<'static, ()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
             .lock()
@@ -924,6 +947,7 @@ mod create_provider_proof {
             launch: "bash -lic 'exit 7'",
             roe_profile: "full",
             preset_id: "codex-full",
+            worktree: None,
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let created = runtime.block_on(create_provider(
@@ -1028,5 +1052,172 @@ mod create_provider_proof {
         assert_eq!(row.preset_id, "codex-full");
         assert_eq!(row.state, "exited");
         assert_eq!(row.exit_code, Some(7));
+    }
+
+    /// The retry reconciliation distinguishes a confirmed absence from an
+    /// unknown state, and reads a live session by its exact name.
+    #[test]
+    fn presence_distinguishes_absence_from_a_live_session() {
+        let scratch = tempfile::tempdir().unwrap();
+        let _serial = super::tmux_env::lock();
+        let previous = std::env::var_os("TMUX_TMPDIR");
+        unsafe { std::env::set_var("TMUX_TMPDIR", scratch.path()) };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        // A clean host with no tmux server reads as confirmed absence.
+        let absence = runtime.block_on(agentc2_core::terminal::session_presence(
+            agentc2_core::terminal::Route::Local,
+            scratch.path(),
+            "hq-aaaaaaaaaaaa",
+        ));
+        assert!(absence.unwrap().is_none(), "a clean host reads as absence");
+        let name = "hq-aaaaaaaaaaaa";
+        std::process::Command::new("tmux")
+            .args(["new-session", "-d", "-s", name, "sleep", "300"])
+            .env_remove("TMUX")
+            .output()
+            .unwrap();
+        let presence = runtime.block_on(agentc2_core::terminal::session_presence(
+            agentc2_core::terminal::Route::Local,
+            scratch.path(),
+            name,
+        ));
+        let id = presence
+            .unwrap()
+            .expect("the live session reads as present");
+        assert!(id.starts_with('$'), "tmux ids carry their $ prefix: {id}");
+        let _ = runtime.block_on(agentc2_core::terminal::kill_session(
+            agentc2_core::terminal::Route::Local,
+            scratch.path(),
+            name,
+        ));
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("TMUX_TMPDIR", value),
+                None => std::env::remove_var("TMUX_TMPDIR"),
+            }
+        }
+    }
+
+    /// A session that already carries the ownership marker is reused as-is:
+    /// the retry never kills or recreates it, so two callers that both
+    /// reconcile the same operation can never destroy the winner's session.
+    #[test]
+    fn a_marked_session_is_reused_not_killed() {
+        let scratch = tempfile::tempdir().unwrap();
+        let _serial = super::tmux_env::lock();
+        let previous = std::env::var_os("TMUX_TMPDIR");
+        unsafe { std::env::set_var("TMUX_TMPDIR", scratch.path()) };
+        let name = "hq-bbbbbbbbbbbb";
+        let tmux = |args: &[&str]| {
+            let output = std::process::Command::new("tmux")
+                .args(args)
+                .env_remove("TMUX")
+                .output()
+                .unwrap();
+            (
+                output.status.success(),
+                String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+            )
+        };
+        tmux(&["new-session", "-d", "-s", name, "sleep", "300"]);
+        tmux(&["set-option", "-t", name, "@hq_provider", "codex"]);
+        let (_, before) = tmux(&["display-message", "-p", "-t", name, "#{pane_id}"]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let plan = ProviderLaunch {
+            provider: "codex",
+            cwd: "/tmp",
+            title: "retry",
+            window: "terminal",
+            launch: "bash -lic 'exit 7'",
+            roe_profile: "full",
+            preset_id: "codex-full",
+            worktree: None,
+        };
+        let result = runtime.block_on(create_provider(
+            agentc2_core::terminal::Route::Local,
+            scratch.path(),
+            name,
+            &plan,
+        ));
+        assert!(
+            result.is_ok(),
+            "the marked session must reconcile: {result:?}"
+        );
+        let (ok, after) = tmux(&["display-message", "-p", "-t", name, "#{pane_id}"]);
+        assert!(
+            ok && after == before,
+            "the reused session keeps its pane: {before} -> {after}"
+        );
+        let _ = tmux(&["kill-session", "-t", name]);
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("TMUX_TMPDIR", value),
+                None => std::env::remove_var("TMUX_TMPDIR"),
+            }
+        }
+    }
+
+    /// A live session without the ownership marker is the deployed retry
+    /// cleanup's target, bound to the resolved id: the replacement carries
+    /// the marker and the old pane is gone, never a name resolving to
+    /// another session.
+    #[test]
+    fn a_markerless_session_is_replaced_by_id() {
+        let scratch = tempfile::tempdir().unwrap();
+        let _serial = super::tmux_env::lock();
+        let previous = std::env::var_os("TMUX_TMPDIR");
+        unsafe { std::env::set_var("TMUX_TMPDIR", scratch.path()) };
+        let name = "hq-cccccccccccc";
+        let tmux = |args: &[&str]| {
+            let output = std::process::Command::new("tmux")
+                .args(args)
+                .env_remove("TMUX")
+                .output()
+                .unwrap();
+            (
+                output.status.success(),
+                String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+            )
+        };
+        tmux(&["new-session", "-d", "-s", name, "sleep", "300"]);
+        let (_, before) = tmux(&["display-message", "-p", "-t", name, "#{pane_id}"]);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let plan = ProviderLaunch {
+            provider: "codex",
+            cwd: "/tmp",
+            title: "retry",
+            window: "terminal",
+            launch: "bash -lic 'exit 7'",
+            roe_profile: "full",
+            preset_id: "codex-full",
+            worktree: None,
+        };
+        let result = runtime.block_on(create_provider(
+            agentc2_core::terminal::Route::Local,
+            scratch.path(),
+            name,
+            &plan,
+        ));
+        assert!(
+            result.is_ok(),
+            "the replacement create must succeed: {result:?}"
+        );
+        let (ok, marker) = tmux(&["show-options", "-qv", "-t", name, "@hq_provider"]);
+        assert!(
+            ok && marker == "codex",
+            "the replacement carries the marker"
+        );
+        let (_, after) = tmux(&["display-message", "-p", "-t", name, "#{pane_id}"]);
+        assert_ne!(
+            after, before,
+            "the markerless session was replaced, not reused"
+        );
+        let _ = tmux(&["kill-session", "-t", name]);
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("TMUX_TMPDIR", value),
+                None => std::env::remove_var("TMUX_TMPDIR"),
+            }
+        }
     }
 }

@@ -265,6 +265,37 @@ pub(super) async fn chat_worker_receipt(
     .await
 }
 
+/// Resolve the durable receipt for one submitted command. This is a read:
+/// the command is never resent, and an `unknown` receipt stays `unknown`
+/// until the worker's journal settles it. The isolated-launch path uses it
+/// to decide whether a stamped chat placeholder may be confirmed as
+/// launched before any mutation adopts it.
+pub(super) async fn create_receipt_state(
+    host: ChatHost,
+    command_id: &str,
+) -> Result<Option<String>, String> {
+    if !agentc2_host::chat_protocol::command_id(command_id) {
+        return Err("Invalid chat command ID".into());
+    }
+    let reply = run_chat(
+        host,
+        json!({"protocolVersion": 1, "action": "receipt", "commandId": command_id}),
+        false,
+        HELPER_TIMEOUT,
+    )
+    .await?;
+    let state = reply
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            reply
+                .get("receipt")
+                .and_then(|receipt| receipt.get("state"))
+                .and_then(serde_json::Value::as_str)
+        });
+    Ok(state.map(str::to_owned))
+}
+
 /// Discover the worker's provider capability set and, optionally, prepare one
 /// provider's SDK. Preparation is the bundle-bearing launch path: it offers the
 /// worker bundle again — service.cjs `prepareLaunch` — so the helper can

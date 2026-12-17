@@ -1,0 +1,598 @@
+//! The deployed worktree diff drawer, shared by every surface that can
+//! review an isolated task: the Situation Room and the live chat surface's
+//! launch flow. The drawer renders the review of the selected session's
+//! worktree, and every mutation binds to the snapshot the user was looking
+//! at — never to the current selection — because identical diffs in two
+//! worktrees carry identical file, hunk, and revision ids.
+
+use leptos::prelude::*;
+use serde_json::Value;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::situation_room::sleep_ms;
+
+/// The drawer's state. The host surface owns `open` and toggles it; the
+/// refresh loop and the view read the rest. Every field is a `Copy` signal,
+/// so cloning the bundle is cheap and two handles share one drawer.
+#[derive(Clone)]
+pub struct WorktreeDrawer {
+    pub open: RwSignal<bool>,
+    diff_generation: RwSignal<u64>,
+    diff_files: RwSignal<Vec<Value>>,
+    diff_file_id: RwSignal<String>,
+    diff_detail: RwSignal<Option<Value>>,
+    diff_hunk: RwSignal<String>,
+    diff_confirm: RwSignal<String>,
+    diff_stale: RwSignal<bool>,
+    diff_loading: RwSignal<bool>,
+    diff_busy: RwSignal<bool>,
+    diff_error: RwSignal<String>,
+    /// The rendered scope snapshot: the session, operation, and file the
+    /// currently displayed detail belongs to. Mutations bind to this.
+    diff_snapshot: RwSignal<Option<(String, String, String)>>,
+    /// The key of the last rendered scope; a change invalidates an open
+    /// confirmation, whose hunk is no longer the one on screen.
+    diff_scope_key: RwSignal<String>,
+    worktree_api: RwSignal<Option<crate::WorktreeApi>>,
+    /// Bumped by command dispatch to request a toggle. Command execution
+    /// must stay `Copy` to be shared by every key path, so the toggle is
+    /// reached through this one signal instead of the whole bundle.
+    pub toggle_request: RwSignal<u64>,
+}
+
+impl WorktreeDrawer {
+    pub fn new(
+        worktree_api: RwSignal<Option<crate::WorktreeApi>>,
+        selection: RwSignal<crate::TerminalAction>,
+        inventory: RwSignal<crate::workspace::Inventory>,
+    ) -> Self {
+        let drawer = Self {
+            open: RwSignal::new(false),
+            worktree_api,
+            diff_generation: RwSignal::new(0u64),
+            diff_files: RwSignal::new(Vec::new()),
+            diff_file_id: RwSignal::new(String::new()),
+            diff_detail: RwSignal::new(None),
+            diff_hunk: RwSignal::new(String::new()),
+            diff_confirm: RwSignal::new(String::new()),
+            diff_stale: RwSignal::new(true),
+            diff_loading: RwSignal::new(true),
+            diff_busy: RwSignal::new(false),
+            diff_error: RwSignal::new(String::new()),
+            diff_snapshot: RwSignal::new(None),
+            diff_scope_key: RwSignal::new(String::new()),
+            toggle_request: RwSignal::new(0),
+        };
+        drawer.spawn_loop(selection, inventory);
+        // The command-dispatch path reaches the toggle through the one
+        // signal above; the drawer itself owns the reaction.
+        let drawer_for_toggle = drawer.clone();
+        Effect::new(move |_| {
+            if drawer_for_toggle.toggle_request.get() != 0 {
+                drawer_for_toggle.toggle();
+            }
+        });
+        drawer
+    }
+
+    /// Toggle the drawer for the attached session. A fresh review starts
+    /// stale until the first load resolves; the generation retires any old
+    /// loop.
+    pub fn toggle(&self) {
+        let open = !self.open.get_untracked();
+        self.open.set(open);
+        if open {
+            self.diff_stale.set(true);
+            self.diff_loading.set(true);
+            self.diff_error.set(String::new());
+            self.diff_files.set(Vec::new());
+            self.diff_file_id.set(String::new());
+            self.diff_detail.set(None);
+            self.diff_hunk.set(String::new());
+            self.diff_confirm.set(String::new());
+            self.diff_snapshot.set(None);
+            self.diff_scope_key.set(String::new());
+            self.diff_generation.update(|generation| *generation += 1);
+        }
+    }
+
+    /// The live refresh loop: files first, then the selected file's detail,
+    /// with the deployed 3-second cadence and error backoff. A new generation
+    /// (or a closed drawer) retires the loop, the same way command mode
+    /// retires a stale timeout. A reply that resolved after the user moved to
+    /// another session is discarded instead of published, and a roster that
+    /// is still loading keeps polling instead of stopping the drawer.
+    fn spawn_loop(
+        &self,
+        selection: RwSignal<crate::TerminalAction>,
+        inventory: RwSignal<crate::workspace::Inventory>,
+    ) {
+        let open = self.open;
+        let worktree_api = self.worktree_api;
+        let diff_generation = self.diff_generation;
+        let diff_files = self.diff_files;
+        let diff_file_id = self.diff_file_id;
+        let diff_detail = self.diff_detail;
+        let diff_hunk = self.diff_hunk;
+        let diff_confirm = self.diff_confirm;
+        let diff_stale = self.diff_stale;
+        let diff_loading = self.diff_loading;
+        let diff_error = self.diff_error;
+        let diff_snapshot = self.diff_snapshot;
+        let diff_scope_key = self.diff_scope_key;
+        Effect::new(move |_| {
+            if !open.get() {
+                return;
+            }
+            let generation = diff_generation.get();
+            let Some(api) = worktree_api.get_untracked() else {
+                diff_error.set("The worktree surface is unavailable in this build".into());
+                diff_stale.set(true);
+                diff_loading.set(false);
+                return;
+            };
+            spawn_local(async move {
+                let mut delay = 3_000u64;
+                loop {
+                    if diff_generation.get_untracked() != generation || !open.get_untracked() {
+                        return;
+                    }
+                    let (name, operation_id) = diff_target(selection, inventory);
+                    if operation_id.is_empty() {
+                        diff_stale.set(true);
+                        diff_loading.set(false);
+                        if matches!(
+                            inventory.get_untracked(),
+                            crate::workspace::Inventory::Ready(_)
+                        ) {
+                            // The roster is known and this session carries no
+                            // record: a terminal state, not a transient one.
+                            diff_error.set("This session has no worktree".into());
+                            return;
+                        }
+                        // The roster is still loading: keep polling instead
+                        // of stopping until the drawer is reopened by hand.
+                        delay = crate::worktree_ui::refresh_delay_ms(true, delay);
+                        sleep_ms(delay as u32).await;
+                        continue;
+                    }
+                    let scope = crate::worktree_ui::diff_scope(&name, &operation_id);
+                    let mut successful = true;
+                    match api.call(2, &scope).await {
+                        Ok(value) => {
+                            // Discard a reply that resolved after the user
+                            // moved to another session: only the current
+                            // target's data may publish, and the next
+                            // iteration fetches the new target instead.
+                            let (fresh_name, fresh_operation) = diff_target(selection, inventory);
+                            if fresh_name != name || fresh_operation != operation_id {
+                                delay = crate::worktree_ui::refresh_delay_ms(true, delay);
+                                sleep_ms(delay as u32).await;
+                                continue;
+                            }
+                            let listed = value.as_array().cloned().unwrap_or_default();
+                            // The deployed selection: keep the current file
+                            // when it survived, otherwise the first changed
+                            // file.
+                            let current = diff_file_id.get_untracked();
+                            let file_id = if listed.iter().any(|entry| {
+                                entry.get("id").and_then(|value| value.as_str())
+                                    == Some(current.as_str())
+                            }) {
+                                current
+                            } else {
+                                listed
+                                    .first()
+                                    .and_then(|entry| {
+                                        entry.get("id").and_then(|value| value.as_str())
+                                    })
+                                    .unwrap_or_default()
+                                    .to_owned()
+                            };
+                            let mut detail = None;
+                            if !file_id.is_empty() {
+                                let mut detail_payload = scope.clone();
+                                detail_payload
+                                    .as_object_mut()
+                                    .expect("scope is an object")
+                                    .insert("fileId".into(), serde_json::json!(file_id));
+                                match api.call(3, &detail_payload).await {
+                                    Ok(value) => detail = Some(value),
+                                    Err(error) => {
+                                        successful = false;
+                                        diff_error.set(error);
+                                    }
+                                }
+                            }
+                            // Discard a detail reply that resolved after the
+                            // user moved again: the publish must match the
+                            // target the files reply was fetched for.
+                            let (fresh_name, fresh_operation) = diff_target(selection, inventory);
+                            if fresh_name != name || fresh_operation != operation_id {
+                                delay = crate::worktree_ui::refresh_delay_ms(true, delay);
+                                sleep_ms(delay as u32).await;
+                                continue;
+                            }
+                            // The deployed hunk selection: keep the current
+                            // hunk when it survived, otherwise the first
+                            // unstaged one.
+                            let current_hunk = diff_hunk.get_untracked();
+                            let unstaged = detail
+                                .as_ref()
+                                .and_then(|value| value.get("unstaged"))
+                                .and_then(serde_json::Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            let hunk_id = if unstaged.iter().any(|hunk| {
+                                hunk.get("id").and_then(|value| value.as_str())
+                                    == Some(current_hunk.as_str())
+                            }) {
+                                current_hunk
+                            } else {
+                                unstaged
+                                    .first()
+                                    .and_then(|hunk| {
+                                        hunk.get("id").and_then(|value| value.as_str())
+                                    })
+                                    .unwrap_or_default()
+                                    .to_owned()
+                            };
+                            if successful {
+                                let scope_key = format!("{name}\u{0}{operation_id}\u{0}{file_id}");
+                                if diff_scope_key.get_untracked() != scope_key {
+                                    // A scope change invalidates any open
+                                    // confirmation: the hunk it refers to is
+                                    // no longer the one on screen.
+                                    diff_confirm.set(String::new());
+                                }
+                                diff_scope_key.set(scope_key);
+                                diff_snapshot.set(Some((
+                                    name.clone(),
+                                    operation_id.clone(),
+                                    file_id.clone(),
+                                )));
+                                diff_error.set(String::new());
+                            }
+                            diff_files.set(listed);
+                            diff_file_id.set(file_id);
+                            diff_detail.set(detail);
+                            diff_hunk.set(hunk_id);
+                            diff_stale.set(!successful);
+                            diff_loading.set(false);
+                        }
+                        Err(error) => {
+                            successful = false;
+                            diff_error.set(error);
+                            diff_stale.set(true);
+                            diff_loading.set(false);
+                        }
+                    }
+                    delay = crate::worktree_ui::refresh_delay_ms(successful, delay);
+                    sleep_ms(delay as u32).await;
+                }
+            });
+        });
+    }
+
+    pub fn view(self) -> impl IntoView {
+        let Self {
+            open,
+            worktree_api,
+            diff_files,
+            diff_detail,
+            diff_file_id,
+            diff_hunk,
+            diff_confirm,
+            diff_stale,
+            diff_loading,
+            diff_busy,
+            diff_error,
+            diff_generation,
+            diff_snapshot,
+            diff_scope_key: _,
+            toggle_request: _,
+        } = self;
+        move || {
+            open.get().then(move || {
+                        let files = diff_files.get();
+                        let detail = diff_detail.get();
+                        let selected_file = diff_file_id.get();
+                        let selected_hunk = diff_hunk.get();
+                        let confirm_hunk = diff_confirm.get();
+                        let stale = diff_stale.get();
+                        let loading = diff_loading.get();
+                        let busy = diff_busy.get();
+                        let error = diff_error.get();
+                        let api = worktree_api.get_untracked();
+                        let selected_path = files
+                            .iter()
+                            .find(|entry| {
+                                entry.get("id").and_then(|value| value.as_str())
+                                    == Some(selected_file.as_str())
+                            })
+                            .and_then(|entry| entry.get("path").and_then(|value| value.as_str()))
+                            .unwrap_or_default()
+                            .to_owned();
+                        view! {
+                            <aside class="diff-drawer" role="dialog" aria-label="Worktree diff">
+                                <header class="diff-header">
+                                    <strong>"WORKTREE DIFF"</strong>
+                                    {if let Some(banner) = crate::worktree_ui::stale_banner(stale) {
+                                        view! { <em role="status">{banner}</em> }.into_any()
+                                    } else if loading {
+                                        view! { <em>"Loading…"</em> }.into_any()
+                                    } else {
+                                        view! { <em>{format!("{} changed", files.len())}</em> }.into_any()
+                                    }}
+                                    <button type="button" aria-label="Refresh worktree diff"
+                                        on:click=move |_| {
+                                            // A manual refresh retires the current
+                                            // loop and restarts it immediately.
+                                            diff_generation.update(|generation| *generation += 1);
+                                        }>"Refresh"</button>
+                                    <button type="button" aria-label="Close worktree diff"
+                                        on:click=move |_| open.set(false)>"×"</button>
+                                </header>
+                                <div class="diff-files" aria-label="Changed files">
+                                    {files.into_iter().map(|entry| {
+                                        let id = entry
+                                            .get("id")
+                                            .and_then(|value| value.as_str())
+                                            .unwrap_or_default()
+                                            .to_owned();
+                                        let path = entry
+                                            .get("path")
+                                            .and_then(|value| value.as_str())
+                                            .unwrap_or_default()
+                                            .to_owned();
+                                        let selected = id == selected_file;
+                                        view! {
+                                            <button type="button" class:selected=selected
+                                                on:click={
+                                                    let id = id.clone();
+                                                    move |_| {
+                                                        diff_file_id.set(id.clone());
+                                                        diff_generation
+                                                            .update(|generation| *generation += 1);
+                                                    }
+                                                }
+                                            >{path}</button>
+                                        }
+                                    }).collect_view()}
+                                </div>
+                                <div class="diff-content">
+                                    {match detail {
+                                        Some(detail) => {
+                                            let large = detail.get("large")
+                                                .and_then(serde_json::Value::as_bool) == Some(true);
+                                            let binary = detail.get("binary")
+                                                .and_then(serde_json::Value::as_bool) == Some(true);
+                                            let summary = detail.get("summary")
+                                                .and_then(serde_json::Value::as_str)
+                                                .unwrap_or_default();
+                                            let staged = detail.get("staged")
+                                                .and_then(serde_json::Value::as_array)
+                                                .cloned().unwrap_or_default();
+                                            let unstaged = detail.get("unstaged")
+                                                .and_then(serde_json::Value::as_array)
+                                                .cloned().unwrap_or_default();
+                                            view! {
+                                                <div>
+                                                    <h3>{selected_path}</h3>
+                                                    {if large {
+                                                        view! {
+                                                            <p>"Diff is larger than 512 KB. Inspect this file with Git."</p>
+                                                        }.into_any()
+                                                    } else if binary {
+                                                        view! {
+                                                            <p>"Binary change. Hunk actions are unavailable."</p>
+                                                        }.into_any()
+                                                    } else {
+                                                        view! {
+                                                            <pre class="diff-summary">{summary}</pre>
+                                                            {if !staged.is_empty() {
+                                                                view! {
+                                                                    <div class="diff-section">
+                                                                        <strong>"Staged"</strong>
+                                                                        {staged.iter().map(|hunk| {
+                                                                            let text = hunk.get("text")
+                                                                                .and_then(|value| value.as_str())
+                                                                                .unwrap_or_default();
+                                                                            view! { <pre>{text}</pre> }
+                                                                        }).collect_view()}
+                                                                    </div>
+                                                                }.into_any()
+                                                            } else {
+                                                                ().into_any()
+                                                            }}
+                                                            {if !unstaged.is_empty() {
+                                                                view! {
+                                                                    <div class="diff-section">
+                                                                        <strong>"Unstaged"</strong>
+                                                                        {unstaged.iter().map(|hunk| {
+                                                                            let hunk_id = hunk.get("id")
+                                                                                .and_then(|value| value.as_str())
+                                                                                .unwrap_or_default()
+                                                                                .to_owned();
+                                                                            let text = hunk.get("text")
+                                                                                .and_then(|value| value.as_str())
+                                                                                .unwrap_or_default();
+                                                                            let actionable = crate::worktree_ui::hunk_actionable(hunk);
+                                                                            let selected = hunk_id == selected_hunk;
+                                                                            view! {
+                                                                                <article class:selected=selected>
+                                                                                    <button type="button" class="diff-hunk-select"
+                                                                                        on:click={
+                                                                                            let hunk_id = hunk_id.clone();
+                                                                                            move |_| diff_hunk.set(hunk_id.clone())
+                                                                                        }>"Select hunk"</button>
+                                                                                    <pre>{text}</pre>
+                                                                                    {if actionable {
+                                                                                        view! {
+                                                                                            <div class="diff-hunk-actions">
+                                                                                                <button type="button" disabled=busy || stale
+                                                                                                    on:click={
+                                                                                                        let api = api.clone();
+                                                                                                        let hunk_id = hunk_id.clone();
+                                                                                                        move |_| {
+                                                                                                            if let Some(api) = api.clone() {
+                                                                                                                diff_change(api, diff_snapshot, diff_detail, diff_busy, diff_stale, diff_error, diff_generation, diff_confirm, hunk_id.clone(), "stage");
+                                                                                                            }
+                                                                                                        }
+                                                                                                    }>"Stage hunk"</button>
+                                                                                                <button type="button" disabled=busy || stale
+                                                                                                    on:click={
+                                                                                                        let hunk_id = hunk_id.clone();
+                                                                                                        move |_| diff_confirm.set(hunk_id.clone())
+                                                                                                    }>"Review revert"</button>
+                                                                                                {if confirm_hunk == hunk_id {
+                                                                                                    view! {
+                                                                                                        <span role="status">
+                                                                                                            {crate::worktree_ui::REVERT_CONFIRMATION}
+                                                                                                            <button type="button" disabled=busy || stale
+                                                                                                                on:click={
+                                                                                                                    let api = api.clone();
+                                                                                                                    let hunk_id = hunk_id.clone();
+                                                                                                                    move |_| {
+                                                                                                                        if let Some(api) = api.clone() {
+                                                                                                                            diff_change(api, diff_snapshot, diff_detail, diff_busy, diff_stale, diff_error, diff_generation, diff_confirm, hunk_id.clone(), "revert");
+                                                                                                                        }
+                                                                                                                    }
+                                                                                                                }>"Confirm revert"</button>
+                                                                                                            <button type="button"
+                                                                                                                on:click=move |_| diff_confirm.set(String::new())>"Cancel"</button>
+                                                                                                        </span>
+                                                                                                    }.into_any()
+                                                                                                } else {
+                                                                                                    ().into_any()
+                                                                                                }}
+                                                                                            </div>
+                                                                                        }.into_any()
+                                                                                    } else {
+                                                                                        view! {
+                                                                                            <small>"Use Git for this file-level change."</small>
+                                                                                        }.into_any()
+                                                                                    }}
+                                                                                </article>
+                                                                            }
+                                                                        }).collect_view()}
+                                                                    </div>
+                                                                }.into_any()
+                                                            } else {
+                                                                ().into_any()
+                                                            }}
+                                                        }.into_any()
+                                                    }}
+                                                </div>
+                                            }.into_any()
+                                        }
+                                        None => view! {
+                                            <p>{if selected_file.is_empty() {
+                                                "Select a changed file."
+                                            } else {
+                                                "Reading diff…"
+                                            }}</p>
+                                        }.into_any(),
+                                    }}
+                                </div>
+                                {if !error.is_empty() {
+                                    view! { <p class="diff-error" role="status">{error}</p> }.into_any()
+                                } else {
+                                    ().into_any()
+                                }}
+                            </aside>
+                        }
+        })
+        }
+    }
+}
+
+/// The reviewed session: the attachment's roster key names the live session,
+/// whose inventory row carries the worktree operation. Both the `tmux:`-keyed
+/// roster selection and the raw session names the launch and attach flows set
+/// are accepted, so a review is reachable from every path that can select a
+/// session. An empty operation is never sent; the caller refuses to open
+/// instead.
+fn diff_target(
+    selection: RwSignal<crate::TerminalAction>,
+    inventory: RwSignal<crate::workspace::Inventory>,
+) -> (String, String) {
+    let key = selection.with(|action| match action {
+        crate::TerminalAction::Attach(key) => key.clone(),
+        _ => String::new(),
+    });
+    // The roster keys carry a `tmux:` prefix (or a `host/tmux:` workspace
+    // prefix); the launch and attach flows set the raw session name. Either
+    // names the same session.
+    let name = match key.find("tmux:") {
+        Some(index) => key[index + "tmux:".len()..].to_owned(),
+        None => key,
+    };
+    let operation = match inventory.get_untracked() {
+        crate::workspace::Inventory::Ready(sessions) => sessions
+            .iter()
+            .find(|session| session.id() == name)
+            .map(|session| session.worktree_operation().to_owned())
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+    (name, operation)
+}
+
+/// The deployed hunk action: stage or revert one reviewed hunk with the
+/// revision the host re-checks. The mutation binds to the rendered snapshot
+/// — the session, operation, and file the user was looking at when they
+/// clicked — never to the current selection: identical diffs in two
+/// worktrees carry identical file, hunk, and revision ids, so binding to the
+/// rendered scope is what keeps a revert from landing on another task. A
+/// failed action marks the review stale; the next refresh re-reads the truth,
+/// and a successful one bumps the generation so the loop refetches
+/// immediately.
+#[allow(clippy::too_many_arguments)]
+fn diff_change(
+    api: crate::WorktreeApi,
+    diff_snapshot: RwSignal<Option<(String, String, String)>>,
+    diff_detail: RwSignal<Option<Value>>,
+    diff_busy: RwSignal<bool>,
+    diff_stale: RwSignal<bool>,
+    diff_error: RwSignal<String>,
+    diff_generation: RwSignal<u64>,
+    diff_confirm: RwSignal<String>,
+    hunk_id: String,
+    operation: &'static str,
+) {
+    diff_busy.set(true);
+    let Some((name, operation_id, file_id)) = diff_snapshot.get_untracked() else {
+        // Nothing was rendered to bind to: refuse rather than guess a
+        // target from the current selection.
+        diff_busy.set(false);
+        diff_confirm.set(String::new());
+        diff_error.set("The review is still loading; refresh before acting".to_owned());
+        return;
+    };
+    let revision = diff_detail
+        .get_untracked()
+        .as_ref()
+        .and_then(|value| value.get("revision"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let scope = crate::worktree_ui::diff_scope(&name, &operation_id);
+    let payload =
+        crate::worktree_ui::hunk_payload(&scope, &file_id, &revision, &hunk_id, operation);
+    spawn_local(async move {
+        match api.call(4, &payload).await {
+            Ok(_) => {
+                diff_error.set(String::new());
+                diff_stale.set(false);
+                diff_generation.update(|generation| *generation += 1);
+            }
+            Err(error) => {
+                diff_error.set(error);
+                diff_stale.set(true);
+            }
+        }
+        diff_busy.set(false);
+        diff_confirm.set(String::new());
+    });
+}

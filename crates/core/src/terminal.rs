@@ -12,8 +12,9 @@ mod inventory;
 pub(crate) use history::MAX_HISTORY_CHARS;
 pub use history::{RetainedHistory, TerminalHistory};
 pub use inventory::{
-    TmuxSession, interrupt_session, kill_session, list_sessions, run_host_command, run_tmux,
-    session_exists, session_id, session_option, set_session_title,
+    TmuxSession, interrupt_session, kill_session, kill_session_by_id, list_sessions,
+    run_host_command, run_tmux, session_exists, session_id, session_option, session_option_checked,
+    session_presence, set_session_title,
 };
 
 const TERM: &str = "xterm-256color";
@@ -153,6 +154,43 @@ async fn read_tmux(command: &CommandBuilder, limit: u64) -> io::Result<Vec<u8>> 
         return Err(io::Error::other("tmux command failed"));
     }
     Ok(bytes)
+}
+
+/// Like `read_tmux`, but keeps stderr and the exit status so a caller can
+/// tell a clean "no server running" proof of absence from a failed
+/// connection or a tmux error. The launch reconciliation uses this: an
+/// unknown state must never read as absence.
+pub(crate) async fn read_tmux_output(
+    command: &CommandBuilder,
+    limit: u64,
+) -> io::Result<(bool, Vec<u8>, Vec<u8>)> {
+    use std::process::Stdio;
+    use tokio::process::Command;
+
+    let (program, args) = command.get_argv().split_first().unwrap();
+    let mut process = Command::new(program);
+    process
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env_remove("TMUX")
+        .env("TERM", TERM);
+    if let Some(path) = command.get_env("PATH") {
+        process.env("PATH", path);
+    }
+    if let Some(home) = command.get_cwd() {
+        process.current_dir(home);
+    }
+    let output = process.output().await?;
+    if output.stdout.len() as u64 > limit || output.stderr.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "tmux output exceeds size limit",
+        ));
+    }
+    Ok((output.status.success(), output.stdout, output.stderr))
 }
 
 fn attach_command(route: Route<'_>, name: &str, home: &Path) -> io::Result<CommandBuilder> {
