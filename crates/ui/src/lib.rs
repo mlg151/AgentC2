@@ -1048,6 +1048,54 @@ pub fn mount_orchestration(
                         let mission_state = mission.get("state").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
                         let can_retry = mission.get("canRetry").and_then(serde_json::Value::as_bool).unwrap_or(false);
                         let can_resume = mission.get("canResume").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                        // Card details stay plain text: no anchors, no raw
+                        // visit payloads or runtime logs, only the engine's
+                        // own summary fields.
+                        let error = mission.get("error").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+                        let links = mission
+                            .get("sourceLinks")
+                            .and_then(serde_json::Value::as_array)
+                            .cloned()
+                            .unwrap_or_default()
+                            .iter()
+                            .filter_map(|link| {
+                                let kind = link.get("kind").and_then(serde_json::Value::as_str).unwrap_or("");
+                                let external = link.get("externalId").and_then(serde_json::Value::as_str).unwrap_or("");
+                                (!kind.is_empty() && !external.is_empty())
+                                    .then(|| format!("{kind} #{external}"))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let denials = mission
+                            .get("denials")
+                            .and_then(serde_json::Value::as_object)
+                            .map(|counts| {
+                                counts
+                                    .iter()
+                                    .map(|(stage, count)| {
+                                        format!("{stage}×{}", count.as_i64().unwrap_or_default())
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .filter(|summary| !summary.is_empty())
+                            .unwrap_or_default();
+                        let last_visit = mission
+                            .get("visits")
+                            .and_then(serde_json::Value::as_array)
+                            .and_then(|visits| visits.last())
+                            .map(|visit| {
+                                let visit_stage = visit.get("stage").and_then(serde_json::Value::as_str).unwrap_or("");
+                                let outcome = visit.get("outcome").and_then(serde_json::Value::as_str).unwrap_or("");
+                                let blocked = visit.get("launchBlocked").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                                format!(
+                                    "last visit: {visit_stage} {outcome}{}",
+                                    if blocked { " (launch blocked)" } else { "" }
+                                )
+                            })
+                            .unwrap_or_default();
+                        let cost = mission.get("costUsd").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+                        let cost_known = mission.get("costKnown").and_then(serde_json::Value::as_bool).unwrap_or(true);
                         let resume_id = id.clone();
                         let retry_id = id.clone();
                         let cancel_id = id.clone();
@@ -1058,6 +1106,19 @@ pub fn mount_orchestration(
                             <article class="orchestration-card" data-state=mission_state>
                                 <strong>{stage}</strong>
                                 <span class="orchestration-id">{format!("{mission_state} · {id}")}</span>
+                                {(!error.is_empty()).then_some(view! {
+                                    <p class="orchestration-row">{format!("halted reason: {error}")}</p>
+                                })}
+                                {(!links.is_empty()).then_some(view! {
+                                    <p class="orchestration-row">{format!("source: {links}")}</p>
+                                })}
+                                {(!denials.is_empty()).then_some(view! {
+                                    <p class="orchestration-row">{format!("denials: {denials}")}</p>
+                                })}
+                                {(!last_visit.is_empty()).then_some(view! {
+                                    <p class="orchestration-row">{last_visit}</p>
+                                })}
+                                <p class="orchestration-row">{format!("cost ${cost:.2}{}", if cost_known { "" } else { " (unknown)" })}</p>
                                 {can_resume.then(|| view! {
                                     <button type="button" on:click=move |_| {
                                         let resume_controller = resume_controller.clone();
@@ -1111,9 +1172,15 @@ async fn send_decision(
     match decide.apply(&JsValue::UNDEFINED, &args) {
         Ok(reply) => match JsFuture::from(Promise::resolve(&reply)).await {
             Ok(_) => notice.set(format!("{decision} {id}")),
-            Err(error) => notice.set(format!("{collection} {decision} failed: {error:?}")),
+            Err(error) => notice.set(format!(
+                "{collection} {decision} failed: {}",
+                rejection_text(&error)
+            )),
         },
-        Err(error) => notice.set(format!("{collection} {decision} failed: {error:?}")),
+        Err(error) => notice.set(format!(
+            "{collection} {decision} failed: {}",
+            rejection_text(&error)
+        )),
     }
 }
 
@@ -1130,10 +1197,16 @@ async fn send_control(
     match control.apply(&JsValue::UNDEFINED, &args) {
         Ok(reply) => match JsFuture::from(Promise::resolve(&reply)).await {
             Ok(_) => notice.set(format!("{action} {id}")),
-            Err(error) => notice.set(format!("{action} failed: {error:?}")),
+            Err(error) => notice.set(format!("{action} failed: {}", rejection_text(&error))),
         },
-        Err(error) => notice.set(format!("{action} failed: {error:?}")),
+        Err(error) => notice.set(format!("{action} failed: {}", rejection_text(&error))),
     }
+}
+
+/// Tauri rejects commands with string JsValues; unwrap them so the notice
+/// shows the engine's message instead of a debug wrapper.
+fn rejection_text(error: &JsValue) -> String {
+    error.as_string().unwrap_or_else(|| format!("{error:?}"))
 }
 
 /// Render the most recent audit rows as short strings for the outcome feed.
@@ -1152,8 +1225,27 @@ fn audit_rows(state: &serde_json::Value) -> Vec<String> {
                     let operation = row
                         .get("operation")
                         .and_then(serde_json::Value::as_str)
-                        .unwrap_or("");
-                    format!("{operation} → {outcome}")
+                        .filter(|operation| !operation.is_empty())
+                        .map(str::to_owned)
+                        // Engine-pushed audit rows carry the operation inside
+                        // the redacted result instead of a top-level field.
+                        .or_else(|| {
+                            row.get("result")
+                                .and_then(|result| result.get("operation"))
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_default();
+                    // The engine's own unverified-outcome note, when present —
+                    // never a fabricated success claim.
+                    let note = row
+                        .get("result")
+                        .and_then(|result| result.get("note"))
+                        .and_then(serde_json::Value::as_str);
+                    match note {
+                        Some(note) => format!("{operation} → {outcome} — {note}"),
+                        None => format!("{operation} → {outcome}"),
+                    }
                 })
                 .collect()
         })
