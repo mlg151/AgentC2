@@ -739,6 +739,12 @@ pub(super) fn workspace_panel(
                         }
                         matches += 1;
                         let project_input = project.to_owned();
+                        let notes_input = if writable {
+                            workspace.metadata_raw.as_ref().and_then(|map| map.get(&unit.key))
+                                .and_then(|entry| entry.get("notes")).and_then(Value::as_str).unwrap_or_default().to_owned()
+                        } else {
+                            String::new()
+                        };
                         let project = (!project.is_empty()).then(|| format!(" · {project}"));
                         Some(view! {
                             <li><strong>{title.clone()}</strong><small>{unit.provider.clone()}{project}{pinned.then_some(" · Pinned")}</small>
@@ -768,15 +774,15 @@ pub(super) fn workspace_panel(
                                             </form>
                                         </details>
                                         <details>
-                                            <summary>"Replace notes"</summary>
-                                            <p>{if writable { "Saved notes aren’t shown here. Saving replaces the stored notes. Leave blank to clear them." } else { "Saved notes aren’t shown. This replaces them only in the new copy. Leave blank to clear them." }}</p>
+                                            <summary>{if writable { "Notes & handoff" } else { "Replace notes" }}</summary>
+                                            <p>{if writable { "Leave blank to clear the saved notes." } else { "This replaces notes only in the new copy. Leave blank to clear them." }}</p>
                                             <form on:submit=move |event| {
                                                 event.prevent_default();
                                                 if let Some(notes) = notes.get_untracked() {
                                                     save.run((notes_key.clone(), MetadataEdit::Notes(notes.value())));
                                                 }
                                             }>
-                                                <label>"Replacement notes"<textarea maxlength="20000" rows="3" node_ref=notes disabled=busy /></label>
+                                                <label>{if writable { "Handoff notes" } else { "Replacement notes" }}<textarea maxlength="20000" rows="3" prop:value=notes_input node_ref=notes disabled=busy /></label>
                                                 <button type="submit" disabled=busy>{if writable { "Save notes" } else { "Export notes copy" }}</button>
                                             </form>
                                         </details>

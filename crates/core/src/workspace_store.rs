@@ -311,33 +311,83 @@ impl WorkspaceStore {
         field: MetadataField,
         value: Value,
     ) -> io::Result<()> {
+        self.patch_session_metadata(key, &[(field, value)])
+    }
+
+    /// Attach project and handoff notes in one validated workspace commit.
+    pub fn update_session_notes(&self, key: &str, patch: &Value) -> io::Result<()> {
+        let fields = patch
+            .as_object()
+            .ok_or_else(|| invalid_input("Invalid notes patch"))?
+            .iter()
+            .map(|(field, value)| {
+                let field = match field.as_str() {
+                    "project" => MetadataField::Project,
+                    "notes" => MetadataField::Notes,
+                    _ => return Err(invalid_input("Invalid notes field")),
+                };
+                Ok((field, value.clone()))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        if fields.is_empty() {
+            return Ok(());
+        }
+        self.patch_session_metadata(key, &fields)
+    }
+
+    /// Show only the requested session's notes; never add notes to phone bootstrap.
+    pub fn session_notes(&self, key: &str) -> io::Result<Value> {
+        if !valid_session_pin(key) {
+            return Err(invalid_input("Invalid session key"));
+        }
+        let document = self.document()?;
+        if document["deletedSessions"]
+            .as_array()
+            .is_some_and(|deleted| deleted.iter().any(|entry| entry.as_str() == Some(key)))
+        {
+            return Err(invalid_input("Session unavailable; refresh inventory"));
+        }
+        let entry = &document["workspace"]["metadata"][key];
+        Ok(json!({
+            "project": entry["project"].as_str().unwrap_or_default(),
+            "notes": entry["notes"].as_str().unwrap_or_default()
+        }))
+    }
+
+    fn patch_session_metadata(
+        &self,
+        key: &str,
+        fields: &[(MetadataField, Value)],
+    ) -> io::Result<()> {
         if !valid_session_pin(key) {
             return Err(invalid_input("Invalid session pin"));
         }
-        match field {
-            MetadataField::Pinned => {
-                if !value.is_boolean() {
-                    return Err(invalid_input("Pinned must be a boolean"));
+        for (field, value) in fields {
+            match field {
+                MetadataField::Pinned => {
+                    if !value.is_boolean() {
+                        return Err(invalid_input("Pinned must be a boolean"));
+                    }
                 }
-            }
-            MetadataField::Project => {
-                let text = value
-                    .as_str()
-                    .ok_or_else(|| invalid_input("Project must be a string"))?;
-                if !valid_text(text, 100) {
-                    return Err(invalid_input(
-                        "Project must be at most 100 UTF-16 units and contain no NUL",
-                    ));
+                MetadataField::Project => {
+                    let text = value
+                        .as_str()
+                        .ok_or_else(|| invalid_input("Project must be a string"))?;
+                    if !valid_text(text, 100) {
+                        return Err(invalid_input(
+                            "Project must be at most 100 UTF-16 units and contain no NUL",
+                        ));
+                    }
                 }
-            }
-            MetadataField::Notes => {
-                let text = value
-                    .as_str()
-                    .ok_or_else(|| invalid_input("Notes must be a string"))?;
-                if !valid_text(text, 20_000) {
-                    return Err(invalid_input(
-                        "Notes must be at most 20,000 UTF-16 units and contain no NUL",
-                    ));
+                MetadataField::Notes => {
+                    let text = value
+                        .as_str()
+                        .ok_or_else(|| invalid_input("Notes must be a string"))?;
+                    if !valid_text(text, 20_000) {
+                        return Err(invalid_input(
+                            "Notes must be at most 20,000 UTF-16 units and contain no NUL",
+                        ));
+                    }
                 }
             }
         }
@@ -360,7 +410,10 @@ impl WorkspaceStore {
             // entry only needs the deleted-session check. The live
             // "deletion in progress" state is not persisted, so it stays with
             // the caller that owns the deletion flight.
-            let needs_eligibility = matches!(field, MetadataField::Pinned) || !in_metadata;
+            let needs_eligibility = !in_metadata
+                || fields
+                    .iter()
+                    .any(|(field, _)| matches!(field, MetadataField::Pinned));
             if needs_eligibility && deleted {
                 return Err(invalid_input("History has been deleted; refresh sessions"));
             }
@@ -405,7 +458,9 @@ impl WorkspaceStore {
             let entry = metadata
                 .entry(key.to_owned())
                 .or_insert_with(|| json!({"pinned": false, "project": "", "notes": ""}));
-            entry[field.key()] = value;
+            for (field, value) in fields {
+                entry[field.key()] = value.clone();
+            }
             Ok(())
         })
     }

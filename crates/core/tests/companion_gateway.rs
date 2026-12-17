@@ -1202,6 +1202,43 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
         json!("desktop project")
     );
     assert_eq!(state["result"]["metadata"][key]["pinned"], json!(true));
+    assert!(state["result"]["metadata"][key].get("notes").is_none());
+    assert!(
+        state["result"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("metadata:read"))
+    );
+    let save = json!({"id":"write-notes","method":"metadata:update","args":[key,{"notes":"reviewed handoff"}]});
+    assert!(
+        send_request(&mut socket, save.clone())
+            .await
+            .get("error")
+            .is_none()
+    );
+    let event = message(&mut socket).await;
+    assert_eq!(event["event"], "state:updated");
+    assert!(event["value"]["metadata"][key].get("notes").is_none());
+    let read = json!({"id":"read-notes","method":"metadata:read","args":[key]});
+    assert_eq!(
+        send_request(&mut socket, read.clone()).await["result"],
+        json!({"notes":"reviewed handoff","project":"desktop project"})
+    );
+    store
+        .set_session_metadata(key, MetadataField::Notes, json!("desktop revision"))
+        .unwrap();
+    assert!(send_request(&mut socket, save).await.get("error").is_none());
+    assert_eq!(
+        send_request(&mut socket, read).await["result"]["notes"],
+        "desktop revision"
+    );
+    let invalid = json!({"id":"bad-notes","method":"metadata:update","args":[key,{"project":"would be partial","notes":42}]});
+    assert!(
+        send_request(&mut socket, invalid)
+            .await
+            .get("error")
+            .is_some()
+    );
     drop(socket);
     drop(listener_socket);
 
@@ -1216,6 +1253,7 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
     let entry = store.document().unwrap()["workspace"]["metadata"][key].clone();
     assert_eq!(entry["pinned"], json!(true));
     assert_eq!(entry["project"], json!("desktop project"));
+    assert_eq!(entry["notes"], "desktop revision");
 }
 
 async fn send_request(socket: &mut Socket, value: Value) -> Value {

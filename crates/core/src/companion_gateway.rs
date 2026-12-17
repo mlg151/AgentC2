@@ -237,11 +237,13 @@ fn live_bootstrap(
     let metadata = workspace
         .metadata_summary()
         .unwrap_or_else(|_| bootstrap.metadata.clone());
+    let mut capabilities = bootstrap.capabilities.clone();
+    capabilities.extend(["metadata:read".into(), "metadata:update".into()]);
     Bootstrap {
         settings,
         metadata,
         attention: attention.clone(),
-        capabilities: bootstrap.capabilities.clone(),
+        capabilities,
     }
 }
 
@@ -971,6 +973,51 @@ async fn connection_session(
                     },
                 )
                 .await
+            }
+            Ok(request)
+                if matches!(request.method.as_str(), "metadata:read" | "metadata:update") =>
+            {
+                let result = match (workspace, request.method.as_str(), request.args.as_slice()) {
+                    (Some(store), "metadata:read", [Value::String(key)]) => store
+                        .session_notes(key)
+                        .map(Some)
+                        .map_err(|error| error.to_string()),
+                    (Some(store), "metadata:update", [Value::String(key), patch]) => {
+                        ledger
+                            .once(&device_id, &request, || async {
+                                if cleanup.is_some_and(|service| service.is_deleting(key)) {
+                                    return Err(
+                                        "Wait for history cleanup before editing this session"
+                                            .into(),
+                                    );
+                                }
+                                store
+                                    .update_session_notes(key, patch)
+                                    .map_err(|error| error.to_string())?;
+                                let _ = events_tx.send(("state:updated".into(), Value::Null));
+                                // Notes are private workspace data; don't persist the text in the RPC ledger.
+                                Ok(None)
+                            })
+                            .await
+                    }
+                    (None, _, _) => Err("Notes require a writable workspace".into()),
+                    _ => Err("Invalid notes request".into()),
+                };
+                match result {
+                    Ok(result) => {
+                        send_json(
+                            &mut socket,
+                            Message::Reply {
+                                id: &request.id,
+                                result,
+                            },
+                        )
+                        .await
+                    }
+                    Err(error) => {
+                        send_json_error(&mut socket, Some(&request.id), &error.to_string()).await
+                    }
+                }
             }
             Ok(request) if request.method == "session:pin" => {
                 handle_session_pin(
