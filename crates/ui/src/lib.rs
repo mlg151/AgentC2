@@ -246,7 +246,7 @@ fn create_request(
     cwd: &str,
     preset_id: &str,
     launch_id: &str,
-    isolated: Option<(String, String, String, Option<String>)>,
+    isolated: Option<(String, String, String)>,
 ) -> JsValue {
     let request = js_sys::Object::new();
     let set = |key: &str, value: &str| {
@@ -278,14 +278,8 @@ fn create_request(
     }
     // The deployed isolated-task input: `worktree` carries the operationId
     // (the launch identity), the repository, the base ref, and the slug.
-    if let Some((repository, base_ref, slug, recover_sitrep)) = isolated {
-        let object = worktree_ui::worktree_object(
-            launch_id,
-            &repository,
-            &base_ref,
-            &slug,
-            recover_sitrep.as_deref(),
-        );
+    if let Some((repository, base_ref, slug)) = isolated {
+        let object = worktree_ui::worktree_object(launch_id, &repository, &base_ref, &slug);
         if let Ok(string) = serde_json::to_string(&object)
             && let Ok(parsed) = js_sys::JSON::parse(&string)
         {
@@ -392,7 +386,6 @@ pub fn mount_preview(
         // The SitRep recovery flag and the visible retry notice, plus the
         // in-flight gate the deployed dialog uses while a record operation
         // runs.
-        let create_recover_sitrep = RwSignal::new(None::<String>);
         let create_worktree_notice = RwSignal::new(String::new());
         let worktree_busy = RwSignal::new(false);
 
@@ -634,7 +627,6 @@ pub fn mount_preview(
                                         create_cwd.get_untracked(),
                                         create_base_ref.get_untracked(),
                                         create_slug.get_untracked(),
-                                        create_recover_sitrep.get_untracked(),
                                     )
                                 }),
                             ), selection, status);
@@ -645,10 +637,7 @@ pub fn mount_preview(
                             on:change=move |event| {
                                 let checked = event_target_checked(&event);
                                 create_isolate.set(checked);
-                                // The deployed dialog resets the recovery flag
-                                // on every isolation change and re-lists the
-                                // records from scratch.
-                                create_recover_sitrep.set(None);
+                                // Re-list records after an isolation change.
                                 create_worktree_notice.set(String::new());
                                 worktree_records.set(Vec::new());
                                 if checked && let Some(api) = worktree.get_untracked() {
@@ -705,8 +694,15 @@ pub fn mount_preview(
                                 let provider = field("provider");
                                 let transport = field("transport");
                                 let preset_name = field("presetName");
-                                let sitrep_source = record["sitrepSource"].is_object();
-                                let recovery_digest = worktree_ui::sitrep_recovery_digest(&record).map(str::to_owned);
+                                let sitrep_source = !record["sitrepSource"].is_null() || !record["sitrepApplied"].is_null();
+                                let association = sitrep_source.then(|| {
+                                    let source = &record["sitrepSource"];
+                                    format!("Retained SitRep · source {} / {} · {} → {} ({})",
+                                        source["hostId"].as_str().unwrap_or("unverified host"),
+                                        source["name"].as_str().unwrap_or("unverified session"),
+                                        source["repository"].as_str().unwrap_or("unverified repository"),
+                                        repository, transport)
+                                });
                                 let has_instructions = record
                                     .get("hasInstructions")
                                     .and_then(serde_json::Value::as_bool)
@@ -716,7 +712,7 @@ pub fn mount_preview(
                                 let owned = status_field("owned")
                                     .and_then(serde_json::Value::as_bool)
                                     .unwrap_or(false);
-                                let retry = worktree_ui::retry_action(&state, sitrep_source, owned && (!sitrep_source || recovery_digest.is_some()));
+                                let retry = worktree_ui::retry_action(&state, sitrep_source);
                                 let archive = worktree_ui::archive_enabled(
                                     owned,
                                     status_field("exists")
@@ -733,6 +729,7 @@ pub fn mount_preview(
                                         <span>
                                             <code>{branch}</code>
                                             <small>{state}{" · "}{path}</small>
+                                            {association.map(|text| view! { <small>{text}</small> })}
                                         </span>
                                         {retry.map(|(label, disabled)| view! {
                                             <button type="button"
@@ -768,7 +765,7 @@ pub fn mount_preview(
                                                                 transport.clone()
                                                             },
                                                         );
-                                                        create_recover_sitrep.set(recovery_digest.clone());
+                                                        create_recover_sitrep.set(sitrep_source);
                                                         create_cwd.set(repository.clone());
                                                         create_base_ref.set(
                                                             if base_ref.is_empty() {
@@ -807,10 +804,7 @@ pub fn mount_preview(
                                                         );
                                                         create_instructions.set(String::new());
                                                         create_worktree_notice.set(
-                                                            worktree_ui::retry_notice(
-                                                                sitrep_source,
-                                                                has_instructions,
-                                                            )
+                                                            worktree_ui::retry_notice(has_instructions)
                                                             .to_owned(),
                                                         );
                                                     }
@@ -871,7 +865,6 @@ pub fn mount_preview(
                                         create_cwd.get_untracked(),
                                         create_base_ref.get_untracked(),
                                         create_slug.get_untracked(),
-                                        create_recover_sitrep.get_untracked(),
                                     )
                                 }),
                             ), selection, status);

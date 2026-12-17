@@ -397,7 +397,7 @@ fn concurrent_prepare_is_serialized_by_the_lock() {
 }
 
 #[test]
-fn sitrep_patch_applies_once_and_recovers_without_reapplying() {
+fn sitrep_patch_applies_once_and_retained_transfer_refuses_retry() {
     let fixture = Fixture::new();
     std::fs::write(fixture.repo.join("README.md"), "fixture\nhandoff\n").unwrap();
     let patch = git_bytes(
@@ -427,7 +427,7 @@ fn sitrep_patch_applies_once_and_recovers_without_reapplying() {
     invalid["sitrep"]["digest"] = json!("not-a-digest");
     assert!(fixture.service.prepare(&invalid).is_err());
     assert!(fixture.service.list().unwrap().is_empty());
-    // The patch applies exactly once; a retry sees the recorded digest.
+    // The patch applies exactly once.
     let prepared = fixture.service.prepare(&payload_with_sitrep(11)).unwrap();
     let record = &prepared["worktree"];
     assert_eq!(record["state"], json!("ready"));
@@ -437,52 +437,26 @@ fn sitrep_patch_applies_once_and_recovers_without_reapplying() {
         std::fs::read_to_string(worktree.join("README.md")).unwrap(),
         "fixture\nhandoff\n"
     );
-    let retry = fixture.service.prepare(&payload_with_sitrep(11)).unwrap();
-    assert_eq!(retry["launched"], json!(false));
+    let reopened = Service::open(fixture.root.path().join("owned"));
+    let saved = reopened.list().unwrap();
+    let plain = fixture.payload(11);
+    let mut recovery = plain.clone();
+    recovery["recoverSitrep"] = json!(true);
+    recovery["expectedSitrepRequestDigest"] = record["requestDigest"].clone();
+    recovery["transport"] = json!("chat");
+    let mut altered = payload_with_sitrep(11);
+    altered["sitrep"]["source"]["hostId"] = json!("another-host");
+    for retry in [plain, recovery, payload_with_sitrep(11), altered] {
+        assert!(
+            reopened
+                .prepare(&retry)
+                .unwrap_err()
+                .contains("Retained SitRep recovery is unavailable")
+        );
+    }
+    assert_eq!(reopened.list().unwrap(), saved);
     assert_eq!(
         std::fs::read_to_string(worktree.join("README.md")).unwrap(),
-        "fixture\nhandoff\n"
-    );
-    // A ready transfer recovers after a restart: a changed worktree blocks
-    // recovery, the reviewed content passes it without reapplying.
-    let prepared_12 = fixture.service.prepare(&payload_with_sitrep(12)).unwrap();
-    let worktree_12 = Path::new(prepared_12["worktree"]["path"].as_str().unwrap());
-    let mut recovery = fixture.payload(12);
-    recovery["instructions"] = json!("Re-entered objective");
-    recovery["recoverSitrep"] = json!(true);
-    let restarted = Service::open(fixture.root.path().join("owned"));
-    let listed = restarted
-        .list()
-        .unwrap()
-        .into_iter()
-        .find(|record| record["operationId"] == recovery["operationId"])
-        .unwrap();
-    assert!(listed["sitrepSource"].is_object());
-    assert!(
-        restarted
-            .prepare(&recovery)
-            .unwrap_err()
-            .contains("recovery record changed")
-    );
-    recovery["expectedSitrepRequestDigest"] = json!("0".repeat(64));
-    assert!(
-        restarted
-            .prepare(&recovery)
-            .unwrap_err()
-            .contains("recovery record changed")
-    );
-    recovery["expectedSitrepRequestDigest"] = listed["requestDigest"].clone();
-    std::fs::write(worktree_12.join("README.md"), "unexpected change\n").unwrap();
-    let error = restarted.prepare(&recovery).unwrap_err();
-    assert!(error.contains("changed after transfer"), "{error}");
-    std::fs::write(worktree_12.join("README.md"), "fixture\nhandoff\n").unwrap();
-    let recovered = restarted.prepare(&recovery).unwrap();
-    assert_eq!(
-        recovered["worktree"]["sitrepSource"]["operationId"],
-        json!("source")
-    );
-    assert_eq!(
-        std::fs::read_to_string(worktree_12.join("README.md")).unwrap(),
         "fixture\nhandoff\n"
     );
 }
