@@ -84,6 +84,7 @@ const MAX_TABS_PER_FRAME: usize = 100;
 /// Desktop sync settings: the enabled flag, the private bind address, the port,
 /// and the device name. Validated exactly like the deployed `config()`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PeerSyncConfig {
     pub enabled: bool,
     pub bind_address: String,
@@ -243,7 +244,7 @@ fn is_hex(value: &str, len: usize) -> bool {
 }
 
 fn hex_decode(value: &str) -> Option<Vec<u8>> {
-    if value.len() % 2 != 0 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !value.len().is_multiple_of(2) || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     (0..value.len())
@@ -614,14 +615,23 @@ impl PeerSync {
                 })
             })
             .collect();
+        // Compute the listener fields here from the already-held state lock;
+        // calling address() would re-lock state and deadlock this mutex.
+        let bound_port = *inner.bound_port.lock().expect("Bound port lock");
+        let running = inner.server.lock().expect("Server lock").is_some();
+        let address = if state.config.enabled && bound_port > 0 {
+            format!("ws://{}:{bound_port}{SYNC_PATH}", state.config.bind_address)
+        } else {
+            String::new()
+        };
         json!({
             "enabled": state.config.enabled,
             "bindAddress": state.config.bind_address,
-            "port": *inner.bound_port.lock().expect("Bound port lock"),
+            "port": bound_port,
             "deviceName": state.config.device_name,
             "id": state.id,
-            "running": inner.server.lock().expect("Server lock").is_some(),
-            "address": inner.address(),
+            "running": running,
+            "address": address,
             "error": "",
             "peers": peers,
         })
@@ -742,10 +752,10 @@ impl PeerSync {
             views.clear();
         }
         let _ = inner.stopped.send(());
-        if let Ok(mut server) = inner.server.lock() {
-            if let Some(handle) = server.take() {
-                handle.abort();
-            }
+        if let Ok(mut server) = inner.server.lock()
+            && let Some(handle) = server.take()
+        {
+            handle.abort();
         }
     }
 
@@ -798,10 +808,10 @@ impl PeerSync {
             state.peers.remove(id);
         }
         self.inner.persist()?;
-        if let Ok(mut outbound) = inner.outbound.lock() {
-            if let Some(handle) = outbound.remove(id) {
-                let _ = handle.cancel.send(true);
-            }
+        if let Ok(mut outbound) = inner.outbound.lock()
+            && let Some(handle) = outbound.remove(id)
+        {
+            let _ = handle.cancel.send(true);
         }
         if let Ok(mut views) = inner.views.lock() {
             views.remove(id);
@@ -981,14 +991,13 @@ impl Inner {
                 if current_value == old_value {
                     continue;
                 }
-                if current_value.is_none() {
-                    // A removal of a monotonic deleted/ack row is ignored; those
-                    // sets only grow.
-                    if let Some(kind) = key_kind(&key) {
-                        if kind == "deleted" || kind == "ack" {
-                            continue;
-                        }
-                    }
+                // A removal of a monotonic deleted/ack row is ignored; those
+                // sets only grow.
+                if current_value.is_none()
+                    && let Some(kind) = key_kind(&key)
+                    && (kind == "deleted" || kind == "ack")
+                {
+                    continue;
                 }
                 let clock = now_ms().max(state.clock + 1);
                 let peer_id = state.id.clone();
@@ -1300,7 +1309,7 @@ impl Inner {
             // Validate the materialized configuration before accepting it.
             let document = self.store.document().map_err(|error| error.to_string())?;
             peer_state::project(&document, &merged)?;
-            {
+            let changed = {
                 let mut state = self
                     .state
                     .lock()
@@ -1309,11 +1318,19 @@ impl Inner {
                     let latest = merged.values().map(|row| row.clock).max();
                     state.clock = state.clock.max(latest.unwrap_or(state.clock));
                     state.records = merged;
+                    true
+                } else {
+                    false
                 }
+            };
+            // Only echo and re-project when the merge actually moved records;
+            // re-broadcasting an unchanged snapshot is what makes two peers
+            // ping-pong forever.
+            if changed {
+                self.persist()?;
+                self.broadcast();
+                self.apply().await?;
             }
-            self.persist()?;
-            self.broadcast();
-            self.apply().await?;
         }
         if let Ok(mut views) = self.views.lock() {
             views.insert(
@@ -1470,13 +1487,12 @@ async fn run_connection(
             let _ = old.cancel.send(true);
         }
     }
-    if let Some(value) = initial {
-        if let Ok(frame) = channel.seal(&value) {
-            if wire.send_text(&frame).await.is_err() {
-                cleanup(&inner, &peer_id, &tx);
-                return;
-            }
-        }
+    if let Some(value) = initial
+        && let Ok(frame) = channel.seal(&value)
+        && wire.send_text(&frame).await.is_err()
+    {
+        cleanup(&inner, &peer_id, &tx);
+        return;
     }
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1505,10 +1521,10 @@ async fn run_connection(
             },
             outbound = rx.recv() => match outbound {
                 Some(value) => {
-                    if let Ok(frame) = channel.seal(&value) {
-                        if wire.send_text(&frame).await.is_err() {
-                            break;
-                        }
+                    if let Ok(frame) = channel.seal(&value)
+                        && wire.send_text(&frame).await.is_err()
+                    {
+                        break;
                     }
                 }
                 None => break,
@@ -1524,12 +1540,11 @@ async fn run_connection(
 }
 
 fn cleanup(inner: &Inner, peer_id: &str, tx: &mpsc::UnboundedSender<Value>) {
-    if let Ok(mut outbound) = inner.outbound.lock() {
-        if let Some(handle) = outbound.get(peer_id) {
-            if handle.tx.same_channel(tx) {
-                outbound.remove(peer_id);
-            }
-        }
+    if let Ok(mut outbound) = inner.outbound.lock()
+        && let Some(handle) = outbound.get(peer_id)
+        && handle.tx.same_channel(tx)
+    {
+        outbound.remove(peer_id);
     }
 }
 

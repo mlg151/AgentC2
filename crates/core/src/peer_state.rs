@@ -304,10 +304,12 @@ pub fn merge_records(
         };
         if take {
             next.insert(key.clone(), row.clone());
-        } else if let Some(old) = old {
-            if row.clock == old.clock && row.peer == old.peer && row != old {
-                return Err("Conflicting peer revision".to_owned());
-            }
+        } else if let Some(old) = old
+            && row.clock == old.clock
+            && row.peer == old.peer
+            && row != old
+        {
+            return Err("Conflicting peer revision".to_owned());
         }
     }
     validate_records(&next)?;
@@ -346,12 +348,13 @@ fn local_entries(local: &HashSet<String>, object: &Value) -> Vec<(String, Value)
 /// The deployed callsign rule `^(0[1-9]|[1-9][0-9])$`: two digits, `01`-`09`
 /// or `10`-`99`.
 fn is_callsign(value: &str) -> bool {
-    let Some(bytes) = value.as_bytes().try_into().ok() else {
+    let Ok([first, second]) = <[u8; 2]>::try_from(value.as_bytes()) else {
         return false;
     };
-    let [first, second] = bytes;
-    (first == b'0' && (b'1'..=b'9').contains(&second))
-        || ((b'1'..=b'9').contains(&first) && (b'0'..=b'9').contains(&second))
+    matches!(
+        (first, second),
+        (b'0', b'1'..=b'9') | (b'1'..=b'9', b'0'..=b'9')
+    )
 }
 
 /// `project` — materialize the combined configuration from the records. Invalid
