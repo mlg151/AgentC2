@@ -10,8 +10,8 @@
 // of killing the driver, so the Rust side fails with a diagnosis.
 const readline = require('node:readline');
 const { EventEmitter } = require('node:events');
-const { PeerSync } = require('../electron/peer-sync.cjs');
-const { Store } = require('../electron/config.cjs');
+const { PeerSync } = require('../../electron/peer-sync.cjs');
+const { Store } = require('../../electron/config.cjs');
 
 const directory = process.argv[2];
 if (!directory) {

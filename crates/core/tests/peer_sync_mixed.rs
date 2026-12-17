@@ -20,7 +20,7 @@ use tokio::{
 
 const DRIVER: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../tests/peer-sync-mixed-driver.cjs"
+    "/../../tests/helpers/peer-sync-mixed-driver.cjs"
 );
 
 /// The Node process running the deployed Electron peer sync.
