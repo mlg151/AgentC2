@@ -10,7 +10,9 @@
 //! needs the Linux host service; every other platform refuses before
 //! touching a record.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(target_os = "linux")]
+use serde_json::json;
 
 #[cfg(not(target_os = "linux"))]
 const UNSUPPORTED: &str = "Isolated worktree launches are only available on Linux";

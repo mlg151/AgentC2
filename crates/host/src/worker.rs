@@ -19,95 +19,27 @@ use tokio::{
     time::timeout,
 };
 
-use crate::chat_protocol::{
-    PROVIDERS, VERSION, WIRE_BYTES, capabilities_response, validate_command,
-};
+pub use crate::chat_protocol::Read;
+use crate::chat_protocol::{VERSION, WIRE_BYTES, capabilities_response, validate_command};
 
 const RESPONSE_LIMIT: u64 = 4_000_000;
 
-pub enum Read<'a> {
-    Health,
-    /// Ask the worker for the full provider capability set. `prepare_provider`
-    /// asks the worker to prepare that provider's SDK first (the deployed
-    /// `prepareProvider`), which the worker treats as live work: it reports
-    /// `canRetire: false` while preparing, so a handoff defers, and the reply
-    /// is given the long preparation deadline instead of the short read one.
-    Capabilities {
-        prepare_provider: Option<&'a str>,
-    },
-    List,
-    History {
-        session_id: &'a str,
-        after: i64,
-        limit: u16,
-    },
-    Receipt {
-        command_id: &'a str,
-    },
-    /// Removes transcript content from a stopped session's worker. The worker
-    /// owns the guards (state, pending commands); this never deletes receipts.
-    Prune {
-        session_id: &'a str,
-    },
-    /// Asks the running worker to stop after its current work settles. The
-    /// worker refuses while it owns live sessions, accepted or dispatching
-    /// commands, or in-memory SDK preparation; callers must reconcile that
-    /// refusal against the worker's live state, never a stale snapshot.
-    Retire,
-}
-
 pub async fn request(root: &Path, read: Read<'_>) -> io::Result<Value> {
-    if let Read::Prune { session_id } = read
-        && !crate::chat_protocol::session_id(session_id)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Invalid chat session ID",
-        ));
-    }
-    // Prune is the one mutating action here; it must never be retried, because
-    // an uncertain reply leaves the worker's transcript state unknown.
     let health = matches!(read, Read::Health);
     let is_capabilities = matches!(read, Read::Capabilities { .. });
-    let prepare_provider = match &read {
-        Read::Capabilities { prepare_provider } => *prepare_provider,
-        _ => None,
-    };
-    let message = match read {
-        Read::Health => json!({"protocolVersion": VERSION, "action": "health"}),
-        Read::Capabilities { prepare_provider } => {
-            let mut message = json!({"protocolVersion": VERSION, "action": "capabilities"});
-            if let Some(provider) = prepare_provider {
-                if !PROVIDERS.contains(&provider) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Invalid provider runtime",
-                    ));
-                }
-                message["prepareProvider"] = json!(provider);
-            }
-            message
+    let prepares_sdk = matches!(
+        read,
+        Read::Capabilities {
+            prepare_provider: Some(_)
         }
-        Read::List => json!({"protocolVersion": VERSION, "action": "list"}),
-        Read::History {
-            session_id,
-            after,
-            limit,
-        } => {
-            json!({"protocolVersion": VERSION, "action": "history", "sessionId": session_id, "after": after, "limit": limit})
-        }
-        Read::Receipt { command_id } => {
-            json!({"protocolVersion": VERSION, "action": "receipt", "commandId": command_id})
-        }
-        Read::Prune { session_id } => {
-            json!({"protocolVersion": VERSION, "action": "prune", "sessionId": session_id})
-        }
-        Read::Retire => json!({"protocolVersion": VERSION, "action": "retire"}),
-    };
+    );
+    let message = read
+        .message()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     // SDK preparation is live work on the worker, so the reply gets the
     // deployed preparation deadline (service.cjs's 330s) instead of the short
     // read timeout; every other action keeps the short read timeout.
-    let deadline = if prepare_provider.is_some() {
+    let deadline = if prepares_sdk {
         Duration::from_secs(330)
     } else {
         Duration::from_secs(15)
