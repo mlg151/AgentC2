@@ -350,10 +350,15 @@ use std::{
 };
 
 use agentc2_core::companion_gateway::ChatBackend;
+// The persistent local worker (`agentc2_host::worker`) is Linux-only. Windows
+// and macOS still compile this module for the SSH path, so hide the import and
+// the methods that build `Read` values from them.
+#[cfg(target_os = "linux")]
 use agentc2_host::worker::Read;
 
 /// The deployed worker directory: `$HOME/.cache/agentc2/chat-v1`, exactly
 /// where the deployed helper keeps it (`chat_remote.py`).
+#[cfg(target_os = "linux")]
 fn local_worker_root() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| {
         Path::new(&home)
@@ -366,6 +371,7 @@ fn local_worker_root() -> Option<PathBuf> {
 /// A worker connection is gone when its socket is missing or refuses; the
 /// deployed helper reads those as "not running" and the next exchange
 /// re-establishes it. Everything else is a real failure and stays one.
+#[cfg(target_os = "linux")]
 fn is_worker_gone(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -389,7 +395,21 @@ pub(super) struct WorkerChatBackend {
     bootstrapped: AtomicBool,
 }
 
+/// The persistent local worker needs Linux. Other platforms still build this
+/// module for the SSH path, so the local arms report this instead of the
+/// Linux-only `agentc2_host::worker` surface.
+#[cfg(not(target_os = "linux"))]
+fn local_unavailable() -> io::Error {
+    io::Error::other("The local persistent chat worker requires Linux")
+}
+
 impl WorkerChatBackend {
+    /// Non-Linux: there is no persistent local worker to establish.
+    #[cfg(not(target_os = "linux"))]
+    async fn established_local(&self) -> io::Result<PathBuf> {
+        Err(local_unavailable())
+    }
+
     pub(super) fn new(host: ChatHost) -> Arc<Self> {
         Arc::new(Self {
             host,
@@ -402,14 +422,10 @@ impl WorkerChatBackend {
     /// (reuse, upgrade, or bootstrap) the first time and re-ensured after the
     /// worker goes away. The lifecycle blocks on locks and a launcher
     /// subprocess, so it runs off the async executor.
+    #[cfg(target_os = "linux")]
     async fn established_local(&self) -> io::Result<PathBuf> {
         if let Some(root) = self.root.lock().await.clone() {
             return Ok(root);
-        }
-        if !cfg!(target_os = "linux") {
-            return Err(io::Error::other(
-                "The local persistent chat worker requires Linux",
-            ));
         }
         let root = local_worker_root()
             .ok_or_else(|| io::Error::other("Cannot locate the local worker directory"))?;
@@ -428,6 +444,7 @@ impl WorkerChatBackend {
     /// One local read against the established worker, re-ensuring if the
     /// worker went away. Nothing is ever resubmitted here: a failed command
     /// surfaces as uncertain, and its receipt resolves by identity.
+    #[cfg(target_os = "linux")]
     async fn local_call(&self, read: Read<'_>) -> io::Result<Value> {
         let root = self.established_local().await?;
         match agentc2_host::worker::request(&root, read).await {
@@ -440,6 +457,7 @@ impl WorkerChatBackend {
     }
 
     /// One local command under the deployed helper's shared bootstrap lock.
+    #[cfg(target_os = "linux")]
     async fn local_submit(&self, command: &Value) -> io::Result<Value> {
         let root = self.established_local().await?;
         match agentc2_host::worker::submit(&root, command).await {
@@ -467,12 +485,15 @@ impl ChatBackend for WorkerChatBackend {
     fn capabilities(&self) -> Pin<Box<dyn Future<Output = io::Result<Value>> + Send + '_>> {
         Box::pin(async move {
             match &self.host {
+                #[cfg(target_os = "linux")]
                 ChatHost::Local => {
                     self.local_call(Read::Capabilities {
                         prepare_provider: None,
                     })
                     .await
                 }
+                #[cfg(not(target_os = "linux"))]
+                ChatHost::Local => Err(local_unavailable()),
                 ChatHost::Ssh { .. } => {
                     self.exchange(json!({"protocolVersion": 1, "action": "capabilities"}))
                         .await
@@ -484,7 +505,10 @@ impl ChatBackend for WorkerChatBackend {
     fn list(&self) -> Pin<Box<dyn Future<Output = io::Result<Value>> + Send + '_>> {
         Box::pin(async move {
             match &self.host {
+                #[cfg(target_os = "linux")]
                 ChatHost::Local => self.local_call(Read::List).await,
+                #[cfg(not(target_os = "linux"))]
+                ChatHost::Local => Err(local_unavailable()),
                 ChatHost::Ssh { .. } => {
                     self.exchange(json!({"protocolVersion": 1, "action": "list"}))
                         .await
@@ -502,6 +526,7 @@ impl ChatBackend for WorkerChatBackend {
         let session_id = session_id.to_owned();
         Box::pin(async move {
             match &self.host {
+                #[cfg(target_os = "linux")]
                 ChatHost::Local => {
                     self.local_call(Read::History {
                         session_id: &session_id,
@@ -510,6 +535,8 @@ impl ChatBackend for WorkerChatBackend {
                     })
                     .await
                 }
+                #[cfg(not(target_os = "linux"))]
+                ChatHost::Local => Err(local_unavailable()),
                 ChatHost::Ssh { .. } => {
                     self.exchange(json!({
                         "protocolVersion": 1,
@@ -531,7 +558,10 @@ impl ChatBackend for WorkerChatBackend {
         let command = command.clone();
         Box::pin(async move {
             match &self.host {
+                #[cfg(target_os = "linux")]
                 ChatHost::Local => self.local_submit(&command).await,
+                #[cfg(not(target_os = "linux"))]
+                ChatHost::Local => Err(local_unavailable()),
                 ChatHost::Ssh { .. } => {
                     self.exchange(
                         json!({"protocolVersion": 1, "action": "command", "command": command}),
@@ -549,12 +579,15 @@ impl ChatBackend for WorkerChatBackend {
         let command_id = command_id.to_owned();
         Box::pin(async move {
             match &self.host {
+                #[cfg(target_os = "linux")]
                 ChatHost::Local => {
                     self.local_call(Read::Receipt {
                         command_id: &command_id,
                     })
                     .await
                 }
+                #[cfg(not(target_os = "linux"))]
+                ChatHost::Local => Err(local_unavailable()),
                 ChatHost::Ssh { .. } => {
                     self.exchange(
                         json!({"protocolVersion": 1, "action": "receipt", "commandId": command_id}),
@@ -572,12 +605,15 @@ impl ChatBackend for WorkerChatBackend {
         let session_id = session_id.to_owned();
         Box::pin(async move {
             match &self.host {
+                #[cfg(target_os = "linux")]
                 ChatHost::Local => {
                     self.local_call(Read::Prune {
                         session_id: &session_id,
                     })
                     .await
                 }
+                #[cfg(not(target_os = "linux"))]
+                ChatHost::Local => Err(local_unavailable()),
                 ChatHost::Ssh { .. } => {
                     self.exchange(
                         json!({"protocolVersion": 1, "action": "prune", "sessionId": session_id}),
