@@ -42,6 +42,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
+    cleanup::CleanupService,
     companion_access::{AccessError, AccessState, Invitation},
     companion_wire::{MAX_MESSAGE_BYTES, Message, Request, SOCKET_PATH},
     terminal::MAX_HISTORY_CHARS,
@@ -96,6 +97,19 @@ struct Gateway {
     assets: CompanionAssets,
     /// Attention ids the phone acknowledged for the life of this listener.
     acknowledged: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The desktop's cleanup service, shared so the phone can preview and
+    /// confirm saved-history cleanup through the same state machine the
+    /// desktop drives. `None` keeps the read-only refusal of `cleanup:*`.
+    cleanup: Option<Arc<CleanupService>>,
+}
+
+/// The cleanup service plus its event fan-out. The desktop builds one service
+/// per workspace and shares the broadcast sender with the gateway, so cleanup
+/// outcomes — including scheduled retention runs — reach every connected phone
+/// the way the deployed `state:updated` and `sessions:deleted` events do.
+pub struct CleanupGateway {
+    pub service: Arc<CleanupService>,
+    pub events: broadcast::Sender<(String, Value)>,
 }
 
 /// The phone-safe bootstrap with live workspace metadata: when the gateway
@@ -161,6 +175,7 @@ pub async fn serve(
     assets: CompanionAssets,
     revocation_log: Option<RevocationLog>,
     invitation: Option<Invitation>,
+    cleanup: Option<CleanupGateway>,
 ) -> io::Result<()> {
     if listener.local_addr()?.ip() != Ipv4Addr::LOCALHOST {
         return Err(io::Error::new(
@@ -189,7 +204,17 @@ pub async fn serve(
     }
     // Dropping the serve future also wakes established WebSocket connections.
     let (_lifetime, stopped) = watch::channel(());
-    let (events_tx, _events_keepalive) = broadcast::channel::<(String, Value)>(64);
+    // With a cleanup service, its shared fan-out also carries the pin and
+    // state events, so every device sees one stream; otherwise this listener
+    // keeps its own.
+    let events_tx = cleanup
+        .as_ref()
+        .map(|cleanup| cleanup.events.clone())
+        .unwrap_or_else(|| {
+            let (events_tx, _events_keepalive) = broadcast::channel::<(String, Value)>(64);
+            events_tx
+        });
+    let cleanup_service = cleanup.map(|cleanup| cleanup.service);
     let revoked = access
         .device_ids()
         .map(|id| {
@@ -220,6 +245,7 @@ pub async fn serve(
             terminal,
             chats: chat,
             assets,
+            cleanup: cleanup_service,
         }));
     axum::serve(listener, router).await
 }
@@ -396,6 +422,7 @@ async fn upgrade(
                 gateway.events.clone(),
                 client_name,
                 chats,
+                gateway.cleanup.as_ref(),
             )
             .await;
         })
@@ -417,6 +444,7 @@ async fn connection(
     events_tx: broadcast::Sender<(String, Value)>,
     client_name: String,
     chats: Option<Arc<Chats>>,
+    cleanup: Option<&Arc<CleanupService>>,
 ) {
     let client_id = format!("web:{}", Uuid::new_v4());
     let (chat_tx, chat_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -438,6 +466,7 @@ async fn connection(
         client_id.clone(),
         chat_rx,
         chats.as_ref(),
+        cleanup,
     )
     .await;
     if let Some(chats) = &chats {
@@ -459,6 +488,7 @@ async fn connection_session(
     client_id: String,
     mut chat_rx: tokio::sync::mpsc::UnboundedReceiver<Push>,
     chats: Option<&Arc<Chats>>,
+    cleanup: Option<&Arc<CleanupService>>,
 ) {
     let mut events = events_tx.subscribe();
     if stopped.has_changed().is_err() {
@@ -725,6 +755,9 @@ async fn connection_session(
                 )
                 .await
             }
+            Ok(request) if CLEANUP_METHODS.contains(&request.method.as_str()) => {
+                handle_cleanup_request(&mut socket, &request, cleanup).await
+            }
             Ok(request) if CHAT_METHODS.contains(&request.method.as_str()) => {
                 // The same fences the terminal RPCs run behind: a revoked,
                 // stopped, or expired device must not receive a late chat
@@ -858,6 +891,12 @@ const CHAT_METHODS: [&str; 9] = [
     "chat:receipt",
     "chat:prune",
     "chat:close",
+];
+
+const CLEANUP_METHODS: [&str; 3] = [
+    "cleanup:preview",
+    "cleanup:execute",
+    "cleanup:state",
 ];
 
 fn acknowledged_ids(
@@ -1063,6 +1102,83 @@ async fn handle_chat_request(
             .await
         }
         Err(error) => send_json_error(socket, Some(&request.id), &error.to_string()).await,
+    }
+}
+
+async fn handle_cleanup_request(
+    socket: &mut WebSocket,
+    request: &Request,
+    cleanup: Option<&Arc<CleanupService>>,
+) -> bool {
+    let Some(cleanup) = cleanup else {
+        return send_json_error(
+            socket,
+            Some(&request.id),
+            "Cleanup needs the desktop's cleanup service; start the companion from the desktop workspace.",
+        )
+        .await;
+    };
+    match request.method.as_str() {
+        "cleanup:preview" => {
+            let Some(input) = request.args.first() else {
+                return send_json_error(socket, Some(&request.id), "Invalid cleanup preview").await;
+            };
+            match cleanup.preview(input).await {
+                Ok(value) => {
+                    send_json(
+                        socket,
+                        Message::Reply {
+                            id: &request.id,
+                            result: Some(value),
+                        },
+                    )
+                    .await
+                }
+                Err(error) => send_json_error(socket, Some(&request.id), &error).await,
+            }
+        }
+        "cleanup:execute" => {
+            let Some(token) = request.args.first().and_then(Value::as_str) else {
+                return send_json_error(socket, Some(&request.id), "Invalid cleanup batch").await;
+            };
+            let Some(keys) = request.args.get(1).and_then(Value::as_array) else {
+                return send_json_error(socket, Some(&request.id), "Invalid cleanup batch").await;
+            };
+            let mut batch = Vec::with_capacity(keys.len());
+            for key in keys {
+                let Some(key) = key.as_str() else {
+                    return send_json_error(socket, Some(&request.id), "Invalid cleanup batch").await;
+                };
+                batch.push(key.to_owned());
+            }
+            match cleanup.execute(token, &batch, false).await {
+                Ok(value) => {
+                    send_json(
+                        socket,
+                        Message::Reply {
+                            id: &request.id,
+                            result: Some(value),
+                        },
+                    )
+                    .await
+                }
+                Err(error) => send_json_error(socket, Some(&request.id), &error).await,
+            }
+        }
+        // "cleanup:state"
+        _ => match cleanup.state() {
+            Ok(value) => {
+                send_json(
+                    socket,
+                    Message::Reply {
+                        id: &request.id,
+                        result: Some(value),
+                    },
+                )
+                .await
+            }
+            Err(error) => send_json_error(socket, Some(&request.id), &error.to_string()).await,
+        },
     }
 }
 

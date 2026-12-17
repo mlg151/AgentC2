@@ -70,6 +70,7 @@ impl Fixture {
             assets,
             None,
             None,
+            None,
         ));
         Self { addr, cookie, task }
     }
@@ -422,7 +423,8 @@ async fn claims_one_invitation_and_pairs_only_one_temporary_device() {
         CompanionAssets::default(),
         None,
         Some(invitation),
-    ));
+            None,
+        ));
     let server = Fixture { addr, cookie, task };
     let path = "/api/v1/pair";
     assert!(
@@ -546,6 +548,7 @@ async fn refuses_a_twenty_first_paired_device_like_the_deployed_gateway() {
             CompanionAssets::default(),
             None,
             Some(invite),
+            None,
         )),
     };
     let response = pair(&fixture, ORIGIN, "/api/v1/pair", &token).await;
@@ -582,6 +585,7 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             CompanionAssets::default(),
             Some(log),
             invite,
+            None,
         ));
         Fixture { addr, cookie, task }
     };
@@ -672,7 +676,8 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             None,
             CompanionAssets::default(),
             Some(RevocationLog::open(directory.path()).unwrap()),
-            None
+            None,
+            None,
         )
         .await
         .unwrap_err()
@@ -693,7 +698,8 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             None,
             CompanionAssets::default(),
             Some(RevocationLog::open(directory.path()).unwrap()),
-            None
+            None,
+            None,
         )
         .await
         .unwrap_err()
@@ -756,6 +762,7 @@ async fn persisted_logout_survives_restart_with_the_original_pairing_snapshot() 
             None,
             CompanionAssets::default(),
             Some(log),
+            None,
             None,
         ));
         Fixture { addr, cookie, task }
@@ -923,7 +930,8 @@ async fn bounds_the_authenticated_connection_count_and_disallows_wildcard_bind()
             None,
             CompanionAssets::default(),
             None,
-            None
+            None,
+            None,
         )
         .await
         .unwrap_err()
@@ -1006,7 +1014,8 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
         CompanionAssets::default(),
         None,
         None,
-    ));
+            None,
+        ));
 
     // The phone sees the seeded metadata live, not the empty startup copy.
     let mut request = format!("ws://{addr}/api/v1/socket")
@@ -1098,4 +1107,234 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
     let entry = store.document().unwrap()["workspace"]["metadata"][key].clone();
     assert_eq!(entry["pinned"], json!(true));
     assert_eq!(entry["project"], json!("desktop project"));
+}
+
+/// The cleanup service the phone shares with the desktop: fake inventory and
+/// runner closures over one real store, with the service's event sink feeding
+/// the same broadcast channel the gateway fans out to every socket.
+fn cleanup_fixture_store() -> (
+    tempfile::TempDir,
+    std::sync::Arc<agentc2_core::workspace_store::WorkspaceStore>,
+) {
+    use agentc2_core::workspace_store::WorkspaceStore;
+    let directory = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(
+        WorkspaceStore::open(&directory.path().join("workspace.json")).unwrap(),
+    );
+    (directory, store)
+}
+
+fn cleanup_fake_service(
+    store: std::sync::Arc<agentc2_core::workspace_store::WorkspaceStore>,
+    events: tokio::sync::broadcast::Sender<(String, Value)>,
+) -> std::sync::Arc<agentc2_core::cleanup::CleanupService> {
+    use agentc2_core::cleanup::{CleanupService, HostRoute, InventorySnapshot};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&deletes);
+    let runner = Arc::new(move |payload: Value, _host_id: &str| {
+        let counter = Arc::clone(&counter);
+        Box::pin(async move {
+            match payload["action"].as_str() {
+                Some("cleanup_preview") => {
+                    let items = payload["ids"]
+                        .as_array()
+                        .map(|ids| {
+                            ids.iter()
+                                .map(|id| {
+                                    json!({"id": id, "provider": "claude", "eligible": true,
+                                          "reason": "", "fingerprint": "fixture-hash",
+                                          "updatedAt": "2020-01-01T00:00:00Z", "bytes": 3,
+                                          "files": [], "providerPinned": false})
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    return Ok(json!({"items": items}));
+                }
+                Some("cleanup_delete") => {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let items = payload["items"]
+                        .as_array()
+                        .map(|items| {
+                            items
+                                .iter()
+                                .map(|item| {
+                                    json!({"id": item["id"], "status": "deleted", "detail": "Fixture", "bytes": 3})
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    return Ok(json!({"items": items}));
+                }
+                other => panic!("unexpected cleanup action: {other:?}"),
+            }
+        }) as agentc2_core::cleanup::RunRemoteFuture
+    });
+    let inventory = Arc::new(|| {
+        Box::pin(async move {
+            Ok(InventorySnapshot {
+                hosts: vec![("default".to_string(), true)],
+                sessions: vec![json!({
+                    "key": "default/claude:fixture-old", "id": "fixture-old",
+                    "title": "Old fixture", "hostId": "default", "provider": "claude",
+                    "kind": "conversation", "updatedAt": "2020-01-01T00:00:00Z",
+                })],
+            })
+        }) as agentc2_core::cleanup::InventoryFuture
+    });
+    let sink = Arc::new(move |event: &str, value: Value| {
+        let _ = events.send((event.to_string(), value));
+    });
+    Arc::new(
+        CleanupService::new(
+            store,
+            Arc::new(|host_id: &str| {
+                if host_id != "default" {
+                    return Err(std::io::Error::other("Unknown host"));
+                }
+                Ok(HostRoute { target: "fixture".into(), port: 22 })
+            }),
+            inventory,
+            runner,
+        )
+        .with_events(sink),
+    )
+}
+
+/// The phone's cleanup methods ride the shared service: preview returns the
+/// reviewed batch, execute commits the deletion (tombstone, outcome history,
+/// event fan-out to every connected socket), and state reads it back.
+#[tokio::test]
+async fn cleanup_methods_route_to_the_shared_service_and_fan_out_events() {
+    use agentc2_core::companion_gateway::CleanupGateway;
+
+    let (_directory, store) = cleanup_fixture_store();
+    let (events, _keepalive) = tokio::sync::broadcast::channel::<(String, Value)>(64);
+    let service = cleanup_fake_service(std::sync::Arc::clone(&store), events.clone());
+    let (access, cookie) = access_fixture();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(serve(
+        listener,
+        access,
+        bootstrap(),
+        Some(std::sync::Arc::clone(&store)),
+        None,
+        None,
+        CompanionAssets::default(),
+        None,
+        None,
+        Some(CleanupGateway {
+            service: std::sync::Arc::clone(&service),
+            events: events.clone(),
+        }),
+    ));
+
+    let mut request = format!("ws://{addr}/api/v1/socket")
+        .into_client_request()
+        .unwrap();
+    let headers = request.headers_mut();
+    headers.insert("host", HOST.parse().unwrap());
+    headers.insert("origin", ORIGIN.parse().unwrap());
+    headers.insert("cookie", cookie.parse().unwrap());
+    let (mut socket, _) = connect_async(request).await.unwrap();
+    assert_eq!(message(&mut socket).await["event"], "connected");
+
+    socket
+        .send(Message::Text(
+            json!({"id": "preview", "method": "cleanup:preview",
+                   "args": [{"hostId": "default", "provider": "claude", "days": 30}]})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let preview = message(&mut socket).await;
+    let token = preview["result"]["token"].as_str().unwrap().to_string();
+    assert_eq!(preview["result"]["items"][0]["eligible"], json!(true));
+    assert_eq!(preview["result"]["items"][0]["key"], json!("default/claude:fixture-old"));
+
+    socket
+        .send(Message::Text(
+            json!({"id": "execute", "method": "cleanup:execute",
+                   "args": [token, ["default/claude:fixture-old"]]})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    // The reply travels first; the service's events follow on the same
+    // socket through the gateway's fan-out. The deployed order: the
+    // in-progress record lands before the mutation (`state:updated`), then
+    // the confirmed deletion, then the final outcome record.
+    let executed = message(&mut socket).await;
+    assert_eq!(executed["result"][0]["status"], json!("deleted"));
+    assert_eq!(
+        store.document().unwrap()["deletedSessions"],
+        json!(["default/claude:fixture-old"]),
+        "the confirmed deletion is tombstoned in the shared store"
+    );
+    let pending = message(&mut socket).await;
+    assert_eq!(pending["event"], "state:updated");
+    let deleted = message(&mut socket).await;
+    assert_eq!(deleted["event"], "sessions:deleted");
+    assert_eq!(deleted["value"], json!(["default/claude:fixture-old"]));
+    let updated = message(&mut socket).await;
+    assert_eq!(updated["event"], "state:updated");
+
+    socket
+        .send(Message::Text(
+            json!({"id": "state", "method": "cleanup:state", "args": []})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let state = message(&mut socket).await;
+    assert_eq!(state["result"]["results"][0]["status"], json!("deleted"));
+    assert!(state["result"]["lastRuns"]
+        .as_object()
+        .unwrap()
+        .is_empty());
+    task.abort();
+}
+
+/// Without the desktop's cleanup service the methods refuse with the same
+/// specific message the other writable methods use.
+#[tokio::test]
+async fn cleanup_methods_refuse_without_the_desktop_service() {
+    let server = Fixture::start(CompanionAssets::default()).await;
+    let mut socket = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
+    assert_eq!(message(&mut socket).await["event"], "connected");
+    socket
+        .send(Message::Text(
+            json!({"id": "preview", "method": "cleanup:preview", "args": [{}]})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let refused = message(&mut socket).await;
+    assert_eq!(
+        refused["error"],
+        "Cleanup needs the desktop's cleanup service; start the companion from the desktop workspace."
+    );
+    socket
+        .send(Message::Text(
+            json!({"id": "state", "method": "cleanup:state", "args": []})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let refused = message(&mut socket).await;
+    assert_eq!(
+        refused["error"],
+        "Cleanup needs the desktop's cleanup service; start the companion from the desktop workspace."
+    );
 }

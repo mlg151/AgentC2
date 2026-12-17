@@ -410,6 +410,7 @@ impl Fixture {
             CompanionAssets::default(),
             None,
             None,
+            None,
         ));
         Self {
             addr,
