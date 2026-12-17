@@ -923,7 +923,9 @@ impl PeerSync {
             );
         }
         let url = endpoint(url)?;
-        Arc::clone(inner).dial(&url, Some(code), None).await?;
+        Arc::clone(inner)
+            .dial(&url, Some(code), None, DIAL_TIMEOUT)
+            .await?;
         Ok(self.status())
     }
 
@@ -1174,7 +1176,9 @@ impl Inner {
         for (id, url) in targets {
             let inner = Arc::clone(&self);
             tokio::spawn(async move {
-                let outcome = Arc::clone(&inner).dial(&url, None, Some(&id)).await;
+                let outcome = Arc::clone(&inner)
+                    .dial(&url, None, Some(&id), DIAL_TIMEOUT)
+                    .await;
                 inner.dialing.lock().expect("Dialing lock").remove(&id);
                 if let Err(error) = outcome {
                     inner.note_failure(&id, &error);
@@ -1551,6 +1555,7 @@ impl Inner {
         url: &str,
         code: Option<&str>,
         peer_id: Option<&str>,
+        deadline: Duration,
     ) -> Result<(), String> {
         // Bound the dialed socket's frames the same way the accepted socket
         // is bounded: the frame limit has to hold in both directions, or a
@@ -1558,9 +1563,17 @@ impl Inner {
         let mut config = WebSocketConfig::default();
         config.max_message_size = Some(MAX_PAYLOAD_BYTES);
         config.max_frame_size = Some(MAX_PAYLOAD_BYTES);
-        let (stream, _response) = connect_async_with_config(url, Some(config), false)
-            .await
-            .map_err(|_| DIAL_FAILED.to_owned())?;
+        // F6: bound the real WebSocket upgrade. A peer that accepts the TCP
+        // connection but never completes the handshake would otherwise wedge
+        // this task forever; the deadline drops the connect future, which
+        // tears down the half-open socket instead of just untracking it.
+        let (stream, _response) = tokio::time::timeout(
+            deadline,
+            connect_async_with_config(url, Some(config), false),
+        )
+        .await
+        .map_err(|_| DIAL_FAILED.to_owned())?
+        .map_err(|_| DIAL_FAILED.to_owned())?;
         let mut wire = Wire::Client(stream);
         let hello: Hello = recv_json(&mut wire, AUTH_TIMEOUT)
             .await
@@ -1619,8 +1632,11 @@ impl Inner {
             "id": request.id, "name": request.name, "nonce": request.nonce,
             "pair": request.pair, "proof": proof,
         });
-        wire.send_text(&outgoing.to_string())
+        // F6: bound the write too. A peer that stalls the socket after the
+        // upgrade would otherwise park this send with no deadline.
+        tokio::time::timeout(deadline, wire.send_text(&outgoing.to_string()))
             .await
+            .map_err(|_| DIAL_FAILED.to_owned())?
             .map_err(|_| DIAL_FAILED.to_owned())?;
         let server: ServerProof = recv_json(&mut wire, AUTH_TIMEOUT)
             .await
@@ -2356,6 +2372,59 @@ mod tests {
             &*inner.previous.lock().expect("previous lock"),
             &current,
             "the failed commit advanced `previous` past the document"
+        );
+    }
+
+    /// F6: the dial deadline has to cancel the real WebSocket upgrade, not
+    /// merely stop tracking it in the `dialing` map. A loopback peer that
+    /// accepts the TCP connection but never completes the handshake would
+    /// otherwise wedge the task past every deadline; the bound drops the
+    /// connect future, which tears the half-open socket down, and the single
+    /// dial call keeps ownership of the attempt end to end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dial_deadline_cancels_a_hung_upgrade() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind blackhole");
+        let url = format!("ws://{}/peer-sync", listener.local_addr().expect("addr"));
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            // Hold every accepted connection open; never complete the
+            // upgrade and never send a byte back.
+            let mut held = Vec::new();
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                held.push(socket);
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store =
+            Arc::new(WorkspaceStore::open(&dir.path().join("workspace.json")).expect("store"));
+        let sync = PeerSync::open(dir.path(), Arc::clone(&store)).expect("sync");
+        let inner = Arc::clone(&sync.inner);
+
+        let started = std::time::Instant::now();
+        let result = inner
+            .dial(&url, None, None, std::time::Duration::from_millis(300))
+            .await;
+        let elapsed = started.elapsed();
+        assert!(
+            result.is_err(),
+            "a hung upgrade must not succeed: {result:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "the dial must be cancelled at its deadline, not wedged: {elapsed:?}"
+        );
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "exactly one upgrade attempt reached the blackhole"
         );
     }
 }
