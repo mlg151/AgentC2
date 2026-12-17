@@ -1479,12 +1479,20 @@ async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
     drop(reservation);
     let update =
         json!({"enabled": true, "port": next_addr.port(), "url": ORIGIN, "transport": "https"});
-    let saved = rpc(
-        &mut second,
-        json!({"id": "rebind", "method": "remote:save", "args": [update]}),
-    )
-    .await;
-    assert_eq!(saved["result"]["port"], next_addr.port());
+    second
+        .send(Message::Text(
+            json!({"id": "rebind", "method": "remote:save", "args": [update]})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let frame = timeout(Duration::from_secs(3), second.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(frame, Message::Close(Some(frame)) if u16::from(frame.code) == 4000));
     until(&control, |status| {
         status["running"] == true && status["port"] == next_addr.port()
     })
@@ -1646,25 +1654,25 @@ async fn production_remote_methods_configure_pair_and_revoke() {
     control.set_running(true);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let (_workspace_dir, workspace) = cleanup_fixture_store();
+    let (events, _) = tokio::sync::broadcast::channel(16);
+    let cleanup = agentc2_core::companion_gateway::CleanupGateway {
+        service: cleanup_fake_service(workspace.clone(), events.clone()),
+        events,
+    };
     let mut production_bootstrap = bootstrap();
-    production_bootstrap.capabilities = vec![
-        "remote:status".to_owned(),
-        "remote:save".to_owned(),
-        "remote:pair".to_owned(),
-        "remote:revoke".to_owned(),
-        "remote:tailscale".to_owned(),
-    ];
+    production_bootstrap.capabilities = vec!["cleanup:execute".into()]; // Cannot widen dispatch via bootstrap.
     let task = tokio::spawn(serve(
         listener,
         access,
         production_bootstrap,
-        None,
+        Some(workspace),
         None,
         None,
         CompanionAssets::default(),
         None,
         None,
-        None,
+        Some(cleanup),
         None,
         Some(control),
     ));
@@ -1683,6 +1691,35 @@ async fn production_remote_methods_configure_pair_and_revoke() {
             "remote:tailscale"
         ])
     );
+
+    let inventory = rpc(
+        &mut socket,
+        json!({"id":"inventory-read","method":"inventory","args":[]}),
+    )
+    .await;
+    assert!(inventory["result"]["sessions"].is_array());
+    let before = std::fs::read(&store_path).unwrap();
+    for (index, (method, args)) in [
+        ("session:pin", json!(["default/claude:fixture-old", true])),
+        ("acknowledge", json!(["all"])),
+        ("cleanup:preview", json!([{"kind":"all"}])),
+        ("cleanup:execute", json!(["fixture", []])),
+        ("cleanup:state", json!([])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reply = rpc(
+            &mut socket,
+            json!({"id": format!("unsupported-{index}"), "method": method, "args": args}),
+        )
+        .await;
+        assert_eq!(
+            reply["error"], "Unsupported companion operation",
+            "{method}"
+        );
+    }
+    assert_eq!(std::fs::read(&store_path).unwrap(), before);
 
     // remote:status reflects the saved configuration.
     let status = rpc(
@@ -1740,16 +1777,31 @@ async fn production_remote_methods_configure_pair_and_revoke() {
 
     // remote:save applies the new configuration, persists it, and stops the
     // listener so the supervisor restarts it with the saved settings.
-    let saved = rpc(
-        &mut socket,
-        json!({
-            "id": "save-1",
-            "method": "remote:save",
-            "args": [{"enabled": true, "port": 43127, "url": "https://other.qa.ts.net", "transport": "https"}],
-        }),
-    )
-    .await;
-    assert_eq!(saved["result"]["url"], json!("https://other.qa.ts.net"));
+    socket.send(Message::Text(json!({
+        "id": "save-1", "method": "remote:save",
+        "args": [{"enabled": true, "port": 43127, "url": "https://other.qa.ts.net", "transport": "https"}],
+    }).to_string().into())).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            match socket.next().await.unwrap().unwrap() {
+                Message::Close(Some(frame)) => {
+                    assert_eq!(u16::from(frame.code), 4000);
+                    break;
+                }
+                Message::Text(text) => {
+                    let received: Value = serde_json::from_str(&text).unwrap();
+                    assert_eq!(
+                        received["event"], "remote:updated",
+                        "retired generation must not reply to save"
+                    );
+                }
+                Message::Ping(_) => {}
+                other => panic!("Expected close, received {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
     let reloaded = RemoteAccessStore::open(&store_path).unwrap();
     assert_eq!(
         reloaded.status(false)["url"],

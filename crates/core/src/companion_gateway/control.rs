@@ -17,7 +17,7 @@ use tokio::sync::{OnceCell, mpsc, watch};
 
 use super::RequestLedger;
 use crate::{
-    companion_access::{AccessState, InvitationLink},
+    companion_access::{AccessState, InvitationLink, PendingInvitation},
     remote_access::RemoteAccessStore,
 };
 
@@ -57,6 +57,8 @@ pub struct RemoteControl {
     lifecycle: Mutex<Lifecycle>,
     rebind: mpsc::UnboundedSender<()>,
     ledger: OnceCell<Arc<RequestLedger>>,
+    #[cfg(test)]
+    pub(super) probe_started: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[derive(Default)]
@@ -90,6 +92,8 @@ impl RemoteControl {
             }),
             rebind,
             ledger: OnceCell::new(),
+            #[cfg(test)]
+            probe_started: None,
         }
     }
 
@@ -227,14 +231,27 @@ impl RemoteControl {
         input: &Value,
         authorize: impl Fn() -> Result<(), String>,
     ) -> Result<Value, String> {
-        // Invalidate immediately before commit: a failed unlink must not
-        // leave an old link usable after a successful save with the same origin.
+        // Retire the old link before the settings commit (including saves
+        // with the same origin). Restore it only on a known failed commit.
+        let mut pending = None;
         let result = self.store.configure_with(input, || {
             authorize()?;
-            self.clear_invitation()?;
+            pending = PendingInvitation::retire(&self.invitation_dir)
+                .map_err(|error| error.to_string())?;
             authorize()
         });
-        let status = self.check_current(state).and(result)?;
+        self.check_current(state)?;
+        let status = match result {
+            Ok(status) => status,
+            Err(error) => {
+                if let Some(pending) = pending {
+                    pending.restore(&self.invitation_dir).map_err(|restore| {
+                        format!("{error}; could not restore the previous invitation: {restore}")
+                    })?;
+                }
+                return Err(error);
+            }
+        };
         Self::stop_listener(state);
         state.claim_pending = self.store.access().enabled();
         let _ = self.rebind.send(());
@@ -303,30 +320,22 @@ impl RemoteControl {
             return Err("Enable remote access and set your companion URL first".to_owned());
         }
         access
-            .issue_invitation_with(&self.invitation_dir, || {
+            .issue_invitation_with(&self.invitation_dir, true, || {
                 self.check_current(state).map_err(std::io::Error::other)?;
-                authorize().map_err(std::io::Error::other)?;
-                self.clear_invitation().map_err(std::io::Error::other)?;
                 authorize().map_err(std::io::Error::other)
             })
             .map_err(|error| error.to_string())
-    }
-
-    fn clear_invitation(&self) -> Result<(), String> {
-        if let Err(error) = std::fs::remove_file(self.invitation_dir.join(INVITATION_FILE))
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(format!(
-                "Could not clear the existing companion invitation: {error}"
-            ));
-        }
-        Ok(())
     }
 
     /// The deployed `remote:tailscale`: never fails the caller. A missing
     /// binary reports `installed: false`; an unparseable or slow status asks
     /// the user to start Tailscale, exactly as the deployed projection does.
     pub async fn tailscale(&self) -> Value {
+        #[cfg(test)]
+        if let Some(probe) = &self.probe_started {
+            probe.notify_one();
+            std::future::pending::<()>().await;
+        }
         let unparseable = json!({"installed": true, "state": "Unavailable", "url": "", "error": "Start Tailscale and sign in on your computer and phone."});
         let missing = json!({"installed": false, "state": "Unavailable", "url": "", "error": "Install Tailscale and sign in on your computer and phone."});
         use std::process::Stdio;
@@ -419,8 +428,6 @@ fn tailscale_binaries() -> Vec<PathBuf> {
     paths.into_iter().map(PathBuf::from).collect()
 }
 
-const INVITATION_FILE: &str = "companion-invitation.json";
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,10 +468,26 @@ mod tests {
     async fn save_persists_the_configuration_and_invalidates_a_pending_invitation() {
         let dir = tempfile::tempdir().unwrap();
         let store = base_store(dir.path());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let invitation = dir.path().join("companion-invitation.json");
-        std::fs::write(&invitation, b"stale").unwrap();
+        std::fs::write(&invitation, b"previous invitation").unwrap();
         let (control, mut rebind) = control(store.clone(), dir.path());
         control.set_running(true);
+        let input = json!({"enabled":true,"port":43127,"url":"https://phone.qa.ts.net"});
+        store
+            .fail_write
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(control.save(&input).unwrap_err().contains("pre-rename"));
+        assert_eq!(std::fs::read(&invitation).unwrap(), b"previous invitation");
+        assert_eq!(store.status(false)["enabled"], false);
+        assert!(rebind.try_recv().is_err());
+        store
+            .fail_write
+            .store(0, std::sync::atomic::Ordering::SeqCst);
         let status = control
             .save(&json!({
                 "enabled": true, "port": 43127,
@@ -556,7 +579,18 @@ mod tests {
             link.url
                 .starts_with("https://phone.qa.ts.net/companion.html#pair=")
         );
-        assert!(dir.path().join("companion-invitation.json").exists());
+        let invitation = dir.path().join("companion-invitation.json");
+        let old = std::fs::read(&invitation).unwrap();
+        assert!(
+            control
+                .pair_inner(&mut control.lifecycle(), || Err(
+                    "expired before replacement".into()
+                ))
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&invitation).unwrap(), old);
+        assert_ne!(control.pair().unwrap().url, link.url);
+        assert_ne!(std::fs::read(&invitation).unwrap(), old);
     }
 
     #[tokio::test]

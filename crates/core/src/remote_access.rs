@@ -68,6 +68,8 @@ struct State {
 pub struct RemoteAccessStore {
     path: PathBuf,
     state: Mutex<State>,
+    #[cfg(test)]
+    pub(crate) fail_write: std::sync::atomic::AtomicU8,
 }
 
 impl RemoteAccessStore {
@@ -125,6 +127,8 @@ impl RemoteAccessStore {
                 disk,
                 conflict: false,
             }),
+            #[cfg(test)]
+            fail_write: std::sync::atomic::AtomicU8::new(0),
         })
     }
 
@@ -308,9 +312,10 @@ impl RemoteAccessStore {
     }
 
     fn verify_current(&self, state: &mut State) -> io::Result<()> {
-        if state.conflict
-            || !matches!(disk_version(&self.path), Ok(current) if current == state.disk)
-        {
+        if state.conflict {
+            return Err(io::Error::other(state.error.clone()));
+        }
+        if !matches!(disk_version(&self.path), Ok(current) if current == state.disk) {
             state.conflict = true;
             state.error = DISK_CONFLICT.to_owned();
             return Err(io::Error::other(DISK_CONFLICT));
@@ -324,8 +329,14 @@ impl RemoteAccessStore {
         document: &Value,
         before_commit: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut file =
-            tempfile::NamedTempFile::new_in(self.path.parent().unwrap_or(Path::new(".")))?;
+        let directory = self
+            .path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        #[cfg(unix)]
+        let parent = fs::File::open(directory)?;
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
         serde_json::to_writer_pretty(&mut file, document)?;
         file.as_file().sync_all()?;
         #[cfg(unix)]
@@ -337,6 +348,10 @@ impl RemoteAccessStore {
         self.verify_current(state)?;
         before_commit()?;
         self.verify_current(state)?;
+        #[cfg(test)]
+        if self.fail_write.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+            return Err(io::Error::other("Injected pre-rename write failure"));
+        }
         let persisted = file.persist(&self.path).map_err(|error| error.error)?;
         state.disk = Some(
             persisted
@@ -344,6 +359,23 @@ impl RemoteAccessStore {
                 .and_then(DiskVersion::new)
                 .unwrap_or(version),
         );
+        // A visible rename is not necessarily durable. If syncing fails,
+        // never execute a pending ledger flight or continue from stale memory.
+        #[cfg(unix)]
+        let synced = parent.sync_all();
+        #[cfg(all(unix, test))]
+        let synced = if self.fail_write.load(std::sync::atomic::Ordering::SeqCst) == 2 {
+            Err(io::Error::other("Injected parent-directory sync failure"))
+        } else {
+            synced
+        };
+        #[cfg(unix)]
+        if let Err(error) = synced {
+            state.conflict = true;
+            state.error =
+                format!("Remote access write durability is uncertain; restart required: {error}");
+            return Err(io::Error::other(state.error.clone()));
+        }
         Ok(())
     }
 

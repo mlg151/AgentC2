@@ -25,12 +25,13 @@ impl AccessState {
     /// Issue the deployed v1 invitation file without replacing existing credentials.
     /// The returned link is a bearer secret; only its hash is written to disk.
     pub fn issue_invitation(&self, directory: &Path) -> io::Result<InvitationLink> {
-        self.issue_invitation_with(directory, || Ok(()))
+        self.issue_invitation_with(directory, false, || Ok(()))
     }
 
     pub(crate) fn issue_invitation_with(
         &self,
         directory: &Path,
+        replace: bool,
         before_commit: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<InvitationLink> {
         let (origin, saved_origin) = self.origin.as_ref().ok_or_else(|| {
@@ -56,9 +57,18 @@ impl AccessState {
         )?;
         file.flush()?;
         file.as_file().sync_all()?;
+        #[cfg(unix)]
+        let parent = File::open(directory)?;
         before_commit()?;
-        file.persist_noclobber(directory.join(FILE))
-            .map_err(|error| error.error)?;
+        let path = directory.join(FILE);
+        if replace {
+            file.persist(path)
+        } else {
+            file.persist_noclobber(path)
+        }
+        .map_err(|error| error.error)?;
+        #[cfg(unix)]
+        parent.sync_all()?;
         Ok(InvitationLink {
             url: format!(
                 "{}/companion.html#pair={token}",
@@ -82,14 +92,18 @@ impl AccessState {
     /// This is the single-use consumption step: call it only once the
     /// presented token has been validated against a read invitation.
     pub fn claim_invitation(&self, directory: &Path) -> io::Result<Invitation> {
+        self.claim_recoverable(directory)
+            .map(|(invitation, _)| invitation)
+    }
+
+    pub(crate) fn claim_recoverable(
+        &self,
+        directory: &Path,
+    ) -> io::Result<(Invitation, PendingInvitation)> {
         let (_, origin) = self.origin.as_ref().ok_or_else(bad_invitation)?;
-        check_directory(directory)?;
-        // A file destination cannot accidentally claim a directory tree.
-        let path = tempfile::NamedTempFile::new_in(directory)?.into_temp_path();
-        std::fs::rename(directory.join(FILE), &path)?;
-        #[cfg(unix)]
-        File::open(directory)?.sync_all()?;
-        Self::validated_invitation(&path, origin)
+        let pending = PendingInvitation::retire(directory)?.ok_or_else(bad_invitation)?;
+        let invitation = Self::validated_invitation(&pending.path, origin)?;
+        Ok((invitation, pending))
     }
 
     fn validated_invitation(path: &Path, origin: &str) -> io::Result<Invitation> {
@@ -123,6 +137,39 @@ impl AccessState {
 }
 
 const FILE: &str = "companion-invitation.json";
+
+/// Retired tokens are ignored after a crash. Only the caller that observed
+/// a known pre-commit failure can explicitly restore the original file.
+pub(crate) struct PendingInvitation {
+    path: tempfile::TempPath,
+}
+
+impl PendingInvitation {
+    pub(crate) fn retire(directory: &Path) -> io::Result<Option<Self>> {
+        let target = directory.join(FILE);
+        match target.symlink_metadata() {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        check_directory(directory)?;
+        // A file destination cannot accidentally claim a directory tree.
+        let path = tempfile::NamedTempFile::new_in(directory)?.into_temp_path();
+        std::fs::rename(target, &path)?;
+        #[cfg(unix)]
+        File::open(directory)?.sync_all()?;
+        Ok(Some(Self { path }))
+    }
+
+    pub(crate) fn restore(self, directory: &Path) -> io::Result<()> {
+        self.path
+            .persist_noclobber(directory.join(FILE))
+            .map_err(|error| error.error)?;
+        #[cfg(unix)]
+        File::open(directory)?.sync_all()?;
+        Ok(())
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

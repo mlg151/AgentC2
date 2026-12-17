@@ -165,22 +165,6 @@ fn complete(gateway: &Gateway, input: PairRequest) -> Response {
     {
         return http_error(StatusCode::CONFLICT, "Remove an old paired device first");
     }
-    // A valid token is the only thing that retires the invitation file,
-    // exactly where the deployed pair endpoint consumes it. A file that
-    // vanished or was tampered with since the read — a concurrent claim, a
-    // replacement — reads as expired or already used.
-    if gateway
-        .access
-        .lock()
-        .unwrap()
-        .claim_invitation(&pairing.directory)
-        .is_err()
-    {
-        return http_error(
-            StatusCode::UNAUTHORIZED,
-            "Pairing link expired or already used. Generate a new pairing link.",
-        );
-    }
     let Ok(secret) = new_token() else {
         return http_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -206,15 +190,42 @@ fn complete(gateway: &Gateway, input: PairRequest) -> Response {
         expires_at: now.saturating_add(DEVICE_SECONDS * 1000),
         secret_hash: hash(&secret),
     };
-    // The shared registry keeps one revocation signal per device, so a
-    // later revocation reaches this pairing's connection and any new one.
-    gateway.revocation.register(&device.id, false);
+    // The claim must be durable before any credential can be published. A
+    // concurrent replacement must not let the old token consume a new link.
+    let Ok((claimed, pending)) = gateway
+        .access
+        .lock()
+        .unwrap()
+        .claim_recoverable(&pairing.directory)
+    else {
+        return http_error(
+            StatusCode::UNAUTHORIZED,
+            "Pairing link expired or already used. Generate a new pairing link.",
+        );
+    };
+    if !claimed.matches(&input.token, now_ms()) {
+        return http_error(
+            StatusCode::UNAUTHORIZED,
+            "Pairing link expired or already used. Generate a new pairing link.",
+        );
+    }
     match &gateway.production {
         // Production devices live in the deployed remote-access.json and
         // survive restarts and the next upgrade, exactly where the deployed
         // pair handler stores them.
         Some(control) => {
             if let Err(error) = control.store().pair_device(&device, &now_iso(), now) {
+                // A post-rename durability failure or external change latches
+                // the store closed. Never restore a possibly consumed claim.
+                if let Some((control, state)) = lifecycle.as_mut()
+                    && control.check_current(state).is_ok()
+                    && pending.restore(&pairing.directory).is_err()
+                {
+                    return http_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Could not restore the previous pairing link; generate a new one",
+                    );
+                }
                 return if error.kind() == std::io::ErrorKind::AlreadyExists {
                     http_error(
                         StatusCode::CONFLICT,
@@ -246,6 +257,7 @@ fn complete(gateway: &Gateway, input: PairRequest) -> Response {
             }
         }
     }
+    gateway.revocation.register(&device.id, false);
     // The paired device joins the listener's live device set immediately: it
     // authorizes and counts toward the limit for the rest of this run, the
     // way the persisted set holds it across restarts. A second pairing never

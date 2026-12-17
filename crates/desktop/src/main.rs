@@ -1490,16 +1490,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 settings: json!({"hosts": [], "presets": []}),
                 metadata: json!(phone_metadata),
                 attention: json!([]),
-                capabilities: [
-                    "remote:status",
-                    "remote:save",
-                    "remote:pair",
-                    "remote:revoke",
-                    "remote:tailscale",
-                ]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
+                capabilities: vec![], // The production listener supplies its own allowlist.
             };
             Some(async_runtime::spawn(supervise(
                 control,
