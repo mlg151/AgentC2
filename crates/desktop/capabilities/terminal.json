@@ -49,6 +49,12 @@
     "allow-chat-live-drain",
     "allow-cleanup-preview",
     "allow-cleanup-execute",
-    "allow-cleanup-state"
+    "allow-cleanup-state",
+    "allow-remote-status",
+    "allow-remote-save",
+    "allow-remote-pair",
+    "allow-remote-revoke",
+    "allow-remote-tailscale",
+    "allow-desktop-quit"
   ]
 }

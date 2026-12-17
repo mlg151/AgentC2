@@ -8,17 +8,18 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{OnceCell, mpsc, watch};
 
-use crate::{companion_access::InvitationLink, remote_access::RemoteAccessStore};
+use super::RequestLedger;
+use crate::{
+    companion_access::{AccessState, InvitationLink},
+    remote_access::RemoteAccessStore,
+};
 
 /// The revocation signals for every device this listener knows. One shared
 /// registry keeps a revocation effective for the authorization path, the open
@@ -53,9 +54,15 @@ pub struct RemoteControl {
     store: Arc<RemoteAccessStore>,
     invitation_dir: PathBuf,
     revocation: Arc<RevocationRegistry>,
-    stop: Mutex<Option<watch::Sender<bool>>>,
+    lifecycle: Mutex<Lifecycle>,
     rebind: mpsc::UnboundedSender<()>,
-    running: AtomicBool,
+    ledger: OnceCell<Arc<RequestLedger>>,
+}
+
+#[derive(Default)]
+pub(super) struct Lifecycle {
+    stop: Option<watch::Sender<bool>>,
+    running: bool,
 }
 
 impl RemoteControl {
@@ -69,9 +76,9 @@ impl RemoteControl {
             store,
             invitation_dir,
             revocation,
-            stop: Mutex::new(None),
+            lifecycle: Mutex::default(),
             rebind,
-            running: AtomicBool::new(false),
+            ledger: OnceCell::new(),
         }
     }
 
@@ -87,30 +94,76 @@ impl RemoteControl {
         &self.invitation_dir
     }
 
-    /// serve() attaches its stop signal so a saved configuration restarts the
-    /// listener with the new settings.
-    pub fn attach_stop(&self, stop: watch::Sender<bool>) {
-        *self.stop.lock().unwrap() = Some(stop);
+    // Share the lock with invitation consumption, so a concurrent save or
+    // replacement cannot change the invitation between validation and claim.
+    pub(super) fn lifecycle(&self) -> MutexGuard<'_, Lifecycle> {
+        self.lifecycle.lock().unwrap()
+    }
+
+    pub(super) fn prepare(&self) -> (AccessState, watch::Receiver<bool>) {
+        let mut state = self.lifecycle();
+        let (tx, rx) = watch::channel(false);
+        state.stop = Some(tx);
+        (self.store.access(), rx)
+    }
+
+    pub(super) fn attach_stop(&self, stop: watch::Sender<bool>) {
+        self.lifecycle().stop = Some(stop);
+    }
+
+    pub fn stop(&self) {
+        Self::stop_listener(&mut self.lifecycle());
+    }
+
+    fn stop_listener(state: &mut Lifecycle) {
+        state.running = false;
+        if let Some(stop) = &state.stop {
+            stop.send_replace(true);
+        }
     }
 
     pub fn set_running(&self, running: bool) {
-        self.running.store(running, Ordering::SeqCst);
+        let mut state = self.lifecycle();
+        state.running = running && state.stop.as_ref().is_none_or(|stop| !*stop.borrow());
+        if state.running {
+            self.store.set_error("");
+        }
+    }
+
+    pub(super) fn listener_error(&self, stopped: &watch::Receiver<bool>, error: &str) {
+        let _state = self.lifecycle();
+        if !*stopped.borrow() {
+            self.store.set_error(error);
+        }
     }
 
     pub fn status(&self) -> Value {
-        self.store.status(self.running.load(Ordering::SeqCst))
+        self.store.status(self.lifecycle().running)
+    }
+
+    pub(super) async fn ledger(&self) -> Arc<RequestLedger> {
+        self.ledger
+            .get_or_init(|| async {
+                let store = self.store.clone();
+                let ledger = RequestLedger::persistent(move |entries| store.save_ledger(&entries));
+                ledger.restore(self.store.ledger_rows()).await;
+                Arc::new(ledger)
+            })
+            .await
+            .clone()
     }
 
     /// The deployed `remote:save`: validate, persist, invalidate any pending
     /// invitation, then stop the listener so the supervisor restarts it with
     /// the new configuration.
     pub fn save(&self, input: &Value) -> Result<Value, String> {
-        let status = self.store.configure(input)?;
-        // Applying remote access settings invalidates a pending invitation.
-        let _ = std::fs::remove_file(self.invitation_dir.join(INVITATION_FILE));
-        if let Some(stop) = self.stop.lock().unwrap().as_ref() {
-            let _ = stop.send(true);
-        }
+        let mut state = self.lifecycle();
+        // Invalidate first: a failed unlink must not leave an old link usable
+        // after a successful save with the same origin.
+        let status = self
+            .store
+            .configure_with(input, || self.clear_invitation())?;
+        Self::stop_listener(&mut state);
         let _ = self.rebind.send(());
         Ok(status)
     }
@@ -118,9 +171,8 @@ impl RemoteControl {
     /// The deployed `remote:revoke`: drop the device from the stored file so
     /// the revocation survives restarts, and disconnect it immediately.
     pub fn revoke(&self, id: &str) -> Result<Value, String> {
-        let status = self.store.revoke(id)?;
-        self.revocation.revoke(id);
-        Ok(status)
+        self.revoke_device(id)?;
+        Ok(self.status())
     }
 
     /// Logout revokes like `remote:revoke` but has no status to return.
@@ -133,14 +185,26 @@ impl RemoteControl {
     /// The deployed `remote:pair`: issue a fresh one-use invitation, replacing
     /// any previous one. The returned link is a bearer secret.
     pub fn pair(&self) -> Result<InvitationLink, String> {
+        let state = self.lifecycle();
         let access = self.store.access();
-        if !self.running.load(Ordering::SeqCst) || access.configured_origin().is_none() {
+        if !state.running || !access.enabled() {
             return Err("Enable remote access and set your companion URL first".to_owned());
         }
-        let _ = std::fs::remove_file(self.invitation_dir.join(INVITATION_FILE));
+        self.clear_invitation()?;
         access
             .issue_invitation(&self.invitation_dir)
             .map_err(|error| error.to_string())
+    }
+
+    fn clear_invitation(&self) -> Result<(), String> {
+        if let Err(error) = std::fs::remove_file(self.invitation_dir.join(INVITATION_FILE))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!(
+                "Could not clear the existing companion invitation: {error}"
+            ));
+        }
+        Ok(())
     }
 
     /// The deployed `remote:tailscale`: never fails the caller. A missing
@@ -149,24 +213,51 @@ impl RemoteControl {
     pub async fn tailscale(&self) -> Value {
         let unparseable = json!({"installed": true, "state": "Unavailable", "url": "", "error": "Start Tailscale and sign in on your computer and phone."});
         let missing = json!({"installed": false, "state": "Unavailable", "url": "", "error": "Install Tailscale and sign in on your computer and phone."});
-        let ran = tokio::time::timeout(
-            Duration::from_secs(8),
-            tokio::process::Command::new("tailscale")
-                .arg("status")
-                .arg("--json")
+        use std::process::Stdio;
+        use tokio::io::AsyncReadExt;
+        let mut child = None;
+        for binary in tailscale_binaries() {
+            let mut command = tokio::process::Command::new(binary);
+            command
+                .args(["status", "--json"])
                 .env("TAILSCALE_BE_CLI", "1")
-                .output(),
-        )
-        .await;
-        let Ok(Ok(output)) = ran else {
-            // A spawn failure is the missing-binary case; a timeout reports
-            // the deployed "start Tailscale" shape.
-            return match ran {
-                Ok(Err(_)) => missing,
-                _ => unparseable,
-            };
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            #[cfg(windows)]
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            match command.spawn() {
+                Ok(process) => {
+                    child = Some(process);
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return unparseable,
+            }
+        }
+        let Some(mut child) = child else {
+            return missing;
         };
-        let Ok(status) = serde_json::from_slice::<Value>(&output.stdout) else {
+        let Ok(Ok((status, success))) = tokio::time::timeout(Duration::from_secs(8), async {
+            let mut bytes = Vec::new();
+            child
+                .stdout
+                .take()
+                .unwrap()
+                .take(2_000_001)
+                .read_to_end(&mut bytes)
+                .await?;
+            if bytes.len() > 2_000_000 {
+                return Err(std::io::Error::other(
+                    "Tailscale status exceeded output limit",
+                ));
+            }
+            let status = serde_json::from_slice::<Value>(&bytes)?;
+            Ok::<_, std::io::Error>((status, child.wait().await?.success()))
+        })
+        .await
+        else {
             return unparseable;
         };
         let state = status
@@ -182,9 +273,34 @@ impl RemoteControl {
             "installed": true,
             "state": state,
             "url": url,
-            "error": if output.status.success() { "" } else { "Tailscale needs attention" },
+            "error": if success { "" } else { "Tailscale needs attention" },
         })
     }
+}
+
+fn tailscale_binaries() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    return vec![
+        PathBuf::from(
+            std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into()),
+        )
+        .join(r"Tailscale\tailscale.exe"),
+    ];
+    #[cfg(target_os = "macos")]
+    let paths = [
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+        "tailscale",
+    ];
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let paths = [
+        "tailscale",
+        "/usr/bin/tailscale",
+        "/usr/local/bin/tailscale",
+    ];
+    #[cfg(not(windows))]
+    paths.into_iter().map(PathBuf::from).collect()
 }
 
 const INVITATION_FILE: &str = "companion-invitation.json";
@@ -317,6 +433,8 @@ mod tests {
                 "url": "https://phone.qa.ts.net", "transport": "https",
             }))
             .unwrap();
+        assert!(control.pair().is_err(), "save retires the running listener");
+        control.set_running(true); // The supervisor has applied the new configuration.
         let link = control.pair().unwrap();
         assert!(
             link.url

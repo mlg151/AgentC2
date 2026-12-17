@@ -121,6 +121,10 @@ pub(super) async fn pair(State(gateway): State<Arc<Gateway>>, request: Request) 
 }
 
 fn complete(gateway: &Gateway, input: PairRequest) -> Response {
+    let _lifecycle = gateway
+        .production
+        .as_ref()
+        .map(|control| control.lifecycle());
     if *gateway.stopped.borrow() {
         return http_error(StatusCode::SERVICE_UNAVAILABLE, "Remote access disabled");
     }

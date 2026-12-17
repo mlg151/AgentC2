@@ -6,6 +6,7 @@ mod chat_snapshot;
 mod cleanup;
 #[cfg(target_os = "linux")]
 mod companion_health;
+mod desktop_remote;
 mod session_ops;
 mod terminal;
 mod workspace_source;
@@ -22,6 +23,10 @@ use chat_connect::{
 };
 use chat_snapshot::{ChatSnapshot, chat_args, chat_history, chat_rename_plan, chat_snapshot};
 use cleanup::{cleanup_execute, cleanup_preview, cleanup_state};
+use desktop_remote::{
+    DesktopRemote, desktop_quit, remote_pair, remote_revoke, remote_save, remote_status,
+    remote_tailscale,
+};
 use workspace_source::{WorkspaceSource, workspace_args};
 
 use std::{
@@ -35,7 +40,9 @@ use std::{
 use agentc2_core::{
     attention_log::AttentionLog,
     companion_access::AccessState,
-    companion_gateway::{Bootstrap, CompanionAssets, RevocationLog, serve},
+    companion_gateway::{
+        Bootstrap, CleanupGateway, CompanionAssets, RevocationLog, serve, supervise,
+    },
     hook_events,
     workspace_snapshot::{
         WorkspaceSnapshot, export_notes_from_bytes, export_pin_from_bytes,
@@ -173,7 +180,13 @@ fn with_terminal<R: tauri::Runtime>(
             worktree_artifact,
             cleanup_preview,
             cleanup_execute,
-            cleanup_state
+            cleanup_state,
+            remote_status,
+            remote_save,
+            remote_pair,
+            remote_revoke,
+            remote_tailscale,
+            desktop_quit,
         ])
 }
 
@@ -1336,6 +1349,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         first_configured_host_id(companion_workspace.as_ref())
             .unwrap_or_else(|| "preview".to_owned()),
     );
+    // The copied preview listener and the production writer are mutually
+    // exclusive. Desktop IPC and every production generation share one store.
+    let production = if companion.is_none() {
+        companion_workspace.as_ref().map(|workspace| {
+            DesktopRemote::open(
+                workspace
+                    .path()
+                    .parent()
+                    .expect("discovered workspace directory"),
+                cleanup_events.clone(),
+            )
+        })
+    } else {
+        None
+    };
     let companion = companion
         .map(|(config, assets)| {
             start_companion(
@@ -1346,7 +1374,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 invitation_dir,
                 share_health,
                 &phone_metadata,
-                companion_workspace,
+                companion_workspace.clone(),
                 attention_log.clone(),
                 Arc::clone(&chats),
                 cleanup_service.clone(),
@@ -1356,21 +1384,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .transpose()?;
     let bridge_chats = Some(Arc::clone(&chats));
-    let inbox = attention_log.map(|log| Inbox {
+    let inbox = attention_log.clone().map(|log| Inbox {
         home: home.clone(),
         log,
     });
-    let result = with_terminal(
-        tauri::Builder::default(),
+    let app = with_terminal(
+        tauri::Builder::default().manage(production.as_ref().map(|(remote, _)| remote.clone())),
         preview,
         workspace,
         chat,
         inbox,
         Arc::new(Mutex::new(export)),
         bridge_chats,
-        cleanup_service,
+        cleanup_service.clone(),
     )
+    .on_window_event(|window, event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event
+            && window.label() == "main"
+            && window
+                .state::<Option<DesktopRemote>>()
+                .as_ref()
+                .is_some_and(DesktopRemote::enabled)
+        {
+            api.prevent_close();
+            // Minimize where a tray host is not guaranteed. macOS Dock reopen
+            // restores a hidden window below.
+            #[cfg(target_os = "macos")]
+            let _ = window.hide();
+            #[cfg(not(target_os = "macos"))]
+            let _ = window.minimize();
+        }
+    })
     .setup(move |app| {
+        #[cfg(not(target_os = "macos"))]
+        if app.state::<Option<DesktopRemote>>().is_some() {
+            use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+            let quit = MenuItemBuilder::with_id("desktop-quit", "Quit AgentC2")
+                .accelerator("CmdOrCtrl+Q")
+                .build(app)?;
+            let file = SubmenuBuilder::new(app, "File").item(&quit).build()?;
+            app.set_menu(MenuBuilder::new(app).item(&file).build()?)?;
+            app.on_menu_event(|app, event| {
+                if event.id().as_ref() == "desktop-quit" {
+                    app.exit(0);
+                }
+            });
+        }
         let mut builder =
             WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("AgentC2 Rust Preview")
@@ -1393,11 +1452,82 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         builder.build()?;
         Ok(())
     })
-    .run(tauri::generate_context!());
+    .build(tauri::generate_context!())?;
+    let (quit, quit_rx) = tokio::sync::watch::channel(false);
+    let supervisor = match (production, companion_workspace) {
+        (
+            Some((
+                DesktopRemote {
+                    control: Ok(control),
+                    ..
+                },
+                rebind,
+            )),
+            Some(workspace),
+        ) => {
+            // An unpackaged source launch can use the same built asset folder.
+            let assets = std::env::var_os("AGENTC2_COMPANION_BUILD")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    app.path()
+                        .resource_dir()
+                        .ok()
+                        .map(|path| path.join("companion"))
+                });
+            let bootstrap = Bootstrap {
+                settings: json!({"hosts": [], "presets": []}),
+                metadata: json!(phone_metadata),
+                attention: json!([]),
+                capabilities: [
+                    "remote:status",
+                    "remote:save",
+                    "remote:pair",
+                    "remote:revoke",
+                    "remote:tailscale",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            };
+            Some(async_runtime::spawn(supervise(
+                control,
+                rebind,
+                quit_rx,
+                move || {
+                    CompanionAssets::load(assets.as_deref().ok_or_else(|| {
+                        std::io::Error::other("Companion resource directory unavailable")
+                    })?)
+                },
+                bootstrap,
+                workspace,
+                cleanup_service.map(|service| CleanupGateway {
+                    service,
+                    events: cleanup_events,
+                }),
+                attention_log,
+            )))
+        }
+        _ => None,
+    };
+    let exit = app.run_return(|_app, _event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { .. } = _event
+            && let Some(window) = _app.get_webview_window("main")
+        {
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    });
+    quit.send_replace(true);
+    if let Some(supervisor) = supervisor {
+        let _ = async_runtime::block_on(supervisor);
+    }
     if let Some((task, _)) = companion {
         task.abort();
     }
-    result?;
+    if exit != 0 {
+        std::process::exit(exit);
+    }
     Ok(())
 }
 

@@ -95,6 +95,14 @@ impl RemoteAccessStore {
     /// and refresh the authorization state. The caller stops the running
     /// listener and restarts it with the new configuration.
     pub fn configure(&self, input: &Value) -> Result<Value, String> {
+        self.configure_with(input, || Ok(()))
+    }
+
+    pub(crate) fn configure_with(
+        &self,
+        input: &Value,
+        before_commit: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Value, String> {
         let url = input
             .get("url")
             .and_then(Value::as_str)
@@ -133,6 +141,7 @@ impl RemoteAccessStore {
         document["transport"] = json!(transport);
         let access = AccessState::parse(&serde_json::to_vec(&document).unwrap())
             .map_err(|_| "Invalid remote access configuration".to_owned())?;
+        before_commit()?;
         self.persist_document(&document)
             .map_err(|error| error.to_string())?;
         state.document = document;

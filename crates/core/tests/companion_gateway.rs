@@ -5,6 +5,7 @@ use agentc2_core::{
     companion_access::AccessState,
     companion_gateway::{
         Bootstrap, CompanionAssets, RemoteControl, RevocationLog, RevocationRegistry, serve,
+        supervise,
     },
     remote_access::RemoteAccessStore,
 };
@@ -98,27 +99,49 @@ impl Fixture {
         path: &str,
         request_headers: &str,
     ) -> String {
-        let mut stream = TcpStream::connect(self.addr).await.unwrap();
-        stream.write_all(format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{request_headers}\r\n").as_bytes()).await.unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).await.unwrap();
-        response
+        request_at(self.addr, host, method, path, request_headers).await
     }
 
     async fn ws(&self, origin: Option<&str>, cookie: Option<&str>) -> Result<Socket, Error> {
-        let mut request = format!("ws://{}/api/v1/socket", self.addr)
-            .into_client_request()
-            .unwrap();
-        let headers = request.headers_mut();
-        headers.insert("host", HOST.parse().unwrap());
-        if let Some(origin) = origin {
-            headers.insert("origin", origin.parse().unwrap());
-        }
-        if let Some(cookie) = cookie {
-            headers.insert("cookie", cookie.parse().unwrap());
-        }
-        connect_async(request).await.map(|(socket, _)| socket)
+        ws(self.addr, origin, cookie).await
     }
+}
+
+async fn request_at(
+    addr: SocketAddr,
+    host: &str,
+    method: &str,
+    path: &str,
+    headers: &str,
+) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{headers}\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    response
+}
+
+async fn ws(addr: SocketAddr, origin: Option<&str>, cookie: Option<&str>) -> Result<Socket, Error> {
+    let mut request = format!("ws://{addr}/api/v1/socket")
+        .into_client_request()
+        .unwrap();
+    let headers = request.headers_mut();
+    headers.insert("host", HOST.parse().unwrap());
+    if let Some(origin) = origin {
+        headers.insert("origin", origin.parse().unwrap());
+    }
+    if let Some(cookie) = cookie {
+        headers.insert("cookie", cookie.parse().unwrap());
+    }
+    connect_async(request).await.map(|(socket, _)| socket)
 }
 
 #[tokio::test]
@@ -390,12 +413,16 @@ async fn logout_requires_origin_and_revokes_only_the_authenticated_device() {
 }
 
 async fn pair(server: &Fixture, origin: &str, path: &str, token: &str) -> String {
+    pair_at(server.addr, origin, path, token).await
+}
+
+async fn pair_at(addr: SocketAddr, origin: &str, path: &str, token: &str) -> String {
     let body = json!({"token": token, "name":"Fixture phone"}).to_string();
     let headers = format!(
         "Origin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
-    server.request("POST", path, &headers).await
+    request_at(addr, HOST, "POST", path, &headers).await
 }
 
 #[tokio::test]
@@ -1277,6 +1304,206 @@ async fn rpc(socket: &mut Socket, request: Value) -> Value {
             return response;
         }
     }
+}
+
+#[tokio::test]
+async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
+    use agentc2_core::workspace_store::WorkspaceStore;
+    use std::time::Duration;
+    use tokio::{
+        sync::watch,
+        time::{sleep, timeout},
+    };
+
+    async fn until(control: &RemoteControl, predicate: impl Fn(&Value) -> bool) {
+        timeout(Duration::from_secs(8), async {
+            while !predicate(&control.status()) {
+                sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "Gateway never reached expected status: {}",
+                control.status()
+            )
+        });
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let file = dir.path().join("remote-access.json");
+    let workspace = Arc::new(WorkspaceStore::open(&dir.path().join("workspace.json")).unwrap());
+    let blocked = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let old_addr = blocked.local_addr().unwrap();
+    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let next_addr = reservation.local_addr().unwrap();
+    let mut saved: Value = from_slice(include_bytes!(
+        "../../../tests/fixtures/companion-access-v1.json"
+    ))
+    .unwrap();
+    saved["saved"]["port"] = json!(old_addr.port());
+    std::fs::write(&file, to_vec(&saved["saved"]).unwrap()).unwrap();
+    let first_cookie = saved["cookie"].as_str().unwrap();
+    let first_id = saved["saved"]["devices"][0]["id"].as_str().unwrap();
+    let store = Arc::new(RemoteAccessStore::open(&file).unwrap());
+    let (rebind_tx, rebind_rx) = mpsc::unbounded_channel();
+    let control = Arc::new(RemoteControl::new(
+        store,
+        dir.path().to_path_buf(),
+        Arc::default(),
+        rebind_tx,
+    ));
+    let (quit, quit_rx) = watch::channel(false);
+    let task = tokio::spawn(supervise(
+        control.clone(),
+        rebind_rx,
+        quit_rx,
+        || Ok(CompanionAssets::default()),
+        bootstrap(),
+        workspace,
+        None,
+        None,
+    ));
+
+    until(&control, |status| {
+        status["running"] == false
+            && status["error"]
+                .as_str()
+                .unwrap()
+                .contains("Could not listen")
+    })
+    .await;
+    assert!(control.pair().is_err());
+    drop(blocked);
+    until(&control, |status| {
+        status["running"] == true && status["error"] == ""
+    })
+    .await;
+    assert!(ws(old_addr, None, Some(first_cookie)).await.is_err());
+    assert!(ws(old_addr, Some(ORIGIN), None).await.is_err());
+    let mut first = ws(old_addr, Some(ORIGIN), Some(first_cookie))
+        .await
+        .unwrap();
+    assert_eq!(message(&mut first).await["event"], "connected");
+
+    let invitation = control.pair().unwrap();
+    let token = invitation.url.split_once("#pair=").unwrap().1;
+    assert!(
+        pair_at(old_addr, "https://wrong.ts.net", "/api/v1/pair", token)
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+    let response = pair_at(old_addr, ORIGIN, "/api/v1/pair", token).await;
+    let cookie = response
+        .lines()
+        .find_map(|line| line.strip_prefix("set-cookie: "))
+        .unwrap();
+    assert!(
+        cookie.starts_with("__Host-agenthq=")
+            && cookie.contains("; HttpOnly; SameSite=Strict;")
+            && cookie.ends_with("; Secure")
+    );
+    let second_cookie = cookie.split_once(';').unwrap().0;
+    assert!(
+        pair_at(old_addr, ORIGIN, "/api/v1/pair", token)
+            .await
+            .starts_with("HTTP/1.1 401")
+    );
+    let mut second = ws(old_addr, Some(ORIGIN), Some(second_cookie))
+        .await
+        .unwrap();
+    assert_eq!(message(&mut second).await["event"], "connected");
+    assert_eq!(control.status()["devices"].as_array().unwrap().len(), 2);
+    assert!(control.status()["devices"][0].get("secretHash").is_none());
+    control.revoke(first_id).unwrap();
+    let frame = timeout(Duration::from_secs(3), first.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(frame, Message::Close(Some(frame)) if u16::from(frame.code) == 4001));
+
+    let stale_invitation = control.pair().unwrap();
+    drop(reservation);
+    let update =
+        json!({"enabled": true, "port": next_addr.port(), "url": ORIGIN, "transport": "https"});
+    let saved = rpc(
+        &mut second,
+        json!({"id": "rebind", "method": "remote:save", "args": [update]}),
+    )
+    .await;
+    assert_eq!(saved["result"]["port"], next_addr.port());
+    until(&control, |status| {
+        status["running"] == true && status["port"] == next_addr.port()
+    })
+    .await;
+    assert!(TcpStream::connect(old_addr).await.is_err());
+    assert!(
+        ws(next_addr, Some(ORIGIN), Some(first_cookie))
+            .await
+            .is_err()
+    );
+    assert!(
+        ws(next_addr, Some(ORIGIN), Some(second_cookie))
+            .await
+            .is_ok()
+    );
+    let token = stale_invitation.url.split_once("#pair=").unwrap().1;
+    assert!(
+        pair_at(next_addr, ORIGIN, "/api/v1/pair", token)
+            .await
+            .starts_with("HTTP/1.1 401")
+    );
+
+    let mut disabled = update.clone();
+    disabled["enabled"] = false.into();
+    control.save(&disabled).unwrap();
+    until(&control, |status| {
+        status["enabled"] == false && status["running"] == false
+    })
+    .await;
+    timeout(Duration::from_secs(3), async {
+        while TcpStream::connect(next_addr).await.is_ok() {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    control.save(&update).unwrap();
+    until(&control, |status| status["running"] == true).await;
+    assert!(
+        ws(next_addr, Some(ORIGIN), Some(second_cookie))
+            .await
+            .is_ok()
+    );
+    quit.send_replace(true);
+    timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(TcpStream::connect(next_addr).await.is_err());
+    assert_eq!(control.status()["running"], false);
+    let recovered = RemoteAccessStore::open(&file).unwrap();
+    assert_eq!(
+        recovered.status(false)["enabled"],
+        true,
+        "Quit must not disable saved access"
+    );
+    assert_eq!(
+        recovered.status(false)["devices"].as_array().unwrap().len(),
+        1
+    );
+    assert!(
+        recovered
+            .ledger_rows()
+            .iter()
+            .any(|row| row.key.ends_with("/rebind") && row.done)
+    );
 }
 
 #[tokio::test]

@@ -116,7 +116,7 @@ struct Gateway {
     /// runs at most once per (device, request id), and replays its recorded
     /// outcome on a retry. In memory for the preview; the production gateway
     /// persists it into the deployed file.
-    ledger: RequestLedger,
+    ledger: Arc<RequestLedger>,
     /// Attention ids acknowledged for this listener's lifetime that are not
     /// in the shared store — observer-raised alerts live and die with it.
     acknowledged: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -137,6 +137,7 @@ struct Gateway {
 /// per workspace and shares the broadcast sender with the gateway, so cleanup
 /// outcomes — including scheduled retention runs — reach every connected phone
 /// the way the deployed `state:updated` and `sessions:deleted` events do.
+#[derive(Clone)]
 pub struct CleanupGateway {
     pub service: Arc<CleanupService>,
     pub events: broadcast::Sender<(String, Value)>,
@@ -278,6 +279,135 @@ fn observed_inventory(
 #[allow(clippy::too_many_arguments)]
 pub async fn serve(
     listener: TcpListener,
+    access: AccessState,
+    bootstrap: Bootstrap,
+    workspace: Option<Arc<WorkspaceStore>>,
+    terminal: Option<ObservedTerminal>,
+    chat: Option<Arc<Chats>>,
+    assets: CompanionAssets,
+    revocation_log: Option<RevocationLog>,
+    invitation_dir: Option<PathBuf>,
+    cleanup: Option<CleanupGateway>,
+    attention: Option<Arc<AttentionLog>>,
+    control: Option<Arc<RemoteControl>>,
+) -> io::Result<()> {
+    let (stopped_tx, stopped) = watch::channel(false);
+    if let Some(control) = &control {
+        control.attach_stop(stopped_tx.clone());
+    }
+    serve_inner(
+        listener,
+        access,
+        bootstrap,
+        workspace,
+        terminal,
+        chat,
+        assets,
+        revocation_log,
+        invitation_dir,
+        cleanup,
+        attention,
+        control,
+        stopped,
+    )
+    .await
+}
+
+/// Keep exactly one loopback listener on the current saved configuration. A
+/// save stops the old generation before the next is served; transient errors
+/// are visible while the loop waits to retry or to apply newer settings.
+#[allow(clippy::too_many_arguments)]
+pub async fn supervise(
+    control: Arc<RemoteControl>,
+    mut rebind: tokio::sync::mpsc::UnboundedReceiver<()>,
+    mut quit: watch::Receiver<bool>,
+    load_assets: impl Fn() -> io::Result<CompanionAssets>,
+    bootstrap: Bootstrap,
+    workspace: Arc<WorkspaceStore>,
+    cleanup: Option<CleanupGateway>,
+    attention: Option<Arc<AttentionLog>>,
+) {
+    loop {
+        while rebind.try_recv().is_ok() {}
+        if *quit.borrow() {
+            break;
+        }
+        let (access, stopped) = control.prepare();
+        let mut retry = false;
+        if access.enabled() {
+            let serving = async {
+                let assets = load_assets().map_err(|error| {
+                    io::Error::other(format!("Could not load companion assets: {error}"))
+                })?;
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, access.port()))
+                    .await
+                    .map_err(|error| {
+                        io::Error::other(format!(
+                            "Could not listen on 127.0.0.1:{}: {error}",
+                            access.port()
+                        ))
+                    })?;
+                serve_inner(
+                    listener,
+                    access,
+                    bootstrap.clone(),
+                    Some(workspace.clone()),
+                    None,
+                    None,
+                    assets,
+                    None,
+                    None,
+                    cleanup.clone(),
+                    attention.clone(),
+                    Some(control.clone()),
+                    stopped.clone(),
+                )
+                .await
+            };
+            tokio::pin!(serving);
+            // Axum stops accepting first. Bound the drain so a stalled HTTP
+            // connection cannot prevent a rebind or hold up explicit Quit.
+            let mut stop_requested = stopped.clone();
+            let result = tokio::select! {
+                result = &mut serving => result,
+                _ = quit.changed() => {
+                    control.stop();
+                    let _ = tokio::time::timeout(Duration::from_secs(1), &mut serving).await;
+                    break;
+                }
+                _ = async { let _ = stop_requested.wait_for(|stopped| *stopped).await; } => {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), &mut serving).await;
+                    continue;
+                }
+            };
+            control.set_running(false);
+            if !*stopped.borrow() {
+                control.listener_error(
+                    &stopped,
+                    &match result {
+                        Ok(()) => "Companion listener stopped unexpectedly".to_owned(),
+                        Err(error) => error.to_string(),
+                    },
+                );
+                retry = true;
+            } else {
+                continue;
+            }
+        } else if control.status()["enabled"] == true {
+            control.listener_error(&stopped, "Set your Tailscale companion URL");
+        }
+        tokio::select! {
+            _ = quit.changed() => break,
+            _ = rebind.recv() => {},
+            _ = tokio::time::sleep(Duration::from_secs(2)), if retry => {},
+        }
+    }
+    control.stop();
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_inner(
+    listener: TcpListener,
     mut access: AccessState,
     bootstrap: Bootstrap,
     workspace: Option<Arc<WorkspaceStore>>,
@@ -289,6 +419,7 @@ pub async fn serve(
     cleanup: Option<CleanupGateway>,
     attention: Option<Arc<AttentionLog>>,
     control: Option<Arc<RemoteControl>>,
+    stopped: watch::Receiver<bool>,
 ) -> io::Result<()> {
     if listener.local_addr()?.ip() != Ipv4Addr::LOCALHOST {
         return Err(io::Error::new(
@@ -305,13 +436,6 @@ pub async fn serve(
                 )
             })?;
         }
-    }
-    // An explicit stop signal wakes established connections and completes the
-    // graceful shutdown, so the production supervisor can restart the
-    // listener with a saved configuration.
-    let (stopped_tx, stopped) = watch::channel(false);
-    if let Some(control) = &control {
-        control.attach_stop(stopped_tx.clone());
     }
     let shutdown_receiver = stopped.clone();
     // With a cleanup service, its shared fan-out also carries the pin and
@@ -344,13 +468,8 @@ pub async fn serve(
     // restores unfinished flights, so a restart never blindly repeats an
     // uncertain mutation; the preview keeps it in memory.
     let ledger = match &control {
-        Some(control) => {
-            let store = control.store().clone();
-            let ledger = RequestLedger::persistent(move |entries| store.save_ledger(&entries));
-            ledger.restore(control.store().ledger_rows()).await;
-            ledger
-        }
-        None => RequestLedger::new(),
+        Some(control) => control.ledger().await,
+        None => Arc::new(RequestLedger::new()),
     };
     // The pair endpoint reads the invitation file on demand and consumes it
     // only on a valid token, so a pending link survives restarts and invalid
@@ -372,6 +491,7 @@ pub async fn serve(
         ),
         None => bootstrap.attention.clone(),
     };
+    let running_control = control.clone();
     let router = Router::new()
         .route(STATE_PATH, get(http_state))
         .route("/api/v1/pair", post(pairing::pair).fallback(static_asset))
@@ -400,6 +520,12 @@ pub async fn serve(
             cleanup: cleanup_service,
         }));
     let mut shutdown = shutdown_receiver;
+    if *shutdown.borrow() {
+        return Ok(());
+    }
+    if let Some(control) = &running_control {
+        control.set_running(true);
+    }
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             loop {
@@ -471,6 +597,10 @@ impl Gateway {
         // device paired this run reconnects after a second phone pairs and a
         // revoked device cannot reauthorize from the file; the preview's
         // access state carries every device paired this run.
+        let _lifecycle = self.production.as_ref().map(|control| control.lifecycle());
+        if *self.stopped.borrow() {
+            return Err(AccessError::InvalidOrigin);
+        }
         let live = self.live_access();
         let device = live.authorize(headers, require_origin, now_ms())?;
         let revocation = self
