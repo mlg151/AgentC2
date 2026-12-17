@@ -917,7 +917,7 @@ async fn authenticates_real_http_and_websocket_requests_and_preserves_v1_message
     let state: Value = serde_json::from_str(body).unwrap();
     assert_eq!(
         state,
-        json!({"settings":{"hosts":[]},"metadata":{},"attention":[],"capabilities":[]})
+        json!({"settings":{"hosts":[]},"metadata":{},"attention":[],"capabilities":["session-tools:desktop-only"]})
     );
     assert!(
         server
@@ -1396,7 +1396,8 @@ async fn production_remote_methods_configure_pair_and_revoke() {
             "remote:save",
             "remote:pair",
             "remote:revoke",
-            "remote:tailscale"
+            "remote:tailscale",
+            "session-tools:desktop-only"
         ])
     );
 
