@@ -218,6 +218,158 @@ impl Fixture {
 }
 
 #[test]
+fn ssh_helper_refuses_unisolated_git_reads_and_writes() {
+    use agentc2_host::worktree_remote::{MODE, protocol};
+    use std::{io::Write, process::Stdio};
+
+    let mut fixture = Fixture::new();
+    let home = fixture.root.path().join("host-a");
+    std::fs::create_dir(&home).unwrap();
+    fixture.service = Service::open(home.join(".cache/agent-hq/worktrees"));
+    let record = fixture.service.prepare(&fixture.payload(0x707)).unwrap()["worktree"].clone();
+    let helper = |home: &Path, version: &str, action: &str, payload: &Value| -> Value {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_agentc2-host"))
+            .args([MODE, version, action])
+            .env("HOME", home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let send = child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes());
+        if version == protocol() {
+            send.unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let payload = json!({"operationId": record["operationId"]});
+    for action in ["list", "files", "detail", "inspect"] {
+        assert_eq!(
+            helper(&home, protocol(), action, &payload)["error"],
+            "SSH worktree review is disabled until Git subprocesses can be isolated"
+        );
+    }
+    assert!(
+        helper(&home, "v0-unmatched", "list", &Value::Null)["error"]
+            .as_str()
+            .unwrap()
+            .contains("unavailable")
+    );
+    for action in ["archive", "hunk"] {
+        assert_eq!(
+            helper(&home, protocol(), action, &payload)["error"],
+            "SSH worktree review is read-only"
+        );
+    }
+    assert_eq!(
+        helper(&home, protocol(), "artifact", &payload)["error"],
+        "Unsupported SSH worktree action"
+    );
+    assert!(!home.join(".agentc2-history.lock").exists());
+    assert!(Path::new(record["path"].as_str().unwrap()).is_dir());
+}
+
+#[test]
+#[ignore = "requires the isolated Linux SSH CI fixture and preinstalled matching helper"]
+fn live_ssh_worktree_fixture() {
+    use agentc2_host::worktree_remote::{Action, MODE, protocol, request};
+    use std::{io::Write, process::Stdio};
+
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    assert_eq!(
+        std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+        Ok("github-hosted")
+    );
+    assert_eq!(std::env::var("AGENTC2_WORKTREE_SSH_CI").as_deref(), Ok("1"));
+    const TARGET: &str = "agentc2-ci";
+    const OPTS: &[&str] = &[
+        "-T",
+        "-a",
+        "-x",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "ControlPath=none",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-p",
+        "22",
+    ];
+    let known_hosts =
+        PathBuf::from(std::env::var_os("RUNNER_TEMP").unwrap()).join("agentc2-ci-known-hosts");
+    assert!(
+        known_hosts.is_file(),
+        "disposable known-hosts file is missing"
+    );
+    let config = Command::new("ssh")
+        .args(OPTS)
+        .args(["-G", "--", TARGET])
+        .output()
+        .unwrap();
+    assert!(
+        config.status.success(),
+        "could not resolve the disposable SSH alias"
+    );
+    let config = String::from_utf8(config.stdout).unwrap();
+    for (key, expected) in [
+        ("hostname", "127.0.0.1"),
+        ("user", "agentc2-qa"),
+        ("port", "22"),
+        ("hostkeyalias", TARGET),
+        ("userknownhostsfile", known_hosts.to_str().unwrap()),
+    ] {
+        assert!(
+            config
+                .lines()
+                .any(|line| line.split_once(' ') == Some((key, expected))),
+            "disposable SSH alias did not match {key}"
+        );
+    }
+    assert!(
+        !config
+            .lines()
+            .any(|line| line.starts_with("proxycommand ") || line.starts_with("proxyjump ")),
+        "disposable SSH fixture must not use a proxy"
+    );
+    for (action, error) in [
+        (
+            "list",
+            "SSH worktree review is disabled until Git subprocesses can be isolated",
+        ),
+        ("archive", "SSH worktree review is read-only"),
+        ("hunk", "SSH worktree review is read-only"),
+    ] {
+        let mut child = Command::new("ssh")
+            .args(OPTS)
+            .args(["--", TARGET, "agentc2-host", MODE, protocol(), action])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"null").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["protocol"], protocol());
+        assert_eq!(reply["error"], error);
+    }
+    // Typed requests are refused even before validating the destination.
+    assert_eq!(
+        request("", 0, Action::List, &Value::Null).unwrap_err(),
+        "SSH worktree review is disabled until Git subprocesses can be isolated"
+    );
+}
+
+#[test]
 fn prepare_creates_record_and_owned_worktree() {
     let fixture = Fixture::new();
     let result = fixture.service.prepare(&fixture.payload(1)).unwrap();
@@ -528,6 +680,54 @@ fn recorded_provisioning_reuses_the_exact_commit() {
     assert_eq!(result["launched"], json!(false));
     assert_eq!(result["worktree"]["state"], json!("ready"));
     assert!(path.is_dir());
+}
+
+#[test]
+fn registered_path_with_an_independent_checkout_is_not_owned() {
+    let fixture = Fixture::new();
+    let record = fixture.service.prepare(&fixture.payload(0x708)).unwrap()["worktree"].clone();
+    let path = Path::new(record["path"].as_str().unwrap());
+    // Model a stale Git registration with only disposable repositories.
+    std::fs::rename(path, fixture.root.path().join("original-checkout")).unwrap();
+    std::fs::create_dir(path).unwrap();
+    git(path, &["init", "-q"]);
+    assert_eq!(
+        fixture.service.state(&record, false).unwrap()["owned"],
+        false
+    );
+    assert!(
+        fixture
+            .service
+            .archive(&json!({"operationId":record["operationId"]}))
+            .is_err()
+    );
+    assert!(path.join(".git").is_dir());
+}
+
+#[test]
+fn archive_refuses_a_renamed_carrier_session() {
+    let mut fixture = Fixture::new();
+    let record = fixture.service.prepare(&fixture.payload(0x709)).unwrap()["worktree"].clone();
+    let name = record["name"].as_str().unwrap();
+    let renamed = format!("{name}-renamed-fixture");
+    let path = record["path"].as_str().unwrap();
+    fixture.spawn_session(name, record["operationId"].as_str().unwrap(), path);
+    assert!(
+        Command::new("tmux")
+            .args(["rename-session", "-t", name, &renamed])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fixture.tmux.last_mut().unwrap().name = renamed;
+    assert!(
+        fixture
+            .service
+            .archive(&json!({"operationId":record["operationId"]}))
+            .unwrap_err()
+            .contains("inactive")
+    );
+    assert!(Path::new(path).is_dir());
 }
 
 #[test]
