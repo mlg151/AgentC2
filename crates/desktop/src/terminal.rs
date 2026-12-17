@@ -172,6 +172,33 @@ fn workspace_presets(
         .unwrap_or_default()
 }
 
+/// The deployed fingerprint covers the full preset object from settings,
+/// so the worktree request carries the same raw JSON the deployed create
+/// fingerprints, matched by id and provider exactly like the dialog does.
+fn workspace_preset_raw(
+    workspace: &Option<crate::WorkspaceHandle>,
+    preset_id: &str,
+    provider: &str,
+) -> Option<serde_json::Value> {
+    let settings = match workspace {
+        Some(crate::WorkspaceHandle::Snapshot(snapshot)) => Some(snapshot.settings.clone()),
+        Some(crate::WorkspaceHandle::Store(store)) => {
+            store.snapshot().map(|snapshot| snapshot.settings).ok()
+        }
+        None => None,
+    };
+    settings
+        .as_ref()
+        .and_then(|settings| settings.get("presets"))
+        .and_then(serde_json::Value::as_array)?
+        .iter()
+        .find(|preset| {
+            preset.get("id").and_then(serde_json::Value::as_str) == Some(preset_id)
+                && preset.get("provider").and_then(serde_json::Value::as_str) == Some(provider)
+        })
+        .cloned()
+}
+
 /// Create and attach a managed session: the plain login shell by default, or
 /// a configured provider preset with the deployed launch rules (ROE profile,
 /// resume path, starting instructions). The preview names it and owns the
@@ -281,20 +308,28 @@ pub(super) async fn terminal_create(
             .worktree
             .as_ref()
             .expect("operation id came from the worktree object");
-        let preset_name: Option<String> = (!plan.preset_id.is_empty()).then(|| {
-            workspace_presets(workspace.inner())
-                .iter()
-                .find(|preset| preset.id == plan.preset_id)
-                .map(|preset| preset.name.clone())
-                .unwrap_or_else(|| plan.preset_id.clone())
-        });
+        let preset = (!plan.preset_id.is_empty())
+            .then(|| workspace_preset_raw(workspace.inner(), &plan.preset_id, &plan.provider))
+            .flatten();
+        // The deployed payload fingerprints the raw title sliced to 100
+        // UTF-16 units and the raw instructions sliced to 20000, not the
+        // normalized session title, so a retry of the same dialog input
+        // reconciles the same record instead of failing the digest.
+        let raw_title = agentc2_core::launch::slice_utf16_units(
+            request.title.as_deref().unwrap_or(""),
+            100,
+        );
+        let raw_instructions = agentc2_core::launch::slice_utf16_units(
+            request.instructions.as_deref().unwrap_or(""),
+            20000,
+        );
         let prepared = super::worktree_ops::prepare_launch(
             operation_id,
             worktree,
             &plan.provider,
-            &plan.title,
-            preset_name.as_deref(),
-            &plan.instructions,
+            &raw_title,
+            preset.as_ref(),
+            &raw_instructions,
             if plan.window == "chat" {
                 "chat"
             } else {

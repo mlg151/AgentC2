@@ -27,13 +27,67 @@ pub fn sanitize_slug(value: &str) -> String {
 
 /// The worktree object the launch request carries, mirroring the deployed
 /// `worktree: { operationId, repository, baseRef, slug }`.
-pub fn worktree_object(operation_id: &str, repository: &str, base_ref: &str, slug: &str) -> Value {
-    json!({
+pub fn worktree_object(
+    operation_id: &str,
+    repository: &str,
+    base_ref: &str,
+    slug: &str,
+    recover_sitrep: bool,
+) -> Value {
+    let mut object = json!({
         "operationId": operation_id,
         "repository": repository,
         "baseRef": base_ref,
         "slug": slug,
-    })
+    });
+    // The deployed dialog sends the flag only when set; an absent key and
+    // false must not diverge on the recovery path.
+    if recover_sitrep {
+        object["recoverSitrep"] = json!(true);
+    }
+    object
+}
+
+/// The deployed retry button: offered for a record that can still be
+/// recovered, labelled by whether it carries a retained SitRep patch, and
+/// disabled while an unowned record still claims a SitRep source.
+pub fn retry_action(state: &str, sitrep_source: bool, owned: bool) -> Option<(&'static str, bool)> {
+    if state != "ready" && state != "provisioning" {
+        return None;
+    }
+    if sitrep_source && state != "ready" {
+        return None;
+    }
+    Some((
+        if sitrep_source {
+            "Recover SitRep"
+        } else {
+            "Use for retry"
+        },
+        sitrep_source && !owned,
+    ))
+}
+
+/// The deployed archive gate: only an owned, existing, inactive, clean, and
+/// merged worktree can be archived from the dialog.
+pub fn archive_enabled(owned: bool, exists: bool, active: bool, dirty: &Value, merged: &Value) -> bool {
+    owned
+        && exists
+        && !active
+        && dirty == &Value::Bool(false)
+        && merged == &Value::Bool(true)
+}
+
+/// The deployed retry notice: the visible reason a retry re-enters the
+/// dialog, including the SitRep recovery instructions.
+pub fn retry_notice(sitrep_source: bool, has_instructions: bool) -> &'static str {
+    if sitrep_source {
+        "The reviewed SitRep patch is retained. Re-enter recipient instructions, review the target and source association, then recover this same worktree."
+    } else if has_instructions {
+        "Re-enter the original starting instructions before retrying this operation."
+    } else {
+        "Review the launch settings, then start this operation again."
+    }
 }
 
 /// The deployed drawer's live-refresh backoff: 3 seconds after a clean load,

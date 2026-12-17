@@ -32,7 +32,7 @@ pub fn prepare_launch(
     worktree: &Value,
     provider: &str,
     title: &str,
-    preset_name: Option<&str>,
+    preset: Option<&Value>,
     instructions: &str,
     transport: &str,
 ) -> Result<Value, String> {
@@ -45,7 +45,7 @@ pub fn prepare_launch(
             "slug": worktree.get("slug").cloned().unwrap_or(Value::Null),
             "provider": provider,
             "title": title,
-            "preset": preset_name.map(|name| json!({"name": name})).unwrap_or(Value::Null),
+            "preset": preset.cloned().unwrap_or(Value::Null),
             "instructions": instructions,
             "transport": transport,
             "sitrep": worktree.get("sitrep").cloned().unwrap_or(Value::Null),
@@ -64,7 +64,7 @@ pub fn prepare_launch(
             worktree,
             provider,
             title,
-            preset_name,
+            preset,
             instructions,
             transport,
         );

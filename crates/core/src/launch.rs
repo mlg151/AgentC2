@@ -890,6 +890,22 @@ pub fn normalize_title(provider: &str, title: &str) -> String {
     }
 }
 
+/// The deployed string slice: JavaScript `.slice(0, units)` counts UTF-16
+/// code units, so a non-BMP character counts as two and is never split.
+pub fn slice_utf16_units(text: &str, units: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let width = ch.len_utf16();
+        if used + width > units {
+            break;
+        }
+        out.push(ch);
+        used += width;
+    }
+    out
+}
+
 /// The deployed `provider.title()`: the first character uppercased.
 pub fn provider_title(provider: &str) -> String {
     let mut chars = provider.chars();
@@ -1688,6 +1704,10 @@ mod provider_command_tests {
         assert_eq!(normalize_title("codex", "  my   session "), "my session");
         assert_eq!(normalize_title("codex", ""), "Codex session");
         assert_eq!(normalize_title("antigravity", ""), "Antigravity session");
+        assert_eq!(slice_utf16_units("  raw   title ", 100), "  raw   title ");
+        assert_eq!(slice_utf16_units(&"a".repeat(150), 100).len(), 100);
+        // A non-BMP character is two UTF-16 units and never split.
+        assert_eq!(slice_utf16_units(&"\u{1F600}".repeat(60), 100).chars().count(), 50);
         assert_eq!(normalize_title("opencode", ""), "Opencode session");
         assert_eq!(
             normalize_title("codex", &"x".repeat(120)).chars().count(),
