@@ -39,6 +39,28 @@ const missingWsl = spawnSync(process.execPath, ['-e', `
 assert.equal(missingWsl.status, 1, missingWsl.stdout + missingWsl.stderr);
 assert.match(missingWsl.stderr, /WSL prerequisite fixture unavailable/);
 console.log('PASS unavailable WSL prerequisites fail even with CI=true');
+if (process.platform === 'linux') {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-packaged-gate-'));
+  try {
+    const env = { ...process.env, PATH: `${fixture}:${process.env.PATH}`, AGENTC2_PREVIEW_BUNDLE_DIR: fixture, AGENTC2_PREVIEW_EVIDENCE_DIR: fixture };
+    const gate = (...args) => spawnSync('bash', ['scripts/check-rust-packaged.sh', ...args], { cwd: path.resolve(__dirname, '..'), env, encoding: 'utf8', timeout: 10000 });
+    const missingDeb = gate('--ci');
+    assert.equal(missingDeb.status, 1, missingDeb.stderr);
+    assert.match(missingDeb.stderr, /exactly one nonempty amd64 Debian package/);
+    fs.mkdirSync(path.join(fixture, 'deb'));
+    fs.writeFileSync(path.join(fixture, 'deb', 'fixture_amd64.deb'), 'not a package');
+    const missingAppImage = gate('--ci');
+    assert.equal(missingAppImage.status, 1, missingAppImage.stderr);
+    assert.match(missingAppImage.stderr, /exactly one executable amd64 AppImage/);
+    // Inject the old unmapped-window diagnostic; this is a gate fixture, not a runtime test.
+    fs.writeFileSync(path.join(fixture, 'npm'), '#!/bin/sh\necho "Preview window did not map" >&2\nexit 1\n', { mode: 0o700 });
+    const unmapped = gate();
+    assert.equal(unmapped.status, 1, unmapped.stderr);
+    assert.match(unmapped.stderr, /FAIL packaged preview: preflight/);
+    assert.match(unmapped.stderr, /Preview window did not map/);
+  } finally { fs.rmSync(fixture, { recursive: true, force: true }); }
+  console.log('PASS Linux packaged gate fixtures reject a missing DEB, missing AppImage, and unmapped window');
+}
 const workflow = require('js-yaml').load(fs.readFileSync(path.join(__dirname, '../.github/workflows/desktop.yml'), 'utf8'));
 assert.equal(workflow.jobs['quality-gate'].if, 'always()');
 assert.deepEqual([...workflow.jobs['quality-gate'].needs].sort(), Object.keys(success).sort());

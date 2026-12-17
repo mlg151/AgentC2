@@ -9,6 +9,31 @@ set -uo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 runs=${AGENTC2_PREVIEW_MATRIX_RUNS:-2}
+if [[ ! $runs =~ ^[1-9][0-9]*$ ]]; then
+  echo 'AGENTC2_PREVIEW_MATRIX_RUNS must be a positive integer' >&2; exit 1
+fi
+
+shopt -s nullglob
+bundles=${AGENTC2_PREVIEW_BUNDLE_DIR:-target/debug/bundle}
+evidence=${AGENTC2_PREVIEW_EVIDENCE_DIR:-"$PWD/test-results/rust-preview"}
+debs=("$bundles"/deb/*_amd64.deb)
+appimages=("$bundles"/appimage/*_amd64.AppImage)
+if ((${#debs[@]} != 1)) || [[ ! -s ${debs[0]:-} ]]; then
+  echo "Expected exactly one nonempty amd64 Debian package under $bundles/deb" >&2; exit 1
+fi
+if [[ ${1:-} == --ci ]]; then
+  if ((${#appimages[@]} != 1)) || [[ ! -s ${appimages[0]:-} || ! -x ${appimages[0]:-} ]]; then
+    echo "Expected exactly one executable amd64 AppImage under $bundles/appimage" >&2; exit 1
+  fi
+  if [[ ! -s ${AGENTC2_COMPANION_BUILD:-}/companion.html || ! -x ${AGENTC2_PREVIEW_CHROMIUM:-} ]]; then
+    echo 'Required phone probe needs AGENTC2_COMPANION_BUILD and AGENTC2_PREVIEW_CHROMIUM' >&2; exit 1
+  fi
+  if [[ ${AGENTC2_PREVIEW_SSH_PORT:-} != 22 ]]; then
+    echo 'Required Linux SSH probe needs AGENTC2_PREVIEW_SSH_PORT=22 and the disposable agentc2-ci fixture' >&2; exit 1
+  fi
+fi
+mkdir -p -- "$evidence" || exit 1
+sha256sum -- "${debs[0]}" "${appimages[@]}" >"$evidence/package-sha256.txt" || exit 1
 modes=(
   ""
   "AGENTC2_PREVIEW_CHECK_INVENTORY=1 AGENTC2_PREVIEW_CHECK_ATTACH=1"
@@ -26,31 +51,32 @@ modes=(
   "AGENTC2_PREVIEW_CHECK_CHAT=1 AGENTC2_PREVIEW_CHECK_CHAT_RENAME=1"
 )
 
-fail=0
-# Some self-hosted runners cannot map a WebKitGTK window at all (the preview
-# process runs and serves, but no view until its compositor gets a display).
-# Every mode then fails with the same "did not map" and proves nothing about
-# the checks, so probe once and skip the matrix with an explicit note instead
-# of spending ~25 minutes printing 0/2 for every mode. Where a window maps,
-# the full matrix below still runs every mode twice.
-probe=$(mktemp)
-if ! timeout 900 npm exec --yes --package=node@22 -- xvfb-run -a dbus-run-session \
-  -- env -u AGENTC2_COMPANION_BUILD bash tests/rust-preview-smoke.sh \
-  >"$probe" 2>&1; then
-  if grep -q 'Preview window did not map' "$probe"; then
-    echo "preview matrix: skipped (this runner cannot map a WebKitGTK window; the packaged checks need a display that can present one)"
-    rm -f "$probe"
-    exit 0
+probe() {
+  local label=$1 seconds=$2 package=$3; shift 3
+  local log="$evidence/$label.log" status
+  printf 'Packaged preview: %s (%s)\n' "$label" "$package"
+  timeout "$seconds" npm exec --yes --package=node@22 -- xvfb-run -a dbus-run-session \
+    -- env AGENTC2_PREVIEW_EVIDENCE_DIR="$evidence/$label" "$@" bash tests/rust-preview-smoke.sh "$package" >"$log" 2>&1
+  status=$?
+  if ((status != 0)); then
+    printf 'FAIL packaged preview: %s (exit %s; %s)\n' "$label" "$status" "$log" >&2
+    tail -30 "$log" >&2
   fi
-fi
-rm -f "$probe"
-for mode in "${modes[@]}"; do
+  return "$status"
+}
+
+desktop=(-u AGENTC2_COMPANION_BUILD -u AGENTC2_PREVIEW_SSH_PORT)
+# Fail immediately on an unusable runner/window, rather than hiding the missing
+# evidence or spending the remaining matrix on the same startup failure.
+probe preflight 900 "${debs[0]}" "${desktop[@]}" || exit 1
+
+fail=0
+for i in "${!modes[@]}"; do
+  mode=${modes[i]}
   passed=0
-  for _ in $(seq "$runs"); do
+  for run in $(seq "$runs"); do
     # shellcheck disable=SC2086 # the mode is a list of VAR=value words
-    if timeout 900 npm exec --yes --package=node@22 -- xvfb-run -a dbus-run-session \
-      -- env -u AGENTC2_COMPANION_BUILD $mode bash tests/rust-preview-smoke.sh \
-      >/tmp/rust-preview-matrix.log 2>&1; then
+    if probe "deb-$i-$run" 900 "${debs[0]}" "${desktop[@]}" $mode; then
       passed=$((passed + 1))
     fi
   done
@@ -60,17 +86,19 @@ done
 
 if [[ -n ${AGENTC2_COMPANION_BUILD:-} ]]; then
   passed=0
-  for _ in $(seq "$runs"); do
-    if timeout 1800 npm exec --yes --package=node@22 -- xvfb-run -a dbus-run-session \
-      -- env AGENTC2_PREVIEW_CHECK_PHONE_PAIR=1 bash tests/rust-preview-smoke.sh \
-      >/tmp/rust-preview-matrix.log 2>&1; then
+  for run in $(seq "$runs"); do
+    if probe "phone-$run" 1800 "${debs[0]}" -u AGENTC2_PREVIEW_SSH_PORT AGENTC2_PREVIEW_CHECK_PHONE_PAIR=1; then
       passed=$((passed + 1))
     fi
   done
   printf '%-62s %s/%s\n' "phone" "$passed" "$runs"
   ((passed == runs)) || fail=1
 else
-  echo "phone: skipped (set AGENTC2_COMPANION_BUILD to include it)"
+  echo "phone: not requested locally (set AGENTC2_COMPANION_BUILD to include it)"
 fi
 
+if [[ ${1:-} == --ci ]]; then
+  probe appimage 900 "${appimages[0]}" "${desktop[@]}" || fail=1
+  probe deb-ssh 900 "${debs[0]}" -u AGENTC2_COMPANION_BUILD || fail=1
+fi
 exit $fail

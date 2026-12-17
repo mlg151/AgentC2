@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# Run inside a disposable Xvfb display, with a freshly built amd64 Debian preview.
+# Run inside a disposable Xvfb display, with a freshly built amd64 preview package.
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-package=${1:-"$root/target/debug/bundle/deb/AgentC2 Rust Preview_0.1.0_amd64.deb"}
+package=$(realpath -m -- "${1:-"$root/target/debug/bundle/deb/AgentC2 Rust Preview_0.1.0_amd64.deb"}")
+if [[ ! -s $package ]]; then
+  printf 'Packaged preview is missing or empty: %s\n' "$package" >&2
+  exit 1
+fi
 artifact_dir=${AGENTC2_PREVIEW_EVIDENCE_DIR:-"$root/test-results/rust-preview"}
 mkdir -p "$artifact_dir"
 evidence=$(mktemp -d "$artifact_dir/native.XXXXXX")
@@ -259,17 +263,31 @@ wait_window() {
   return 1
 }
 
-dpkg-deb -x "$package" "$fixture/package"
+case $package in
+  *.deb)
+    dpkg-deb -x "$package" "$fixture/package"
+    executable="$fixture/package/usr/bin/agentc2-rust-preview"
+    ;;
+  *.AppImage)
+    (cd -- "$fixture" && "$package" --appimage-extract) >"$evidence/appimage-extract.log" 2>&1
+    executable="$fixture/squashfs-root/AppRun"
+    ;;
+  *) printf 'Unsupported Linux preview package: %s\n' "$package" >&2; exit 1 ;;
+esac
+if [[ ! -x $executable ]]; then
+  printf 'Packaged preview executable not found: %s (%s)\n' "$executable" "$package" >&2
+  exit 1
+fi
 if [[ ${AGENTC2_PREVIEW_CHECK_PHONE_HEALTH:-0} == 1 ]]; then
-  if "$fixture/package/usr/bin/agentc2-rust-preview" --companion-local-health --companion ignored ignored --ssh-session invalid 22 fixture >"$evidence/health-rejected.log" 2>&1; then
+  if "$executable" --companion-local-health --companion ignored ignored --ssh-session invalid 22 fixture >"$evidence/health-rejected.log" 2>&1; then
     printf 'Phone health must reject SSH routes\n' >&2; exit 1
   fi
   [[ $(<"$evidence/health-rejected.log") == *'requires a Linux --companion with --local-session'* ]]
 fi
 if [[ -n ${AGENTC2_COMPANION_BUILD:-} && ${AGENTC2_PREVIEW_CHECK_PHONE_PAIR:-0} == 1 ]]; then
-  (umask 077; "$fixture/package/usr/bin/agentc2-rust-preview" --issue-companion-invitation "$fixture/remote-access.json" "$fixture/invitation" >"$fixture/invitation/link.json")
+  (umask 077; "$executable" --issue-companion-invitation "$fixture/remote-access.json" "$fixture/invitation" >"$fixture/invitation/link.json")
 fi
-"$fixture/package/usr/bin/agentc2-rust-preview" "${launch[@]}" >"$evidence/native.log" 2>&1 &
+"$executable" "${launch[@]}" >"$evidence/native.log" 2>&1 &
 pid=$!
 window=$(wait_window)
 
