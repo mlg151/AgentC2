@@ -103,7 +103,7 @@ pub async fn sitrep_tool(
         *reviews.0.lock().await = None;
         return Ok(Value::Null);
     }
-    super::worktree_ops::dispatch_host_id(&preview.route())?;
+    super::worktree_ops::require_local(preview.route())?;
     if !cfg!(target_os = "linux") {
         return Err("SitRep launches currently require the Linux worktree service".into());
     }

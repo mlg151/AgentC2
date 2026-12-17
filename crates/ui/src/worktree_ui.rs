@@ -122,6 +122,15 @@ pub const REVERT_CONFIRMATION: &str = "Discard only this reviewed hunk?";
 /// The deployed drawer's scope for every diff call: the session identity
 /// plus the worktree operation it carries. An empty operation is never
 /// sent; the drawer refuses to open instead.
+pub fn review_selection(key: &str, ssh: bool) -> Option<(Option<&str>, &str)> {
+    let (host, key) = match key.split_once('/') {
+        Some(("local", key)) if !ssh => (Some("local"), key),
+        Some(_) => return None,
+        None => (None, key),
+    };
+    Some((host, key.strip_prefix("tmux:").unwrap_or(key)))
+}
+
 pub fn diff_scope(name: &str, operation_id: &str) -> Value {
     json!({"name": name, "operationId": operation_id})
 }

@@ -62,6 +62,10 @@ fn main() {
             "cleanup_preview",
             "cleanup_execute",
             "cleanup_state",
+            "worktree_list",
+            "worktree_files",
+            "worktree_detail",
+            "worktree_artifact",
         ]),
     ))
     .expect("configure preview IPC");
