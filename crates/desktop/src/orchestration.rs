@@ -151,3 +151,52 @@ impl Orchestration {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The preview store must open a seeded fixture and expose it through the
+    /// same reads the IPC handlers serve, so a corrupt or rejected seed fails
+    /// here instead of silently rendering an empty panel.
+    #[test]
+    fn seeded_preview_store_opens_and_exposes_honest_state() {
+        let home = std::env::temp_dir().join(format!(
+            "agentc2-orchestration-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let base = Orchestration::preview_directory(&home);
+        std::fs::create_dir_all(base.join("centcom")).unwrap();
+        std::fs::create_dir_all(base.join("specops")).unwrap();
+        std::fs::write(
+            base.join("centcom").join("centcom.json"),
+            r#"{"version":1,"status":"idle","costUsd":0.0,"directives":[{"version":1,"id":"b7f3a9c2d1e4f6a8b0c2d4e6f8a0b2c4","operation":"session.stop","input":{},"preconditions":{},"evidenceHash":"seed","state":"pending","createdAt":0,"resolvedAt":null,"error":null}],"auditLog":[{"operation":"session.stop","outcome":"accepted","at":0}],"outcomes":[],"pendingAlerts":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("specops").join("runs.json"),
+            r#"[{"version":1,"id":"a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6","hostId":"preview","repo":"acme/widgets","repository":{},"baseCommit":"","workflow":{},"profiles":[],"source":{"number":42},"state":"halted","stage":"recon","visits":[],"denials":{},"error":"preview","createdAt":0,"costUsd":0.0,"costKnown":true,"worktree":null}]"#,
+        )
+        .unwrap();
+        let orchestration = Orchestration::open(&home).expect("seeded preview store must open");
+        let state = orchestration.centcom.lock().unwrap().public_state();
+        let pending = state["directives"].as_array().unwrap();
+        assert_eq!(
+            pending.len(),
+            1,
+            "seeded pending directive must survive load"
+        );
+        assert_eq!(pending[0]["state"], json!("pending"));
+        let missions = orchestration.specops.lock().unwrap().list();
+        assert_eq!(
+            missions.as_array().unwrap().len(),
+            1,
+            "seeded mission must be listed"
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+}
