@@ -11,7 +11,10 @@
 //! `peer_state` unit tests.
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -899,4 +902,189 @@ async fn a_guard_defers_a_protected_host_change_until_released() {
         .as_bool()
         .expect("enabled flag");
     assert!(!applied, "the released projection never installed");
+}
+
+/// Issue #105 review (r2) regression: the apply guard must validate the
+/// projection the commit transaction actually installs, not the pre-
+/// transaction hint. A local save landing after the hint changes the staged
+/// candidate and the re-captured record set, so the projection that would
+/// install differs from the hint the guard was first consulted with. The
+/// in-transaction guard must see the recomputed projection and defer; the
+/// commit admission check must run at the install point inside the
+/// transaction. This test fails on the hint-only guard: the late host would
+/// install without ever being deferred.
+#[tokio::test]
+async fn the_guard_validates_the_projection_the_transaction_installs() {
+    let a = Node::new();
+    let b = Node::new();
+    a.enable("alpha").await;
+    b.enable("beta").await;
+    pair(&a, &b).await;
+
+    // B shares a host; A receives it, then B disables it to drive a reconcile.
+    add_shared_host(&b, "remote-host");
+    assert!(
+        a.wait_for(
+            || hosts_of(&a.store.document().expect("document"))
+                .iter()
+                .any(|host| host["id"] == "remote-host"),
+            Duration::from_secs(10)
+        )
+        .await,
+        "the shared host never reached alpha"
+    );
+
+    // The guard records every projected host set it is consulted with. On its
+    // first call it lands a local save — the "save after the hint" — so the
+    // transaction's re-captured projection carries a host the hint projection
+    // never had. While not released, the guard defers any projection carrying
+    // that late host.
+    let late_host = "late-local-host";
+    let seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let injected = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let store = Arc::clone(&a.store);
+    a.sync.set_apply_guard(Some(Arc::new({
+        let seen = Arc::clone(&seen);
+        let injected = Arc::clone(&injected);
+        let release = Arc::clone(&release);
+        let store = Arc::clone(&store);
+        let late_host = late_host.to_owned();
+        move |current: &Value, projected: &Value| {
+            let hosts: Vec<String> = projected
+                .get("hosts")
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|host| {
+                            host.get("id").and_then(Value::as_str).map(str::to_owned)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            seen.lock().expect("seen calls").push(hosts.clone());
+            if !injected.swap(true, Ordering::SeqCst) {
+                // Land the local save mid-reconcile: the transaction
+                // re-captures it and re-projects on the staged candidate, so
+                // the projection that would install differs from the hint.
+                let mut settings = current.clone();
+                settings["hosts"]
+                    .as_array_mut()
+                    .expect("hosts")
+                    .push(json!({
+                        "id": late_host,
+                        "name": "Late local",
+                        "target": "late.invalid",
+                        "port": 22,
+                        "enabled": true,
+                    }));
+                store
+                    .save_settings(&settings)
+                    .expect("inject the late save");
+            }
+            if !release.load(Ordering::SeqCst) && hosts.contains(&late_host) {
+                Err(format!(
+                    "the late local edit '{late_host}' must not install yet"
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    })));
+    // The admission check counts how many times it runs at the install point
+    // inside the transaction (the hint stage never calls it).
+    let admissions = Arc::new(AtomicUsize::new(0));
+    let admissions_count = Arc::clone(&admissions);
+    a.sync.set_commit_admission(Some(Arc::new(move || {
+        admissions_count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })));
+
+    // B disables the shared host. A's hint projection disables it; the
+    // transaction would install a projection that also carries the late
+    // local host the hint never saw.
+    let mut settings = b
+        .store
+        .document()
+        .expect("document")
+        .get("settings")
+        .cloned()
+        .expect("settings");
+    settings["hosts"]
+        .as_array_mut()
+        .expect("hosts")
+        .iter_mut()
+        .find(|host| host["id"] == "remote-host")
+        .expect("the shared host")["enabled"] = json!(false);
+    b.store.save_settings(&settings).expect("save settings");
+
+    assert!(
+        a.wait_for(
+            || a.sync.status()["deferredApply"].is_string(),
+            Duration::from_secs(10)
+        )
+        .await,
+        "the recomputed projection was never deferred"
+    );
+    {
+        let seen = seen.lock().expect("seen calls");
+        assert!(
+            seen.len() >= 2,
+            "the guard was consulted only with the hint projection"
+        );
+        assert!(
+            !seen[0].iter().any(|id| id == late_host),
+            "the first consultation already saw the late host"
+        );
+        assert!(
+            seen[1].iter().any(|id| id == late_host),
+            "the guard never saw the projection the transaction recomputed"
+        );
+    }
+    assert!(
+        admissions.load(Ordering::SeqCst) >= 1,
+        "the commit admission never ran at the install point"
+    );
+    // The late host is in the document because the injected local save put
+    // it there — that is a legitimate local edit, not the projection. What
+    // the deferral must prove: the projection's disable did NOT install, so
+    // the shared host is still enabled on this node.
+    let remote = hosts_of(&a.store.document().expect("document"))
+        .into_iter()
+        .find(|host| host["id"] == "remote-host")
+        .expect("the shared host");
+    assert_eq!(
+        remote["enabled"].as_bool(),
+        Some(true),
+        "the deferred projection installed its disable"
+    );
+
+    // Release: the next reconcile installs the recomputed projection.
+    release.store(true, Ordering::SeqCst);
+    assert!(
+        a.wait_for(
+            || a.sync.status()["deferredApply"].is_null(),
+            Duration::from_secs(10)
+        )
+        .await,
+        "the deferral never cleared after release"
+    );
+    let hosts = hosts_of(&a.store.document().expect("document"));
+    let installed: Vec<String> = hosts
+        .iter()
+        .filter_map(|host| host.get("id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    assert!(
+        installed.iter().any(|id| id == late_host),
+        "the released projection never installed the late host"
+    );
+    let remote = hosts
+        .iter()
+        .find(|host| host["id"] == "remote-host")
+        .expect("the shared host");
+    assert_eq!(
+        remote["enabled"].as_bool(),
+        Some(false),
+        "the recomputed disable never installed"
+    );
 }

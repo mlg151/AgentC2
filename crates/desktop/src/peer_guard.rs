@@ -8,6 +8,13 @@
 //! affected route change is deferred instead of assumed idle; the peer
 //! reconciler retries on a later tick, so deferring is safe whenever the
 //! condition clears.
+//!
+//! The check samples live state at decision time: it does not serialize an
+//! attachment that begins after the check — the same window the deployed
+//! `saveSettings` has. The authoritative validation runs inside the store's
+//! commit transaction against the projection that will actually install, and
+//! route-changing projections that cannot be made stable fail closed rather
+//! than racing.
 
 use std::collections::HashSet;
 use std::sync::Arc;

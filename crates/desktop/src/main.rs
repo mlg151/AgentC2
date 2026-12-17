@@ -1450,6 +1450,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // verified safe; an unverifiable owner defers the affected route change
     // instead of assuming idle.
     if let Some(sync) = peer_sync.as_ref() {
+        // Fence cleanup/launch admission over the guarded commit: the
+        // admission check runs inside the store transaction right before a
+        // projection installs, over the cleanup runtime's own settling state
+        // (the busy condition `with_settings_gate` checks, plus in-flight
+        // launches). Peer-sync holds no cleanup handle, so the transaction
+        // cannot be wrapped in `with_settings_gate` directly; the in-
+        // transaction check below the store lock gives the same admission
+        // point, and the gate's lock is never held across the action anyway.
+        let admission_cleanup = cleanup_service.clone();
+        sync.set_commit_admission(Some(Arc::new(move || {
+            if admission_cleanup
+                .as_ref()
+                .is_some_and(|service| service.is_settling())
+            {
+                Err("wait for history cleanup or a session launch to finish".to_owned())
+            } else {
+                Ok(())
+            }
+        })));
         peer_guard::install(sync, cleanup_service.as_ref(), &chats, guard_view);
     }
     let result = with_terminal(

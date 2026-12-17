@@ -93,10 +93,22 @@ const DIAL_FAILED: &str = "Desktop pairing or authentication failed. Check the a
 /// It receives the current settings and the projected settings and returns
 /// `Err(reason)` to **defer** the write while a guard condition holds (for
 /// example a host with an open terminal or chat would be removed, disabled, or
-/// retargeted). The reconciler retries on a later tick once the condition
-/// clears, and the reason is surfaced in [`PeerSync::status`]. This mirrors the
-/// deployed `saveSettings` active-session guards.
+/// retargeted). The authoritative check runs inside the store's commit
+/// transaction, against the staged candidate and the projection that will
+/// actually install — a save landing after the pre-transaction hint changes
+/// both, and the hint check is only a cheap pre-filter. The reconciler
+/// retries on a later tick once the condition clears, and the reason is
+/// surfaced in [`PeerSync::status`]. This mirrors the deployed `saveSettings`
+/// active-session guards.
 pub type PeerApplyGuard = dyn Fn(&Value, &Value) -> Result<(), String> + Send + Sync;
+
+/// An admission check the desktop installs alongside the apply guard, run
+/// inside the store's commit transaction right before a projection is
+/// installed. `Err(reason)` aborts the commit and defers it with that
+/// reason; the desktop uses it to fence cleanup and launch admission over
+/// the guarded commit. Because the check runs under the store lock, nothing
+/// between it and the install can slip in.
+pub type PeerCommitAdmission = dyn Fn() -> Result<(), String> + Send + Sync;
 
 // ---------------------------------------------------------------------------
 // Configuration and endpoint validation (mirrors peer-sync.cjs config/endpoint)
@@ -615,6 +627,9 @@ struct Inner {
     /// headless service); the desktop installs one so a remote update cannot
     /// remove, disable, or retarget a host with an open terminal or chat.
     apply_guard: Mutex<Option<Arc<PeerApplyGuard>>>,
+    /// The admission check run inside the commit transaction before a
+    /// projection installs; `None` means none is installed.
+    commit_admission: Mutex<Option<Arc<PeerCommitAdmission>>>,
     /// The reason the most recent projection was deferred by the guard, surfaced
     /// in `status` until the apply succeeds again.
     deferred: Mutex<Option<String>>,
@@ -661,6 +676,7 @@ impl PeerSync {
                 last_tabs: Mutex::new(Vec::new()),
                 failures: Mutex::new(HashMap::new()),
                 apply_guard: Mutex::new(None),
+                commit_admission: Mutex::new(None),
                 deferred: Mutex::new(None),
                 persist_lock: Mutex::new(()),
                 connections: Arc::new(Semaphore::new(MAX_SLOTS)),
@@ -681,6 +697,15 @@ impl PeerSync {
     pub fn set_apply_guard(&self, guard: Option<Arc<PeerApplyGuard>>) {
         if let Ok(mut slot) = self.inner.apply_guard.lock() {
             *slot = guard;
+        }
+    }
+
+    /// Install the commit admission check (see [`PeerCommitAdmission`]). It
+    /// runs inside the store transaction right before a projection installs,
+    /// fencing cleanup/launch admission over the guarded commit.
+    pub fn set_commit_admission(&self, admission: Option<Arc<PeerCommitAdmission>>) {
+        if let Ok(mut slot) = self.inner.commit_admission.lock() {
+            *slot = admission;
         }
     }
 
@@ -1311,80 +1336,115 @@ impl Inner {
         // leave with a concurrent local save. `project` validates the sections.
         let mut recaptured = false;
         let mut applied = false;
-        self.store
-            .commit_transaction(|candidate| {
-                recaptured = self
-                    .record_local_edits(candidate)
-                    .map_err(io::Error::other)?;
-                let records = {
-                    let state = self
-                        .state
-                        .lock()
-                        .map_err(|_| io::Error::other("State lock poisoned"))?;
-                    state.records.clone()
-                };
-                let projection =
-                    peer_state::project(candidate, &records).map_err(io::Error::other)?;
-                let deleted = deleted_sessions_value(&projection);
-                let still_changed = candidate.get("settings") != Some(&projection.settings)
-                    || candidate.get("workspace") != Some(&projection.workspace)
-                    || candidate.get("deletedSessions") != Some(&deleted)
-                    || candidate.get("attention") != Some(&projection.attention);
-                if still_changed {
-                    let old_connections = host_connection_keys(candidate.get("settings"));
-                    let new_connections = host_connection_keys(Some(&projection.settings));
-                    let deleted_set: HashSet<String> =
-                        projection.deleted_sessions.iter().cloned().collect();
-                    candidate["settings"] = projection.settings.clone();
-                    candidate["workspace"] = projection.workspace.clone();
-                    candidate["deletedSessions"] = deleted;
-                    if projection.attention.is_array() {
-                        candidate["attention"] = projection.attention.clone();
-                    }
-                    // Drop cached inventory for deleted sessions and for hosts
-                    // whose connection changed or vanished, so no stale cache
-                    // stays attached to the old connection.
-                    if let Some(units) = candidate
-                        .get_mut("cachedUnits")
-                        .and_then(Value::as_object_mut)
-                    {
-                        units.retain(|host_id, _| {
-                            if deleted_set.contains(host_id) {
-                                return false;
-                            }
-                            match (old_connections.get(host_id), new_connections.get(host_id)) {
-                                (Some(old), Some(next)) => old == next,
-                                _ => false,
-                            }
-                        });
-                        for rows in units.values_mut() {
-                            if let Some(list) = rows.as_array_mut() {
-                                list.retain(|unit| {
-                                    !deleted_set.contains(
-                                        unit.get("key").and_then(Value::as_str).unwrap_or_default(),
-                                    )
-                                });
-                            }
-                        }
-                    }
-                    applied = true;
-                    // Advance the persisted baseline to the post-projection
-                    // document so a restart never re-records an already-applied
-                    // remote value as a newer local revision that could beat a
-                    // legitimate offline edit.
-                    let next = peer_state::extract(candidate).map_err(io::Error::other)?;
-                    let mut state = self
-                        .state
-                        .lock()
-                        .map_err(|_| io::Error::other("State lock poisoned"))?;
-                    state.baseline = Some(next.clone());
-                    if let Ok(mut previous) = self.previous.lock() {
-                        *previous = next;
+        let mut deferred: Option<String> = None;
+        let committed = self.store.commit_transaction(|candidate| {
+            recaptured = self
+                .record_local_edits(candidate)
+                .map_err(io::Error::other)?;
+            let records = {
+                let state = self
+                    .state
+                    .lock()
+                    .map_err(|_| io::Error::other("State lock poisoned"))?;
+                state.records.clone()
+            };
+            let projection = peer_state::project(candidate, &records).map_err(io::Error::other)?;
+            let deleted = deleted_sessions_value(&projection);
+            let still_changed = candidate.get("settings") != Some(&projection.settings)
+                || candidate.get("workspace") != Some(&projection.workspace)
+                || candidate.get("deletedSessions") != Some(&deleted)
+                || candidate.get("attention") != Some(&projection.attention);
+            if still_changed {
+                // The authoritative guard check. The hint projection and
+                // the installed one can differ — a save landing after the
+                // hint changes the candidate and the re-captured record
+                // set — so the admission and apply guards are consulted
+                // here, under the store lock, against the candidate
+                // settings and the projection that will actually install.
+                // The pre-transaction check above stays as a cheap
+                // pre-filter; anything that moved is caught here.
+                if let Some(admission) = self
+                    .commit_admission
+                    .lock()
+                    .expect("Commit admission lock")
+                    .clone()
+                    && let Err(reason) = admission()
+                {
+                    deferred = Some(reason.clone());
+                    return Err(io::Error::other(reason));
+                }
+                if let Some(guard) = self.apply_guard.lock().expect("Apply guard lock").clone() {
+                    let current = candidate.get("settings").cloned().unwrap_or(Value::Null);
+                    if let Err(reason) = guard(&current, &projection.settings) {
+                        deferred = Some(reason.clone());
+                        return Err(io::Error::other(reason));
                     }
                 }
-                Ok(())
-            })
-            .map_err(|error| error.to_string())?;
+                let old_connections = host_connection_keys(candidate.get("settings"));
+                let new_connections = host_connection_keys(Some(&projection.settings));
+                let deleted_set: HashSet<String> =
+                    projection.deleted_sessions.iter().cloned().collect();
+                candidate["settings"] = projection.settings.clone();
+                candidate["workspace"] = projection.workspace.clone();
+                candidate["deletedSessions"] = deleted;
+                if projection.attention.is_array() {
+                    candidate["attention"] = projection.attention.clone();
+                }
+                // Drop cached inventory for deleted sessions and for hosts
+                // whose connection changed or vanished, so no stale cache
+                // stays attached to the old connection.
+                if let Some(units) = candidate
+                    .get_mut("cachedUnits")
+                    .and_then(Value::as_object_mut)
+                {
+                    units.retain(|host_id, _| {
+                        if deleted_set.contains(host_id) {
+                            return false;
+                        }
+                        match (old_connections.get(host_id), new_connections.get(host_id)) {
+                            (Some(old), Some(next)) => old == next,
+                            _ => false,
+                        }
+                    });
+                    for rows in units.values_mut() {
+                        if let Some(list) = rows.as_array_mut() {
+                            list.retain(|unit| {
+                                !deleted_set.contains(
+                                    unit.get("key").and_then(Value::as_str).unwrap_or_default(),
+                                )
+                            });
+                        }
+                    }
+                }
+                applied = true;
+                // Advance the persisted baseline to the post-projection
+                // document so a restart never re-records an already-applied
+                // remote value as a newer local revision that could beat a
+                // legitimate offline edit.
+                let next = peer_state::extract(candidate).map_err(io::Error::other)?;
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| io::Error::other("State lock poisoned"))?;
+                state.baseline = Some(next.clone());
+                if let Ok(mut previous) = self.previous.lock() {
+                    *previous = next;
+                }
+            }
+            Ok(())
+        });
+        if let Some(reason) = deferred {
+            // The guards rejected the projection this transaction would have
+            // installed: keep the deferred status, publish whatever local
+            // edits were captured (they are legitimate regardless of the
+            // deferred projection), and retry on a later tick.
+            self.set_deferred(Some(reason));
+            if captured || recaptured {
+                self.publish_records()?;
+            }
+            return Ok(());
+        }
+        committed.map_err(|error| error.to_string())?;
         self.clear_deferred();
         if captured || recaptured || applied {
             self.publish_records()?;
