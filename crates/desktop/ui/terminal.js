@@ -141,7 +141,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
     if (uploadingImage) return;
     if (image.size > 8 * 1024 * 1024) { setStatus('Clipboard PNG exceeds 8 MB.'); return; }
     uploadingImage = true;
-    const name = frame.name;
+    const { name, attachment } = frame;
     try {
       let png = image;
       if (image.type === 'image/jpeg') {
@@ -164,7 +164,8 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
       });
       await inputQueue;
       if (signal.aborted || !acceptingInput) return;
-      await invoke('terminal_paste_image', { name, png: encoded, bracketed: term.modes.bracketedPasteMode });
+      if (frame.attachment !== attachment) throw new Error('Terminal attachment changed; no image was uploaded');
+      await invoke('terminal_paste_image', { name, attachment, png: encoded, bracketed: term.modes.bracketedPasteMode });
       if (!signal.aborted) setStatus('Image path inserted. Review it before submitting.');
     } catch (error) { if (!signal.aborted) setStatus(`Image paste stopped: ${error}`); }
     finally { uploadingImage = false; }
@@ -209,7 +210,8 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
             setStatus(`Could not reconnect: ${error}`);
             break;
           }
-          continue;
+          // The replacement needs a fresh snapshot and attachment generation.
+          break;
         }
         if (batch.ready && !acceptingInput) {
           acceptingInput = true;

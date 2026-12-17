@@ -6,6 +6,7 @@ use crate::{cleanup::run_selected_helper, terminal::Preview};
 pub async fn terminal_paste_image(
     preview: tauri::State<'_, Preview>,
     name: String,
+    attachment: String,
     png: String,
     bracketed: bool,
 ) -> Result<(), String> {
@@ -16,7 +17,7 @@ pub async fn terminal_paste_image(
     if selected != name {
         return Err("Selected terminal changed; no image was uploaded".into());
     }
-    let attachment = preview.tool_attachment()?;
+    let attachment = preview.tool_attachment_for_upload(&attachment)?;
     let ssh = preview.selected_chat_host();
     drop(selection); // Transfers must never keep the user attached to this unit.
     let result = tauri::async_runtime::spawn_blocking(move || {

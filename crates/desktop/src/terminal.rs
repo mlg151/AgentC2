@@ -33,7 +33,7 @@ pub(super) struct Startup {
 
 struct Terminal {
     name: String,
-    attachment: Arc<()>,
+    attachment: Arc<String>,
     shared: Option<watch::Sender<TerminalObserver>>,
     input: Option<tokio::sync::mpsc::UnboundedSender<Input>>,
     history: Option<Arc<TerminalHistory>>,
@@ -151,17 +151,18 @@ impl Preview {
         Ok((selection, terminal.name.clone()))
     }
 
-    pub(super) fn tool_attachment(&self) -> Result<Arc<()>, String> {
+    pub(super) fn tool_attachment_for_upload(&self, expected: &str) -> Result<Arc<String>, String> {
         self.lock()?
             .as_ref()
+            .filter(|terminal| terminal.attachment.as_str() == expected)
             .map(|terminal| Arc::clone(&terminal.attachment))
-            .ok_or_else(|| "Terminal is detached".into())
+            .ok_or_else(|| "Terminal attachment changed; no image was uploaded".into())
     }
 
     pub(super) fn paste_tool_path(
         &self,
         name: &str,
-        attachment: &Arc<()>,
+        attachment: &Arc<String>,
         path: &str,
         bracketed: bool,
     ) -> Result<(), String> {
@@ -1138,6 +1139,7 @@ async fn reset_attachment(preview: &Preview, reconnect: bool) -> Result<(), Stri
                 let mut state = preview.lock()?;
                 let terminal = state.as_mut().ok_or("No terminal session selected")?;
                 terminal.view = None;
+                terminal.attachment = Arc::new(agentc2_core::launch::new_command_id());
                 terminal.stream.replace(stream)
             };
             display.send_replace(observer);
@@ -1151,7 +1153,7 @@ async fn reset_attachment(preview: &Preview, reconnect: bool) -> Result<(), Stri
         terminal.filter(|_| reconnect).map(|mut terminal| {
             terminal.view = None;
             terminal.stream = None;
-            terminal.attachment = Arc::new(());
+            terminal.attachment = Arc::new(agentc2_core::launch::new_command_id());
             terminal
         })
     })
@@ -1251,7 +1253,7 @@ impl Terminal {
     fn new(name: String) -> Self {
         Self {
             name,
-            attachment: Arc::new(()),
+            attachment: Arc::new(agentc2_core::launch::new_command_id()),
             shared: None,
             input: None,
             history: None,
@@ -1296,6 +1298,7 @@ pub(super) enum Snapshot {
     Ready {
         detachable: bool,
         name: String,
+        attachment: String,
         text: String,
         sequence: u64,
         cols: u16,
@@ -1334,6 +1337,7 @@ pub(super) async fn terminal_snapshot(preview: State<'_, Preview>) -> Result<Sna
             let snapshot = Snapshot::Ready {
                 detachable,
                 name: terminal.name.clone(),
+                attachment: terminal.attachment.as_ref().clone(),
                 text: std::mem::take(&mut frame.text),
                 sequence: frame.sequence,
                 cols: frame.cols,
@@ -1484,6 +1488,31 @@ mod tests {
             assert_eq!(plan.roe_profile, "gated", "{slug}");
             assert!(!plan.launch.contains("--dangerously"), "{slug}");
         }
+    }
+
+    #[tokio::test]
+    async fn same_name_reconnect_rejects_the_original_paste_attachment() {
+        let preview = Preview::new(
+            Startup {
+                name: Some("same-name".into()),
+                ssh: None,
+            },
+            ".".into(),
+        );
+        let origin = preview.lock().unwrap().as_ref().unwrap().attachment.clone();
+        assert!(preview.tool_attachment_for_upload(&origin).is_ok());
+        reset_attachment(&preview, true).await.unwrap();
+        let state = preview.lock().unwrap();
+        let replacement = state.as_ref().unwrap();
+        assert_eq!(replacement.name, "same-name");
+        assert_ne!(replacement.attachment, origin);
+        drop(state);
+        assert!(preview.tool_attachment_for_upload(&origin).is_err());
+        assert!(
+            preview
+                .paste_tool_path("same-name", &origin, "/fixture", false)
+                .is_err()
+        );
     }
 
     #[test]
