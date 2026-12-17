@@ -14,7 +14,7 @@ use std::{process::Stdio, sync::Arc, time::Duration};
 use agentc2_core::{peer_sync::PeerSync, workspace_store::WorkspaceStore};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
 };
 
@@ -27,6 +27,7 @@ const DRIVER: &str = concat!(
 struct Driver {
     child: tokio::process::Child,
     lines: BufReader<tokio::process::ChildStdout>,
+    stderr: BufReader<tokio::process::ChildStderr>,
     #[allow(dead_code)]
     electron_dir: tempfile::TempDir,
 }
@@ -44,13 +45,31 @@ impl Driver {
             .spawn()
             .expect("spawn the mixed-fleet node driver");
         let stdout = child.stdout.take().expect("driver stdout");
+        let stderr = child.stderr.take().expect("driver stderr");
         let mut driver = Self {
             child,
             lines: BufReader::new(stdout),
+            stderr: BufReader::new(stderr),
             electron_dir,
         };
         let paired = driver.expect_event("paired").await;
         (driver, paired)
+    }
+
+    /// Drain what the driver wrote to stderr so a failure carries a diagnosis
+    /// (a missing dependency or a platform error shows up here, not as a bare
+    /// "exited before answering").
+    async fn stderr_tail(&mut self) -> String {
+        let mut text = String::new();
+        let drained = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.stderr.read_to_string(&mut text),
+        )
+        .await;
+        if drained.is_err() || text.trim().is_empty() {
+            return String::new();
+        }
+        format!("; driver stderr: {}", text.trim())
     }
 
     async fn next_line(&mut self) -> Value {
@@ -60,7 +79,11 @@ impl Driver {
             .read_line(&mut line)
             .await
             .expect("read driver output");
-        assert!(read > 0, "the node driver exited before answering");
+        assert!(
+            read > 0,
+            "the node driver exited before answering{}",
+            self.stderr_tail().await
+        );
         serde_json::from_str(line.trim()).expect("driver output is JSON")
     }
 
@@ -90,7 +113,12 @@ impl Driver {
             let value = self.next_line().await;
             match value.get("event").and_then(Value::as_str) {
                 Some(name) if name == event => return value,
-                Some("error") => panic!("the node driver failed: {value}"),
+                Some("error") => {
+                    panic!(
+                        "the node driver failed: {value}{}",
+                        self.stderr_tail().await
+                    )
+                }
                 _ => continue,
             }
         }
