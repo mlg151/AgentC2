@@ -449,12 +449,8 @@ impl SyncState {
             Ok(bytes) => bytes,
             // A missing trust file is a fresh install. Any other read failure
             // must not silently discard the persisted trust state.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::fresh())
-            }
-            Err(error) => {
-                return Err(format!("Cannot read the saved desktop sync state: {error}"))
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::fresh()),
+            Err(error) => return Err(format!("Cannot read the saved desktop sync state: {error}")),
         };
         let saved: SyncState = serde_json::from_slice(&bytes)
             .map_err(|_| "Invalid saved desktop sync state".to_owned())?;
@@ -1097,7 +1093,9 @@ impl Inner {
             // A dial entry past the deadline belongs to a task that is wedged
             // or gone; drop it so reconnect can take over instead of waiting
             // forever. This is the deployed `connecting` set, made bounded.
-            dialing.retain(|_, started| now.saturating_sub(*started) < DIAL_TIMEOUT.as_millis() as u64);
+            dialing.retain(|_, started| {
+                now.saturating_sub(*started) < DIAL_TIMEOUT.as_millis() as u64
+            });
             for (id, peer) in state.peers.iter() {
                 if peer.url.is_empty() || outbound.contains_key(id) || dialing.contains_key(id) {
                     continue;
@@ -1297,12 +1295,7 @@ impl Inner {
         // an open terminal or chat would be removed, disabled, or retargeted.
         // Checked before the commit so a deferred reconcile never rewrites the
         // document; the reconciler retries on a later tick once it clears.
-        if let Some(guard) = self
-            .apply_guard
-            .lock()
-            .expect("Apply guard lock")
-            .clone()
-        {
+        if let Some(guard) = self.apply_guard.lock().expect("Apply guard lock").clone() {
             let current = document.get("settings").cloned().unwrap_or(Value::Null);
             if let Err(reason) = guard(&current, &projection.settings) {
                 self.set_deferred(Some(reason));
@@ -1368,8 +1361,7 @@ impl Inner {
                             if let Some(list) = rows.as_array_mut() {
                                 list.retain(|unit| {
                                     !deleted_set.contains(
-                                        unit.get("key").and_then(Value::as_str)
-                                            .unwrap_or_default(),
+                                        unit.get("key").and_then(Value::as_str).unwrap_or_default(),
                                     )
                                 });
                             }
@@ -1380,8 +1372,7 @@ impl Inner {
                     // document so a restart never re-records an already-applied
                     // remote value as a newer local revision that could beat a
                     // legitimate offline edit.
-                    let next =
-                        peer_state::extract(candidate).map_err(io::Error::other)?;
+                    let next = peer_state::extract(candidate).map_err(io::Error::other)?;
                     let mut state = self
                         .state
                         .lock()
@@ -1791,7 +1782,10 @@ fn connection_key(host: &Value) -> String {
     if host.get("kind").and_then(Value::as_str) == Some("local") {
         return "local".to_owned();
     }
-    let target = host.get("target").and_then(Value::as_str).unwrap_or_default();
+    let target = host
+        .get("target")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let port = host.get("port").and_then(Value::as_u64).unwrap_or_default();
     format!("ssh/{target}/{port}")
 }

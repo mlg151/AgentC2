@@ -386,9 +386,7 @@ async fn attention_acknowledge(
 /// reconciliation service; these commands are the narrow surface the renderer
 /// drives it through. Sync only binds its listener once `configure` enables
 /// it, so a preview that never configures stays offline.
-fn peer_sync<'a>(
-    state: tauri::State<'a, Option<Arc<PeerSync>>>,
-) -> Result<Arc<PeerSync>, String> {
+fn peer_sync<'a>(state: tauri::State<'a, Option<Arc<PeerSync>>>) -> Result<Arc<PeerSync>, String> {
     state
         .inner()
         .as_ref()

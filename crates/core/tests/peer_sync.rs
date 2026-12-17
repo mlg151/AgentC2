@@ -313,9 +313,8 @@ async fn restart_reconciles_without_losing_peers_or_data() {
 async fn applied_remote_value_survives_restart_as_the_peers_revision() {
     let dir_a = tempfile::tempdir().expect("a dir");
     let dir_b = tempfile::tempdir().expect("b dir");
-    let a_store = Arc::new(
-        WorkspaceStore::open(&dir_a.path().join("workspace.json")).expect("a store"),
-    );
+    let a_store =
+        Arc::new(WorkspaceStore::open(&dir_a.path().join("workspace.json")).expect("a store"));
     let a = PeerSync::open(dir_a.path(), Arc::clone(&a_store)).expect("a sync");
     a.configure(&json!({
         "enabled": true, "bindAddress": "127.0.0.1", "port": 0, "deviceName": "alpha",
@@ -324,9 +323,8 @@ async fn applied_remote_value_survives_restart_as_the_peers_revision() {
     .expect("configure a");
     let a_id = a.status()["id"].as_str().expect("a id").to_owned();
 
-    let b_store = Arc::new(
-        WorkspaceStore::open(&dir_b.path().join("workspace.json")).expect("b store"),
-    );
+    let b_store =
+        Arc::new(WorkspaceStore::open(&dir_b.path().join("workspace.json")).expect("b store"));
     let b = PeerSync::open(dir_b.path(), Arc::clone(&b_store)).expect("b sync");
     b.configure(&json!({
         "enabled": true, "bindAddress": "127.0.0.1", "port": 0, "deviceName": "beta",
@@ -343,8 +341,7 @@ async fn applied_remote_value_survives_restart_as_the_peers_revision() {
     .await
     .expect("connect");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !b
-        .status()["peers"]
+    while !b.status()["peers"]
         .as_array()
         .map(|peers| {
             peers
@@ -405,9 +402,8 @@ async fn applied_remote_value_survives_restart_as_the_peers_revision() {
     drop(b);
     drop(b_store);
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let b_store_2 = Arc::new(
-        WorkspaceStore::open(&dir_b.path().join("workspace.json")).expect("b store 2"),
-    );
+    let b_store_2 =
+        Arc::new(WorkspaceStore::open(&dir_b.path().join("workspace.json")).expect("b store 2"));
     let b_2 = PeerSync::open(dir_b.path(), Arc::clone(&b_store_2)).expect("b sync 2");
     b_2.configure(&json!({
         "enabled": true, "bindAddress": "127.0.0.1", "port": 0, "deviceName": "beta",
@@ -457,7 +453,10 @@ async fn a_single_use_invitation_admits_exactly_one_concurrent_handshake() {
         initiator_one.sync.connect(&url, &code),
         initiator_two.sync.connect(&url, &code),
     );
-    let admitted = [first, second].iter().filter(|result| result.is_ok()).count();
+    let admitted = [first, second]
+        .iter()
+        .filter(|result| result.is_ok())
+        .count();
     assert_eq!(
         admitted, 1,
         "a single-use invitation admitted more than one handshake"
@@ -489,9 +488,8 @@ async fn a_single_use_invitation_admits_exactly_one_concurrent_handshake() {
 #[test]
 fn an_unreadable_trust_file_is_not_silently_treated_as_fresh() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let store = Arc::new(
-        WorkspaceStore::open(&dir.path().join("workspace.json")).expect("open store"),
-    );
+    let store =
+        Arc::new(WorkspaceStore::open(&dir.path().join("workspace.json")).expect("open store"));
     std::fs::create_dir(dir.path().join("peer-sync.json")).expect("make dir");
     let result = PeerSync::open(dir.path(), store);
     assert!(
@@ -524,9 +522,8 @@ async fn a_public_bind_address_in_the_saved_config_is_rejected_before_binding() 
         serde_json::to_vec_pretty(&saved).expect("serialise saved state"),
     )
     .expect("write saved state");
-    let store = Arc::new(
-        WorkspaceStore::open(&dir.path().join("workspace.json")).expect("open store"),
-    );
+    let store =
+        Arc::new(WorkspaceStore::open(&dir.path().join("workspace.json")).expect("open store"));
     let sync = PeerSync::open(dir.path(), store).expect("open sync");
     let result = sync.start().await;
     assert!(
@@ -784,9 +781,8 @@ async fn reconnect_keeps_one_in_flight_dial_per_peer() {
     });
     std::fs::write(dir.path().join("peer-sync.json"), saved.to_string())
         .expect("write saved state");
-    let store = Arc::new(
-        WorkspaceStore::open(&dir.path().join("workspace.json")).expect("open store"),
-    );
+    let store =
+        Arc::new(WorkspaceStore::open(&dir.path().join("workspace.json")).expect("open store"));
     let sync = PeerSync::open(dir.path(), store).expect("load saved state");
     sync.configure(&json!({
         "enabled": true,
@@ -801,7 +797,10 @@ async fn reconnect_keeps_one_in_flight_dial_per_peer() {
     // reconnect would stack four dials on the same pending peer.
     tokio::time::sleep(Duration::from_millis(3500)).await;
     let dials = accepted.load(std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(dials, 1, "reconnect stacked {dials} dials on one pending peer");
+    assert_eq!(
+        dials, 1,
+        "reconnect stacked {dials} dials on one pending peer"
+    );
 
     sync.close();
 }
