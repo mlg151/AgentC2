@@ -11,7 +11,8 @@ async function main() {
   const browser = await chromium.launch({ executablePath: process.env.AGENTC2_PREVIEW_CHROMIUM || undefined });
   try {
     const page = await browser.newPage({ viewport: { width: 1120, height: 1140 } });
-    const origin = 'http://desktop-fixture.invalid';
+    // Route every request in-process; localhost gives the native shell Web Crypto.
+    const origin = 'http://localhost';
     await page.route('**/*', async (route) => {
       const url = new URL(route.request().url());
       if (url.origin !== origin) return route.abort();
@@ -51,6 +52,7 @@ async function main() {
             window.__test.saved = args.input;
             return structuredClone(status);
           case 'desktop_quit': window.__test.quit = true; return;
+          case 'workspace_snapshot': return { tabs: [], hosts: [], metadata: {}, settings: { hosts: [] } };
           case 'terminal_snapshot': return { status: 'disabled' };
           case 'terminal_inventory': return [];
           default: return null;
@@ -58,7 +60,9 @@ async function main() {
       } };
     });
     await page.goto(`${origin}/`);
-    await page.getByRole('button', { name: 'Remote access', exact: true }).click();
+    const open = page.getByRole('button', { name: 'Remote access', exact: true });
+    try { await open.click({ timeout: 5000 }); }
+    catch (error) { throw new Error(`Fixture shell did not mount: ${await page.locator('body').innerText()}`, { cause: error }); }
     const dialog = page.getByRole('dialog', { name: 'Remote access' });
     await dialog.getByText('Fixture phone').waitFor();
     await dialog.getByText(/Gateway running.*Checking Tailscale/).waitFor();
