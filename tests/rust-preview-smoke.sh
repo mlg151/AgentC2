@@ -327,6 +327,9 @@ wait_rendered() {
     sleep 0.15
   done
   printf 'Terminal did not render %s; see %s\n' "$text" "$evidence" >&2
+  # The job log is where a failure is read first; put the last rendered text
+  # (which carries any diagnostics) beside it instead of only in the artifact.
+  printf 'Last rendered text:\n%s\n' "$(cat "$evidence/rendered.txt" 2>/dev/null | head -20)" >&2
   return 1
 }
 if [[ ${AGENTC2_PREVIEW_CHECK_SSH_WORKTREE:-0} == 1 ]]; then
