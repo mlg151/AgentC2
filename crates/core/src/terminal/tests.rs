@@ -8,7 +8,7 @@ fn collects_a_nonzero_pty_exit_code() {
 
     let mut command = CommandBuilder::new("sh");
     command.args(["-c", "exit 37"]);
-    let attachment = spawn(command, dimensions(80, 24)).unwrap();
+    let attachment = spawn(command, dimensions(80, 24), true).unwrap();
     let mut stream = TerminalStream::from_attachment(attachment, 80, 24).unwrap();
     let observer = stream.observer();
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -345,7 +345,7 @@ fn local_pty_resizes_and_detaches_without_stopping_tmux() {
         command
             .get_argv_mut()
             .splice(1..1, ["-S".into(), server.0.as_os_str().into()]);
-        let attachment = spawn(command, dimensions(80, 24)).unwrap();
+        let attachment = spawn(command, dimensions(80, 24), true).unwrap();
         TerminalStream::from_attachment(attachment, 80, 24).unwrap()
     };
     let wait_subscribe = |terminal: &TerminalStream| {
@@ -599,6 +599,7 @@ fn check_phone_observer(
                 Some(source),
                 None,
                 Default::default(),
+                None,
                 None,
                 None,
             ));

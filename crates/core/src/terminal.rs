@@ -29,6 +29,11 @@ pub struct Attachment {
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     master: Box<dyn MasterPty + Send>,
     input: Box<dyn Write + Send>,
+    /// True only for a local tmux attachment, whose client exit code is the
+    /// pane's exit evidence. An SSH attachment's client exit code is the ssh
+    /// client's own status — a dropped connection must never be claimed as a
+    /// failed managed process.
+    verified_exit: bool,
 }
 
 impl Attachment {
@@ -39,7 +44,18 @@ impl Attachment {
         cols: u16,
         rows: u16,
     ) -> PtyResult<Self> {
-        spawn(attach_command(route, name, home)?, dimensions(cols, rows))
+        let verified_exit = matches!(route, Route::Local);
+        spawn(
+            attach_command(route, name, home)?,
+            dimensions(cols, rows),
+            verified_exit,
+        )
+    }
+
+    /// Whether this attachment's exit code is pane-exit evidence (local tmux
+    /// attachment only).
+    pub fn verified_exit(&self) -> bool {
+        self.verified_exit
     }
 
     pub fn reader(&self) -> PtyResult<Box<dyn Read + Send>> {
@@ -83,7 +99,7 @@ pub(crate) fn dimensions(cols: u16, rows: u16) -> PtySize {
     }
 }
 
-fn spawn(command: CommandBuilder, size: PtySize) -> PtyResult<Attachment> {
+fn spawn(command: CommandBuilder, size: PtySize, verified_exit: bool) -> PtyResult<Attachment> {
     let pair = native_pty_system().openpty(size)?;
     let input = pair.master.take_writer()?;
     let child = pair.slave.spawn_command(command)?;
@@ -91,6 +107,7 @@ fn spawn(command: CommandBuilder, size: PtySize) -> PtyResult<Attachment> {
         child: Arc::new(Mutex::new(child)),
         master: pair.master,
         input,
+        verified_exit,
     })
 }
 

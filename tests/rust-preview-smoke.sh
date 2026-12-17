@@ -389,13 +389,21 @@ if [[ ${AGENTC2_PREVIEW_CHECK_ATTENTION:-0} != 1 ]]; then
 fi
 if [[ ${AGENTC2_PREVIEW_CHECK_ATTENTION:-0} == 1 ]]; then
   wait_rendered 'Attention' "$evidence/attention.png"
-  # Only the newest retained event is reduced on startup, so one item shows.
-  [[ $(<"$evidence/rendered.txt") == *'1 session needs attention'* ]]
+  # The first run reduces the whole retained log once, exactly as the deployed
+  # reducer does: working events never raise, so the finished turn and the
+  # permission request both show.
+  [[ $(<"$evidence/rendered.txt") == *'2 sessions need attention'* ]]
   [[ $(<"$evidence/rendered.txt") == *'permission for Bash'* ]]
-  # Acknowledging persists the signature and empties the inbox.
+  # Acknowledging persists the signature; each ack empties one item.
   # OCR may prefix the label with a stray mark, so match the word inside it.
-  read -r click_x click_y < <(tesseract "$evidence/attention.png" stdout --psm 6 tsv 2>/dev/null |
-    awk '$1 == 5 && index($12, "Acknowledge") && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
+  ack_click() {
+    tesseract "$1" stdout --psm 6 tsv 2>/dev/null |
+      awk '$1 == 5 && index($12, "Acknowledge") && !index($12, "Acknowledged") && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }'
+  }
+  read -r click_x click_y < <(ack_click "$evidence/attention.png")
+  xdotool mousemove --window "$window" "$click_x" "$click_y" click 1
+  wait_rendered '1 session needs attention' "$evidence/attention-partial.png"
+  read -r click_x click_y < <(ack_click "$evidence/attention-partial.png")
   xdotool mousemove --window "$window" "$click_x" "$click_y" click 1
   wait_rendered 'Nothing needs attention' "$evidence/attention-acknowledged.png"
   grep -q 'hook:e3' "$attention_state/agentc2-preview-attention.v1.json"

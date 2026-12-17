@@ -70,6 +70,7 @@ impl Fixture {
             assets,
             None,
             None,
+            None,
         ));
         Self { addr, cookie, task }
     }
@@ -422,6 +423,7 @@ async fn claims_one_invitation_and_pairs_only_one_temporary_device() {
         CompanionAssets::default(),
         None,
         Some(invitation),
+        None,
     ));
     let server = Fixture { addr, cookie, task };
     let path = "/api/v1/pair";
@@ -546,6 +548,7 @@ async fn refuses_a_twenty_first_paired_device_like_the_deployed_gateway() {
             CompanionAssets::default(),
             None,
             Some(invite),
+            None,
         )),
     };
     let response = pair(&fixture, ORIGIN, "/api/v1/pair", &token).await;
@@ -582,6 +585,7 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             CompanionAssets::default(),
             Some(log),
             invite,
+            None,
         ));
         Fixture { addr, cookie, task }
     };
@@ -672,6 +676,7 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             None,
             CompanionAssets::default(),
             Some(RevocationLog::open(directory.path()).unwrap()),
+            None,
             None
         )
         .await
@@ -693,6 +698,7 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             None,
             CompanionAssets::default(),
             Some(RevocationLog::open(directory.path()).unwrap()),
+            None,
             None
         )
         .await
@@ -756,6 +762,7 @@ async fn persisted_logout_survives_restart_with_the_original_pairing_snapshot() 
             None,
             CompanionAssets::default(),
             Some(log),
+            None,
             None,
         ));
         Fixture { addr, cookie, task }
@@ -923,6 +930,7 @@ async fn bounds_the_authenticated_connection_count_and_disallows_wildcard_bind()
             None,
             CompanionAssets::default(),
             None,
+            None,
             None
         )
         .await
@@ -1004,6 +1012,7 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
         None,
         None,
         CompanionAssets::default(),
+        None,
         None,
         None,
     ));
@@ -1098,4 +1107,220 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
     let entry = store.document().unwrap()["workspace"]["metadata"][key].clone();
     assert_eq!(entry["pinned"], json!(true));
     assert_eq!(entry["project"], json!("desktop project"));
+}
+
+#[cfg(unix)]
+async fn connect_ws(addr: SocketAddr, cookie: &str) -> Socket {
+    let mut request = format!("ws://{addr}/api/v1/socket")
+        .into_client_request()
+        .unwrap();
+    let headers = request.headers_mut();
+    headers.insert("host", HOST.parse().unwrap());
+    headers.insert("origin", ORIGIN.parse().unwrap());
+    headers.insert("cookie", cookie.parse().unwrap());
+    connect_async(request).await.unwrap().0
+}
+
+#[cfg(unix)]
+fn private_attention_dir() -> tempfile::TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    directory
+}
+
+/// The desktop raises these items into the shared store; the phone must see
+/// them seeded from the store rather than starting empty.
+#[cfg(unix)]
+fn seed_shared_store(log: &std::sync::Arc<agentc2_core::attention_log::AttentionLog>) {
+    use agentc2_core::attention_log::Item;
+    log.transaction(|state| {
+        state.items.push(Item {
+            id: "item-1".into(),
+            session: "hq-aaaaaaaaaaaa".into(),
+            signature: "hook:a".into(),
+            kind: "completed".into(),
+            detail: "Turn finished.".into(),
+            confidence: "confirmed".into(),
+            at: "2026-01-01T00:00:00Z".into(),
+            acknowledged: false,
+            request_id: None,
+            provider: String::new(),
+        });
+        state.items.push(Item {
+            id: "item-2".into(),
+            session: "hq-aaaaaaaaaaaa".into(),
+            signature: "hook:b".into(),
+            kind: "input".into(),
+            detail: "Check the terminal.".into(),
+            confidence: "inferred".into(),
+            at: "2026-01-01T00:00:01Z".into(),
+            acknowledged: false,
+            request_id: None,
+            provider: String::new(),
+        });
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[cfg(unix)]
+async fn start_listener(
+    access: AccessState,
+    attention: Option<std::sync::Arc<agentc2_core::attention_log::AttentionLog>>,
+) -> (SocketAddr, JoinHandle<std::io::Result<()>>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bootstrap = Bootstrap {
+        settings: json!({"hosts": []}),
+        metadata: json!({}),
+        attention: Value::Array(Vec::new()),
+    };
+    let task = tokio::spawn(serve(
+        listener,
+        access,
+        bootstrap,
+        None,
+        None,
+        None,
+        CompanionAssets::default(),
+        None,
+        None,
+        attention,
+    ));
+    (addr, task)
+}
+
+/// The gateway seeds its inbox from the shared store the desktop commits to,
+/// phone acknowledgements land in that one store, and they survive a restart:
+/// "all" commits the concrete ids present at commit time, never a flag that
+/// would swallow future items.
+#[cfg(unix)]
+#[tokio::test]
+async fn phone_acknowledgements_survive_a_listener_restart() {
+    let directory = private_attention_dir();
+    let (access, cookie) = access_fixture();
+
+    // First run: the desktop has raised two items; acknowledge one, then all.
+    let log = std::sync::Arc::new(
+        agentc2_core::attention_log::AttentionLog::open(directory.path()).unwrap(),
+    );
+    seed_shared_store(&log);
+    let (addr, task) = start_listener(access, Some(log.clone())).await;
+    let mut socket = connect_ws(addr, &cookie).await;
+    assert_eq!(message(&mut socket).await["event"], "connected");
+    socket
+        .send(Message::Text(
+            json!({"id": "ack-1", "method": "acknowledge", "args": ["item-1"]})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let reply = message(&mut socket).await;
+    assert_eq!(reply["id"], "ack-1");
+    let items = reply["result"]["attention"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "the phone sees the seeded inbox");
+    assert_eq!(items[0]["id"], "item-1");
+    assert_eq!(
+        items[0]["sessionKey"], "default/tmux:hq-aaaaaaaaaaaa",
+        "seeded items carry host-qualified session keys"
+    );
+    assert_eq!(items[0]["acknowledged"], true);
+    assert_eq!(
+        items[1]["acknowledged"], false,
+        "only the acknowledged item flips"
+    );
+    socket
+        .send(Message::Text(
+            json!({"id": "ack-2", "method": "acknowledge", "args": ["all"]})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let reply = message(&mut socket).await;
+    assert_eq!(reply["id"], "ack-2");
+    drop(socket);
+    task.abort();
+    let _ = task.await;
+
+    // Restart: a fresh store handle on the same directory restores both
+    // acknowledgements — the desktop reads the same file. The first handle
+    // must go first: the exclusive lock lives until every clone is dropped.
+    let (access, _) = access_fixture();
+    drop(log);
+    let log = std::sync::Arc::new(
+        agentc2_core::attention_log::AttentionLog::open(directory.path()).unwrap(),
+    );
+    let state = log.load().unwrap();
+    assert!(
+        state.items.iter().all(|item| item.acknowledged),
+        "the single store committed both acknowledgements"
+    );
+    let (addr, task) = start_listener(access, Some(log)).await;
+    let mut socket = connect_ws(addr, &cookie).await;
+    assert_eq!(message(&mut socket).await["event"], "connected");
+    socket
+        .send(Message::Text(
+            json!({"id": "inventory", "method": "inventory", "args": []})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let reply = message(&mut socket).await;
+    assert_eq!(reply["id"], "inventory");
+    let items = reply["result"]["attention"].as_array().unwrap();
+    assert_eq!(items[0]["acknowledged"], true, "a restart restores item-1");
+    assert_eq!(
+        items[1]["acknowledged"], true,
+        "\"all\" persisted the concrete id it acknowledged"
+    );
+    drop(socket);
+    task.abort();
+    let _ = task.await;
+}
+
+/// A storage failure is reported, never swallowed: with the store directory
+/// unwritable, an acknowledgement answers with an error instead of pretending
+/// to have saved.
+#[cfg(unix)]
+#[tokio::test]
+async fn acknowledgement_reports_storage_failure() {
+    let directory = private_attention_dir();
+    let (access, cookie) = access_fixture();
+    let log = std::sync::Arc::new(
+        agentc2_core::attention_log::AttentionLog::open(directory.path()).unwrap(),
+    );
+    seed_shared_store(&log);
+    let (addr, task) = start_listener(access, Some(log)).await;
+    let mut socket = connect_ws(addr, &cookie).await;
+    assert_eq!(message(&mut socket).await["event"], "connected");
+    // Make the store directory unwritable so the commit cannot land.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    }
+    socket
+        .send(Message::Text(
+            json!({"id": "ack-1", "method": "acknowledge", "args": ["item-1"]})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let reply = message(&mut socket).await;
+    assert_eq!(reply["id"], "ack-1");
+    assert!(
+        reply.get("error").and_then(Value::as_str).is_some(),
+        "the storage failure must reach the phone: {reply}"
+    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    drop(socket);
+    task.abort();
+    let _ = task.await;
 }

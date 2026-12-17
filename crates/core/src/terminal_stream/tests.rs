@@ -174,3 +174,21 @@ fn discarded_subscriptions_release_capacity_even_without_output() {
     subscribers.pop();
     assert!(output.subscribe().is_ok());
 }
+
+#[test]
+fn an_unverified_exit_carries_its_code_without_claiming_a_failure() {
+    // A dropped SSH attachment or an unconfirmed exit still closes the stream
+    // with a code for display, but the code is not pane-exit evidence.
+    let mut output = Output::new(80, 24);
+    output.close_unverified(255);
+    assert_eq!(output.exit_code, Some(255));
+    assert!(!output.exit_verified);
+    let mut verified = Output::new(80, 24);
+    verified.close(0);
+    assert_eq!(verified.exit_code, Some(0));
+    assert!(verified.exit_verified);
+    // Closing again is idempotent and cannot upgrade the evidence.
+    output.close(0);
+    assert_eq!(output.exit_code, Some(255));
+    assert!(!output.exit_verified);
+}
