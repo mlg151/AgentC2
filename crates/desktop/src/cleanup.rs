@@ -154,12 +154,11 @@ fn run_helper_source(
 }
 
 /// Session tools use the same configured route and strict deployed helper transport.
-pub(crate) fn run_configured_helper(
-    document: &Value,
-    host: &str,
-    mut payload: Value,
-) -> io::Result<Value> {
-    let route = route_for(document, host)?;
+pub(crate) fn run_oporder_helper(document: &Value, mut payload: Value) -> io::Result<Value> {
+    let route = route_for(
+        document,
+        payload["order"]["hostId"].as_str().unwrap_or_default(),
+    )?;
     run_helper(&route, &mut payload, "session tool", None)
 }
 

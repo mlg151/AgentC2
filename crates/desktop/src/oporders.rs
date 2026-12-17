@@ -7,7 +7,7 @@ use std::{
 use agentc2_core::{cleanup::CleanupService, workspace_store::WorkspaceStore};
 use serde_json::{Value, json};
 
-use crate::{WorkspaceHandle, cleanup::run_configured_helper};
+use crate::{WorkspaceHandle, cleanup::run_oporder_helper};
 
 #[derive(Default)]
 pub struct OpOrders(Mutex<Option<Review>>);
@@ -109,10 +109,6 @@ impl OpOrders {
     }
 }
 
-fn host(payload: &Value) -> &str {
-    payload["order"]["hostId"].as_str().unwrap_or_default()
-}
-
 #[tauri::command]
 pub async fn oporder_tool(
     workspace: tauri::State<'_, Option<WorkspaceHandle>>,
@@ -133,15 +129,13 @@ pub async fn oporder_tool(
                 "preview" => {
                     let document = store.current_document()?;
                     reviews.preview(&document, input.clone(), |payload| {
-                        run_configured_helper(&document, &host(&payload).to_owned(), payload)
+                        run_oporder_helper(&document, payload)
                     })
                 }
                 "apply" => reviews.apply(
                     &store,
                     input.as_str().unwrap_or_default(),
-                    |document, payload| {
-                        run_configured_helper(document, &host(&payload).to_owned(), payload)
-                    },
+                    run_oporder_helper,
                 ),
                 "cancel" => reviews.cancel().map(|()| Value::Null),
                 "pause" => {

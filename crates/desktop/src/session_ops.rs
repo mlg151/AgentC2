@@ -809,7 +809,7 @@ mod tests {
         };
         let mut launch = request(Some("codex"), Some("terminal"));
         launch.preset_id = Some("codex-full".into());
-        let plan = provider_plan(&launch, &[preset.clone()], "/bin/sh", None).unwrap();
+        let plan = provider_plan(&launch, std::slice::from_ref(&preset), "/bin/sh", None).unwrap();
         assert_eq!(plan.preset_id, "codex-full");
         assert!(plan.launch.contains("codex"));
         // A preset of another provider is unavailable, as deployed.
@@ -837,7 +837,13 @@ mod tests {
         let mut launch = request(Some("codex"), Some("terminal"));
         launch.preset_id = Some("gated-codex".into());
         launch.cwd = String::new();
-        let plan = provider_plan(&launch, &[preset.clone()], "/bin/sh", Some("gated")).unwrap();
+        let plan = provider_plan(
+            &launch,
+            std::slice::from_ref(&preset),
+            "/bin/sh",
+            Some("gated"),
+        )
+        .unwrap();
         assert_eq!(plan.cwd, "/work/preset");
         assert_eq!(plan.instructions, "preset instructions");
         assert_eq!(plan.roe_profile, "gated");
