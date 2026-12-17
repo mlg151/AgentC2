@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Run inside a disposable Xvfb display, with a freshly built amd64 preview package.
 set -euo pipefail
+trap 'printf "Packaged preview assertion failed at line %s\n" "$LINENO" >&2' ERR
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+source "$root/tests/helpers/rust-preview-ocr.sh"
 package=$(realpath -m -- "${1:-"$root/target/debug/bundle/deb/AgentC2 Rust Preview_0.1.0_amd64.deb"}")
 if [[ ! -s $package ]]; then
   printf 'Packaged preview is missing or empty: %s\n' "$package" >&2
@@ -306,29 +308,8 @@ wait_rendered() {
   local deadline=$((SECONDS + 30))
   while ((SECONDS < deadline)); do
     import -window "$window" "$image"
-    if [[ -n $crop ]]; then
-      convert "$image" -crop "$crop" +repage png:- | tesseract stdin stdout --psm 6 >"$evidence/rendered.txt" 2>/dev/null
-    else
-      tesseract "$image" stdout --psm 6 >"$evidence/rendered.txt" 2>/dev/null
-    fi
+    preview_ocr "$image" "$crop" >"$evidence/rendered.txt"
     if grep -Fq -- "$text" "$evidence/rendered.txt"; then return 0; fi
-    local region=''
-    case $text in
-      'FIXTURE READY'|'RECEIVED AGENTC2') region='520x130+296+128' ;;
-      'Connected to tmux') region='700x33+8+37' ;;
-    esac
-    if [[ -n $region ]]; then
-      # The native CI captures show these lines, but page OCR mixed them up
-      # with nearby controls. Magnify just the rendered terminal or status.
-      convert "$image" -crop "$region" +repage -colorspace Gray -negate -resize 200% png:- |
-        tesseract stdin stdout --psm 6 >"$evidence/rendered.txt" 2>/dev/null
-      if grep -Fq -- "$text" "$evidence/rendered.txt"; then return 0; fi
-    fi
-    # Uniform-block segmentation drops some mixed layouts; page segmentation reads them.
-    if [[ -z $crop ]]; then
-      tesseract "$image" stdout --psm 3 >"$evidence/rendered.txt" 2>/dev/null
-      if grep -Fq -- "$text" "$evidence/rendered.txt"; then return 0; fi
-    fi
     sleep 0.15
   done
   printf 'Terminal did not render %s; see %s\n' "$text" "$evidence" >&2
@@ -339,7 +320,7 @@ if [[ ${AGENTC2_PREVIEW_CHECK_ATTACH:-0} == 1 ]]; then
   [[ -z $(tmux_cmd list-clients -t "=$session") ]]
   xdotool mousemove --window "$window" 85 79 click 1
   wait_rendered 'Filter tmux sessions' "$evidence/inventory-filter.png" '275x300+15+110'
-  read -r filter_x filter_y < <(tesseract "$evidence/inventory-filter.png" stdout --psm 6 tsv 2>/dev/null |
+  read -r filter_x filter_y < <(preview_ocr "$evidence/inventory-filter.png" "" tsv |
     awk '$1 == 5 && $12 == "Filter" && $8 > 110 && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
   xdotool mousemove --window "$window" "$filter_x" "$filter_y" click 1
   xdotool type --clearmodifiers 'exited'
@@ -353,7 +334,7 @@ if [[ ${AGENTC2_PREVIEW_CHECK_ATTACH:-0} == 1 ]]; then
   [[ -z $(tmux_cmd list-clients -t "=$session") ]]
   xdotool type --clearmodifiers 'MANAGED CoDeX'
   wait_rendered 'Attach' "$evidence/attach.png" '275x400+15+200'
-  read -r click_x click_y < <(tesseract "$evidence/attach.png" stdout --psm 6 tsv 2>/dev/null |
+  read -r click_x click_y < <(preview_ocr "$evidence/attach.png" "" tsv |
     awk '$1 == 5 && $12 == "Attach" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
   # A stale browser row must not authorize an attachment after tmux changes.
   tmux_cmd set-option -u -t "$session" @hq_provider
@@ -383,8 +364,8 @@ if [[ ${AGENTC2_PREVIEW_CHECK_CREATE:-0} != 1 ]]; then
   wait_rendered 'Connected to tmux' "$evidence/connected.png"
 fi
 if [[ ${AGENTC2_PREVIEW_CHECK_RESOURCES:-0} == 1 ]]; then
-  read -r resources_x resources_y < <(tesseract "$evidence/connected.png" stdout --psm 6 tsv 2>/dev/null |
-    awk '$1 == 5 && $12 == "Local" && $8 < 110 && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
+  read -r resources_x resources_y < <(preview_ocr "$evidence/connected.png" "" tsv |
+    awk '$1 == 5 && $12 == "resources" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
   xdotool mousemove --window "$window" "$resources_x" "$resources_y" click 1
   wait_rendered 'Memory used:' "$evidence/local-host-resources.png" '550x310+225+170'
   [[ $(<"$evidence/rendered.txt") == *'Root filesystem free:'* ]]
@@ -400,7 +381,9 @@ fi
 if [[ ${AGENTC2_PREVIEW_CHECK_HISTORY:-0} == 1 ]]; then
   [[ $(<"$evidence/rendered.txt") != *'SCROLLBACK FIXTURE'* ]]
   history_state=$(tmux_cmd display-message -p -t "$pane" '#{pane_width}x#{pane_height}:#{pane_in_mode}')
-  xdotool mousemove --window "$window" 202 79 click 1
+  read -r history_x history_y < <(preview_ocr "$evidence/connected.png" '' tsv |
+    awk '$1 == 5 && tolower($12) ~ /history$/ && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
+  xdotool mousemove --window "$window" "$history_x" "$history_y" click 1
   # Ignore the dimmed terminal behind the dialog when reading its contents.
   modal_x=100 modal_y=80
   modal_crop="800x450+$modal_x+$modal_y"
@@ -414,8 +397,7 @@ if [[ ${AGENTC2_PREVIEW_CHECK_HISTORY:-0} == 1 ]]; then
   xdotool click 1 key Home
   wait_rendered 'SCROLLBACK FIXTURE FIRST' "$evidence/history-keyboard.png" "$modal_crop"
   # Copy visible history into the real X11 clipboard, then paste it into Find.
-  if ! read -r copy_start copy_end copy_y find_x find_y < <(convert "$evidence/history-keyboard.png" -crop "$modal_crop" +repage png:- |
-    tesseract stdin stdout --psm 6 tsv 2>/dev/null |
+  if ! read -r copy_start copy_end copy_y find_x find_y < <(preview_ocr "$evidence/history-keyboard.png" "$modal_crop" tsv |
     awk -v left="$modal_x" -v top="$modal_y" '$1 == 5 && $12 == "Find" { fx=int($7+$9/2)+left; fy=int($8+$10/2)+top }
          $1 == 5 && $12 == "SCROLLBACK" { x=$7+left-1; y=int($8+$10/2)+top }
          $1 == 5 && $12 == "FIRST" && x && fx && !found++ { print x, $7+$9+left+3, y, fx, fy }'); then
@@ -458,7 +440,7 @@ if [[ ${AGENTC2_PREVIEW_CHECK_ATTENTION:-0} == 1 ]]; then
   # Acknowledging persists the signature; each ack empties one item.
   # OCR may prefix the label with a stray mark, so match the word inside it.
   ack_click() {
-    tesseract "$1" stdout --psm 6 tsv 2>/dev/null |
+    preview_ocr "$1" "" tsv |
       awk '$1 == 5 && index($12, "Acknowledge") && !index($12, "Acknowledged") && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }'
   }
   read -r click_x click_y < <(ack_click "$evidence/attention.png")
@@ -476,18 +458,18 @@ if [[ ${AGENTC2_PREVIEW_CHECK_WORKSPACE:-0} == 1 ]]; then
     [[ $(<"$evidence/rendered.txt") == *"$text"* ]]
   done
   [[ $(<"$evidence/rendered.txt") != *'Disabled fixture'* ]]
-  read -r search_x search_y < <(tesseract "$evidence/workspace.png" stdout --psm 6 tsv 2>/dev/null |
+  read -r search_x search_y < <(preview_ocr "$evidence/workspace.png" "" tsv |
     awk '$1 == 5 && $12 == "Search" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
   xdotool mousemove --window "$window" "$search_x" "$search_y" click 1
   xdotool type --clearmodifiers 'LOCAL terminal'
-  wait_rendered 'Cached sessions shown: 1' "$evidence/workspace-searched.png" '285x480+0+110'
+  wait_rendered 'Cached sessions shown: 1' "$evidence/workspace-searched.png" '285x540+0+110'
   [[ $(<"$evidence/rendered.txt") == *'Local fixture'* && $(<"$evidence/rendered.txt") != *'Primary fixture'* ]]
-  read -r pin_x pin_y < <(tesseract "$evidence/workspace-searched.png" stdout --psm 6 tsv 2>/dev/null |
+  read -r pin_x pin_y < <(preview_ocr "$evidence/workspace-searched.png" "" tsv |
     awk '$1 == 5 && $12 == "Pinned" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
   xdotool mousemove --window "$window" "$pin_x" "$pin_y" click 1
-  wait_rendered 'No matching cached sessions' "$evidence/workspace-no-matches.png" '285x480+0+110'
+  wait_rendered 'No matching cached sessions' "$evidence/workspace-no-matches.png" '285x540+0+110'
   xdotool mousemove --window "$window" "$search_x" "$search_y" click 1 key ctrl+a BackSpace
-  wait_rendered 'Primary fixture' "$evidence/workspace-pinned.png" '285x480+0+110'
+  wait_rendered 'Primary fixture' "$evidence/workspace-pinned.png" '285x540+0+110'
   [[ $(<"$evidence/rendered.txt") != *'Local fixture'* ]]
   if [[ ${AGENTC2_PREVIEW_CHECK_PIN_EXPORT:-0} == 1 ]]; then
     # The export control sits below the fold of the scrolling roster, so scroll it
@@ -495,10 +477,10 @@ if [[ ${AGENTC2_PREVIEW_CHECK_WORKSPACE:-0} == 1 ]]; then
     xdotool mousemove --window "$window" 150 400 click --repeat 6 5
     sleep 0.3
     import -window "$window" "$evidence/workspace-export-visible.png"
-    read -r export_x export_y < <(tesseract "$evidence/workspace-export-visible.png" stdout --psm 6 tsv 2>/dev/null |
+    read -r export_x export_y < <(preview_ocr "$evidence/workspace-export-visible.png" "" tsv |
       awk '$1 == 5 && index($12, "Export") && $8 > 300 && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
     xdotool mousemove --window "$window" "$export_x" "$export_y" click 1
-    wait_rendered 'Workspace copy exported.' "$evidence/workspace-pin-export.png" '285x480+0+110'
+    wait_rendered 'Workspace copy exported.' "$evidence/workspace-pin-export.png" '285x540+0+110'
     node - "$workspace" "$export_copy" <<'JS'
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
@@ -514,12 +496,12 @@ JS
     xdotool mousemove --window "$window" 150 400 click --repeat 6 5
     sleep 0.3
     import -window "$window" "$evidence/workspace-export-visible.png"
-    read -r edit_x edit_y < <(tesseract "$evidence/workspace-export-visible.png" stdout --psm 6 tsv 2>/dev/null |
+    read -r edit_x edit_y < <(preview_ocr "$evidence/workspace-export-visible.png" "" tsv |
       awk '$1 == 5 && $12 == "Edit" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
     xdotool mousemove --window "$window" "$edit_x" "$edit_y" click 1 key Tab ctrl+a
     xdotool type --clearmodifiers 'Offline project'
     xdotool key Return
-    wait_rendered 'Workspace copy exported.' "$evidence/workspace-project-export.png" '285x480+0+110'
+    wait_rendered 'Workspace copy exported.' "$evidence/workspace-project-export.png" '285x540+0+110'
     node - "$workspace" "$export_copy" <<'JS'
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
@@ -539,7 +521,7 @@ JS
     wait_rendered 'Second line' "$evidence/workspace-notes-form.png"
     xdotool key Tab Return
     xdotool mousemove --window "$window" 170 500 click --repeat 12 4
-    wait_rendered 'Workspace copy exported.' "$evidence/workspace-notes-export.png" '285x480+0+110'
+    wait_rendered 'Workspace copy exported.' "$evidence/workspace-notes-export.png" '285x540+0+110'
     node - "$workspace" "$export_copy" <<'JS'
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
@@ -560,23 +542,22 @@ if [[ ${AGENTC2_PREVIEW_CHECK_CHAT:-0} == 1 ]]; then
   # Only the base fixture leaves room for the rename control; the prepared
   # pagination fixture starts with a full inventory instead.
   if [[ ${AGENTC2_PREVIEW_CHECK_CHAT_PAGES:-0} != 1 ]]; then
-    read -r click_x click_y < <(tesseract "$evidence/chat-snapshot.png" stdout --psm 6 tsv 2>/dev/null |
+    read -r click_x click_y < <(preview_ocr "$evidence/chat-snapshot.png" "" tsv |
       awk '$1 == 5 && $12 == "Pending" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
     xdotool mousemove --window "$window" "$click_x" "$click_y" click 1
+    # The editor is below the transcript in the scrolling sidebar.
+    wait_rendered 'Starting remote provider' "$evidence/chat-rename-open.png"
+    xdotool mousemove --window "$window" 170 580 click --repeat 18 5
     wait_rendered 'Check a new title' "$evidence/chat-rename-open.png"
     # The field fills the sidebar a fixed offset under its label.
-    read -r click_x click_y < <(tesseract "$evidence/chat-rename-open.png" stdout --psm 6 tsv 2>/dev/null |
+    read -r click_x click_y < <(preview_ocr "$evidence/chat-rename-open.png" "" tsv |
       awk '$1 == 5 && $12 == "title" { y=int($8 + $10 / 2) } END { if (y) print 140, y + 32 }')
     xdotool mousemove --window "$window" "$click_x" "$click_y" click 1
     xdotool type --clearmodifiers 'Package renamed'
     wait_rendered 'Check rename' "$evidence/chat-rename-typed.png"
     if [[ ${AGENTC2_PREVIEW_CHECK_CHAT_RENAME:-0} == 1 ]]; then
-      # The label sits inside the button; OCR may count its words separately,
-      # so stop at the first `rename` match instead of the last.
-      read -r click_x click_y < <(tesseract "$evidence/chat-rename-typed.png" stdout --psm 6 tsv 2>/dev/null |
-        awk '$1 == 5 && $12 == "Check" && $8 > 740 && !found++ { y=int($8 + $10 / 2) } END { if (y) print 78, y }')
-      printf 'rename click at %s,%s\n' "$click_x" "$click_y" >&2
-      xdotool mousemove --window "$window" "$click_x" "$click_y" click 1
+      # Focus is in the title field; the next control is the Check rename button.
+      xdotool key Tab Return
       # The answer wraps in the narrow sidebar, so check it one word at a time.
       wait_rendered 'Worker would store' "$evidence/chat-rename-accepted.png"
       [[ $(<"$evidence/rendered.txt") == *'Package'* ]]
@@ -585,37 +566,39 @@ if [[ ${AGENTC2_PREVIEW_CHECK_CHAT:-0} == 1 ]]; then
   fi
   if [[ ${AGENTC2_PREVIEW_CHECK_CHAT_PAGES:-0} == 1 ]]; then
     wait_rendered 'Next sessions' "$evidence/chat-first-page.png" '285x430+0+110'
-    read -r click_x click_y < <(tesseract "$evidence/chat-first-page.png" stdout --psm 6 tsv 2>/dev/null |
+    read -r click_x click_y < <(preview_ocr "$evidence/chat-first-page.png" "" tsv |
       awk '$1 == 5 && $12 == "Next" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
     xdotool mousemove --window "$window" "$click_x" "$click_y" click 1
     wait_rendered 'Pruned fixture' "$evidence/chat-second-page.png" '285x430+0+110'
-    read -r click_x click_y < <(tesseract "$evidence/chat-second-page.png" stdout --psm 6 tsv 2>/dev/null |
+    read -r click_x click_y < <(preview_ocr "$evidence/chat-second-page.png" "" tsv |
       awk '$1 == 5 && $12 == "Pruned" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
     xdotool mousemove --window "$window" "$click_x" "$click_y" click 1
     wait_rendered 'Earlier history was pruned' "$evidence/chat-second-page-transcript.png" '285x530+0+110'
     wait_rendered 'First retained message' "$evidence/chat-transcript-first.png" '285x650+0+110'
     [[ $(<"$evidence/rendered.txt") == *'Assistant message'* && $(<"$evidence/rendered.txt") == *'Tool failed'* ]]
     [[ $(<"$evidence/rendered.txt") != *'REDACTION SENTINEL'* ]]
-    read -r click_x click_y < <(tesseract "$evidence/chat-transcript-first.png" stdout --psm 6 tsv 2>/dev/null |
+    read -r click_x click_y < <(preview_ocr "$evidence/chat-transcript-first.png" "" tsv |
       awk '$1 == 5 && $12 == "Next" { x=int($7 + $9 / 2); y=int($8 + $10 / 2) } END { if (y) print x, y }')
     xdotool mousemove --window "$window" "$click_x" "$click_y" click 1
     wait_rendered 'Last retained message' "$evidence/chat-transcript-last.png" '285x650+0+110'
-    read -r click_x click_y < <(tesseract "$evidence/chat-transcript-last.png" stdout --psm 6 tsv 2>/dev/null |
+    read -r click_x click_y < <(preview_ocr "$evidence/chat-transcript-last.png" "" tsv |
       awk '$1 == 5 && $12 == "Previous" { x=int($7 + $9 / 2); y=int($8 + $10 / 2) } END { if (y) print x, y }')
     xdotool mousemove --window "$window" "$click_x" "$click_y" click 1
     wait_rendered 'First retained message' "$evidence/chat-transcript-returned.png" '285x650+0+110'
     printf 'PASS packaged transcript pages forward and back across a pruned journal\n'
-    read -r click_x click_y < <(tesseract "$evidence/chat-second-page-transcript.png" stdout --psm 6 tsv 2>/dev/null |
+    read -r click_x click_y < <(preview_ocr "$evidence/chat-second-page-transcript.png" "" tsv |
       awk '$1 == 5 && $12 == "Previous" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
     xdotool mousemove --window "$window" "$click_x" "$click_y" click 1
     wait_rendered 'Pending caf' "$evidence/chat-first-page-restored.png" '285x430+0+110'
     printf 'PASS packaged chat inventory pages forward and back and opens later transcripts\n'
   elif [[ ${AGENTC2_PREVIEW_CHECK_CHAT_RENAME:-0} != 1 ]]; then
+    xdotool mousemove --window "$window" 170 580 click --repeat 18 4
+    wait_rendered 'Pruned fixture' "$evidence/chat-snapshot.png"
     for text in 'Pending caf' 'Pruned fixture' 'waiting' 'stopped'; do
       [[ $(<"$evidence/rendered.txt") == *"$text"* ]]
     done
     for entry in Pruned Pending; do
-      read -r click_x click_y < <(tesseract "$evidence/chat-snapshot.png" stdout --psm 6 tsv 2>/dev/null |
+      read -r click_x click_y < <(preview_ocr "$evidence/chat-snapshot.png" "" tsv |
         awk -v text="$entry" '$1 == 5 && $12 == text && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
       xdotool mousemove --window "$window" "$click_x" "$click_y" click 1
       if [[ $entry == Pruned ]]; then
@@ -661,8 +644,11 @@ assert.deepEqual(fs.readFileSync(log), Buffer.concat([
   Buffer.from('agentc2-preview-revocations-v1\n'), createHash('sha256').update(id).digest()
 ]));
 JS
-else
-  xdotool windowfocus --sync "$window" type --clearmodifiers 'AGENTC2'
+elif [[ ${AGENTC2_PREVIEW_CHECK_ATTENTION:-0} != 1 && ${AGENTC2_PREVIEW_CHECK_CREATE:-0} != 1 ]]; then
+  # Toolbar/form interactions can leave focus outside xterm even with the
+  # native window focused. Click below the toolbar inside the terminal.
+  xdotool windowfocus --sync "$window" mousemove --window "$window" 480 280 click 1
+  xdotool type --clearmodifiers 'AGENTC2'
   xdotool key Return
 fi
 
@@ -696,15 +682,15 @@ fi
 if [[ ${AGENTC2_PREVIEW_CHECK_CREATE:-0} == 1 ]]; then
   # Creating must attach a real session the inventory recognises, so the same
   # stop and rename rules apply to it afterwards.
-  read -r create_x create_y < <(tesseract "$evidence/connected.png" stdout --psm 6 tsv 2>/dev/null |
+  read -r create_x create_y < <(preview_ocr "$evidence/connected.png" "" tsv |
     awk '$1 == 5 && index($12, "Create") && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
   xdotool mousemove --window "$window" "$create_x" "$create_y" click 1
   for _ in {1..20}; do
     import -window "$window" "$evidence/create-form.png"
-    tesseract "$evidence/create-form.png" stdout --psm 6 2>/dev/null | grep -Fq 'Working directory' && break
+    preview_ocr "$evidence/create-form.png" | grep -Fq 'Working directory' && break
     sleep 0.2
   done
-  read -r field_x field_y < <(tesseract "$evidence/create-form.png" stdout --psm 6 tsv 2>/dev/null |
+  read -r field_x field_y < <(preview_ocr "$evidence/create-form.png" "" tsv |
     awk '$1 == 5 && index($12, "Working") && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }') || true
   if [[ -z ${field_x:-} ]]; then
     printf 'Create form field not located; see %s\n' "$evidence/create-form.png" >&2
@@ -715,15 +701,15 @@ if [[ ${AGENTC2_PREVIEW_CHECK_CREATE:-0} == 1 ]]; then
   xdotool type --delay 40 --clearmodifiers '/tmp'
   sleep 0.3
   import -window "$window" "$evidence/create-typed.png"
-  # OCR skips the small Start label; derive it from the focus ring.
-  read -r start_x start_y < <(python3 "$root/tests/helpers/find-start.py" "$evidence/create-typed.png") || true
+  read -r start_x start_y < <(preview_ocr "$evidence/create-typed.png" '' tsv |
+    awk '$1 == 5 && $12 == "Start" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }') || true
   if [[ -z ${start_x:-} ]]; then
     printf 'Start button not located; see %s\n' "$evidence/create-typed.png" >&2
     exit 1
   fi
   xdotool mousemove --window "$window" "$start_x" "$start_y" click 1
   wait_rendered 'Connected to tmux' "$evidence/created.png"
-  created=$(tesseract "$evidence/created.png" stdout --psm 6 2>/dev/null |
+  created=$(preview_ocr "$evidence/created.png" |
     grep -o 'hq-[0-9a-f]\{12\}' | head -1)
   if [[ -z $created ]] || ! tmux_cmd has-session -t "=$created" 2>/dev/null; then
     printf 'Create did not start a managed tmux session; see %s\n' "$evidence" >&2
@@ -740,7 +726,7 @@ fi
 if [[ ${AGENTC2_PREVIEW_CHECK_STOP:-0} == 1 ]]; then
   # Stopping must end the managed session on the host, not just this client.
   wait_rendered 'Stop session' "$evidence/before-stop.png"
-  read -r stop_x stop_y < <(tesseract "$evidence/before-stop.png" stdout --psm 6 tsv 2>/dev/null |
+  read -r stop_x stop_y < <(preview_ocr "$evidence/before-stop.png" "" tsv |
     awk '$1 == 5 && $12 == "Stop" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
   xdotool mousemove --window "$window" "$stop_x" "$stop_y" click 1
   for _ in {1..50}; do
@@ -756,7 +742,7 @@ fi
 if [[ ${AGENTC2_PREVIEW_CHECK_DETACH:-0} == 1 ]]; then
   # Detach closes only this client; the tmux session must keep running.
   wait_rendered 'Detach terminal' "$evidence/before-detach.png"
-  read -r detach_x detach_y < <(tesseract "$evidence/before-detach.png" stdout --psm 6 tsv 2>/dev/null |
+  read -r detach_x detach_y < <(preview_ocr "$evidence/before-detach.png" "" tsv |
     awk '$1 == 5 && $12 == "Detach" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
   xdotool mousemove --window "$window" "$detach_x" "$detach_y" click 1
   wait_rendered 'No session selected' "$evidence/detached.png"
