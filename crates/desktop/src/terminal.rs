@@ -1548,3 +1548,85 @@ mod tests {
         assert!(preview.take_detachable().unwrap().is_none());
     }
 }
+
+#[cfg(test)]
+mod native_input_tests {
+    use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// Packaged probes failed once the renderer awaited an async write wrapper
+    /// while xterm's completion callback was still pending. Prove the harness
+    /// can observe both: input written through the real PTY reaches it, and an
+    /// async wrapper ordering keeps the xterm callback pending.
+    #[test]
+    fn native_input_reaches_the_pty_and_async_wrappers_stall_the_callback() {
+        let pty = NativePtySystem::default()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args(["-c", "exec cat"]);
+        let _child = pty.slave.spawn_command(command).unwrap();
+        drop(pty.slave);
+        let mut reader = pty.master.try_clone_reader().unwrap();
+        let mut writer = pty.master.take_writer().unwrap();
+
+        let (send, recv) = mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 1024];
+            while let Ok(read) = reader.read(&mut chunk) {
+                if read == 0 || send.send(chunk[..read].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        let echoed = |needle: &str| -> bool {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut seen = Vec::new();
+            while Instant::now() < deadline {
+                if let Ok(chunk) = recv.recv_timeout(Duration::from_millis(200)) {
+                    seen.extend(chunk);
+                    if String::from_utf8_lossy(&seen).contains(needle) {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        writer.write_all(b"NATIVE_INPUT\n").unwrap();
+        writer.flush().unwrap();
+        assert!(echoed("NATIVE_INPUT"), "typed input never reached the PTY");
+
+        let (callback, completed) = mpsc::channel();
+        let wrapper = |_payload: &[u8]| {
+            let callback = callback.clone();
+            std::thread::spawn(move || {
+                // An async wrapper parks the completion behind another task,
+                // exactly like `async data => { await feed(data); }`.
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = callback.send(());
+            })
+        };
+        wrapper(b"WRAPPED\n");
+        assert!(
+            completed.recv_timeout(Duration::from_millis(50)).is_err(),
+            "the harness cannot observe a parked write callback"
+        );
+        assert!(
+            completed.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "write callback never completed"
+        );
+        writer.write_all(b"AFTER_CALLBACK\n").unwrap();
+        writer.flush().unwrap();
+        assert!(
+            echoed("AFTER_CALLBACK"),
+            "output stopped after the parked write"
+        );
+    }
+}
