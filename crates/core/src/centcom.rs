@@ -195,6 +195,13 @@ pub fn canonical_json(value: &Value) -> String {
     }
 }
 
+/// Bounded, redacted summary of a directive's reviewed scope (its
+/// preconditions): credentials masked, output capped, safe to journal and
+/// to render on the approval card.
+pub fn reviewed_scope_summary(scope: &Value) -> String {
+    js_slice(&canonical_json(&redact(scope)), 160)
+}
+
 pub fn fingerprint(value: &Value) -> String {
     let mut hasher = Sha256::new();
     hasher.update(canonical_json(value).as_bytes());
@@ -2024,6 +2031,10 @@ impl CentcomEngine {
             "operation": operation,
             "scope": record["preconditions"].clone(),
         });
+        // Bounded, redacted view of what was reviewed, written at bind time
+        // so the approval card can show the reviewed scope without exposing
+        // credentials or an unbounded payload.
+        record["reviewedScope"] = json!(reviewed_scope_summary(&record["preconditions"]));
     }
 
     /// Stage or execute one envelope directive (deployed directive handling).

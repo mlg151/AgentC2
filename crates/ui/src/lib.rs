@@ -1004,7 +1004,21 @@ pub fn mount_orchestration(
                     <h3>"Pending approvals"</h3>
                     {move || pending.get().into_iter().map(|directive| {
                         let id = directive.get("id").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
-                        let operation = directive.get("operation").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+                        // Staging writes the reviewed operation under
+                        // canonicalOperation; the raw field is only a legacy
+                        // fallback for records staged before that existed.
+                        let operation = directive
+                            .get("canonicalOperation")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|operation| !operation.is_empty())
+                            .or_else(|| directive.get("operation").and_then(serde_json::Value::as_str))
+                            .unwrap_or("")
+                            .to_owned();
+                        let scope = directive
+                            .get("reviewedScope")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
                         let approve_id = id.clone();
                         let deny_id = id.clone();
                         let approve_decision = decision.clone();
@@ -1013,6 +1027,9 @@ pub fn mount_orchestration(
                             <article class="orchestration-card">
                                 <strong>{operation}</strong>
                                 <span class="orchestration-id">{id}</span>
+                                {(!scope.is_empty()).then_some(view! {
+                                    <p class="orchestration-row">{format!("reviewed scope: {scope}")}</p>
+                                })}
                                 <button type="button" on:click=move |_| {
                                     let approve_decision = approve_decision.clone();
                                     let approve_id = approve_id.clone();

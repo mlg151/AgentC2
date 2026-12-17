@@ -230,6 +230,36 @@ fn approval_denial_records_denied_directive_without_execution() {
 }
 
 #[test]
+fn staged_directives_carry_canonical_operation_and_redacted_reviewed_scope() {
+    let dir = TempDir::new().unwrap();
+    let (mut engine, _executor) = engine_with_exec(&dir);
+    let mut request = directive("d1", "unit.create", json!({"title": "fixture"}));
+    request["preconditions"] = json!({
+        "state": "idle",
+        "token": "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789",
+    });
+    engine.submit_directive(&request, "turn-1", "commander");
+    let state = engine.public_state();
+    let record = state["directives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["clientRequestId"] == json!("d1"))
+        .unwrap();
+    assert_eq!(record["canonicalOperation"], json!("unit.create"));
+    let scope = record["reviewedScope"].as_str().unwrap();
+    assert!(scope.contains("idle"), "{scope}");
+    assert!(
+        !scope.contains("sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"),
+        "reviewed scope must mask credentials: {scope}"
+    );
+    assert!(
+        scope.chars().count() <= 160,
+        "reviewed scope must stay bounded: {scope}"
+    );
+}
+
+#[test]
 fn stale_or_unbound_directive_bindings_are_rejected_before_dispatch() {
     let dir = TempDir::new().unwrap();
     let executor = std::sync::Arc::new(FakeExecutor::new());

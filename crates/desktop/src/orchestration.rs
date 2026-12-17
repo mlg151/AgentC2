@@ -128,7 +128,7 @@ pub struct Orchestration {
     /// so a second preview instance can never open (or race) the same store
     /// while one is live. The kernel releases it on drop or process exit,
     /// so a crash cannot leave a stale ownership claim behind.
-    owner: std::fs::File,
+    _owner: std::fs::File,
 }
 
 impl Orchestration {
@@ -170,7 +170,7 @@ impl Orchestration {
         Ok(Self {
             centcom: Mutex::new(centcom),
             specops: Mutex::new(specops),
-            owner,
+            _owner: owner,
         })
     }
 }
@@ -197,7 +197,7 @@ mod tests {
         std::fs::create_dir_all(base.join("specops")).unwrap();
         std::fs::write(
             base.join("centcom").join("centcom.json"),
-            r#"{"version":1,"status":"idle","costUsd":0.0,"directives":[{"version":1,"id":"b7f3a9c2d1e4f6a8b0c2d4e6f8a0b2c4","kind":"agentc2.action","operation":"unit.stop","params":{"operation":"unit.stop","input":{"key":"fixture-unit-01"}},"preconditions":{},"binding":{"version":1,"evidenceHash":"48d9ba80733ec78651f5ebaea2827eb3680c0f949f03629a7d2d539a03b1d8f6"},"state":"pending","createdAt":0,"resolvedAt":null,"error":null},{"version":1,"id":"c8e4b0d3f2a5c7b9d1e3f5a7c9b1d3e5","kind":"agentc2.action","operation":"unit.stop","params":{"operation":"unit.stop","input":{"key":"some-other-unit"}},"preconditions":{},"binding":{"version":1,"evidenceHash":"48d9ba80733ec78651f5ebaea2827eb3680c0f949f03629a7d2d539a03b1d8f6"},"state":"pending","createdAt":0,"resolvedAt":null,"error":null}],"auditLog":[],"outcomes":[],"pendingAlerts":[]}"#,
+            r#"{"version":1,"status":"idle","costUsd":0.0,"directives":[{"version":1,"id":"b7f3a9c2d1e4f6a8b0c2d4e6f8a0b2c4","kind":"agentc2.action","canonicalOperation":"unit.stop","reviewedScope":"{\"state\":\"idle\"}","operation":"unit.stop","params":{"operation":"unit.stop","input":{"key":"fixture-unit-01"}},"preconditions":{"state":"idle"},"binding":{"version":1,"evidenceHash":"dd224f3b786091fe1b3aee1eff6780672aaa53cea997447374f80fece3237efd"},"state":"pending","createdAt":0,"resolvedAt":null,"error":null},{"version":1,"id":"c8e4b0d3f2a5c7b9d1e3f5a7c9b1d3e5","kind":"agentc2.action","canonicalOperation":"unit.stop","reviewedScope":"{\"state\":\"idle\"}","operation":"unit.stop","params":{"operation":"unit.stop","input":{"key":"some-other-unit"}},"preconditions":{"state":"idle"},"binding":{"version":1,"evidenceHash":"dd224f3b786091fe1b3aee1eff6780672aaa53cea997447374f80fece3237efd"},"state":"pending","createdAt":0,"resolvedAt":null,"error":null}],"auditLog":[],"outcomes":[],"pendingAlerts":[]}"#,
         )
         .unwrap();
         std::fs::write(
@@ -287,7 +287,7 @@ mod tests {
         std::fs::create_dir_all(base.join("specops")).unwrap();
         std::fs::write(
             base.join("centcom").join("centcom.json"),
-            r#"{"version":1,"status":"idle","costUsd":0.0,"directives":[{"version":1,"id":"b7f3a9c2d1e4f6a8b0c2d4e6f8a0b2c4","kind":"agentc2.action","operation":"unit.stop","params":{"operation":"unit.stop","input":{"key":"fixture-unit-01"}},"preconditions":{},"binding":{"version":1,"evidenceHash":"48d9ba80733ec78651f5ebaea2827eb3680c0f949f03629a7d2d539a03b1d8f6"},"state":"pending","createdAt":0,"resolvedAt":null,"error":null}],"auditLog":[],"outcomes":[],"pendingAlerts":[]}"#,
+            r#"{"version":1,"status":"idle","costUsd":0.0,"directives":[{"version":1,"id":"b7f3a9c2d1e4f6a8b0c2d4e6f8a0b2c4","kind":"agentc2.action","canonicalOperation":"unit.stop","reviewedScope":"{\"state\":\"idle\"}","operation":"unit.stop","params":{"operation":"unit.stop","input":{"key":"fixture-unit-01"}},"preconditions":{"state":"idle"},"binding":{"version":1,"evidenceHash":"dd224f3b786091fe1b3aee1eff6780672aaa53cea997447374f80fece3237efd"},"state":"pending","createdAt":0,"resolvedAt":null,"error":null}],"auditLog":[],"outcomes":[],"pendingAlerts":[]}"#,
         )
         .unwrap();
         std::fs::write(base.join("specops").join("runs.json"), "[]").unwrap();
