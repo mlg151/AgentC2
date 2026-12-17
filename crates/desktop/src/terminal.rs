@@ -196,6 +196,7 @@ pub(super) async fn terminal_create(
     transport: Option<String>,
     roe_profile: Option<String>,
     launch_id: Option<String>,
+    worktree: Option<serde_json::Value>,
 ) -> Result<CreateOutcome, String> {
     let shared = preview
         .lock()?
@@ -215,6 +216,7 @@ pub(super) async fn terminal_create(
         transport,
         roe_profile,
         launch_id: launch_id.clone(),
+        worktree,
     };
     // One operation identity through retry: the dialog's launch ID fixes the
     // managed name, so a retry reconciles the same session instead of minting
@@ -236,6 +238,60 @@ pub(super) async fn terminal_create(
     // home and refuses a directory that does not exist; never fall back to
     // home for a path the user supplied.
     let mut plan = plan;
+    // Isolated launch: provision or reconcile the owned worktree before the
+    // session exists. The record fixes the session cwd, and `launched` means
+    // an active session already carries it, so no second agent is created.
+    // A retry re-runs prepare, which only reads state; an uncertain mutation
+    // is never replayed.
+    let worktree_operation = match request.worktree.as_ref() {
+        None => None,
+        Some(worktree) => {
+            let operation_id = worktree
+                .get("operationId")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("Invalid isolated task".to_owned())?;
+            // The managed name is derived from the launch ID; a different
+            // operation identity would name a session the record cannot
+            // reconcile.
+            if launch_id.as_deref() != Some(operation_id) {
+                return Err("Invalid isolated task".into());
+            }
+            Some(operation_id.to_owned())
+        }
+    };
+    if let Some(operation_id) = &worktree_operation {
+        let worktree = request.worktree.as_ref().expect("operation id came from the worktree object");
+        let preset_name: Option<String> = (!plan.preset_id.is_empty()).then(|| {
+            workspace_presets(workspace.inner())
+                .iter()
+                .find(|preset| preset.id == plan.preset_id)
+                .map(|preset| preset.name.clone())
+                .unwrap_or_else(|| plan.preset_id.clone())
+        });
+        let prepared = super::worktree_ops::prepare_launch(
+            operation_id,
+            worktree,
+            &plan.provider,
+            &plan.title,
+            preset_name.as_deref(),
+            &plan.instructions,
+            if plan.window == "chat" { "chat" } else { "terminal" },
+        )?;
+        if prepared.get("launched") == Some(&serde_json::Value::Bool(true)) {
+            // The managed session already exists and is active: attach to it
+            // instead of creating a second agent.
+            let attached = attach_session(&preview, &name, true).await.is_ok();
+            return Ok(CreateOutcome {
+                name,
+                attached,
+                error: None,
+            });
+        }
+        plan.cwd = prepared["worktree"]["path"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+    }
     if plan.cwd.is_empty() {
         plan.cwd = preview.home.to_string_lossy().into_owned();
     }
@@ -264,8 +320,12 @@ pub(super) async fn terminal_create(
             &plan,
             host,
             request.conversation_id.as_deref(),
+            worktree_operation.as_deref(),
         )
         .await?;
+        if let Some(operation_id) = &worktree_operation {
+            super::worktree_ops::confirm(operation_id, &name)?;
+        }
         // A created session is reported even when the attach fails: the user
         // must never retry a launch that already exists on the host.
         let attached = attach_session(&preview, &name, true).await.is_ok();
@@ -283,8 +343,12 @@ pub(super) async fn terminal_create(
         launch: &plan.launch,
         roe_profile: &plan.roe_profile,
         preset_id: &plan.preset_id,
+        worktree: worktree_operation.as_deref(),
     };
     super::session_ops::create_provider(preview.route(), &preview.home, &name, &launch).await?;
+    if let Some(operation_id) = &worktree_operation {
+        super::worktree_ops::confirm(operation_id, &name)?;
+    }
     // Attach through the same path as an existing session, so control and the
     // phone work. Do not pre-seed the attachment: the attach validates against
     // the live inventory. This preview created the session, so the attachment

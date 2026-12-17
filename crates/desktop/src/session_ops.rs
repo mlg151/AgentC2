@@ -85,6 +85,9 @@ pub struct CreateRequest {
     /// The deployed launch identity: one per dialog operation, so a retry of
     /// the same launch keeps one managed name instead of minting a second.
     pub launch_id: Option<String>,
+    /// The deployed isolated-task input: `worktree` carries the operationId,
+    /// repository, baseRef, and slug the worktree service provisions from.
+    pub worktree: Option<serde_json::Value>,
 }
 
 /// The validated launch inputs, resolved exactly as the deployed
@@ -126,9 +129,9 @@ pub fn provider_plan(
         conversation_id: request.conversation_id.clone(),
         agent_id: request.agent_id.clone(),
         instructions: request.instructions.clone(),
-        worktree: None,
+        worktree: request.worktree.clone(),
         roe_profile: request.roe_profile.clone(),
-        launch_id: None,
+        launch_id: request.launch_id.clone(),
     })?;
     if provider == "terminal" && request.command.is_some() {
         return Err("Terminal sessions do not accept agent launch options".into());
@@ -371,6 +374,9 @@ pub struct ProviderLaunch<'a> {
     pub launch: &'a str,
     pub roe_profile: &'a str,
     pub preset_id: &'a str,
+    /// The isolated worktree operation this session belongs to; stamped as
+    /// `@hq_worktree` so the worktree service can reconcile the session.
+    pub worktree: Option<&'a str>,
 }
 
 /// The deployed two-stage create: a detached setup session carries the
@@ -453,6 +459,12 @@ pub async fn create_provider(
         ],
         vec!["kill-window", "-t", &setup_window],
     ]);
+    // The isolated session carries its worktree identity, exactly as the
+    // deployed create stamps it; the worktree service reconciles against
+    // these options and never adopts a mismatched name.
+    if let Some(operation_id) = launch.worktree {
+        steps.push(vec!["set-option", "-t", &id, "@hq_worktree", operation_id]);
+    }
     for step in &steps[1..] {
         if let Err(error) = agentc2_core::terminal::run_tmux(route, home, step).await {
             // Never leave a session the inventory cannot classify, or a
@@ -477,6 +489,7 @@ pub async fn create_chat_session(
     plan: &ProviderPlan,
     host: crate::chat_connect::ChatHost,
     conversation_id: Option<&str>,
+    worktree: Option<&str>,
 ) -> Result<(), String> {
     if !is_managed(name) {
         return Err("Only managed sessions can be created".into());
@@ -513,7 +526,7 @@ pub async fn create_chat_session(
             ("title", plan.title.as_str()),
             ("cwd", plan.cwd.as_str()),
             ("preset_id", plan.preset_id.as_str()),
-            ("worktree", ""),
+            ("worktree", worktree.unwrap_or_default()),
             ("roe", plan.roe_profile.as_str()),
             ("chat_session_id", chat_session_id.as_str()),
         ] {
@@ -898,6 +911,7 @@ mod create_provider_proof {
             launch: "bash -lic 'exit 7'",
             roe_profile: "full",
             preset_id: "codex-full",
+            worktree: None,
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let created = runtime.block_on(create_provider(

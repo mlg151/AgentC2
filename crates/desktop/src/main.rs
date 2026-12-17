@@ -7,6 +7,7 @@ mod chat_snapshot;
 mod companion_health;
 mod session_ops;
 mod terminal;
+mod worktree_ops;
 mod workspace_source;
 
 use chat_bridge::{
@@ -154,7 +155,13 @@ fn with_terminal<R: tauri::Runtime>(
             chat_live_drain,
             attention_inbox,
             attention_acknowledge,
-            local_host_resources
+            local_host_resources,
+            worktree_list,
+            worktree_archive,
+            worktree_files,
+            worktree_detail,
+            worktree_hunk,
+            worktree_artifact
         ])
 }
 
@@ -382,6 +389,59 @@ async fn local_host_resources(
     .await
     .map_err(|_| "Local host sample unavailable")??;
     Ok(result)
+}
+
+#[tauri::command]
+async fn worktree_list() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(crate::worktree_ops::list)
+        .await
+        .map_err(|error| format!("Worktree inventory failed: {error}"))?
+}
+
+/// The worktree commands take the deployed dispatch payload as a JSON
+/// string; the host service validates every field.
+fn worktree_payload(payload: &str) -> Result<Value, String> {
+    serde_json::from_str(payload).map_err(|_| "Invalid worktree request".to_owned())
+}
+
+#[tauri::command]
+async fn worktree_archive(payload: String) -> Result<Value, String> {
+    let payload = worktree_payload(&payload)?;
+    tauri::async_runtime::spawn_blocking(move || crate::worktree_ops::archive(&payload))
+        .await
+        .map_err(|error| format!("Worktree archive failed: {error}"))?
+}
+
+#[tauri::command]
+async fn worktree_files(payload: String) -> Result<Value, String> {
+    let payload = worktree_payload(&payload)?;
+    tauri::async_runtime::spawn_blocking(move || crate::worktree_ops::files(&payload))
+        .await
+        .map_err(|error| format!("Worktree diff failed: {error}"))?
+}
+
+#[tauri::command]
+async fn worktree_detail(payload: String) -> Result<Value, String> {
+    let payload = worktree_payload(&payload)?;
+    tauri::async_runtime::spawn_blocking(move || crate::worktree_ops::detail(&payload))
+        .await
+        .map_err(|error| format!("Worktree diff failed: {error}"))?
+}
+
+#[tauri::command]
+async fn worktree_hunk(payload: String) -> Result<Value, String> {
+    let payload = worktree_payload(&payload)?;
+    tauri::async_runtime::spawn_blocking(move || crate::worktree_ops::hunk(&payload))
+        .await
+        .map_err(|error| format!("Worktree diff failed: {error}"))?
+}
+
+#[tauri::command]
+async fn worktree_artifact(payload: String) -> Result<Value, String> {
+    let payload = worktree_payload(&payload)?;
+    tauri::async_runtime::spawn_blocking(move || crate::worktree_ops::artifact(&payload))
+        .await
+        .map_err(|error| format!("Worktree diff failed: {error}"))?
 }
 
 #[cfg(not(target_os = "linux"))]
