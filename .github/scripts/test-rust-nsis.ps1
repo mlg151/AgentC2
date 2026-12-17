@@ -6,6 +6,17 @@ function Invoke-WSL {
   if ($LASTEXITCODE -ne 0) { throw "wsl.exe failed ($LASTEXITCODE): $args" }
 }
 
+function Parse-ClientSize([string[]]$lines) {
+  if ($lines.Count -ne 1) { return }
+  $parsed = [regex]::Match($lines[0], '\A(?<client>[1-9][0-9]*) (?<cols>[1-9][0-9]*) (?<rows>[1-9][0-9]*)\z')
+  if ($parsed.Success) { return $parsed }
+}
+
+if ((Parse-ClientSize @()).Success -or (Parse-ClientSize @('123 80 24', '124 80 24')).Success -or
+    (Parse-ClientSize @('banner')).Success -or (Parse-ClientSize @('123 80 24')).Groups['cols'].Value -ne '80') {
+  throw 'WSL client size parser self-check failed'
+}
+
 $packages = @(Get-ChildItem -LiteralPath (Join-Path $BundleDir 'nsis') -Filter '*.exe' -File)
 if ($packages.Count -ne 1 -or $packages[0].Length -eq 0) { throw "Expected exactly one nonempty NSIS installer under $BundleDir/nsis" }
 if ((Invoke-WSL printenv WSL_DISTRO_NAME) -ne 'AgentC2-CI') { throw 'NSIS PTY probe requires the disposable AgentC2-CI WSL distro as default' }
@@ -105,16 +116,20 @@ time.sleep(120)
   "Mapped window: $($app.MainWindowTitle) (pid $($app.Id), HWND $window)"
 
   # Wait for the real WSL attachment and initial xterm fit, not just a native frame.
+  $clientFormat = '#{client_pid} #{client_width} #{client_height}'
   $deadline = [DateTime]::UtcNow.AddSeconds(30)
   do {
-    $before = Invoke-WSL tmux list-clients -t "=$session" -F '#{client_width} #{client_height}'
-    if ($before -ne '100 30' -and $before -match '^([0-9]+) ([0-9]+)$') { break }
+    $rawBefore = @(Invoke-WSL tmux list-clients -t "=$session" -F $clientFormat)
+    $before = Parse-ClientSize $rawBefore
+    if ($before -and ($before.Groups['cols'].Value -ne '100' -or $before.Groups['rows'].Value -ne '30')) { break }
+    $before = $null
     Start-Sleep -Milliseconds 200
   } while ([DateTime]::UtcNow -lt $deadline)
-  if ($before -eq '100 30' -or $before -notmatch '^([0-9]+) ([0-9]+)$') { throw "Installed preview did not attach and fit the WSL tmux client (dimensions: '$before')" }
-  $columns = [int]$Matches[1]
-  $rows = [int]$Matches[2]
-  "WSL tmux client before input: $before" | Tee-Object -FilePath (Join-Path $evidence 'input-focus.txt')
+  if (!$before) { throw "Installed preview did not attach and fit one WSL tmux client (pid/width/height: '$rawBefore')" }
+  $clientPid = [int]$before.Groups['client'].Value
+  $columns = [int]$before.Groups['cols'].Value
+  $rows = [int]$before.Groups['rows'].Value
+  "WSL tmux client before input: $($before.Value)" | Tee-Object -FilePath (Join-Path $evidence 'input-focus.txt')
 
   $null = (New-Object -ComObject WScript.Shell).AppActivate($app.Id)
   if ([PreviewWindow]::GetForegroundWindow() -ne $window) { throw 'Installed preview does not have keyboard focus; runner needs an interactive Windows desktop' }
@@ -146,12 +161,14 @@ time.sleep(120)
   if (![PreviewWindow]::SetWindowPos($window, [IntPtr]::Zero, 0, 0, 720, 440, 0x0006)) { throw 'Native preview resize failed' }
   $deadline = [DateTime]::UtcNow.AddSeconds(15)
   do {
-    $after = Invoke-WSL tmux list-clients -t "=$session" -F '#{client_width} #{client_height}'
-    if ($after -match '^([0-9]+) ([0-9]+)$' -and [int]$Matches[1] -lt $columns -and [int]$Matches[2] -lt $rows) { break }
+    $rawAfter = @(Invoke-WSL tmux list-clients -t "=$session" -F $clientFormat)
+    $after = Parse-ClientSize $rawAfter
+    if ($after -and [int]$after.Groups['client'].Value -eq $clientPid -and [int]$after.Groups['cols'].Value -lt $columns -and [int]$after.Groups['rows'].Value -lt $rows) { break }
+    $after = $null
     Start-Sleep -Milliseconds 200
   } while ([DateTime]::UtcNow -lt $deadline)
-  "WSL tmux client: '$before' -> '$after'" | Tee-Object -FilePath (Join-Path $evidence 'resize.txt')
-  if ($after -notmatch '^([0-9]+) ([0-9]+)$' -or [int]$Matches[1] -ge $columns -or [int]$Matches[2] -ge $rows) { throw 'Windows preview resize did not shrink the WSL tmux client' }
+  "WSL tmux client pid/width/height: '$($before.Value)' -> '$rawAfter'" | Tee-Object -FilePath (Join-Path $evidence 'resize.txt')
+  if (!$after) { throw 'Windows preview resize did not shrink the same WSL tmux client' }
   'PASS installed NSIS preview mapped, native keyboard reached WSL tmux, and native resize changed PTY dimensions'
 } finally {
   if ($app -and !$app.HasExited) { Stop-Process -InputObject $app -Force }

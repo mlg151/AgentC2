@@ -1156,6 +1156,21 @@ pub(super) struct Batch {
     activity: [usize; 5],
 }
 
+fn trace_pty_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("AGENTC2_PREVIEW_PTY_DIAGNOSTICS").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+fn trace_pty(message: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    if trace_pty_enabled() {
+        let _ = writeln!(std::io::stderr().lock(), "preview PTY {message}");
+    }
+}
+
 #[tauri::command]
 pub(super) async fn terminal_snapshot(preview: State<'_, Preview>) -> Result<Snapshot, String> {
     let mut state = preview.lock()?;
@@ -1176,6 +1191,7 @@ pub(super) async fn terminal_snapshot(preview: State<'_, Preview>) -> Result<Sna
                 rows: frame.rows,
             };
             terminal.view = Some(view);
+            trace_pty(format_args!("snapshot: returning"));
             Ok(snapshot)
         }
         Err(SubscribeError::Snapshot(RedrawError::IncompleteOutput)) => {
@@ -1188,6 +1204,11 @@ pub(super) async fn terminal_snapshot(preview: State<'_, Preview>) -> Result<Sna
 
 #[tauri::command]
 pub(super) async fn terminal_poll(preview: State<'_, Preview>) -> Result<Batch, String> {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static TRACE_POLL: AtomicU8 = AtomicU8::new(0);
+    if trace_pty_enabled() && TRACE_POLL.fetch_or(1, Ordering::Relaxed) & 1 == 0 {
+        trace_pty(format_args!("poll: entered"));
+    }
     let mut state = preview.lock()?;
     let terminal = state.as_mut().ok_or("No preview session configured")?;
     let view = terminal
@@ -1228,6 +1249,18 @@ pub(super) async fn terminal_poll(preview: State<'_, Preview>) -> Result<Batch, 
             }
         }
     }
+    drop(state);
+    if trace_pty_enabled() {
+        let flag = if batch.ready { 4 } else { 2 };
+        if TRACE_POLL.fetch_or(flag, Ordering::Relaxed) & flag == 0 {
+            trace_pty(format_args!(
+                "poll: events={} ready={} disconnected={}",
+                batch.events.len(),
+                batch.ready,
+                batch.disconnected
+            ));
+        }
+    }
     Ok(batch)
 }
 
@@ -1243,18 +1276,10 @@ pub(super) async fn terminal_input(
     let count = bytes.len();
     let result = send_input(&mut state, Input::Write(bytes));
     drop(state);
-    static TRACE_INPUT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *TRACE_INPUT.get_or_init(|| {
-        std::env::var_os("AGENTC2_PREVIEW_PTY_DIAGNOSTICS").as_deref()
-            == Some(std::ffi::OsStr::new("1"))
-    }) {
-        use std::io::Write as _;
-        let _ = writeln!(
-            std::io::stderr().lock(),
-            "preview PTY input: count={count} accepted={}",
-            result.is_ok()
-        );
-    }
+    trace_pty(format_args!(
+        "input: count={count} accepted={}",
+        result.is_ok()
+    ));
     result
 }
 
@@ -1265,7 +1290,13 @@ pub(super) async fn terminal_resize(
     rows: u16,
 ) -> Result<(), String> {
     let mut state = preview.lock()?;
-    send_input(&mut state, Input::Resize(cols, rows)).map_err(|error| error.to_string())
+    let result = send_input(&mut state, Input::Resize(cols, rows));
+    drop(state);
+    trace_pty(format_args!(
+        "resize: cols={cols} rows={rows} accepted={}",
+        result.is_ok()
+    ));
+    result
 }
 
 /// Shared terminals own their attachment through the writer thread; unshared ones
