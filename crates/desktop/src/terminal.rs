@@ -355,19 +355,22 @@ pub(super) async fn terminal_create(
     // The deployed createSession coordinates with history cleanup in both
     // directions: a launch cannot start while a cleanup batch is running,
     // and the guard releases on every exit path, including an early error.
-    let _launch_guard = match cleanup.inner() {
-        Some(service) => {
-            let host_id = match workspace.inner() {
-                Some(crate::WorkspaceHandle::Store(store)) => {
-                    crate::first_configured_host_id(Some(store))
-                }
-                _ => None,
-            }
-            .unwrap_or_else(|| "default".to_owned());
-            Some(service.begin_launch(&host_id)?)
+    let settings = match workspace.inner() {
+        Some(crate::WorkspaceHandle::Snapshot(snapshot)) => snapshot.settings.clone(),
+        Some(crate::WorkspaceHandle::Store(store)) => {
+            store
+                .snapshot()
+                .map_err(|error| error.to_string())?
+                .settings
         }
-        None => None,
+        None => serde_json::Value::Null,
     };
+    let (host_id, host_roe) = launch_host(&settings, preview.route())?;
+    let _launch_guard = cleanup
+        .inner()
+        .as_ref()
+        .map(|service| service.begin_launch(host_id.unwrap_or("default")))
+        .transpose()?;
     let shared = preview
         .lock()?
         .as_ref()
@@ -411,7 +414,7 @@ pub(super) async fn terminal_create(
         &request,
         &workspace_presets(workspace.inner()),
         &shell,
-        workspace_roe_default(workspace.inner()).as_deref(),
+        host_roe,
         hook_path.as_deref().and_then(std::path::Path::to_str),
     )?;
     // The deployed create resolves an empty working directory to the host's
@@ -608,22 +611,35 @@ pub struct CreateOutcome {
     pub error: Option<String>,
 }
 
-/// The host's saved ROE default for the preview's single host, exactly as the
-/// deployed `resolveRoeProfile` reads `settings.roe.hostDefaults[hostId]`.
-fn workspace_roe_default(workspace: &Option<crate::WorkspaceHandle>) -> Option<String> {
-    let settings = match workspace {
-        Some(crate::WorkspaceHandle::Snapshot(snapshot)) => Some(snapshot.settings.clone()),
-        Some(crate::WorkspaceHandle::Store(store)) => {
-            store.snapshot().map(|snapshot| snapshot.settings).ok()
-        }
-        None => None,
+/// Only the host matching the actual execution route supplies the launch default.
+pub(super) fn launch_host<'s>(
+    settings: &'s serde_json::Value,
+    route: Route<'_>,
+) -> Result<(Option<&'s str>, Option<&'s str>), String> {
+    let mut matches =
+        settings["hosts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|host| match route {
+                Route::Local => host["kind"] == "local",
+                Route::Ssh { target, port } => {
+                    host["kind"] != "local"
+                        && host["target"] == target
+                        && host["port"].as_u64().unwrap_or(22) == u64::from(port)
+                }
+            });
+    let Some(host) = matches.next() else {
+        return Ok((None, None));
     };
-    settings?
-        .get("roe")?
-        .get("hostDefaults")?
-        .get("default")?
+    if matches.next().is_some() || host["enabled"] != true {
+        return Err("Launch host is disabled or ambiguous".into());
+    }
+    let id = host["id"]
         .as_str()
-        .map(str::to_owned)
+        .filter(|id| !id.is_empty())
+        .ok_or("Invalid launch host")?;
+    Ok((Some(id), settings["roe"]["hostDefaults"][id].as_str()))
 }
 
 /// The deployed working-directory check: the directory must exist on the host
@@ -1428,6 +1444,37 @@ fn send_input(state: &mut Option<Terminal>, command: Input) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sitrep_and_exercise_use_the_verified_local_host_default() {
+        use serde_json::json;
+        let settings = json!({"hosts":[{"id":"default","kind":"ssh","target":"remote.test","port":22,"enabled":true}, {"id":"local-practice","kind":"local","enabled":true}], "roe":{"hostDefaults":{"default":"full","local-practice":"gated"}}});
+        let (host, profile) = launch_host(&settings, Route::Local).unwrap();
+        assert_eq!(host, Some("local-practice"));
+        for (slug, provider) in [("sitrep-fixture", "claude"), ("exercise-1", "codex")] {
+            let id = "9".repeat(32);
+            let mut worktree = json!({"operationId":id,"repository":"/fixture","baseRef":"HEAD","slug":slug,"expectedWorktreeRevision":"absent"});
+            if slug == "sitrep-fixture" {
+                worktree["sitrep"] = json!({"source":{"name":"hq-123456789abc"}});
+            }
+            let request = super::super::session_ops::CreateRequest {
+                provider: Some(provider.into()),
+                worktree: Some(worktree),
+                launch_id: Some(id),
+                ..Default::default()
+            };
+            let plan = super::super::session_ops::provider_plan_with_hook(
+                &request,
+                &[],
+                "/bin/sh",
+                profile,
+                None,
+            )
+            .unwrap();
+            assert_eq!(plan.roe_profile, "gated", "{slug}");
+            assert!(!plan.launch.contains("--dangerously"), "{slug}");
+        }
+    }
 
     #[test]
     fn shared_terminal_cannot_be_detached() {
