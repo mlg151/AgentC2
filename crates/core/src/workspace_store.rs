@@ -636,10 +636,7 @@ impl WorkspaceStore {
                 let object = workspace
                     .as_object_mut()
                     .ok_or_else(|| invalid_data("Workspace document lost its layout"))?;
-                if let Some(metadata) = object
-                    .get_mut("metadata")
-                    .and_then(Value::as_object_mut)
-                {
+                if let Some(metadata) = object.get_mut("metadata").and_then(Value::as_object_mut) {
                     metadata.retain(|key, _| !deleted_set.contains(key));
                 }
                 if let Some(tabs) = object.get_mut("tabs").and_then(Value::as_array_mut) {
@@ -676,8 +673,9 @@ impl WorkspaceStore {
                             situation.insert(field.into(), Value::Null);
                         }
                     }
-                    if let Some(callsigns) =
-                        situation.get_mut("callsigns").and_then(Value::as_object_mut)
+                    if let Some(callsigns) = situation
+                        .get_mut("callsigns")
+                        .and_then(Value::as_object_mut)
                     {
                         callsigns.retain(|key, _| !deleted_set.contains(key));
                     }
@@ -713,7 +711,10 @@ impl WorkspaceStore {
                     cursors.remove(key);
                 }
             }
-            if let Some(units) = document.get_mut("cachedUnits").and_then(Value::as_object_mut) {
+            if let Some(units) = document
+                .get_mut("cachedUnits")
+                .and_then(Value::as_object_mut)
+            {
                 for entries in units.values_mut() {
                     if let Some(rows) = entries.as_array_mut() {
                         rows.retain(|unit| {
@@ -724,8 +725,7 @@ impl WorkspaceStore {
                     }
                 }
             }
-            if let Some(loop_state) = document.get_mut("loopState").and_then(Value::as_object_mut)
-            {
+            if let Some(loop_state) = document.get_mut("loopState").and_then(Value::as_object_mut) {
                 loop_state.retain(|key, _| !deleted_set.contains(key));
             }
             Ok(())

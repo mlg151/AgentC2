@@ -184,6 +184,7 @@ fn workspace_presets(
 pub(super) async fn terminal_create(
     preview: State<'_, Preview>,
     workspace: State<'_, Option<crate::WorkspaceHandle>>,
+    cleanup: State<'_, Option<Arc<agentc2_core::cleanup::CleanupService>>>,
     cwd: String,
     provider: Option<String>,
     preset_id: Option<String>,
@@ -197,6 +198,22 @@ pub(super) async fn terminal_create(
     roe_profile: Option<String>,
     launch_id: Option<String>,
 ) -> Result<CreateOutcome, String> {
+    // The deployed createSession coordinates with history cleanup in both
+    // directions: a launch cannot start while a cleanup batch is running,
+    // and the guard releases on every exit path, including an early error.
+    let _launch_guard = match cleanup.inner() {
+        Some(service) => {
+            let host_id = match workspace.inner() {
+                Some(crate::WorkspaceHandle::Store(store)) => {
+                    crate::first_configured_host_id(Some(store))
+                }
+                _ => None,
+            }
+            .unwrap_or_else(|| "default".to_owned());
+            Some(service.begin_launch(&host_id).map_err(|error| error)?)
+        }
+        None => None,
+    };
     let shared = preview
         .lock()?
         .as_ref()

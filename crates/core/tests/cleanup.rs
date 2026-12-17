@@ -17,7 +17,7 @@ use agentc2_core::{
     cleanup::{CleanupService, HostRoute, InventorySnapshot},
     workspace_store::{MetadataField, WorkspaceStore},
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const HOST: &str = "default";
 const ID: &str = "fixture-old";
@@ -212,7 +212,10 @@ impl Fixture {
         // The deployed eligibility rule: the key must be a live cached unit
         // before it can carry a pin.
         let document = self.store.document().unwrap();
-        let mut units = document["cachedUnits"].as_object().cloned().unwrap_or_default();
+        let mut units = document["cachedUnits"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
         let rows = units
             .entry(HOST.to_string())
             .or_insert_with(|| json!([]))
@@ -252,11 +255,16 @@ impl Fixture {
     }
 }
 
+type InventoryFn = Arc<dyn Fn() -> agentc2_core::cleanup::InventoryFuture + Send + Sync>;
+type RunnerFn = Arc<dyn Fn(Value, &str) -> agentc2_core::cleanup::RunRemoteFuture + Send + Sync>;
+type SinkFn = Arc<dyn Fn(&str, Value) + Send + Sync>;
+type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
+
 struct Handles {
-    inventory: Arc<dyn Fn() -> agentc2_core::cleanup::InventoryFuture + Send + Sync>,
-    runner: Arc<dyn Fn(Value, &str) -> agentc2_core::cleanup::RunRemoteFuture + Send + Sync>,
-    events_sink: Arc<dyn Fn(&str, Value) + Send + Sync>,
-    clock_source: Arc<dyn Fn() -> u64 + Send + Sync>,
+    inventory: InventoryFn,
+    runner: RunnerFn,
+    events_sink: SinkFn,
+    clock_source: ClockFn,
 }
 
 fn request() -> Value {
@@ -309,11 +317,17 @@ async fn retention_is_opt_in_and_catch_up_is_persisted_before_dispatch() {
         "a disabled policy never dispatches"
     );
 
-    fixture.set_policy(json!({"hostId": HOST, "provider": "antigravity", "enabled": true, "days": 30}));
+    fixture.set_policy(
+        json!({"hostId": HOST, "provider": "antigravity", "enabled": true, "days": 30}),
+    );
     cleanup.run_due().await.unwrap();
     {
         let calls = fixture.calls.lock().unwrap();
-        assert_eq!(calls.len(), 1, "an enabled policy dispatches a bounded preview");
+        assert_eq!(
+            calls.len(),
+            1,
+            "an enabled policy dispatches a bounded preview"
+        );
         assert_eq!(calls[0].0, "cleanup_preview");
         assert_eq!(calls[0].1["provider"], "antigravity");
     }
@@ -366,7 +380,10 @@ async fn pinned_and_provider_pinned_histories_are_protected() {
     let preview = cleanup.preview(&request()).await.unwrap();
     let token = preview["token"].as_str().unwrap().to_string();
     fixture.pin(KEY, true);
-    let results = cleanup.execute(&token, &[KEY.to_string()], false).await.unwrap();
+    let results = cleanup
+        .execute(&token, &[KEY.to_string()], false)
+        .await
+        .unwrap();
     assert_eq!(results[0]["status"], json!("excluded"));
     assert_eq!(
         *fixture.deletes.lock().unwrap(),
@@ -581,8 +598,10 @@ async fn confirmed_deletions_clean_workspace_references_and_tombstone() {
     assert_eq!(results[0]["status"], json!("deleted"));
     let events = fixture.events.lock().unwrap().clone();
     assert!(
-        events.iter().any(|(event, value)| event == "sessions:deleted"
-            && value.as_array().unwrap() == &vec![json!(KEY)]),
+        events
+            .iter()
+            .any(|(event, value)| event == "sessions:deleted"
+                && value.as_array().unwrap() == &vec![json!(KEY)]),
         "the deletion event names the confirmed keys: {events:?}"
     );
     // Live metadata mutations survive a stale layout snapshot.
@@ -600,7 +619,10 @@ async fn confirmed_deletions_clean_workspace_references_and_tombstone() {
         document["workspace"]["metadata"]["default/claude:unrelated"]["notes"],
         json!("Keep me")
     );
-    assert_eq!(document["workspace"]["tabs"], json!(["default/claude:unrelated"]));
+    assert_eq!(
+        document["workspace"]["tabs"],
+        json!(["default/claude:unrelated"])
+    );
     assert_eq!(
         document["deletedSessions"],
         json!([KEY]),
@@ -638,7 +660,11 @@ async fn partial_failures_report_each_outcome() {
     assert_eq!(results[0]["bytes"], json!(12));
     assert_eq!(results[1]["status"], json!("changed"));
     let document = fixture.store.document().unwrap();
-    assert_eq!(document["deletedSessions"], json!([KEY]), "only the confirmed key is tombstoned");
+    assert_eq!(
+        document["deletedSessions"],
+        json!([KEY]),
+        "only the confirmed key is tombstoned"
+    );
     let history = fixture.cleanup_state()["results"]
         .as_array()
         .unwrap()
@@ -659,7 +685,10 @@ async fn run_due_records_skipped_and_failed_outcomes() {
         .unwrap()
         .clone();
     assert_eq!(results[0]["status"], json!("skipped"));
-    assert_eq!(results[0]["detail"], json!("No history past the retention cutoff"));
+    assert_eq!(
+        results[0]["detail"],
+        json!("No history past the retention cutoff")
+    );
 
     // A failed preview records the failed outcome once the scope is due again.
     *fixture.activity.lock().unwrap() = Some(OLD_ACTIVITY.into());
@@ -712,16 +741,21 @@ async fn forget_sessions_tombstones_every_reference_in_one_commit() {
     let document = fixture.store.document().unwrap();
     assert_eq!(document["deletedSessions"], json!([KEY]));
     assert!(document["workspace"]["metadata"].get(KEY).is_none());
-    assert_eq!(document["workspace"]["tabs"], json!(["default/claude:unrelated"]));
+    assert_eq!(
+        document["workspace"]["tabs"],
+        json!(["default/claude:unrelated"])
+    );
     // The deployed forgetSessions clears the deleted anchorKey and then
     // re-validates; the slot recomputation does not fall back to the old
     // selection for an explicit null preference, so the selection clears.
     assert!(document["workspace"]["selectedKey"].is_null());
     assert!(document["workspace"]["situation"]["anchorKey"].is_null());
-    assert!(document["workspace"]["situation"]["callsigns"]
-        .as_object()
-        .unwrap()
-        .is_empty());
+    assert!(
+        document["workspace"]["situation"]["callsigns"]
+            .as_object()
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         document["workspace"]["metadata"]["default/claude:unrelated"]["notes"],
         json!("Keep me")

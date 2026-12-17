@@ -126,12 +126,13 @@ pub struct LaunchGuard {
 
 impl Drop for LaunchGuard {
     fn drop(&mut self) {
-        if let Ok(mut inner) = self.inner.lock() {
-            if let Some(count) = inner.launches.get_mut(&self.host_id) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    inner.launches.remove(&self.host_id);
-                }
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        if let Some(count) = inner.launches.get_mut(&self.host_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                inner.launches.remove(&self.host_id);
             }
         }
     }
@@ -148,19 +149,29 @@ struct Options {
 /// The deployed `validate`: provider, host, age, exact-ID batch, and the
 /// pinned-override flag, with the deployed error wording.
 fn validate(input: &Value, resolve_host: &HostResolver) -> Result<Options, String> {
-    let provider = input.get("provider").and_then(Value::as_str).unwrap_or_default();
+    let provider = input
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     if !PROVIDERS.contains(&provider) {
         return Err("Choose a history provider".to_string());
     }
-    let requested = input.get("hostId").and_then(Value::as_str).unwrap_or_default();
+    let requested = input
+        .get("hostId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     // The deployed getHost falls back to the 'default' host when no id is
     // supplied and refuses unknown or disabled hosts.
-    let route = resolve_host(if requested.is_empty() { "default" } else { requested })
-        .map_err(|error| error.to_string())?;
+    let route = resolve_host(if requested.is_empty() {
+        "default"
+    } else {
+        requested
+    })
+    .map_err(|error| error.to_string())?;
     let _ = route;
     let days = input.get("days").and_then(Value::as_f64);
     let days = match days {
-        Some(value) if value.fract() == 0.0 && value >= 1.0 && value <= 36500.0 => value as i64,
+        Some(value) if value.fract() == 0.0 && (1.0..=36500.0).contains(&value) => value as i64,
         _ => return Err("Choose an age between 1 and 36500 days".to_string()),
     };
     let ids = match input.get("ids") {
@@ -191,10 +202,11 @@ fn validate(input: &Value, resolve_host: &HostResolver) -> Result<Options, Strin
             Some(unique)
         }
     };
-    if let Some(flag) = input.get("allowPinned") {
-        if !flag.is_boolean() {
-            return Err("Invalid pinned history override".to_string());
-        }
+    if input
+        .get("allowPinned")
+        .is_some_and(|flag| !flag.is_boolean())
+    {
+        return Err("Invalid pinned history override".to_string());
     }
     Ok(Options {
         host_id: requested.to_string(),
@@ -222,7 +234,10 @@ fn now_ms() -> u64 {
 fn iso_utc(millis: u64) -> String {
     let seconds = millis / 1000;
     let remainder = millis % 1000;
-    let (days, second_of_day) = ((seconds as i64).div_euclid(86_400), (seconds as i64).rem_euclid(86_400));
+    let (days, second_of_day) = (
+        (seconds as i64).div_euclid(86_400),
+        (seconds as i64).rem_euclid(86_400),
+    );
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;
@@ -325,8 +340,7 @@ fn parse_timestamp_ms(value: &str) -> Option<u64> {
     let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    let epoch_seconds = days * 86_400 + hour as i64 * 3600 + minute as i64 * 60 + second as i64
-        - i64::from(sign / 1000);
+    let epoch_seconds = days * 86_400 + hour * 3600 + minute * 60 + second - sign / 1000;
     if epoch_seconds < 0 {
         return None;
     }
@@ -403,8 +417,7 @@ impl CleanupService {
                 return Err("Wait for session launches or cleanup to finish".to_string());
             }
         }
-        let route = (self.resolve_host)(&options.host_id)
-            .map_err(|error| error.to_string())?;
+        let route = (self.resolve_host)(&options.host_id).map_err(|error| error.to_string())?;
         let connection = connection_key(&route);
         let snapshot = (self.inventory)()
             .await
@@ -423,7 +436,10 @@ impl CleanupService {
                 session_string(session, "hostId") == Some(options.host_id.as_str())
                     && session_string(session, "provider") == Some(options.provider.as_str())
                     && session_string(session, "kind") == Some("conversation")
-                    && !session.get("stale").and_then(Value::as_bool).unwrap_or(false)
+                    && !session
+                        .get("stale")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
             })
             .collect();
         let now = (self.now)();
@@ -437,9 +453,7 @@ impl CleanupService {
                         session
                             .get("updatedAt")
                             .and_then(Value::as_str)
-                            .map(|value| {
-                                parse_timestamp_ms(value).is_none_or(|at| at <= cutoff)
-                            })
+                            .map(|value| parse_timestamp_ms(value).is_none_or(|at| at <= cutoff))
                             .unwrap_or(true)
                     })
                     .filter_map(|session| session_string(session, "id"))
@@ -452,9 +466,7 @@ impl CleanupService {
                         session
                             .get("updatedAt")
                             .and_then(Value::as_str)
-                            .map(|value| {
-                                parse_timestamp_ms(value).is_none_or(|at| at <= cutoff)
-                            })
+                            .map(|value| parse_timestamp_ms(value).is_none_or(|at| at <= cutoff))
                             .unwrap_or(true)
                     })
                     .count();
@@ -471,10 +483,7 @@ impl CleanupService {
             .get("items")
             .and_then(Value::as_array)
             .ok_or_else(|| "Invalid cleanup preview response".to_string())?;
-        let document = self
-            .store
-            .document()
-            .map_err(|error| error.to_string())?;
+        let document = self.store.document().map_err(|error| error.to_string())?;
         let metadata = document
             .get("workspace")
             .and_then(|workspace| workspace.get("metadata"));
@@ -518,8 +527,11 @@ impl CleanupService {
                 reason = "History is newer than the retention cutoff or has no known activity"
                     .to_string();
             }
-            let eligible =
-                item.get("eligible").and_then(Value::as_bool).unwrap_or(false) && reason.is_empty();
+            let eligible = item
+                .get("eligible")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                && reason.is_empty();
             let mut reviewed_item = item.clone();
             reviewed_item["key"] = json!(key);
             reviewed_item["title"] = json!(
@@ -590,7 +602,10 @@ impl CleanupService {
                 }
                 let eligible = entry.items.iter().any(|item| {
                     item.get("key").and_then(Value::as_str) == Some(key.as_str())
-                        && item.get("eligible").and_then(Value::as_bool).unwrap_or(false)
+                        && item
+                            .get("eligible")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
                 });
                 if !eligible {
                     return Err("Choose eligible histories from this preview".to_string());
@@ -599,8 +614,7 @@ impl CleanupService {
             if inner.busy || !inner.launches.is_empty() {
                 return Err("Wait for session launches or cleanup to finish".to_string());
             }
-            let route = (self.resolve_host)(&entry.host_id)
-                .map_err(|error| error.to_string())?;
+            let route = (self.resolve_host)(&entry.host_id).map_err(|error| error.to_string())?;
             if connection_key(&route) != entry.connection {
                 return Err("Host connection changed; preview again".to_string());
             }
@@ -629,10 +643,7 @@ impl CleanupService {
         at: &str,
     ) -> Result<Vec<Value>, String> {
         let operation_id = uuid::Uuid::new_v4().to_string();
-        let document = self
-            .store
-            .document()
-            .map_err(|error| error.to_string())?;
+        let document = self.store.document().map_err(|error| error.to_string())?;
         let metadata = document
             .get("workspace")
             .and_then(|workspace| workspace.get("metadata"));
@@ -694,9 +705,7 @@ impl CleanupService {
                 .map_err(|error| error.to_string())?;
             let batch: Vec<Value> = eligible
                 .iter()
-                .map(|item| {
-                    json!({"id": item.get("id"), "fingerprint": item.get("fingerprint")})
-                })
+                .map(|item| json!({"id": item.get("id"), "fingerprint": item.get("fingerprint")}))
                 .collect();
             match (self.run_remote)(
                 json!({"action": "cleanup_delete", "provider": entry.provider, "items": batch}),
@@ -714,9 +723,7 @@ impl CleanupService {
                         let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
                         let outcome = outcomes
                             .iter()
-                            .find(|result| {
-                                result.get("id").and_then(Value::as_str) == Some(id)
-                            });
+                            .find(|result| result.get("id").and_then(Value::as_str) == Some(id));
                         let mut result = json!({
                             "key": item.get("key"),
                             "status": outcome
@@ -769,12 +776,7 @@ impl CleanupService {
                     Some("deleted") | Some("missing")
                 )
             })
-            .filter_map(|result| {
-                result
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
+            .filter_map(|result| result.get("key").and_then(Value::as_str).map(str::to_owned))
             .collect();
         if !confirmed.is_empty() {
             self.store
@@ -852,8 +854,13 @@ impl CleanupService {
                     .iter()
                     .map(|host| {
                         (
-                            host.get("id").and_then(Value::as_str).unwrap_or_default().to_string(),
-                            host.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+                            host.get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                            host.get("enabled")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
                         )
                     })
                     .collect()
@@ -864,8 +871,14 @@ impl CleanupService {
             .cloned()
             .unwrap_or_else(|| json!({"lastRuns": {}, "results": []}));
         for policy in policies {
-            let host_id = policy.get("hostId").and_then(Value::as_str).unwrap_or_default();
-            let provider = policy.get("provider").and_then(Value::as_str).unwrap_or_default();
+            let host_id = policy
+                .get("hostId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let provider = policy
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             let scope = format!("{host_id}/{provider}");
             let enabled = policy
                 .get("enabled")
@@ -919,8 +932,7 @@ impl CleanupService {
                         .flatten()
                         .find(|policy| {
                             policy.get("hostId").and_then(Value::as_str) == Some(host_id)
-                                && policy.get("provider").and_then(Value::as_str)
-                                    == Some(provider)
+                                && policy.get("provider").and_then(Value::as_str) == Some(provider)
                         });
                     let current_enabled = current
                         .and_then(|policy| policy.get("enabled"))
@@ -939,7 +951,9 @@ impl CleanupService {
                     let keys: Vec<String> = items
                         .iter()
                         .filter(|item| {
-                            item.get("eligible").and_then(Value::as_bool).unwrap_or(false)
+                            item.get("eligible")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
                         })
                         .filter_map(|item| {
                             item.get("key").and_then(Value::as_str).map(str::to_owned)
@@ -1005,7 +1019,9 @@ impl CleanupService {
     pub fn begin_launch(&self, host_id: &str) -> Result<LaunchGuard, String> {
         let mut inner = self.lock();
         if inner.busy {
-            return Err("Wait for history cleanup before starting or resuming a session".to_string());
+            return Err(
+                "Wait for history cleanup before starting or resuming a session".to_string(),
+            );
         }
         *inner.launches.entry(host_id.to_string()).or_default() += 1;
         Ok(LaunchGuard {

@@ -893,11 +893,7 @@ const CHAT_METHODS: [&str; 9] = [
     "chat:close",
 ];
 
-const CLEANUP_METHODS: [&str; 3] = [
-    "cleanup:preview",
-    "cleanup:execute",
-    "cleanup:state",
-];
+const CLEANUP_METHODS: [&str; 3] = ["cleanup:preview", "cleanup:execute", "cleanup:state"];
 
 fn acknowledged_ids(
     acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
@@ -1147,7 +1143,8 @@ async fn handle_cleanup_request(
             let mut batch = Vec::with_capacity(keys.len());
             for key in keys {
                 let Some(key) = key.as_str() else {
-                    return send_json_error(socket, Some(&request.id), "Invalid cleanup batch").await;
+                    return send_json_error(socket, Some(&request.id), "Invalid cleanup batch")
+                        .await;
                 };
                 batch.push(key.to_owned());
             }

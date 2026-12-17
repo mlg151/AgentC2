@@ -423,8 +423,8 @@ async fn claims_one_invitation_and_pairs_only_one_temporary_device() {
         CompanionAssets::default(),
         None,
         Some(invitation),
-            None,
-        ));
+        None,
+    ));
     let server = Fixture { addr, cookie, task };
     let path = "/api/v1/pair";
     assert!(
@@ -1014,8 +1014,8 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
         CompanionAssets::default(),
         None,
         None,
-            None,
-        ));
+        None,
+    ));
 
     // The phone sees the seeded metadata live, not the empty startup copy.
     let mut request = format!("ws://{addr}/api/v1/socket")
@@ -1154,7 +1154,7 @@ fn cleanup_fake_service(
                                 .collect::<Vec<_>>()
                         })
                         .unwrap_or_default();
-                    return Ok(json!({"items": items}));
+                    Ok(json!({"items": items}))
                 }
                 Some("cleanup_delete") => {
                     counter.fetch_add(1, Ordering::SeqCst);
@@ -1169,7 +1169,7 @@ fn cleanup_fake_service(
                                 .collect::<Vec<_>>()
                         })
                         .unwrap_or_default();
-                    return Ok(json!({"items": items}));
+                    Ok(json!({"items": items}))
                 }
                 other => panic!("unexpected cleanup action: {other:?}"),
             }
@@ -1197,7 +1197,10 @@ fn cleanup_fake_service(
                 if host_id != "default" {
                     return Err(std::io::Error::other("Unknown host"));
                 }
-                Ok(HostRoute { target: "fixture".into(), port: 22 })
+                Ok(HostRoute {
+                    target: "fixture".into(),
+                    port: 22,
+                })
             }),
             inventory,
             runner,
@@ -1249,22 +1252,25 @@ async fn cleanup_methods_route_to_the_shared_service_and_fan_out_events() {
         .send(Message::Text(
             json!({"id": "preview", "method": "cleanup:preview",
                    "args": [{"hostId": "default", "provider": "claude", "days": 30}]})
-                .to_string()
-                .into(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
     let preview = message(&mut socket).await;
     let token = preview["result"]["token"].as_str().unwrap().to_string();
     assert_eq!(preview["result"]["items"][0]["eligible"], json!(true));
-    assert_eq!(preview["result"]["items"][0]["key"], json!("default/claude:fixture-old"));
+    assert_eq!(
+        preview["result"]["items"][0]["key"],
+        json!("default/claude:fixture-old")
+    );
 
     socket
         .send(Message::Text(
             json!({"id": "execute", "method": "cleanup:execute",
                    "args": [token, ["default/claude:fixture-old"]]})
-                .to_string()
-                .into(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
@@ -1297,10 +1303,7 @@ async fn cleanup_methods_route_to_the_shared_service_and_fan_out_events() {
         .unwrap();
     let state = message(&mut socket).await;
     assert_eq!(state["result"]["results"][0]["status"], json!("deleted"));
-    assert!(state["result"]["lastRuns"]
-        .as_object()
-        .unwrap()
-        .is_empty());
+    assert!(state["result"]["lastRuns"].as_object().unwrap().is_empty());
     task.abort();
 }
 
