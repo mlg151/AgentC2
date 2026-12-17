@@ -1022,6 +1022,18 @@ impl PeerSync {
             if !state.peers.contains_key(id) {
                 return Err("Connect this desktop before pulling its tabs".to_owned());
             }
+            // The last received tab list outlives a disconnect, so adopting it
+            // offline would replace the open tabs with a stale snapshot. Only a
+            // live connection may supply tabs; the panel disables the button for
+            // the same reason, but the decision belongs here.
+            if !inner
+                .outbound
+                .lock()
+                .map_err(|_| "Outbound lock poisoned".to_owned())?
+                .contains_key(id)
+            {
+                return Err("Connect this desktop before pulling its tabs".to_owned());
+            }
         }
         let tabs = {
             let views = inner

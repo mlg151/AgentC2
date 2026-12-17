@@ -654,6 +654,72 @@ async fn pull_tabs_replaces_local_tabs_with_the_peers_remote_ones() {
 }
 
 #[tokio::test]
+async fn pull_requires_a_live_connection_not_a_stale_snapshot() {
+    let a = Node::new();
+    let b = Node::new();
+    a.enable("alpha").await;
+    b.enable("beta").await;
+    pair(&a, &b).await;
+    add_shared_host(&b, "pullhost");
+
+    let mut workspace = a
+        .store
+        .document()
+        .expect("document")
+        .get("workspace")
+        .cloned()
+        .expect("workspace");
+    workspace["tabs"] = json!(["pullhost/tmux:unit1"]);
+    a.store.save_workspace(&workspace).expect("save workspace");
+    add_shared_host(&a, "pull-trigger");
+    let a_id = a.id();
+    assert!(
+        b.wait_for(
+            || b.sync.status()["peers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|peer| {
+                    peer["id"] == a_id
+                        && peer["remoteTabs"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|tab| tab == "pullhost/tmux:unit1")
+                }),
+            Duration::from_secs(8),
+        )
+        .await,
+        "beta never saw alpha's remote tab"
+    );
+
+    // The last received list outlives the connection. Pulling it while alpha
+    // is offline would replace beta's open tabs with a stale snapshot, so the
+    // service refuses instead of trusting the panel to hide the button.
+    a.sync.close();
+    assert!(
+        b.wait_for(
+            || !b.sync.status()["peers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|peer| peer["id"] == a_id && peer["connected"] == true),
+            Duration::from_secs(8)
+        )
+        .await,
+        "beta still reports alpha as connected"
+    );
+    let error = b
+        .sync
+        .pull_tabs(&a_id)
+        .expect_err("offline pull must be refused");
+    assert!(
+        error.contains("Connect this desktop"),
+        "unexpected error: {error}"
+    );
+}
+
+#[tokio::test]
 async fn pull_leaves_an_unrelated_callsign_untouched() {
     let a = Node::new();
     let b = Node::new();

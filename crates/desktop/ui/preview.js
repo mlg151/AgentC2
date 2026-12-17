@@ -202,7 +202,8 @@ function mountPeerSync(workspace) {
   const panel = document.createElement('details');
   panel.id = 'peer-sync';
   panel.innerHTML = `<summary>Desktop Sync</summary>
-    <p>Share settings, layout, and notes with a paired desktop over the private network. This desktop is the only one that may write its own workspace; a peer's changes are deferred while a session is attached.</p>
+    <p>Share settings, notes, and session metadata with a paired desktop over the private network. Incoming changes that would remove, disable, or retarget the host an attached terminal or active chat depends on are deferred until that session is released; open tabs only change when you pull them.</p>
+    <p data-role="deferred" hidden></p>
     <form data-role="config">
       <label>Device name <input name="deviceName" maxlength="60"></label>
       <label>Bind address <input name="bindAddress" size="16" placeholder="127.0.0.1"></label>
@@ -223,6 +224,7 @@ function mountPeerSync(workspace) {
   const status = panel.querySelector('[role=status]');
   const pairing = panel.querySelector('[data-role=pairing]');
   const notice = panel.querySelector('[data-role=notice]');
+  const deferred = panel.querySelector('[data-role=deferred]');
   const peers = panel.querySelector('[data-role=peers]');
   // One-shot feedback (an error, a pulled tab list) must survive the poll that
   // runs every few seconds, so it lives outside the polled status line.
@@ -236,6 +238,9 @@ function mountPeerSync(workspace) {
       say(`Desktop sync unavailable: ${error}`);
       return;
     }
+    const waiting = (current.deferredApply || []).filter(Boolean);
+    deferred.hidden = waiting.length === 0;
+    deferred.textContent = waiting.length ? `Waiting for a session to be released: ${waiting.join(', ')}` : '';
     status.textContent = current.running
       ? `Listening on ${current.address}`
       : current.enabled ? (current.error || 'Enabled, not yet listening') : 'Disabled';
@@ -255,6 +260,10 @@ function mountPeerSync(workspace) {
       const pull = document.createElement('button');
       pull.type = 'button';
       pull.textContent = 'Pull tabs';
+      // The last received list survives a disconnect; pulling it would replace
+      // the open tabs with a stale snapshot, so only a connected peer may.
+      pull.disabled = !peer.connected;
+      pull.title = peer.connected ? 'Replace open tabs with this peer\'s remote sessions' : 'Connect this desktop before pulling its tabs';
       pull.onclick = async () => {
         pull.disabled = true;
         try { await invoke('peer_sync_pull_tabs', { id: peer.id }); say(`Pulled tabs from ${peer.name || peer.id}`); }
