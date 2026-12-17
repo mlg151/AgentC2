@@ -16,3 +16,5 @@ pub mod telemetry;
 #[cfg(target_os = "linux")]
 pub mod worker;
 pub mod worker_bundle;
+#[cfg(target_os = "linux")]
+pub mod worktree;

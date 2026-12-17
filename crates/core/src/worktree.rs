@@ -257,13 +257,24 @@ pub fn record_matches_file(document: &Value, operation_id: &str) -> bool {
 // Diff parsing (the pure half of `electron/worktree-diff.py`).
 // ---------------------------------------------------------------------------
 
-/// The deployed `diff_paths` assembly: the sorted union of staged, unstaged,
-/// and untracked NUL-separated names, each with its stable opaque ID.
-pub fn diff_path_list(
+/// One changed file of an owned worktree, as the deployed `diff_paths`
+/// reports it: the sorted union of staged, unstaged, and untracked
+/// NUL-separated names, each with its stable opaque ID and raw path bytes.
+pub struct DiffPath {
+    pub id: String,
+    pub path: Vec<u8>,
+    pub staged: bool,
+    pub unstaged: bool,
+    pub untracked: bool,
+}
+
+/// The deployed `diff_paths` assembly with raw path bytes (the host needs
+/// them verbatim as `git` arguments).
+pub fn diff_paths(
     staged: &[u8],
     unstaged: &[u8],
     untracked: &[u8],
-) -> Result<Vec<Value>, String> {
+) -> Result<Vec<DiffPath>, String> {
     let names = |data: &[u8]| -> Vec<Vec<u8>> {
         data.split(|byte| *byte == 0)
             .filter(|name| !name.is_empty())
@@ -287,13 +298,32 @@ pub fn diff_path_list(
     let contains = |needle: &[Vec<u8>], path: &[u8]| needle.iter().any(|entry| entry == path);
     Ok(paths
         .iter()
-        .map(|path| {
+        .map(|path| DiffPath {
+            id: sha256_hex(path),
+            path: path.clone(),
+            staged: contains(&staged, path),
+            unstaged: contains(&unstaged, path),
+            untracked: contains(&untracked, path),
+        })
+        .collect())
+}
+
+/// The renderer-facing changed-file list: the same assembly as `diff_paths`,
+/// serialized without the raw path bytes.
+pub fn diff_path_list(
+    staged: &[u8],
+    unstaged: &[u8],
+    untracked: &[u8],
+) -> Result<Vec<Value>, String> {
+    Ok(diff_paths(staged, unstaged, untracked)?
+        .into_iter()
+        .map(|entry| {
             json!({
-                "id": sha256_hex(path),
-                "path": String::from_utf8_lossy(path),
-                "staged": contains(&staged, path),
-                "unstaged": contains(&unstaged, path),
-                "untracked": contains(&untracked, path),
+                "id": entry.id,
+                "path": String::from_utf8_lossy(&entry.path),
+                "staged": entry.staged,
+                "unstaged": entry.unstaged,
+                "untracked": entry.untracked,
             })
         })
         .collect())
@@ -365,7 +395,9 @@ pub fn hunk_id(number: usize, raw: &[u8]) -> String {
 /// Python `bytes.splitlines(keepends=True)`: split on `\r\n`, `\r`, and `\n`,
 /// keeping the terminators. Git diff text never contains the other
 /// universal-newline forms.
-fn split_lines_keep_ends(data: &[u8]) -> Vec<&[u8]> {
+/// Split `data` into lines keeping their terminators, as Python's
+/// `bytes.splitlines(keepends=True)` does.
+pub fn split_lines_keep_ends(data: &[u8]) -> Vec<&[u8]> {
     let mut lines = Vec::new();
     let mut start = 0;
     let mut index = 0;
