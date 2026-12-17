@@ -518,6 +518,83 @@ fn stale_pr_publication_failure_halts_without_retry() {
 }
 
 #[test]
+fn closure_set_preflight_rejects_invalid_candidate_before_any_close() {
+    let dir = TempDir::new().unwrap();
+    let host = Arc::new(FakeHost::new(github_readiness(false)));
+    let mut engine = SpecopsEngine::open(dir.path(), host.clone()).unwrap();
+    // Reuse the issue-to-pr stage shape but drive the close_verified completion
+    // action, so publication reaches the closure-set branch.
+    let mut workflow = default_workflows()[0].clone();
+    workflow["completion_action"] = json!("close_verified");
+    configure_workflow(&mut engine, workflow);
+    let mission = engine.launch(&launch_input("issue-to-pr")).unwrap();
+    let id = mission["id"].as_str().unwrap().to_string();
+
+    tick_stage(
+        &host,
+        &mut engine,
+        &id,
+        "PLAN.md: implementation plan",
+        Some(0.1),
+    );
+    tick_stage(
+        &host,
+        &mut engine,
+        &id,
+        "LGTM\nAGENTC2_VERDICT: APPROVE",
+        Some(0.1),
+    );
+    tick_stage(
+        &host,
+        &mut engine,
+        &id,
+        "Implemented; draft PR #7 opened, head bbbbb",
+        Some(0.1),
+    );
+
+    // The final approving review proposes a closure set whose SECOND candidate
+    // does not match the mission input snapshot. The entire-set preflight must
+    // reject it before any issue is closed (the deployed order validates the
+    // whole manifest first, so a bad later candidate cannot leave earlier
+    // issues already closed).
+    let verified_commit = "c".repeat(40);
+    let stale_commit = "d".repeat(40);
+    let closures = json!({"closures": [
+        {"number": 52, "updatedAt": "original", "evidence": {"commit": verified_commit, "summary": "resolved by the fixture commit"}},
+        {"number": 999, "updatedAt": "stale-timestamp", "evidence": {"commit": stale_commit, "summary": "absent from the mission input"}}
+    ]});
+    let block = format!(
+        "```agentc2-actions\n{}\n```",
+        serde_json::to_string(&closures).unwrap()
+    );
+    tick_stage(
+        &host,
+        &mut engine,
+        &id,
+        &format!("PR verified\n{block}\nAGENTC2_VERDICT: APPROVE"),
+        Some(0.1),
+    );
+
+    let run = run_at(&engine, &id);
+    assert_eq!(run["state"], json!("halted"), "{run:?}");
+    assert!(
+        run["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Closure candidate differs from mission input"),
+        "{run:?}"
+    );
+    // The preflight rejected the manifest before any side effect: no issue was
+    // closed. The interleaved loop this replaces would have closed candidate
+    // #52 first and only then discovered #999 was invalid.
+    let calls = host.remote_calls.lock().unwrap();
+    assert!(
+        calls.iter().all(|call| call["operation"] != json!("close")),
+        "{calls:?}"
+    );
+}
+
+#[test]
 fn cancel_stops_routing_and_repeated_controls_are_safe() {
     let dir = TempDir::new().unwrap();
     let host = Arc::new(FakeHost::new(github_readiness(false)));

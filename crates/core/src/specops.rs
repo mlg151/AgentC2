@@ -1249,9 +1249,6 @@ impl SpecopsEngine {
             .as_str()
             .unwrap_or_default()
             .to_string();
-        self.runs[index]["state"] = json!("publishing");
-        self.runs[index]["publicationStarted"] = json!(true);
-        self.save()?;
         if completion == "ready_pr" {
             let number = actions["number"]
                 .as_i64()
@@ -1263,6 +1260,12 @@ impl SpecopsEngine {
             if !head_valid {
                 return Err("Invalid reviewed PR action".into());
             }
+            // Mark publication only after the reviewed action validates (the
+            // deployed order), so a manifest error never leaves
+            // publicationStarted set and blocks a corrected retry.
+            self.runs[index]["state"] = json!("publishing");
+            self.runs[index]["publicationStarted"] = json!(true);
+            self.save()?;
             let branch = self.runs[index]["worktree"]["branch"]
                 .as_str()
                 .map(str::to_string);
@@ -1283,7 +1286,9 @@ impl SpecopsEngine {
                 Value::Array(issues) => issues.iter().collect(),
                 other => vec![other],
             };
-            let mut published = Vec::new();
+            // Preflight the ENTIRE closure set against the mission input
+            // snapshot before closing anything, so an invalid later candidate
+            // can never leave earlier issues already closed.
             for candidate in closures {
                 let number = candidate["number"].as_i64().unwrap_or_default();
                 let updated_at = candidate["updatedAt"].as_str().unwrap_or_default();
@@ -1294,6 +1299,14 @@ impl SpecopsEngine {
                 if !matches {
                     return Err("Closure candidate differs from mission input".into());
                 }
+            }
+            self.runs[index]["state"] = json!("publishing");
+            self.runs[index]["publicationStarted"] = json!(true);
+            self.save()?;
+            let mut published = Vec::new();
+            for candidate in closures {
+                let number = candidate["number"].as_i64().unwrap_or_default();
+                let updated_at = candidate["updatedAt"].as_str().unwrap_or_default();
                 let repository = self.runs[index]["repository"].clone();
                 let closed = self.host.run_remote(
                     &json!({"action": "github", "operation": "close", "repo": repo, "repository": repository, "number": number, "updatedAt": updated_at, "evidence": candidate["evidence"].clone()}),
