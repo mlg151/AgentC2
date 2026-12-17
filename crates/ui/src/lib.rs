@@ -1007,12 +1007,7 @@ pub fn mount_situation_room(
         let selection = RwSignal::new(if !initial_session.is_empty() {
             TerminalAction::Attach(initial_session)
         } else if let Some(anchor) = restored_anchor {
-            TerminalAction::Attach(
-                anchor
-                    .rsplit_once('/')
-                    .map_or(anchor.as_str(), |(_, suffix)| suffix)
-                    .to_owned(),
-            )
+            TerminalAction::Attach(anchor)
         } else {
             TerminalAction::Open
         });

@@ -967,21 +967,37 @@ pub(super) async fn terminal_attach(
     preview: State<'_, Preview>,
     id: String,
 ) -> Result<Vec<TmuxSession>, String> {
-    // The room selects by the workspace key (`host/session`): on the local
-    // route only a `local/` prefix may attach, so a same-named session on
-    // another host can never receive this route's keystrokes. On the SSH
-    // route the inventory is already that host's, so a prefix is stripped
-    // after validation.
-    let id = match id.split_once('/') {
-        Some((host, suffix)) if host == "local" || preview.ssh.is_some() => suffix.to_owned(),
-        Some((host, _)) => {
-            return Err(format!(
-                "This session belongs to host \"{host}\"; the preview route is local and cannot reach it"
-            ));
-        }
-        None => id,
-    };
-    attach_session(&preview, &id, false).await
+    attach_session(
+        &preview,
+        attachment_name(&id, preview.ssh.is_some())?,
+        false,
+    )
+    .await
+}
+
+fn attachment_name(id: &str, ssh: bool) -> Result<&str, String> {
+    // The preview does not yet bind saved workspace host IDs to SSH routes.
+    // Require a selection from the live inventory on SSH, even for a saved
+    // `local/` anchor whose suffix happens to match a remote session name.
+    match id.split_once('/') {
+        Some(("local", name)) if !ssh => Ok(name),
+        Some(_) => Err("The selected workspace host is not bound to this preview route".into()),
+        None => Ok(id),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn refuse_same_named_anchors_from_unbound_hosts() {
+    let name = "hq-123456789abc";
+    assert_eq!(attachment_name(name, true).unwrap(), name);
+    assert_eq!(
+        attachment_name(&format!("local/{name}"), false).unwrap(),
+        name
+    );
+    assert!(attachment_name(&format!("local/{name}"), true).is_err());
+    assert!(attachment_name(&format!("other-host/{name}"), true).is_err());
+    assert!(attachment_name(&format!("other-host/{name}"), false).is_err());
 }
 
 /// Attach to a live session. `managed` marks an attachment this preview
