@@ -52,52 +52,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   term.loadAddon(fit);
   container.hidden = false;
   term.open(container);
-  const tools = document.createElement('div');
-  tools.setAttribute('aria-label', 'Development URLs');
-  container.before(tools);
-  const detected = new Set();
-  const decoder = new TextDecoder();
-  let carry = '';
-  function feedUrls(data) {
-    const plain = (carry + (typeof data === 'string' ? data : decoder.decode(data, { stream: true }))).slice(-4096).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
-    carry = plain.slice(-2048);
-    for (const match of plain.matchAll(/https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):\d{1,5}(?:[/?#][^\s<>"'`\\\x00-\x1f]*)?(?=[\s<>"'`\\\x00-\x1f),;\]])/gi)) {
-      const url = match[0].replace(/[),.;!?]+$/, '');
-      if (detected.size >= 8 || detected.has(url)) continue;
-      let port;
-      try { port = new URL(url).port || (url.toLowerCase().startsWith('https') ? '443' : '80'); } catch { continue; }
-      if (port === '0') continue;
-      detected.add(url);
-      const button = document.createElement('button');
-      const field = document.createElement('input');
-      field.hidden = true;
-      field.readOnly = true;
-      field.setAttribute('aria-label', 'Local development URL');
-      field.onfocus = () => field.select();
-      button.type = 'button';
-      button.textContent = `Tunnel :${port}`;
-      button.onclick = async () => {
-        button.disabled = true;
-        field.hidden = true;
-        try {
-          field.value = await invoke('terminal_dev_url', { name: frame.name, url });
-          if (signal.aborted) return;
-          field.hidden = false;
-          field.focus();
-          button.textContent = `Tunnel :${port}`;
-          setStatus('Development URL ready. Open the selected link in your browser.');
-        } catch (error) {
-          if (!signal.aborted) setStatus(String(error));
-          button.textContent = `Retry :${port}`;
-        } finally { button.disabled = false; }
-      };
-      tools.append(button, field);
-    }
-  }
-  const write = data => {
-    feedUrls(data);
-    return new Promise(resolve => term.write(data, resolve));
-  };
+  const write = data => new Promise(resolve => term.write(data, resolve));
   let acceptingInput = false;
   let inputFailed = false;
   let pendingInput = 0;
@@ -261,7 +216,6 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
     acceptingInput = false;
     term.options.disableStdin = true;
     observer.disconnect();
-    tools.remove();
     container.removeEventListener('paste', pasteImage, true);
     // Do not let a write or resize for this view reach the next attachment.
     await Promise.all([inputQueue, resizing]);
