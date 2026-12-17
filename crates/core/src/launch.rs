@@ -139,7 +139,10 @@ fn validate_worktree(request: &LaunchRequest, worktree: &Value) -> Result<(), St
     if !worktree::valid_operation_id(operation_id) {
         return Err(invalid());
     }
-    let slug = worktree.get("slug").and_then(Value::as_str).unwrap_or_default();
+    let slug = worktree
+        .get("slug")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     if !worktree::valid_slug(slug) {
         return Err(invalid());
     }

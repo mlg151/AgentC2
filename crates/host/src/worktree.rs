@@ -34,7 +34,7 @@ use rustix::{
     fs::{FlockOperation, Mode, OFlags, flock, open, openat},
     process::getuid,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use agentc2_core::worktree as wt;
 
@@ -201,14 +201,22 @@ fn run_capped(
 fn run_tolerant(program: &str, args: &[&str], timeout: Duration) -> (i32, Vec<u8>, Vec<u8>) {
     let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
     match run_capped(program, &args, None, timeout, usize::MAX, usize::MAX) {
-        Ok(Outcome::Done { code, stdout, stderr }) => (code, stdout, stderr),
+        Ok(Outcome::Done {
+            code,
+            stdout,
+            stderr,
+        }) => (code, stdout, stderr),
         Ok(Outcome::TimedOut) => (
             124,
             Vec::new(),
             format!("Command timed out: {program}").into_bytes(),
         ),
         Ok(Outcome::LimitExceeded) => (124, Vec::new(), Vec::new()),
-        Err(_) => (127, Vec::new(), format!("Command not found: {program}").into_bytes()),
+        Err(_) => (
+            127,
+            Vec::new(),
+            format!("Command not found: {program}").into_bytes(),
+        ),
     }
 }
 
@@ -303,8 +311,10 @@ fn diff_git(
                 }
             }
             if code.code().unwrap_or(-1) != 0 {
-                let message =
-                    String::from_utf8_lossy(&stderr).chars().take(500).collect::<String>();
+                let message = String::from_utf8_lossy(&stderr)
+                    .chars()
+                    .take(500)
+                    .collect::<String>();
                 return Err(if message.is_empty() {
                     "Git diff failed".to_owned()
                 } else {
@@ -561,8 +571,12 @@ impl Service {
             STATE_TIMEOUT,
         )?;
         let owned = listed.split("\n\n").any(|entry| {
-            entry.lines().any(|line| line == format!("worktree {path_text}"))
-                && entry.lines().any(|line| line == format!("branch refs/heads/{branch}"))
+            entry
+                .lines()
+                .any(|line| line == format!("worktree {path_text}"))
+                && entry
+                    .lines()
+                    .any(|line| line == format!("branch refs/heads/{branch}"))
         });
         // The deployed guard also rejects a symlinked worktree path and a
         // path that does not resolve to itself.
@@ -589,16 +603,16 @@ impl Service {
             }));
         }
         let dirty = !git(
-                &[
-                    "-C",
-                    path_text,
-                    "status",
-                    "--porcelain=v1",
-                    "--untracked-files=all",
-                ],
-                STATE_TIMEOUT,
-            )?
-            .is_empty();
+            &[
+                "-C",
+                path_text,
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+            ],
+            STATE_TIMEOUT,
+        )?
+        .is_empty();
         let merged = run_tolerant(
             "git",
             &[
@@ -611,8 +625,7 @@ impl Service {
             ],
             STATE_TIMEOUT,
         )
-        .0
-            == 0;
+        .0 == 0;
         let head = git(&["-C", path_text, "rev-parse", "HEAD"], STATE_TIMEOUT)?;
         Ok(json!({
             "exists": true,
@@ -773,11 +786,14 @@ impl Service {
         {
             return Err("Choose a non-bare repository".to_owned());
         }
-        let primary = git(&["-C", &root_text, "worktree", "list", "--porcelain"], DIFF_TIMEOUT)?
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .to_owned();
+        let primary = git(
+            &["-C", &root_text, "worktree", "list", "--porcelain"],
+            DIFF_TIMEOUT,
+        )?
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
         if !primary.starts_with("worktree ")
             || Path::new(&primary["worktree ".len()..])
                 .canonicalize()
@@ -801,8 +817,10 @@ impl Service {
                 if !wt::valid_sha256_hex(digest) {
                     return Err("Invalid SitRep transfer".to_owned());
                 }
-                let patch_base64 =
-                    sitrep.get("patchBase64").and_then(Value::as_str).unwrap_or("");
+                let patch_base64 = sitrep
+                    .get("patchBase64")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 wt::validate_sitrep(patch_base64, digest)?
             }
             None => Vec::new(),
@@ -838,7 +856,9 @@ impl Service {
         match expected_revision {
             Some(value) if value.as_str() == Some("absent") => {
                 if record.is_some() {
-                    return Err("Worktree appeared after admission; inspect and review again".to_owned());
+                    return Err(
+                        "Worktree appeared after admission; inspect and review again".to_owned(),
+                    );
                 }
             }
             Some(value) if !value.is_null() => {
@@ -854,7 +874,10 @@ impl Service {
                 let mut snapshot = existing.clone();
                 snapshot["status"] = status.clone();
                 let revision = wt::revision_digest(&snapshot);
-                let state = existing.get("state").and_then(Value::as_str).unwrap_or_default();
+                let state = existing
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 if !(state == "ready" || state == "provisioning")
                     || status.get("owned").and_then(Value::as_bool) != Some(true)
                     || status.get("active").and_then(Value::as_bool) == Some(true)
@@ -893,7 +916,10 @@ impl Service {
                 {
                     return Ok(json!({"name": name, "worktree": existing, "launched": true}));
                 }
-                return Err("Task already launched; inspect its saved session instead of relaunching".to_owned());
+                return Err(
+                    "Task already launched; inspect its saved session instead of relaunching"
+                        .to_owned(),
+                );
             }
         } else {
             let commit = git(
@@ -928,10 +954,12 @@ impl Service {
                     ],
                     SHORT_TIMEOUT,
                 )
-                .0
-                    == 0
+                .0 == 0
             {
-                return Err("Worktree path or branch already exists; no unowned files were changed".to_owned());
+                return Err(
+                    "Worktree path or branch already exists; no unowned files were changed"
+                        .to_owned(),
+                );
             }
             let fresh = json!({
                 "operationId": operation_id,
@@ -973,7 +1001,13 @@ impl Service {
             // checked-out branch.
             let existing = run_tolerant(
                 "git",
-                &["-C", &root_text, "rev-parse", "--verify", &format!("refs/heads/{branch}")],
+                &[
+                    "-C",
+                    &root_text,
+                    "rev-parse",
+                    "--verify",
+                    &format!("refs/heads/{branch}"),
+                ],
                 SHORT_TIMEOUT,
             );
             let base_commit = base_commit_text(&record)?;
@@ -1004,7 +1038,9 @@ impl Service {
             status = self.state(&record, true)?;
         }
         if status.get("owned").and_then(Value::as_bool) != Some(true) {
-            return Err("Worktree ownership cannot be verified; inspect before retrying".to_owned());
+            return Err(
+                "Worktree ownership cannot be verified; inspect before retrying".to_owned(),
+            );
         }
         if sitrep_source(&record)
             && record.get("state").and_then(Value::as_str) == Some("ready")
@@ -1050,16 +1086,32 @@ impl Service {
                 || untracked.0 != 0
                 || !untracked.1.is_empty()
                 || wt::sha256_hex(&transferred.1)
-                    != record.get("sitrepApplied").and_then(Value::as_str).unwrap_or_default()
+                    != record
+                        .get("sitrepApplied")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
             {
-                return Err("SitRep worktree changed after transfer; inspect before recovery".to_owned());
+                return Err(
+                    "SitRep worktree changed after transfer; inspect before recovery".to_owned(),
+                );
             }
         }
         if recovery {
             record["requestDigest"] = json!(digest);
             record["provider"] = value_or_null(payload.get("provider"));
-            record["title"] = json!(payload.get("title").and_then(Value::as_str).unwrap_or_default());
-            record["presetName"] = json!(payload.get("preset").and_then(|preset| preset.get("name")).and_then(Value::as_str).unwrap_or_default());
+            record["title"] = json!(
+                payload
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+            );
+            record["presetName"] = json!(
+                payload
+                    .get("preset")
+                    .and_then(|preset| preset.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+            );
             record["hasInstructions"] = json!(truthy_value(payload.get("instructions")));
             self.save_record(&record)?;
         }
@@ -1067,7 +1119,9 @@ impl Service {
             if tmux_option(&name, "@hq_worktree") != operation_id
                 || tmux_option(&name, "@hq_cwd") != path_text
             {
-                return Err("Tmux name belongs to a different session; inspect before retrying".to_owned());
+                return Err(
+                    "Tmux name belongs to a different session; inspect before retrying".to_owned(),
+                );
             }
             record["state"] = json!("launched");
             self.save_record(&record)?;
@@ -1080,7 +1134,6 @@ impl Service {
             && record.get("sitrepApplied") != Some(&json!(sitrep_digest.as_str()))
         {
             if !patch.is_empty() {
-
                 if status.get("dirty").and_then(Value::as_bool) == Some(true) {
                     let reverse = diff_git(
                         OsStr::new(&path_text),
@@ -1108,7 +1161,10 @@ impl Service {
                         wt::SITREP_PATCH_LIMIT,
                     );
                     if applied.is_err() {
-                        return Err("SitRep patch failed; inspect the target worktree before retrying".to_owned());
+                        return Err(
+                            "SitRep patch failed; inspect the target worktree before retrying"
+                                .to_owned(),
+                        );
                     }
                 }
             }
@@ -1171,7 +1227,9 @@ impl Service {
             if tmux_option(name, "@hq_worktree") != operation_id
                 || tmux_option(name, "@hq_cwd") != path_text
             {
-                return Err("Tmux name belongs to a different session; inspect before retrying".to_owned());
+                return Err(
+                    "Tmux name belongs to a different session; inspect before retrying".to_owned(),
+                );
             }
             record["state"] = json!("launched");
             self.save_record(&record)?;
@@ -1204,7 +1262,13 @@ impl Service {
             .join("paths")
             .join(&repository_digest[..16])
             .join(operation_id);
-        if Path::new(record.get("path").and_then(Value::as_str).unwrap_or_default()) != expected {
+        if Path::new(
+            record
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        ) != expected
+        {
             return Err("Worktree ownership path changed".to_owned());
         }
         let status = self.state(&record, true)?;
@@ -1226,7 +1290,9 @@ impl Service {
             || status.get("dirty").and_then(Value::as_bool) == Some(true)
             || status.get("merged").and_then(Value::as_bool) != Some(true)
         {
-            return Err("Worktree must be owned, inactive, clean, and merged before archive".to_owned());
+            return Err(
+                "Worktree must be owned, inactive, clean, and merged before archive".to_owned(),
+            );
         }
         let path_text = record
             .get("path")
@@ -1251,13 +1317,14 @@ impl Service {
         if !wt::valid_operation_id(operation_id) {
             return Err("Invalid worktree operation ID".to_owned());
         }
-        let name = payload.get("name").and_then(Value::as_str).unwrap_or_default();
-        let record = self
-            .load_record(operation_id)?
-            .filter(|record| {
-                record.get("state") == Some(&json!("launched"))
-                    && record.get("name") == Some(&json!(name))
-            });
+        let name = payload
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let record = self.load_record(operation_id)?.filter(|record| {
+            record.get("state") == Some(&json!("launched"))
+                && record.get("name") == Some(&json!(name))
+        });
         let record = record.ok_or("This unit has no owned worktree".to_owned())?;
         let status = self.state(&record, false)?;
         let path_text = record
@@ -1294,19 +1361,39 @@ impl Service {
         ];
         let staged = diff_git(
             OsStr::new(path_text),
-            &[OsStr::new("diff"), OsStr::new("--cached"), OsStr::new(base[0]), OsStr::new(base[1]), OsStr::new(base[2]), OsStr::new(base[3]), OsStr::new(base[4])],
+            &[
+                OsStr::new("diff"),
+                OsStr::new("--cached"),
+                OsStr::new(base[0]),
+                OsStr::new(base[1]),
+                OsStr::new(base[2]),
+                OsStr::new(base[3]),
+                OsStr::new(base[4]),
+            ],
             None,
             wt::DIFF_LIMIT,
         )?;
         let changed = diff_git(
             OsStr::new(path_text),
-            &[OsStr::new("diff"), OsStr::new(base[0]), OsStr::new(base[1]), OsStr::new(base[2]), OsStr::new(base[3]), OsStr::new(base[4])],
+            &[
+                OsStr::new("diff"),
+                OsStr::new(base[0]),
+                OsStr::new(base[1]),
+                OsStr::new(base[2]),
+                OsStr::new(base[3]),
+                OsStr::new(base[4]),
+            ],
             None,
             wt::DIFF_LIMIT,
         )?;
         let untracked = diff_git(
             OsStr::new(path_text),
-            &[OsStr::new("ls-files"), OsStr::new("--others"), OsStr::new("--exclude-standard"), OsStr::new("-z")],
+            &[
+                OsStr::new("ls-files"),
+                OsStr::new("--others"),
+                OsStr::new("--exclude-standard"),
+                OsStr::new("-z"),
+            ],
             None,
             wt::DIFF_LIMIT,
         )?;
@@ -1423,7 +1510,10 @@ impl Service {
     pub fn detail(&self, payload: &Value) -> Result<Value, String> {
         let record = self.diff_unit(payload)?;
         let entries = self.diff_paths(&record)?;
-        let file_id = payload.get("fileId").and_then(Value::as_str).unwrap_or_default();
+        let file_id = payload
+            .get("fileId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let file = entries
             .iter()
             .find(|entry| entry.id == file_id)
@@ -1450,17 +1540,26 @@ impl Service {
             .ok_or("Invalid hunk action".to_owned())?;
         let record = self.diff_unit(payload)?;
         let entries = self.diff_paths(&record)?;
-        let file_id = payload.get("fileId").and_then(Value::as_str).unwrap_or_default();
+        let file_id = payload
+            .get("fileId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let file = entries
             .iter()
             .find(|entry| entry.id == file_id && entry.unstaged)
             .ok_or("Unstaged file is unavailable; refresh the diff".to_owned())?;
         let detail = self.diff_file(&record, file)?;
-        let revision = payload.get("revision").and_then(Value::as_str).unwrap_or_default();
+        let revision = payload
+            .get("revision")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         if detail.large || detail.binary || detail.revision != revision {
             return Err("The diff changed; refresh before acting".to_owned());
         }
-        let hunk_id = payload.get("hunkId").and_then(Value::as_str).unwrap_or_default();
+        let hunk_id = payload
+            .get("hunkId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let selected = detail
             .unstaged
             .iter()
@@ -1506,17 +1605,24 @@ impl Service {
             return Err("The diff changed; refresh before acting".to_owned());
         }
         let (check, apply) = if action == "stage" {
-            (
-                ["apply", "--cached", "--check"],
-                ["apply", "--cached"],
-            )
+            (["apply", "--cached", "--check"], ["apply", "--cached"])
         } else {
             (["apply", "--reverse", "--check"], ["apply", "--reverse"])
         };
         let check: Vec<&OsStr> = check.iter().map(OsStr::new).collect();
-        diff_git(OsStr::new(path_text), &check, Some(&patch), HUNK_APPLY_LIMIT)?;
+        diff_git(
+            OsStr::new(path_text),
+            &check,
+            Some(&patch),
+            HUNK_APPLY_LIMIT,
+        )?;
         let apply: Vec<&OsStr> = apply.iter().map(OsStr::new).collect();
-        diff_git(OsStr::new(path_text), &apply, Some(&patch), HUNK_APPLY_LIMIT)?;
+        diff_git(
+            OsStr::new(path_text),
+            &apply,
+            Some(&patch),
+            HUNK_APPLY_LIMIT,
+        )?;
         Ok(json!({"changed": true}))
     }
 
@@ -1531,13 +1637,11 @@ impl Service {
         if !wt::valid_operation_id(operation_id) {
             return Err("Invalid worktree operation ID".to_owned());
         }
-        let record = self
-            .load_record(operation_id)?
-            .filter(|record| {
-                self.state(record, false)
-                    .map(|status| status.get("owned").and_then(Value::as_bool) == Some(true))
-                    .unwrap_or(false)
-            });
+        let record = self.load_record(operation_id)?.filter(|record| {
+            self.state(record, false)
+                .map(|status| status.get("owned").and_then(Value::as_bool) == Some(true))
+                .unwrap_or(false)
+        });
         let record =
             record.ok_or("Artifact inspection requires an owned managed worktree".to_owned())?;
         let relative = payload
@@ -1621,8 +1725,8 @@ impl Service {
         {
             return Err("Artifact revision changed; refresh before continuing".to_owned());
         }
-        let text = String::from_utf8(data)
-            .map_err(|_| "Binary artifacts are unsupported".to_owned())?;
+        let text =
+            String::from_utf8(data).map_err(|_| "Binary artifacts are unsupported".to_owned())?;
         Ok(json!({"path": relative, "revision": revision, "sizeBytes": text.len(), "text": text}))
     }
 }

@@ -10,7 +10,7 @@ use std::process::Command;
 
 use agentc2_core::worktree as wt;
 use agentc2_host::worktree::Service;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 struct TmuxGuard {
     name: String,
@@ -149,7 +149,12 @@ impl Fixture {
     }
 
     fn files(&self) -> Vec<Value> {
-        self.service.files(&self.request()).unwrap().as_array().unwrap().clone()
+        self.service
+            .files(&self.request())
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone()
     }
 
     fn file(&self, name: &str) -> Value {
@@ -161,7 +166,9 @@ impl Fixture {
 
     fn detail(&self, file: &Value) -> Value {
         self.service
-            .detail(&json!({"operationId": self.operation_id, "name": self.name, "fileId": file["id"]}))
+            .detail(
+                &json!({"operationId": self.operation_id, "name": self.name, "fileId": file["id"]}),
+            )
             .unwrap()
     }
 
@@ -203,7 +210,11 @@ fn artifact_read_is_readonly_revision_bound_and_path_isolated() {
         .artifact_read(&json!({"operationId": fixture.operation_id, "path": "verification.txt", "revision": artifact["revision"]}))
         .unwrap_err();
     assert!(error.contains("revision changed"), "{error}");
-    std::os::unix::fs::symlink(fixture.repo.join("changes.txt"), fixture.worktree.join("outside-link")).unwrap();
+    std::os::unix::fs::symlink(
+        fixture.repo.join("changes.txt"),
+        fixture.worktree.join("outside-link"),
+    )
+    .unwrap();
     std::os::unix::fs::symlink(&fixture.repo, fixture.worktree.join("directory-link")).unwrap();
     for name in [
         "../changes.txt",
@@ -218,10 +229,7 @@ fn artifact_read_is_readonly_revision_bound_and_path_isolated() {
             .service
             .artifact_read(&json!({"operationId": fixture.operation_id, "path": name}))
             .unwrap_err();
-        assert!(
-            !error.is_empty(),
-            "artifact path {name:?} must be rejected"
-        );
+        assert!(!error.is_empty(), "artifact path {name:?} must be rejected");
     }
     std::fs::write(fixture.worktree.join("large.txt"), "x".repeat(256_001)).unwrap();
     let error = fixture
@@ -254,7 +262,10 @@ fn stage_one_hunk_revert_another_and_reject_stale() {
     let first = detail["unstaged"][0].clone();
     let second = detail["unstaged"][1].clone();
     fixture.act(&file, &detail, &first, "stage");
-    let staged = git(&fixture.worktree, &["diff", "--cached", "--", "changes.txt"]);
+    let staged = git(
+        &fixture.worktree,
+        &["diff", "--cached", "--", "changes.txt"],
+    );
     assert!(staged.contains("line TWO"));
     assert!(!staged.contains("line TWENTYFIVE"));
     // The stale detail no longer describes the worktree.
@@ -332,11 +343,20 @@ fn unusual_names_binary_large_and_external_edit() {
 #[test]
 fn untracked_files_and_the_file_count_bound() {
     let fixture = Fixture::new(0x104);
-    std::fs::write(fixture.worktree.join("new.txt"), "untracked work must be retained\n").unwrap();
+    std::fs::write(
+        fixture.worktree.join("new.txt"),
+        "untracked work must be retained\n",
+    )
+    .unwrap();
     let detail = fixture.detail(&fixture.file("new.txt"));
     assert_eq!(detail["revision"], json!(""));
     assert_eq!(detail["unstaged"].as_array().unwrap().len(), 0);
-    assert!(detail["summary"].as_str().unwrap().contains("Untracked file"));
+    assert!(
+        detail["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Untracked file")
+    );
     for index in 0..100 {
         std::fs::write(
             fixture.worktree.join(format!("untracked-{index}.txt")),
@@ -520,8 +540,12 @@ print(json.dumps({"ok": True, "state": result["worktree"]["state"]}))
         .expect("deployed record");
     assert_eq!(record["state"], json!("ready"));
     let listed = fixture.service.list().unwrap();
-    assert!(listed.iter().any(|item| item["operationId"] == json!(operation_id)
-        && item["status"]["owned"] == json!(true)));
+    assert!(
+        listed
+            .iter()
+            .any(|item| item["operationId"] == json!(operation_id)
+                && item["status"]["owned"] == json!(true))
+    );
     // Rust reconciles the same payload instead of replaying provisioning.
     let prepared = fixture.service.prepare(&payload).unwrap();
     assert_eq!(prepared["launched"], json!(false));
@@ -550,5 +574,8 @@ print(json.dumps({"ok": True, "state": result["worktree"]["state"]}))
         .unwrap();
     assert_eq!(detail["unstaged"].as_array().unwrap().len(), 1);
     fixture.act(&files[0], &detail, &detail["unstaged"][0], "stage");
-    assert!(git(&worktree, &["diff", "--cached", "--", "changes.txt"]).contains("line 31 changed by review"));
+    assert!(
+        git(&worktree, &["diff", "--cached", "--", "changes.txt"])
+            .contains("line 31 changed by review")
+    );
 }

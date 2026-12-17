@@ -260,7 +260,10 @@ pub(super) async fn terminal_create(
         }
     };
     if let Some(operation_id) = &worktree_operation {
-        let worktree = request.worktree.as_ref().expect("operation id came from the worktree object");
+        let worktree = request
+            .worktree
+            .as_ref()
+            .expect("operation id came from the worktree object");
         let preset_name: Option<String> = (!plan.preset_id.is_empty()).then(|| {
             workspace_presets(workspace.inner())
                 .iter()
@@ -275,7 +278,11 @@ pub(super) async fn terminal_create(
             &plan.title,
             preset_name.as_deref(),
             &plan.instructions,
-            if plan.window == "chat" { "chat" } else { "terminal" },
+            if plan.window == "chat" {
+                "chat"
+            } else {
+                "terminal"
+            },
         )?;
         if prepared.get("launched") == Some(&serde_json::Value::Bool(true)) {
             // The managed session already exists and is active: attach to it

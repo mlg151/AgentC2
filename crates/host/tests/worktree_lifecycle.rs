@@ -10,7 +10,7 @@ use std::process::Command;
 
 use agentc2_core::worktree as wt;
 use agentc2_host::worktree::Service;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 struct TmuxGuard {
     name: String,
@@ -108,14 +108,22 @@ impl Fixture {
             "test session name collides with a live session: {name}"
         );
         let status = Command::new("tmux")
-            .args(["new-session", "-d", "-s", name, "-x", "80", "-y", "24", "sleep", "300"])
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                name,
+                "-x",
+                "80",
+                "-y",
+                "24",
+                "sleep",
+                "300",
+            ])
             .status()
             .expect("tmux spawn");
         assert!(status.success(), "tmux new-session failed");
-        for (option, value) in [
-            ("@hq_worktree", operation_id),
-            ("@hq_cwd", path),
-        ] {
+        for (option, value) in [("@hq_worktree", operation_id), ("@hq_cwd", path)] {
             let status = Command::new("tmux")
                 .args(["set-option", "-t", name, option, value])
                 .status()
@@ -252,7 +260,11 @@ fn recovery_revision_is_bound_to_the_reviewed_snapshot() {
     std::fs::remove_file(worktree.join("changed.txt")).unwrap();
     // An active session invalidates the revision.
     let name = fixture.record(15)["name"].as_str().unwrap().to_owned();
-    fixture.spawn_session(&name, &format!("{:032x}", 15u32), worktree.to_string_lossy().as_ref());
+    fixture.spawn_session(
+        &name,
+        &format!("{:032x}", 15u32),
+        worktree.to_string_lossy().as_ref(),
+    );
     let active_revision = revision(&fixture);
     let mut reviewed_active = payload.clone();
     reviewed_active["expectedWorktreeRevision"] = json!(active_revision);
@@ -455,9 +467,15 @@ fn archive_preserves_dirty_unmerged_and_unowned_files() {
     let error = fixture.service.archive(&archive).unwrap_err();
     assert!(error.contains("merged"), "{error}");
     assert!(path.exists() && unrelated.exists());
-    git(&fixture.repo, &["merge", "--ff-only", record["branch"].as_str().unwrap()]);
+    git(
+        &fixture.repo,
+        &["merge", "--ff-only", record["branch"].as_str().unwrap()],
+    );
     let listed = fixture.service.list().unwrap();
-    let current = listed[0]["status"]["headCommit"].as_str().unwrap().to_owned();
+    let current = listed[0]["status"]["headCommit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let mut stale = archive.clone();
     stale["expectedHeadCommit"] = json!("a".repeat(40));
     let error = fixture.service.archive(&stale).unwrap_err();
@@ -478,7 +496,12 @@ fn archive_rejects_record_redirected_to_unowned_worktree() {
     let outside = fixture.root.path().join("outside-managed-root");
     git(
         &fixture.repo,
-        &["worktree", "move", record["path"].as_str().unwrap(), outside.to_string_lossy().as_ref()],
+        &[
+            "worktree",
+            "move",
+            record["path"].as_str().unwrap(),
+            outside.to_string_lossy().as_ref(),
+        ],
     );
     let mut redirected = record.clone();
     redirected["path"] = json!(outside.to_string_lossy());
@@ -532,11 +555,7 @@ fn list_marks_unreadable_records() {
     let fixture = Fixture::new();
     let records = fixture.service.root().join("records");
     std::fs::create_dir_all(&records).unwrap();
-    std::fs::write(
-        records.join(format!("{:032x}.json", 51u32)),
-        "not json",
-    )
-    .unwrap();
+    std::fs::write(records.join(format!("{:032x}.json", 51u32)), "not json").unwrap();
     let listed = fixture.service.list().unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0]["state"], json!("unreadable"));

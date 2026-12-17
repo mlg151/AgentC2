@@ -7,8 +7,8 @@ mod chat_snapshot;
 mod companion_health;
 mod session_ops;
 mod terminal;
-mod worktree_ops;
 mod workspace_source;
+mod worktree_ops;
 
 use chat_bridge::{
     chat_live_capabilities, chat_live_close, chat_live_drain, chat_live_history, chat_live_list,
