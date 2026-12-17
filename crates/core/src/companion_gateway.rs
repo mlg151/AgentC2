@@ -1622,6 +1622,7 @@ async fn handle_cleanup_request(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_session_pin(
     socket: &mut WebSocket,
     request: &Request,
