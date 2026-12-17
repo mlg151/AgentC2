@@ -3,6 +3,7 @@
 //! building the v1 commands the panel submits. No wasm, no leptos — the host
 //! test suite includes this file directly, the way `tests/commands.rs` does.
 
+use pulldown_cmark::{CowStr, Event, Parser, Tag, TagEnd, html};
 use serde_json::{Value, json};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::{JsCast, JsValue};
@@ -17,6 +18,67 @@ pub fn structured_chat_supported(report: &Value) -> bool {
 /// The one line the fallback shows when structured chat is unavailable.
 pub const TERMINAL_FALLBACK: &str =
     "Structured chat is unavailable for this session. Open it from Terminal.";
+
+/// The deployed `chatLink()` policy: only an absolute `http:`/`https:`
+/// destination survives as a link; every other destination (relative,
+/// `javascript:`, `data:`, …) renders as plain text.
+fn link_allowed(dest: &str) -> bool {
+    let Some((scheme, rest)) = dest.trim().split_once(':') else {
+        return false;
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    (scheme == "http" || scheme == "https") && !rest.trim().is_empty()
+}
+
+/// Render one message's Markdown the way the deployed ChatView does: raw HTML
+/// never reaches the DOM (`skipHtml`), links keep their anchor only for
+/// absolute `http(s)` destinations, and images become inert `[Image: …]`
+/// references instead of remote requests. The result is safe to insert with
+/// `inner_html`.
+pub fn markdown_html(text: &str) -> String {
+    let mut kept: Vec<Event> = Vec::new();
+    // A disallowed link loses its anchor but keeps its children as plain
+    // text; the counter drops exactly the matching `End(Link)` events.
+    let mut dropped_links = 0usize;
+    // Set while an image's alt text is pending: the deployed image component
+    // renders `[Image: {alt || 'attachment'}]` as inert text.
+    let mut image_alt = false;
+    for event in Parser::new(text) {
+        match event {
+            // `skipHtml`: block HTML, inline HTML, and footnote references
+            // never reach the DOM.
+            Event::Html(_) | Event::InlineHtml(_) | Event::FootnoteReference(_) => {}
+            Event::Start(Tag::HtmlBlock) | Event::End(TagEnd::HtmlBlock) => {}
+            Event::Start(Tag::Image { .. }) => {
+                kept.push(Event::Text(CowStr::from("[Image: ")));
+                image_alt = true;
+            }
+            Event::End(TagEnd::Image) => {
+                if image_alt {
+                    kept.push(Event::Text(CowStr::from("attachment")));
+                }
+                kept.push(Event::Text(CowStr::from("]")));
+                image_alt = false;
+            }
+            Event::Text(alt) if image_alt => {
+                if alt.is_empty() {
+                    // No alt text arrived: the `End` substitutes the default.
+                } else {
+                    kept.push(Event::Text(alt));
+                    image_alt = false;
+                }
+            }
+            Event::Start(Tag::Link { dest_url, .. }) if !link_allowed(&dest_url) => {
+                dropped_links += 1;
+            }
+            Event::End(TagEnd::Link) if dropped_links > 0 => dropped_links -= 1,
+            other => kept.push(other),
+        }
+    }
+    let mut out = String::new();
+    html::push_html(&mut out, kept.into_iter());
+    out
+}
 
 /// One display item reduced from the journal. The deployed ChatView reduces
 /// events into message/tool items the same way; the status lines keep the
@@ -301,6 +363,53 @@ mod tests {
 
     fn event(event_type: &str, data: Value) -> Value {
         json!({"type": event_type, "data": data})
+    }
+
+    #[test]
+    fn markdown_never_emits_raw_html() {
+        // The whole first line is one HTML block (the deployed `skipHtml`
+        // drops it entirely); the inline tags in the paragraph are dropped
+        // too, but their surrounding text survives.
+        let out = markdown_html("<script>alert(1)</script>\n\nplain <b>bold</b> text");
+        assert!(!out.contains("script"), "{out}");
+        assert!(!out.contains("<b>"), "{out}");
+        assert!(out.contains("plain"), "{out}");
+        assert!(out.contains("text"), "{out}");
+    }
+
+    #[test]
+    fn markdown_keeps_only_http_and_https_links() {
+        let out = markdown_html("[ok](https://example.com) [also](http://example.com)");
+        assert!(out.contains("href=\"https://example.com\""), "{out}");
+        assert!(out.contains("href=\"http://example.com\""), "{out}");
+        for bad in [
+            "[js](javascript:alert(1))",
+            "[data](data:text/html,x)",
+            "[rel](/local/path)",
+            "[frag](#anchor)",
+            "[proto-rel](//example.com)",
+        ] {
+            let out = markdown_html(bad);
+            assert!(!out.contains("<a"), "{bad} => {out}");
+            assert!(out.contains(']') || !out.is_empty(), "{out}");
+        }
+    }
+
+    #[test]
+    fn markdown_renders_images_as_inert_references() {
+        let out = markdown_html("![alt text](https://example.com/i.png)");
+        assert!(out.contains("[Image: alt text]"), "{out}");
+        assert!(!out.contains("<img"), "{out}");
+        let out = markdown_html("![](https://example.com/i.png)");
+        assert!(out.contains("[Image: attachment]"), "{out}");
+        assert!(!out.contains("<img"), "{out}");
+    }
+
+    #[test]
+    fn markdown_still_renders_safe_markup() {
+        let out = markdown_html("**bold** and `code`");
+        assert!(out.contains("<strong>bold</strong>"), "{out}");
+        assert!(out.contains("<code>code</code>"), "{out}");
     }
 
     #[test]

@@ -1307,14 +1307,13 @@ fn connection_label(connection: &str) -> &str {
     }
 }
 
-/// Render one message's markdown. pulldown-cmark never emits raw HTML unless
-/// explicitly enabled, so provider output cannot inject markup; the same
-/// default the deployed react-markdown gives.
+/// Render one message's markdown through the deployed ChatView's filtering:
+/// raw HTML is dropped, links keep their anchor only for absolute http(s)
+/// destinations, and images become inert `[Image: …]` text. pulldown-cmark
+/// emits raw HTML events by default, so the filtering lives in the pure,
+/// host-tested `chat_live::markdown_html`.
 fn markdown(text: &str) -> String {
-    let parser = pulldown_cmark::Parser::new(text);
-    let mut html = String::new();
-    pulldown_cmark::html::push_html(&mut html, parser);
-    html
+    chat_live::markdown_html(text)
 }
 
 /// The deployed `window.confirm`, reached through `js_sys`; a headless build
