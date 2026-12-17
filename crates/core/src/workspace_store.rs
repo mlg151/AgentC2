@@ -587,6 +587,151 @@ impl WorkspaceStore {
         })
     }
 
+    /// Replace the `cleanupState` section (retention last-run timestamps and
+    /// the outcome history) the way the deployed `store.save('cleanupState',
+    /// …)` does, under the deployed `validateCleanupState` rules. The deployed
+    /// writer validates only on load; validating here keeps a bad state from
+    /// ever reaching the file.
+    pub fn save_cleanup_state(&self, state: &Value) -> io::Result<()> {
+        validate_cleanup_state(state)?;
+        self.commit(|document| {
+            document["cleanupState"] = state.clone();
+            Ok(())
+        })
+    }
+
+    /// The deployed `forgetSessions` (config.cjs): confirmed history keys
+    /// become tombstones, and every workspace reference to a deleted session
+    /// is removed in ONE atomic commit — metadata entries, tabs, the
+    /// selection, the Situation Room anchor/target/callsigns, attention
+    /// cursors, attention items, cached inventory rows, and loop-breaker
+    /// state. A stale renderer save cannot resurrect the history because the
+    /// tombstone outlives the reference.
+    pub fn forget_sessions(&self, keys: &[String]) -> io::Result<()> {
+        for key in keys {
+            if !valid_text(key, 300) {
+                return Err(invalid_input("Invalid deleted session key"));
+            }
+        }
+        self.commit(|document| {
+            // The deployed set is the union of every existing tombstone and
+            // the keys confirmed now, in that order.
+            let mut deleted: Vec<String> = document
+                .get("deletedSessions")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            for key in keys {
+                if !deleted.iter().any(|existing| existing == key) {
+                    deleted.push(key.clone());
+                }
+            }
+            let deleted_set: HashSet<String> = deleted.iter().cloned().collect();
+            // The layout keeps every field; only deleted-session references
+            // are removed, then the deployed validateWorkspace re-validates.
+            if let Some(workspace) = document.get_mut("workspace") {
+                let object = workspace
+                    .as_object_mut()
+                    .ok_or_else(|| invalid_data("Workspace document lost its layout"))?;
+                if let Some(metadata) = object
+                    .get_mut("metadata")
+                    .and_then(Value::as_object_mut)
+                {
+                    metadata.retain(|key, _| !deleted_set.contains(key));
+                }
+                if let Some(tabs) = object.get_mut("tabs").and_then(Value::as_array_mut) {
+                    tabs.retain(|key| !deleted_set.contains(key.as_str().unwrap_or_default()));
+                }
+                let selected_deleted = object
+                    .get("selectedKey")
+                    .and_then(Value::as_str)
+                    .is_some_and(|key| deleted_set.contains(key));
+                if selected_deleted {
+                    let last = object
+                        .get("tabs")
+                        .and_then(Value::as_array)
+                        .and_then(|tabs| tabs.last())
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    object.insert("selectedKey".into(), last);
+                }
+                if object
+                    .get("splitKey")
+                    .and_then(Value::as_str)
+                    .is_some_and(|key| deleted_set.contains(key))
+                {
+                    object.insert("splitKey".into(), Value::Null);
+                }
+                if let Some(situation) = object.get_mut("situation").and_then(Value::as_object_mut)
+                {
+                    for field in ["anchorKey", "targetKey"] {
+                        if situation
+                            .get(field)
+                            .and_then(Value::as_str)
+                            .is_some_and(|key| deleted_set.contains(key))
+                        {
+                            situation.insert(field.into(), Value::Null);
+                        }
+                    }
+                    if let Some(callsigns) =
+                        situation.get_mut("callsigns").and_then(Value::as_object_mut)
+                    {
+                        callsigns.retain(|key, _| !deleted_set.contains(key));
+                    }
+                }
+                normalize_layout(workspace)?;
+            }
+            document["deletedSessions"] = Value::Array(
+                deleted
+                    .iter()
+                    .rev()
+                    .take(10_000)
+                    .rev()
+                    .map(|key| Value::String(key.clone()))
+                    .collect(),
+            );
+            // Attention items for a deleted session are dropped; the cursors
+            // only for the keys confirmed now, exactly as the deployed
+            // forgetSessions does.
+            if let Some(attention) = document.get_mut("attention").and_then(Value::as_array_mut) {
+                attention.retain(|item| {
+                    !deleted_set.contains(
+                        item.get("sessionKey")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                    )
+                });
+            }
+            if let Some(cursors) = document
+                .get_mut("attentionCursors")
+                .and_then(Value::as_object_mut)
+            {
+                for key in keys {
+                    cursors.remove(key);
+                }
+            }
+            if let Some(units) = document.get_mut("cachedUnits").and_then(Value::as_object_mut) {
+                for entries in units.values_mut() {
+                    if let Some(rows) = entries.as_array_mut() {
+                        rows.retain(|unit| {
+                            !deleted_set.contains(
+                                unit.get("key").and_then(Value::as_str).unwrap_or_default(),
+                            )
+                        });
+                    }
+                }
+            }
+            if let Some(loop_state) = document.get_mut("loopState").and_then(Value::as_object_mut)
+            {
+                loop_state.retain(|key, _| !deleted_set.contains(key));
+            }
+            Ok(())
+        })
+    }
+
     fn commit(&self, mutate: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Result<()> {
         let mut state = self
             .state
