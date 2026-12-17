@@ -52,6 +52,9 @@ fn main() {
             "chat_live_receipt",
             "chat_live_prune",
             "chat_live_drain",
+            "cleanup_preview",
+            "cleanup_execute",
+            "cleanup_state",
         ]),
     ))
     .expect("configure preview IPC");

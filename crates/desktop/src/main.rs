@@ -3,6 +3,7 @@
 mod chat_bridge;
 mod chat_connect;
 mod chat_snapshot;
+mod cleanup;
 #[cfg(target_os = "linux")]
 mod companion_health;
 mod session_ops;
@@ -19,6 +20,7 @@ use chat_connect::{
     chat_worker_resume,
 };
 use chat_snapshot::{ChatSnapshot, chat_args, chat_history, chat_rename_plan, chat_snapshot};
+use cleanup::{cleanup_execute, cleanup_preview, cleanup_state};
 use workspace_source::{WorkspaceSource, workspace_args};
 
 use std::{
@@ -102,6 +104,7 @@ fn with_terminal<R: tauri::Runtime>(
     inbox: Option<Inbox>,
     pin_export: WorkspaceExport,
     chats: Option<Arc<agentc2_core::companion_gateway::Chats>>,
+    cleanup: Option<Arc<agentc2_core::cleanup::CleanupService>>,
 ) -> tauri::Builder<R> {
     #[cfg(target_os = "linux")]
     let builder = builder.manage(LocalSampler::default());
@@ -112,6 +115,7 @@ fn with_terminal<R: tauri::Runtime>(
         .manage(inbox)
         .manage(pin_export)
         .manage(chats.map(chat_bridge::ChatBridge::new))
+        .manage(cleanup)
         .invoke_handler(tauri::generate_handler![
             terminal_snapshot,
             terminal_poll,
@@ -154,7 +158,10 @@ fn with_terminal<R: tauri::Runtime>(
             chat_live_drain,
             attention_inbox,
             attention_acknowledge,
-            local_host_resources
+            local_host_resources,
+            cleanup_preview,
+            cleanup_execute,
+            cleanup_state
         ])
 }
 
@@ -443,9 +450,19 @@ enum MetadataEdit {
 async fn workspace_export_metadata(
     workspace: tauri::State<'_, Option<WorkspaceHandle>>,
     pin_export: tauri::State<'_, WorkspaceExport>,
+    cleanup: tauri::State<'_, Option<Arc<agentc2_core::cleanup::CleanupService>>>,
     key: String,
     edit: MetadataEdit,
 ) -> Result<(), String> {
+    // A session being deleted must not gain a new edit: the deletion's
+    // tombstone pass and this write would race on the same metadata entry.
+    if cleanup
+        .inner()
+        .as_ref()
+        .is_some_and(|service| service.is_deleting(&key))
+    {
+        return Err("Wait for history cleanup before editing this session".into());
+    }
     if let Some(WorkspaceHandle::Store(store)) = workspace.inner() {
         let store = Arc::clone(store);
         // The writable surface: the edit lands in the deployed workspace file
@@ -492,16 +509,27 @@ async fn workspace_export_metadata(
 #[tauri::command]
 async fn workspace_save_settings(
     workspace: tauri::State<'_, Option<WorkspaceHandle>>,
+    cleanup: tauri::State<'_, Option<Arc<agentc2_core::cleanup::CleanupService>>>,
     settings: Value,
 ) -> Result<(), String> {
     let Some(WorkspaceHandle::Store(store)) = workspace.inner() else {
         return Err("Workspace settings are read-only in this preview".into());
     };
+    // The deployed saveSettings refuses while a history cleanup is in
+    // flight. The gate is held across the write, so a cleanup can never
+    // start between the check and the commit.
+    let service = cleanup.inner().as_ref().cloned();
     let store = Arc::clone(store);
     async_runtime::spawn_blocking(move || {
-        store
-            .save_settings(&settings)
-            .map_err(|error| format!("Could not save settings: {error}"))
+        let save = || {
+            store
+                .save_settings(&settings)
+                .map_err(|error| format!("Could not save settings: {error}"))
+        };
+        match service {
+            Some(service) => service.with_settings_gate(save),
+            None => save(),
+        }
     })
     .await
     .map_err(|_| "Could not save settings")?
@@ -630,6 +658,8 @@ fn start_companion(
     workspace: Option<Arc<WorkspaceStore>>,
     attention: Option<Arc<AttentionLog>>,
     chats: Arc<agentc2_core::companion_gateway::Chats>,
+    cleanup: Option<Arc<agentc2_core::cleanup::CleanupService>>,
+    cleanup_events: tokio::sync::broadcast::Sender<(String, Value)>,
 ) -> Result<async_runtime::JoinHandle<std::io::Result<()>>, Box<dyn std::error::Error>> {
     let access = load_companion_access(config)?;
     if !access.enabled() {
@@ -705,9 +735,43 @@ fn start_companion(
     // Phone-safe projection: the one host this preview owns, plus the saved pin
     // and project labels. Never the desktop's full settings or any live route.
     // The phone filters its session list on `settings.hosts`, so an empty list
-    // leaves that filter permanently blank.
-    let bootstrap = Bootstrap {
-        settings: json!({
+    // leaves that filter permanently blank. With a shared writable store the
+    // hosts and retention policies are the real configured ones — still only
+    // their phone-safe fields (identity, label, enabled, connection type, and
+    // the cleanup policies the phone's retention dialog reads), never a route.
+    let bootstrap_settings = match workspace.as_ref().and_then(|store| store.document().ok()) {
+        Some(document) => {
+            let hosts = document
+                .get("settings")
+                .and_then(|settings| settings.get("hosts"))
+                .and_then(Value::as_array)
+                .map(|hosts| {
+                    hosts
+                        .iter()
+                        .map(|host| {
+                            json!({
+                                "id": host.get("id").and_then(Value::as_str).unwrap_or_default(),
+                                "name": host.get("name").and_then(Value::as_str).unwrap_or_default(),
+                                "kind": host.get("kind").and_then(Value::as_str).unwrap_or("ssh"),
+                                "enabled": host.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let cleanup_policies = document
+                .get("settings")
+                .and_then(|settings| settings.get("cleanup"))
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            json!({
+                "hosts": hosts,
+                "cleanup": cleanup_policies,
+                "presets": [],
+                "notifications": false,
+            })
+        }
+        None => json!({
             "hosts": [{
                 "id": workspace_host_id
                     .clone()
@@ -721,6 +785,9 @@ fn start_companion(
             "presets": [],
             "notifications": false,
         }),
+    };
+    let bootstrap = Bootstrap {
+        settings: bootstrap_settings,
         metadata: json!(metadata),
         attention: json!([]),
         // The preview companion exposes no production remote-access
@@ -738,6 +805,10 @@ fn start_companion(
     };
     #[cfg(not(target_os = "linux"))]
     let _ = share_health;
+    let cleanup_gateway = cleanup.map(|service| agentc2_core::companion_gateway::CleanupGateway {
+        service,
+        events: cleanup_events,
+    });
     // The listener shares the desktop's attention store, so phone and desktop
     // acknowledgements commit to one inbox and a phone acknowledgement
     // survives a desktop restart.
@@ -754,6 +825,7 @@ fn start_companion(
         // the file on demand and consumes it only on a valid token, so a
         // pending link survives restarts until used, expired, or replaced.
         invitation_dir.map(|dir| dir.to_path_buf()),
+        cleanup_gateway,
         attention,
         // The preview is the opt-in companion: no production remote-access
         // control surface, so settings writes and device persistence refuse.
@@ -989,6 +1061,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(WorkspaceHandle::Store(store)) => Some(Arc::clone(store)),
         _ => None,
     };
+    // Saved-session cleanup and retention: one service over the writable
+    // store, shared by the desktop IPC surface and the phone companion. Its
+    // event sink and the gateway fan out on the same channel, so cleanup
+    // outcomes reach every connected phone the way the deployed events do.
+    let (cleanup_events, _cleanup_events_keepalive) =
+        tokio::sync::broadcast::channel::<(String, Value)>(64);
+    let cleanup_service = companion_workspace
+        .as_ref()
+        .map(|store| cleanup::build(Arc::clone(store), cleanup_events.clone()));
+    // The deployed cleanupMonitor: one due catch-up at startup, then one due
+    // pass every sixty seconds. A pass that cannot verify the host or the
+    // histories records its outcome and moves on; nothing is ever replayed.
+    if let Some(service) = cleanup_service.clone() {
+        async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                let _ = service.run_due().await;
+                interval.tick().await;
+            }
+        });
+    }
     // Attention state lives beside the preview data, in a private directory.
     // Items, cursors, and acknowledgements all persist there, so replay
     // resumes across restarts without recomputing a resume point. The desktop
@@ -1027,6 +1121,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 companion_workspace,
                 attention_log.clone(),
                 Arc::clone(&chats),
+                cleanup_service.clone(),
+                cleanup_events.clone(),
             )
             .map(|task| (task, Arc::clone(&chats)))
         })
@@ -1044,6 +1140,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         inbox,
         Arc::new(Mutex::new(export)),
         bridge_chats,
+        cleanup_service,
     )
     .setup(move |app| {
         let mut builder =
@@ -1252,6 +1349,7 @@ mod tests {
                 pin_path.clone(),
             )))),
             None,
+            None,
         )
         .build(tauri::generate_context!())
         .unwrap();
@@ -1315,6 +1413,21 @@ mod tests {
         assert_eq!(
             test::get_ipc_response(&main, request("terminal_history", local)).unwrap_err(),
             "No terminal session selected"
+        );
+        // Without the writable store there is no cleanup service, and the
+        // cleanup methods refuse with the specific message.
+        let cleanup_request = InvokeRequest {
+            cmd: "cleanup_state".into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: local.parse().unwrap(),
+            body: InvokeBody::default(),
+            headers: Default::default(),
+            invoke_key: test::INVOKE_KEY.into(),
+        };
+        assert_eq!(
+            test::get_ipc_response(&main, cleanup_request).unwrap_err(),
+            "Cleanup needs the writable workspace store; start with --discover-workspace --workspace-writable"
         );
         // A poll batch always reports the five activity samples so the session
         // list can draw the deployed sparkline without a second call.
@@ -1573,6 +1686,12 @@ mod tests {
         std::fs::write(&workspace_file, workspace_bytes).unwrap();
         let store =
             Arc::new(agentc2_core::workspace_store::WorkspaceStore::open(&workspace_file).unwrap());
+        // The writable surface also owns the cleanup service: the IPC surface
+        // reads and validates without touching a host, and the state command
+        // reflects the shared store.
+        let (cleanup_events, _cleanup_keepalive) =
+            tokio::sync::broadcast::channel::<(String, Value)>(64);
+        let cleanup = Some(cleanup::build(Arc::clone(&store), cleanup_events));
         let app = with_terminal(
             test::mock_builder(),
             Preview::new(Startup::default(), ".".into()),
@@ -1581,6 +1700,7 @@ mod tests {
             None,
             Arc::new(Mutex::new(None)),
             None,
+            cleanup,
         )
         .build(tauri::generate_context!())
         .unwrap();
@@ -1757,6 +1877,42 @@ mod tests {
             json!("cached session")
         );
         assert!(snapshot["metadata"].get("local/tmux:brand-new").is_none());
+        // The cleanup IPC surface drives the same shared store: the state
+        // command reflects it, validation refuses before any host is touched,
+        // and an unknown token is the consumed-preview outcome.
+        let state = test::get_ipc_response(&main, request("cleanup_state", InvokeBody::default()))
+            .unwrap()
+            .deserialize::<serde_json::Value>()
+            .unwrap();
+        assert!(state["lastRuns"].as_object().unwrap().is_empty());
+        assert!(state["results"].as_array().unwrap().is_empty());
+        assert_eq!(
+            test::get_ipc_response(
+                &main,
+                request(
+                    "cleanup_preview",
+                    InvokeBody::Json(json!({
+                        "input": {"hostId": "local", "provider": "terminal", "days": 30}
+                    })),
+                ),
+            )
+            .unwrap_err(),
+            "Choose a history provider"
+        );
+        assert_eq!(
+            test::get_ipc_response(
+                &main,
+                request(
+                    "cleanup_execute",
+                    InvokeBody::Json(json!({
+                        "token": "not-a-preview",
+                        "keys": ["local/claude:fixture"]
+                    })),
+                ),
+            )
+            .unwrap_err(),
+            "Cleanup preview expired; preview again"
+        );
         // Restart persistence is verified through fresh stores in
         // `the_desktop_entry_point_survives_first_launch_recovery_and_restart`
         // (workspace_source): the test app keeps this store's lock alive, and
