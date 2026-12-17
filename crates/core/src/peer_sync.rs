@@ -24,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -53,11 +53,12 @@ use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{Semaphore, mpsc, watch},
+    sync::{Semaphore, watch},
     task::JoinHandle,
 };
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message as TungsteniteMessage,
+    MaybeTlsStream, WebSocketStream, connect_async_with_config,
+    tungstenite::{Message as TungsteniteMessage, protocol::WebSocketConfig},
 };
 
 use crate::{
@@ -72,6 +73,15 @@ const MAX_SLOTS: usize = 16;
 const MAX_PAYLOAD_BYTES: usize = 6_000_000;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT: Duration = Duration::from_secs(15);
+/// A single dial attempt (TCP connect plus handshake) is bounded by this
+/// deadline, so a hung connect can never keep a peer "dialing" forever.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// A connection that has heard nothing from its peer (not even a pong) for
+/// two heartbeats is treated as half-open and evicted, so reconnect can take
+/// over instead of a dead connection suppressing it. Two intervals (not one)
+/// leave room for the peer's first heartbeat after it attaches; the deployed
+/// transport does the same with its pong-tracked `alive` flag.
+const EVICT_AFTER: Duration = Duration::from_secs(30);
 const MAX_BACKOFF_MS: u64 = 60_000;
 const SYNC_PATH: &str = "/peer-sync";
 const MAX_TABS_PER_FRAME: usize = 100;
@@ -567,8 +577,16 @@ fn transcript(hello: &Hello, request: &Handshake) -> String {
 
 /// One live peer connection's outbound side.
 struct ConnectionHandle {
-    tx: mpsc::UnboundedSender<Value>,
+    /// The latest complete snapshot waiting to be sent. A watch channel is
+    /// the queue: it holds at most one value, so a slow peer coalesces
+    /// intermediate frames instead of letting a snapshot queue grow without
+    /// bound. Every frame is a complete snapshot, so dropping older ones
+    /// loses nothing.
+    tx: watch::Sender<Value>,
     cancel: watch::Sender<bool>,
+    /// The connection generation this handle belongs to; teardown only
+    /// removes the slot while it still holds this connection.
+    generation: u64,
 }
 
 /// The state every peer-sync task shares. Wrapped in an `Arc` so the axum
@@ -584,7 +602,17 @@ struct Inner {
     previous: Mutex<BTreeMap<String, Value>>,
     /// peer id -> the live connection's outbound queue and cancel signal.
     outbound: Mutex<HashMap<String, ConnectionHandle>>,
+    /// peer id -> epoch millis of its single in-flight reconnect dial, so
+    /// reconnect never launches a second dial while one is still pending.
+    dialing: Mutex<HashMap<String, u64>>,
+    /// Monotonic connection generation, so teardown only removes the connection
+    /// a peer slot currently belongs to.
+    conn_seq: AtomicU64,
     views: Mutex<HashMap<String, PeerView>>,
+    /// The shared tab list last pushed to peers. Tabs are not records, so a
+    /// tab-only change never moves the record set; this lets `sync_view`
+    /// notice the difference and push a snapshot anyway.
+    last_tabs: Mutex<Vec<Value>>,
     failures: Mutex<HashMap<String, Failure>>,
     /// The desktop's active-session guard, consulted before a projection is
     /// committed. `None` means no guard is installed (the core tests and a
@@ -631,7 +659,10 @@ impl PeerSync {
                 pairing: Mutex::new(None),
                 previous: Mutex::new(previous),
                 outbound: Mutex::new(HashMap::new()),
+                dialing: Mutex::new(HashMap::new()),
+                conn_seq: AtomicU64::new(0),
                 views: Mutex::new(HashMap::new()),
+                last_tabs: Mutex::new(Vec::new()),
                 failures: Mutex::new(HashMap::new()),
                 apply_guard: Mutex::new(None),
                 deferred: Mutex::new(None),
@@ -1056,29 +1087,38 @@ impl Inner {
     /// `reconnect()` — dial every paired peer with a known URL that is not
     /// already connected and not in exponential backoff.
     fn reconnect(self: Arc<Self>) {
-        let peers: Vec<(String, String)> = {
+        let now = now_ms();
+        let mut targets: Vec<(String, String)> = Vec::new();
+        {
             let state = self.state.lock().expect("State lock");
             let failures = self.failures.lock().expect("Failures lock");
             let outbound = self.outbound.lock().expect("Outbound lock");
-            let now = now_ms();
-            state
-                .peers
-                .iter()
-                .filter(|(_, peer)| !peer.url.is_empty())
-                .filter(|(id, _)| !outbound.contains_key(*id))
-                .filter(|(id, _)| {
-                    failures
-                        .get(*id)
-                        .map(|failure| failure.retry_at <= now)
-                        .unwrap_or(true)
-                })
-                .map(|(id, peer)| (id.clone(), peer.url.clone()))
-                .collect()
-        };
-        for (id, url) in peers {
+            let mut dialing = self.dialing.lock().expect("Dialing lock");
+            // A dial entry past the deadline belongs to a task that is wedged
+            // or gone; drop it so reconnect can take over instead of waiting
+            // forever. This is the deployed `connecting` set, made bounded.
+            dialing.retain(|_, started| now.saturating_sub(*started) < DIAL_TIMEOUT.as_millis() as u64);
+            for (id, peer) in state.peers.iter() {
+                if peer.url.is_empty() || outbound.contains_key(id) || dialing.contains_key(id) {
+                    continue;
+                }
+                if let Some(failure) = failures.get(id)
+                    && failure.retry_at > now
+                {
+                    continue;
+                }
+                // Claim the single in-flight dial slot before spawning below,
+                // so the next tick never starts a second dial for this peer.
+                dialing.insert(id.clone(), now);
+                targets.push((id.clone(), peer.url.clone()));
+            }
+        }
+        for (id, url) in targets {
             let inner = Arc::clone(&self);
             tokio::spawn(async move {
-                if let Err(error) = Arc::clone(&inner).dial(&url, None, Some(&id)).await {
+                let outcome = Arc::clone(&inner).dial(&url, None, Some(&id)).await;
+                inner.dialing.lock().expect("Dialing lock").remove(&id);
+                if let Err(error) = outcome {
                     inner.note_failure(&id, &error);
                 }
             });
@@ -1139,11 +1179,16 @@ impl Inner {
         Ok(changed)
     }
 
-    fn snapshot(&self) -> Value {
-        let state = self.state.lock().expect("State lock");
-        let document = self.store.document().expect("Workspace document");
+    /// The workspace tab list as it goes on the wire: shared tabs only (local
+    /// hosts stay out, as in the deployed `snapshot()`), capped to the frame
+    /// limit both transports enforce so an oversized list cannot make a peer
+    /// reject our frame and drop the connection.
+    fn shared_tabs(&self) -> Vec<Value> {
+        let Ok(document) = self.store.document() else {
+            return Vec::new();
+        };
         let local = local_host_ids(&document);
-        let tabs: Vec<Value> = document
+        document
             .get("workspace")
             .and_then(|workspace| workspace.get("tabs"))
             .and_then(Value::as_array)
@@ -1153,8 +1198,14 @@ impl Inner {
                 key.as_str()
                     .is_some_and(|key| !local.contains(key.split('/').next().unwrap_or_default()))
             })
+            .take(MAX_TABS_PER_FRAME)
             .cloned()
-            .collect();
+            .collect()
+    }
+
+    fn snapshot(&self) -> Value {
+        let state = self.state.lock().expect("State lock");
+        let tabs = self.shared_tabs();
         json!({ "type": "state", "records": state.records, "tabs": tabs })
     }
 
@@ -1162,9 +1213,30 @@ impl Inner {
         let snapshot = self.snapshot();
         if let Ok(outbound) = self.outbound.lock() {
             for handle in outbound.values() {
+                // Latest-wins: a slow peer coalesces to the newest snapshot.
                 let _ = handle.tx.send(snapshot.clone());
             }
         }
+    }
+
+    /// The deployed `broadcastViews()` hook: tabs are not records, so a
+    /// tab-only change never moves the record set and would otherwise never
+    /// reach peers (their Pull view stays stale). Push a snapshot whenever the
+    /// shared tab list differs from the last one sent. The snapshot is full
+    /// (records included) rather than a tabs-only frame, which keeps the
+    /// watch-channel queue coalescing-safe: every frame carries the complete
+    /// state, so dropping older queued frames loses nothing.
+    fn sync_view(&self) {
+        let tabs = self.shared_tabs();
+        let Ok(mut last) = self.last_tabs.lock() else {
+            return;
+        };
+        if *last == tabs {
+            return;
+        }
+        *last = tabs;
+        drop(last);
+        self.broadcast();
     }
 
     /// `reconcile()` — atomically capture local edits, project the merged
@@ -1180,6 +1252,10 @@ impl Inner {
         }
         let result = self.reconcile_inner();
         self.applying.store(false, Ordering::SeqCst);
+        // Tabs are not records: a tab-only change never moves the record set,
+        // so check the shared tab list here too (the deployed `broadcastViews`
+        // hook runs on every apply tick).
+        self.sync_view();
         result
     }
 
@@ -1201,9 +1277,13 @@ impl Inner {
         // the fresh record set captured above.
         let projection = peer_state::project(&document, &records)?;
         let deleted = deleted_sessions_value(&projection);
+        // `attention` is part of the change check: an acknowledgement-only
+        // projection (a peer acked a session, no other section moved) must
+        // still install, or the ack never reaches the document.
         let changed = document.get("settings") != Some(&projection.settings)
             || document.get("workspace") != Some(&projection.workspace)
-            || document.get("deletedSessions") != Some(&deleted);
+            || document.get("deletedSessions") != Some(&deleted)
+            || document.get("attention") != Some(&projection.attention);
         if !changed {
             // Nothing to install, but captured local edits still need to reach
             // peers and survive a restart.
@@ -1255,7 +1335,8 @@ impl Inner {
                 let deleted = deleted_sessions_value(&projection);
                 let still_changed = candidate.get("settings") != Some(&projection.settings)
                     || candidate.get("workspace") != Some(&projection.workspace)
-                    || candidate.get("deletedSessions") != Some(&deleted);
+                    || candidate.get("deletedSessions") != Some(&deleted)
+                    || candidate.get("attention") != Some(&projection.attention);
                 if still_changed {
                     let old_connections = host_connection_keys(candidate.get("settings"));
                     let new_connections = host_connection_keys(Some(&projection.settings));
@@ -1371,7 +1452,13 @@ impl Inner {
         code: Option<&str>,
         peer_id: Option<&str>,
     ) -> Result<(), String> {
-        let (stream, _response) = connect_async(url)
+        // Bound the dialed socket's frames the same way the accepted socket
+        // is bounded: the frame limit has to hold in both directions, or a
+        // peer can make us buffer a frame larger than the wire allows.
+        let mut config = WebSocketConfig::default();
+        config.max_message_size = Some(MAX_PAYLOAD_BYTES);
+        config.max_frame_size = Some(MAX_PAYLOAD_BYTES);
+        let (stream, _response) = connect_async_with_config(url, Some(config), false)
             .await
             .map_err(|_| DIAL_FAILED.to_owned())?;
         let mut wire = Wire::Client(stream);
@@ -1726,7 +1813,10 @@ fn host_connection_keys(settings: Option<&Value>) -> HashMap<String, String> {
 }
 
 async fn recv_json<T: DeserializeOwned>(wire: &mut Wire, timeout: Duration) -> Result<T, String> {
-    let text = tokio::time::timeout(timeout, wire.recv_text())
+    // Handshake frames carry no liveness meaning; the activity stamp is
+    // discarded with this call.
+    let activity = AtomicU64::new(0);
+    let text = tokio::time::timeout(timeout, wire.recv_text(&activity))
         .await
         .map_err(|_| "The peer did not complete authentication in time".to_owned())?
         .map_err(|error| error.to_string())?;
@@ -1759,15 +1849,39 @@ impl Wire {
         }
     }
 
-    async fn recv_text(&mut self) -> io::Result<Option<String>> {
+    /// Receive the next application frame. `activity` is stamped with the
+    /// current time on every frame seen — data, ping, or pong — so the
+    /// connection loop can tell a live peer from a half-open one. Control
+    /// frames used to be dropped here without a deadline, which let a dead
+    /// connection suppress reconnect forever.
+    async fn recv_text(&mut self, activity: &AtomicU64) -> io::Result<Option<String>> {
         match self {
             Wire::Server(socket) => loop {
                 match socket.recv().await {
-                    Some(Ok(WsMessage::Text(text))) => return Ok(Some(text.as_str().to_owned())),
+                    Some(Ok(WsMessage::Text(text))) => {
+                        activity.store(now_ms(), Ordering::SeqCst);
+                        return Ok(Some(text.as_str().to_owned()));
+                    }
                     Some(Ok(WsMessage::Binary(bytes))) => {
+                        activity.store(now_ms(), Ordering::SeqCst);
                         return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
                     }
-                    Some(Ok(WsMessage::Ping(_))) | Some(Ok(WsMessage::Pong(_))) => continue,
+                    Some(Ok(WsMessage::Ping(_))) => {
+                        activity.store(now_ms(), Ordering::SeqCst);
+                        // The deployed `ws` transport answers pings
+                        // automatically; tungstenite leaves it to the app, so
+                        // reply here or the peer's liveness check evicts us.
+                        if socket
+                            .send(WsMessage::Pong(Default::default()))
+                            .await
+                            .is_err()
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    Some(Ok(WsMessage::Pong(_))) => {
+                        activity.store(now_ms(), Ordering::SeqCst);
+                    }
                     Some(Ok(WsMessage::Close(_))) | None => return Ok(None),
                     Some(Err(error)) => {
                         return Err(io::Error::other(error.to_string()));
@@ -1777,14 +1891,27 @@ impl Wire {
             Wire::Client(stream) => loop {
                 match stream.next().await {
                     Some(Ok(TungsteniteMessage::Text(text))) => {
+                        activity.store(now_ms(), Ordering::SeqCst);
                         return Ok(Some(text.as_str().to_owned()));
                     }
                     Some(Ok(TungsteniteMessage::Binary(bytes))) => {
+                        activity.store(now_ms(), Ordering::SeqCst);
                         return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
                     }
-                    Some(Ok(TungsteniteMessage::Ping(_)))
-                    | Some(Ok(TungsteniteMessage::Pong(_)))
-                    | Some(Ok(TungsteniteMessage::Frame(_))) => continue,
+                    Some(Ok(TungsteniteMessage::Ping(_))) => {
+                        activity.store(now_ms(), Ordering::SeqCst);
+                        if stream
+                            .send(TungsteniteMessage::Pong(Default::default()))
+                            .await
+                            .is_err()
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    Some(Ok(TungsteniteMessage::Pong(_))) => {
+                        activity.store(now_ms(), Ordering::SeqCst);
+                    }
+                    Some(Ok(TungsteniteMessage::Frame(_))) => {}
                     Some(Ok(TungsteniteMessage::Close(_))) | None => return Ok(None),
                     Some(Err(error)) => return Err(io::Error::other(error.to_string())),
                 }
@@ -1837,7 +1964,12 @@ async fn run_connection(
     mut channel: Channel,
     initial: Option<Value>,
 ) {
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let generation = inner.conn_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    // The outbound queue is a watch channel: it holds at most the latest
+    // complete snapshot, so a slow peer coalesces intermediate frames instead
+    // of letting the queue grow without bound. Every frame is a full snapshot,
+    // so dropping the older queued values loses nothing.
+    let (tx, mut rx) = watch::channel(Value::Null);
     let (cancel_tx, cancel_rx) = watch::channel(false);
     {
         let mut outbound = inner.outbound.lock().expect("Outbound lock");
@@ -1846,6 +1978,7 @@ async fn run_connection(
             ConnectionHandle {
                 tx: tx.clone(),
                 cancel: cancel_tx,
+                generation,
             },
         ) {
             let _ = old.cancel.send(true);
@@ -1855,15 +1988,16 @@ async fn run_connection(
         && let Ok(frame) = channel.seal(&value)
         && wire.send_text(&frame).await.is_err()
     {
-        cleanup(&inner, &peer_id, &tx);
+        cleanup(&inner, &peer_id, generation);
         return;
     }
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let activity = Arc::new(AtomicU64::new(now_ms()));
     loop {
         tokio::select! {
             _ = cancelled(cancel_rx.clone()) => break,
-            inbound = wire.recv_text() => match inbound {
+            inbound = wire.recv_text(&activity) => match inbound {
                 Ok(Some(text)) => {
                     let sealed: SealedFrame = match serde_json::from_str(&text) {
                         Ok(sealed) => sealed,
@@ -1883,30 +2017,42 @@ async fn run_connection(
                 }
                 Ok(None) | Err(_) => break,
             },
-            outbound = rx.recv() => match outbound {
-                Some(value) => {
+            outbound = rx.changed() => match outbound {
+                Ok(()) => {
+                    let value: Value = rx.borrow_and_update().clone();
                     if let Ok(frame) = channel.seal(&value)
                         && wire.send_text(&frame).await.is_err()
                     {
                         break;
                     }
                 }
-                None => break,
+                Err(_) => break,
             },
             _ = heartbeat.tick() => {
+                // Half-open detection: nothing heard from the peer (not even
+                // a pong) for two heartbeats means the connection is dead.
+                // Tear it down so reconnect can take over instead of a dead
+                // connection suppressing every future dial.
+                let idle_ms = now_ms().saturating_sub(activity.load(Ordering::SeqCst));
+                if idle_ms >= EVICT_AFTER.as_millis() as u64 {
+                    break;
+                }
                 if wire.send_ping().await.is_err() {
                     break;
                 }
             }
         }
     }
-    cleanup(&inner, &peer_id, &tx);
+    cleanup(&inner, &peer_id, generation);
 }
 
-fn cleanup(inner: &Inner, peer_id: &str, tx: &mpsc::UnboundedSender<Value>) {
+/// Remove the peer's connection slot only while it still belongs to this
+/// connection generation, so a replaced or revoked connection can never have
+/// its successor torn down by a stale cleanup.
+fn cleanup(inner: &Inner, peer_id: &str, generation: u64) {
     if let Ok(mut outbound) = inner.outbound.lock()
         && let Some(handle) = outbound.get(peer_id)
-        && handle.tx.same_channel(tx)
+        && handle.generation == generation
     {
         outbound.remove(peer_id);
     }

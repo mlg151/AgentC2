@@ -638,3 +638,170 @@ async fn pull_tabs_replaces_local_tabs_with_the_peers_remote_ones() {
     a.sync.close();
     b.sync.close();
 }
+
+#[tokio::test]
+async fn a_tab_only_change_reaches_the_peers_view_without_a_record_change() {
+    // Tabs are not shared records: opening one moves no record, so the old
+    // code never pushed anything and the peer's Pull view stayed stale. The
+    // deployed `broadcastViews` hook exists for exactly this case; the
+    // reconciler now checks the shared tab list too.
+    let a = Node::new();
+    let b = Node::new();
+    a.enable("alpha").await;
+    b.enable("beta").await;
+    pair(&a, &b).await;
+
+    let mut workspace = a
+        .store
+        .document()
+        .expect("document")
+        .get("workspace")
+        .cloned()
+        .expect("workspace");
+    workspace["tabs"] = json!(["viewhost/tmux:unit1"]);
+    a.store.save_workspace(&workspace).expect("save workspace");
+
+    let a_id = a.id();
+    assert!(
+        b.wait_for(
+            || b.sync.status()["peers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|peer| peer["id"] == a_id
+                    && peer["remoteTabs"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|tab| tab == "viewhost/tmux:unit1")),
+            Duration::from_secs(8),
+        )
+        .await,
+        "beta never saw alpha's tab-only change"
+    );
+
+    a.sync.close();
+    b.sync.close();
+}
+
+#[tokio::test]
+async fn an_acknowledgement_only_projection_is_installed_on_peers() {
+    // An acknowledgement moves only `attention`, never settings/workspace/
+    // deletedSessions. The old change check omitted `attention`, so an
+    // ack-only projection was skipped and the ack never reached the peer's
+    // document.
+    let a = Node::new();
+    let b = Node::new();
+    a.enable("alpha").await;
+    b.enable("beta").await;
+
+    let attention = json!([
+        { "id": "alert-a", "sessionKey": "ackhost/tmux:unit1", "signature": "hook:stable", "acknowledged": false }
+    ]);
+    for node in [&a, &b] {
+        node.store
+            .commit_transaction(|document| {
+                document["attention"] = attention.clone();
+                Ok(())
+            })
+            .expect("seed attention");
+    }
+
+    pair(&a, &b).await;
+
+    // Alpha acknowledges the alert locally; the only projection difference
+    // on beta is the acknowledgement flag.
+    a.store
+        .commit_transaction(|document| {
+            document["attention"][0]["acknowledged"] = json!(true);
+            Ok(())
+        })
+        .expect("ack locally");
+
+    assert!(
+        b.wait_for(
+            || b.store
+                .document()
+                .expect("document")
+                .get("attention")
+                .and_then(Value::as_array)
+                .and_then(|items| items.first())
+                .and_then(|item| item.get("acknowledged"))
+                .and_then(Value::as_bool)
+                == Some(true),
+            Duration::from_secs(8),
+        )
+        .await,
+        "beta never installed alpha's acknowledgement"
+    );
+
+    a.sync.close();
+    b.sync.close();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_keeps_one_in_flight_dial_per_peer() {
+    // A peer whose address accepts TCP but never answers keeps a dial pending
+    // until the auth timeout. The reconciler ticks once a second; without a
+    // bounded dial slot it stacked a fresh dial on the pending one every
+    // tick. One deadline-bounded dial per peer is the contract.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind blackhole");
+    let blackhole_url = format!(
+        "ws://{}/peer-sync",
+        listener.local_addr().expect("blackhole address")
+    );
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&accepted);
+    tokio::spawn(async move {
+        // Hold every accepted connection open; never send a byte.
+        let mut held = Vec::new();
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            held.push(socket);
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let saved = json!({
+        "version": 1,
+        "id": "ab".repeat(16),
+        "config": {
+            "enabled": false,
+            "bindAddress": "127.0.0.1",
+            "port": 0,
+            "deviceName": "Dial tracker",
+        },
+        "peers": {
+            "ef".repeat(16): { "name": "Black hole", "secret": "cd".repeat(32), "url": blackhole_url },
+        },
+        "records": {},
+        "clock": 0,
+    });
+    std::fs::write(dir.path().join("peer-sync.json"), saved.to_string())
+        .expect("write saved state");
+    let store = Arc::new(
+        WorkspaceStore::open(&dir.path().join("workspace.json")).expect("open store"),
+    );
+    let sync = PeerSync::open(dir.path(), store).expect("load saved state");
+    sync.configure(&json!({
+        "enabled": true,
+        "bindAddress": "127.0.0.1",
+        "port": 0,
+        "deviceName": "Dial tracker",
+    }))
+    .await
+    .expect("configure");
+
+    // Over four seconds the reconciler ticks four times; an unbounded
+    // reconnect would stack four dials on the same pending peer.
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    let dials = accepted.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(dials, 1, "reconnect stacked {dials} dials on one pending peer");
+
+    sync.close();
+}
