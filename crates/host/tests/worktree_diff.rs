@@ -585,7 +585,7 @@ fn glob_named_files_do_not_pull_another_files_hunks() {
     // `--` ends option parsing but not pathspec interpretation: without the
     // literal magic a star in the name also selects the plain file's diff,
     // and parse_diff merges every hunk in the output into one file.
-    let mut fixture = Fixture::new(0x110);
+    let fixture = Fixture::new(0x110);
     std::fs::write(fixture.worktree.join("a*.md"), "star original\n").unwrap();
     std::fs::write(fixture.worktree.join("ab.md"), "plain original\n").unwrap();
     git(&fixture.worktree, &["add", "."]);
