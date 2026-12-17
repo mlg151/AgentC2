@@ -515,9 +515,13 @@ fn check_phone_observer(
     }
 
     async fn call(socket: &mut Socket, method: &str, args: Value) -> Value {
+        // A unique id per call: the companion dedup ledger keys on
+        // {device}/{request id}, so reusing one id across different methods
+        // would be rejected as a signature collision.
+        let id = format!("req-{}", uuid::Uuid::new_v4());
         socket
             .send(Message::Text(
-                json!({"id":"req", "method":method, "args":args})
+                json!({"id":id, "method":method, "args":args})
                     .to_string()
                     .into(),
             ))
@@ -525,7 +529,7 @@ fn check_phone_observer(
             .unwrap();
         loop {
             let response = message(socket).await;
-            if response["id"] == "req" {
+            if response["id"] == id.as_str() {
                 return response;
             }
         }
@@ -585,11 +589,13 @@ fn check_phone_observer(
                 health: None,
                 input: Some(input),
                 workspace_host_id: None,
+                controller: std::sync::Mutex::new(None),
             };
             let bootstrap = Bootstrap {
                 settings: json!({}),
                 metadata: json!({}),
                 attention: json!([]),
+                capabilities: vec![],
             };
             let gateway = tokio::spawn(serve(
                 listener,
@@ -599,6 +605,7 @@ fn check_phone_observer(
                 Some(source),
                 None,
                 Default::default(),
+                None,
                 None,
                 None,
                 None,
@@ -713,9 +720,11 @@ fn check_phone_observer(
             }
             assert!(commands.try_recv().is_err());
             // The controller may stop the session this preview created; the stop
-            // reaches the desktop's channel exactly once.
+            // reaches the desktop's channel exactly once. The request carries the
+            // session's inventory identity — (name, hostId) — the way the phone
+            // and the deployed `action()` route use it.
             assert!(
-                call(&mut phone, "stop", json!([handle, "fixture"]))
+                call(&mut phone, "stop", json!([name, "fixture"]))
                     .await
                     .get("error")
                     .is_none()
@@ -727,6 +736,19 @@ fn check_phone_observer(
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
             assert_eq!(stop_seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+            // A request naming a different session cannot ride this route.
+            assert_eq!(
+                call(&mut phone, "interrupt", json!(["other-session", "fixture"]))
+                    .await["error"],
+                "Open the session and take control first"
+            );
+            // Ownership is shared, one controller per session: another phone
+            // that never took control cannot stop it, managed or not.
+            assert_eq!(
+                call(&mut other, "stop", json!([name, "fixture"]))
+                    .await["error"],
+                "This action is only available for AgentC2 sessions"
+            );
             // Rename carries the trimmed title to the desktop, and the deployed
             // length rule is enforced before it is sent.
             assert_eq!(
@@ -849,10 +871,10 @@ fn check_phone_observer(
                 assert_eq!(event["value"]["id"], handle);
                 data.push_str(event["value"]["data"].as_str().unwrap());
             }
-            assert_eq!(
-                call(&mut phone, "terminal:close", json!([handle])).await,
-                json!({"id":"req"})
-            );
+            let closed = call(&mut phone, "terminal:close", json!([handle])).await;
+            assert!(closed.get("result").is_none(), "{closed}");
+            assert!(closed.get("error").is_none(), "{closed}");
+            assert!(closed["id"].is_string());
             let handle = call(
                 &mut phone,
                 "terminal:open",
@@ -889,10 +911,10 @@ fn check_phone_observer(
                 call(&mut phone, "terminal:state", json!([handle])).await["result"]["connection"],
                 "exited"
             );
-            assert_eq!(
-                call(&mut phone, "terminal:close", json!([handle])).await,
-                json!({"id":"req"})
-            );
+            let closed = call(&mut phone, "terminal:close", json!([handle])).await;
+            assert!(closed.get("result").is_none(), "{closed}");
+            assert!(closed.get("error").is_none(), "{closed}");
+            assert!(closed["id"].is_string());
             let inventory = call(&mut phone, "inventory", json!([])).await;
             assert_eq!(inventory["result"]["sessions"][0]["canAttach"], false);
             gateway.abort();

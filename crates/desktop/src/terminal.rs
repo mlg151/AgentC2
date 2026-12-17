@@ -83,6 +83,7 @@ impl Preview {
             stop: None,
             rename: None,
             workspace_host_id: None,
+            controller: std::sync::Mutex::new(None),
         })
     }
 
