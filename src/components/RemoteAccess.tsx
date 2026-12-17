@@ -39,6 +39,13 @@ export function RemoteAccess({ api = window.agentHQ!, introduction = 'Control se
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => { cancelled = true; off(); clearInterval(timer); };
   }, [api]);
+  useEffect(() => {
+    if (status?.running && !status.error) {
+      // Only the native saved-port startup deferral is resolved by the
+      // listener coming up. A rejected edit or revocation still needs attention.
+      setError((current) => current.startsWith('Remote access cannot be changed until the listener owns its saved port.') ? '' : current);
+    }
+  }, [status]);
   async function save() {
     setBusy(true); setError(''); setPairing(null);
     try { setStatus(await api.saveRemote({ enabled, port, url, transport })); }

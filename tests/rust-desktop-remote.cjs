@@ -81,24 +81,31 @@ async function main() {
   };
 
   const screen = (window) => execFileSync('import', ['-window', window, 'png:-']);
-  const locate = async (window, text, last = false) => until(`visible ${text}`, () => {
+  const findText = (window, text) => {
     // Never store temporary OCR frames: the pairing card contains a live token.
     const input = execFileSync('convert', ['png:-', '-colorspace', 'Gray', '-negate', '-resize', '150%', 'png:-'], { input: screen(window) });
     const tsv = execFileSync('tesseract', ['stdin', 'stdout', '--psm', '11', 'tsv'], { input, encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] });
     const words = tsv.split('\n').map((line) => line.split('\t')).filter((row) => row[0] === '5');
     const expected = text.toLowerCase().split(' ');
-    const matches = words.map((word, index) => {
+    return words.map((word, index) => {
       const phrase = words.slice(index, index + expected.length);
       if (phrase.length !== expected.length || !phrase.every((row, i) => row.slice(1, 5).join() === word.slice(1, 5).join() && row[11].toLowerCase() === expected[i])) return null;
       const [left, top, , height] = word.slice(6, 10).map(Number);
       const right = Number(phrase.at(-1)[6]) + Number(phrase.at(-1)[8]);
       return [Math.round((left + right) / 3), Math.round((top + height / 2) / 1.5)];
     }).filter(Boolean).sort((a, b) => a[1] - b[1]);
-    return last ? matches.at(-1) : matches[0];
+  };
+  const locate = (window, text, last = false, minimum = 1) => until(`visible ${text}`, () => {
+    const matches = findText(window, text);
+    return matches.length >= minimum && (last ? matches.at(-1) : matches[0]);
   });
-  const click = async (window, text, last) => {
-    const [x, y] = await locate(window, text, last);
+  const click = async (window, text, last, minimum) => {
+    const [x, y] = await locate(window, text, last, minimum);
     xdotool('mousemove', '--window', window, x, y, 'click', '1');
+  };
+  const closeDialog = async (window) => {
+    shortcut(window, 'Escape');
+    await until('Remote access dialog dismissed', () => !findText(window, 'Connection method').length);
   };
   let port;
   const request = (resource, headers = {}, body) => new Promise((resolve, reject) => {
@@ -170,6 +177,7 @@ async function main() {
     await freePort();
     await until('deployed credential authorizes after bind recovery', async () => await get('/api/v1/state', { Cookie: cookie }) === 200);
     await locate(window, 'Gateway running');
+    await until('startup deferral clears on bind recovery', () => !findText(window, 'cannot be changed').length);
     writeFileSync(path.join(evidence, 'native-remote-ready.png'), screen(window));
     assert.equal(await get('/api/v1/state'), 401);
     assert.equal(await get('/', { 'tailscale-funnel-request': 'true' }), 403);
@@ -206,13 +214,12 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     assert.equal(typeof newCookie, 'string');
     assert.equal(await get('/api/v1/state', { Cookie: newCookie }), 200);
     assert.equal((await postPair()).statusCode, 401);
-    shortcut(window, 'Escape'); // Hide the consumed link before opening the device list.
+    await closeDialog(window); // Hide the consumed link before opening the device list.
     await click(window, 'Remote access');
-    await locate(window, 'Native fixture phone');
-    await click(window, 'Revoke', true);
+    await click(window, 'Revoke', true, 2);
     await until('device revoked from the native panel', async () => await get('/api/v1/state', { Cookie: newCookie }) === 401);
     assert.equal(await get('/api/v1/state', { Cookie: cookie }), 200);
-    shortcut(window, 'Escape');
+    await closeDialog(window);
     shortcut(window, 'alt+F4');
     await until('enabled close minimizes the main window', () => { try { return !visible(window); } catch { return true; } });
     assert.ok(exists());

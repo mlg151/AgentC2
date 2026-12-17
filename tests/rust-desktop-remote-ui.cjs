@@ -28,6 +28,7 @@ async function main() {
         polls: 0,
         restartProbe: () => { tailscale = Promise.withResolvers(); },
         tailscale: (error = '') => tailscale.resolve({ state: 'Running', url: origin, error }),
+        recover: () => Object.assign(status, { running: true, error: '' }),
       };
       window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
         switch (command) {
@@ -36,6 +37,7 @@ async function main() {
           case 'remote_pair': return { url: `${origin}/companion.html#pair=UNUSABLE-FIXTURE`, expiresAt: Date.now() + 900000 };
           case 'remote_revoke': status.devices = status.devices.filter((device) => device.id !== args.id); return structuredClone(status);
           case 'remote_save':
+            if (window.__test.saveError) throw window.__test.saveError;
             Object.assign(status, args.input, { running: false, error: 'Could not listen on 127.0.0.1:43129: Address already in use' });
             window.__test.saved = args.input;
             return structuredClone(status);
@@ -75,6 +77,19 @@ async function main() {
     await dialog.getByRole('alert').filter({ hasText: 'Address already in use' }).waitFor();
     assert.equal(await page.evaluate(() => window.__test.saved.port), 43129);
     await page.screenshot({ path: path.join(output, 'remote-access-bind-error-fixture.png') });
+    await page.evaluate(() => { window.__test.saveError = 'Remote access cannot be changed until the listener owns its saved port. This desktop will retry.'; });
+    const apply = dialog.getByRole('button', { name: 'Apply remote access' });
+    await apply.click();
+    const deferred = dialog.getByRole('alert').filter({ hasText: 'listener owns its saved port' });
+    await deferred.waitFor();
+    await page.evaluate(() => window.__test.recover());
+    await dialog.getByRole('status').filter({ hasText: 'Gateway running' }).waitFor();
+    await deferred.waitFor({ state: 'hidden' });
+    await page.screenshot({ path: path.join(output, 'remote-access-recovered-fixture.png') });
+    const pollsBeforeError = await page.evaluate(() => { window.__test.saveError = 'Invalid companion transport'; return window.__test.polls; });
+    await apply.click();
+    await page.waitForFunction((before) => window.__test.polls >= before + 3, pollsBeforeError);
+    await dialog.getByRole('alert').filter({ hasText: 'Invalid companion transport' }).waitFor();
     await dialog.getByRole('button', { name: 'Quit AgentC2' }).click();
     assert.equal(await page.evaluate(() => window.__test.quit), true);
     console.log(`PASS Rust Remote access with stub IPC: failed and delayed Tailscale probes, pairing, revocation, bind error, and Quit. Evidence: ${output}`);
