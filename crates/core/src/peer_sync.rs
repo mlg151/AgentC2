@@ -72,6 +72,12 @@ const MAX_PEERS: usize = 8;
 const MAX_SLOTS: usize = 16;
 const MAX_PAYLOAD_BYTES: usize = 6_000_000;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// F6: one shared, private deadline for every write at the real send
+/// boundary — data frames, pings, and pongs alike. A peer that stalls the
+/// socket cannot park a frame forever; on timeout the send future is dropped,
+/// the caller discards the connection, and the frame is never retried, so a
+/// partial write is never resent.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT: Duration = Duration::from_secs(15);
 /// A single dial attempt (TCP connect plus handshake) is bounded by this
 /// deadline, so a hung connect can never keep a peer "dialing" forever.
@@ -1597,9 +1603,8 @@ impl Inner {
         // carry its own independent timeout, which let upgrade + send + recv
         // stack past the budget the reconnect bookkeeping assumed.
         let this = Arc::clone(&self);
-        let (hello, credential, transcript_str, wire) = tokio::time::timeout(
-            deadline,
-            async move {
+        let (hello, credential, transcript_str, wire) =
+            tokio::time::timeout(deadline, async move {
                 // Bound the dialed socket's frames the same way the accepted
                 // socket is bounded: the frame limit has to hold in both
                 // directions, or a peer can make us buffer a frame larger
@@ -1691,10 +1696,9 @@ impl Inner {
                     transcript_str,
                     wire,
                 ))
-            },
-        )
-        .await
-        .map_err(|_| DIAL_FAILED.to_owned())??;
+            })
+            .await
+            .map_err(|_| DIAL_FAILED.to_owned())??;
         {
             let mut state = self
                 .state
@@ -2025,16 +2029,31 @@ enum Wire {
 }
 
 impl Wire {
+    /// F6: the one shared, private write boundary. Every frame — data, ping,
+    /// or pong — is written through here under `WRITE_TIMEOUT`, so a peer that
+    /// stalls the socket cannot park a send forever. On timeout the send
+    /// future is dropped and the caller discards the connection; the frame is
+    /// never retried, so a partial write is never resent.
+    async fn write_bounded<E, F>(future: F) -> io::Result<()>
+    where
+        E: std::fmt::Display,
+        F: std::future::Future<Output = Result<(), E>>,
+    {
+        tokio::time::timeout(WRITE_TIMEOUT, future)
+            .await
+            .map_err(|_| io::Error::other("peer-sync write deadline elapsed"))?
+            .map_err(|error| io::Error::other(error.to_string()))
+    }
+
     async fn send_text(&mut self, text: &str) -> io::Result<()> {
         match self {
-            Wire::Server(socket) => socket
-                .send(WsMessage::Text(text.to_owned().into()))
-                .await
-                .map_err(|error| io::Error::other(error.to_string())),
-            Wire::Client(stream) => stream
-                .send(TungsteniteMessage::Text(text.to_owned().into()))
-                .await
-                .map_err(|error| io::Error::other(error.to_string())),
+            Wire::Server(socket) => {
+                Self::write_bounded(socket.send(WsMessage::Text(text.to_owned().into()))).await
+            }
+            Wire::Client(stream) => {
+                Self::write_bounded(stream.send(TungsteniteMessage::Text(text.to_owned().into())))
+                    .await
+            }
         }
     }
 
@@ -2060,8 +2079,7 @@ impl Wire {
                         // The deployed `ws` transport answers pings
                         // automatically; tungstenite leaves it to the app, so
                         // reply here or the peer's liveness check evicts us.
-                        if socket
-                            .send(WsMessage::Pong(Default::default()))
+                        if Self::write_bounded(socket.send(WsMessage::Pong(Default::default())))
                             .await
                             .is_err()
                         {
@@ -2089,10 +2107,11 @@ impl Wire {
                     }
                     Some(Ok(TungsteniteMessage::Ping(_))) => {
                         activity.store(now_ms(), Ordering::SeqCst);
-                        if stream
-                            .send(TungsteniteMessage::Pong(Default::default()))
-                            .await
-                            .is_err()
+                        if Self::write_bounded(
+                            stream.send(TungsteniteMessage::Pong(Default::default())),
+                        )
+                        .await
+                        .is_err()
                         {
                             return Ok(None);
                         }
@@ -2110,14 +2129,12 @@ impl Wire {
 
     async fn send_ping(&mut self) -> io::Result<()> {
         match self {
-            Wire::Server(socket) => socket
-                .send(WsMessage::Ping(Default::default()))
-                .await
-                .map_err(|error| io::Error::other(error.to_string())),
-            Wire::Client(stream) => stream
-                .send(TungsteniteMessage::Ping(Default::default()))
-                .await
-                .map_err(|error| io::Error::other(error.to_string())),
+            Wire::Server(socket) => {
+                Self::write_bounded(socket.send(WsMessage::Ping(Default::default()))).await
+            }
+            Wire::Client(stream) => {
+                Self::write_bounded(stream.send(TungsteniteMessage::Ping(Default::default()))).await
+            }
         }
     }
 }
