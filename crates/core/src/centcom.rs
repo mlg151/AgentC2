@@ -1297,22 +1297,24 @@ impl CentcomEngine {
                 object.insert("status".into(), json!(status));
             }
         }
-        // Interrupted queries become explicitly uncertain on restart.
-        let interrupted: Vec<Value> = self.state["outcomes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|entry| {
-                entry["collection"].as_str() == Some("query")
-                    || entry["requestCollection"].as_str() == Some("queries")
-            })
-            .filter(|entry| entry["status"].as_str() == Some("running"))
-            .cloned()
-            .collect();
-        let mut seen = BTreeSet::new();
-        for entry in interrupted {
+        // Interrupted queries become explicitly uncertain on restart. Mirror the
+        // deployed recovery: for each query serverId only the LATEST correlated
+        // row decides, so a later success (or failure) row supersedes an earlier
+        // "running" row and a query that already reached a conclusion is never
+        // re-reported as interrupted.
+        let mut latest: BTreeMap<String, Value> = BTreeMap::new();
+        for entry in self.state["outcomes"].as_array().into_iter().flatten() {
+            let is_query = entry["collection"].as_str() == Some("query")
+                || entry["requestCollection"].as_str() == Some("queries");
+            if !is_query {
+                continue;
+            }
             let server_id = entry["serverId"].as_str().unwrap_or_default().to_string();
-            if seen.insert(server_id.clone()) {
+            latest.insert(server_id, entry.clone());
+        }
+        for entry in latest.values() {
+            if entry["status"].as_str() == Some("running") {
+                let server_id = entry["serverId"].as_str().unwrap_or_default().to_string();
                 self.diagnostic_value(json!({
                     "code": "query_interrupted",
                     "collection": "queries",
@@ -1649,11 +1651,17 @@ impl CentcomEngine {
     // -----------------------------------------------------------------------
 
     fn request_key(&self, collection: &str, request: &Value) -> String {
-        let session = self.state["session"]["chatSessionId"]
-            .as_str()
-            .unwrap_or_default();
+        // The deployed engine keys staged requests by
+        // `JSON.stringify([chatSessionId, collection, id])`. Matching that key
+        // byte for byte lets an upgraded desktop recognize requests Electron
+        // already staged instead of dispatching a duplicate after the upgrade;
+        // a missing session serializes to `null`, exactly as the JSON array does.
+        let session = match &self.state["session"]["chatSessionId"] {
+            Value::String(_) => self.state["session"]["chatSessionId"].clone(),
+            _ => Value::Null,
+        };
         let id = request["id"].as_str().unwrap_or_default();
-        format!("{session}|{collection}|{id}")
+        serde_json::to_string(&json!([session, collection, id])).unwrap_or_default()
     }
 
     pub fn duplicate_request(&self, collection: &str, request: &Value) -> Option<Value> {
@@ -1755,7 +1763,22 @@ impl CentcomEngine {
         } else {
             self.state["directives"][index]["state"] = json!("executing");
             self.state["directives"][index]["approvedAt"] = json!(self.now());
-            let _ = self.save();
+            // Durable intent is a precondition for a side effect: if the approval
+            // cannot be persisted, a crash could replay or lose it, so do not dispatch.
+            if let Err(error) = self.save() {
+                let directive = self.state["directives"][index].as_object_mut().unwrap();
+                directive.insert("state".into(), json!("pending"));
+                directive.remove("approvedAt");
+                directive.insert(
+                    "error".into(),
+                    json!(format!(
+                        "Approval could not be persisted before dispatch: {error}"
+                    )),
+                );
+                return Err(format!(
+                    "Approval could not be persisted before dispatch: {error}"
+                ));
+            }
             match self.run_directive(&record) {
                 Ok(result) => {
                     let state = Self::result_state(&result);
@@ -2021,7 +2044,24 @@ impl CentcomEngine {
                 .as_array_mut()
                 .unwrap()
                 .insert(0, record.clone());
-            let _ = self.save();
+            // Durable intent is a precondition for a side effect: without it a
+            // crash could replay or lose this autonomous dispatch, so do not run
+            // it and fall back to staging for review.
+            if let Err(error) = self.save() {
+                let directive = self.state["directives"][0].as_object_mut().unwrap();
+                directive.insert("state".into(), json!("pending"));
+                directive.insert(
+                    "error".into(),
+                    json!(format!(
+                        "Autonomous dispatch could not be persisted: {error}"
+                    )),
+                );
+                return json!({
+                    "id": record["id"].clone(),
+                    "status": "pending",
+                    "error": format!("Autonomous dispatch could not be persisted: {error}"),
+                });
+            }
             let result = match self.run_directive(&record) {
                 Ok(result) => {
                     let state = Self::result_state(&result);
@@ -2264,7 +2304,21 @@ impl CentcomEngine {
             );
         }
         self.state["automations"][index]["state"] = json!("applying");
-        let _ = self.save();
+        // Durable intent is a precondition for a side effect: without it a crash
+        // could replay or lose this automation change, so do not apply.
+        if let Err(error) = self.save() {
+            let automation = self.state["automations"][index].as_object_mut().unwrap();
+            automation.insert("state".into(), json!("proposed"));
+            automation.insert(
+                "error".into(),
+                json!(format!(
+                    "Automation could not be persisted before apply: {error}"
+                )),
+            );
+            return Err(format!(
+                "Automation could not be persisted before apply: {error}"
+            ));
+        }
         let outcome = adapter.apply(&kind, &payload).and_then(|_| {
             adapter.readback(&kind, &payload).map(|readback| {
                 let reviewed = fingerprint(&record["preview"]["after"]);

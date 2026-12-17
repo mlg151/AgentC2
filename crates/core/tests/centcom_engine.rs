@@ -289,6 +289,34 @@ fn repeated_requests_are_deduplicated_and_conflicts_are_reported() {
 }
 
 #[test]
+fn request_keys_match_the_deployed_json_array_identity() {
+    let dir = TempDir::new().unwrap();
+    let mut engine = CentcomEngine::open(dir.path()).unwrap();
+    engine.set_session(json!({
+        "hostId": "alpha",
+        "key": "alpha/tmux:hq-1",
+        "chatSessionId": "chat-1",
+    }));
+    let request = directive("d1", "unit.create", json!({"title": "fixture"}));
+    engine.submit_directive(&request, "turn-1", "commander");
+    engine.save().unwrap();
+    // The deployed engine keys staged requests by
+    // JSON.stringify([chatSessionId, collection, id]); an upgraded desktop must
+    // find those entries instead of staging a duplicate request.
+    let state: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("centcom.json")).unwrap()).unwrap();
+    let deployed_key = "[\"chat-1\",\"directive\",\"d1\"]";
+    let requests = state
+        .get("requests")
+        .and_then(Value::as_object)
+        .expect("requests object");
+    assert!(
+        requests.contains_key(deployed_key),
+        "requests must be keyed like the deployed engine, got: {requests:?}"
+    );
+}
+
+#[test]
 fn restart_recovers_in_flight_state_and_interrupted_queries() {
     let dir = TempDir::new().unwrap();
     {
@@ -296,11 +324,20 @@ fn restart_recovers_in_flight_state_and_interrupted_queries() {
         engine.run_query(&json!({"kind": "units.list", "id": "q1"}), "turn-1");
         engine.set_status("running");
         engine.save().unwrap();
-        // Simulate an interrupt: flip the query row back to running and leave
-        // the turn running, as a crash mid-query would.
+        // A crash before the query completed leaves only its "running" row; the
+        // completion row was never persisted. Keep just the running row and the
+        // turn running, as a crash mid-query would.
         let file = dir.path().join("centcom.json");
         let mut state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        state["outcomes"][0]["status"] = json!("running");
+        let running: Vec<Value> = state["outcomes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["status"].as_str() == Some("running"))
+            .cloned()
+            .collect();
+        assert!(!running.is_empty(), "the query must leave a running row");
+        state["outcomes"] = Value::Array(running);
         state["status"] = json!("running");
         std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
     }
@@ -324,6 +361,44 @@ fn restart_recovers_in_flight_state_and_interrupted_queries() {
     assert!(
         codes.contains(&"query_interrupted".to_string()),
         "{codes:?}"
+    );
+}
+
+#[test]
+fn a_completed_query_is_never_reported_interrupted_after_restart() {
+    let dir = TempDir::new().unwrap();
+    {
+        let mut engine = CentcomEngine::open(dir.path()).unwrap();
+        engine.set_status("running");
+        engine.save().unwrap();
+        // A query that started and then completed before the restart: the later
+        // success row supersedes the earlier running row, so recovery must not
+        // re-report the query as interrupted.
+        let file = dir.path().join("centcom.json");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let server_id = "completed-query-server";
+        state["outcomes"] = json!([
+            {"collection": "query", "status": "running", "serverId": server_id,
+             "clientRequestId": "q1", "turnId": "t1", "kind": "units.list", "sequence": 1},
+            {"collection": "query", "status": "ok", "serverId": server_id,
+             "clientRequestId": "q1", "turnId": "t1", "kind": "units.list",
+             "result": {"operation": "units.list"}, "sequence": 2},
+        ]);
+        std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+    }
+    let reopened = CentcomEngine::open(dir.path()).unwrap();
+    let diagnostics = reopened
+        .read_outcomes(&json!({"collection": "diagnostic", "limit": 20}))
+        .unwrap();
+    let codes: Vec<String> = diagnostics["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["code"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        !codes.contains(&"query_interrupted".to_string()),
+        "a completed query must not be re-reported as interrupted: {codes:?}"
     );
 }
 
