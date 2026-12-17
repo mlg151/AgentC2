@@ -50,5 +50,47 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   view.render({ ...props, selected: null, connected: false, inventory: null }); await click('Tools'); assert.equal(view.button('Joint Exercises').props.disabled, true); view.button('Joint Exercises').props.onClick(); view.render(); assert.equal(view.component('ExerciseDialog').props.hostId, '');
   view.close();
   const empty = phoneComponent('PhoneTools.tsx', { ...props, selected: null, inventory: null, state: { ...state, metadata: {} } }, { window: { agentHQ: api } }); empty.close();
-  console.log('PASS phone workflow component contracts, all panel navigation, metadata receipts/failures, fault confirmation, and permission decisions');
+  // Rust only publishes metadata capabilities and invalidations, not note text.
+  const scoped = { ...props, state: { ...state, metadata: {}, capabilities: ['metadata:read', 'session-tools:desktop-only'] } };
+  const rust = phoneComponent('PhoneTools.tsx', scoped);
+  const toggle = () => { rust.button('Session tools').props.onClick(); rust.render(); };
+  const draft = () => rust.all().filter((node) => ['input', 'textarea'].includes(node.type));
+  const values = () => draft().map((node) => node.props.value);
+  const pending = [];
+  responses.set('metadata:read', () => new Promise((resolve, reject) => pending.push({ resolve, reject })));
+  toggle();
+  assert.deepEqual(calls.at(-1), ['metadata:read', session.key]);
+  assert.equal(rust.button('Save notes & project').props.disabled, true);
+  pending.shift().resolve({ project: 'Private project', notes: 'Private note' });
+  await rust.flush();
+  assert.deepEqual(values(), ['Private project', 'Private note']);
+  assert.equal(rust.button('Save notes & project').props.disabled, false);
+  for (const label of ['Send SitRep', 'Reset fault baseline']) assert.equal(rust.button(label).props.disabled, true);
+  rust.button('Tools').props.onClick(); rust.render();
+  for (const label of ['Joint Exercises', 'Flash Traffic', 'Interrupt faulty sessions']) assert.equal(rust.button(label).props.disabled, true);
+  assert.match(rust.text(rust.tree), /Use the Rust desktop/);
+
+  const refresh = () => rust.render({ ...scoped, state: { ...scoped.state, metadata: {} } });
+  refresh(); const stale = pending.shift();
+  refresh(); const cancelled = pending.shift();
+  toggle();
+  stale.resolve({ project: 'Wrong project', notes: 'Wrong note' });
+  cancelled.reject(new Error('Cancelled read'));
+  await rust.flush();
+  assert.doesNotMatch(rust.text(rust.tree), /Cancelled read/);
+  toggle(); assert.deepEqual(values(), ['Private project', 'Private note']);
+  pending.shift().resolve({ project: 'Private project', notes: 'Private note' }); await rust.flush();
+
+  // In-flight refreshes update only the field the operator has not edited.
+  draft()[0].props.onChange({ target: { value: 'My project' } }); rust.render();
+  refresh(); pending.shift().resolve({ project: 'Peer project', notes: 'Peer note' }); await rust.flush();
+  assert.deepEqual(values(), ['My project', 'Peer note']);
+  draft()[1].props.onChange({ target: { value: 'My note' } }); rust.render();
+  refresh(); pending.shift().resolve({ project: 'Another peer project', notes: 'Another peer note' }); await rust.flush();
+  assert.deepEqual(values(), ['My project', 'My note']);
+  refresh(); pending.shift().reject(new Error('Private read offline')); await rust.flush();
+  assert.match(rust.text(rust.tree), /Private read offline/);
+
+  rust.close();
+  console.log('PASS phone workflows, private metadata reads and drafts, desktop-only controls, and permission decisions');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

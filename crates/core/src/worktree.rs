@@ -468,12 +468,20 @@ pub fn validate_sitrep(patch_base64: &str, digest: &str) -> Result<Vec<u8>, Stri
     if !valid_sha256_hex(digest) {
         return Err("Invalid SitRep transfer".into());
     }
+    let patch = decode_sitrep_patch(patch_base64)?;
+    if sha256_hex(&patch) != digest {
+        return Err("SitRep patch is too large, binary, or changed".into());
+    }
+    Ok(patch)
+}
+
+/// Decode the reviewed tracked patch before calculating its transfer digest.
+pub fn decode_sitrep_patch(patch_base64: &str) -> Result<Vec<u8>, String> {
     use base64::Engine;
     let patch = base64::engine::general_purpose::STANDARD
         .decode(patch_base64)
         .map_err(|_| "Invalid SitRep patch".to_owned())?;
     if patch.len() > SITREP_PATCH_LIMIT
-        || sha256_hex(&patch) != digest
         || patch.windows(16).any(|w| w == b"GIT binary patch")
         || patch.windows(13).any(|w| w == b"Binary files ")
     {
