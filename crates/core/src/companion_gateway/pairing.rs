@@ -121,10 +121,18 @@ pub(super) async fn pair(State(gateway): State<Arc<Gateway>>, request: Request) 
 }
 
 fn complete(gateway: &Gateway, input: PairRequest) -> Response {
-    let _lifecycle = gateway
+    let mut lifecycle = gateway
         .production
         .as_ref()
-        .map(|control| control.lifecycle());
+        .map(|control| (control, control.lifecycle()));
+    if let Some((control, state)) = lifecycle.as_mut()
+        && control.check_current(state).is_err()
+    {
+        return http_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Remote access settings changed on disk",
+        );
+    }
     if *gateway.stopped.borrow() {
         return http_error(StatusCode::SERVICE_UNAVAILABLE, "Remote access disabled");
     }

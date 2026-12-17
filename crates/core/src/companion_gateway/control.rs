@@ -63,6 +63,13 @@ pub struct RemoteControl {
 pub(super) struct Lifecycle {
     stop: Option<watch::Sender<bool>>,
     running: bool,
+    claim_pending: bool,
+}
+
+pub(super) struct Peer<'a> {
+    pub device_id: &'a str,
+    pub expires_at: u64,
+    pub stopped: &'a watch::Receiver<bool>,
 }
 
 impl RemoteControl {
@@ -72,11 +79,15 @@ impl RemoteControl {
         revocation: Arc<RevocationRegistry>,
         rebind: mpsc::UnboundedSender<()>,
     ) -> Self {
+        let claim_pending = store.access().enabled();
         Self {
             store,
             invitation_dir,
             revocation,
-            lifecycle: Mutex::default(),
+            lifecycle: Mutex::new(Lifecycle {
+                claim_pending,
+                ..Lifecycle::default()
+            }),
             rebind,
             ledger: OnceCell::new(),
         }
@@ -124,21 +135,62 @@ impl RemoteControl {
 
     pub fn set_running(&self, running: bool) {
         let mut state = self.lifecycle();
-        state.running = running && state.stop.as_ref().is_none_or(|stop| !*stop.borrow());
+        state.running = running
+            && self.check_current(&mut state).is_ok()
+            && state.stop.as_ref().is_none_or(|stop| !*stop.borrow());
         if state.running {
+            state.claim_pending = false;
             self.store.set_error("");
         }
     }
 
+    pub(super) fn check_current(&self, state: &mut Lifecycle) -> Result<(), String> {
+        self.store.ensure_current().map_err(|error| {
+            Self::stop_listener(state);
+            error.to_string()
+        })
+    }
+
+    fn can_write(&self, state: &mut Lifecycle) -> Result<(), String> {
+        self.check_current(state)?;
+        if state.claim_pending {
+            return Err("Remote access cannot be changed until the listener owns its saved port. Quit the other desktop or free the port; this desktop will retry.".to_owned());
+        }
+        Ok(())
+    }
+
+    // Called while holding lifecycle, which serializes revocation and stop
+    // with the commit. Recheck wall-clock expiry at the store's rename fence.
+    fn check_peer(&self, peer: &Peer<'_>) -> Result<(), String> {
+        if *peer.stopped.borrow() {
+            return Err("Remote access listener has stopped".to_owned());
+        }
+        if self
+            .revocation
+            .sender(peer.device_id)
+            .is_none_or(|sender| *sender.borrow())
+        {
+            return Err("Device revoked".to_owned());
+        }
+        if super::now_ms() >= peer.expires_at {
+            return Err("Device pairing expired".to_owned());
+        }
+        Ok(())
+    }
+
     pub(super) fn listener_error(&self, stopped: &watch::Receiver<bool>, error: &str) {
-        let _state = self.lifecycle();
+        let mut state = self.lifecycle();
         if !*stopped.borrow() {
+            state.claim_pending = self.store.access().enabled();
+            Self::stop_listener(&mut state);
             self.store.set_error(error);
         }
     }
 
     pub fn status(&self) -> Value {
-        self.store.status(self.lifecycle().running)
+        let mut state = self.lifecycle();
+        let _ = self.check_current(&mut state);
+        self.store.status(state.running)
     }
 
     pub(super) async fn ledger(&self) -> Arc<RequestLedger> {
@@ -158,12 +210,33 @@ impl RemoteControl {
     /// the new configuration.
     pub fn save(&self, input: &Value) -> Result<Value, String> {
         let mut state = self.lifecycle();
-        // Invalidate first: a failed unlink must not leave an old link usable
-        // after a successful save with the same origin.
-        let status = self
-            .store
-            .configure_with(input, || self.clear_invitation())?;
-        Self::stop_listener(&mut state);
+        self.can_write(&mut state)?;
+        self.save_inner(&mut state, input, || Ok(()))
+    }
+
+    pub(super) fn save_for(&self, peer: &Peer<'_>, input: &Value) -> Result<Value, String> {
+        let mut state = self.lifecycle();
+        self.can_write(&mut state)?;
+        self.check_peer(peer)?;
+        self.save_inner(&mut state, input, || self.check_peer(peer))
+    }
+
+    fn save_inner(
+        &self,
+        state: &mut Lifecycle,
+        input: &Value,
+        authorize: impl Fn() -> Result<(), String>,
+    ) -> Result<Value, String> {
+        // Invalidate immediately before commit: a failed unlink must not
+        // leave an old link usable after a successful save with the same origin.
+        let result = self.store.configure_with(input, || {
+            authorize()?;
+            self.clear_invitation()?;
+            authorize()
+        });
+        let status = self.check_current(state).and(result)?;
+        Self::stop_listener(state);
+        state.claim_pending = self.store.access().enabled();
         let _ = self.rebind.send(());
         Ok(status)
     }
@@ -171,28 +244,71 @@ impl RemoteControl {
     /// The deployed `remote:revoke`: drop the device from the stored file so
     /// the revocation survives restarts, and disconnect it immediately.
     pub fn revoke(&self, id: &str) -> Result<Value, String> {
-        self.revoke_device(id)?;
-        Ok(self.status())
+        let mut state = self.lifecycle();
+        self.can_write(&mut state)?;
+        self.revoke_inner(&mut state, id, || Ok(()))
     }
 
-    /// Logout revokes like `remote:revoke` but has no status to return.
-    pub fn revoke_device(&self, id: &str) -> Result<(), String> {
-        self.store.revoke(id).map(|_| ())?;
+    pub(super) fn revoke_for(&self, peer: &Peer<'_>, id: &str) -> Result<Value, String> {
+        let mut state = self.lifecycle();
+        self.can_write(&mut state)?;
+        self.check_peer(peer)?;
+        self.revoke_inner(&mut state, id, || self.check_peer(peer))
+    }
+
+    fn revoke_inner(
+        &self,
+        state: &mut Lifecycle,
+        id: &str,
+        authorize: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Value, String> {
+        let result = self.store.revoke_with(id, authorize);
+        self.check_current(state).and(result)?;
         self.revocation.revoke(id);
-        Ok(())
+        Ok(self.store.status(state.running))
+    }
+
+    pub(super) fn logout(&self, peer: &Peer<'_>) -> Result<(), String> {
+        let mut state = self.lifecycle();
+        self.can_write(&mut state)?;
+        self.check_peer(peer)?;
+        let result = self.revoke_inner(&mut state, peer.device_id, || self.check_peer(peer));
+        // Logout invalidates the live credential even if persisting it fails.
+        self.revocation.revoke(peer.device_id);
+        result.map(|_| ())
     }
 
     /// The deployed `remote:pair`: issue a fresh one-use invitation, replacing
     /// any previous one. The returned link is a bearer secret.
     pub fn pair(&self) -> Result<InvitationLink, String> {
-        let state = self.lifecycle();
+        let mut state = self.lifecycle();
+        self.can_write(&mut state)?;
+        self.pair_inner(&mut state, || Ok(()))
+    }
+
+    pub(super) fn pair_for(&self, peer: &Peer<'_>) -> Result<InvitationLink, String> {
+        let mut state = self.lifecycle();
+        self.can_write(&mut state)?;
+        self.check_peer(peer)?;
+        self.pair_inner(&mut state, || self.check_peer(peer))
+    }
+
+    fn pair_inner(
+        &self,
+        state: &mut Lifecycle,
+        authorize: impl Fn() -> Result<(), String>,
+    ) -> Result<InvitationLink, String> {
         let access = self.store.access();
         if !state.running || !access.enabled() {
             return Err("Enable remote access and set your companion URL first".to_owned());
         }
-        self.clear_invitation()?;
         access
-            .issue_invitation(&self.invitation_dir)
+            .issue_invitation_with(&self.invitation_dir, || {
+                self.check_current(state).map_err(std::io::Error::other)?;
+                authorize().map_err(std::io::Error::other)?;
+                self.clear_invitation().map_err(std::io::Error::other)?;
+                authorize().map_err(std::io::Error::other)
+            })
             .map_err(|error| error.to_string())
     }
 

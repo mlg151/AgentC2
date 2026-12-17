@@ -1337,7 +1337,15 @@ async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     let file = dir.path().join("remote-access.json");
-    let workspace = Arc::new(WorkspaceStore::open(&dir.path().join("workspace.json")).unwrap());
+    let workspace_file = dir.path().join("workspace.json");
+    let mut deployed: Value =
+        from_slice(include_bytes!("../../../tests/fixtures/workspace-v1.json")).unwrap();
+    deployed["settings"]["desktopOnly"] = json!("top-level sentinel");
+    deployed["settings"]["hosts"][0]["desktopOnly"] = json!("nested host sentinel");
+    deployed["settings"]["hosts"][1]["target"] = json!("local target sentinel");
+    deployed["settings"]["cleanup"] = json!([{"hostId": "primary", "provider": "claude", "enabled": true, "days": 30, "desktopOnly": "nested policy sentinel"}]);
+    std::fs::write(&workspace_file, to_vec(&deployed).unwrap()).unwrap();
+    let workspace = Arc::new(WorkspaceStore::open(&workspace_file).unwrap());
     let blocked = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let old_addr = blocked.local_addr().unwrap();
     let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -1365,7 +1373,7 @@ async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
         quit_rx,
         || Ok(CompanionAssets::default()),
         bootstrap(),
-        workspace,
+        workspace.clone(),
         None,
         None,
     ));
@@ -1378,7 +1386,15 @@ async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
                 .contains("Could not listen")
     })
     .await;
+    let untouched = std::fs::read(&file).unwrap();
     assert!(control.pair().is_err());
+    assert!(control.revoke(first_id).is_err());
+    assert!(
+        control
+            .save(&json!({"enabled": false, "port": old_addr.port()}))
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), untouched);
     drop(blocked);
     until(&control, |status| {
         status["running"] == true && status["error"] == ""
@@ -1389,7 +1405,38 @@ async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
     let mut first = ws(old_addr, Some(ORIGIN), Some(first_cookie))
         .await
         .unwrap();
-    assert_eq!(message(&mut first).await["event"], "connected");
+    let connected = message(&mut first).await;
+    assert_eq!(connected["event"], "connected");
+    let projected = json!({
+        "hosts": [
+            {"id":"primary","name":"Primary fixture","kind":"ssh","target":"fixture@not-a-real-host","port":2222,"enabled":true,"autoForward":false},
+            {"id":"local","name":"Local fixture","kind":"local","target":"localhost","port":22,"enabled":true,"autoForward":false},
+            {"id":"paused","name":"Disabled fixture","kind":"ssh","target":"disabled.invalid","port":22,"enabled":false,"autoForward":false},
+        ],
+        "presets": [], "notifications": false,
+        "cleanup": [{"hostId":"primary","provider":"claude","enabled":true,"days":30}],
+    });
+    assert_eq!(connected["value"]["settings"], projected);
+    let response = request_at(
+        old_addr,
+        HOST,
+        "GET",
+        "/api/v1/state",
+        &format!("Cookie: {first_cookie}\r\n"),
+    )
+    .await;
+    let http_state: Value =
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(http_state["settings"], projected);
+    assert_eq!(
+        rpc(&mut first, json!({"id":"read","method":"state","args":[]})).await["result"]["settings"],
+        projected
+    );
+    assert!(
+        std::fs::read_to_string(&workspace_file)
+            .unwrap()
+            .contains("nested policy sentinel")
+    );
 
     let invitation = control.pair().unwrap();
     let token = invitation.url.split_once("#pair=").unwrap().1;
@@ -1504,6 +1551,60 @@ async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
             .iter()
             .any(|row| row.key.ends_with("/rebind") && row.done)
     );
+
+    let (rebind_tx, rebind_rx) = mpsc::unbounded_channel();
+    let restarted = Arc::new(RemoteControl::new(
+        Arc::new(recovered),
+        dir.path().into(),
+        Arc::default(),
+        rebind_tx,
+    ));
+    let (_quit, quit_rx) = watch::channel(false);
+    let task = tokio::spawn(supervise(
+        restarted.clone(),
+        rebind_rx,
+        quit_rx,
+        || Ok(CompanionAssets::default()),
+        bootstrap(),
+        workspace,
+        None,
+        None,
+    ));
+    until(&restarted, |status| status["running"] == true).await;
+    let mut live = ws(next_addr, Some(ORIGIN), Some(second_cookie))
+        .await
+        .unwrap();
+    assert_eq!(message(&mut live).await["event"], "connected");
+
+    // Emulate a non-cooperating deployed writer replacing the document. The
+    // original connection is retired without a new request or local poll.
+    let mut replacement: Value = from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    replacement["devices"] = json!([]);
+    let bytes = to_vec(&replacement).unwrap();
+    let temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    std::fs::write(temp.path(), &bytes).unwrap();
+    temp.persist(&file).unwrap();
+    let frame = timeout(Duration::from_secs(5), live.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(frame, Message::Close(_)));
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(TcpStream::connect(next_addr).await.is_err());
+    assert!(
+        restarted.status()["error"]
+            .as_str()
+            .unwrap()
+            .contains("changed on disk")
+    );
+    assert!(restarted.save(&update).is_err());
+    assert!(restarted.revoke(first_id).is_err());
+    assert!(restarted.pair().is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
 }
 
 #[tokio::test]

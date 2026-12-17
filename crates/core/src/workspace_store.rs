@@ -953,7 +953,7 @@ fn parse_json_lossy(bytes: &[u8]) -> Result<Value, io::Error> {
     serde_json::from_slice(&repaired).map_err(|_| invalid_data("Invalid workspace JSON"))
 }
 
-fn repair_lone_surrogates(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn repair_lone_surrogates(bytes: &[u8]) -> Vec<u8> {
     // A `\uXXXX` escape starting at `index`, or the code point it names.
     let escape_at = |bytes: &[u8], index: usize| -> Option<u32> {
         if !bytes[index..].starts_with(b"\\u") || index + 6 > bytes.len() {
@@ -973,8 +973,8 @@ fn repair_lone_surrogates(bytes: &[u8]) -> Vec<u8> {
                 let paired = escape_at(bytes, index + 6)
                     .is_some_and(|next| (0xDC00..0xE000).contains(&next));
                 if paired {
-                    out.push(bytes[index]);
-                    index += 1;
+                    out.extend_from_slice(&bytes[index..index + 12]);
+                    index += 12;
                 } else {
                     out.extend_from_slice(b"\\ufffd");
                     index += 6;
@@ -984,6 +984,10 @@ fn repair_lone_surrogates(bytes: &[u8]) -> Vec<u8> {
             Some(code) if (0xDC00..0xE000).contains(&code) => {
                 out.extend_from_slice(b"\\ufffd");
                 index += 6;
+            }
+            _ if bytes[index..].starts_with(b"\\\\") => {
+                out.extend_from_slice(&bytes[index..index + 2]);
+                index += 2;
             }
             _ => {
                 out.push(bytes[index]);
@@ -1460,7 +1464,7 @@ fn normalize_layout(workspace: &mut Value) -> io::Result<()> {
 }
 
 /// JS `Boolean(value)` coercion, which the deployed rules use for flags.
-fn js_truthy(value: &Value) -> bool {
+pub(crate) fn js_truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
         Value::Bool(flag) => *flag,
@@ -1482,7 +1486,7 @@ fn js_text(value: &Value, max: usize) -> Result<(), io::Error> {
 
 /// `Number(value)` as an integer in range, accepting the numeric strings the
 /// deployed coercion accepts ("2222" -> 2222, " 22 " -> 22, "1e2" -> 100).
-fn js_port(value: Option<&Value>) -> Option<u16> {
+pub(crate) fn js_port(value: Option<&Value>) -> Option<u16> {
     let number = match value? {
         Value::Number(number) => number.as_f64()?,
         Value::String(text) => text.trim().parse::<f64>().ok()?,

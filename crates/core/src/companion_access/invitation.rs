@@ -25,6 +25,14 @@ impl AccessState {
     /// Issue the deployed v1 invitation file without replacing existing credentials.
     /// The returned link is a bearer secret; only its hash is written to disk.
     pub fn issue_invitation(&self, directory: &Path) -> io::Result<InvitationLink> {
+        self.issue_invitation_with(directory, || Ok(()))
+    }
+
+    pub(crate) fn issue_invitation_with(
+        &self,
+        directory: &Path,
+        before_commit: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<InvitationLink> {
         let (origin, saved_origin) = self.origin.as_ref().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "Companion access is disabled")
         })?;
@@ -48,6 +56,7 @@ impl AccessState {
         )?;
         file.flush()?;
         file.as_file().sync_all()?;
+        before_commit()?;
         file.persist_noclobber(directory.join(FILE))
             .map_err(|error| error.error)?;
         Ok(InvitationLink {

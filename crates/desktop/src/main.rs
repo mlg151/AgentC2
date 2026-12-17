@@ -1198,6 +1198,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut session_args = args.as_slice();
     let chat = chat_args(&mut session_args)?;
     let workspace = workspace_args(&mut session_args)?;
+    let production_companion = session_args.first() == Some(&"--production-companion");
+    if production_companion {
+        if !matches!(workspace, Some(WorkspaceSource::DiscoverWritable)) {
+            return Err(
+                "--production-companion requires --discover-workspace --workspace-writable".into(),
+            );
+        }
+        session_args = &session_args[1..];
+    }
     let export = match session_args {
         ["--workspace-pin-export", destination, rest @ ..]
             if !destination.is_empty() && !destination.starts_with("--") =>
@@ -1242,6 +1251,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => None,
     };
     let companion = companion_args(&mut session_args)?;
+    if production_companion && companion.is_some() {
+        return Err("--production-companion cannot be used with preview --companion".into());
+    }
     if invitation_dir.is_some() && companion.is_none() {
         return Err("--companion-invitation requires --companion".into());
     }
@@ -1351,7 +1363,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     // The copied preview listener and the production writer are mutually
     // exclusive. Desktop IPC and every production generation share one store.
-    let production = if companion.is_none() {
+    let production = if production_companion {
         companion_workspace.as_ref().map(|workspace| {
             DesktopRemote::open(
                 workspace
@@ -1694,7 +1706,7 @@ mod tests {
                 .unwrap();
         }
         let app = with_terminal(
-            test::mock_builder(),
+            test::mock_builder().manage(None::<DesktopRemote>),
             Preview::new(Startup::default(), ".".into()),
             Some(WorkspaceHandle::Snapshot(workspace)),
             Some(chat),
@@ -2003,6 +2015,36 @@ mod tests {
         ] {
             assert!(test::get_ipc_response(&other, request(cmd, local)).is_err());
             assert!(test::get_ipc_response(&main, request(cmd, "https://example.org/")).is_err());
+        }
+        let remote = test::get_ipc_response(&main, request("remote_status", local))
+            .unwrap()
+            .deserialize::<Value>()
+            .unwrap();
+        assert!(
+            remote.is_null(),
+            "remote access requires explicit production opt-in"
+        );
+        for (cmd, args) in [
+            ("remote_status", json!({})),
+            ("remote_tailscale", json!({})),
+            (
+                "remote_save",
+                json!({"input": {"enabled": false, "port": 43127}}),
+            ),
+            ("remote_pair", json!({})),
+            ("remote_revoke", json!({"id": "fixture"})),
+            ("desktop_quit", json!({})),
+        ] {
+            for (window, url) in [(&other, local), (&main, "https://example.org/")] {
+                let mut call = request(cmd, url);
+                call.body = InvokeBody::Json(args.clone());
+                let error = test::get_ipc_response(window, call).unwrap_err();
+                let error = error.as_str().unwrap_or_default();
+                assert!(
+                    error.contains("not allowed") || error.contains("main window"),
+                    "{cmd}: {error}"
+                );
+            }
         }
         assert!(!pin_path.exists());
         for edit in [

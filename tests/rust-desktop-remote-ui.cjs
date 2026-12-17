@@ -1,0 +1,85 @@
+// The built Rust desktop shell with disposable IPC. No live invitation or device is used.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { chromium } = require('playwright-core');
+
+async function main() {
+  const root = path.resolve('crates/desktop/frontend-dist');
+  const output = path.resolve(process.env.AGENTC2_PREVIEW_EVIDENCE_DIR || 'test-results/rust-production-remote');
+  fs.mkdirSync(output, { recursive: true });
+  const browser = await chromium.launch({ executablePath: process.env.AGENTC2_PREVIEW_CHROMIUM || undefined });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1120, height: 1140 } });
+    const origin = 'http://desktop-fixture.invalid';
+    await page.route('**/*', async (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin !== origin) return route.abort();
+      const file = path.resolve(root, url.pathname === '/' ? 'index.html' : url.pathname.slice(1));
+      if (!file.startsWith(`${root}${path.sep}`) || !fs.existsSync(file)) return route.abort();
+      const contentType = { '.wasm': 'application/wasm', '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html' }[path.extname(file)];
+      await route.fulfill({ path: file, contentType });
+    });
+    await page.addInitScript(() => {
+      const origin = 'https://desktop-fixture.example.ts.net';
+      const status = { enabled: true, running: true, port: 43127, url: '', transport: 'https', error: '', devices: [{ id: 'fixture-phone', name: 'Fixture phone', createdAt: '2026-01-01T00:00:00Z', expiresAt: Date.now() + 45 * 86400000 }] };
+      let tailscale = Promise.withResolvers();
+      window.__test = {
+        polls: 0,
+        restartProbe: () => { tailscale = Promise.withResolvers(); },
+        tailscale: (error = '') => tailscale.resolve({ state: 'Running', url: origin, error }),
+      };
+      window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
+        switch (command) {
+          case 'remote_status': window.__test.polls++; return structuredClone(status);
+          case 'remote_tailscale': return tailscale.promise;
+          case 'remote_pair': return { url: `${origin}/companion.html#pair=UNUSABLE-FIXTURE`, expiresAt: Date.now() + 900000 };
+          case 'remote_revoke': status.devices = status.devices.filter((device) => device.id !== args.id); return structuredClone(status);
+          case 'remote_save':
+            Object.assign(status, args.input, { running: false, error: 'Could not listen on 127.0.0.1:43129: Address already in use' });
+            window.__test.saved = args.input;
+            return structuredClone(status);
+          case 'desktop_quit': window.__test.quit = true; return;
+          case 'terminal_snapshot': return { status: 'disabled' };
+          case 'terminal_inventory': return [];
+          default: return null;
+        }
+      } };
+    });
+    await page.goto(`${origin}/`);
+    await page.getByRole('button', { name: 'Remote access', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Remote access' });
+    await dialog.getByText('Fixture phone').waitFor();
+    await dialog.getByText(/Gateway running.*Checking Tailscale/).waitFor();
+    await page.waitForFunction(() => window.__test.polls >= 3);
+    await page.evaluate(() => window.__test.tailscale('Tailscale needs attention'));
+    await dialog.getByText(/Tailscale needs attention/).waitFor();
+    assert.equal(await dialog.getByText(/Tailscale is connected/).count(), 0);
+    assert.equal(await dialog.getByLabel('Companion origin').inputValue(), '');
+    await dialog.getByRole('button', { name: 'Close settings' }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    const polls = await page.evaluate(() => { window.__test.restartProbe(); return window.__test.polls; });
+    await page.getByRole('button', { name: 'Remote access', exact: true }).click();
+    await dialog.getByText(/Gateway running.*Checking Tailscale/).waitFor();
+    await page.waitForFunction((before) => window.__test.polls >= before + 2, polls);
+    await page.evaluate(() => window.__test.tailscale());
+    await dialog.getByText(/Tailscale is connected/).waitFor();
+    assert.equal(await dialog.getByLabel('Companion origin').inputValue(), 'https://desktop-fixture.example.ts.net');
+    await dialog.getByRole('button', { name: 'Pair a device' }).click();
+    await dialog.getByAltText('Scan to pair your phone').waitFor();
+    await page.screenshot({ path: path.join(output, 'remote-access-pairing-fixture.png') });
+    await dialog.getByRole('button', { name: 'Revoke' }).click();
+    await dialog.getByText('No paired devices.').waitFor();
+    await dialog.getByLabel('Local gateway port').fill('43129');
+    await dialog.getByRole('button', { name: 'Apply remote access' }).click();
+    await dialog.getByRole('alert').filter({ hasText: 'Address already in use' }).waitFor();
+    assert.equal(await page.evaluate(() => window.__test.saved.port), 43129);
+    await page.screenshot({ path: path.join(output, 'remote-access-bind-error-fixture.png') });
+    await dialog.getByRole('button', { name: 'Quit AgentC2' }).click();
+    assert.equal(await page.evaluate(() => window.__test.quit), true);
+    console.log(`PASS Rust Remote access with stub IPC: failed and delayed Tailscale probes, pairing, revocation, bind error, and Quit. Evidence: ${output}`);
+  } finally {
+    await browser.close();
+  }
+}
+main().catch((error) => { console.error(error); process.exitCode = 1; });

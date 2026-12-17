@@ -54,7 +54,7 @@ use crate::{
     companion_access::{AccessError, AccessState},
     companion_wire::{MAX_MESSAGE_BYTES, Message, Request, SOCKET_PATH},
     terminal::MAX_HISTORY_CHARS,
-    workspace_store::{MetadataField, WorkspaceStore},
+    workspace_store::{MetadataField, WorkspaceStore, js_port, js_truthy},
 };
 
 const STATE_PATH: &str = "/api/v1/state";
@@ -207,9 +207,8 @@ fn current_attention(list: &Arc<Mutex<Value>>) -> Value {
 /// The phone-safe bootstrap with live workspace metadata: when the gateway
 /// shares the writable store, the metadata the phone sees reflects the store
 /// rather than a startup copy, so desktop edits propagate to the phone. An
-/// unreadable store falls back to the startup copy. The production gateway
-/// additionally serves the store's live settings, the way the deployed
-/// bootstrap returns `store.data.settings`.
+/// unreadable store falls back to the startup copy. Production projects only
+/// the live host roster and cleanup policy fields the phone can actually use.
 fn live_bootstrap(
     bootstrap: &Bootstrap,
     attention: &Value,
@@ -218,20 +217,24 @@ fn live_bootstrap(
 ) -> Bootstrap {
     let Some(workspace) = workspace else {
         return Bootstrap {
-            settings: bootstrap.settings.clone(),
+            settings: if production {
+                phone_settings(&bootstrap.settings)
+            } else {
+                bootstrap.settings.clone()
+            },
             metadata: bootstrap.metadata.clone(),
             attention: attention.clone(),
             capabilities: bootstrap.capabilities.clone(),
         };
     };
     let settings = if production {
-        workspace
-            .document()
-            .ok()
-            .as_ref()
-            .and_then(|document| document.get("settings"))
-            .cloned()
-            .unwrap_or_else(|| bootstrap.settings.clone())
+        let document = workspace.document().ok();
+        phone_settings(
+            document
+                .as_ref()
+                .and_then(|doc| doc.get("settings"))
+                .unwrap_or(&bootstrap.settings),
+        )
     } else {
         bootstrap.settings.clone()
     };
@@ -244,6 +247,35 @@ fn live_bootstrap(
         attention: attention.clone(),
         capabilities: bootstrap.capabilities.clone(),
     }
+}
+
+fn phone_settings(settings: &Value) -> Value {
+    let hosts = settings["hosts"].as_array().into_iter().flatten().map(|host| {
+        let local = host["kind"] == "local";
+        let target = if local { "localhost" } else { host["target"].as_str().unwrap_or_default().trim() };
+        let name = host["name"].as_str().unwrap_or_default().trim();
+        json!({
+            "id": host["id"].as_str(),
+            "name": if !name.is_empty() { name } else if local { "This computer" } else { target },
+            "kind": if local { "local" } else { "ssh" },
+            "target": target, "port": if local { Some(22) } else { js_port(host.get("port")) },
+            "enabled": js_truthy(&host["enabled"]), "autoForward": js_truthy(&host["autoForward"]),
+        })
+    }).collect::<Vec<_>>();
+    let cleanup = settings["cleanup"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|policy| {
+            json!({
+                "hostId": policy["hostId"].as_str(), "provider": policy["provider"].as_str(),
+                "days": policy["days"].as_u64(), "enabled": policy["enabled"].as_bool(),
+            })
+        })
+        .collect::<Vec<_>>();
+    // The production listener cannot launch presets or run OpOrders. Never
+    // send their local commands, arguments, instructions, or nested extras.
+    json!({ "hosts": hosts, "presets": [], "notifications": false, "cleanup": cleanup })
 }
 
 /// The phone's inventory view, with the live rows published to the shared
@@ -329,11 +361,10 @@ pub async fn supervise(
 ) {
     loop {
         while rebind.try_recv().is_ok() {}
-        if *quit.borrow() {
+        if *quit.borrow() || control.check_current(&mut control.lifecycle()).is_err() {
             break;
         }
         let (access, stopped) = control.prepare();
-        let mut retry = false;
         if access.enabled() {
             let serving = async {
                 let assets = load_assets().map_err(|error| {
@@ -368,8 +399,20 @@ pub async fn supervise(
             // Axum stops accepting first. Bound the drain so a stalled HTTP
             // connection cannot prevent a rebind or hold up explicit Quit.
             let mut stop_requested = stopped.clone();
+            let disk_monitor = async {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if control.check_current(&mut control.lifecycle()).is_err() {
+                        break;
+                    }
+                }
+            };
             let result = tokio::select! {
                 result = &mut serving => result,
+                _ = disk_monitor => {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), &mut serving).await;
+                    break;
+                }
                 _ = quit.changed() => {
                     control.stop();
                     let _ = tokio::time::timeout(Duration::from_secs(1), &mut serving).await;
@@ -380,7 +423,6 @@ pub async fn supervise(
                     continue;
                 }
             };
-            control.set_running(false);
             if !*stopped.borrow() {
                 control.listener_error(
                     &stopped,
@@ -389,7 +431,6 @@ pub async fn supervise(
                         Err(error) => error.to_string(),
                     },
                 );
-                retry = true;
             } else {
                 continue;
             }
@@ -399,7 +440,7 @@ pub async fn supervise(
         tokio::select! {
             _ = quit.changed() => break,
             _ = rebind.recv() => {},
-            _ = tokio::time::sleep(Duration::from_secs(2)), if retry => {},
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {},
         }
     }
     control.stop();
@@ -597,7 +638,15 @@ impl Gateway {
         // device paired this run reconnects after a second phone pairs and a
         // revoked device cannot reauthorize from the file; the preview's
         // access state carries every device paired this run.
-        let _lifecycle = self.production.as_ref().map(|control| control.lifecycle());
+        let mut lifecycle = self
+            .production
+            .as_ref()
+            .map(|control| (control, control.lifecycle()));
+        if let Some((control, state)) = lifecycle.as_mut()
+            && control.check_current(state).is_err()
+        {
+            return Err(AccessError::NotPaired);
+        }
         if *self.stopped.borrow() {
             return Err(AccessError::InvalidOrigin);
         }
@@ -634,17 +683,22 @@ async fn logout(State(gateway): State<Arc<Gateway>>, uri: Uri, headers: HeaderMa
         return http_error(StatusCode::SERVICE_UNAVAILABLE, "Remote access disabled");
     }
     match gateway.authorize(&headers, true) {
-        Ok((id, _, _, revocation)) if uri.query().is_none() => {
-            revocation.send_replace(true);
+        Ok((id, _, expires_at, revocation)) if uri.query().is_none() => {
             match &gateway.production {
                 // Production: the revocation is stored in remote-access.json,
                 // so it survives this restart and the device cannot
                 // reauthorize from the file.
                 Some(control) => {
                     let status_control = control.clone();
-                    let saved =
-                        tokio::task::spawn_blocking(move || status_control.revoke_device(&id))
-                            .await;
+                    let stopped = gateway.stopped.clone();
+                    let saved = tokio::task::spawn_blocking(move || {
+                        status_control.logout(&control::Peer {
+                            device_id: &id,
+                            expires_at,
+                            stopped: &stopped,
+                        })
+                    })
+                    .await;
                     if !matches!(saved, Ok(Ok(()))) {
                         return http_error(
                             StatusCode::SERVICE_UNAVAILABLE,
@@ -656,6 +710,7 @@ async fn logout(State(gateway): State<Arc<Gateway>>, uri: Uri, headers: HeaderMa
                         .send(("remote:updated".to_owned(), control.status()));
                 }
                 None => {
+                    revocation.send_replace(true);
                     if gateway.revocation_log.is_some() {
                         let gateway = gateway.clone();
                         let saved = tokio::task::spawn_blocking(move || {
@@ -1048,6 +1103,12 @@ async fn connection_session(
         if expired(&mut socket, expires_at).await {
             break;
         }
+        if production
+            .is_some_and(|control| control.check_current(&mut control.lifecycle()).is_err())
+        {
+            close_disabled(&mut socket).await;
+            break;
+        }
         let bytes = match &frame {
             Frame::Text(text) => text.as_bytes(),
             Frame::Binary(bytes) => bytes.as_ref(),
@@ -1278,7 +1339,11 @@ async fn connection_session(
                     &request,
                     production.unwrap(),
                     &events_tx,
-                    &device_id,
+                    &control::Peer {
+                        device_id: &device_id,
+                        expires_at,
+                        stopped: &stopped,
+                    },
                     ledger,
                 )
                 .await
@@ -1847,7 +1912,7 @@ async fn handle_remote(
     request: &Request,
     control: &Arc<RemoteControl>,
     events: &broadcast::Sender<(String, Value)>,
-    device_id: &str,
+    peer: &control::Peer<'_>,
     ledger: &RequestLedger,
 ) -> bool {
     match request.method.as_str() {
@@ -1871,7 +1936,7 @@ async fn handle_remote(
             )
             .await
         }
-        "remote:pair" => match control.pair() {
+        "remote:pair" => match control.pair_for(peer) {
             // The invitation link is a one-use bearer secret; it is never
             // written to the request ledger because reads are not recorded.
             Ok(link) => {
@@ -1892,8 +1957,8 @@ async fn handle_remote(
                     .await;
             };
             let outcome = ledger
-                .once(device_id, request, || async {
-                    control.save(input).map(Some)
+                .once(peer.device_id, request, || async {
+                    control.save_for(peer, input).map(Some)
                 })
                 .await;
             match outcome {
@@ -1919,8 +1984,8 @@ async fn handle_remote(
                 return send_json_error(socket, Some(&request.id), "Invalid device id").await;
             };
             let outcome = ledger
-                .once(device_id, request, || async {
-                    control.revoke(id).map(Some)
+                .once(peer.device_id, request, || async {
+                    control.revoke_for(peer, id).map(Some)
                 })
                 .await;
             match outcome {
