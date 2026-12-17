@@ -1753,8 +1753,39 @@ impl CentcomEngine {
         Ok(())
     }
 
+    /// Re-validate a staged directive's reviewed identity before any side
+    /// effect (deployed `bindings.assert`). Rejects approvals whose binding is
+    /// missing, unversioned, or no longer matches the exact reviewed request,
+    /// so a stale approval can never dispatch against changed parameters.
+    fn assert_binding(&self, record: &Value) -> Result<(), String> {
+        let binding = record
+            .get("binding")
+            .ok_or("Approval has no reviewed identity binding; propose the action again")?;
+        if binding.get("version").and_then(Value::as_i64) != Some(1) {
+            return Err(
+                "Approval has no reviewed identity binding; propose the action again".into(),
+            );
+        }
+        let (operation, input) = Self::operation_request(record, "action")
+            .map_err(|error| format!("Reviewed action parameters or binding changed: {error}"))?;
+        let expected = fingerprint(&json!({
+            "operation": operation,
+            "input": input,
+            "preconditions": record["preconditions"],
+        }));
+        if binding.get("evidenceHash").and_then(Value::as_str) != Some(expected.as_str()) {
+            return Err("Reviewed action parameters or binding changed".into());
+        }
+        Ok(())
+    }
+
     fn apply_decision(&mut self, index: usize, decision: &str) -> Result<(), String> {
         let record = self.state["directives"][index].clone();
+        if decision == "approve" {
+            // The binding is the reviewed identity; revalidate it against the
+            // exact current request before recording or dispatching anything.
+            self.assert_binding(&record)?;
+        }
         self.record_approval(&record, decision, "directive");
         if decision == "deny" {
             self.state["directives"][index]["state"] = json!("denied");
@@ -1973,8 +2004,11 @@ impl CentcomEngine {
             json!(entry.review_required || PERMANENT_OPERATIONS.contains(&operation.as_str()));
         // Managed unit bindings and launch admission belong to the live
         // evidence layer; the preview records the reviewed-scope binding so
-        // the approval card shows what was reviewed.
+        // the approval card shows what was reviewed. `version` marks the
+        // reviewed identity so `assert_binding` can reject a stale or unbound
+        // approval before any dispatch.
         record["binding"] = json!({
+            "version": 1,
             "evidenceHash": fingerprint(&json!({"operation": operation, "input": input, "preconditions": record["preconditions"]})),
             "operation": operation,
             "scope": record["preconditions"].clone(),

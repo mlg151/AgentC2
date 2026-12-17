@@ -230,6 +230,52 @@ fn approval_denial_records_denied_directive_without_execution() {
 }
 
 #[test]
+fn stale_or_unbound_directive_bindings_are_rejected_before_dispatch() {
+    let dir = TempDir::new().unwrap();
+    let executor = std::sync::Arc::new(FakeExecutor::new());
+    let mut engine = CentcomEngine::open_with(
+        dir.path(),
+        default_operations(),
+        Some(Box::new(ExecutorRef(executor.clone()))),
+        None,
+    )
+    .unwrap();
+    let result = engine.submit_directive(
+        &directive("d1", "unit.create", json!({"title": "fixture"})),
+        "turn-1",
+        "commander",
+    );
+    assert_eq!(result["status"], json!("pending"));
+    let id = result["id"].as_str().unwrap().to_string();
+    engine.save().unwrap();
+
+    // Persist a stale identity binding, then reopen from disk: the approval
+    // must be rejected because the reviewed binding no longer matches the
+    // exact request, and nothing may dispatch.
+    let state_file = engine.state_file();
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+    saved["directives"][0]["binding"]["evidenceHash"] = json!("stale-binding");
+    std::fs::write(&state_file, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+    let mut reopened = CentcomEngine::open_with(
+        dir.path(),
+        default_operations(),
+        Some(Box::new(ExecutorRef(executor.clone()))),
+        None,
+    )
+    .unwrap();
+    let error = reopened.decide_directive(&id, "approve").unwrap_err();
+    assert!(
+        error.contains("binding changed") || error.contains("propose the action again"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        executor.calls.lock().unwrap().is_empty(),
+        "a stale binding never dispatches"
+    );
+}
+
+#[test]
 fn autonomous_authority_executes_clean_actions_but_permanent_changes_still_review() {
     let dir = TempDir::new().unwrap();
     let executor = std::sync::Arc::new(FakeExecutor::new());
