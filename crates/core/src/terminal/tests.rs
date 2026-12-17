@@ -8,7 +8,7 @@ fn collects_a_nonzero_pty_exit_code() {
 
     let mut command = CommandBuilder::new("sh");
     command.args(["-c", "exit 37"]);
-    let attachment = spawn(command, dimensions(80, 24)).unwrap();
+    let attachment = spawn(command, dimensions(80, 24), true).unwrap();
     let mut stream = TerminalStream::from_attachment(attachment, 80, 24).unwrap();
     let observer = stream.observer();
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -345,7 +345,7 @@ fn local_pty_resizes_and_detaches_without_stopping_tmux() {
         command
             .get_argv_mut()
             .splice(1..1, ["-S".into(), server.0.as_os_str().into()]);
-        let attachment = spawn(command, dimensions(80, 24)).unwrap();
+        let attachment = spawn(command, dimensions(80, 24), true).unwrap();
         TerminalStream::from_attachment(attachment, 80, 24).unwrap()
     };
     let wait_subscribe = |terminal: &TerminalStream| {
@@ -561,7 +561,7 @@ fn check_phone_observer(
             let stop_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let counter = stop_seen.clone();
             tokio::spawn(async move {
-                while let Some(reply) = stops.recv().await {
+                while let Some((_client_id, reply)) = stops.recv().await {
                     counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let _ = reply.send(Ok(()));
                 }
@@ -589,6 +589,7 @@ fn check_phone_observer(
                 health: None,
                 input: Some(input),
                 workspace_host_id: None,
+                controller: std::sync::Mutex::new(None),
             };
             let bootstrap = Bootstrap {
                 settings: json!({}),
@@ -602,7 +603,9 @@ fn check_phone_observer(
                 bootstrap,
                 None,
                 Some(source),
+                None,
                 Default::default(),
+                None,
                 None,
                 None,
                 None,
@@ -716,9 +719,11 @@ fn check_phone_observer(
             }
             assert!(commands.try_recv().is_err());
             // The controller may stop the session this preview created; the stop
-            // reaches the desktop's channel exactly once.
+            // reaches the desktop's channel exactly once. The request carries the
+            // session's inventory identity — (name, hostId) — the way the phone
+            // and the deployed `action()` route use it.
             assert!(
-                call(&mut phone, "stop", json!([handle, "fixture"]))
+                call(&mut phone, "stop", json!([name, "fixture"]))
                     .await
                     .get("error")
                     .is_none()
@@ -730,6 +735,19 @@ fn check_phone_observer(
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
             assert_eq!(stop_seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+            // A request naming a different session cannot ride this route.
+            assert_eq!(
+                call(&mut phone, "interrupt", json!(["other-session", "fixture"]))
+                    .await["error"],
+                "Open the session and take control first"
+            );
+            // Ownership is shared, one controller per session: another phone
+            // that never took control cannot stop it, managed or not.
+            assert_eq!(
+                call(&mut other, "stop", json!([name, "fixture"]))
+                    .await["error"],
+                "This action is only available for AgentC2 sessions"
+            );
             // Rename carries the trimmed title to the desktop, and the deployed
             // length rule is enforced before it is sent.
             assert_eq!(
@@ -768,7 +786,10 @@ fn check_phone_observer(
             // in both fields once the preview has created it.
             assert_eq!(session["managed"], true);
             assert_eq!(session["kind"], "managed");
-            // Structured chat needs a live worker; every chat method says so.
+            // Structured chat needs a live worker; the request methods say so
+            // when this listener has no chat registry attached. `chat:state`
+            // and `chat:events` are pushed events, not requests, so the
+            // deployed gateway's unknown-operation answer is the right one.
             for method in [
                 "chat:open",
                 "chat:ready",
@@ -778,12 +799,17 @@ fn check_phone_observer(
                 "chat:close",
                 "chat:prune",
                 "chat:receipt",
-                "chat:state",
-                "chat:events",
             ] {
                 assert_eq!(
                     call(&mut phone, method, json!([handle])).await["error"],
                     "Structured chat needs a live worker on the host. The preview reads saved transcripts offline; open chat from the desktop.",
+                    "{method}"
+                );
+            }
+            for method in ["chat:state", "chat:events"] {
+                assert_eq!(
+                    call(&mut phone, method, json!([handle])).await["error"],
+                    "Unsupported companion operation",
                     "{method}"
                 );
             }

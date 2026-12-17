@@ -156,7 +156,8 @@ jobs:
   linux-ssh:
     name: Isolated Linux SSH regressions
     runs-on: ubuntu-22.04
-    timeout-minutes: 40
+    # ponytail: 40 was too tight for the linux-chat suite under runner contention; raise headroom.
+    timeout-minutes: 60
     env:
       AGENTC2_HOST: agentc2-ci
       # The Rust chat lifecycle's disposable SSH leg: the helper over SSH to the

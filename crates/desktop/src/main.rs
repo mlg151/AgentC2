@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod chat_bridge;
 mod chat_connect;
 mod chat_snapshot;
 #[cfg(target_os = "linux")]
@@ -8,6 +9,11 @@ mod session_ops;
 mod terminal;
 mod workspace_source;
 
+use chat_bridge::{
+    chat_live_capabilities, chat_live_close, chat_live_drain, chat_live_history, chat_live_list,
+    chat_live_open, chat_live_prune, chat_live_ready, chat_live_receipt, chat_live_submit,
+    chat_live_take,
+};
 use chat_connect::{
     ChatHost, chat_worker_capabilities, chat_worker_connect, chat_worker_receipt,
     chat_worker_resume,
@@ -95,6 +101,7 @@ fn with_terminal<R: tauri::Runtime>(
     chat: Option<ChatSnapshot>,
     inbox: Option<Inbox>,
     pin_export: WorkspaceExport,
+    chats: Option<Arc<agentc2_core::companion_gateway::Chats>>,
 ) -> tauri::Builder<R> {
     #[cfg(target_os = "linux")]
     let builder = builder.manage(LocalSampler::default());
@@ -104,6 +111,7 @@ fn with_terminal<R: tauri::Runtime>(
         .manage(chat)
         .manage(inbox)
         .manage(pin_export)
+        .manage(chats.map(chat_bridge::ChatBridge::new))
         .invoke_handler(tauri::generate_handler![
             terminal_snapshot,
             terminal_poll,
@@ -133,100 +141,196 @@ fn with_terminal<R: tauri::Runtime>(
             chat_worker_receipt,
             chat_worker_capabilities,
             chat_worker_selected_host,
+            chat_live_capabilities,
+            chat_live_list,
+            chat_live_open,
+            chat_live_ready,
+            chat_live_history,
+            chat_live_submit,
+            chat_live_take,
+            chat_live_close,
+            chat_live_receipt,
+            chat_live_prune,
+            chat_live_drain,
             attention_inbox,
             attention_acknowledge,
             local_host_resources
         ])
 }
 
-/// Desktop attention state: the private acknowledgement log plus the cursor of
-/// the last event each managed session has been reduced through.
+/// Desktop attention state: the private acknowledgement log, which also
+/// persists the inbox items and the durable replay cursors beside the
+/// acknowledgements.
 struct Inbox {
     home: std::path::PathBuf,
-    log: AttentionLog,
-    cursors: std::collections::BTreeMap<String, String>,
+    /// Shared with the companion listener so phone and desktop acknowledgements
+    /// commit to one store.
+    log: Arc<AttentionLog>,
 }
 
-impl Inbox {
-    fn now(&self) -> String {
-        // Milliseconds, matching the deployed attention `createdAt` format.
-        let millis = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |now| now.as_millis());
-        format!("epoch-ms:{millis}")
+/// The durability contract from the brief: replay resumes from the persisted
+/// cursor across a restart without missing or repeating an item, and an
+/// acknowledgement survives the restart that follows it.
+#[cfg(all(test, unix))]
+mod durable_attention_tests {
+    use super::*;
+    use agentc2_core::attention_log::AttentionLog;
+
+    fn private_dir() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        directory
     }
-}
 
-/// Resume from the second-newest retained event: the most recent one is still
-/// reduced, but nothing older is replayed as a fresh alert on every start. A
-/// session with no retained events has no cursor and is skipped.
-fn attention_cursor(events: Vec<hook_events::HookEvent>) -> Option<String> {
-    events
-        .get(events.len().checked_sub(2)?)
-        .map(|event| event.id.clone())
-}
+    fn write_events(home: &Path, session: &str, events: &str) {
+        let hooks = home
+            .join(agentc2_core::hook_events::HOOK_ROOT)
+            .join(session);
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::write(hooks.join("events.jsonl"), events).unwrap();
+    }
 
-#[cfg(test)]
-mod attention_cursor_tests {
-    use super::attention_cursor;
+    /// Opening can briefly lose a race against a just-closed handle under
+    /// parallel test load — the same transient the core tests document. Retry
+    /// briefly rather than depend on lock-release timing; the exclusivity
+    /// regime is unchanged.
+    fn reopen(attention: &Path) -> AttentionLog {
+        (0..50)
+            .find_map(|_| match AttentionLog::open(attention) {
+                Ok(log) => Some(log),
+                Err(_) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    None
+                }
+            })
+            .expect("attention log stays locked after its handle closed")
+    }
 
-    fn event(id: &str) -> agentc2_core::hook_events::HookEvent {
-        agentc2_core::hook_events::HookEvent {
-            id: id.into(),
-            kind: "completed".into(),
-            at: "2026-01-01T00:00:00Z".into(),
-            source: None,
-            session: None,
-            turn: None,
-            request_id: None,
-            tool: None,
-            failure_signature: None,
-            failure_label: None,
+    #[test]
+    fn replay_survives_restart_without_missing_or_repeating() {
+        let home = private_dir();
+        let attention = private_dir();
+        let session = "hq-012345abcdef";
+        let two_events = "{\"id\":\"e1\",\"kind\":\"working\",\"at\":\"2026-01-01T00:00:00Z\"}\n\
+                          {\"id\":\"e2\",\"kind\":\"completed\",\"at\":\"2026-01-01T00:00:01Z\"}\n";
+        write_events(home.path(), session, two_events);
+        // First run: the whole retained log replays, exactly as the deployed
+        // reducer does; working events never raise, so only the completion does.
+        let items = {
+            let inbox = Inbox {
+                home: home.path().to_path_buf(),
+                log: Arc::new(reopen(attention.path())),
+            };
+            let items = attention_items(&inbox).unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0]["signature"], "hook:e2");
+            assert_eq!(items[0]["confidence"], "confirmed");
+            items
+        };
+        assert_eq!(items[0]["acknowledged"], false);
+        // A restart with the same retained log raises nothing new.
+        {
+            let inbox = Inbox {
+                home: home.path().to_path_buf(),
+                log: Arc::new(reopen(attention.path())),
+            };
+            let again = attention_items(&inbox).unwrap();
+            assert_eq!(again.len(), 1);
+            assert_eq!(again[0]["signature"], "hook:e2");
+        }
+        // New events after the restart reduce exactly once, on the next poll.
+        write_events(
+            home.path(),
+            session,
+            &format!(
+                "{two_events}{{\"id\":\"e3\",\"kind\":\"input\",\"at\":\"2026-01-01T00:00:02Z\"}}\n"
+            ),
+        );
+        {
+            let inbox = Inbox {
+                home: home.path().to_path_buf(),
+                log: Arc::new(reopen(attention.path())),
+            };
+            let grown = attention_items(&inbox).unwrap();
+            assert_eq!(grown.len(), 2);
+            assert_eq!(grown[1]["signature"], "hook:e3");
+        }
+        // Acknowledge the new item, then restart: the acknowledgement and the
+        // inbox both persist, and the cursor still suppresses e2/e3.
+        {
+            let inbox = Inbox {
+                home: home.path().to_path_buf(),
+                log: Arc::new(reopen(attention.path())),
+            };
+            inbox
+                .log
+                .acknowledge(session, "hook:e3", "2026-01-01T01:00:00.000Z")
+                .unwrap();
+        }
+        {
+            let inbox = Inbox {
+                home: home.path().to_path_buf(),
+                log: Arc::new(reopen(attention.path())),
+            };
+            let restarted = attention_items(&inbox).unwrap();
+            assert_eq!(restarted.len(), 2);
+            assert_eq!(restarted[1]["acknowledged"], true);
+            assert_eq!(restarted[1]["signature"], "hook:e3");
+            // The persisted cursor section proves the resume point is durable.
+            let state = inbox.log.load().unwrap();
+            assert_eq!(state.cursors[session].id, "e3");
         }
     }
-
-    #[test]
-    fn resumes_before_the_newest_event_so_one_alert_still_shows() {
-        // The newest retained event is reduced; everything before it is skipped.
-        let cursor = attention_cursor(vec![event("a"), event("b"), event("c")]);
-        assert_eq!(cursor.as_deref(), Some("b"));
-        let cursor = attention_cursor(vec![event("only"), event("last")]);
-        assert_eq!(cursor.as_deref(), Some("only"));
-    }
-
-    #[test]
-    fn a_session_without_enough_history_has_no_cursor() {
-        // One event would already be replayable as a fresh alert, and zero has
-        // nothing to resume from; both are skipped rather than guessed.
-        assert_eq!(attention_cursor(vec![]), None);
-        assert_eq!(attention_cursor(vec![event("only")]), None);
-    }
 }
 
-/// Reducer output for already-managed sessions, with persisted acknowledgements.
+/// Reduce every managed session's retained hook log from its durable cursor,
+/// persist the inbox and the cursors, and return the items for the renderer.
+///
+/// Replay is exactly-once by construction: a candidate raises an item only
+/// when its signature is neither itemised nor acknowledged already, and the
+/// cursor advances past every event reduced, so a restart resumes where the
+/// last run stopped instead of recomputing a resume point from the retained
+/// log. A session seen for the first time replays its whole retained log
+/// once, exactly as the deployed reducer does — deduplication against the
+/// books is what keeps a restart from repeating an alert, never a seeded
+/// cursor that would silently skip older retained events.
 fn attention_items(inbox: &Inbox) -> Result<Vec<Value>, String> {
-    let acknowledged = inbox
+    let mut sessions: std::collections::BTreeSet<String> = inbox
+        .log
+        .load()
+        .map_err(|_| "Could not read attention state")?
+        .cursors
+        .keys()
+        .cloned()
+        .collect();
+    if let Ok(entries) = std::fs::read_dir(inbox.home.join(hook_events::HOOK_ROOT)) {
+        for entry in entries.flatten() {
+            if let Ok(name) = entry.file_name().into_string() {
+                sessions.insert(name);
+            }
+        }
+    }
+    inbox
+        .log
+        .transaction(|state| {
+            for session in &sessions {
+                let events = hook_events::read_events(&inbox.home, session);
+                if events.is_empty() {
+                    continue;
+                }
+                agentc2_core::attention_log::replay(state, session, &events);
+            }
+            Ok(())
+        })
+        .map_err(|_| "Could not save attention state")?;
+    let state = inbox
         .log
         .load()
         .map_err(|_| "Could not read attention state")?;
     let mut items = Vec::new();
-    for (session, cursor) in &inbox.cursors {
-        let events = hook_events::read_events(&inbox.home, session);
-        for candidate in hook_events::reduce(&events, Some(cursor)).0 {
-            let acknowledged = acknowledged
-                .acknowledged
-                .get(session)
-                .is_some_and(|records| {
-                    records
-                        .iter()
-                        .any(|record| record.signature == candidate.signature)
-                });
-            items.push(json!({
-                "session": session, "signature": candidate.signature, "kind": candidate.kind,
-                "detail": candidate.detail, "confidence": "confirmed", "at": candidate.at,
-                "acknowledged": acknowledged, "requestId": candidate.request_id,
-            }));
-        }
+    for item in &state.items {
+        items.push(serde_json::to_value(item).map_err(|_| "Could not read attention state")?);
     }
     Ok(items)
 }
@@ -254,7 +358,11 @@ async fn attention_acknowledge(
         .ok_or("No attention state was configured")?;
     inbox
         .log
-        .acknowledge(&session, &signature, &inbox.now())
+        .acknowledge(
+            &session,
+            &signature,
+            &agentc2_core::attention_log::now_iso_millis(),
+        )
         .map_err(|_| "Could not save that acknowledgement".into())
 }
 
@@ -494,6 +602,23 @@ fn load_companion_access(config: &Path) -> Result<AccessState, Box<dyn std::erro
     Ok(AccessState::parse(&json).map_err(|_| "Invalid companion pairing snapshot")?)
 }
 
+/// The workspace's first configured host id — the identity the roster
+/// advertises for the preview's sessions when a writable store is shared.
+fn first_configured_host_id(workspace: Option<&Arc<WorkspaceStore>>) -> Option<String> {
+    workspace
+        .and_then(|store| store.document().ok())
+        .and_then(|document| {
+            document
+                .get("settings")?
+                .get("hosts")?
+                .get(0)?
+                .get("id")?
+                .as_str()
+                .map(str::to_owned)
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn start_companion(
     preview: &Preview,
     config: &Path,
@@ -503,6 +628,8 @@ fn start_companion(
     share_health: bool,
     metadata: &BTreeMap<String, serde_json::Value>,
     workspace: Option<Arc<WorkspaceStore>>,
+    attention: Option<Arc<AttentionLog>>,
+    chats: Arc<agentc2_core::companion_gateway::Chats>,
 ) -> Result<async_runtime::JoinHandle<std::io::Result<()>>, Box<dyn std::error::Error>> {
     let access = load_companion_access(config)?;
     if !access.enabled() {
@@ -522,18 +649,7 @@ fn start_companion(
     // configured host, so a pin on an advertised row passes the deployed
     // eligibility rule (the host must exist in settings.hosts). Without a
     // store, the preview host id stands in.
-    let workspace_host_id = workspace
-        .as_ref()
-        .and_then(|store| store.document().ok())
-        .and_then(|document| {
-            document
-                .get("settings")?
-                .get("hosts")?
-                .get(0)?
-                .get("id")?
-                .as_str()
-                .map(str::to_owned)
-        });
+    let workspace_host_id = first_configured_host_id(workspace.as_ref());
     source.workspace_host_id = workspace_host_id.clone();
     // The phone stops a session through the desktop's own ownership checks.
     let (stop, mut stops) = tokio::sync::mpsc::unbounded_channel();
@@ -571,10 +687,19 @@ fn start_companion(
     // The stop worker needs only the route and home, which are plain data the
     // preview owns; copy them here so it does not borrow the preview.
     let (stop_ssh, stop_home) = preview.stop_target();
+    let stop_chats = Arc::clone(&chats);
     async_runtime::spawn(async move {
-        while let Some(reply) = stops.recv().await {
-            let _ = reply
-                .send(terminal::stop_session(stop_ssh.as_ref(), &stop_home, &source_name).await);
+        while let Some((client_id, reply)) = stops.recv().await {
+            let _ = reply.send(
+                terminal::stop_session(
+                    &stop_chats,
+                    stop_ssh.as_ref(),
+                    &stop_home,
+                    &source_name,
+                    &client_id,
+                )
+                .await,
+            );
         }
     });
     // Phone-safe projection: the one host this preview owns, plus the saved pin
@@ -616,15 +741,20 @@ fn start_companion(
     };
     #[cfg(not(target_os = "linux"))]
     let _ = share_health;
+    // The listener shares the desktop's attention store, so phone and desktop
+    // acknowledgements commit to one inbox and a phone acknowledgement
+    // survives a desktop restart.
     Ok(async_runtime::spawn(serve(
         listener,
         access,
         bootstrap,
         workspace,
         Some(source),
+        Some(chats),
         assets,
         revocations,
         invitation,
+        attention,
         // The preview is the opt-in companion: no production remote-access
         // control surface, so settings writes and device persistence refuse.
         None,
@@ -859,6 +989,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(WorkspaceHandle::Store(store)) => Some(Arc::clone(store)),
         _ => None,
     };
+    // Attention state lives beside the preview data, in a private directory.
+    // Items, cursors, and acknowledgements all persist there, so replay
+    // resumes across restarts without recomputing a resume point. The desktop
+    // and the companion share one store, so their acknowledgements commit
+    // together.
+    let attention_log = match attention {
+        Some(directory) => {
+            let directory = std::path::absolute(directory)?;
+            Some(Arc::new(AttentionLog::open(&directory)?))
+        }
+        None => None,
+    };
+    // The live structured chat: the #97 worker behind the gateway's handle-and-
+    // subscription layer, on the host this preview targets. The registry is
+    // built with or without the companion: the desktop's IPC bridge serves the
+    // live panel standalone, and the companion gateway shares the same
+    // registry so both clients see the same handles, owner, and receipts. The
+    // canonical host identity matches the roster's advertised host, so a
+    // differently labelled open can never mint an independent record.
+    let chats = agentc2_core::companion_gateway::Chats::new(
+        crate::chat_connect::WorkerChatBackend::new(preview.chat_host()),
+        agentc2_core::companion_gateway::POLL_INTERVAL,
+        first_configured_host_id(companion_workspace.as_ref())
+            .unwrap_or_else(|| "preview".to_owned()),
+    );
     let companion = companion
         .map(|(config, assets)| {
             start_companion(
@@ -870,31 +1025,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 share_health,
                 &phone_metadata,
                 companion_workspace,
+                attention_log.clone(),
+                Arc::clone(&chats),
             )
+            .map(|task| (task, Arc::clone(&chats)))
         })
         .transpose()?;
-    // Attention state lives beside the preview data, in a private directory.
-    let inbox = match attention {
-        Some(directory) => {
-            let directory = std::path::absolute(directory)?;
-            let cursors = std::fs::read_dir(home.join(hook_events::HOOK_ROOT))
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|entry| {
-                    let name = entry.file_name().into_string().ok()?;
-                    let cursor = attention_cursor(hook_events::read_events(&home, &name))?;
-                    Some((name, cursor))
-                })
-                .collect();
-            Some(Inbox {
-                home: home.clone(),
-                log: AttentionLog::open(&directory)?,
-                cursors,
-            })
-        }
-        None => None,
-    };
+    let bridge_chats = Some(Arc::clone(&chats));
+    let inbox = attention_log.map(|log| Inbox {
+        home: home.clone(),
+        log,
+    });
     let result = with_terminal(
         tauri::Builder::default(),
         preview,
@@ -902,6 +1043,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         chat,
         inbox,
         Arc::new(Mutex::new(export)),
+        bridge_chats,
     )
     .setup(move |app| {
         let mut builder =
@@ -927,7 +1069,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     })
     .run(tauri::generate_context!());
-    if let Some(task) = companion {
+    if let Some((task, _)) = companion {
         task.abort();
     }
     result?;
@@ -1103,13 +1245,13 @@ mod tests {
             Some(chat),
             Some(Inbox {
                 home: directory.path().to_path_buf(),
-                log: AttentionLog::open(&attention_dir).unwrap(),
-                cursors: Default::default(),
+                log: Arc::new(AttentionLog::open(&attention_dir).unwrap()),
             }),
             Arc::new(Mutex::new(Some((
                 workspace_bytes.to_vec(),
                 pin_path.clone(),
             )))),
+            None,
         )
         .build(tauri::generate_context!())
         .unwrap();
@@ -1438,6 +1580,7 @@ mod tests {
             None,
             None,
             Arc::new(Mutex::new(None)),
+            None,
         )
         .build(tauri::generate_context!())
         .unwrap();

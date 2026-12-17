@@ -26,6 +26,9 @@ tauri = { version = "2", default-features = false, features = ["wry"], optional 
 
 [dev-dependencies]
 tempfile = "3"
+# The gateway backend tests drive a loopback v1 worker socket; the runtime
+# macros and timers are what `#[tokio::test]` needs.
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }
 
 [build-dependencies]
 tauri-build = { version = "2", optional = true , features = [] }

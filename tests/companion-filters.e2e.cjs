@@ -13,7 +13,7 @@ const path = require('node:path');
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-companion-filters-'));
   const store = new Store(directory), events = new EventEmitter();
   const unit = (id, title, extra = {}) => ({ key: `default/tmux:${id}`, id, title, provider: 'codex', hostId: 'default', hostName: 'Alpha host', cwd: '/workspace', kind: 'managed', managed: true, state: 'live', updatedAt: null, ...extra });
-  const sessions = [unit('hq-111111111111', 'Alpha managed'), unit('hq-222222222222', 'Beta managed', { key: 'beta/tmux:hq-222222222222', hostId: 'beta', hostName: 'Beta host', provider: 'claude' }), unit('hq-333333333333', 'Unknown managed', { state: 'unknown', stale: true }), unit('external', 'External session', { kind: 'external-tmux', managed: false }), unit('saved', 'Saved history', { key: 'default/codex:saved', kind: 'conversation', managed: false })];
+  const sessions = [unit('hq-111111111111', 'Alpha managed'), unit('hq-222222222222', 'Beta managed', { key: 'beta/tmux:hq-222222222222', hostId: 'beta', hostName: 'Beta host', provider: 'claude' }), unit('hq-333333333333', 'Unknown managed', { state: 'unknown', stale: true }), unit('external', 'External session', { kind: 'external-tmux', managed: false, canAttach: true, canStop: false, canInterrupt: false }), unit('saved', 'Saved history', { key: 'default/codex:saved', kind: 'conversation', managed: false })];
   store.data.settings.hosts = [{ id: 'default', name: 'Alpha host', target: 'fixture.invalid', port: 22, enabled: true }, { id: 'beta', name: 'Beta host', target: 'fixture.invalid', port: 22, enabled: true }];
   store.data.workspace.metadata = { [sessions[0].key]: { pinned: true, project: 'Managed project', notes: '' }, [sessions[3].key]: { pinned: false, project: 'External project', notes: '' } };
   store.data.attention = [0, 3].map((index) => ({ id: String(index), sessionKey: sessions[index].key, hostId: 'default', title: sessions[index].title, provider: 'codex', createdAt: new Date().toISOString(), acknowledged: false, signature: 'fixture', kind: 'input', confidence: 'confirmed', detail: 'Fixture input request' }));
@@ -55,7 +55,16 @@ const path = require('node:path');
     await page.locator('.phone-session-heading').getByText('Phone renamed alpha', { exact: true }).waitFor();
     await page.getByRole('button', { name: 'All sessions', exact: true }).click();
     await rows.filter({ hasText: 'Phone renamed alpha' }).waitFor();
-    await page.getByRole('button', { name: /^Attention/ }).click(); assert.equal(await page.locator('.phone-attention').count(), 1); assert.equal(await page.locator('.phone-attention').filter({ hasText: 'External session' }).count(), 0);
+    await page.getByRole('button', { name: /^Attention/ }).click();
+    // External sessions raise inbox items too — the phone sees every session
+    // it can see — while staying attachment-only: no destructive controls.
+    assert.equal(await page.locator('.phone-attention').count(), 2);
+    assert.equal(await page.locator('.phone-attention').filter({ hasText: 'External session' }).count(), 1);
+    await page.locator('.phone-attention').filter({ hasText: 'External session' }).getByRole('button', { name: 'Open session' }).click();
+    await page.locator('.phone-session-heading').filter({ hasText: 'External session' }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Stop', exact: true }).count(), 0, 'external sessions stay attachment-only');
+    assert.equal(await page.getByRole('button', { name: 'Rename', exact: true }).count(), 0, 'destructive controls stay managed-only');
+    await page.getByRole('button', { name: 'All sessions', exact: true }).click();
     await page.getByRole('button', { name: 'New', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: 'New session', exact: true });
     assert.equal(await dialog.getByRole('combobox', { name: 'Host' }).count(), 1, 'Interaction-mode help text must not create a second SSH-host accessible name');
@@ -79,6 +88,6 @@ const path = require('node:path');
     await rows.filter({hasText:'Phone created fixture'}).waitFor();
     assert.equal(launches.length, 2, 'Inventory refresh relaunched the session');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true); assert.deepEqual(errors, []);
-    console.log('PASS built companion managed filters and phone layout, private-HTTP UUID fallback, launch errors inside the dialog, stable launch IDs, and acknowledged create with delayed inventory without relaunch or desktop selection changes');
+    console.log('PASS built companion managed filters and phone layout, external-session inbox items without destructive controls, private-HTTP UUID fallback, launch errors inside the dialog, stable launch IDs, and acknowledged create with delayed inventory without relaunch or desktop selection changes');
   } finally { await browser?.close(); await gateway.dispose(); fs.rmSync(directory, { recursive: true, force: true }); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

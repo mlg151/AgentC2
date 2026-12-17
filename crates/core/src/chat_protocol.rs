@@ -1,10 +1,14 @@
 //! Side-effect-free preflight for deployed chat v1 commands.
+//!
+//! Shared by the host worker client, the desktop chat surface, and the
+//! companion gateway, so every layer validates the same wire contract the
+//! deployed worker enforces.
 
 use serde_json::{Map, Value};
 
-pub(crate) const VERSION: u64 = 1;
+pub const VERSION: u64 = 1;
 pub const WIRE_BYTES: usize = 1_048_576;
-pub(crate) const PAGE_LIMIT: u16 = 500;
+pub const PAGE_LIMIT: u16 = 500;
 const TEXT_LIMIT: usize = 200_000;
 const ID_LIMIT: usize = 200;
 pub const PROVIDERS: &[&str] = &["codex", "claude", "antigravity", "opencode"];
@@ -22,15 +26,24 @@ const CAPABILITIES: [&str; 9] = [
 
 type Object = Map<String, Value>;
 
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum InvalidCommand {
-    #[error("Unsupported chat protocol version")]
     Version,
-    #[error("Invalid chat command fields or values")]
     Fields,
-    #[error("Chat message is too large")]
     Size,
 }
+
+impl std::fmt::Display for InvalidCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Version => "Unsupported chat protocol version",
+            Self::Fields => "Invalid chat command fields or values",
+            Self::Size => "Chat message is too large",
+        })
+    }
+}
+
+impl std::error::Error for InvalidCommand {}
 
 fn fields<'a>(value: &'a Value, required: &[&str], optional: &[&str]) -> Option<&'a Object> {
     let object = value.as_object()?;
@@ -63,7 +76,7 @@ fn hex(byte: u8) -> bool {
     byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
 }
 
-pub(crate) fn prefixed_hex(value: &str, prefix: &str, width: usize) -> bool {
+pub fn prefixed_hex(value: &str, prefix: &str, width: usize) -> bool {
     value
         .strip_prefix(prefix)
         .is_some_and(|id| id.len() == width && id.bytes().all(hex))
@@ -91,7 +104,7 @@ fn command_id_value(value: &Value) -> bool {
 /// One deployed v1 provider capability report, as the worker returns it.
 /// Validation is platform-neutral so a desktop on any OS can gate the report a
 /// Linux worker returned over SSH.
-pub(crate) fn capabilities(value: &Value) -> bool {
+pub fn capabilities(value: &Value) -> bool {
     fields(
         value,
         &["provider", "version", "status", "reason"],
@@ -201,7 +214,7 @@ pub fn validate_command(value: &Value) -> Result<(), InvalidCommand> {
     checked_command_bytes(value).map(|_| ())
 }
 
-pub(crate) fn checked_command_bytes(value: &Value) -> Result<Vec<u8>, InvalidCommand> {
+pub fn checked_command_bytes(value: &Value) -> Result<Vec<u8>, InvalidCommand> {
     use InvalidCommand::{Fields, Size, Version};
     let command = fields(
         value,
@@ -254,7 +267,7 @@ pub(crate) fn checked_command_bytes(value: &Value) -> Result<Vec<u8>, InvalidCom
     Ok(bytes)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;

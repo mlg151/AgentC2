@@ -2,12 +2,14 @@
 //! loopback socket, a phone-safe bootstrap, and optionally a terminal to observe.
 
 mod assets;
+mod chat;
 mod control;
 mod ledger;
 mod observer;
 mod pairing;
 mod revocations;
 pub use assets::CompanionAssets;
+pub use chat::{CHAT_EVENTS, ChatBackend, Chats, HANDLED as CHAT_HANDLED, POLL_INTERVAL, Push};
 pub use control::{RemoteControl, RevocationRegistry};
 pub use ledger::PersistedEntry;
 use ledger::RequestLedger;
@@ -44,6 +46,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
+    attention_log::{AttentionLog, Item},
     companion_access::{AccessError, AccessState, Invitation},
     companion_wire::{MAX_MESSAGE_BYTES, Message, Request, SOCKET_PATH},
     terminal::MAX_HISTORY_CHARS,
@@ -99,14 +102,86 @@ struct Gateway {
     connections: Arc<Semaphore>,
     stopped: watch::Receiver<bool>,
     terminal: Option<ObservedTerminal>,
+    /// The live structured chat registry, shared by every connection. `None`
+    /// keeps the read-only refusal of `chat:*` methods.
+    chats: Option<Arc<Chats>>,
     assets: CompanionAssets,
     /// The deployed v1 request-deduplication ledger: every mutating request
     /// runs at most once per (device, request id), and replays its recorded
     /// outcome on a retry. In memory for the preview; the production gateway
     /// persists it into the deployed file.
     ledger: RequestLedger,
-    /// Attention ids the phone acknowledged for the life of this listener.
+    /// Attention ids acknowledged for this listener's lifetime that are not
+    /// in the shared store — observer-raised alerts live and die with it.
     acknowledged: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The shared inbox the desktop also commits to, so phone and desktop
+    /// acknowledgements land in one store and survive a desktop restart.
+    /// None keeps memory-only behaviour.
+    attention: Option<Arc<AttentionLog>>,
+    /// The live attention list every socket reads: seeded from the shared
+    /// store and reloaded after each committed acknowledgement.
+    attention_list: Arc<Mutex<Value>>,
+}
+
+/// The workspace-qualified host id the shared inbox's session keys use,
+/// matching the observer's inventory keys: the store's first configured host
+/// when shared, otherwise the preview terminal's own host.
+fn attention_host_id(terminal: Option<&ObservedTerminal>, bootstrap: &Bootstrap) -> String {
+    terminal
+        .map(|source| {
+            source
+                .workspace_host_id
+                .as_deref()
+                .unwrap_or(source.host_id.as_str())
+                .to_owned()
+        })
+        .or_else(|| {
+            bootstrap
+                .settings
+                .get("hosts")
+                .and_then(Value::as_array)
+                .and_then(|hosts| hosts.first())
+                .and_then(|host| host.get("id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "default".into())
+}
+
+/// Map the shared store's persisted items onto the phone's attention shape:
+/// host-qualified session keys (so the PWA's visibility filter matches
+/// inventory rows), stable item ids, and identifier fields only — never
+/// message text.
+fn seed_attention(items: &[Item], host_id: &str) -> Value {
+    Value::Array(
+        items
+            .iter()
+            .map(|item| {
+                json!({
+                    // A pre-id state file still loads; give its items a
+                    // stable derived id so the phone can acknowledge them.
+                    "id": if item.id.is_empty() { format!("legacy:{}", item.signature) } else { item.id.clone() },
+                    "sessionKey": format!("{host_id}/tmux:{}", item.session),
+                    "hostId": host_id,
+                    "title": item.session,
+                    "provider": if item.provider.is_empty() { "terminal" } else { item.provider.as_str() },
+                    "createdAt": item.at,
+                    "acknowledged": item.acknowledged,
+                    "requestId": item.request_id,
+                    "signature": item.signature,
+                    "kind": item.kind,
+                    "confidence": item.confidence,
+                    "detail": item.detail,
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// The live attention list, tolerating a poisoned lock the way every other
+/// shared lock here does.
+fn current_attention(list: &Arc<Mutex<Value>>) -> Value {
+    list.lock().map(|list| list.clone()).unwrap_or_default()
 }
 
 /// The phone-safe bootstrap with live workspace metadata: when the gateway
@@ -117,11 +192,17 @@ struct Gateway {
 /// bootstrap returns `store.data.settings`.
 fn live_bootstrap(
     bootstrap: &Bootstrap,
+    attention: &Value,
     workspace: Option<&Arc<WorkspaceStore>>,
     production: bool,
 ) -> Bootstrap {
     let Some(workspace) = workspace else {
-        return bootstrap.clone();
+        return Bootstrap {
+            settings: bootstrap.settings.clone(),
+            metadata: bootstrap.metadata.clone(),
+            attention: attention.clone(),
+            capabilities: bootstrap.capabilities.clone(),
+        };
     };
     let settings = if production {
         workspace
@@ -140,7 +221,7 @@ fn live_bootstrap(
     Bootstrap {
         settings,
         metadata,
-        attention: bootstrap.attention.clone(),
+        attention: attention.clone(),
         capabilities: bootstrap.capabilities.clone(),
     }
 }
@@ -152,15 +233,11 @@ fn live_bootstrap(
 /// workspace identity. Without a store the inventory is served unchanged.
 fn observed_inventory(
     terminal: Option<&ObservedTerminal>,
-    bootstrap: &Bootstrap,
+    attention: &Value,
     acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
     workspace: Option<&Arc<WorkspaceStore>>,
 ) -> Value {
-    let inventory = observer::inventory(
-        terminal,
-        &bootstrap.attention,
-        acknowledged_ids(acknowledged),
-    );
+    let inventory = observer::inventory(terminal, attention, acknowledged_ids(acknowledged));
     if let (Some(terminal), Some(workspace)) = (terminal, workspace)
         && let Some(rows) = inventory.get("sessions").and_then(Value::as_array)
     {
@@ -186,9 +263,11 @@ pub async fn serve(
     bootstrap: Bootstrap,
     workspace: Option<Arc<WorkspaceStore>>,
     terminal: Option<ObservedTerminal>,
+    chat: Option<Arc<Chats>>,
     assets: CompanionAssets,
     revocation_log: Option<RevocationLog>,
     invitation: Option<Invitation>,
+    attention: Option<Arc<AttentionLog>>,
     control: Option<Arc<RemoteControl>>,
 ) -> io::Result<()> {
     if listener.local_addr()?.ip() != Ipv4Addr::LOCALHOST {
@@ -262,6 +341,16 @@ pub async fn serve(
         (None, Some(invitation)) => Some(Mutex::new(Pairing::new(Some(invitation), None))),
         (None, None) => None,
     };
+    // The phone seeds its inbox from the shared store the desktop commits to,
+    // so both clients see one list and phone acknowledgements survive a
+    // desktop restart. Without a store the startup copy stands in.
+    let attention_seed = match &attention {
+        Some(store) => seed_attention(
+            &store.load()?.items,
+            &attention_host_id(terminal.as_ref(), &bootstrap),
+        ),
+        None => bootstrap.attention.clone(),
+    };
     let router = Router::new()
         .route(STATE_PATH, get(http_state))
         .route("/api/v1/pair", post(pairing::pair).fallback(static_asset))
@@ -276,12 +365,15 @@ pub async fn serve(
             production: control,
             pairing,
             acknowledged: std::sync::Mutex::new(std::collections::HashSet::new()),
+            attention,
+            attention_list: Arc::new(Mutex::new(attention_seed)),
             bootstrap,
             workspace,
             events: events_tx,
             connections: Arc::new(Semaphore::new(CONNECTION_LIMIT)),
             stopped,
             terminal,
+            chats: chat,
             assets,
             ledger,
         }));
@@ -350,7 +442,7 @@ impl Gateway {
         &self,
         headers: &HeaderMap,
         require_origin: bool,
-    ) -> Result<(String, u64, watch::Sender<bool>), AccessError> {
+    ) -> Result<(String, String, u64, watch::Sender<bool>), AccessError> {
         let pairing = self.pairing.as_ref().map(|pairing| pairing.lock().unwrap());
         let extra = pairing.as_ref().and_then(|state| state.device.as_ref());
         let device = self.access.authorize_with_extra(
@@ -367,7 +459,12 @@ impl Gateway {
         if *revocation.borrow() {
             return Err(AccessError::NotPaired);
         }
-        Ok((device.id.clone(), device.expires_at, revocation))
+        Ok((
+            device.id.clone(),
+            device.name.clone(),
+            device.expires_at,
+            revocation.clone(),
+        ))
     }
 }
 
@@ -376,7 +473,7 @@ async fn logout(State(gateway): State<Arc<Gateway>>, uri: Uri, headers: HeaderMa
         return http_error(StatusCode::SERVICE_UNAVAILABLE, "Remote access disabled");
     }
     match gateway.authorize(&headers, true) {
-        Ok((id, _, revocation)) if uri.query().is_none() => {
+        Ok((id, _, _, revocation)) if uri.query().is_none() => {
             revocation.send_replace(true);
             match &gateway.production {
                 // Production: the revocation is stored in remote-access.json,
@@ -431,6 +528,7 @@ async fn http_state(State(gateway): State<Arc<Gateway>>, uri: Uri, headers: Head
     match gateway.authorize(&headers, false) {
         Ok(_) if uri.query().is_none() => Json(live_bootstrap(
             &gateway.bootstrap,
+            &current_attention(&gateway.attention_list),
             gateway.workspace.as_ref(),
             gateway.production.is_some(),
         ))
@@ -460,7 +558,9 @@ async fn upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let Ok((device_id, expires_at, revocation)) = gateway.authorize(&headers, true) else {
+    let Ok((device_id, client_name, expires_at, revocation)) =
+        gateway.authorize(&headers, true)
+    else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     if uri.query().is_some() {
@@ -470,6 +570,7 @@ async fn upgrade(
     let Ok(permit) = Arc::clone(&gateway.connections).try_acquire_owned() else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    let chats = gateway.chats.clone();
     ws.max_message_size(MAX_MESSAGE_BYTES)
         .max_frame_size(MAX_MESSAGE_BYTES)
         // A single v1 history reply can contain 4M characters, each taking
@@ -486,7 +587,11 @@ async fn upgrade(
                 gateway.stopped.clone(),
                 gateway.terminal.as_ref(),
                 &gateway.acknowledged,
+                gateway.attention_list.clone(),
+                gateway.attention.as_ref(),
                 gateway.events.clone(),
+                client_name,
+                chats,
                 device_id,
                 &gateway.ledger,
                 gateway.production.as_ref(),
@@ -495,8 +600,62 @@ async fn upgrade(
         })
 }
 
+/// Owns the per-socket chat client: registers the push channel while the
+/// socket lives, then closes every handle it held — the deployed gateway's
+/// `chats.disconnect(client.id)` on socket close.
 #[allow(clippy::too_many_arguments)]
 async fn connection(
+    socket: WebSocket,
+    bootstrap: &Bootstrap,
+    workspace: Option<&Arc<WorkspaceStore>>,
+    expires_at: u64,
+    revocation: watch::Receiver<bool>,
+    stopped: watch::Receiver<bool>,
+    terminal: Option<&ObservedTerminal>,
+    acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
+    attention_list: Arc<Mutex<Value>>,
+    attention: Option<&Arc<AttentionLog>>,
+    events_tx: broadcast::Sender<(String, Value)>,
+    client_name: String,
+    chats: Option<Arc<Chats>>,
+    device_id: String,
+    ledger: &RequestLedger,
+    production: Option<&Arc<RemoteControl>>,
+) {
+    let client_id = format!("web:{}", Uuid::new_v4());
+    let (chat_tx, chat_rx) = tokio::sync::mpsc::unbounded_channel();
+    if let Some(chats) = &chats {
+        chats
+            .register_client(&client_id, &client_name, chat_tx)
+            .await;
+    }
+    connection_session(
+        socket,
+        bootstrap,
+        workspace,
+        expires_at,
+        revocation,
+        stopped,
+        terminal,
+        acknowledged,
+        attention_list,
+        attention,
+        events_tx,
+        client_id.clone(),
+        chat_rx,
+        chats.as_ref(),
+        device_id,
+        ledger,
+        production,
+    )
+    .await;
+    if let Some(chats) = &chats {
+        chats.unregister_client(&client_id).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connection_session(
     mut socket: WebSocket,
     bootstrap: &Bootstrap,
     workspace: Option<&Arc<WorkspaceStore>>,
@@ -505,7 +664,12 @@ async fn connection(
     mut stopped: watch::Receiver<bool>,
     terminal: Option<&ObservedTerminal>,
     acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
+    attention_list: Arc<Mutex<Value>>,
+    attention: Option<&Arc<AttentionLog>>,
     events_tx: broadcast::Sender<(String, Value)>,
+    client_id: String,
+    mut chat_rx: tokio::sync::mpsc::UnboundedReceiver<Push>,
+    chats: Option<&Arc<Chats>>,
     device_id: String,
     ledger: &RequestLedger,
     production: Option<&Arc<RemoteControl>>,
@@ -524,8 +688,14 @@ async fn connection(
         (display, closed)
     });
     // One identity per socket, announced once and reused for every control frame.
-    let client_id = format!("web:{}", Uuid::new_v4());
-    let connected = live_bootstrap(bootstrap, workspace, production.is_some());
+    // The caller registers and passes the client_id (live chat keys handles by
+    // it), so this socket reuses it instead of minting a second identity.
+    let connected = live_bootstrap(
+        bootstrap,
+        &current_attention(&attention_list),
+        workspace,
+        production.is_some(),
+    );
     if expired(&mut socket, expires_at).await
         || !send_json(
             &mut socket,
@@ -617,7 +787,7 @@ async fn connection(
                         close_expired(&mut socket).await;
                         break;
                     }
-                    ok = view.drain(&mut socket, &client_id) => {
+                    ok = view.drain(&mut socket, &client_id, terminal) => {
                         if !ok {
                             let _ = send(&mut socket, Frame::Close(Some(CloseFrame { code: 4002, reason: "Terminal stream ended; reconnect".into() }))).await;
                             break;
@@ -643,7 +813,12 @@ async fn connection(
                     &mut socket,
                     Message::Event {
                         event: "inventory:updated",
-                        value: observed_inventory(terminal, bootstrap, acknowledged, workspace),
+                        value: observed_inventory(
+                            terminal,
+                            &current_attention(&attention_list),
+                            acknowledged,
+                            workspace,
+                        ),
                     },
                 ).await { break; }
                 continue;
@@ -660,6 +835,19 @@ async fn connection(
                 } else {
                     health = None;
                 }
+                continue;
+            }
+            // The chat poll branch's pushes to ready handles, delivered like
+            // the deployed gateway's per-client `chat:state`/`chat:events`.
+            push = chat_rx.recv(), if chats.is_some() => {
+                let Some(push) = push else { break; };
+                let (event, value) = match push {
+                    Push::State { value, .. } => ("chat:state", value),
+                    Push::Events { value, .. } => ("chat:events", value),
+                };
+                if expired(&mut socket, expires_at).await || !send_json(&mut socket, Message::Event {
+                    event, value,
+                }).await { break; }
                 continue;
             }
             frame = socket.recv() => frame,
@@ -714,7 +902,12 @@ async fn connection(
                     &mut socket,
                     Message::Reply {
                         id: &request.id,
-                        result: Some(live_bootstrap(bootstrap, workspace, production.is_some())),
+                        result: Some(live_bootstrap(
+                            bootstrap,
+                            &current_attention(&attention_list),
+                            workspace,
+                            production.is_some(),
+                        )),
                     },
                 )
                 .await
@@ -725,6 +918,7 @@ async fn connection(
                     &request,
                     workspace,
                     bootstrap,
+                    &current_attention(&attention_list),
                     &events_tx,
                     production,
                 )
@@ -737,7 +931,7 @@ async fn connection(
                         id: &request.id,
                         result: Some(observed_inventory(
                             terminal,
-                            bootstrap,
+                            &current_attention(&attention_list),
                             acknowledged,
                             workspace,
                         )),
@@ -747,29 +941,119 @@ async fn connection(
             }
             Ok(request) if request.method == "acknowledge" => {
                 // Idempotent: an unknown or already-acknowledged id still
-                // succeeds, as the deployed `acknowledge` does.
+                // succeeds, as the deployed `acknowledge` does. Storage
+                // failures are reported, never swallowed.
                 let target = request.args.first().and_then(Value::as_str);
-                if let Some(target) = target
-                    && let Ok(mut ids) = acknowledged.lock()
-                {
-                    if target == "all" {
-                        ids.insert("all".into());
+                let mut failure: Option<String> = None;
+                if let Some(target) = target {
+                    // Bulk "all" acknowledges the concrete items present at
+                    // commit time — never a flag that would hide future
+                    // alerts, as the deployed store's snapshot does.
+                    let present: Vec<String> = observer::inventory(
+                        terminal,
+                        &current_attention(&attention_list),
+                        acknowledged_ids(acknowledged),
+                    )
+                    .get("attention")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| {
+                                item.get("id").and_then(Value::as_str).map(str::to_owned)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                    let ids: Vec<String> = if target == "all" {
+                        present
                     } else {
-                        ids.insert(target.to_owned());
+                        vec![target.to_owned()]
+                    };
+                    let mut stored: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    if let Some(store) = attention {
+                        match store.acknowledge_item_ids(&ids) {
+                            Ok(matched) => stored = matched.into_iter().collect(),
+                            Err(error) => {
+                                failure =
+                                    Some(format!("Could not save the acknowledgement: {error}"))
+                            }
+                        }
+                    }
+                    if failure.is_none() {
+                        // Observer-raised ids are not in the shared store;
+                        // they live for this listener's lifetime.
+                        if let Ok(mut cache) = acknowledged.lock() {
+                            for id in &ids {
+                                if !stored.contains(id) {
+                                    cache.insert(id.clone());
+                                }
+                            }
+                        }
+                        // Publish the updated inbox: reload the single store
+                        // into the shared list every socket reads.
+                        if let Some(store) = attention {
+                            match store.load() {
+                                Ok(state) => {
+                                    let host = attention_host_id(terminal, bootstrap);
+                                    if let Ok(mut current) = attention_list.lock() {
+                                        *current = seed_attention(&state.items, &host);
+                                    }
+                                }
+                                Err(error) => {
+                                    failure = Some(format!("Could not reload the inbox: {error}"))
+                                }
+                            }
+                        }
                     }
                 }
-                send_json(
-                    &mut socket,
-                    Message::Reply {
-                        id: &request.id,
-                        result: Some(observer::inventory(
-                            terminal,
-                            &bootstrap.attention,
-                            acknowledged_ids(acknowledged),
-                        )),
-                    },
-                )
-                .await
+                if let Some(failure) = failure {
+                    send_json_error(&mut socket, Some(&request.id), &failure).await
+                } else {
+                    // The reply carries the updated inbox to the acking
+                    // phone; the desktop reads the same store on its next
+                    // poll, and every other socket re-reads the live list on
+                    // its next inventory, so no fanout is needed here — the
+                    // v1 wire keeps strict request/reply interleaving.
+                    send_json(
+                        &mut socket,
+                        Message::Reply {
+                            id: &request.id,
+                            result: Some(observed_inventory(
+                                terminal,
+                                &current_attention(&attention_list),
+                                acknowledged,
+                                workspace,
+                            )),
+                        },
+                    )
+                    .await
+                }
+            }
+            Ok(request) if CHAT_METHODS.contains(&request.method.as_str()) => {
+                // The same fences the terminal RPCs run behind: a revoked,
+                // stopped, or expired device must not receive a late chat
+                // reply, and a chat dispatch that has not started yet must
+                // not start. A dispatch already handed to the worker is not
+                // cancelled here — its receipt stays resolvable by the
+                // original command ID, and this layer never repeats it.
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => {
+                        close_revoked(&mut socket).await;
+                        false
+                    }
+                    _ = stopped.changed() => {
+                        close_disabled(&mut socket).await;
+                        false
+                    }
+                    _ = &mut deadline => {
+                        close_expired(&mut socket).await;
+                        false
+                    }
+                    sent = handle_chat_request(&mut socket, &request, chats, &client_id) => sent,
+                }
             }
             Ok(request)
                 if production.is_some() && REMOTE_METHODS.contains(&request.method.as_str()) =>
@@ -861,10 +1145,7 @@ async fn connection(
                     // The preview companion is read-only by design. Name the
                     // control methods explicitly so a phone that tries to take
                     // control gets a clear reason instead of a generic failure.
-                    let message = if request.method.starts_with("chat:") {
-                        // Structured chat needs a live worker connection and SDK.
-                        "Structured chat needs a live worker on the host. The preview reads saved transcripts offline; open chat from the desktop."
-                    } else if matches!(
+                    let message = if matches!(
                         request.method.as_str(),
                         "terminal:write" | "terminal:resize"
                     ) {
@@ -931,10 +1212,6 @@ const TERMINAL_METHODS: [&str; 13] = [
     "create",
 ];
 
-/// The mutations the deployed `once` ledger deduplicates: uncertain lifecycle
-/// actions run at most once per (device, request id). The observer's
-/// `lifecycle` handler answers each one and the ledger records the outcome,
-/// so a retry replays it instead of repeating the action.
 const LIFECYCLE_METHODS: [&str; 3] = ["create", "stop", "interrupt"];
 
 /// The production remote-access configuration methods, advertised through
@@ -946,6 +1223,22 @@ const REMOTE_METHODS: [&str; 5] = [
     "remote:pair",
     "remote:revoke",
     "remote:tailscale",
+];
+
+/// The `chat:*` request methods this gateway routes to the handle-and-
+/// subscription layer. `chat:state`/`chat:events` are pushed events, not
+/// requests. `routed_chat_methods_are_all_handled` fails if this list and
+/// [`chat::HANDLED`] diverge.
+const CHAT_METHODS: [&str; 9] = [
+    "chat:capabilities",
+    "chat:open",
+    "chat:ready",
+    "chat:history",
+    "chat:take",
+    "chat:submit",
+    "chat:receipt",
+    "chat:prune",
+    "chat:close",
 ];
 
 fn acknowledged_ids(
@@ -1019,11 +1312,147 @@ async fn close_expired(socket: &mut WebSocket) {
 /// and survives a restart. The deployed service eligibility applies inside
 /// the store (host exists, deleted sessions refused, unknown sessions must be
 /// cached); the live deletion flight stays with the caller that owns it.
+/// Route one `chat:*` request to the handle-and-subscription layer, matching
+/// the deployed `gateway.cjs` argument order and reply shapes. `chat:close` is
+/// a void operation (no `result`), as the v1 wire distinguishes it.
+async fn handle_chat_request(
+    socket: &mut WebSocket,
+    request: &Request,
+    chats: Option<&Arc<Chats>>,
+    client_id: &str,
+) -> bool {
+    let Some(chats) = chats else {
+        // Structured chat needs a live worker connection and SDK.
+        return send_json_error(
+            socket,
+            Some(&request.id),
+            "Structured chat needs a live worker on the host. The preview reads saved transcripts offline; open chat from the desktop.",
+        )
+        .await;
+    };
+    let args = &request.args;
+    let text = |index: usize| args.get(index).and_then(Value::as_str);
+    let handle = || {
+        text(0)
+            .map(str::to_owned)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Chat view is disconnected"))
+    };
+    let number = |index: usize| {
+        args.get(index)
+            .and_then(Value::as_i64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid chat number"))
+    };
+    let result: io::Result<Option<Value>> = async {
+        match request.method.as_str() {
+            "chat:capabilities" => chats.capabilities().await.map(Some),
+            "chat:open" => {
+                let Some(identifier) = text(0) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Invalid chat session ID",
+                    ));
+                };
+                let host_id = text(1).unwrap_or("default");
+                chats
+                    .open(client_id, identifier, host_id)
+                    .await
+                    .map(|id| Some(Value::String(id)))
+            }
+            "chat:ready" => {
+                let handle = handle()?;
+                let after = if args.get(1).is_some() {
+                    Some(number(1)?)
+                } else {
+                    None
+                };
+                chats.ready(client_id, &handle, after).await.map(Some)
+            }
+            "chat:history" => {
+                let handle = handle()?;
+                let after = if args.get(1).is_some() { number(1)? } else { 0 };
+                let limit = if args.get(2).is_some() {
+                    u16::try_from(number(2)?).unwrap_or(u16::MAX)
+                } else {
+                    200
+                };
+                chats
+                    .history(client_id, &handle, after, limit)
+                    .await
+                    .map(Some)
+            }
+            "chat:take" => {
+                let handle = handle()?;
+                chats.take(client_id, &handle).await.map(Some)
+            }
+            "chat:submit" => {
+                let handle = handle()?;
+                let Some(command) = args.get(1) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Invalid chat command",
+                    ));
+                };
+                chats.submit(client_id, &handle, command).await.map(Some)
+            }
+            "chat:receipt" => {
+                let handle = handle()?;
+                let Some(command_id) = text(1) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Invalid chat command ID",
+                    ));
+                };
+                chats
+                    .receipt(client_id, &handle, command_id)
+                    .await
+                    .map(Some)
+            }
+            "chat:prune" => {
+                let handle = handle()?;
+                chats.prune(client_id, &handle).await.map(Some)
+            }
+            "chat:close" => {
+                let handle = handle()?;
+                chats.close(client_id, &handle).await.map(|()| None)
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Unsupported companion operation",
+            )),
+        }
+    }
+    .await;
+    match result {
+        Ok(Some(value)) => {
+            send_json(
+                socket,
+                Message::Reply {
+                    id: &request.id,
+                    result: Some(value),
+                },
+            )
+            .await
+        }
+        Ok(None) => {
+            send_json(
+                socket,
+                Message::Reply {
+                    id: &request.id,
+                    result: Option::<Value>::None,
+                },
+            )
+            .await
+        }
+        Err(error) => send_json_error(socket, Some(&request.id), &error.to_string()).await,
+    }
+}
+
 async fn handle_session_pin(
     socket: &mut WebSocket,
     request: &Request,
     workspace: Option<&Arc<WorkspaceStore>>,
     bootstrap: &Bootstrap,
+    attention: &Value,
     events: &broadcast::Sender<(String, Value)>,
     production: Option<&Arc<RemoteControl>>,
 ) -> bool {
@@ -1051,7 +1480,8 @@ async fn handle_session_pin(
                 "session:pinned".to_owned(),
                 json!({"key": key, "pinned": pinned}),
             ));
-            let state = live_bootstrap(bootstrap, Some(workspace), production.is_some());
+            let state =
+                live_bootstrap(bootstrap, attention, Some(workspace), production.is_some());
             let _ = events.send((
                 "state:updated".to_owned(),
                 json!({
@@ -1200,7 +1630,7 @@ async fn send(socket: &mut WebSocket, frame: Frame) -> bool {
 
 #[cfg(test)]
 mod method_tests {
-    use super::TERMINAL_METHODS;
+    use super::{CHAT_METHODS, TERMINAL_METHODS};
 
     #[test]
     fn routed_terminal_methods_are_all_handled_by_the_observer() {
@@ -1220,6 +1650,28 @@ mod method_tests {
                 .len(),
             "terminal methods must not repeat"
         );
+    }
+
+    #[test]
+    fn routed_chat_methods_are_all_handled() {
+        // Adding a method to one list and not the other would route a request
+        // the chat layer answers with a refusal, or gate one it never receives.
+        let handled = super::chat::HANDLED;
+        let mut routed = CHAT_METHODS;
+        let mut handled = handled;
+        routed.sort_unstable();
+        handled.sort_unstable();
+        assert_eq!(routed, handled);
+        assert_eq!(
+            routed.len(),
+            routed
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            "chat methods must not repeat"
+        );
+        // The pushed event names are part of the same wire contract.
+        assert_eq!(super::chat::CHAT_EVENTS, ["chat:state", "chat:events"]);
     }
 }
 

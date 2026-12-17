@@ -41,6 +41,17 @@ fn main() {
             "attention_inbox",
             "attention_acknowledge",
             "local_host_resources",
+            "chat_live_capabilities",
+            "chat_live_list",
+            "chat_live_open",
+            "chat_live_ready",
+            "chat_live_history",
+            "chat_live_submit",
+            "chat_live_take",
+            "chat_live_close",
+            "chat_live_receipt",
+            "chat_live_prune",
+            "chat_live_drain",
         ]),
     ))
     .expect("configure preview IPC");

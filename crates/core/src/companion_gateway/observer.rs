@@ -50,11 +50,19 @@ pub struct ObservedTerminal {
     pub stop: Option<StopSession>,
     /// Sets the session's saved title on the host, for the same reason.
     pub rename: Option<RenameSession>,
+    /// The phone currently holding control, shared by every socket watching
+    /// this session: `terminal:take` records and overwrites, `terminal:release`
+    /// clears, and `None` is the desktop's control. One controller per session,
+    /// the way the deployed terminal registry keys ownership per record.
+    pub controller: std::sync::Mutex<Option<String>>,
 }
 
 /// A sender that resolves once the desktop has stopped the attached session.
+/// The requesting client's identity rides along: a chat-transport session
+/// stops through the chat registry's ownership check, which needs to know who
+/// asked (the deployed `action()` route).
 pub type StopSession =
-    tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<Result<(), String>>>;
+    tokio::sync::mpsc::UnboundedSender<(String, tokio::sync::oneshot::Sender<Result<(), String>>)>;
 
 /// A rename request: the new title plus the channel that resolves once the host
 /// has saved it.
@@ -72,6 +80,7 @@ pub(super) fn inventory(
     let mut hosts = Vec::new();
     if let Some(source) = source {
         let (_, _, ready, exit_code) = source.display.borrow().status();
+        let exit_verified = source.display.borrow().exit_verified();
         // The deployed v1 phone uses `live`/`exited` for terminal rows, and the
         // PWA picks its terminal label from those two values.
         let closed = exit_code.is_some();
@@ -103,12 +112,16 @@ pub(super) fn inventory(
             "kind": kind, "state": state, "canAttach": !closed, "stale": closed,
             "managed": managed, "canStop": managed, "canInterrupt": false, "canResume": false,
         }));
-        // The phone's Attention tab reads this list. Exit evidence is confirmed;
-        // prompt-looking output is inferred and says to verify in the terminal.
+        // The phone's Attention tab reads this list. Exit evidence is confirmed
+        // only when the attachment's exit code is pane-exit evidence — a
+        // dropped SSH connection or an unconfirmed exit is never claimed as a
+        // failed managed process; prompt-looking output is inferred and says
+        // to verify in the terminal.
+        let failure_evidence = exit_code.filter(|_| exit_verified);
         if let Some(signal) = crate::attention::classify(
             "terminal",
             state,
-            exit_code,
+            failure_evidence,
             &source.display.borrow().tail(),
         ) {
             // The id is stable for a given signal, so a refresh does not raise
@@ -122,11 +135,12 @@ pub(super) fn inventory(
             }));
         }
     }
-    // The phone acknowledged these ids for the life of this listener.
-    let all = acknowledged.contains("all");
+    // The phone acknowledged these ids for the life of this listener. A bulk
+    // "all" is committed as the concrete ids present at commit time, never a
+    // flag here that would hide future alerts.
     for item in &mut items {
         let id = item["id"].as_str().unwrap_or_default();
-        if all || acknowledged.contains(id) {
+        if acknowledged.contains(id) {
             item["acknowledged"] = Value::Bool(true);
         }
     }
@@ -157,6 +171,18 @@ impl Control {
     }
 }
 
+/// The current controller of the shared session, tolerating a poisoned lock
+/// the way every other shared lock here does. `None` is the desktop's control.
+fn controller_of(source: &ObservedTerminal) -> Control {
+    source
+        .controller
+        .lock()
+        .ok()
+        .and_then(|holder| holder.clone())
+        .map(Control::Phone)
+        .unwrap_or_default()
+}
+
 #[derive(Default)]
 pub(super) struct View {
     // A handle stays bound to one output sequence even if the desktop replaces it.
@@ -165,7 +191,6 @@ pub(super) struct View {
     pending_utf8: Vec<u8>,
     connected: bool,
     dimensions: (u16, u16),
-    control: Control,
 }
 
 impl View {
@@ -181,22 +206,10 @@ impl View {
         expires_at: u64,
         client_id: &str,
     ) -> bool {
-        if matches!(request.method.as_str(), "create" | "stop" | "interrupt") {
-            // Lifecycle mutations answer through `lifecycle`, which returns the
-            // reply so the gateway's deduplication ledger can record the
-            // outcome before the frame travels.
-            let reply = self.lifecycle(source, &request, client_id).await;
-            return match reply {
-                Ok(()) => {
-                    let msg: Message<'_, ()> = Message::Reply {
-                        id: &request.id,
-                        result: None,
-                    };
-                    send_json(socket, msg).await
-                }
-                Err(error) => send_json_error(socket, Some(&request.id), &error).await,
-            };
-        }
+        // Lifecycle mutations (`create`, `stop`, `interrupt`) never reach here:
+        // the gateway routes them through the deduplication ledger's
+        // [`View::lifecycle`] so the outcome is recorded before the frame
+        // travels. A retry replays it instead of repeating the action.
         // The first argument is the opaque handle from `terminal:open`, never the
         // session name; passing a name yields "Terminal view not found".
         let handle_arg = request.args.first().and_then(Value::as_str);
@@ -264,7 +277,7 @@ impl View {
                         self.dimensions,
                         ready,
                         None,
-                        self.control.clone(),
+                        controller_of(source),
                         client_id,
                     ),
                 };
@@ -290,7 +303,7 @@ impl View {
                             (cols, rows),
                             ready,
                             exit_code,
-                            self.control.clone(),
+                            controller_of(source),
                             client_id,
                         )),
                     },
@@ -332,7 +345,12 @@ impl View {
                     return send_json_error(socket, Some(&request.id), "Terminal is connecting")
                         .await;
                 }
-                self.control = Control::Phone(client_id.to_owned());
+                // One controller per session, shared by every socket: a second
+                // phone takes over, the way the deployed registry overwrites
+                // `record.owner`.
+                if let Ok(mut holder) = source.controller.lock() {
+                    *holder = Some(client_id.to_owned());
+                }
                 let (cols, rows, ready, exit_code) = display.status();
                 send_json(
                     socket,
@@ -343,7 +361,7 @@ impl View {
                             (cols, rows),
                             ready,
                             exit_code,
-                            self.control.clone(),
+                            controller_of(source),
                             client_id,
                         )),
                     },
@@ -353,7 +371,20 @@ impl View {
             // Hand control back to the desktop without closing the phone's view,
             // so the phone keeps observing but can no longer type.
             "terminal:release" => {
-                if !self.control.permits(client_id) {
+                // Only the current controller can hand control back; the
+                // registry is shared, so this clears the session's holder.
+                let released = source
+                    .controller
+                    .lock()
+                    .map(|mut holder| {
+                        let held = holder.as_deref() == Some(client_id);
+                        if held {
+                            *holder = None;
+                        }
+                        held
+                    })
+                    .unwrap_or(false);
+                if !released {
                     return send_json_error(
                         socket,
                         Some(&request.id),
@@ -361,7 +392,6 @@ impl View {
                     )
                     .await;
                 }
-                self.control = Control::Desktop;
                 let (cols, rows, ready, exit_code) = display.status();
                 send_json(
                     socket,
@@ -372,16 +402,17 @@ impl View {
                             (cols, rows),
                             ready,
                             exit_code,
-                            self.control.clone(),
+                            controller_of(source),
                             client_id,
                         )),
                     },
                 )
                 .await
             }
-            // The socket that holds control may write; everyone else is refused.
+            // The controller of the shared session may write; everyone else
+            // is refused, even another phone that holds its own view.
             "terminal:write" | "terminal:resize" => {
-                if !self.control.permits(client_id) {
+                if !controller_of(source).permits(client_id) {
                     return send_json_error(
                         socket,
                         Some(&request.id),
@@ -443,7 +474,14 @@ impl View {
             }
             "terminal:close" => {
                 // Closing drops this socket's view; the desktop's own attachment
-                // and the tmux session are untouched.
+                // and the tmux session are untouched. A controller's view closing
+                // hands control back to the desktop, the way the deployed
+                // registry clears `record.owner` with the last handle.
+                if let Ok(mut holder) = source.controller.lock()
+                    && holder.as_deref() == Some(client_id)
+                {
+                    *holder = None;
+                }
                 *self = Self::default();
                 let reply: Message<'_, ()> = Message::Reply {
                     id: &request.id,
@@ -539,9 +577,25 @@ impl View {
             }
             "stop" | "interrupt" => {
                 // Only a session this preview created is its to end, and the
-                // phone must be its controller. Mirrors the deployed guard.
-                if !source.managed || !self.control.permits(client_id) {
+                // phone must be the shared session's controller. Mirrors the
+                // deployed guard.
+                if !source.managed || !controller_of(source).permits(client_id) {
                     return Err("This action is only available for AgentC2 sessions".to_owned());
+                }
+                // The deployed `action()` route acts on the requested name and
+                // host, so a request must target this gateway's one observed
+                // session under the identity its inventory reports; a stale or
+                // lying phone cannot reach a different session through it.
+                let host_id = source
+                    .workspace_host_id
+                    .as_deref()
+                    .unwrap_or(source.host_id.as_str());
+                let targets = (
+                    request.args.first().and_then(Value::as_str),
+                    request.args.get(1).and_then(Value::as_str),
+                );
+                if targets != (Some(source.name.as_str()), Some(host_id)) {
+                    return Err("Open the session and take control first".to_owned());
                 }
                 if request.method == "interrupt" {
                     // Interrupt sends Ctrl-C through the client, which the
@@ -555,7 +609,7 @@ impl View {
                     return Err("Stopping is unavailable in this preview".to_owned());
                 };
                 let (reply, result) = tokio::sync::oneshot::channel();
-                if stop.send(reply).is_err() {
+                if stop.send((client_id.to_owned(), reply)).is_err() {
                     return Err("Stopping is unavailable in this preview".to_owned());
                 }
                 match result.await {
@@ -567,7 +621,12 @@ impl View {
         }
     }
 
-    pub(super) async fn drain(&mut self, socket: &mut WebSocket, client_id: &str) -> bool {
+    pub(super) async fn drain(
+        &mut self,
+        socket: &mut WebSocket,
+        client_id: &str,
+        source: Option<&ObservedTerminal>,
+    ) -> bool {
         let (Some((id, display)), Some(sub)) = (self.handle.as_ref(), self.subscription.as_mut())
         else {
             return true;
@@ -601,7 +660,7 @@ impl View {
                         self.dimensions,
                         self.connected,
                         None,
-                        self.control.clone(),
+                        source.map(controller_of).unwrap_or_default(),
                         client_id,
                     );
                     if !send_json(
@@ -629,7 +688,7 @@ impl View {
                                 dimensions,
                                 false,
                                 Some(code),
-                                self.control.clone(),
+                                source.map(controller_of).unwrap_or_default(),
                                 client_id,
                             ),
                         },
@@ -654,7 +713,7 @@ impl View {
                             self.dimensions,
                             ready,
                             None,
-                            self.control.clone(),
+                            source.map(controller_of).unwrap_or_default(),
                             client_id,
                         );
                         return send_json(
@@ -809,7 +868,7 @@ mod tests {
     }
 
     #[test]
-    fn marks_acknowledged_attention_and_honours_acknowledge_all() {
+    fn marks_acknowledged_attention_by_id_only() {
         let attention = json!([
             {"id":"a","acknowledged":false},
             {"id":"b","acknowledged":false},
@@ -818,10 +877,12 @@ mod tests {
         let items = inventory(None, &attention, one);
         assert_eq!(items["attention"][0]["acknowledged"], true);
         assert_eq!(items["attention"][1]["acknowledged"], false);
+        // An "all" flag never hides anything here: bulk acknowledgements are
+        // committed as the concrete ids present at commit time.
         let all: std::collections::HashSet<String> = ["all".to_owned()].into_iter().collect();
         let items = inventory(None, &attention, all);
-        assert_eq!(items["attention"][0]["acknowledged"], true);
-        assert_eq!(items["attention"][1]["acknowledged"], true);
+        assert_eq!(items["attention"][0]["acknowledged"], false);
+        assert_eq!(items["attention"][1]["acknowledged"], false);
         // With nothing acknowledged the caller's list passes through untouched.
         let items = inventory(None, &attention, Default::default());
         assert_eq!(items["attention"], attention);
@@ -831,7 +892,6 @@ mod tests {
     fn control_defaults_to_the_desktop() {
         assert_eq!(Control::default(), Control::Desktop);
         let view = View::default();
-        assert_eq!(view.control, Control::Desktop);
         assert!(view.handle.is_none() && view.subscription.is_none());
     }
 
