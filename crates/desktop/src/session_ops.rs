@@ -379,6 +379,24 @@ pub struct ProviderLaunch<'a> {
 /// is set before the window exists so the pane inherits it. Any failure kills
 /// the half-created session, as the deployed cleanup does: nothing partial
 /// survives, and the caller never replays an uncertain create.
+/// The execution host's history lock for one launch: the local flock on
+/// this machine (Unix) or the default WSL distribution (Windows), and the
+/// remote holder over the deployed strict ssh arguments for SSH hosts.
+fn acquire_history_lock(
+    route: &agentc2_core::terminal::Route<'_>,
+    home: &std::path::Path,
+) -> Result<agentc2_host::history_lock::HistoryLock, String> {
+    match route {
+        agentc2_core::terminal::Route::Local => {
+            agentc2_host::history_lock::acquire_local(home).map_err(|error| error.to_string())
+        }
+        agentc2_core::terminal::Route::Ssh { target, port } => {
+            agentc2_host::history_lock::acquire_remote(target, *port)
+                .map_err(|error| error.to_string())
+        }
+    }
+}
+
 pub async fn create_provider(
     route: agentc2_core::terminal::Route<'_>,
     home: &std::path::Path,
@@ -388,6 +406,10 @@ pub async fn create_provider(
     if !is_managed(name) {
         return Err("Only managed sessions can be created".into());
     }
+    // The deployed `create` holds the host's history lock for its whole
+    // action: a Rust launch and another desktop's cleanup must never
+    // interleave on the same execution host.
+    let _history_lock = acquire_history_lock(&route, home)?;
     // Retry reconciliation: a previous attempt with this operation identity
     // may already have created the session, or may have died midway. A session
     // carrying our ownership marker is reused as-is; a partial one is cleaned
@@ -481,6 +503,10 @@ pub async fn create_chat_session(
     if !is_managed(name) {
         return Err("Only managed sessions can be created".into());
     }
+    // The deployed `create` holds the host's history lock for its whole
+    // action: a Rust launch and another desktop's cleanup must never
+    // interleave on the same execution host.
+    let _history_lock = acquire_history_lock(&route, home)?;
     let chat_session_id = agentc2_core::launch::chat_session_id(name);
     // An existing placeholder keeps its identity, exactly as deployed: never
     // re-stamp it, and a different identity means the session changed. A clean
