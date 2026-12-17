@@ -945,7 +945,7 @@ pub(super) fn workspace_panel(
                             <label><input type="checkbox" prop:checked=preset["loopBreaker"]["enabled"] == true
                                 on:change=move |event| edit_loop(index, "enabled", event_target_checked(&event)) />"Detect repeated confirmed failures"</label>
                             <label><input type="checkbox" prop:checked=preset["loopBreaker"]["autoInterrupt"] == true
-                                on:change=move |event| edit_loop(index, "autoInterrupt", event_target_checked(&event)) />"Automatically interrupt the attached faulted Claude terminal"</label>
+                                on:change=move |event| edit_loop(index, "autoInterrupt", event_target_checked(&event)) />"Electron: automatically interrupt the attached faulted Claude terminal (Rust observes only; it never sends the interrupt)"</label>
                         })}
                         <button type="button" on:click=move |_| remove_setting("presets", index)>"Remove preset"</button>
                     </li>

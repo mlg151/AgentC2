@@ -399,7 +399,7 @@ pub async fn loop_tool(
             {
                 state["fault"]["status"] = json!("unknown");
                 state["fault"]["result"] = json!(
-                    "The original Claude terminal could not be verified. No interrupt was sent."
+                    "The original Claude terminal could not be verified, so whether an interrupt was sent cannot be determined. Inspect the terminal manually."
                 );
             }
             let mut head = None;
