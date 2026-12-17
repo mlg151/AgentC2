@@ -610,9 +610,12 @@ struct Inner {
     previous: Mutex<BTreeMap<String, Value>>,
     /// peer id -> the live connection's outbound queue and cancel signal.
     outbound: Mutex<HashMap<String, ConnectionHandle>>,
-    /// peer id -> epoch millis of its single in-flight reconnect dial, so
-    /// reconnect never launches a second dial while one is still pending.
+    /// peer id -> the ownership token of its single in-flight reconnect dial.
+    /// reconnect never launches a second dial while one is still pending, and
+    /// only the task that claimed a token may release it.
     dialing: Mutex<HashMap<String, u64>>,
+    /// Monotonic source of in-flight dial ownership tokens.
+    dial_token: AtomicU64,
     /// Monotonic connection generation, so teardown only removes the connection
     /// a peer slot currently belongs to.
     conn_seq: AtomicU64,
@@ -647,6 +650,29 @@ struct Inner {
     stopped: watch::Sender<()>,
 }
 
+/// Owns one in-flight reconnect dial slot. It is dropped exactly when the dial
+/// task exits — normally, on a failed dial, or on cancellation — and removes
+/// the slot only while its token still matches, so a task that was superseded
+/// can never release a slot a newer dial has claimed.
+struct DialSlot {
+    inner: Arc<Inner>,
+    id: String,
+    token: u64,
+}
+
+impl Drop for DialSlot {
+    fn drop(&mut self) {
+        let mut dialing = self
+            .inner
+            .dialing
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if dialing.get(&self.id).copied() == Some(self.token) {
+            dialing.remove(&self.id);
+        }
+    }
+}
+
 /// The public handle to the desktop-sync service.
 #[derive(Clone)]
 pub struct PeerSync {
@@ -671,6 +697,7 @@ impl PeerSync {
                 previous: Mutex::new(previous),
                 outbound: Mutex::new(HashMap::new()),
                 dialing: Mutex::new(HashMap::new()),
+                dial_token: AtomicU64::new(0),
                 conn_seq: AtomicU64::new(0),
                 views: Mutex::new(HashMap::new()),
                 last_tabs: Mutex::new(Vec::new()),
@@ -1146,18 +1173,17 @@ impl Inner {
     /// already connected and not in exponential backoff.
     fn reconnect(self: Arc<Self>) {
         let now = now_ms();
-        let mut targets: Vec<(String, String)> = Vec::new();
+        let mut targets: Vec<(String, String, u64)> = Vec::new();
         {
             let state = self.state.lock().expect("State lock");
             let failures = self.failures.lock().expect("Failures lock");
             let outbound = self.outbound.lock().expect("Outbound lock");
             let mut dialing = self.dialing.lock().expect("Dialing lock");
-            // A dial entry past the deadline belongs to a task that is wedged
-            // or gone; drop it so reconnect can take over instead of waiting
-            // forever. This is the deployed `connecting` set, made bounded.
-            dialing.retain(|_, started| {
-                now.saturating_sub(*started) < DIAL_TIMEOUT.as_millis() as u64
-            });
+            // No wall-clock eviction here. A slot is owned by its dial task and
+            // is released only when that task actually exits (see `DialSlot`);
+            // evicting early by timestamp let a second dial start while the
+            // first was still in flight and let the stale task then free the
+            // newer slot by peer id.
             for (id, peer) in state.peers.iter() {
                 if peer.url.is_empty() || outbound.contains_key(id) || dialing.contains_key(id) {
                     continue;
@@ -1167,19 +1193,27 @@ impl Inner {
                 {
                     continue;
                 }
-                // Claim the single in-flight dial slot before spawning below,
-                // so the next tick never starts a second dial for this peer.
-                dialing.insert(id.clone(), now);
-                targets.push((id.clone(), peer.url.clone()));
+                // Claim the single in-flight dial slot with a fresh ownership
+                // token before spawning below, so the next tick never starts a
+                // second dial for this peer.
+                let token = self.dial_token.fetch_add(1, Ordering::SeqCst);
+                dialing.insert(id.clone(), token);
+                targets.push((id.clone(), peer.url.clone(), token));
             }
         }
-        for (id, url) in targets {
+        for (id, url, token) in targets {
             let inner = Arc::clone(&self);
             tokio::spawn(async move {
+                // The slot is released by this guard when — and only when —
+                // this task exits, matching on the token it claimed.
+                let _slot = DialSlot {
+                    inner: Arc::clone(&inner),
+                    id: id.clone(),
+                    token,
+                };
                 let outcome = Arc::clone(&inner)
                     .dial(&url, None, Some(&id), DIAL_TIMEOUT)
                     .await;
-                inner.dialing.lock().expect("Dialing lock").remove(&id);
                 if let Err(error) = outcome {
                     inner.note_failure(&id, &error);
                 }
@@ -1557,98 +1591,110 @@ impl Inner {
         peer_id: Option<&str>,
         deadline: Duration,
     ) -> Result<(), String> {
-        // Bound the dialed socket's frames the same way the accepted socket
-        // is bounded: the frame limit has to hold in both directions, or a
-        // peer can make us buffer a frame larger than the wire allows.
-        let mut config = WebSocketConfig::default();
-        config.max_message_size = Some(MAX_PAYLOAD_BYTES);
-        config.max_frame_size = Some(MAX_PAYLOAD_BYTES);
-        // F6: bound the real WebSocket upgrade. A peer that accepts the TCP
-        // connection but never completes the handshake would otherwise wedge
-        // this task forever; the deadline drops the connect future, which
-        // tears down the half-open socket instead of just untracking it.
-        let (stream, _response) = tokio::time::timeout(
+        // F6: one outer deadline for the whole handshake — upgrade, request
+        // write, and both receives — so no phase can stretch the total past
+        // the bound no matter how the phases interleave. Each phase used to
+        // carry its own independent timeout, which let upgrade + send + recv
+        // stack past the budget the reconnect bookkeeping assumed.
+        let this = Arc::clone(&self);
+        let (hello, credential, transcript_str, wire) = tokio::time::timeout(
             deadline,
-            connect_async_with_config(url, Some(config), false),
+            async move {
+                // Bound the dialed socket's frames the same way the accepted
+                // socket is bounded: the frame limit has to hold in both
+                // directions, or a peer can make us buffer a frame larger
+                // than the wire allows.
+                let mut config = WebSocketConfig::default();
+                config.max_message_size = Some(MAX_PAYLOAD_BYTES);
+                config.max_frame_size = Some(MAX_PAYLOAD_BYTES);
+                let (stream, _response) = connect_async_with_config(url, Some(config), false)
+                    .await
+                    .map_err(|_| DIAL_FAILED.to_owned())?;
+                let mut wire = Wire::Client(stream);
+                let hello: Hello = recv_json(&mut wire, AUTH_TIMEOUT)
+                    .await
+                    .map_err(|_| DIAL_FAILED.to_owned())?;
+                let (id, name) = {
+                    let state = this
+                        .state
+                        .lock()
+                        .map_err(|_| "State lock poisoned".to_owned())?;
+                    (state.id.clone(), state.config.device_name.clone())
+                };
+                // The deployed dial() rejects a self-hello, a malformed
+                // identity, a wrong target, and a pairing code for an
+                // already-paired desktop before it authenticates anything.
+                let duplicate = {
+                    let state = this
+                        .state
+                        .lock()
+                        .map_err(|_| "State lock poisoned".to_owned())?;
+                    code.is_some() && state.peers.contains_key(&hello.id)
+                };
+                if !is_hex(&hello.id, 32)
+                    || hello.id == id
+                    || !is_hex(&hello.nonce, 64)
+                    || hello.name.len() > 80
+                    || peer_id.is_some_and(|expected| hello.id != expected)
+                    || duplicate
+                {
+                    return Err(DIAL_FAILED.to_owned());
+                }
+                let request = Handshake {
+                    id,
+                    name,
+                    nonce: random_hex(32),
+                    pair: code.is_some(),
+                    proof: String::new(),
+                };
+                let transcript_str = transcript(&hello, &request);
+                let secret = match code {
+                    Some(code) => code.to_owned(),
+                    None => {
+                        let target = peer_id.ok_or_else(|| DIAL_FAILED.to_owned())?;
+                        let state = this
+                            .state
+                            .lock()
+                            .map_err(|_| "State lock poisoned".to_owned())?;
+                        state
+                            .peers
+                            .get(target)
+                            .map(|peer| peer.secret.clone())
+                            .ok_or_else(|| DIAL_FAILED.to_owned())?
+                    }
+                };
+                let proof = mac_hex(&secret, &format!("client:{transcript_str}"));
+                let outgoing = json!({
+                    "id": request.id, "name": request.name, "nonce": request.nonce,
+                    "pair": request.pair, "proof": proof,
+                });
+                // F6: bound the write too. A peer that stalls the socket
+                // after the upgrade would otherwise park this send with no
+                // deadline; the outer timeout covers it.
+                wire.send_text(&outgoing.to_string())
+                    .await
+                    .map_err(|_| DIAL_FAILED.to_owned())?;
+                let server: ServerProof = recv_json(&mut wire, AUTH_TIMEOUT)
+                    .await
+                    .map_err(|_| DIAL_FAILED.to_owned())?;
+                if !verify_proof(&secret, &format!("server:{transcript_str}"), &server.proof) {
+                    return Err(DIAL_FAILED.to_owned());
+                }
+                let credential = if code.is_some() {
+                    hex_encode(&hkdf_32(&secret, &transcript_str, "paired credential"))
+                } else {
+                    secret
+                };
+                Ok::<(Hello, String, String, Wire), String>((
+                    hello,
+                    credential,
+                    transcript_str,
+                    wire,
+                ))
+            },
         )
         .await
-        .map_err(|_| DIAL_FAILED.to_owned())?
-        .map_err(|_| DIAL_FAILED.to_owned())?;
-        let mut wire = Wire::Client(stream);
-        let hello: Hello = recv_json(&mut wire, AUTH_TIMEOUT)
-            .await
-            .map_err(|_| DIAL_FAILED.to_owned())?;
-        let (id, name) = {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| "State lock poisoned".to_owned())?;
-            (state.id.clone(), state.config.device_name.clone())
-        };
-        // The deployed dial() rejects a self-hello, a malformed identity, a
-        // wrong target, and a pairing code for an already-paired desktop
-        // before it authenticates anything.
-        let duplicate = {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| "State lock poisoned".to_owned())?;
-            code.is_some() && state.peers.contains_key(&hello.id)
-        };
-        if !is_hex(&hello.id, 32)
-            || hello.id == id
-            || !is_hex(&hello.nonce, 64)
-            || hello.name.len() > 80
-            || peer_id.is_some_and(|expected| hello.id != expected)
-            || duplicate
-        {
-            return Err(DIAL_FAILED.to_owned());
-        }
-        let request = Handshake {
-            id,
-            name,
-            nonce: random_hex(32),
-            pair: code.is_some(),
-            proof: String::new(),
-        };
-        let transcript_str = transcript(&hello, &request);
-        let secret = match code {
-            Some(code) => code.to_owned(),
-            None => {
-                let target = peer_id.ok_or_else(|| DIAL_FAILED.to_owned())?;
-                let state = self
-                    .state
-                    .lock()
-                    .map_err(|_| "State lock poisoned".to_owned())?;
-                state
-                    .peers
-                    .get(target)
-                    .map(|peer| peer.secret.clone())
-                    .ok_or_else(|| DIAL_FAILED.to_owned())?
-            }
-        };
-        let proof = mac_hex(&secret, &format!("client:{transcript_str}"));
-        let outgoing = json!({
-            "id": request.id, "name": request.name, "nonce": request.nonce,
-            "pair": request.pair, "proof": proof,
-        });
-        // F6: bound the write too. A peer that stalls the socket after the
-        // upgrade would otherwise park this send with no deadline.
-        tokio::time::timeout(deadline, wire.send_text(&outgoing.to_string()))
-            .await
-            .map_err(|_| DIAL_FAILED.to_owned())?
-            .map_err(|_| DIAL_FAILED.to_owned())?;
-        let server: ServerProof = recv_json(&mut wire, AUTH_TIMEOUT)
-            .await
-            .map_err(|_| DIAL_FAILED.to_owned())?;
-        if !verify_proof(&secret, &format!("server:{transcript_str}"), &server.proof) {
-            return Err(DIAL_FAILED.to_owned());
-        }
-        let credential = if code.is_some() {
-            hex_encode(&hkdf_32(&secret, &transcript_str, "paired credential"))
-        } else {
-            secret
-        };
+        .map_err(|_| DIAL_FAILED.to_owned())??;
         {
             let mut state = self
                 .state
