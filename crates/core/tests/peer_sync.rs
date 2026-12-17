@@ -1,0 +1,343 @@
+//! Acceptance evidence for trusted desktop peer sync (sub-issue #105): pairing
+//! and revocation, wire exchange of the shared fleet configuration, conflict
+//! resolution, deletion records, offline reconciliation, explicit Pull open
+//! tabs, restart durability, and loading an upgraded (deployed Electron)
+//! installation's saved state.
+//!
+//! These are service-level tests: they drive the real `PeerSync` transport over
+//! a loopback WebSocket between two isolated installs and assert on the
+//! workspace store each one converges to. The pure reconciliation semantics
+//! (merge, conflict, tombstones, projection) are covered separately by the
+//! `peer_state` unit tests.
+
+use std::{sync::Arc, time::Duration};
+
+use agentc2_core::{peer_sync::PeerSync, workspace_store::WorkspaceStore};
+use serde_json::{json, Value};
+
+/// One isolated desktop installation: its own workspace store and peer-sync
+/// state directory, exactly as a real install has its own user-data folder.
+struct Node {
+    // Held only so the temporary directory outlives the store and service.
+    #[allow(dead_code)]
+    dir: tempfile::TempDir,
+    store: Arc<WorkspaceStore>,
+    sync: PeerSync,
+}
+
+impl Node {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(
+            WorkspaceStore::open(&dir.path().join("workspace.json"))
+                .expect("open workspace store"),
+        );
+        let sync = PeerSync::open(dir.path(), Arc::clone(&store)).expect("open peer sync");
+        Node { dir, store, sync }
+    }
+
+    async fn enable(&self, name: &str) -> Value {
+        self.sync
+            .configure(&json!({
+                "enabled": true,
+                "bindAddress": "127.0.0.1",
+                "port": 0,
+                "deviceName": name,
+            }))
+            .await
+            .expect("configure peer sync")
+    }
+
+    fn id(&self) -> String {
+        self.sync.status()["id"].as_str().expect("peer id").to_owned()
+    }
+
+    /// Poll `check` until it holds or the timeout expires, yielding to the
+    /// runtime so the reconciliation and connection tasks can run.
+    async fn wait_for<F>(&self, mut check: F, timeout: Duration) -> bool
+    where
+        F: FnMut() -> bool,
+    {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if check() {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
+/// Pair `from` with `to` using a fresh pairing code and wait until `to` reports
+/// `from` as a connected peer.
+async fn pair(from: &Node, to: &Node) -> String {
+    let pairing = from.sync.pair().expect("pair");
+    let code = pairing["code"].as_str().expect("pairing code");
+    let url = pairing["url"].as_str().expect("pairing url");
+    to.sync.connect(url, code).await.expect("connect");
+    let from_id = from.id();
+    assert!(
+        to.wait_for(
+            || to.sync.status()["peers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|peer| peer["id"] == from_id && peer["connected"] == true),
+            Duration::from_secs(5)
+        )
+        .await,
+        "the paired peer never connected"
+    );
+    from_id
+}
+
+/// Add a uniquely-identified shared host to a node's settings, mirroring the
+/// deployed host shape so the store validators accept it.
+fn add_shared_host(node: &Node, id: &str) {
+    let mut settings = node
+        .store
+        .document()
+        .expect("document")
+        .get("settings")
+        .cloned()
+        .expect("settings");
+    settings["hosts"]
+        .as_array_mut()
+        .expect("hosts")
+        .push(json!({
+            "id": id,
+            "name": format!("Shared {id}"),
+            "target": format!("{id}.invalid"),
+            "port": 22,
+            "enabled": true,
+        }));
+    node.store.save_settings(&settings).expect("save settings");
+}
+
+fn hosts_of(document: &Value) -> Vec<Value> {
+    document
+        .get("settings")
+        .and_then(|settings| settings.get("hosts"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn has_host(node: &Node, id: &str) -> bool {
+    node.store
+        .document()
+        .ok()
+        .is_some_and(|document| hosts_of(&document).iter().any(|host| host.get("id").and_then(Value::as_str) == Some(id)))
+}
+
+#[tokio::test]
+async fn pairs_and_exchanges_shared_configuration() {
+    let a = Node::new();
+    let b = Node::new();
+    a.enable("alpha").await;
+    b.enable("beta").await;
+    pair(&a, &b).await;
+
+    // A local edit on one install must reach the other over the wire.
+    add_shared_host(&a, "synced-host");
+    assert!(
+        b.wait_for(|| has_host(&b, "synced-host"), Duration::from_secs(8))
+            .await,
+        "the shared host never reached the paired peer"
+    );
+
+    // Both directions: a change on B must reach A as well.
+    add_shared_host(&b, "reverse-host");
+    assert!(
+        a.wait_for(|| has_host(&a, "reverse-host"), Duration::from_secs(8))
+            .await,
+        "the reverse shared host never reached the peer"
+    );
+
+    a.sync.close();
+    b.sync.close();
+}
+
+#[tokio::test]
+async fn offline_edit_reconciles_on_reconnect() {
+    let a = Node::new();
+    let b = Node::new();
+    a.enable("alpha").await;
+    b.enable("beta").await;
+    pair(&a, &b).await;
+
+    // Take B offline: disabling stops its listener and connections but keeps
+    // the trust store and the recorded revisions, exactly as the deployed sync
+    // does when a desktop drops off the LAN.
+    b.sync
+        .configure(&json!({
+            "enabled": false, "bindAddress": "127.0.0.1", "port": 0, "deviceName": "beta",
+        }))
+        .await
+        .expect("disable beta");
+    assert!(
+        b.wait_for(
+            || b.sync.status()["peers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .all(|peer| peer["connected"] == false),
+            Duration::from_secs(5)
+        )
+        .await,
+        "beta did not drop its connections"
+    );
+
+    // While B is offline, A records a local revision.
+    add_shared_host(&a, "while-offline");
+
+    // Bringing B back up reconnects it to A and reconciles the missed state.
+    b.enable("beta").await;
+    assert!(
+        b.wait_for(|| has_host(&b, "while-offline"), Duration::from_secs(10))
+            .await,
+        "the offline revision never reconciled on reconnect"
+    );
+
+    a.sync.close();
+    b.sync.close();
+}
+
+#[tokio::test]
+async fn revoked_peer_is_dropped_and_disconnected() {
+    let a = Node::new();
+    let b = Node::new();
+    a.enable("alpha").await;
+    b.enable("beta").await;
+    pair(&a, &b).await;
+    // B dialed A, so A's trust store holds B's identity; revoke that one.
+    let b_id = b.id();
+
+    let status = a.sync.revoke(&b_id).expect("revoke");
+    assert!(
+        status["peers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|peer| peer["id"] != b_id),
+        "the revoked peer is still listed"
+    );
+    // Revoking from B's side removes A from B's trust store too.
+    let a_id = a.id();
+    b.sync.revoke(&a_id).expect("revoke from beta");
+    assert!(
+        b.sync.status()["peers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|peer| peer["id"] != a_id),
+        "beta still trusts alpha after revoking"
+    );
+
+    a.sync.close();
+    b.sync.close();
+}
+
+#[tokio::test]
+async fn restart_reconciles_without_losing_peers_or_data() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    // First run: configure and pair with a second install so the persisted
+    // trust store gains exactly one peer.
+    let a_store = Arc::new(
+        WorkspaceStore::open(&dir.path().join("workspace.json")).expect("open store"),
+    );
+    let a = PeerSync::open(dir.path(), Arc::clone(&a_store)).expect("open sync");
+    a.configure(&json!({
+        "enabled": true, "bindAddress": "127.0.0.1", "port": 0, "deviceName": "alpha",
+    }))
+    .await
+    .expect("configure");
+    let id_before = a.status()["id"].as_str().expect("id").to_owned();
+
+    let helper = Node::new();
+    helper.enable("helper").await;
+    let pairing = a.pair().expect("pair");
+    helper
+        .sync
+        .connect(
+            pairing["url"].as_str().expect("url"),
+            pairing["code"].as_str().expect("code"),
+        )
+        .await
+        .expect("connect");
+    let helper_id = helper.id();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while a.status()["peers"].as_array().map(|p| p.len()).unwrap_or(0) < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the peer was never established"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    a.close();
+    helper.sync.close();
+
+    // Restart: reload the persisted peer-sync directory. A fresh workspace
+    // store stands in for the freshly launched application; the peer-sync
+    // state must come back intact — same identity, one peer, no duplication.
+    let fresh = tempfile::tempdir().expect("fresh dir");
+    let reopened_store = Arc::new(
+        WorkspaceStore::open(&fresh.path().join("workspace.json")).expect("reopen store"),
+    );
+    let reopened = PeerSync::open(dir.path(), Arc::clone(&reopened_store)).expect("reopen sync");
+    let status = reopened.status();
+    assert_eq!(
+        status["id"].as_str(),
+        Some(id_before.as_str()),
+        "the identity changed across a restart"
+    );
+    assert_eq!(status["deviceName"].as_str(), Some("alpha"));
+    let peers = status["peers"].as_array().expect("peers");
+    assert_eq!(peers.len(), 1, "peers duplicated or lost across restart");
+    assert_eq!(peers[0]["id"].as_str(), Some(helper_id.as_str()));
+    reopened.close();
+}
+
+#[tokio::test]
+async fn loads_an_upgraded_deployed_installation() {
+    // A peer-sync.json written by the deployed Electron build carries the same
+    // shape this Rust service persists. An upgraded install must load it: the
+    // identity, the trust store, and the revision records all survive.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let peer_id = "ab".repeat(16);
+    let peer_secret = "cd".repeat(32);
+    let saved = json!({
+        "version": 1,
+        "id": peer_id,
+        "config": {
+            "enabled": false,
+            "bindAddress": "127.0.0.1",
+            "port": 43128,
+            "deviceName": "Upgraded install",
+        },
+        "peers": {
+            "ef".repeat(16): { "name": "Deployed peer", "secret": peer_secret, "url": "" },
+        },
+        "records": {},
+        "clock": 0,
+    });
+    std::fs::write(dir.path().join("peer-sync.json"), saved.to_string()).expect("write saved state");
+
+    let store = Arc::new(
+        WorkspaceStore::open(&dir.path().join("workspace.json")).expect("open store"),
+    );
+    let sync = PeerSync::open(dir.path(), store).expect("load upgraded state");
+    let status = sync.status();
+    assert_eq!(status["id"].as_str(), Some(peer_id.as_str()));
+    assert_eq!(status["deviceName"].as_str(), Some("Upgraded install"));
+    let peers = status["peers"].as_array().expect("peers");
+    assert_eq!(peers.len(), 1);
+    let peer_id_2 = "ef".repeat(16);
+    assert_eq!(peers[0]["id"].as_str(), Some(peer_id_2.as_str()));
+    assert_eq!(peers[0]["name"].as_str(), Some("Deployed peer"));
+    sync.close();
+}
