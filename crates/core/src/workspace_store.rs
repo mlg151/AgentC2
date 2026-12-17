@@ -488,6 +488,56 @@ impl WorkspaceStore {
         Ok(state.document.clone())
     }
 
+    /// Update one deployed loop-breaker record without replacing sibling units.
+    pub fn save_loop_unit(&self, key: &str, previous: &Value, next: Value) -> io::Result<()> {
+        if !valid_session_pin(key) || !next.is_object() {
+            return Err(invalid_input("Invalid loop-breaker unit"));
+        }
+        self.commit(|document| {
+            let mut units = document["loopState"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            if units.get(key).unwrap_or(&Value::Null) != previous {
+                return Err(invalid_input("Fault changed; refresh before acting"));
+            }
+            if !units.contains_key(key) && units.len() >= 500 {
+                return Err(invalid_input("Loop-breaker record limit reached"));
+            }
+            units.insert(key.to_owned(), next);
+            document["loopState"] = Value::Object(units);
+            Ok(())
+        })
+    }
+
+    /// Insert or compare-and-swap a single deployed exercise record.
+    pub fn save_exercise(&self, id: &str, previous: Option<&Value>, next: Value) -> io::Result<()> {
+        if !crate::worktree::valid_operation_id(id)
+            || next["id"].as_str() != Some(id)
+            || next["version"] != 1
+        {
+            return Err(invalid_input("Invalid exercise record"));
+        }
+        self.commit(|document| {
+            let mut records = document["exercises"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if records
+                .iter()
+                .find(|record| record["id"].as_str() == Some(id))
+                != previous
+            {
+                return Err(invalid_input("Exercise changed; refresh before acting"));
+            }
+            records.retain(|record| record["id"].as_str() != Some(id));
+            records.insert(0, next);
+            records.truncate(50);
+            document["exercises"] = Value::Array(records);
+            Ok(())
+        })
+    }
+
     /// Commit a reviewed settings transition only while its starting state is current.
     pub fn save_reviewed_settings(&self, previous: &Value, settings: &Value) -> io::Result<()> {
         validate_settings(settings)?;

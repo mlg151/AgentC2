@@ -17,6 +17,8 @@
     "allow-flash-tool",
     "allow-terminal-paste-image",
     "allow-terminal-dev-url",
+    "allow-sitrep-tool",
+    "allow-loop-tool",
     "allow-terminal-inventory",
     "allow-terminal-attach",
     "allow-terminal-detach",

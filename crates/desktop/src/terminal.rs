@@ -268,6 +268,41 @@ fn workspace_preset_raw(
         .cloned()
 }
 
+/// Isolated tools use the local host service; do not borrow an SSH preset.
+pub(super) fn validate_local_preset(
+    workspace: &Option<crate::WorkspaceHandle>,
+    preset_id: Option<&str>,
+    provider: &str,
+) -> Result<(), String> {
+    if let Some(preset_id) = preset_id {
+        let preset = workspace_preset_raw(workspace, preset_id, provider)
+            .ok_or("Launch preset is unavailable")?;
+        if let Some(host_id) = preset["hostId"].as_str().filter(|id| !id.is_empty()) {
+            let settings = match workspace {
+                Some(crate::WorkspaceHandle::Snapshot(snapshot)) => snapshot.settings.clone(),
+                Some(crate::WorkspaceHandle::Store(store)) => {
+                    store
+                        .snapshot()
+                        .map_err(|error| error.to_string())?
+                        .settings
+                }
+                None => return Err("Launch preset is unavailable".into()),
+            };
+            if !settings["hosts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|host| {
+                    host["id"] == host_id && host["kind"] == "local" && host["enabled"] == true
+                })
+            {
+                return Err("Launch preset belongs to a different host".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Create and attach a managed session: the plain login shell by default, or
 /// a configured provider preset with the deployed launch rules (ROE profile,
 /// resume path, starting instructions). The preview names it and owns the

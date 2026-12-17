@@ -69,6 +69,105 @@ window.agentc2Chat = {
   ...chatEntryPoints,
 };
 
+function setLocalPresets(select, provider, workspace) {
+  const localIds = new Set(workspace?.settings?.hosts.filter(host => host.enabled && host.kind === 'local').map(host => host.id));
+  const presets = workspace?.settings?.presets.filter(preset => preset.provider === provider && (!preset.hostId || localIds.has(preset.hostId))) || [];
+  select.replaceChildren(new Option('Default provider command', ''), ...presets.map(preset => new Option(preset.name, preset.id)));
+}
+
+function mountSitRep(workspace) {
+  const panel = document.createElement('details');
+  panel.innerHTML = `<summary>SitRep handoff</summary><form>
+    <p>Share a reviewed patch from the attached owned worktree with a new local recipient.</p>
+    <label>Objective <input name="objective" maxlength="2000" required></label>
+    <label>Summary of changes <textarea name="summary" rows="3" maxlength="4000" required></textarea></label>
+    <label>Next steps <input name="nextSteps" maxlength="2000"></label>
+    <label>Primary target checkout <input name="repository" placeholder="Same repository when blank" maxlength="4096"></label>
+    <label>Recipient <select name="provider"><option>codex</option><option>claude</option><option>antigravity</option><option>opencode</option></select></label>
+    <label>Recipient preset <select name="presetId"></select></label>
+    <label>Rules of Engagement <select name="roeProfile"><option value="">Use launch default</option><option value="gated">Gated</option><option value="provider-default">Provider default</option><option value="full">Full</option></select></label>
+    <label>Title <input name="title" maxlength="100"></label>
+    <label>Task slug <input name="slug" pattern="[a-z0-9][a-z0-9\\-]{0,39}" required></label>
+    <label>Optional test command (runs in source at preview) <input name="testCommand" maxlength="500"></label>
+    <button type="submit">Preview SitRep</button>
+    <button type="button" data-launch disabled>Launch reviewed handoff</button>
+    <button type="button" data-cancel>Cancel review</button>
+    <pre role="status" style="white-space:pre-wrap"></pre>
+  </form>`;
+  const form = panel.querySelector('form');
+  const submit = form.querySelector('[type=submit]');
+  const status = form.querySelector('pre');
+  const launch = form.querySelector('[data-launch]');
+  const cancel = form.querySelector('[data-cancel]');
+  let operationId = crypto.randomUUID().replaceAll('-', '');
+  let reviewed;
+  let launched = false;
+  let busy = false;
+  const update = () => {
+    for (const field of form.querySelectorAll('[name]')) field.disabled = busy;
+    submit.disabled = busy || launched;
+    cancel.disabled = busy;
+    launch.disabled = busy || !reviewed;
+  };
+  const presets = () => setLocalPresets(form.elements.presetId, form.elements.provider.value, workspace);
+  presets();
+  form.elements.provider.onchange = presets;
+  form.oninput = () => { reviewed = undefined; update(); };
+  async function run(action, input) {
+    if (busy) return;
+    busy = true;
+    reviewed = undefined;
+    if (action === 'launch') launched = true;
+    update();
+    try {
+      const result = await invoke('sitrep_tool', { action, input });
+      if (action === 'preview') {
+        reviewed = result.ready === true ? result.reviewToken : undefined;
+        const test = result.test;
+        status.textContent = [reviewed ? 'Ready for your review.' : 'Transfer blocked.', `Source: ${result.source.name} · ${result.source.branch}\nBase: ${result.source.baseCommit}\nTarget: ${result.target.repository}`, result.target.reason, ...(result.warnings || []), `Patch: ${result.patchBytes} bytes${result.patchPreviewTruncated ? ' (preview truncated)' : ''}`, test ? `Test: ${test.command}\n${test.timedOut ? 'Timed out' : `Exit: ${test.exitCode}`}\n${test.output}` : 'No test was run.', result.patchPreview].filter(Boolean).join('\n\n');
+      } else if (action === 'launch') {
+        status.textContent = `Recipient created: ${result.name}${result.attached ? '' : ' (attach from the session list)'}`;
+        operationId = crypto.randomUUID().replaceAll('-', '');
+        launched = false;
+      } else {
+        status.textContent = launched ? 'Review closed. Inspect owned worktrees for any recipient before starting another handoff.' : 'SitRep cancelled. No recipient was launched.';
+      }
+    } catch (error) { status.textContent = action === 'launch' ? `${error}\nDo not resend an uncertain launch. Inspect owned worktrees; reload this panel only after resolving the outcome.` : String(error); }
+    finally { busy = false; update(); }
+  }
+  form.onsubmit = event => {
+    event.preventDefault();
+    if (launched) return;
+    const draft = Object.fromEntries(new FormData(form));
+    void run('preview', { ...draft, presetId: draft.presetId || null, roeProfile: draft.roeProfile || null, operationId });
+  };
+  launch.onclick = () => { if (reviewed) void run('launch', reviewed); };
+  cancel.onclick = () => run('cancel', null);
+  document.querySelector('main')?.append(panel);
+}
+
+function mountLoopBreaker(workspace) {
+  if (!workspace?.writable) return;
+  const panel = document.createElement('details');
+  panel.innerHTML = `<summary>Loop Breaker</summary><p>Review verified failures in the attached, enabled Claude terminal.</p>
+    <button type="button" data-action="review">Review current fault</button>
+    <button type="button" data-action="interrupt" disabled>Interrupt this faulted session</button>
+    <button type="button" data-action="reset" disabled>Reset this fault</button>
+    <p role="status"></p>`;
+  const status = panel.querySelector('[role=status]');
+  const buttons = [...panel.querySelectorAll('button')];
+  let fault;
+  for (const button of buttons) button.onclick = async () => {
+    buttons.forEach(button => { button.disabled = true; });
+    try {
+      fault = await invoke('loop_tool', { action: button.dataset.action, faultId: fault?.id || null });
+      status.textContent = fault ? [fault.label, fault.detail, fault.status, fault.result].filter(Boolean).join(' · ') : 'No current confirmed fault.';
+    } catch (error) { fault = null; status.textContent = String(error); }
+    buttons.forEach(button => { button.disabled = button.dataset.action === 'interrupt' ? fault?.status !== 'review' : button.dataset.action === 'reset' && !fault; });
+  };
+  document.querySelector('main')?.append(panel);
+}
+
 function mountFlashTraffic() {
   const panel = document.createElement('details');
   panel.innerHTML = '<summary>Flash Traffic</summary><button type="button">Refresh permission requests</button><p role="status"></p><ul></ul>';
@@ -225,6 +324,8 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
       return;
     }
     mountFlashTraffic();
+    mountSitRep(workspace);
+    mountLoopBreaker(workspace);
     mountOpOrders(workspace);
     startup.remove();
     // The same shared-snapshot poll keeps the room synced with edits from
@@ -282,6 +383,8 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     liveChat,
     window.agentc2Worktree);
   mountFlashTraffic();
+  mountSitRep(workspace);
+  mountLoopBreaker(workspace);
   mountOpOrders(workspace);
   startup.remove();
   void establishChatWorker();

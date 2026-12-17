@@ -7,9 +7,11 @@ mod cleanup;
 #[cfg(target_os = "linux")]
 mod companion_health;
 mod dev_tunnel;
+mod loop_breaker;
 mod oporders;
 mod session_ops;
 mod session_tools;
+mod sitrep;
 mod terminal;
 mod workspace_source;
 mod worktree_ops;
@@ -119,6 +121,8 @@ fn with_terminal<R: tauri::Runtime>(
     let builder = builder.manage(LocalSampler::default());
     builder
         .manage(Arc::new(oporders::OpOrders::default()))
+        .manage(Arc::new(sitrep::SitRep::default()))
+        .manage(tokio::sync::Mutex::new(()))
         .manage(preview)
         .manage(workspace)
         .manage(chat)
@@ -151,6 +155,8 @@ fn with_terminal<R: tauri::Runtime>(
             session_tools::flash_tool,
             session_tools::terminal_paste_image,
             dev_tunnel::terminal_dev_url,
+            sitrep::sitrep_tool,
+            loop_breaker::loop_tool,
             chat_snapshot,
             chat_history,
             chat_rename_plan,
