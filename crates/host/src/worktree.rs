@@ -181,6 +181,9 @@ fn run_capped(
                     Err(_) => break,
                 }
             }
+            if stdout.len() > stdout_limit || stderr.len() > stderr_limit {
+                return Ok(Outcome::LimitExceeded);
+            }
             return Ok(Outcome::Done {
                 code: code.code().unwrap_or(-1),
                 stdout,
@@ -376,6 +379,57 @@ fn tmux_option(name: &str, option: &str) -> String {
     }
 }
 
+/// Resolve the exact name without tmux suffix/prefix matching. An unknown
+/// lookup is not evidence of absence for archive.
+fn tmux_identity(name: &str) -> Result<Option<String>, String> {
+    let unknown =
+        || "Tmux session ownership could not be verified; refresh before acting".to_owned();
+    let result = run_capped(
+        "tmux",
+        &[
+            OsStr::new("list-sessions"),
+            OsStr::new("-F"),
+            OsStr::new("#{session_id}\t#{session_name}"),
+        ],
+        None,
+        TMUX_TIMEOUT,
+        64 * 1024,
+        STDERR_LIMIT,
+    )
+    .map_err(|_| unknown())?;
+    let Outcome::Done {
+        code,
+        stdout,
+        stderr,
+    } = result
+    else {
+        return Err(unknown());
+    };
+    if code == 0 {
+        for line in std::str::from_utf8(&stdout).map_err(|_| unknown())?.lines() {
+            let (id, session_name) = line.split_once('\t').ok_or_else(unknown)?;
+            if !id.strip_prefix('$').is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            }) {
+                return Err(unknown());
+            }
+            if session_name == name {
+                return Ok(Some(id.to_owned()));
+            }
+        }
+        return Ok(None);
+    }
+    let stderr = String::from_utf8_lossy(&stderr);
+    if code == 1
+        && (stderr.starts_with("no server running on ")
+            || (stderr.starts_with("error connecting to ")
+                && stderr.trim_end().ends_with("(No such file or directory)")))
+    {
+        return Ok(None);
+    }
+    Err(unknown())
+}
+
 fn tmux_available() -> bool {
     let (code, _, _) = run_tolerant("tmux", &["-V"], TMUX_TIMEOUT);
     code != 127
@@ -518,19 +572,37 @@ impl Service {
     /// changed.
     pub fn load_record(&self, operation_id: &str) -> Result<Option<Value>, String> {
         let path = wt::record_path(&self.root, operation_id)?;
-        // `Path.exists()` follows symlinks, so a broken symlink reads as
-        // missing exactly as in the deployed helper.
-        if fs::metadata(&path).is_err() {
-            return Ok(None);
-        }
-        let metadata = fs::symlink_metadata(&path)
+        let file = match open(
+            &path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(file) => fs::File::from(file),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(rustix::io::Errno::LOOP) => {
+                return Err("Worktree ownership record is unsafe".to_owned());
+            }
+            Err(error) => {
+                return Err(format!(
+                    "Worktree ownership record could not be read: {error}"
+                ));
+            }
+        };
+        let metadata = file
+            .metadata()
             .map_err(|error| format!("Worktree ownership record could not be read: {error}"))?;
-        if metadata.file_type().is_symlink() || metadata.uid() != getuid().as_raw() {
+        if !metadata.is_file() || metadata.nlink() != 1 || metadata.uid() != getuid().as_raw() {
             return Err("Worktree ownership record is unsafe".to_owned());
         }
-        let text = fs::read_to_string(&path)
+        const RECORD_LIMIT: usize = 1024 * 1024;
+        let mut bytes = Vec::new();
+        file.take(RECORD_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)
             .map_err(|error| format!("Worktree ownership record could not be read: {error}"))?;
-        let record: Value = serde_json::from_str(&text)
+        if bytes.len() > RECORD_LIMIT {
+            return Err("Worktree ownership record exceeds the size limit".to_owned());
+        }
+        let record: Value = serde_json::from_slice(&bytes)
             .map_err(|error| format!("Worktree ownership record is invalid: {error}"))?;
         if !wt::record_matches_file(&record, operation_id) {
             return Err("Worktree ownership record changed".to_owned());
@@ -1309,7 +1381,13 @@ impl Service {
             return Err("Reviewed worktree HEAD changed before archive".to_owned());
         }
         let exists = status.get("exists").and_then(Value::as_bool) == Some(true);
-        let active = status.get("active").and_then(Value::as_bool) == Some(true);
+        let name = record
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| *name == format!("hq-{}", &wt::token(operation_id)[..12]))
+            .ok_or("Worktree ownership name changed")?;
+        // An unavailable tmux server is not evidence that this session is gone.
+        let active = tmux_identity(name)?.is_some();
         if !exists && !active {
             record["state"] = json!("archived");
             self.save_record(&record)?;
@@ -1368,9 +1446,11 @@ impl Service {
             .unwrap_or_default()
             .to_owned();
         if status.get("owned").and_then(Value::as_bool) != Some(true)
-            || status.get("active").and_then(Value::as_bool) != Some(true)
-            || tmux_option(&record_name, "@hq_worktree") != operation_id
-            || tmux_option(&record_name, "@hq_cwd") != path_text
+            // Read explicit session options by id. Format expansion would
+            // let inherited global options masquerade as ownership markers.
+            || !tmux_identity(&record_name)?.is_some_and(|id| {
+                tmux_option(&id, "@hq_worktree") == operation_id && tmux_option(&id, "@hq_cwd") == path_text
+            })
         {
             return Err("Unit/worktree association is unavailable; refresh inventory".to_owned());
         }
@@ -1633,9 +1713,6 @@ impl Service {
             }
         }
         let patch = patch.ok_or("Hunk changed; refresh before acting".to_owned())?;
-        if self.diff_file(&record, file)?.revision != revision {
-            return Err("The diff changed; refresh before acting".to_owned());
-        }
         let (check, apply) = if action == "stage" {
             (["apply", "--cached", "--check"], ["apply", "--cached"])
         } else {
@@ -1648,6 +1725,10 @@ impl Service {
             Some(&patch),
             HUNK_APPLY_LIMIT,
         )?;
+        if self.diff_unit(payload)? != record || self.diff_file(&record, file)?.revision != revision
+        {
+            return Err("The diff changed; refresh before acting".to_owned());
+        }
         let apply: Vec<&OsStr> = apply.iter().map(OsStr::new).collect();
         diff_git(
             OsStr::new(path_text),

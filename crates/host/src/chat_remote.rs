@@ -182,8 +182,17 @@ pub fn run(
     invocation: &Invocation,
     timeout: Duration,
     failure: &str,
-    mut configure: impl FnMut(&mut Command),
+    configure: impl FnMut(&mut Command),
 ) -> io::Result<Value> {
+    parse_response(&run_output(invocation, timeout, failure, configure)?)
+}
+
+pub(crate) fn run_output(
+    invocation: &Invocation,
+    timeout: Duration,
+    failure: &str,
+    mut configure: impl FnMut(&mut Command),
+) -> io::Result<Vec<u8>> {
     let mut command = Command::new(&invocation.binary);
     command
         .args(&invocation.args)
@@ -280,7 +289,7 @@ pub fn run(
             errors
         }));
     }
-    parse_response(&stdout)
+    Ok(stdout)
 }
 
 /// Read a pipe to completion, storing at most `cap` bytes. A chunk that would

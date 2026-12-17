@@ -144,6 +144,148 @@ impl Fixture {
 }
 
 #[test]
+fn ssh_helper_checks_build_route_owner_and_revision_before_mutation() {
+    use agentc2_host::worktree_remote::{MODE, protocol};
+    use std::{io::Write, process::Stdio};
+
+    let mut fixture = Fixture::new();
+    let home = fixture.root.path().join("host-a");
+    let other_home = fixture.root.path().join("host-b");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir(&other_home).unwrap();
+    fixture.service = Service::open(home.join(".cache/agent-hq/worktrees"));
+    let record = fixture.service.prepare(&fixture.payload(0x707)).unwrap()["worktree"].clone();
+    let operation_id = record["operationId"].as_str().unwrap();
+    let name = record["name"].as_str().unwrap();
+    let path = Path::new(record["path"].as_str().unwrap());
+    let helper = |home: &Path, version: &str, action: &str, payload: &Value| -> Value {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_agentc2-host"))
+            .args([MODE, version, action])
+            .env("HOME", home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let send = child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes());
+        if version == protocol() {
+            send.unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let list = helper(&home, protocol(), "list", &Value::Null);
+    assert_eq!(list["result"][0]["operationId"], operation_id);
+    let archive = json!({"operationId": operation_id, "expectedHeadCommit": list["result"][0]["status"]["headCommit"]});
+    assert!(
+        helper(&home, "v0-unmatched", "archive", &archive)["error"]
+            .as_str()
+            .unwrap()
+            .contains("unavailable")
+    );
+    assert!(!home.join(".agentc2-history.lock").exists());
+    assert!(
+        helper(&other_home, protocol(), "archive", &archive)["error"]
+            .as_str()
+            .unwrap()
+            .contains("unavailable")
+    );
+    assert!(
+        helper(
+            &home,
+            protocol(),
+            "archive",
+            &json!({"operationId": operation_id})
+        )["error"]
+            .as_str()
+            .unwrap()
+            .contains("reviewed")
+    );
+    let mut stale = archive.clone();
+    stale["expectedHeadCommit"] = json!("a".repeat(40));
+    assert!(
+        helper(&home, protocol(), "archive", &stale)["error"]
+            .as_str()
+            .unwrap()
+            .contains("HEAD changed")
+    );
+    assert!(path.is_dir());
+
+    fixture.spawn_session(name, operation_id, path.to_str().unwrap());
+    let scope = json!({"operationId": operation_id, "name": name});
+    fixture.service.confirm(&scope).unwrap();
+    std::fs::write(path.join("README.md"), "reviewed change\n").unwrap();
+    let files = helper(&home, protocol(), "files", &scope);
+    let mut edit = scope.clone();
+    edit["fileId"] = files["result"][0]["id"].clone();
+    let detail = helper(&home, protocol(), "detail", &edit);
+    edit["revision"] = detail["result"]["revision"].clone();
+    edit["hunkId"] = detail["result"]["unstaged"][0]["id"].clone();
+    edit["operation"] = json!("stage");
+    let mut wrong_owner = edit.clone();
+    wrong_owner["name"] = json!(format!("{name}-foreign"));
+    assert!(
+        helper(&home, protocol(), "hunk", &wrong_owner)["error"]
+            .as_str()
+            .unwrap()
+            .contains("no owned worktree")
+    );
+    let set_cwd = |cwd: &Path| {
+        assert!(
+            Command::new("tmux")
+                .args(["set-option", "-t", name, "@hq_cwd", cwd.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    set_cwd(&fixture.repo);
+    assert!(
+        helper(&home, protocol(), "hunk", &edit)["error"]
+            .as_str()
+            .unwrap()
+            .contains("association is unavailable")
+    );
+    set_cwd(path);
+    let mut stale_edit = edit.clone();
+    stale_edit["revision"] = json!("0".repeat(64));
+    assert!(
+        helper(&home, protocol(), "hunk", &stale_edit)["error"]
+            .as_str()
+            .unwrap()
+            .contains("diff changed")
+    );
+    assert_eq!(git(path, &["diff", "--cached", "--name-only"]), "");
+    assert_eq!(
+        helper(&home, protocol(), "hunk", &edit)["result"]["changed"],
+        true
+    );
+    // Discard the acknowledgement: the same reviewed edit cannot be applied again.
+    assert!(
+        helper(&home, protocol(), "hunk", &edit)
+            .get("error")
+            .is_some()
+    );
+    assert_eq!(git(path, &["diff", "--cached", "--name-only"]), "README.md");
+    git(path, &["reset", "--hard", "HEAD"]);
+    assert!(
+        helper(&home, protocol(), "archive", &archive)
+            .get("error")
+            .is_some()
+    );
+    fixture.tmux.clear();
+    assert_eq!(
+        helper(&home, protocol(), "archive", &archive)["result"]["state"],
+        "archived"
+    );
+    assert!(!path.exists());
+}
+
+#[test]
 fn prepare_creates_record_and_owned_worktree() {
     let fixture = Fixture::new();
     let result = fixture.service.prepare(&fixture.payload(1)).unwrap();

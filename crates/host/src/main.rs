@@ -121,6 +121,15 @@ fn worktree_mode(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
     #[cfg(target_os = "linux")]
+    if let [mode, version, action] = args.as_slice()
+        && mode == agentc2_host::worktree_remote::MODE
+    {
+        let response =
+            agentc2_host::worktree_remote::serve(text(version)?, text(action)?, io::stdin().lock());
+        serde_json::to_writer(io::stdout().lock(), &response)?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
     if args.first().and_then(|arg| arg.to_str()) == Some("worktree") {
         return worktree_mode(&args[1..]);
     }
