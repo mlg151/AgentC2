@@ -589,6 +589,8 @@ fn check_phone_observer(
                 health: None,
                 input: Some(input),
                 workspace_host_id: None,
+                worktree_operation: None,
+                worktree: None,
                 controller: std::sync::Mutex::new(None),
             };
             let bootstrap = Bootstrap {

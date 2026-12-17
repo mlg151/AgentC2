@@ -1,0 +1,563 @@
+//! Disposable-repository checks for the host worktree lifecycle, mirroring
+//! `tests/worktrees.py` and the lifecycle half of
+//! `tests/worktree-boundaries.py`. The deployed suite mocks the agent
+//! `create` step; the Rust port splits the launch out (prepare/confirm), so
+//! "create failed" maps onto "prepare succeeded, confirm never ran".
+#![cfg(target_os = "linux")]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use agentc2_core::worktree as wt;
+use agentc2_host::worktree::Service;
+use serde_json::{Value, json};
+
+struct TmuxGuard {
+    name: String,
+}
+
+impl Drop for TmuxGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("tmux")
+            .args(["kill-session", "-t", &self.name])
+            .status();
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("git spawn");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn git_bytes(dir: &Path, args: &[&str]) -> Vec<u8> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("git spawn");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+/// A disposable repository plus the owned-worktree root the service manages.
+struct Fixture {
+    root: tempfile::TempDir,
+    repo: PathBuf,
+    service: Service,
+    tmux: Vec<TmuxGuard>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().expect("tempdir");
+        let repo = root.path().join("repository");
+        std::fs::create_dir(&repo).expect("repository dir");
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.name", "AgentC2 fixture"]);
+        git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+        std::fs::write(repo.join("README.md"), "fixture\n").expect("README");
+        git(&repo, &["add", "README.md"]);
+        git(&repo, &["commit", "-qm", "Base"]);
+        let service = Service::open(root.path().join("owned"));
+        Self {
+            root,
+            repo,
+            service,
+            tmux: Vec::new(),
+        }
+    }
+
+    fn payload(&self, number: u32) -> Value {
+        json!({
+            "operationId": format!("{number:032x}"),
+            "repository": self.repo.to_string_lossy(),
+            "baseRef": "HEAD",
+            "slug": "task",
+            "provider": "codex",
+            "title": "task",
+            "preset": null,
+            "instructions": "",
+        })
+    }
+
+    /// A real tmux session carrying the deployed identity options, so the
+    /// service's reconciliation sees exactly what a launched agent shows.
+    fn spawn_session(&mut self, name: &str, operation_id: &str, path: &str) {
+        let exists = Command::new("tmux")
+            .args(["has-session", "-t", name])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        assert!(
+            !exists,
+            "test session name collides with a live session: {name}"
+        );
+        let status = Command::new("tmux")
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                name,
+                "-x",
+                "80",
+                "-y",
+                "24",
+                "sleep",
+                "300",
+            ])
+            .status()
+            .expect("tmux spawn");
+        assert!(status.success(), "tmux new-session failed");
+        for (option, value) in [("@hq_worktree", operation_id), ("@hq_cwd", path)] {
+            let status = Command::new("tmux")
+                .args(["set-option", "-t", name, option, value])
+                .status()
+                .expect("tmux set-option");
+            assert!(status.success());
+        }
+        self.tmux.push(TmuxGuard {
+            name: name.to_owned(),
+        });
+    }
+
+    fn record(&self, number: u32) -> Value {
+        self.service
+            .load_record(&format!("{number:032x}"))
+            .expect("record load")
+            .expect("record present")
+    }
+}
+
+#[test]
+fn prepare_creates_record_and_owned_worktree() {
+    let fixture = Fixture::new();
+    let result = fixture.service.prepare(&fixture.payload(1)).unwrap();
+    assert_eq!(result["launched"], json!(false));
+    let record = &result["worktree"];
+    assert_eq!(record["state"], json!("ready"));
+    let path = Path::new(record["path"].as_str().unwrap());
+    assert!(path.is_dir());
+    let token = wt::token(&format!("{:032x}", 1u32));
+    assert_eq!(
+        record["branch"],
+        json!(format!("agentc2/task-{}", &token[..16]))
+    );
+    assert_eq!(record["name"], json!(format!("hq-{}", &token[..12])));
+    // The record file exists on disk inside the 0700 records directory.
+    let records = fixture.service.root().join("records");
+    assert!(records.join(format!("{:032x}.json", 1u32)).exists());
+    let listed = fixture.service.list().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["status"]["owned"], json!(true));
+    assert_eq!(git(&fixture.repo, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn parallel_isolation_and_idempotent_retry() {
+    let fixture = Fixture::new();
+    let first = fixture.service.prepare(&fixture.payload(1)).unwrap();
+    // A worktree path is not the primary checkout: no nested launches.
+    let mut secondary = fixture.payload(7);
+    secondary["repository"] = json!(first["worktree"]["path"]);
+    let error = fixture.service.prepare(&secondary).unwrap_err();
+    assert!(error.contains("primary repository"), "{error}");
+    let second = fixture.service.prepare(&fixture.payload(2)).unwrap();
+    assert_ne!(first["worktree"]["path"], second["worktree"]["path"]);
+    assert_ne!(first["worktree"]["branch"], second["worktree"]["branch"]);
+    assert_eq!(git(&fixture.repo, &["status", "--porcelain"]), "");
+    // A retry after a lost response reconciles without re-provisioning.
+    let retry = fixture.service.prepare(&fixture.payload(1)).unwrap();
+    assert_eq!(retry["launched"], json!(false));
+    assert_eq!(retry["worktree"]["state"], json!("ready"));
+    let listed = fixture.service.list().unwrap();
+    assert!(
+        listed
+            .iter()
+            .all(|item| item["status"]["owned"] == json!(true))
+    );
+}
+
+#[test]
+fn invalid_ref_fails_cleanly_and_launch_recovers() {
+    let mut fixture = Fixture::new();
+    let mut bad = fixture.payload(3);
+    bad["baseRef"] = json!("missing-ref");
+    assert!(fixture.service.prepare(&bad).is_err());
+    assert!(fixture.service.list().unwrap().is_empty());
+    // Provisioning survives a failed caller create step: the record stays
+    // `ready` and a retry reconciles instead of replaying the mutation.
+    let prepared = fixture.service.prepare(&fixture.payload(3)).unwrap();
+    assert_eq!(prepared["worktree"]["state"], json!("ready"));
+    // Confirm without the tmux identity refuses to mark launched.
+    let confirm = json!({"operationId": format!("{:032x}", 3u32), "name": prepared["name"]});
+    let error = fixture.service.confirm(&confirm).unwrap_err();
+    assert!(error.contains("different session"), "{error}");
+    // A real session carrying the identity lets confirm finish.
+    let name = prepared["name"].as_str().unwrap().to_owned();
+    let path = prepared["worktree"]["path"].as_str().unwrap().to_owned();
+    fixture.spawn_session(&name, &format!("{:032x}", 3u32), &path);
+    let record = fixture.service.confirm(&confirm).unwrap();
+    assert_eq!(record["state"], json!("launched"));
+    // The retry now reconciles as already launched: no second agent.
+    let retry = fixture.service.prepare(&fixture.payload(3)).unwrap();
+    assert_eq!(retry["launched"], json!(true));
+    // A different slug under the same operation ID belongs to another task.
+    let mut other = fixture.payload(3);
+    other["slug"] = json!("other");
+    let error = fixture.service.prepare(&other).unwrap_err();
+    assert!(error.contains("belongs"), "{error}");
+}
+
+#[test]
+fn recovery_revision_is_bound_to_the_reviewed_snapshot() {
+    let mut fixture = Fixture::new();
+    let payload = fixture.payload(15);
+    fixture.service.prepare(&payload).unwrap();
+    let revision = |fixture: &Fixture| {
+        let listed = fixture.service.list().unwrap().remove(0);
+        wt::revision_digest(&listed)
+    };
+    let reviewed_revision = revision(&fixture);
+    let worktree = PathBuf::from(
+        fixture
+            .record(15)
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap(),
+    );
+    // "absent" admission refuses an existing record.
+    let mut absent = payload.clone();
+    absent["expectedWorktreeRevision"] = json!("absent");
+    let error = fixture.service.prepare(&absent).unwrap_err();
+    assert!(error.contains("appeared after admission"), "{error}");
+    // An unreviewed dirty file invalidates the recovery.
+    std::fs::write(worktree.join("changed.txt"), "Unreviewed\n").unwrap();
+    let mut reviewed = payload.clone();
+    reviewed["expectedWorktreeRevision"] = json!(reviewed_revision);
+    let error = fixture.service.prepare(&reviewed).unwrap_err();
+    assert!(error.contains("revision changed"), "{error}");
+    // Even a fresh digest of the dirty snapshot cannot authorize recovery.
+    let dirty_revision = revision(&fixture);
+    let mut reviewed_dirty = payload.clone();
+    reviewed_dirty["expectedWorktreeRevision"] = json!(dirty_revision);
+    let error = fixture.service.prepare(&reviewed_dirty).unwrap_err();
+    assert!(error.contains("revision changed"), "{error}");
+    std::fs::remove_file(worktree.join("changed.txt")).unwrap();
+    // An active session invalidates the revision.
+    let name = fixture.record(15)["name"].as_str().unwrap().to_owned();
+    fixture.spawn_session(
+        &name,
+        &format!("{:032x}", 15u32),
+        worktree.to_string_lossy().as_ref(),
+    );
+    let active_revision = revision(&fixture);
+    let mut reviewed_active = payload.clone();
+    reviewed_active["expectedWorktreeRevision"] = json!(active_revision);
+    let error = fixture.service.prepare(&reviewed_active).unwrap_err();
+    assert!(error.contains("revision changed"), "{error}");
+    Command::new("tmux")
+        .args(["kill-session", "-t", &name])
+        .status()
+        .unwrap();
+    // A changed record invalidates the reviewed revision.
+    let mut changed = fixture.record(15);
+    changed["title"] = json!("Changed ownership record");
+    fixture.service.save_record(&changed).unwrap();
+    let error = fixture.service.prepare(&reviewed).unwrap_err();
+    assert!(error.contains("revision changed"), "{error}");
+    fixture.service.save_record(&fixture.record(15)).unwrap();
+    // Restore the reviewed record and confirm the revision binds again.
+    let mut restored = fixture.record(15);
+    restored["title"] = json!("task");
+    fixture.service.save_record(&restored).unwrap();
+    let result = fixture.service.prepare(&reviewed).unwrap();
+    assert_eq!(result["launched"], json!(false));
+}
+
+#[test]
+fn concurrent_prepare_is_serialized_by_the_lock() {
+    let fixture = Fixture::new();
+    let service = &fixture.service;
+    let payloads = [fixture.payload(21), fixture.payload(21)];
+    let results = std::thread::scope(|scope| {
+        let handles: Vec<_> = payloads
+            .iter()
+            .map(|payload| scope.spawn(move || service.prepare(payload)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("thread"))
+            .collect::<Vec<_>>()
+    });
+    // The flock makes provisioning atomic: both racers reconcile the same
+    // worktree instead of racing `git worktree add`.
+    assert!(results[0].is_ok(), "{:?}", results[0].as_ref().err());
+    assert!(results[1].is_ok(), "{:?}", results[1].as_ref().err());
+    assert_eq!(
+        results[0].as_ref().unwrap()["worktree"]["path"],
+        results[1].as_ref().unwrap()["worktree"]["path"]
+    );
+    let listed = fixture.service.list().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(git(&fixture.repo, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn sitrep_patch_applies_once_and_recovers_without_reapplying() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.repo.join("README.md"), "fixture\nhandoff\n").unwrap();
+    let patch = git_bytes(
+        &fixture.repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--binary",
+            "--full-index",
+            "HEAD",
+        ],
+    );
+    use base64::Engine;
+    let payload_with_sitrep = |number: u32| {
+        let mut payload = fixture.payload(number);
+        payload["sitrep"] = json!({
+            "patchBase64": base64::engine::general_purpose::STANDARD.encode(&patch),
+            "digest": wt::sha256_hex(&patch),
+            "source": {"hostId": "qa", "operationId": "source"},
+        });
+        payload
+    };
+    // An invalid digest never creates a task.
+    let mut invalid = payload_with_sitrep(31);
+    invalid["sitrep"]["digest"] = json!("not-a-digest");
+    assert!(fixture.service.prepare(&invalid).is_err());
+    assert!(fixture.service.list().unwrap().is_empty());
+    // The patch applies exactly once; a retry sees the recorded digest.
+    let prepared = fixture.service.prepare(&payload_with_sitrep(11)).unwrap();
+    let record = &prepared["worktree"];
+    assert_eq!(record["state"], json!("ready"));
+    assert_eq!(record["sitrepApplied"], json!(wt::sha256_hex(&patch)));
+    let worktree = Path::new(record["path"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("README.md")).unwrap(),
+        "fixture\nhandoff\n"
+    );
+    let retry = fixture.service.prepare(&payload_with_sitrep(11)).unwrap();
+    assert_eq!(retry["launched"], json!(false));
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("README.md")).unwrap(),
+        "fixture\nhandoff\n"
+    );
+    // A ready transfer recovers after a restart: a changed worktree blocks
+    // recovery, the reviewed content passes it without reapplying.
+    let prepared_12 = fixture.service.prepare(&payload_with_sitrep(12)).unwrap();
+    let worktree_12 = Path::new(prepared_12["worktree"]["path"].as_str().unwrap());
+    let mut recovery = fixture.payload(12);
+    recovery["instructions"] = json!("Re-entered objective");
+    recovery["recoverSitrep"] = json!(true);
+    std::fs::write(worktree_12.join("README.md"), "unexpected change\n").unwrap();
+    let error = fixture.service.prepare(&recovery).unwrap_err();
+    assert!(error.contains("changed after transfer"), "{error}");
+    std::fs::write(worktree_12.join("README.md"), "fixture\nhandoff\n").unwrap();
+    let recovered = fixture.service.prepare(&recovery).unwrap();
+    assert_eq!(
+        recovered["worktree"]["sitrepSource"]["operationId"],
+        json!("source")
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree_12.join("README.md")).unwrap(),
+        "fixture\nhandoff\n"
+    );
+}
+
+#[test]
+fn branch_collision_is_left_untouched() {
+    let fixture = Fixture::new();
+    let token = wt::token(&format!("{:032x}", 8u32));
+    let branch = format!("agentc2/task-{}", &token[..16]);
+    git(&fixture.repo, &["branch", &branch]);
+    let before = git(&fixture.repo, &["rev-parse", &branch]);
+    let error = fixture.service.prepare(&fixture.payload(8)).unwrap_err();
+    assert!(error.contains("already exists"), "{error}");
+    assert_eq!(git(&fixture.repo, &["rev-parse", &branch]), before);
+    assert!(fixture.service.list().unwrap().is_empty());
+}
+
+#[test]
+fn recorded_provisioning_reuses_the_exact_commit() {
+    let fixture = Fixture::new();
+    let operation_id = format!("{:032x}", 5u32);
+    let token = wt::token(&operation_id);
+    let branch = format!("agentc2/task-{}", &token[..16]);
+    // The service canonicalizes the repository the same way the deployed
+    // helper does; the hand-built record must agree.
+    let repo_text = fixture.repo.canonicalize().unwrap();
+    let repo_text = repo_text.to_string_lossy().into_owned();
+    let path = fixture
+        .service
+        .root()
+        .join("paths")
+        .join(&wt::sha256_hex(repo_text.as_bytes())[..16])
+        .join(&operation_id);
+    let commit = git(&fixture.repo, &["rev-parse", "HEAD"]);
+    // The deployed record a lost SSH response leaves behind: provisioned,
+    // branch created, response never confirmed.
+    let mut request =
+        json!({"provider": "codex", "title": "task", "preset": null, "instructions": ""});
+    request["repository"] = json!(&repo_text);
+    request["baseRef"] = json!("HEAD");
+    request["branch"] = json!(&branch);
+    request["path"] = json!(path.to_string_lossy());
+    request["name"] = json!(format!("hq-{}", &token[..12]));
+    let record = json!({
+        "operationId": operation_id,
+        "requestDigest": wt::request_digest(&request),
+        "repository": repo_text,
+        "baseRef": "HEAD",
+        "baseCommit": commit,
+        "branch": branch,
+        "path": path.to_string_lossy(),
+        "name": format!("hq-{}", &token[..12]),
+        "provider": "codex",
+        "transport": "terminal",
+        "slug": "task",
+        "title": "task",
+        "presetName": "",
+        "hasInstructions": false,
+        "state": "provisioning",
+        "sitrepSource": null,
+    });
+    fixture.service.save_record(&record).unwrap();
+    git(&fixture.repo, &["branch", &branch, &commit]);
+    let result = fixture.service.prepare(&fixture.payload(5)).unwrap();
+    assert_eq!(result["launched"], json!(false));
+    assert_eq!(result["worktree"]["state"], json!("ready"));
+    assert!(path.is_dir());
+}
+
+#[test]
+fn archive_preserves_dirty_unmerged_and_unowned_files() {
+    let fixture = Fixture::new();
+    let record = fixture.service.prepare(&fixture.payload(4)).unwrap()["worktree"].clone();
+    let path = PathBuf::from(record["path"].as_str().unwrap());
+    let unrelated = fixture.root.path().join("unrelated.txt");
+    std::fs::write(&unrelated, "safe").unwrap();
+    std::fs::write(path.join("dirty.txt"), "work").unwrap();
+    let archive = json!({"operationId": record["operationId"]});
+    let error = fixture.service.archive(&archive).unwrap_err();
+    assert!(error.contains("clean"), "{error}");
+    std::fs::remove_file(path.join("dirty.txt")).unwrap();
+    git(&path, &["commit", "--allow-empty", "-qm", "Unmerged"]);
+    let error = fixture.service.archive(&archive).unwrap_err();
+    assert!(error.contains("merged"), "{error}");
+    assert!(path.exists() && unrelated.exists());
+    git(
+        &fixture.repo,
+        &["merge", "--ff-only", record["branch"].as_str().unwrap()],
+    );
+    let listed = fixture.service.list().unwrap();
+    let current = listed[0]["status"]["headCommit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut stale = archive.clone();
+    stale["expectedHeadCommit"] = json!("a".repeat(40));
+    let error = fixture.service.archive(&stale).unwrap_err();
+    assert!(error.contains("HEAD changed"), "{error}");
+    assert!(path.exists());
+    let mut fresh = archive;
+    fresh["expectedHeadCommit"] = json!(current);
+    let archived = fixture.service.archive(&fresh).unwrap();
+    assert_eq!(archived["state"], json!("archived"));
+    assert!(!path.exists());
+    assert!(unrelated.exists());
+}
+
+#[test]
+fn archive_rejects_record_redirected_to_unowned_worktree() {
+    let fixture = Fixture::new();
+    let record = fixture.service.prepare(&fixture.payload(6)).unwrap()["worktree"].clone();
+    let outside = fixture.root.path().join("outside-managed-root");
+    git(
+        &fixture.repo,
+        &[
+            "worktree",
+            "move",
+            record["path"].as_str().unwrap(),
+            outside.to_string_lossy().as_ref(),
+        ],
+    );
+    let mut redirected = record.clone();
+    redirected["path"] = json!(outside.to_string_lossy());
+    fixture.service.save_record(&redirected).unwrap();
+    let error = fixture
+        .service
+        .archive(&json!({"operationId": record["operationId"]}))
+        .unwrap_err();
+    assert!(error.contains("ownership"), "{error}");
+    assert!(outside.exists());
+}
+
+#[test]
+fn unsafe_records_and_locks_are_rejected() {
+    let fixture = Fixture::new();
+    // A symlinked record is unsafe.
+    let records = fixture.service.root().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let target = fixture.root.path().join("elsewhere.json");
+    std::fs::write(&target, "{}").unwrap();
+    let link = records.join(format!("{:032x}.json", 41u32));
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let error = fixture
+        .service
+        .load_record(&format!("{:032x}", 41u32))
+        .unwrap_err();
+    assert!(error.contains("unsafe"), "{error}");
+    // A record whose operation ID disagrees has changed.
+    std::fs::remove_file(&link).unwrap();
+    let mismatched = records.join(format!("{:032x}.json", 42u32));
+    std::fs::write(
+        &mismatched,
+        serde_json::to_string(&json!({"operationId": format!("{:032x}", 43u32)})).unwrap(),
+    )
+    .unwrap();
+    let error = fixture
+        .service
+        .load_record(&format!("{:032x}", 42u32))
+        .unwrap_err();
+    assert!(error.contains("changed"), "{error}");
+    // A symlinked locks directory is unsafe.
+    let locks_target = fixture.root.path().join("locks-elsewhere");
+    std::fs::create_dir(&locks_target).unwrap();
+    std::os::unix::fs::symlink(&locks_target, fixture.service.root().join("locks")).unwrap();
+    let error = fixture.service.prepare(&fixture.payload(44)).unwrap_err();
+    assert!(error.contains("lock directory is unsafe"), "{error}");
+}
+
+#[test]
+fn list_marks_unreadable_records() {
+    let fixture = Fixture::new();
+    let records = fixture.service.root().join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::write(records.join(format!("{:032x}.json", 51u32)), "not json").unwrap();
+    let listed = fixture.service.list().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["state"], json!("unreadable"));
+    assert_eq!(listed[0]["status"]["owned"], json!(false));
+}

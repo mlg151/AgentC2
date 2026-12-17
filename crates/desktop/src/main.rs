@@ -9,6 +9,7 @@ mod companion_health;
 mod session_ops;
 mod terminal;
 mod workspace_source;
+mod worktree_ops;
 
 use chat_bridge::{
     chat_live_capabilities, chat_live_close, chat_live_drain, chat_live_history, chat_live_list,
@@ -77,6 +78,10 @@ type LocalSampler = Arc<Mutex<agentc2_host::health::LocalSampler>>;
 /// (`--workspace-snapshot` / `--discover-workspace`) or the live store
 /// (`--discover-workspace --workspace-writable`), whose metadata edits are
 /// real, atomically saved writes to the deployed file.
+// The snapshot variant is large, but the handle is moved between the builder
+// and the companion once at startup; boxing would pay an allocation on every
+// call path for a value that never coexists with the store variant.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum WorkspaceHandle {
     Snapshot(WorkspaceSnapshot),
     Store(Arc<WorkspaceStore>),
@@ -97,6 +102,7 @@ fn metadata_summary(snapshot: &WorkspaceSnapshot) -> BTreeMap<String, serde_json
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn with_terminal<R: tauri::Runtime>(
     builder: tauri::Builder<R>,
     preview: Preview,
@@ -162,6 +168,12 @@ fn with_terminal<R: tauri::Runtime>(
             attention_inbox,
             attention_acknowledge,
             local_host_resources,
+            worktree_list,
+            worktree_archive,
+            worktree_files,
+            worktree_detail,
+            worktree_hunk,
+            worktree_artifact,
             cleanup_preview,
             cleanup_execute,
             cleanup_state,
@@ -453,6 +465,121 @@ async fn local_host_resources(
     .await
     .map_err(|_| "Local host sample unavailable")??;
     Ok(result)
+}
+
+#[tauri::command]
+async fn worktree_list(preview: tauri::State<'_, Preview>) -> Result<Value, String> {
+    // An SSH selection is refused before any local state is touched; the
+    // local service only ever serves the local route.
+    crate::worktree_ops::dispatch_host_id(&preview.route())?;
+    tauri::async_runtime::spawn_blocking(crate::worktree_ops::list)
+        .await
+        .map_err(|error| format!("Worktree inventory failed: {error}"))?
+}
+
+/// The worktree commands take the deployed dispatch payload as a JSON
+/// string; the host service validates every field.
+fn worktree_payload(payload: &str) -> Result<Value, String> {
+    serde_json::from_str(payload).map_err(|_| "Invalid worktree request".to_owned())
+}
+
+/// Stamp the dispatch's host identity into the review scope, exactly as the
+/// deployed renderer includes `hostId` in its diff dispatch. The service
+/// keys records by name and operation id, as the deployed helper does; the
+/// host id names where those records live.
+fn with_worktree_host(mut payload: Value, host_id: String) -> Value {
+    payload["hostId"] = Value::String(host_id);
+    payload
+}
+
+#[tauri::command]
+async fn worktree_archive(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
+    let payload = worktree_payload(&payload)?;
+    let host_id = crate::worktree_ops::dispatch_host_id(&preview.route())?;
+    // Archive coordinates with launch under the deployed shared history
+    // lock: it can never remove a clean directory between prepare and
+    // create, and a launch in flight blocks it exactly as the deployed
+    // history lock does.
+    let _history_lock = crate::session_ops::acquire_history_lock(
+        &agentc2_core::terminal::Route::Local,
+        &preview.home,
+    )?;
+    let payload = with_worktree_host(payload, host_id);
+    tauri::async_runtime::spawn_blocking(move || crate::worktree_ops::archive(&payload))
+        .await
+        .map_err(|error| format!("Worktree archive failed: {error}"))?
+}
+
+#[tauri::command]
+async fn worktree_files(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
+    let payload = worktree_payload(&payload)?;
+    let host_id = crate::worktree_ops::dispatch_host_id(&preview.route())?;
+    let payload = with_worktree_host(payload, host_id);
+    tauri::async_runtime::spawn_blocking(move || crate::worktree_ops::files(&payload))
+        .await
+        .map_err(|error| format!("Worktree diff failed: {error}"))?
+}
+
+#[tauri::command]
+async fn worktree_detail(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
+    let payload = worktree_payload(&payload)?;
+    let host_id = crate::worktree_ops::dispatch_host_id(&preview.route())?;
+    let payload = with_worktree_host(payload, host_id);
+    tauri::async_runtime::spawn_blocking(move || crate::worktree_ops::detail(&payload))
+        .await
+        .map_err(|error| format!("Worktree diff failed: {error}"))?
+}
+
+#[tauri::command]
+async fn worktree_hunk(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
+    let payload = worktree_payload(&payload)?;
+    let host_id = crate::worktree_ops::dispatch_host_id(&preview.route())?;
+    // The mutation binds to the session that demonstrably carries the record:
+    // the named session must exist on the selected route and its worktree
+    // marker must name this operation. The host service alone cannot tell
+    // which session the user is reviewing.
+    crate::worktree_ops::assert_hunk_owner(
+        &preview.route(),
+        &preview.home,
+        payload
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        payload
+            .get("operationId")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    )
+    .await?;
+    let payload = with_worktree_host(payload, host_id);
+    tauri::async_runtime::spawn_blocking(move || crate::worktree_ops::hunk(&payload))
+        .await
+        .map_err(|error| format!("Worktree diff failed: {error}"))?
+}
+
+#[tauri::command]
+async fn worktree_artifact(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
+    let payload = worktree_payload(&payload)?;
+    let host_id = crate::worktree_ops::dispatch_host_id(&preview.route())?;
+    let payload = with_worktree_host(payload, host_id);
+    tauri::async_runtime::spawn_blocking(move || crate::worktree_ops::artifact(&payload))
+        .await
+        .map_err(|error| format!("Worktree diff failed: {error}"))?
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -752,6 +879,107 @@ fn start_companion(
     let source_name = source.name.clone();
     source.stop = Some(stop);
     source.rename = Some(renames);
+    // The session's worktree identity rides the companion inventory, exactly
+    // as the deployed centcom bindings publish it per unit.
+    let (identity_ssh, identity_home) = preview.stop_target();
+    let identity_route =
+        identity_ssh
+            .as_ref()
+            .map_or(agentc2_core::terminal::Route::Local, |(target, port)| {
+                agentc2_core::terminal::Route::Ssh {
+                    target,
+                    port: *port,
+                }
+            });
+    source.worktree_operation = async_runtime::block_on(agentc2_core::terminal::session_option(
+        identity_route,
+        &identity_home,
+        &source_name,
+        "@hq_worktree",
+    ))
+    .filter(|value| !value.is_empty());
+    // The phone performs isolated worktree operations through the desktop's
+    // own route gate and record checks: every request resolves through the
+    // host worktree service with the same validation the desktop IPC runs,
+    // and the hunk mutation binds to the session carrying the record.
+    let (worktrees, mut worktree_queue) = tokio::sync::mpsc::unbounded_channel();
+    source.worktree = Some(worktrees);
+    let (wt_ssh, wt_home) = preview.stop_target();
+    async_runtime::spawn(async move {
+        while let Some((request, reply)) = worktree_queue.recv().await {
+            let route =
+                wt_ssh
+                    .as_ref()
+                    .map_or(agentc2_core::terminal::Route::Local, |(target, port)| {
+                        agentc2_core::terminal::Route::Ssh {
+                            target,
+                            port: *port,
+                        }
+                    });
+            // The same route gate the desktop IPC runs: an SSH selection is
+            // refused before any local state is touched.
+            let result = match crate::worktree_ops::dispatch_host_id(&route) {
+                Err(gap) => Err(gap),
+                Ok(_) => match request {
+                    agentc2_core::companion_gateway::WorktreeRequest::List => {
+                        crate::worktree_ops::list()
+                    }
+                    agentc2_core::companion_gateway::WorktreeRequest::Archive { operation_id } => {
+                        // Archive coordinates with launch under the deployed
+                        // shared history lock, exactly as the desktop IPC does.
+                        match crate::session_ops::acquire_history_lock(&route, &wt_home) {
+                            Ok(_lock) => crate::worktree_ops::archive(&json!({
+                                "operationId": operation_id,
+                            })),
+                            Err(reason) => Err(reason),
+                        }
+                    }
+                    agentc2_core::companion_gateway::WorktreeRequest::Files {
+                        name,
+                        operation_id,
+                    } => crate::worktree_ops::files(&json!({
+                        "name": name,
+                        "operationId": operation_id,
+                    })),
+                    agentc2_core::companion_gateway::WorktreeRequest::Detail {
+                        name,
+                        operation_id,
+                        file_id,
+                    } => crate::worktree_ops::detail(&json!({
+                        "name": name,
+                        "operationId": operation_id,
+                        "fileId": file_id,
+                    })),
+                    agentc2_core::companion_gateway::WorktreeRequest::Hunk {
+                        name,
+                        operation_id,
+                        file_id,
+                        revision,
+                        hunk_id,
+                        operation,
+                    } => match crate::worktree_ops::assert_hunk_owner(
+                        &route,
+                        &wt_home,
+                        &name,
+                        &operation_id,
+                    )
+                    .await
+                    {
+                        Ok(()) => crate::worktree_ops::hunk(&json!({
+                            "name": name,
+                            "operationId": operation_id,
+                            "fileId": file_id,
+                            "revision": revision,
+                            "hunkId": hunk_id,
+                            "operation": operation,
+                        })),
+                        Err(reason) => Err(reason),
+                    },
+                },
+            };
+            let _ = reply.send(result);
+        }
+    });
     let (rename_ssh, rename_home) = preview.stop_target();
     let rename_name = source_name.clone();
     async_runtime::spawn(async move {
@@ -1233,7 +1461,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .inner_size(1440.0, 900.0)
                 .initialization_script("window.__AGENTC2_SITUATION = true;");
             if let Some(name) = initial_session {
-                builder = builder.initialization_script(&format!(
+                builder = builder.initialization_script(format!(
                     "window.__AGENTC2_INITIAL_SESSION = {};",
                     serde_json::to_string(&name).unwrap_or_default()
                 ));

@@ -89,6 +89,7 @@ name = "agentc2-host"
 version = "0.1.0"
 dependencies = [
  "agentc2-core",
+ "base64 0.22.1",
  "chrono",
  "rusqlite",
  "rustix",

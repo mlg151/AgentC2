@@ -1,0 +1,1764 @@
+//! Owned worktree lifecycle and live diff review on the host, mirroring the
+//! deployed `electron/worktrees.py` and `electron/worktree-diff.py`.
+//!
+//! The deployed helper performs the agent launch inside
+//! `worktree_launch_locked`; the Rust port splits that one step out because
+//! session creation belongs to the desktop (it owns presets, ROE, and the
+//! route). [`Service::prepare`] does everything up to `ready` — including the
+//! tmux reconciliation that prevents a second agent — and
+//! [`Service::confirm`] marks the record `launched` once the caller's create
+//! step produced a session carrying the worktree identity. A retry of
+//! `prepare` after a lost create response reconciles through the same rules
+//! the deployed helper uses: it never replays an uncertain mutation, it only
+//! reads record, Git, and tmux state.
+
+use std::{
+    ffi::OsStr,
+    fs,
+    io::{self, Read, Write},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use rustix::{
+    fs::{FlockOperation, Mode, OFlags, flock, open, openat},
+    process::getuid,
+};
+use serde_json::{Value, json};
+
+use agentc2_core::worktree as wt;
+
+/// The deployed worktree root relative to the home directory.
+pub fn default_root() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(|home| {
+            let mut path = PathBuf::from(home);
+            for part in wt::WORKTREE_ROOT_RELPATH {
+                path = path.join(part);
+            }
+            path
+        })
+}
+
+const DIFF_TIMEOUT: Duration = Duration::from_secs(15);
+const STATE_TIMEOUT: Duration = Duration::from_secs(10);
+const TMUX_TIMEOUT: Duration = Duration::from_secs(3);
+const LONG_TIMEOUT: Duration = Duration::from_secs(30);
+const SHORT_TIMEOUT: Duration = Duration::from_secs(5);
+const STDERR_LIMIT: usize = 8192;
+const HUNK_APPLY_LIMIT: usize = 10_000;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// One subprocess result, distinguishing the failure modes the deployed
+/// `run`/`diff_git` helpers report differently.
+enum Outcome {
+    Done {
+        code: i32,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    TimedOut,
+    LimitExceeded,
+}
+
+enum Chunk {
+    Out(Vec<u8>),
+    Err(Vec<u8>),
+}
+
+/// Stream one output pipe to the chunk channel until EOF.
+fn spawn_reader<R: Read + Send + 'static>(
+    stream: Option<R>,
+    is_stdout: bool,
+    sender: mpsc::Sender<Chunk>,
+) {
+    thread::spawn(move || {
+        let mut stream = match stream {
+            Some(stream) => stream,
+            None => return,
+        };
+        let mut buffer = [0u8; 8192];
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    let chunk = if is_stdout {
+                        Chunk::Out(buffer[..count].to_vec())
+                    } else {
+                        Chunk::Err(buffer[..count].to_vec())
+                    };
+                    if sender.send(chunk).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Run `program` with `args`, optionally feeding `stdin`, bounded by
+/// `timeout` and by output caps that kill the child when exceeded.
+fn run_capped(
+    program: &str,
+    args: &[&OsStr],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    stdout_limit: usize,
+    stderr_limit: usize,
+) -> io::Result<Outcome> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    if let Some(data) = stdin {
+        let data = data.to_vec();
+        let mut sink = child.stdin.take().expect("piped stdin");
+        thread::spawn(move || {
+            // A child that exits before draining stdin ends in a broken
+            // pipe; the deployed helper ignores exactly that case.
+            let _ = sink.write_all(&data);
+        });
+    }
+    let (sender, receiver) = mpsc::channel::<Chunk>();
+    spawn_reader(child.stdout.take(), true, sender.clone());
+    spawn_reader(child.stderr.take(), false, sender.clone());
+    drop(sender);
+    let mut stdout: Vec<u8> = Vec::new();
+    let mut stderr: Vec<u8> = Vec::new();
+    let start = Instant::now();
+    loop {
+        // Drain whatever the pipes already delivered, enforcing the caps
+        // exactly where the deployed selector loop enforces them.
+        loop {
+            match receiver.try_recv() {
+                Ok(Chunk::Out(bytes)) => {
+                    stdout.extend_from_slice(&bytes);
+                    if stdout.len() > stdout_limit {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Ok(Outcome::LimitExceeded);
+                    }
+                }
+                Ok(Chunk::Err(bytes)) => {
+                    stderr.extend_from_slice(&bytes);
+                    if stderr.len() > stderr_limit {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Ok(Outcome::LimitExceeded);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        if let Some(code) = child.try_wait()? {
+            // The child exited: collect the remaining buffered output with a
+            // short bounded drain so a descendant cannot strand us.
+            let drain_deadline = Instant::now() + Duration::from_millis(250);
+            while Instant::now() < drain_deadline {
+                match receiver.recv_timeout(Duration::from_millis(10)) {
+                    Ok(Chunk::Out(bytes)) => stdout.extend_from_slice(&bytes),
+                    Ok(Chunk::Err(bytes)) => stderr.extend_from_slice(&bytes),
+                    Err(_) => break,
+                }
+            }
+            return Ok(Outcome::Done {
+                code: code.code().unwrap_or(-1),
+                stdout,
+                stderr,
+            });
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(Outcome::TimedOut);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The deployed `run`: a missing binary or a timeout never raises; it reads
+/// back as exit code 127/124 with a message on stderr.
+fn run_tolerant(program: &str, args: &[&str], timeout: Duration) -> (i32, Vec<u8>, Vec<u8>) {
+    let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    match run_capped(program, &args, None, timeout, usize::MAX, usize::MAX) {
+        Ok(Outcome::Done {
+            code,
+            stdout,
+            stderr,
+        }) => (code, stdout, stderr),
+        Ok(Outcome::TimedOut) => (
+            124,
+            Vec::new(),
+            format!("Command timed out: {program}").into_bytes(),
+        ),
+        Ok(Outcome::LimitExceeded) => (124, Vec::new(), Vec::new()),
+        Err(_) => (
+            127,
+            Vec::new(),
+            format!("Command not found: {program}").into_bytes(),
+        ),
+    }
+}
+
+/// The deployed `worktree_git`: trimmed stdout on success, and on failure the
+/// first 500 characters of stderr (or stdout) as the error.
+fn git(args: &[&str], timeout: Duration) -> Result<String, String> {
+    let (code, stdout, stderr) = run_tolerant("git", args, timeout);
+    if code != 0 {
+        let source = if stderr.is_empty() { &stdout } else { &stderr };
+        let message = String::from_utf8_lossy(source)
+            .trim()
+            .chars()
+            .take(500)
+            .collect::<String>();
+        return Err(if message.is_empty() {
+            "Git operation failed".to_owned()
+        } else {
+            message
+        });
+    }
+    Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
+}
+
+/// The deployed `diff_git`: raw output with the diff caps, stdin patch data,
+/// and the diff helper's own error messages.
+/// The deployed pathspec is literal: `--` ends option parsing but Git still
+/// applies pathspec magic and globs, so a filename like `*:x` or `a?.md`
+/// would select another file's changes. The `:(literal)` magic makes the
+/// rest of the pathspec exact bytes.
+fn literal_path_arg(path: &[u8]) -> std::ffi::OsString {
+    let mut literal = b":(literal)".to_vec();
+    literal.extend_from_slice(path);
+    std::ffi::OsStr::from_bytes(&literal).to_os_string()
+}
+
+fn diff_git(
+    worktree: &OsStr,
+    args: &[&OsStr],
+    data: Option<&[u8]>,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(worktree)
+        .args(args)
+        .stdin(if data.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return Err(format!("Git diff failed: {error}")),
+    };
+    if let Some(data) = data {
+        let data = data.to_vec();
+        let mut sink = child.stdin.take().expect("piped stdin");
+        thread::spawn(move || {
+            let _ = sink.write_all(&data);
+        });
+    }
+    let (sender, receiver) = mpsc::channel::<Chunk>();
+    spawn_reader(child.stdout.take(), true, sender.clone());
+    spawn_reader(child.stderr.take(), false, sender.clone());
+    drop(sender);
+    let mut stdout: Vec<u8> = Vec::new();
+    let mut stderr: Vec<u8> = Vec::new();
+    let start = Instant::now();
+    loop {
+        loop {
+            match receiver.try_recv() {
+                Ok(Chunk::Out(bytes)) => {
+                    stdout.extend_from_slice(&bytes);
+                    if stdout.len() > limit {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err("Diff exceeds the 512 KB display limit".to_owned());
+                    }
+                }
+                Ok(Chunk::Err(bytes)) => {
+                    stderr.extend_from_slice(&bytes);
+                    if stderr.len() > STDERR_LIMIT {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err("Git diff error output exceeds 8 KB".to_owned());
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        if let Some(code) = child.try_wait().map_err(|error| error.to_string())? {
+            // The process has exited, so both pipes are at EOF and the
+            // readers finish on their own. Drain until the channel
+            // disconnects: a deadline here could publish a partial
+            // snapshot on a loaded machine. The same caps apply, because
+            // the tail of a huge diff is still part of the output.
+            loop {
+                match receiver.recv() {
+                    Ok(Chunk::Out(bytes)) => {
+                        stdout.extend_from_slice(&bytes);
+                        if stdout.len() > limit {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err("Diff exceeds the 512 KB display limit".to_owned());
+                        }
+                    }
+                    Ok(Chunk::Err(bytes)) => {
+                        stderr.extend_from_slice(&bytes);
+                        if stderr.len() > STDERR_LIMIT {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err("Git diff error output exceeds 8 KB".to_owned());
+                        }
+                    }
+                    // std::sync::mpsc hands back Err only when every
+                    // sender is gone, which is the readers' EOF.
+                    Err(_) => break,
+                }
+            }
+            if code.code().unwrap_or(-1) != 0 {
+                let message = String::from_utf8_lossy(&stderr)
+                    .chars()
+                    .take(500)
+                    .collect::<String>();
+                return Err(if message.is_empty() {
+                    "Git diff failed".to_owned()
+                } else {
+                    message
+                });
+            }
+            return Ok(stdout);
+        }
+        if start.elapsed() >= DIFF_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Git diff timed out".to_owned());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The deployed `tmux_option`: the option value, or "" when tmux disagrees.
+fn tmux_option(name: &str, option: &str) -> String {
+    let (code, stdout, _) = run_tolerant(
+        "tmux",
+        &["show-options", "-qv", "-t", name, option],
+        TMUX_TIMEOUT,
+    );
+    if code == 0 {
+        String::from_utf8_lossy(&stdout).trim().to_owned()
+    } else {
+        String::new()
+    }
+}
+
+fn tmux_available() -> bool {
+    let (code, _, _) = run_tolerant("tmux", &["-V"], TMUX_TIMEOUT);
+    code != 127
+}
+
+fn expand_user(value: &str) -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME") {
+        if value == "~" {
+            return PathBuf::from(home);
+        }
+        if let Some(rest) = value.strip_prefix("~/") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(value)
+}
+
+fn value_or_null(value: Option<&Value>) -> Value {
+    value.cloned().unwrap_or(Value::Null)
+}
+
+/// Python truthiness: the deployed code tests `payload.get(key)` directly,
+/// where None/null/False/0/""/empty containers are false and everything
+/// else is true.
+fn truthy_value(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_f64() != Some(0.0),
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+    }
+}
+
+/// One file's diff, as `diff_file` builds it internally (the header stays
+/// host-side for hunk patches; the renderer never sees it).
+struct FileDiff {
+    revision: String,
+    staged: Vec<wt::ParsedHunk>,
+    unstaged: Vec<wt::ParsedHunk>,
+    summary: String,
+    binary: bool,
+    large: bool,
+    header: Vec<u8>,
+}
+
+fn hunks_json(hunks: &[wt::ParsedHunk]) -> Vec<Value> {
+    hunks
+        .iter()
+        .map(|hunk| json!({"id": hunk.id, "text": hunk.text, "actionable": hunk.actionable}))
+        .collect()
+}
+
+/// The deployed SitRep apply arguments: `git apply --index <extra> -`.
+fn apply_args<'a>(extra: &[&'a str]) -> Vec<&'a OsStr> {
+    let mut args = vec![OsStr::new("apply"), OsStr::new("--index")];
+    for extra in extra {
+        args.push(OsStr::new(*extra));
+    }
+    args.push(OsStr::new("-"));
+    args
+}
+
+fn unreadable_record(operation_id: &str) -> Value {
+    json!({"operationId": operation_id, "state": "unreadable", "status": {"owned": false}})
+}
+
+fn base_commit_text(record: &Value) -> Result<String, String> {
+    record
+        .get("baseCommit")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or("Worktree ownership record is invalid".to_owned())
+}
+
+/// The owned-worktree service rooted at `root` (the deployed
+/// `WORKTREE_ROOT`, which the deployed helper resolves once at import).
+pub struct Service {
+    root: PathBuf,
+}
+
+impl Service {
+    pub fn open(root: PathBuf) -> Self {
+        // The deployed `WORKTREE_ROOT` is `.resolve()`d (non-strict), so a
+        // symlinked home directory still yields one stable root.
+        Self {
+            root: root.canonicalize().unwrap_or(root),
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The deployed `worktree_save`: a 0700 records directory, a unique
+    /// `.record-` temporary, sorted JSON with a flush and fsync, then an
+    /// atomic rename; a failed save leaves no temporary behind.
+    pub fn save_record(&self, record: &Value) -> Result<(), String> {
+        let operation_id = record
+            .get("operationId")
+            .and_then(Value::as_str)
+            .ok_or("Invalid worktree operation ID")?;
+        let path = wt::record_path(&self.root, operation_id)?;
+        let directory = path
+            .parent()
+            .ok_or("Invalid worktree operation ID".to_owned())?
+            .to_path_buf();
+        fs::create_dir_all(&directory)
+            .map_err(|error| format!("Worktree record directory could not be created: {error}"))?;
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("Worktree record directory could not be secured: {error}"))?;
+        let temporary = directory.join(format!(
+            ".record-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let result = (|| -> Result<(), String> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temporary)
+                .map_err(|error| error.to_string())?;
+            file.write_all(&wt::save_bytes(record))
+                .map_err(|error| error.to_string())?;
+            file.sync_all().map_err(|error| error.to_string())?;
+            fs::rename(&temporary, &path).map_err(|error| error.to_string())?;
+            Ok(())
+        })();
+        if result.is_err() {
+            // The deployed `finally` unlinks the temporary when it survives.
+            let _ = fs::remove_file(&temporary);
+        }
+        result
+    }
+
+    /// The deployed `worktree_load`: missing reads as `None`; a symlink or a
+    /// foreign owner is unsafe; a record whose operation ID disagrees has
+    /// changed.
+    pub fn load_record(&self, operation_id: &str) -> Result<Option<Value>, String> {
+        let path = wt::record_path(&self.root, operation_id)?;
+        // `Path.exists()` follows symlinks, so a broken symlink reads as
+        // missing exactly as in the deployed helper.
+        if fs::metadata(&path).is_err() {
+            return Ok(None);
+        }
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|error| format!("Worktree ownership record could not be read: {error}"))?;
+        if metadata.file_type().is_symlink() || metadata.uid() != getuid().as_raw() {
+            return Err("Worktree ownership record is unsafe".to_owned());
+        }
+        let text = fs::read_to_string(&path)
+            .map_err(|error| format!("Worktree ownership record could not be read: {error}"))?;
+        let record: Value = serde_json::from_str(&text)
+            .map_err(|error| format!("Worktree ownership record is invalid: {error}"))?;
+        if !wt::record_matches_file(&record, operation_id) {
+            return Err("Worktree ownership record changed".to_owned());
+        }
+        Ok(Some(record))
+    }
+
+    /// The deployed `worktree_state`: tmux activity, the deterministic
+    /// ownership derivation, the worktree list, and (when `detailed`) the
+    /// dirty/merged/head facts.
+    pub fn state(&self, record: &Value, detailed: bool) -> Result<Value, String> {
+        let operation_id = record
+            .get("operationId")
+            .and_then(Value::as_str)
+            .ok_or("Worktree ownership record is invalid")?;
+        let path_text = record
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("Worktree ownership record is invalid")?;
+        let name = record
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("Worktree ownership record is invalid")?;
+        let repository = record
+            .get("repository")
+            .and_then(Value::as_str)
+            .ok_or("Worktree ownership record is invalid")?;
+        let branch = record
+            .get("branch")
+            .and_then(Value::as_str)
+            .ok_or("Worktree ownership record is invalid")?;
+        let base_ref = record
+            .get("baseRef")
+            .and_then(Value::as_str)
+            .unwrap_or("HEAD");
+        let path = Path::new(path_text);
+        let active = run_tolerant("tmux", &["has-session", "-t", name], TMUX_TIMEOUT).0 == 0;
+        let token = wt::token(operation_id);
+        let repository_digest = wt::sha256_hex(repository.as_bytes());
+        let expected = self
+            .root
+            .join("paths")
+            .join(&repository_digest[..16])
+            .join(operation_id);
+        if path != expected
+            || name != format!("hq-{}", &token[..12])
+            || !branch.ends_with(&format!("-{}", &token[..16]))
+        {
+            return Ok(json!({
+                "exists": path.exists(),
+                "active": active,
+                "owned": false,
+                "dirty": Value::Null,
+                "merged": Value::Null,
+            }));
+        }
+        if !path.exists() {
+            return Ok(json!({
+                "exists": false,
+                "active": active,
+                "owned": false,
+                "dirty": Value::Null,
+                "merged": Value::Null,
+            }));
+        }
+        let listed = git(
+            &["-C", repository, "worktree", "list", "--porcelain"],
+            STATE_TIMEOUT,
+        )?;
+        let owned = listed.split("\n\n").any(|entry| {
+            entry
+                .lines()
+                .any(|line| line == format!("worktree {path_text}"))
+                && entry
+                    .lines()
+                    .any(|line| line == format!("branch refs/heads/{branch}"))
+        });
+        // The deployed guard also rejects a symlinked worktree path and a
+        // path that does not resolve to itself.
+        let symlinked = fs::symlink_metadata(path)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(true);
+        let resolves = path.canonicalize().ok().as_deref() == Some(path);
+        if !owned || symlinked || !resolves {
+            return Ok(json!({
+                "exists": true,
+                "active": active,
+                "owned": false,
+                "dirty": Value::Null,
+                "merged": Value::Null,
+            }));
+        }
+        if !detailed {
+            return Ok(json!({
+                "exists": true,
+                "active": active,
+                "owned": true,
+                "dirty": Value::Null,
+                "merged": Value::Null,
+            }));
+        }
+        let dirty = !git(
+            &[
+                "-C",
+                path_text,
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+            ],
+            STATE_TIMEOUT,
+        )?
+        .is_empty();
+        let merged = run_tolerant(
+            "git",
+            &[
+                "-C",
+                repository,
+                "merge-base",
+                "--is-ancestor",
+                branch,
+                base_ref,
+            ],
+            STATE_TIMEOUT,
+        )
+        .0 == 0;
+        let head = git(&["-C", path_text, "rev-parse", "HEAD"], STATE_TIMEOUT)?;
+        Ok(json!({
+            "exists": true,
+            "active": active,
+            "owned": true,
+            "dirty": dirty,
+            "merged": merged,
+            "headCommit": head,
+        }))
+    }
+
+    /// The deployed `worktree_list`: readable records with their status,
+    /// unreadable ones as placeholders, capped at the first 200 records.
+    pub fn list(&self) -> Result<Vec<Value>, String> {
+        let directory = self.root.join("records");
+        if !directory.exists() {
+            return Ok(Vec::new());
+        }
+        let mut entries: Vec<(String, PathBuf)> = Vec::new();
+        if let Ok(read) = fs::read_dir(&directory) {
+            for entry in read.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(OsStr::to_str) == Some("json")
+                    && let Some(stem) = path.file_stem().and_then(OsStr::to_str)
+                {
+                    entries.push((stem.to_owned(), path));
+                }
+            }
+        }
+        entries.sort_by(|left, right| left.1.cmp(&right.1));
+        entries.truncate(200);
+        let mut result = Vec::new();
+        for (operation_id, _) in entries {
+            if !wt::valid_operation_id(&operation_id) {
+                continue;
+            }
+            match self.load_record(&operation_id) {
+                Ok(Some(record)) => match self.state(&record, true) {
+                    Ok(status) => {
+                        let mut entry = record;
+                        entry["status"] = status;
+                        result.push(entry);
+                    }
+                    Err(_) => result.push(unreadable_record(&operation_id)),
+                },
+                // The deployed helper would crash on a record that vanished
+                // mid-list; skipping it is the sane reading of the same race.
+                Ok(None) => {}
+                Err(_) => result.push(unreadable_record(&operation_id)),
+            }
+        }
+        Ok(result)
+    }
+
+    /// The deployed `worktree_launch` admission, split before its final
+    /// agent launch: the flock-serialized provisioning, the SitRep transfer,
+    /// and every tmux reconciliation. `launched: true` means the managed
+    /// session already exists and carries the worktree identity, so the
+    /// caller must not create a second agent; `launched: false` means the
+    /// caller must run its create step (cwd = `worktree.path`, managed name
+    /// = `worktree.name`) and then call [`Service::confirm`].
+    pub fn prepare(&self, payload: &Value) -> Result<Value, String> {
+        let operation_id = payload
+            .get("operationId")
+            .and_then(Value::as_str)
+            .ok_or("Invalid worktree operation ID")?;
+        if !wt::valid_operation_id(operation_id) {
+            return Err("Invalid worktree operation ID".to_owned());
+        }
+        if !tmux_available() {
+            return Err("tmux is required on the execution host. Install tmux (Debian/Ubuntu: sudo apt install tmux; macOS: brew install tmux), then refresh and retry.".to_owned());
+        }
+        self.with_lock(operation_id, || self.prepare_locked(payload, operation_id))
+    }
+
+    fn with_lock<T>(
+        &self,
+        operation_id: &str,
+        work: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let locks = self.root.join("locks");
+        fs::create_dir_all(&locks)
+            .map_err(|error| format!("Worktree lock directory could not be created: {error}"))?;
+        fs::set_permissions(&locks, fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("Worktree lock directory could not be secured: {error}"))?;
+        if locks
+            .symlink_metadata()
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err("Worktree lock directory is unsafe".to_owned());
+        }
+        // O_NOFOLLOW rejects a symlinked lock file exactly as the deployed
+        // os.open does; any other open error propagates. CLOEXEC is
+        // mandatory: a child spawned inside work() (tmux in particular,
+        // whose server outlives the call) would otherwise inherit the fd
+        // and hold the flock open after this frame returns, deadlocking
+        // the next acquire on the same operation.
+        let lock = open(
+            locks.join(format!("{operation_id}.lock")),
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )
+        .map_err(|error| format!("Worktree lock could not be opened: {error}"))?;
+        let lock = fs::File::from(lock);
+        flock(&lock, FlockOperation::LockExclusive)
+            .map_err(|error| format!("Worktree lock could not be acquired: {error}"))?;
+        work()
+    }
+
+    fn prepare_locked(&self, payload: &Value, operation_id: &str) -> Result<Value, String> {
+        let slug = payload
+            .get("slug")
+            .and_then(Value::as_str)
+            .filter(|slug| wt::valid_slug(slug))
+            .ok_or("Use a lowercase task slug with letters, digits, and hyphens")?;
+        // The deployed rule: any conversation, any background agent, or any
+        // provider that is not a fresh agent refuses an isolated launch.
+        let provider = payload
+            .get("provider")
+            .and_then(Value::as_str)
+            .ok_or("Isolated tasks require a new agent")?;
+        if truthy_value(payload.get("conversationId"))
+            || truthy_value(payload.get("agentId"))
+            || !matches!(provider, "codex" | "claude" | "antigravity" | "opencode")
+        {
+            return Err("Isolated tasks require a new agent".to_owned());
+        }
+        let source = payload
+            .get("repository")
+            .and_then(Value::as_str)
+            .filter(|source| !source.is_empty())
+            .ok_or("Invalid repository or base ref")?;
+        let base_ref = payload
+            .get("baseRef")
+            .and_then(Value::as_str)
+            .filter(|base_ref| !base_ref.is_empty())
+            .unwrap_or("HEAD");
+        if !wt::valid_base_ref(base_ref) {
+            return Err("Invalid repository or base ref".to_owned());
+        }
+        let repository = expand_user(source)
+            .canonicalize()
+            .map_err(|error| format!("Invalid repository or base ref: {error}"))?;
+        let repository_text = repository.to_string_lossy().into_owned();
+        let root_text = git(
+            &["-C", &repository_text, "rev-parse", "--show-toplevel"],
+            DIFF_TIMEOUT,
+        )?;
+        let root = Path::new(&root_text)
+            .canonicalize()
+            .map_err(|error| format!("Invalid repository or base ref: {error}"))?;
+        let root_text = root.to_string_lossy().into_owned();
+        if git(
+            &["-C", &root_text, "rev-parse", "--is-bare-repository"],
+            DIFF_TIMEOUT,
+        )? != "false"
+        {
+            return Err("Choose a non-bare repository".to_owned());
+        }
+        let primary = git(
+            &["-C", &root_text, "worktree", "list", "--porcelain"],
+            DIFF_TIMEOUT,
+        )?
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+        if !primary.starts_with("worktree ")
+            || Path::new(&primary["worktree ".len()..])
+                .canonicalize()
+                .ok()
+                .as_deref()
+                != Some(root.as_path())
+        {
+            return Err("Choose the primary repository checkout as the task base".to_owned());
+        }
+        let derived = wt::derive(&self.root, operation_id, &root_text, slug);
+        let branch = derived.branch;
+        let name = derived.name;
+        let path_text = derived.path.to_string_lossy().into_owned();
+        let sitrep = payload.get("sitrep").filter(|sitrep| !sitrep.is_null());
+        let patch = match sitrep {
+            Some(sitrep) => {
+                if !sitrep.is_object() {
+                    return Err("Invalid SitRep transfer".to_owned());
+                }
+                let digest = sitrep.get("digest").and_then(Value::as_str).unwrap_or("");
+                if !wt::valid_sha256_hex(digest) {
+                    return Err("Invalid SitRep transfer".to_owned());
+                }
+                let patch_base64 = sitrep
+                    .get("patchBase64")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                wt::validate_sitrep(patch_base64, digest)?
+            }
+            None => Vec::new(),
+        };
+        let mut request = json!({
+            "provider": value_or_null(payload.get("provider")),
+            "title": value_or_null(payload.get("title")),
+            "preset": value_or_null(payload.get("preset")),
+            "instructions": value_or_null(payload.get("instructions")),
+        });
+        // Existing terminal operations predate the transport field: keep
+        // their fingerprint stable while preventing a chat retry from
+        // changing modes.
+        if payload.get("transport").and_then(Value::as_str) == Some("chat") {
+            request["transport"] = json!("chat");
+            if let Some(model) = payload.get("model").filter(|model| {
+                !model.is_null() && model.as_str().is_some_and(|model| !model.is_empty())
+            }) {
+                request["model"] = model.clone();
+            }
+        }
+        if let Some(sitrep) = sitrep {
+            request["sitrepDigest"] = value_or_null(sitrep.get("digest"));
+        }
+        request["repository"] = json!(root_text);
+        request["baseRef"] = json!(base_ref);
+        request["branch"] = json!(branch);
+        request["path"] = json!(path_text);
+        request["name"] = json!(name);
+        let digest = wt::request_digest(&request);
+        let mut record = self.load_record(operation_id)?;
+        let expected_revision = payload.get("expectedWorktreeRevision");
+        match expected_revision {
+            Some(value) if value.as_str() == Some("absent") => {
+                if record.is_some() {
+                    return Err(
+                        "Worktree appeared after admission; inspect and review again".to_owned(),
+                    );
+                }
+            }
+            Some(value) if !value.is_null() => {
+                let expected = value
+                    .as_str()
+                    .filter(|revision| wt::valid_sha256_hex(revision))
+                    .ok_or("Invalid worktree recovery revision")?
+                    .to_owned();
+                let existing = record
+                    .as_ref()
+                    .ok_or("Invalid worktree recovery revision")?;
+                let status = self.state(existing, true)?;
+                let mut snapshot = existing.clone();
+                snapshot["status"] = status.clone();
+                let revision = wt::revision_digest(&snapshot);
+                let state = existing
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !(state == "ready" || state == "provisioning")
+                    || status.get("owned").and_then(Value::as_bool) != Some(true)
+                    || status.get("active").and_then(Value::as_bool) == Some(true)
+                    || status.get("dirty") != Some(&json!(false))
+                    || revision != expected
+                {
+                    return Err("Worktree recovery revision changed; review again".to_owned());
+                }
+            }
+            _ => {}
+        }
+        let sitrep_source = |record: &Value| truthy_value(record.get("sitrepSource"));
+        let recovery = payload.get("recoverSitrep") == Some(&json!(true))
+            && record.as_ref().is_some_and(|record| {
+                sitrep_source(record)
+                    && record.get("state").and_then(Value::as_str) == Some("ready")
+            })
+            && sitrep.is_none();
+        if let Some(existing) = &record {
+            let digest_matches = existing.get("requestDigest") == Some(&json!(digest));
+            let identity = existing.get("path") == Some(&json!(path_text))
+                && existing.get("branch") == Some(&json!(branch))
+                && existing.get("name") == Some(&json!(name));
+            if (!digest_matches && !recovery)
+                || !identity
+                || existing.get("state") == Some(&json!("archived"))
+            {
+                return Err("Operation ID belongs to another or archived task".to_owned());
+            }
+            if existing.get("state") == Some(&json!("launched")) {
+                let status = self.state(existing, true)?;
+                if status.get("owned").and_then(Value::as_bool) == Some(true)
+                    && status.get("active").and_then(Value::as_bool) == Some(true)
+                    && tmux_option(&name, "@hq_worktree") == operation_id
+                    && tmux_option(&name, "@hq_cwd") == path_text
+                {
+                    return Ok(json!({"name": name, "worktree": existing, "launched": true}));
+                }
+                return Err(
+                    "Task already launched; inspect its saved session instead of relaunching"
+                        .to_owned(),
+                );
+            }
+        } else {
+            let commit = git(
+                &[
+                    "-C",
+                    &root_text,
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    &format!("{base_ref}^{{commit}}"),
+                ],
+                DIFF_TIMEOUT,
+            )?;
+            if !(commit.len() >= 40
+                && commit.len() <= 64
+                && commit
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+            {
+                return Err("Base ref did not resolve to a commit".to_owned());
+            }
+            if derived.path.exists()
+                || run_tolerant(
+                    "git",
+                    &[
+                        "-C",
+                        &root_text,
+                        "show-ref",
+                        "--verify",
+                        "--quiet",
+                        &format!("refs/heads/{branch}"),
+                    ],
+                    SHORT_TIMEOUT,
+                )
+                .0 == 0
+            {
+                return Err(
+                    "Worktree path or branch already exists; no unowned files were changed"
+                        .to_owned(),
+                );
+            }
+            let fresh = json!({
+                "operationId": operation_id,
+                "requestDigest": digest,
+                "repository": root_text,
+                "baseRef": base_ref,
+                "baseCommit": commit,
+                "branch": branch,
+                "path": path_text,
+                "name": name,
+                "provider": value_or_null(payload.get("provider")),
+                "transport": payload.get("transport").and_then(Value::as_str).filter(|transport| !transport.is_empty()).unwrap_or("terminal"),
+                "slug": slug,
+                "title": payload.get("title").and_then(Value::as_str).unwrap_or_default(),
+                "presetName": payload.get("preset").and_then(|preset| preset.get("name")).and_then(Value::as_str).unwrap_or_default(),
+                "hasInstructions": truthy_value(payload.get("instructions")),
+                "state": "provisioning",
+                "sitrepSource": sitrep.and_then(|sitrep| sitrep.get("source")).cloned().unwrap_or(Value::Null),
+            });
+            self.save_record(&fresh)?;
+            record = Some(fresh);
+        }
+        let mut record = record.ok_or("Worktree ownership record is invalid".to_owned())?;
+        let mut status = self.state(&record, true)?;
+        if status.get("exists").and_then(Value::as_bool) != Some(true) {
+            if record.get("state").and_then(Value::as_str) != Some("provisioning") {
+                return Err("Owned worktree is missing; inspect before retrying".to_owned());
+            }
+            let parent = derived
+                .path
+                .parent()
+                .ok_or("Owned worktree is missing; inspect before retrying".to_owned())?;
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("Owned worktree could not be created: {error}"))?;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                .map_err(|error| format!("Owned worktree could not be secured: {error}"))?;
+            // Git may have created the branch before the connection dropped.
+            // Reuse only the exact recorded commit; Git itself rejects a
+            // checked-out branch.
+            let existing = run_tolerant(
+                "git",
+                &[
+                    "-C",
+                    &root_text,
+                    "rev-parse",
+                    "--verify",
+                    &format!("refs/heads/{branch}"),
+                ],
+                SHORT_TIMEOUT,
+            );
+            let base_commit = base_commit_text(&record)?;
+            if existing.0 == 0 {
+                if String::from_utf8_lossy(&existing.1).trim() != base_commit {
+                    return Err("Existing task branch changed; inspect before retrying".to_owned());
+                }
+                git(
+                    &["-C", &root_text, "worktree", "add", &path_text, &branch],
+                    LONG_TIMEOUT,
+                )?;
+            } else {
+                git(
+                    &[
+                        "-C",
+                        &root_text,
+                        "worktree",
+                        "add",
+                        "--no-track",
+                        "-b",
+                        &branch,
+                        &path_text,
+                        &base_commit,
+                    ],
+                    LONG_TIMEOUT,
+                )?;
+            }
+            status = self.state(&record, true)?;
+        }
+        if status.get("owned").and_then(Value::as_bool) != Some(true) {
+            return Err(
+                "Worktree ownership cannot be verified; inspect before retrying".to_owned(),
+            );
+        }
+        if sitrep_source(&record)
+            && record.get("state").and_then(Value::as_str) == Some("ready")
+            && sitrep.is_none()
+        {
+            if status.get("active").and_then(Value::as_bool) == Some(true)
+                || !record
+                    .get("sitrepApplied")
+                    .and_then(Value::as_str)
+                    .is_some_and(wt::valid_sha256_hex)
+            {
+                return Err("SitRep recipient is active or its transfer is incomplete".to_owned());
+            }
+            let base_commit = base_commit_text(&record)?;
+            let transferred = run_tolerant(
+                "git",
+                &[
+                    "-C",
+                    &path_text,
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-renames",
+                    "--binary",
+                    "--full-index",
+                    &base_commit,
+                ],
+                DIFF_TIMEOUT,
+            );
+            let untracked = run_tolerant(
+                "git",
+                &[
+                    "-C",
+                    &path_text,
+                    "ls-files",
+                    "--others",
+                    "--exclude-standard",
+                    "-z",
+                ],
+                STATE_TIMEOUT,
+            );
+            if transferred.0 != 0
+                || untracked.0 != 0
+                || !untracked.1.is_empty()
+                || wt::sha256_hex(&transferred.1)
+                    != record
+                        .get("sitrepApplied")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+            {
+                return Err(
+                    "SitRep worktree changed after transfer; inspect before recovery".to_owned(),
+                );
+            }
+        }
+        if recovery {
+            record["requestDigest"] = json!(digest);
+            record["provider"] = value_or_null(payload.get("provider"));
+            record["title"] = json!(
+                payload
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+            );
+            record["presetName"] = json!(
+                payload
+                    .get("preset")
+                    .and_then(|preset| preset.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+            );
+            record["hasInstructions"] = json!(truthy_value(payload.get("instructions")));
+            self.save_record(&record)?;
+        }
+        if status.get("active").and_then(Value::as_bool) == Some(true) {
+            if tmux_option(&name, "@hq_worktree") != operation_id
+                || tmux_option(&name, "@hq_cwd") != path_text
+            {
+                return Err(
+                    "Tmux name belongs to a different session; inspect before retrying".to_owned(),
+                );
+            }
+            record["state"] = json!("launched");
+            self.save_record(&record)?;
+            return Ok(json!({"name": name, "worktree": record, "launched": true}));
+        }
+        let sitrep_digest = sitrep
+            .and_then(|sitrep| sitrep.get("digest").and_then(Value::as_str))
+            .map(str::to_owned);
+        if let Some(sitrep_digest) = &sitrep_digest
+            && record.get("sitrepApplied") != Some(&json!(sitrep_digest.as_str()))
+        {
+            if !patch.is_empty() {
+                if status.get("dirty").and_then(Value::as_bool) == Some(true) {
+                    let reverse = diff_git(
+                        OsStr::new(&path_text),
+                        &apply_args(&["--reverse", "--check"]),
+                        Some(&patch),
+                        wt::SITREP_PATCH_LIMIT,
+                    );
+                    if reverse.is_err() {
+                        return Err("Target worktree changed during SitRep transfer; inspect before retrying".to_owned());
+                    }
+                } else {
+                    let check = diff_git(
+                        OsStr::new(&path_text),
+                        &apply_args(&["--check"]),
+                        Some(&patch),
+                        wt::SITREP_PATCH_LIMIT,
+                    );
+                    if check.is_err() {
+                        return Err("SitRep patch does not apply to the target worktree".to_owned());
+                    }
+                    let applied = diff_git(
+                        OsStr::new(&path_text),
+                        &apply_args(&[]),
+                        Some(&patch),
+                        wt::SITREP_PATCH_LIMIT,
+                    );
+                    if applied.is_err() {
+                        return Err(
+                            "SitRep patch failed; inspect the target worktree before retrying"
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+            record["sitrepApplied"] = json!(sitrep_digest.as_str());
+            self.save_record(&record)?;
+        }
+        if sitrep.is_some() && !patch.is_empty() {
+            let base_commit = base_commit_text(&record)?;
+            let transferred = run_tolerant(
+                "git",
+                &[
+                    "-C",
+                    &path_text,
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-renames",
+                    "--binary",
+                    "--full-index",
+                    &base_commit,
+                ],
+                DIFF_TIMEOUT,
+            );
+            if transferred.0 != 0 || transferred.1 != patch {
+                return Err("Target worktree no longer matches the reviewed SitRep patch; inspect before launching".to_owned());
+            }
+        }
+        record["state"] = json!("ready");
+        self.save_record(&record)?;
+        Ok(json!({"name": name, "worktree": record, "launched": false}))
+    }
+
+    /// Mark the record `launched` once the caller's create step produced a
+    /// tmux session carrying the worktree identity. The identity check is
+    /// the deployed reconciliation: a mismatched name is never adopted.
+    pub fn confirm(&self, payload: &Value) -> Result<Value, String> {
+        let operation_id = payload
+            .get("operationId")
+            .and_then(Value::as_str)
+            .ok_or("Invalid worktree operation ID")?;
+        if !wt::valid_operation_id(operation_id) {
+            return Err("Invalid worktree operation ID".to_owned());
+        }
+        let name = payload
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("Invalid worktree operation ID")?;
+        self.with_lock(operation_id, || {
+            let mut record = self
+                .load_record(operation_id)?
+                .filter(|record| record.get("state") != Some(&json!("archived")))
+                .ok_or("Owned worktree is unavailable".to_owned())?;
+            if record.get("name").and_then(Value::as_str) != Some(name) {
+                return Err("Owned worktree is unavailable".to_owned());
+            }
+            let path_text = record
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("Owned worktree is unavailable".to_owned())?;
+            if tmux_option(name, "@hq_worktree") != operation_id
+                || tmux_option(name, "@hq_cwd") != path_text
+            {
+                return Err(
+                    "Tmux name belongs to a different session; inspect before retrying".to_owned(),
+                );
+            }
+            record["state"] = json!("launched");
+            self.save_record(&record)?;
+            Ok(record)
+        })
+    }
+
+    /// The deployed `worktree_archive`: ownership-path and reviewed-HEAD
+    /// checks, then removal only of a worktree that is owned, inactive,
+    /// clean, and merged.
+    pub fn archive(&self, payload: &Value) -> Result<Value, String> {
+        let operation_id = payload
+            .get("operationId")
+            .and_then(Value::as_str)
+            .ok_or("Invalid worktree operation ID")?;
+        if !wt::valid_operation_id(operation_id) {
+            return Err("Invalid worktree operation ID".to_owned());
+        }
+        let mut record = self
+            .load_record(operation_id)?
+            .filter(|record| record.get("state") != Some(&json!("archived")))
+            .ok_or("Owned worktree is unavailable".to_owned())?;
+        let repository = record
+            .get("repository")
+            .and_then(Value::as_str)
+            .ok_or("Worktree ownership path changed".to_owned())?;
+        let repository_digest = wt::sha256_hex(repository.as_bytes());
+        let expected = self
+            .root
+            .join("paths")
+            .join(&repository_digest[..16])
+            .join(operation_id);
+        if Path::new(
+            record
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        ) != expected
+        {
+            return Err("Worktree ownership path changed".to_owned());
+        }
+        let status = self.state(&record, true)?;
+        if let Some(expected_head) = payload.get("expectedHeadCommit")
+            && !expected_head.is_null()
+            && status.get("headCommit") != Some(expected_head)
+        {
+            return Err("Reviewed worktree HEAD changed before archive".to_owned());
+        }
+        let exists = status.get("exists").and_then(Value::as_bool) == Some(true);
+        let active = status.get("active").and_then(Value::as_bool) == Some(true);
+        if !exists && !active {
+            record["state"] = json!("archived");
+            self.save_record(&record)?;
+            return Ok(record);
+        }
+        if status.get("owned").and_then(Value::as_bool) != Some(true)
+            || active
+            || status.get("dirty").and_then(Value::as_bool) == Some(true)
+            || status.get("merged").and_then(Value::as_bool) != Some(true)
+        {
+            return Err(
+                "Worktree must be owned, inactive, clean, and merged before archive".to_owned(),
+            );
+        }
+        let path_text = record
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("Worktree ownership path changed".to_owned())?;
+        git(
+            &["-C", repository, "worktree", "remove", path_text],
+            LONG_TIMEOUT,
+        )?;
+        record["state"] = json!("archived");
+        self.save_record(&record)?;
+        Ok(record)
+    }
+
+    /// The deployed `diff_unit`: only a launched record whose name matches
+    /// and whose tmux session still carries the worktree identity.
+    fn diff_unit(&self, payload: &Value) -> Result<Value, String> {
+        let operation_id = payload
+            .get("operationId")
+            .and_then(Value::as_str)
+            .ok_or("Invalid worktree operation ID")?;
+        if !wt::valid_operation_id(operation_id) {
+            return Err("Invalid worktree operation ID".to_owned());
+        }
+        let name = payload
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let record = self.load_record(operation_id)?.filter(|record| {
+            record.get("state") == Some(&json!("launched"))
+                && record.get("name") == Some(&json!(name))
+        });
+        let record = record.ok_or("This unit has no owned worktree".to_owned())?;
+        let status = self.state(&record, false)?;
+        let path_text = record
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let record_name = record
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if status.get("owned").and_then(Value::as_bool) != Some(true)
+            || status.get("active").and_then(Value::as_bool) != Some(true)
+            || tmux_option(&record_name, "@hq_worktree") != operation_id
+            || tmux_option(&record_name, "@hq_cwd") != path_text
+        {
+            return Err("Unit/worktree association is unavailable; refresh inventory".to_owned());
+        }
+        Ok(record)
+    }
+
+    fn diff_paths(&self, record: &Value) -> Result<Vec<wt::DiffPath>, String> {
+        let path_text = record
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("This unit has no owned worktree".to_owned())?;
+        let base = [
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--name-only",
+            "-z",
+        ];
+        let staged = diff_git(
+            OsStr::new(path_text),
+            &[
+                OsStr::new("diff"),
+                OsStr::new("--cached"),
+                OsStr::new(base[0]),
+                OsStr::new(base[1]),
+                OsStr::new(base[2]),
+                OsStr::new(base[3]),
+                OsStr::new(base[4]),
+            ],
+            None,
+            wt::DIFF_LIMIT,
+        )?;
+        let changed = diff_git(
+            OsStr::new(path_text),
+            &[
+                OsStr::new("diff"),
+                OsStr::new(base[0]),
+                OsStr::new(base[1]),
+                OsStr::new(base[2]),
+                OsStr::new(base[3]),
+                OsStr::new(base[4]),
+            ],
+            None,
+            wt::DIFF_LIMIT,
+        )?;
+        let untracked = diff_git(
+            OsStr::new(path_text),
+            &[
+                OsStr::new("ls-files"),
+                OsStr::new("--others"),
+                OsStr::new("--exclude-standard"),
+                OsStr::new("-z"),
+            ],
+            None,
+            wt::DIFF_LIMIT,
+        )?;
+        wt::diff_paths(&staged, &changed, &untracked)
+    }
+
+    /// The deployed `diff_files`: the changed-file list without raw bytes.
+    pub fn files(&self, payload: &Value) -> Result<Value, String> {
+        let record = self.diff_unit(payload)?;
+        let entries = self.diff_paths(&record)?;
+        Ok(Value::Array(
+            entries
+                .iter()
+                .map(|entry| {
+                    json!({
+                        "id": entry.id,
+                        "path": String::from_utf8_lossy(&entry.path),
+                        "staged": entry.staged,
+                        "unstaged": entry.unstaged,
+                        "untracked": entry.untracked,
+                    })
+                })
+                .collect(),
+        ))
+    }
+
+    fn diff_file(&self, record: &Value, file: &wt::DiffPath) -> Result<FileDiff, String> {
+        if file.untracked {
+            return Ok(FileDiff {
+                revision: String::new(),
+                staged: Vec::new(),
+                unstaged: Vec::new(),
+                summary: "Untracked file; add it with Git before hunk actions.".to_owned(),
+                binary: false,
+                large: false,
+                header: Vec::new(),
+            });
+        }
+        let path_text = record
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("This unit has no owned worktree".to_owned())?;
+        let options: [&OsStr; 5] = [
+            OsStr::new("--no-ext-diff"),
+            OsStr::new("--no-textconv"),
+            OsStr::new("--no-renames"),
+            OsStr::new("--unified=3"),
+            OsStr::new("--"),
+        ];
+        let file_arg = literal_path_arg(&file.path);
+        let file_arg = file_arg.as_os_str();
+        let outcome = (|| -> Result<(Vec<u8>, Vec<u8>), String> {
+            let mut unstaged_output = Vec::new();
+            let mut staged_output = Vec::new();
+            if file.unstaged {
+                let mut args = vec![OsStr::new("diff")];
+                args.extend_from_slice(&options);
+                args.push(file_arg);
+                unstaged_output = diff_git(OsStr::new(path_text), &args, None, wt::DIFF_LIMIT)?;
+            }
+            if file.staged {
+                let mut args = vec![OsStr::new("diff"), OsStr::new("--cached")];
+                args.extend_from_slice(&options);
+                args.push(file_arg);
+                staged_output = diff_git(OsStr::new(path_text), &args, None, wt::DIFF_LIMIT)?;
+            }
+            Ok((staged_output, unstaged_output))
+        })();
+        let (staged_output, unstaged_output) = match outcome {
+            Ok(pair) => pair,
+            Err(error) => {
+                if error.contains("display limit") {
+                    return Ok(FileDiff {
+                        revision: String::new(),
+                        staged: Vec::new(),
+                        unstaged: Vec::new(),
+                        summary: "Diff exceeds 512 KB; use Git to inspect this file.".to_owned(),
+                        binary: false,
+                        large: true,
+                        header: Vec::new(),
+                    });
+                }
+                return Err(error);
+            }
+        };
+        let mut revision_input = staged_output.clone();
+        revision_input.push(0);
+        revision_input.extend_from_slice(&unstaged_output);
+        let revision = wt::sha256_hex(&revision_input);
+        let (staged_header, staged_hunks, staged_binary, _) = wt::parse_diff(&staged_output);
+        let (unstaged_header, unstaged_hunks, unstaged_binary, _) =
+            wt::parse_diff(&unstaged_output);
+        let summary_source = if unstaged_header.is_empty() {
+            &staged_header
+        } else {
+            &unstaged_header
+        };
+        let summary = String::from_utf8_lossy(summary_source)
+            .chars()
+            .take(4000)
+            .collect::<String>();
+        Ok(FileDiff {
+            revision,
+            staged: staged_hunks,
+            unstaged: unstaged_hunks,
+            summary,
+            binary: staged_binary || unstaged_binary,
+            large: false,
+            header: unstaged_header,
+        })
+    }
+
+    /// The deployed `diff_detail`: one file's hunks and revision, without
+    /// the host-side header.
+    pub fn detail(&self, payload: &Value) -> Result<Value, String> {
+        let record = self.diff_unit(payload)?;
+        let entries = self.diff_paths(&record)?;
+        let file_id = payload
+            .get("fileId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let file = entries
+            .iter()
+            .find(|entry| entry.id == file_id)
+            .ok_or("Changed file is unavailable; refresh the diff".to_owned())?;
+        let diff = self.diff_file(&record, file)?;
+        Ok(json!({
+            "revision": diff.revision,
+            "staged": hunks_json(&diff.staged),
+            "unstaged": hunks_json(&diff.unstaged),
+            "summary": diff.summary,
+            "binary": diff.binary,
+            "large": diff.large,
+        }))
+    }
+
+    /// The deployed `diff_hunk_action`: recompute the raw patch host-side
+    /// (never trust the renderer's bytes), verify the revision twice, and
+    /// apply with a `--check` pass first.
+    pub fn hunk_action(&self, payload: &Value) -> Result<Value, String> {
+        let action = payload
+            .get("operation")
+            .and_then(Value::as_str)
+            .filter(|action| matches!(*action, "stage" | "revert"))
+            .ok_or("Invalid hunk action".to_owned())?;
+        let record = self.diff_unit(payload)?;
+        let entries = self.diff_paths(&record)?;
+        let file_id = payload
+            .get("fileId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let file = entries
+            .iter()
+            .find(|entry| entry.id == file_id && entry.unstaged)
+            .ok_or("Unstaged file is unavailable; refresh the diff".to_owned())?;
+        let detail = self.diff_file(&record, file)?;
+        let revision = payload
+            .get("revision")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if detail.large || detail.binary || detail.revision != revision {
+            return Err("The diff changed; refresh before acting".to_owned());
+        }
+        let hunk_id = payload
+            .get("hunkId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let selected = detail
+            .unstaged
+            .iter()
+            .find(|hunk| hunk.id == hunk_id)
+            .filter(|hunk| hunk.actionable)
+            .ok_or("This hunk cannot be changed here".to_owned())?;
+        // Recompute raw bytes instead of accepting a patch supplied by the
+        // renderer.
+        let path_text = record
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("This unit has no owned worktree".to_owned())?;
+        let file_arg = literal_path_arg(&file.path);
+        let args = vec![
+            OsStr::new("diff"),
+            OsStr::new("--no-ext-diff"),
+            OsStr::new("--no-textconv"),
+            OsStr::new("--no-renames"),
+            OsStr::new("--unified=3"),
+            OsStr::new("--"),
+            file_arg.as_os_str(),
+        ];
+        let source = diff_git(OsStr::new(path_text), &args, None, wt::DIFF_LIMIT)?;
+        let lines = wt::split_lines_keep_ends(&source);
+        let positions: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.starts_with(b"@@ "))
+            .map(|(index, _)| index)
+            .collect();
+        let mut patch: Option<Vec<u8>> = None;
+        for (number, start) in positions.iter().enumerate() {
+            let end = positions.get(number + 1).copied().unwrap_or(lines.len());
+            let raw: Vec<u8> = lines[*start..end].concat();
+            if wt::hunk_id(number, &raw) == selected.id {
+                let mut combined = detail.header.clone();
+                combined.extend_from_slice(&raw);
+                patch = Some(combined);
+                break;
+            }
+        }
+        let patch = patch.ok_or("Hunk changed; refresh before acting".to_owned())?;
+        if self.diff_file(&record, file)?.revision != revision {
+            return Err("The diff changed; refresh before acting".to_owned());
+        }
+        let (check, apply) = if action == "stage" {
+            (["apply", "--cached", "--check"], ["apply", "--cached"])
+        } else {
+            (["apply", "--reverse", "--check"], ["apply", "--reverse"])
+        };
+        let check: Vec<&OsStr> = check.iter().map(OsStr::new).collect();
+        diff_git(
+            OsStr::new(path_text),
+            &check,
+            Some(&patch),
+            HUNK_APPLY_LIMIT,
+        )?;
+        let apply: Vec<&OsStr> = apply.iter().map(OsStr::new).collect();
+        diff_git(
+            OsStr::new(path_text),
+            &apply,
+            Some(&patch),
+            HUNK_APPLY_LIMIT,
+        )?;
+        Ok(json!({"changed": true}))
+    }
+
+    /// The deployed `artifact_read`: an O_NOFOLLOW walk of the owned
+    /// worktree, a regular text file under the size cap, unchanged while
+    /// reading, with an optional revision gate.
+    pub fn artifact_read(&self, payload: &Value) -> Result<Value, String> {
+        let operation_id = payload
+            .get("operationId")
+            .and_then(Value::as_str)
+            .ok_or("Invalid worktree operation ID")?;
+        if !wt::valid_operation_id(operation_id) {
+            return Err("Invalid worktree operation ID".to_owned());
+        }
+        let record = self.load_record(operation_id)?.filter(|record| {
+            self.state(record, false)
+                .map(|status| status.get("owned").and_then(Value::as_bool) == Some(true))
+                .unwrap_or(false)
+        });
+        let record =
+            record.ok_or("Artifact inspection requires an owned managed worktree".to_owned())?;
+        let relative = payload
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("Artifact path must be relative to the owned worktree".to_owned())?;
+        if relative.is_empty()
+            || relative.len() > 4096
+            || relative.starts_with('/')
+            || relative.contains('\\')
+            || relative.contains('\0')
+        {
+            return Err("Artifact path must be relative to the owned worktree".to_owned());
+        }
+        let parts = wt::validate_artifact_path(relative)?;
+        let worktree = Path::new(
+            record
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("Artifact inspection requires an owned managed worktree".to_owned())?,
+        );
+        let directory = open(
+            worktree,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|error| format!("Artifact could not be opened: {error}"))?;
+        let mut directory = directory;
+        for part in &parts[..parts.len() - 1] {
+            directory = openat(
+                &directory,
+                part,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(|error| format!("Artifact could not be opened: {error}"))?;
+        }
+        let file_fd = openat(
+            &directory,
+            parts.last().expect("artifact path has parts"),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|error| format!("Artifact could not be opened: {error}"))?;
+        let mut file = fs::File::from(file_fd);
+        let before = file
+            .metadata()
+            .map_err(|error| format!("Artifact could not be read: {error}"))?;
+        if !before.is_file() || before.len() > wt::ARTIFACT_LIMIT {
+            return Err("Artifact must be a regular text file at most 256000 bytes".to_owned());
+        }
+        let mut data: Vec<u8> = Vec::new();
+        while data.len() as u64 <= wt::ARTIFACT_LIMIT {
+            let mut buffer = [0u8; 16384];
+            let count = file
+                .read(&mut buffer)
+                .map_err(|error| format!("Artifact could not be read: {error}"))?;
+            if count == 0 {
+                break;
+            }
+            data.extend_from_slice(&buffer[..count]);
+        }
+        let after = file
+            .metadata()
+            .map_err(|error| format!("Artifact could not be read: {error}"))?;
+        if data.len() as u64 > wt::ARTIFACT_LIMIT
+            || before.len() != after.len()
+            || before.mtime_nsec() != after.mtime_nsec()
+        {
+            return Err("Artifact changed while reading; refresh and retry".to_owned());
+        }
+        if data.contains(&0) {
+            return Err("Binary artifacts are unsupported".to_owned());
+        }
+        let revision = wt::sha256_hex(&data);
+        if let Some(expected) = payload
+            .get("revision")
+            .and_then(Value::as_str)
+            .filter(|revision| !revision.is_empty())
+            && expected != revision
+        {
+            return Err("Artifact revision changed; refresh before continuing".to_owned());
+        }
+        let text =
+            String::from_utf8(data).map_err(|_| "Binary artifacts are unsupported".to_owned())?;
+        Ok(json!({"path": relative, "revision": revision, "sizeBytes": text.len(), "text": text}))
+    }
+}

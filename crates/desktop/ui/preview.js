@@ -52,6 +52,16 @@ const chatEntryPoints = {
 };
 // Expose the entry point so #98's composer and the preview smoke checks can
 // drive chat through the app's selected host instead of duplicating this wiring.
+// The worktree dispatch surface, one wrapper per deployed action. Each
+// wrapper resolves with the JSON string the Rust side parses.
+window.agentc2Worktree = {
+  list: () => invoke('worktree_list').then(JSON.stringify),
+  archive: (payload) => invoke('worktree_archive', { payload }).then(JSON.stringify),
+  files: (payload) => invoke('worktree_files', { payload }).then(JSON.stringify),
+  detail: (payload) => invoke('worktree_detail', { payload }).then(JSON.stringify),
+  hunk: (payload) => invoke('worktree_hunk', { payload }).then(JSON.stringify),
+};
+
 window.agentc2Chat = {
   get state() { return chatWorker.state; },
   get error() { return chatWorker.error; },
@@ -95,7 +105,8 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
       () => invoke('overwatch_undock'),
       () => invoke('terminal_history').then(JSON.stringify),
       initial,
-      snapshots);
+      snapshots,
+      window.agentc2Worktree);
     } catch (error) {
       if (startup) startup.textContent = 'MOUNT-ERR: ' + error;
       return;
@@ -153,7 +164,8 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     (request) => invoke('terminal_create', request),
     () => chatEntryPoints.capabilities(),
     snapshots,
-    liveChat);
+    liveChat,
+    window.agentc2Worktree);
   startup.remove();
   void establishChatWorker();
   // The preview has no push channel without the tauri event plugin: poll the
