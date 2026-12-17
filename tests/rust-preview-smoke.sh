@@ -298,7 +298,10 @@ fi
 if [[ -n ${AGENTC2_COMPANION_BUILD:-} && ${AGENTC2_PREVIEW_CHECK_PHONE_PAIR:-0} == 1 ]]; then
   (umask 077; "$fixture/package/usr/bin/agentc2-rust-preview" --issue-companion-invitation "$fixture/remote-access.json" "$fixture/invitation" >"$fixture/invitation/link.json")
 fi
-"$fixture/package/usr/bin/agentc2-rust-preview" "${launch[@]}" >"$evidence/native.log" 2>&1 &
+# PTY diagnostics are opt-in and only report state (no behaviour change); the
+# packaged run needs them to say why typed input is dropped rather than losing
+# the reason silently.
+AGENTC2_PREVIEW_PTY_DIAGNOSTICS=1 "$fixture/package/usr/bin/agentc2-rust-preview" "${launch[@]}" >"$evidence/native.log" 2>&1 &
 pid=$!
 window=$(wait_window)
 
