@@ -284,6 +284,21 @@ fn check_action(action: &str) -> Result<(), String> {
     }
 }
 
+fn reset_fault(state: &mut Value, id: Option<&str>) -> Result<(), String> {
+    if id.is_none() || state["fault"]["id"].as_str() != id {
+        return Err("Fault changed; refresh before acting".into());
+    }
+    if matches!(
+        state["fault"]["status"].as_str(),
+        Some("pending" | "attempted" | "unknown")
+    ) {
+        return Err("Inspect the terminal; an uncertain interrupt cannot be rearmed".into());
+    }
+    state["fault"] = Value::Null;
+    clear_streak(state);
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn loop_tool(
     preview: tauri::State<'_, Preview>,
@@ -416,21 +431,7 @@ pub async fn loop_tool(
                 }
             }
         }
-        "reset" => {
-            if fault_id.is_none() || state["fault"]["id"].as_str() != fault_id.as_deref() {
-                return Err("Fault changed; refresh before acting".into());
-            }
-            if matches!(
-                state["fault"]["status"].as_str(),
-                Some("pending" | "attempted" | "unknown")
-            ) {
-                return Err(
-                    "Inspect the terminal; an uncertain interrupt cannot be rearmed".into(),
-                );
-            }
-            state["fault"] = Value::Null;
-            clear_streak(&mut state);
-        }
+        "reset" => reset_fault(&mut state, fault_id.as_deref())?,
         _ => unreachable!("action validated before reading the terminal"),
     }
     if &state != previous {
@@ -641,7 +642,17 @@ exec sleep 30
             .current_document()
             .unwrap();
         assert_eq!(recovered["loopState"][key], review);
-        assert!(check_action("poll").is_ok()); // Poll only observes, even for a restored review.
+        let mut restored = recovered["loopState"][key].clone();
+        assert!(check_action("poll").is_ok());
+        observe(
+            &mut restored,
+            &[],
+            None,
+            &json!({"autoInterrupt":true,"threshold":2}),
+            0,
+        );
+        assert_eq!(restored["fault"]["status"], "review");
+        assert_eq!(restored["fault"]["id"], "fixture");
         assert!(
             check_action("interrupt")
                 .unwrap_err()
@@ -671,6 +682,14 @@ exec sleep 30
         recover_attempt(&mut state);
         observe(&mut state, &events, Some("b"), &policy, now);
         assert_eq!(state["fault"]["status"], "unknown");
+        let before = state.clone();
+        let id = before["fault"]["id"].as_str();
+        assert!(
+            reset_fault(&mut state, id)
+                .unwrap_err()
+                .contains("cannot be rearmed")
+        );
+        assert_eq!(state, before);
         assert_eq!(state["count"], 0);
     }
 }
