@@ -1286,7 +1286,7 @@ fn js_port(value: Option<&Value>) -> Option<u16> {
     Some(number as u16)
 }
 
-fn valid_session_pin(key: &str) -> bool {
+pub(crate) fn valid_session_pin(key: &str) -> bool {
     if !valid_text(key, 300) {
         return false;
     }
@@ -1479,7 +1479,7 @@ fn validate_document(document: &Value) -> io::Result<()> {
 /// beyond its envelope (id/host/repository ownership and the MCP server
 /// details) is preserved verbatim rather than re-validated: settings writes
 /// carry forward what a validated deployed file already holds.
-fn validate_settings(settings: &Value) -> io::Result<()> {
+pub(crate) fn validate_settings(settings: &Value) -> io::Result<()> {
     let object = settings
         .as_object()
         .ok_or_else(|| invalid_data("Invalid configuration"))?;
@@ -1942,7 +1942,7 @@ fn valid_header_name(name: &str) -> bool {
 /// The deployed `validateWorkspace` rules, checked against the raw document:
 /// limits and key shapes are strict, but the structure is preserved rather
 /// than reconstructed, so unknown fields survive.
-fn validate_workspace(workspace: &Value) -> io::Result<()> {
+pub(crate) fn validate_workspace(workspace: &Value) -> io::Result<()> {
     let object = workspace
         .as_object()
         .ok_or_else(|| invalid_data("Invalid workspace"))?;

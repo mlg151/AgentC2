@@ -6,6 +6,7 @@ pub mod companion_gateway;
 pub mod companion_wire;
 pub mod hook_events;
 pub mod launch;
+pub mod peer_state;
 pub mod readiness;
 pub mod terminal;
 pub mod terminal_mirror;
