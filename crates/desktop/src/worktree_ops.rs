@@ -14,6 +14,25 @@ use serde_json::{Value, json};
 
 const UNSUPPORTED: &str = "Isolated worktree launches are only available on Linux";
 
+/// The dispatch refusal for an SSH selection: the worktree service runs
+/// where the host binary runs, and the SSH host does not have the Rust
+/// binary yet. Refusing here — before any local state is touched — is what
+/// keeps an SSH launch from provisioning a local worktree before failing on
+/// the remote path.
+pub(super) const SSH_GAP: &str = "Isolated worktree tasks run where the host binary runs; the selected SSH host does not have the Rust worktree service yet. Use a local host for isolated tasks in this build.";
+
+/// The dispatch's host identity for the local route, or the SSH refusal.
+/// The desktop stamps this into every worktree dispatch so the review scope
+/// names the host the records live on.
+pub(super) fn dispatch_host_id(
+    route: &agentc2_core::terminal::Route<'_>,
+) -> Result<String, String> {
+    match route {
+        agentc2_core::terminal::Route::Local => Ok("local".to_owned()),
+        agentc2_core::terminal::Route::Ssh { .. } => Err(SSH_GAP.to_owned()),
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn service() -> Result<agentc2_host::worktree::Service, String> {
     let root = agentc2_host::worktree::default_root()

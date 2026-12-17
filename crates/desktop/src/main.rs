@@ -399,7 +399,10 @@ async fn local_host_resources(
 }
 
 #[tauri::command]
-async fn worktree_list() -> Result<Value, String> {
+async fn worktree_list(preview: tauri::State<'_, Preview>) -> Result<Value, String> {
+    // An SSH selection is refused before any local state is touched; the
+    // local service only ever serves the local route.
+    crate::worktree_ops::dispatch_host_id(&preview.route())?;
     tauri::async_runtime::spawn_blocking(crate::worktree_ops::list)
         .await
         .map_err(|error| format!("Worktree inventory failed: {error}"))?
@@ -411,41 +414,68 @@ fn worktree_payload(payload: &str) -> Result<Value, String> {
     serde_json::from_str(payload).map_err(|_| "Invalid worktree request".to_owned())
 }
 
+/// Stamp the dispatch's host identity into the review scope, exactly as the
+/// deployed renderer includes `hostId` in its diff dispatch. The service
+/// keys records by name and operation id, as the deployed helper does; the
+/// host id names where those records live.
+fn with_worktree_host(mut payload: Value, host_id: String) -> Value {
+    payload["hostId"] = Value::String(host_id);
+    payload
+}
+
 #[tauri::command]
-async fn worktree_archive(payload: String) -> Result<Value, String> {
+async fn worktree_archive(payload: String, preview: tauri::State<'_, Preview>) -> Result<Value, String> {
     let payload = worktree_payload(&payload)?;
+    let host_id = crate::worktree_ops::dispatch_host_id(&preview.route())?;
+    // Archive coordinates with launch under the deployed shared history
+    // lock: it can never remove a clean directory between prepare and
+    // create, and a launch in flight blocks it exactly as the deployed
+    // history lock does.
+    let _history_lock = crate::session_ops::acquire_history_lock(
+        &agentc2_core::terminal::Route::Local,
+        &preview.home,
+    )?;
+    let payload = with_worktree_host(payload, host_id);
     tauri::async_runtime::spawn_blocking(move || crate::worktree_ops::archive(&payload))
         .await
         .map_err(|error| format!("Worktree archive failed: {error}"))?
 }
 
 #[tauri::command]
-async fn worktree_files(payload: String) -> Result<Value, String> {
+async fn worktree_files(payload: String, preview: tauri::State<'_, Preview>) -> Result<Value, String> {
     let payload = worktree_payload(&payload)?;
+    let host_id = crate::worktree_ops::dispatch_host_id(&preview.route())?;
+    let payload = with_worktree_host(payload, host_id);
     tauri::async_runtime::spawn_blocking(move || crate::worktree_ops::files(&payload))
         .await
         .map_err(|error| format!("Worktree diff failed: {error}"))?
 }
 
 #[tauri::command]
-async fn worktree_detail(payload: String) -> Result<Value, String> {
+async fn worktree_detail(payload: String, preview: tauri::State<'_, Preview>) -> Result<Value, String> {
     let payload = worktree_payload(&payload)?;
+    let host_id = crate::worktree_ops::dispatch_host_id(&preview.route())?;
+    let payload = with_worktree_host(payload, host_id);
     tauri::async_runtime::spawn_blocking(move || crate::worktree_ops::detail(&payload))
         .await
         .map_err(|error| format!("Worktree diff failed: {error}"))?
 }
 
 #[tauri::command]
-async fn worktree_hunk(payload: String) -> Result<Value, String> {
+async fn worktree_hunk(payload: String, preview: tauri::State<'_, Preview>) -> Result<Value, String> {
     let payload = worktree_payload(&payload)?;
+    let host_id = crate::worktree_ops::dispatch_host_id(&preview.route())?;
+    let payload = with_worktree_host(payload, host_id);
     tauri::async_runtime::spawn_blocking(move || crate::worktree_ops::hunk(&payload))
         .await
         .map_err(|error| format!("Worktree diff failed: {error}"))?
 }
 
 #[tauri::command]
-async fn worktree_artifact(payload: String) -> Result<Value, String> {
+async fn worktree_artifact(payload: String, preview: tauri::State<'_, Preview>) -> Result<Value, String> {
     let payload = worktree_payload(&payload)?;
+    let host_id = crate::worktree_ops::dispatch_host_id(&preview.route())?;
+    let payload = with_worktree_host(payload, host_id);
     tauri::async_runtime::spawn_blocking(move || crate::worktree_ops::artifact(&payload))
         .await
         .map_err(|error| format!("Worktree diff failed: {error}"))?

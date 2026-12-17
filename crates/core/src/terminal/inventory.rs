@@ -4,7 +4,7 @@ use portable_pty::CommandBuilder;
 use serde::Serialize;
 use tokio::time::timeout;
 
-use super::{Route, read_tmux, tmux_command, validate_name};
+use super::{Route, read_tmux, read_tmux_output, tmux_command, validate_name};
 
 // tmux substitutes underscores for tabs in the C locale (common over SSH).
 const FORMAT: &str = concat!(
@@ -52,6 +52,52 @@ fn inventory_command(route: Route<'_>, home: &Path) -> io::Result<CommandBuilder
 
 /// End a managed session on the host with `tmux kill-session`, as the deployed
 /// stop does. The caller owns the ownership checks; this only sends the command.
+/// Kill the session a resolved id points at. Session ids are unique per
+/// server and never reused by a live session, so the kill binds to the
+/// exact session the caller reconciled or created — never to a name that
+/// could resolve to another target.
+pub async fn kill_session_by_id(route: Route<'_>, home: &Path, id: &str) -> io::Result<()> {
+    let command = tmux_command(route, home, false, &["kill-session", "-t", id])?;
+    timeout(Duration::from_secs(15), read_tmux(&command, 64 * 1024))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux kill timed out"))?
+        .map(|_| ())
+}
+
+/// Read one tmux session option verbatim through a resolved session id,
+/// propagating host and tmux failures instead of reading them as absent.
+/// An unset option is `Ok(None)`; a session that died since the caller
+/// resolved its id also reads `Ok(None)`, and any other failure is `Err`.
+pub async fn session_option_checked(
+    route: Route<'_>,
+    home: &Path,
+    id: &str,
+    option: &str,
+) -> io::Result<Option<String>> {
+    let command = tmux_command(
+        route,
+        home,
+        false,
+        &["show-options", "-qv", "-t", id, option],
+    )?;
+    let (success, bytes, stderr) =
+        timeout(Duration::from_secs(15), read_tmux_output(&command, 64 * 1024))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux option read timed out"))??;
+    if success {
+        let value = String::from_utf8_lossy(&bytes).trim().to_owned();
+        return Ok((!value.is_empty()).then_some(value));
+    }
+    let message = String::from_utf8_lossy(&stderr);
+    if message.contains("no server running") || message.contains("can't find session") {
+        return Ok(None);
+    }
+    Err(io::Error::other(format!(
+        "tmux option read failed: {}",
+        message.trim()
+    )))
+}
+
 pub async fn kill_session(route: Route<'_>, home: &Path, name: &str) -> io::Result<()> {
     // The session's unique id binds the kill to the exact session: a bare or
     // `=`-prefixed name can resolve to another target once this one is gone.
@@ -113,6 +159,60 @@ pub async fn session_id(route: Route<'_>, home: &Path, name: &str) -> io::Result
         }
     }
     Ok(None)
+}
+
+/// Confirmed session presence for launch reconciliation: `Ok(Some(id))`
+/// when the exact name is live, `Ok(None)` only when the host proves
+/// absence — a clean tmux server with no such session — and `Err` whenever
+/// the state is unknown: a timeout, an unreachable host, or any tmux
+/// failure that is not a clean "no server running". Launch cleanup must
+/// never read an unknown state as absence and kill by name.
+pub async fn session_presence(
+    route: Route<'_>,
+    home: &Path,
+    name: &str,
+) -> io::Result<Option<String>> {
+    validate_name(name)?;
+    let command = tmux_command(
+        route,
+        home,
+        false,
+        &["list-sessions", "-F", "#{session_id}\t#{session_name}"],
+    )?;
+    let (success, bytes, stderr) = timeout(Duration::from_secs(15), read_tmux_output(&command, 64 * 1024))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux session listing timed out"))??;
+    if success {
+        for line in String::from_utf8_lossy(&bytes).lines() {
+            let Some((id, session_name)) = line.split_once('\t') else {
+                continue;
+            };
+            if session_name == name
+                && id.strip_prefix('$').is_some_and(|digits| {
+                    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+                })
+            {
+                return Ok(Some(id.to_owned()));
+            }
+        }
+        return Ok(None);
+    }
+    // A clean tmux server proves absence, exactly as the deployed helper
+    // reads it: either the server socket is simply not there, or its
+    // directory was never created. Any other failure — an unreachable
+    // host, a permission problem, a tmux crash — is an unknown state,
+    // never a cleanup licence.
+    let message = String::from_utf8_lossy(&stderr);
+    if message.contains("no server running")
+        || (message.contains("error connecting to")
+            && message.contains("No such file or directory"))
+    {
+        return Ok(None);
+    }
+    Err(io::Error::other(format!(
+        "tmux session listing failed: {}",
+        message.trim()
+    )))
 }
 
 /// Whether a session with this exact name exists right now. Retries and

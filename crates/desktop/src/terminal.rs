@@ -18,7 +18,7 @@ use tokio::sync::watch;
 pub(super) struct Preview {
     terminal: Mutex<Option<Terminal>>,
     ssh: Option<(String, u16)>,
-    home: PathBuf,
+    pub(super) home: PathBuf,
     // Readers share; attach, detach, and reconnect take it exclusively so a
     // listing can never overlap a selection change.
     listing: tokio::sync::RwLock<()>,
@@ -113,7 +113,7 @@ impl Preview {
             })
     }
 
-    fn route(&self) -> Route<'_> {
+    pub(super) fn route(&self) -> Route<'_> {
         self.ssh
             .as_ref()
             .map_or(Route::Local, |(target, port)| Route::Ssh {
@@ -247,6 +247,14 @@ pub(super) async fn terminal_create(
         .as_ref()
         .is_some_and(|terminal| terminal.shared.is_some());
     ensure_unshared(shared)?;
+    // The deployed createSession holds the host's history lock for the
+    // whole action. The worktree provision, the session create, and the
+    // confirmation are one serialized unit on the execution host, so a
+    // concurrent launch, archive, or cleanup can never interleave with
+    // them: two callers can never both receive `ready`, and archive can
+    // never remove a directory between prepare and create.
+    let _history_lock =
+        super::session_ops::acquire_history_lock(&preview.route(), &preview.home)?;
     let request = super::session_ops::CreateRequest {
         provider,
         preset_id,
@@ -308,6 +316,12 @@ pub(super) async fn terminal_create(
             .worktree
             .as_ref()
             .expect("operation id came from the worktree object");
+        // An SSH selection is refused before any local state is touched:
+        // the worktree service runs where the host binary runs, and the SSH
+        // host does not have the Rust binary yet. This keeps an SSH launch
+        // from provisioning a local worktree before failing on the remote
+        // path.
+        crate::worktree_ops::dispatch_host_id(&preview.route())?;
         let preset = (!plan.preset_id.is_empty())
             .then(|| workspace_preset_raw(workspace.inner(), &plan.preset_id, &plan.provider))
             .flatten();
@@ -377,12 +391,35 @@ pub(super) async fn terminal_create(
             &preview.home,
             &name,
             &plan,
-            host,
+            host.clone(),
             request.conversation_id.as_deref(),
             worktree_operation.as_deref(),
         )
         .await?;
         if let Some(operation_id) = &worktree_operation {
+            // A stamped placeholder can exist before the worker command was
+            // delivered. For structured chat the durable receipt decides
+            // whether the create is real: only a settled receipt confirms
+            // the launch, an unknown receipt stays resolvable by retry, and
+            // a failed receipt surfaces the error. The command is never
+            // replayed.
+            let receipt = crate::chat_connect::create_receipt_state(
+                host.clone(),
+                &agentc2_core::launch::chat_command_id(&name),
+            )
+            .await?;
+            match receipt.as_deref() {
+                Some("accepted") | Some("dispatching") | Some("completed") => {}
+                Some("failed") => {
+                    return Err(
+                        "The structured chat create failed; inspect the session before retrying"
+                            .into(),
+                    );
+                }
+                _ => {
+                    return Err("The structured chat create is unresolved; the placeholder stays ready until the worker's journal settles it. Retry to resolve it — the command is never replayed.".into());
+                }
+            }
             super::worktree_ops::confirm(operation_id, &name)?;
         }
         // A created session is reported even when the attach fails: the user
