@@ -272,6 +272,16 @@ pub async fn exercise_tool(
         }
         "inspect" | "verify" => {
             let verify = action == "verify";
+            if verify {
+                if !old["promotion"].is_null() {
+                    return Err(
+                        "A promotion is already recorded; inspect without rerunning verification"
+                            .into(),
+                    );
+                }
+                record["contestants"][row]["evidence"] = json!({"checking":new_command_id()});
+                save(old, &record)?;
+            }
             let result = remote(inspect(
                 if verify {
                     old["testCommand"].as_str().unwrap_or_default()
@@ -285,8 +295,9 @@ pub async fn exercise_tool(
                 if !marked && result["active"] == true {
                     return Err("Mark this active contestant complete before verification".into());
                 }
+                let checking = record.clone();
                 record["contestants"][row]["evidence"] = json!({"revision":result["revision"],"test":result["test"],"verifiedAt":time(),"explicitCompletion":true});
-                save(old, &record)?;
+                save(&checking, &record)?;
             }
             Ok(result)
         }

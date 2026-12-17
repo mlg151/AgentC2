@@ -489,7 +489,13 @@ impl WorkspaceStore {
     }
 
     /// Update one deployed loop-breaker record without replacing sibling units.
-    pub fn save_loop_unit(&self, key: &str, previous: &Value, next: Value) -> io::Result<()> {
+    pub fn save_loop_unit(
+        &self,
+        key: &str,
+        previous: &Value,
+        next: Value,
+        settings: Option<&Value>,
+    ) -> io::Result<()> {
         if !valid_session_pin(key) || !next.is_object() {
             return Err(invalid_input("Invalid loop-breaker unit"));
         }
@@ -498,7 +504,9 @@ impl WorkspaceStore {
                 .as_object()
                 .cloned()
                 .unwrap_or_default();
-            if units.get(key).unwrap_or(&Value::Null) != previous {
+            if units.get(key).unwrap_or(&Value::Null) != previous
+                || settings.is_some_and(|expected| expected != &document["settings"])
+            {
                 return Err(invalid_input("Fault changed; refresh before acting"));
             }
             if !units.contains_key(key) && units.len() >= 500 {

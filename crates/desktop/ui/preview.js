@@ -69,6 +69,20 @@ window.agentc2Chat = {
   ...chatEntryPoints,
 };
 
+function appendSessionTool(panel) {
+  const main = document.querySelector('main');
+  if (!main) return;
+  let shelf = main.querySelector('.session-tool-shelf');
+  if (!shelf) {
+    shelf = document.createElement('section');
+    shelf.className = 'session-tool-shelf';
+    shelf.setAttribute('aria-label', 'Session tools');
+    main.append(shelf);
+  }
+  panel.setAttribute('name', 'session-tools');
+  shelf.append(panel);
+}
+
 function setLocalPresets(select, provider, workspace) {
   const localIds = new Set(workspace?.settings?.hosts?.filter(host => host.enabled && host.kind === 'local').map(host => host.id));
   const presets = workspace?.settings?.presets?.filter(preset => preset.provider === provider && (!preset.hostId || localIds.has(preset.hostId))) || [];
@@ -127,8 +141,11 @@ function mountSitRep(workspace) {
         const test = result.test;
         status.textContent = [reviewed ? 'Ready for your review.' : 'Transfer blocked.', `Source: ${result.source.name} · ${result.source.branch}\nBase: ${result.source.baseCommit}\nTarget: ${result.target.repository}`, result.target.reason, ...(result.warnings || []), `Patch: ${result.patchBytes} bytes${result.patchPreviewTruncated ? ' (preview truncated)' : ''}`, test ? `Test: ${test.command}\n${test.timedOut ? 'Timed out' : `Exit: ${test.exitCode}`}\n${test.output}` : 'No test was run.', result.patchPreview].filter(Boolean).join('\n\n');
       } else if (action === 'launch') {
-        status.textContent = `Recipient created: ${result.name}${result.attached ? '' : ' (attach from the session list)'}`;
-        operationId = crypto.randomUUID().replaceAll('-', '');
+        if (result.launched === false) status.textContent = String(result.error);
+        else {
+          status.textContent = `Recipient created: ${result.name}${result.attached ? '' : ' (attach from the session list)'}`;
+          operationId = crypto.randomUUID().replaceAll('-', '');
+        }
         launched = false;
       } else {
         status.textContent = launched ? 'Review closed. Inspect owned worktrees for any recipient before starting another handoff.' : 'SitRep cancelled. No recipient was launched.';
@@ -144,7 +161,7 @@ function mountSitRep(workspace) {
   };
   launch.onclick = () => { if (reviewed) void run('launch', reviewed); };
   cancel.onclick = () => run('cancel', null);
-  document.querySelector('main')?.append(panel);
+  appendSessionTool(panel);
 }
 
 function mountLoopBreaker(workspace) {
@@ -158,16 +175,27 @@ function mountLoopBreaker(workspace) {
     <p role="status"></p>`;
   const status = panel.querySelector('[role=status]');
   const buttons = [...panel.querySelectorAll('button')];
+  const summary = panel.querySelector('summary');
   let fault;
-  for (const button of buttons) button.onclick = async () => {
-    buttons.forEach(button => { button.disabled = true; });
+  let busy = false;
+  async function run(action) {
+    if (busy) return;
+    busy = true;
     try {
-      fault = await invoke('loop_tool', { action: button.dataset.action, faultId: fault?.id || null });
+      fault = await invoke('loop_tool', { action, faultId: fault?.id || null });
       status.textContent = fault ? [fault.label, fault.detail, fault.status, fault.result].filter(Boolean).join(' · ') : 'No current confirmed fault.';
-    } catch (error) { fault = null; status.textContent = String(error); }
-    buttons.forEach(button => { button.disabled = button.dataset.action === 'interrupt' ? fault?.status !== 'review' : button.dataset.action === 'reset' && !fault; });
-  };
-  document.querySelector('main')?.append(panel);
+    } catch (error) {
+      fault = null;
+      if (action !== 'poll' || panel.open) status.textContent = String(error);
+    } finally {
+      summary.textContent = fault ? `Loop Breaker · ${fault.status}` : 'Loop Breaker';
+      buttons.forEach(button => { button.disabled = button.dataset.action === 'interrupt' ? fault?.status !== 'review' : button.dataset.action === 'reset' && !fault; });
+      busy = false;
+    }
+  }
+  for (const button of buttons) button.onclick = () => run(button.dataset.action);
+  setInterval(() => { if (document.visibilityState === 'visible') void run('poll'); }, 3000);
+  appendSessionTool(panel);
 }
 
 function mountExercises(workspace) {
@@ -224,7 +252,7 @@ function mountExercises(workspace) {
       const card = document.createElement('section');
       const title = document.createElement('h3');
       const evidence = snapshots.get(item.id);
-      const saved = item.evidence?.revision === evidence?.revision || !evidence ? item.evidence : null;
+      const saved = item.evidence?.revision && (!evidence || item.evidence.revision === evidence.revision) ? item.evidence : null;
       const test = saved?.test;
       title.textContent = `${item.provider} · ${item.state}${item.name ? ` · ${item.name}` : ''}`;
       const details = document.createElement('pre');
@@ -295,7 +323,7 @@ function mountExercises(workspace) {
   discard.onclick = () => run('cancelReview');
   panel.addEventListener('toggle', () => { if (panel.open) void run('list'); });
   render();
-  document.querySelector('main')?.append(panel);
+  appendSessionTool(panel);
 }
 
 function mountFlashTraffic() {
@@ -339,7 +367,7 @@ function mountFlashTraffic() {
   }
   refresh.onclick = show;
   panel.addEventListener('toggle', () => { if (panel.open) void show(); });
-  document.querySelector('main')?.append(panel);
+  appendSessionTool(panel);
 }
 
 function mountOpOrders(workspace) {
@@ -408,7 +436,7 @@ function mountOpOrders(workspace) {
       syncButtons();
     }
   }));
-  document.querySelector('main')?.append(panel);
+  appendSessionTool(panel);
 }
 
 Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invoke('attention_inbox')]).then(([, workspace, chat, inbox]) => {

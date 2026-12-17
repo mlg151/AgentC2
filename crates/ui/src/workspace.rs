@@ -569,14 +569,29 @@ pub(super) fn workspace_panel(
     // into the draft, so "Save settings" sends exactly what is on screen.
     let edit_setting = move |array_key: &str, index: usize, field: &str, new_value: Value| {
         settings_draft.update(|draft| {
-            if let Some(value) = draft
+            if let Some(item) = draft
                 .as_mut()
                 .and_then(|draft| draft.get_mut(array_key))
                 .and_then(Value::as_array_mut)
                 .and_then(|items| items.get_mut(index))
-                .and_then(|item| item.get_mut(field))
+                .and_then(Value::as_object_mut)
             {
-                *value = new_value;
+                item.insert(field.to_owned(), new_value);
+            }
+        });
+    };
+    let edit_loop = move |index: usize, field: &str, enabled: bool| {
+        settings_draft.update(|draft| {
+            if let Some(preset) = draft
+                .as_mut()
+                .and_then(|draft| draft["presets"].as_array_mut())
+                .and_then(|presets| presets.get_mut(index))
+                .filter(|preset| preset["provider"] == "claude")
+            {
+                if !preset["loopBreaker"].is_object() {
+                    preset["loopBreaker"] = json!({});
+                }
+                preset["loopBreaker"][field] = json!(enabled);
             }
         });
     };
@@ -624,6 +639,9 @@ pub(super) fn workspace_panel(
                     "name": "New preset",
                     "provider": "codex",
                     "command": "codex",
+                    "args": "",
+                    "cwd": "",
+                    "instructions": "",
                 }));
             }
         });
@@ -908,11 +926,27 @@ pub(super) fn workspace_panel(
                                 on:input=move |event| {
                                     edit_setting("presets", index, "name", json!(event_target_value(&event)));
                                 } /></label>
+                        <label>"Provider "
+                            <select prop:value=preset["provider"].as_str().unwrap_or_default().to_owned()
+                                on:change=move |event| edit_setting("presets", index, "provider", json!(event_target_value(&event)))>
+                                <option value="codex">"Codex"</option>
+                                <option value="claude">"Claude"</option>
+                                <option value="antigravity">"Antigravity"</option>
+                                <option value="opencode">"OpenCode"</option>
+                            </select></label>
                         <label for=command_for>"Command "
                             <input id=command_input type="text" maxlength="200" prop:value=command
                                 on:input=move |event| {
                                     edit_setting("presets", index, "command", json!(event_target_value(&event)));
                                 } /></label>
+                        {(preset["provider"] == "claude").then(|| view! {
+                            <label><input type="checkbox" prop:checked=preset["attentionHooks"] == true
+                                on:change=move |event| edit_setting("presets", index, "attentionHooks", json!(event_target_checked(&event))) />"Claude attention hooks"</label>
+                            <label><input type="checkbox" prop:checked=preset["loopBreaker"]["enabled"] == true
+                                on:change=move |event| edit_loop(index, "enabled", event_target_checked(&event)) />"Detect repeated confirmed failures"</label>
+                            <label><input type="checkbox" prop:checked=preset["loopBreaker"]["autoInterrupt"] == true
+                                on:change=move |event| edit_loop(index, "autoInterrupt", event_target_checked(&event)) />"Automatically interrupt the attached faulted Claude terminal"</label>
+                        })}
                         <button type="button" on:click=move |_| remove_setting("presets", index)>"Remove preset"</button>
                     </li>
                 }

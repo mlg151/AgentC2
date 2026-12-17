@@ -383,11 +383,14 @@ pub(super) async fn terminal_create(
     // A plain terminal launch runs the account's login shell, resolved on the
     // host; provider launches never need it.
     let shell = super::session_ops::login_shell(preview.route(), &preview.home).await;
-    let plan = super::session_ops::provider_plan(
+    let hook_path = (cfg!(target_os = "linux") && preview.selected_chat_host().is_none())
+        .then(|| super::loop_breaker::hook_path(&preview.home, &name));
+    let plan = super::session_ops::provider_plan_with_hook(
         &request,
         &workspace_presets(workspace.inner()),
         &shell,
         workspace_roe_default(workspace.inner()).as_deref(),
+        hook_path.as_deref().and_then(std::path::Path::to_str),
     )?;
     // The deployed create resolves an empty working directory to the host's
     // home and refuses a directory that does not exist; never fall back to
@@ -531,6 +534,15 @@ pub(super) async fn terminal_create(
             attached,
             error: None,
         });
+    }
+    if plan.install_hook
+        && agentc2_core::terminal::session_presence(preview.route(), &preview.home, &name)
+            .await
+            .map_err(|error| error.to_string())?
+            .is_none()
+    {
+        super::loop_breaker::install_hook(&preview.home, &name)
+            .map_err(|error| format!("Could not install the Claude attention hook: {error}"))?;
     }
     let launch = super::session_ops::ProviderLaunch {
         provider: &plan.provider,

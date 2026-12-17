@@ -215,12 +215,16 @@ fn live_bootstrap(
     workspace: Option<&Arc<WorkspaceStore>>,
     production: bool,
 ) -> Bootstrap {
+    let mut capabilities = bootstrap.capabilities.clone();
+    // Reviewed desktop tools have no Rust phone mutation dispatcher. The PWA
+    // keeps supported notes and diff actions, but doesn't offer dead controls.
+    capabilities.push("session-tools:desktop-only".into());
     let Some(workspace) = workspace else {
         return Bootstrap {
             settings: bootstrap.settings.clone(),
             metadata: bootstrap.metadata.clone(),
             attention: attention.clone(),
-            capabilities: bootstrap.capabilities.clone(),
+            capabilities,
         };
     };
     let settings = if production {
@@ -237,7 +241,6 @@ fn live_bootstrap(
     let metadata = workspace
         .metadata_summary()
         .unwrap_or_else(|_| bootstrap.metadata.clone());
-    let mut capabilities = bootstrap.capabilities.clone();
     capabilities.extend(["metadata:read".into(), "metadata:update".into()]);
     Bootstrap {
         settings,

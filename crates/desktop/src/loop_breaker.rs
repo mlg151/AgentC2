@@ -9,6 +9,73 @@ use serde_json::{Value, json};
 
 use crate::{WorkspaceHandle, terminal::Preview};
 
+pub(super) fn hook_path(home: &std::path::Path, name: &str) -> std::path::PathBuf {
+    home.join(agentc2_core::hook_events::HOOK_ROOT)
+        .join(name)
+        .join("hook.py")
+}
+
+pub(super) fn install_hook(home: &std::path::Path, name: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::{
+            fs,
+            io::Write,
+            os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        };
+        let unsafe_path =
+            || std::io::Error::other("Claude attention hook path is unsafe or changed");
+        if !super::session_ops::is_managed(name) {
+            return Err(unsafe_path());
+        }
+        let root = home.join(agentc2_core::hook_events::HOOK_ROOT);
+        let directory = root.join(name);
+        for path in [home.join(".cache"), root, directory.clone()] {
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            let meta = fs::symlink_metadata(&path)?;
+            if !meta.is_dir() || (path == directory && meta.mode() & 0o077 != 0) {
+                return Err(unsafe_path());
+            }
+        }
+        let path = hook_path(home, name);
+        let source = include_bytes!("../../../electron/session-hook.py");
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(source)?;
+                file.sync_all()
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(&path)?;
+                if !meta.is_file()
+                    || meta.len() != source.len() as u64
+                    || meta.mode() & 0o077 != 0
+                    || fs::read(path)? != source
+                {
+                    return Err(unsafe_path());
+                }
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (home, name);
+        Err(std::io::Error::other(
+            "Claude attention hook installation requires a local Linux host",
+        ))
+    }
+}
+
 fn clear_streak(state: &mut Value) {
     state["signature"] = json!("");
     state["count"] = json!(0);
@@ -43,6 +110,10 @@ fn signature(value: &str) -> bool {
 }
 
 fn observe(state: &mut Value, events: &[HookEvent], head: Option<&str>, policy: &Value, now: i64) {
+    // An unreadable owned worktree is not stationary evidence.
+    if head.is_none() && state["headCommit"].is_string() {
+        return;
+    }
     let cursor = state["cursor"].as_str().filter(|value| !value.is_empty());
     let previous = cursor.and_then(|id| events.iter().position(|event| event.id == id));
     let changed = head
@@ -120,6 +191,55 @@ fn observe(state: &mut Value, events: &[HookEvent], head: Option<&str>, policy: 
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct InterruptTarget {
+    generation: String,
+    pane: String,
+    started: i64,
+}
+
+async fn interrupt_target(
+    preview: &Preview,
+    session_id: &str,
+    name: &str,
+) -> Result<InterruptTarget, String> {
+    let output = terminal::run_tmux_output(
+        preview.route(),
+        &preview.home,
+        &[
+            "display-message",
+            "-p",
+            "-t",
+            session_id,
+            "#{session_name} #{session_created} #{pid} #{pane_id} #{pane_dead} #{q:@hq_provider}",
+        ],
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    let output = std::str::from_utf8(&output).map_err(|error| error.to_string())?;
+    let parts: Vec<_> = output.split_ascii_whitespace().collect();
+    let [current, created, server, pane, "0", "claude"] = parts.as_slice() else {
+        return Err("No verified live Claude pane".into());
+    };
+    if *current != name
+        || !pane
+            .strip_prefix('%')
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return Err("Claude terminal target changed".into());
+    }
+    let started = created
+        .parse::<i64>()
+        .ok()
+        .and_then(|time| time.checked_mul(1000))
+        .ok_or("Invalid session start")?;
+    Ok(InterruptTarget {
+        generation: format!("{server}/{session_id}/{created}"),
+        pane: (*pane).to_owned(),
+        started,
+    })
+}
+
 #[tauri::command]
 pub async fn loop_tool(
     preview: tauri::State<'_, Preview>,
@@ -136,17 +256,43 @@ pub async fn loop_tool(
         return Err("Loop Breaker currently reads verified local Claude hooks only".into());
     }
     let (_selection, name) = preview.tool_scope(action != "review").await?;
-    crate::session_ops::verify_owner(preview.route(), &preview.home, &name).await?;
-    let option = |key| terminal::session_option(preview.route(), &preview.home, &name, key);
-    if option("@hq_provider").await.as_deref() != Some("claude")
-        || option("@hq_chat_session_id").await.is_some()
-    {
-        return Err("Loop Breaker is available for verified Claude terminal sessions only".into());
-    }
-    let preset = option("@hq_preset_id")
+    let route = preview.route();
+    let home = &preview.home;
+    let session_id = terminal::session_presence(route, home, &name)
         .await
-        .filter(|id| !id.is_empty())
-        .ok_or("This terminal has no eligible preset")?;
+        .map_err(|error| error.to_string())?
+        .ok_or("Target session is unavailable")?;
+    let inventory = terminal::list_sessions(route, home)
+        .await
+        .map_err(|error| error.to_string())?;
+    let unit = inventory
+        .iter()
+        .find(|unit| {
+            unit.id == name
+                && unit.kind == "managed"
+                && unit.provider == "claude"
+                && unit.state == "live"
+        })
+        .ok_or("Loop Breaker is available for verified live Claude terminals only")?;
+    let option = |key| terminal::session_option_checked(route, home, &session_id, key);
+    if option("@hq_chat_session_id")
+        .await
+        .map_err(|error| error.to_string())?
+        .is_some()
+        || option("@hq_provider")
+            .await
+            .map_err(|error| error.to_string())?
+            .as_deref()
+            != Some("claude")
+        || option("@hq_preset_id")
+            .await
+            .map_err(|error| error.to_string())?
+            .as_deref()
+            != Some(&unit.preset_id)
+    {
+        return Err("Loop Breaker target or provider changed".into());
+    }
+    let target = interrupt_target(&preview, &session_id, &name).await?;
     let document = store
         .current_document()
         .map_err(|error| error.to_string())?;
@@ -162,7 +308,7 @@ pub async fn loop_tool(
         .into_iter()
         .flatten()
         .find(|item| {
-            item["id"] == preset
+            item["id"] == unit.preset_id
                 && item["provider"] == "claude"
                 && item["attentionHooks"] == true
                 && item["loopBreaker"]["enabled"] == true
@@ -178,74 +324,110 @@ pub async fn loop_tool(
     } else {
         json!({ "fault":null })
     };
-    let save = |old: &Value, state: &Value| {
+    let save = |old: &Value, state: &Value, bind_settings: bool| {
         store
-            .save_loop_unit(&key, old, state.clone())
+            .save_loop_unit(
+                &key,
+                old,
+                state.clone(),
+                bind_settings.then_some(&document["settings"]),
+            )
             .map_err(|error| error.to_string())
     };
+    let mut interrupt = false;
     match action.as_str() {
-        "review" => {
+        "review" | "poll" => {
             recover_attempt(&mut state);
-            let head = if option("@hq_worktree").await.is_some() {
-                match option("@hq_cwd").await {
-                    Some(cwd) => terminal::run_host_command(
-                        preview.route(),
-                        &preview.home,
-                        &["git", "-C", &cwd, "rev-parse", "HEAD"],
-                    )
-                    .await
-                    .ok()
-                    .map(|head| head.trim().to_owned()),
-                    None => None,
+            if !state["fault"].is_null()
+                && state["fault"]["generation"] != target.generation
+                && state["fault"]["status"] == "review"
+            {
+                state["fault"]["status"] = json!("unknown");
+                state["fault"]["result"] = json!(
+                    "The original Claude terminal could not be verified. No interrupt was sent."
+                );
+            }
+            let mut head = None;
+            if !unit.worktree_operation.is_empty() {
+                head = terminal::run_host_command(
+                    route,
+                    home,
+                    &["git", "-C", &unit.cwd, "rev-parse", "HEAD"],
+                )
+                .await
+                .ok()
+                .map(|head| head.trim().to_owned());
+            }
+            if unit.worktree_operation.is_empty() || head.is_some() {
+                let events: Vec<_> = read_events(home, &name)
+                    .into_iter()
+                    .filter(|event| parse_time_ms(&event.at).is_some_and(|at| at >= target.started))
+                    .collect();
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64;
+                let new_fault = state["fault"].is_null();
+                observe(&mut state, &events, head.as_deref(), policy, now);
+                if new_fault && !state["fault"].is_null() {
+                    state["fault"]["generation"] = json!(target.generation);
+                    interrupt = action == "poll" && policy["autoInterrupt"] == true;
                 }
-            } else {
-                None
-            };
-            let events = read_events(&preview.home, &name);
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as i64;
-            observe(&mut state, &events, head.as_deref(), policy, now);
-            if &state != previous {
-                save(previous, &state)?;
             }
         }
         "reset" | "interrupt" => {
-            if fault_id.as_deref().is_none() || state["fault"]["id"].as_str() != fault_id.as_deref()
-            {
+            if fault_id.is_none() || state["fault"]["id"].as_str() != fault_id.as_deref() {
                 return Err("Fault changed; refresh before acting".into());
             }
             if action == "reset" {
-                if state["fault"]["status"] == "attempted" {
+                if matches!(
+                    state["fault"]["status"].as_str(),
+                    Some("pending" | "attempted")
+                ) {
                     return Err("Read the interrupt outcome before resetting the fault".into());
                 }
                 state["fault"] = Value::Null;
                 clear_streak(&mut state);
-                save(previous, &state)?;
             } else {
-                if state["fault"]["status"] != "review" {
-                    return Err("Fault already acted on; inspect its outcome instead".into());
+                if state["fault"]["status"] != "review"
+                    || state["fault"]["generation"] != target.generation
+                {
+                    return Err(
+                        "Fault already acted on or its Claude target changed; review the outcome"
+                            .into(),
+                    );
                 }
-                state["fault"]["status"] = json!("attempted");
-                save(previous, &state)?;
-                let attempted = state.clone();
-                let result =
-                    terminal::interrupt_session(preview.route(), &preview.home, &name).await;
-                state["fault"]["status"] = json!(if result.is_ok() {
-                    "interrupted"
-                } else {
-                    "unknown"
-                });
-                state["fault"]["result"] = json!(if result.is_ok() {
-                    "tmux accepted one scoped Ctrl+C"
-                } else {
-                    "Interrupt outcome uncertain; inspect the terminal. No action was resent."
-                });
-                save(&attempted, &state)?;
+                interrupt = true;
             }
         }
         _ => return Err("Unknown Loop Breaker action".into()),
+    }
+    if interrupt {
+        if interrupt_target(&preview, &session_id, &name).await? != target
+            || option("@hq_preset_id")
+                .await
+                .map_err(|error| error.to_string())?
+                .as_deref()
+                != Some(&unit.preset_id)
+        {
+            return Err("Claude terminal or preset changed; no interrupt was sent".into());
+        }
+        state["fault"]["autoInterrupt"] = json!(action == "poll");
+        state["fault"]["status"] = json!("attempted");
+        save(previous, &state, true)?;
+        let attempted = state.clone();
+        let sent = terminal::run_tmux(route, home, &["send-keys", "-t", &target.pane, "C-c"])
+            .await
+            .is_ok();
+        state["fault"]["status"] = json!(if sent { "interrupted" } else { "unknown" });
+        state["fault"]["result"] = json!(if sent {
+            "tmux accepted one scoped Ctrl+C"
+        } else {
+            "Interrupt outcome uncertain; inspect the terminal. No action was resent."
+        });
+        save(&attempted, &state, false)?;
+    } else if &state != previous {
+        save(previous, &state, false)?;
     }
     Ok(state["fault"].clone())
 }
@@ -253,6 +435,42 @@ pub async fn loop_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deployed_hook_records_confirmed_failures_without_the_command() {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+        let home = tempfile::tempdir().unwrap();
+        let name = "hq-012345abcdef";
+        install_hook(home.path(), name).unwrap();
+        install_hook(home.path(), name).unwrap();
+        for _ in 0..2 {
+            let mut child = Command::new("python3")
+                .arg(hook_path(home.path(), name))
+                .args(["claude", "hook"])
+                .env("HOME", home.path())
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(br#"{"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_input":{"command":"printf private-input"},"error":"Exit code 1\nprivate-output"}"#).unwrap();
+            assert!(child.wait().unwrap().success());
+        }
+        let mut state = json!({"fault":null});
+        let events = read_events(home.path(), name);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        observe(&mut state, &events, None, &json!({"threshold":2}), now);
+        assert_eq!(state["fault"]["status"], "review");
+        let log =
+            std::fs::read_to_string(hook_path(home.path(), name).with_file_name("events.jsonl"))
+                .unwrap();
+        assert!(!log.contains("private-input") && !log.contains("private-output"));
+    }
 
     #[test]
     fn confirmed_streak_trips_and_an_uncertain_attempt_is_not_rearmed() {

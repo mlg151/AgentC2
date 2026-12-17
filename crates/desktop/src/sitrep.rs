@@ -1,5 +1,5 @@
 use std::{
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -14,7 +14,7 @@ use crate::{
 };
 
 #[derive(Default)]
-pub struct SitRep(Mutex<Option<Review>>);
+pub struct SitRep(Arc<tokio::sync::Mutex<Option<Review>>>);
 
 struct Review {
     token: String,
@@ -95,13 +95,12 @@ pub async fn sitrep_tool(
     preview: tauri::State<'_, Preview>,
     workspace: tauri::State<'_, Option<WorkspaceHandle>>,
     cleanup: tauri::State<'_, Option<Arc<CleanupService>>>,
-    reviews: tauri::State<'_, Arc<SitRep>>,
+    reviews: tauri::State<'_, SitRep>,
     action: String,
     input: Value,
 ) -> Result<Value, String> {
-    let review_unavailable = |_| "SitRep review unavailable".to_owned();
     if action == "cancel" {
-        *reviews.0.lock().map_err(review_unavailable)? = None;
+        *reviews.0.lock().await = None;
         return Ok(Value::Null);
     }
     super::worktree_ops::dispatch_host_id(&preview.route())?;
@@ -123,10 +122,9 @@ pub async fn sitrep_tool(
             draft.preset_id.as_deref(),
             &draft.provider,
         )?;
-        let reviews = Arc::clone(reviews.inner());
+        let mut slot = Arc::clone(&reviews.0).lock_owned().await;
+        *slot = None;
         return tauri::async_runtime::spawn_blocking(move || {
-            let mut slot = reviews.0.lock().map_err(|_| "SitRep review unavailable")?;
-            *slot = None;
             let mut evidence = source(&name, &operation, &draft.test_command)?;
             let repository = if draft.repository.is_empty() {
                 evidence["source"]["repository"]
@@ -175,7 +173,7 @@ pub async fn sitrep_tool(
     let review = reviews
         .0
         .lock()
-        .map_err(review_unavailable)?
+        .await
         .take()
         .filter(|review| {
             review.name == name
@@ -189,7 +187,7 @@ pub async fn sitrep_tool(
         review.input.preset_id.as_deref(),
         &review.input.provider,
     )?;
-    let (draft, instructions, worktree) = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+    let checked = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
         // Don't replay the optional verification command at launch, even if its
         // previous result was lost. Revalidate only current Git evidence.
         let current = source(&review.name, &review.source_operation, "")?;
@@ -203,7 +201,11 @@ pub async fn sitrep_tool(
         if instructions.encode_utf16().count() > 20_000 { return Err("SitRep exceeds provider instruction limit".into()); }
         let worktree = json!({"operationId":review.input.operation_id,"repository":review.repository,"baseRef":src["baseCommit"],"slug":review.input.slug,"expectedWorktreeRevision":"absent","sitrep":{"patchBase64":patch,"digest":digest,"source":{"version":1,"hostId":"local","operationId":review.source_operation,"name":review.name,"repository":src["repository"],"revision":review.source_revision}}});
         Ok((review.input, instructions, worktree))
-    }).await.map_err(|error| error.to_string())??;
+    }).await.map_err(|error| error.to_string())?;
+    let (draft, instructions, worktree) = match checked {
+        Ok(checked) => checked,
+        Err(error) => return Ok(json!({"error":error,"launched":false})),
+    };
     // Creation/attachment takes the selection lock itself. The launch only
     // consumes the owned, revision-checked patch and never sends a PTY key.
     drop(selection);

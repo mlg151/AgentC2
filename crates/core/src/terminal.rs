@@ -13,8 +13,8 @@ pub(crate) use history::MAX_HISTORY_CHARS;
 pub use history::{RetainedHistory, TerminalHistory};
 pub use inventory::{
     TmuxSession, interrupt_session, kill_session, kill_session_by_id, list_sessions,
-    run_host_command, run_tmux, session_exists, session_id, session_option, session_option_checked,
-    session_presence, set_session_title,
+    run_host_command, run_tmux, run_tmux_output, session_exists, session_id, session_option,
+    session_option_checked, session_presence, set_session_title,
 };
 
 const TERM: &str = "xterm-256color";

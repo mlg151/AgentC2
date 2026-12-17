@@ -1209,6 +1209,12 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
             .unwrap()
             .contains(&json!("metadata:read"))
     );
+    assert!(
+        state["result"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("session-tools:desktop-only"))
+    );
     let save = json!({"id":"write-notes","method":"metadata:update","args":[key,{"notes":"reviewed handoff"}]});
     assert!(
         send_request(&mut socket, save.clone())

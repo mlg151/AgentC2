@@ -122,7 +122,7 @@ fn with_terminal<R: tauri::Runtime>(
     let builder = builder.manage(LocalSampler::default());
     builder
         .manage(Arc::new(oporders::OpOrders::default()))
-        .manage(Arc::new(sitrep::SitRep::default()))
+        .manage(sitrep::SitRep::default())
         .manage(exercises::ExerciseReview::default())
         .manage(tokio::sync::Mutex::new(()))
         .manage(preview)
