@@ -596,9 +596,8 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let launch = |invitation_dir: Option<std::path::PathBuf>, log_dir: std::path::PathBuf| async move {
+    let launch = |invitation_dir: Option<std::path::PathBuf>, log: RevocationLog| async move {
         let (access, cookie) = access_fixture();
-        let log = RevocationLog::open(&log_dir).unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(serve(
@@ -626,7 +625,7 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
     let token = issue();
     let mut first = launch(
         Some(directory.path().to_path_buf()),
-        directory.path().to_path_buf(),
+        RevocationLog::open(directory.path()).unwrap(),
     )
     .await;
     let path = "/api/v1/pair";
@@ -649,7 +648,7 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
     let token = issue();
     let mut second = launch(
         Some(directory.path().to_path_buf()),
-        directory.path().to_path_buf(),
+        RevocationLog::open(directory.path()).unwrap(),
     )
     .await;
     assert!(second.http(&auth).await.starts_with("HTTP/1.1 200"));
@@ -665,7 +664,7 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
     assert!(RevocationLog::open(directory.path()).is_err());
     second.task.abort();
     assert!((&mut second.task).await.unwrap_err().is_cancelled());
-    {
+    let log = {
         let (access, _) = access_fixture();
         let log = RevocationLog::open(directory.path()).unwrap();
         let list = log.devices(&access, 0).unwrap();
@@ -682,9 +681,12 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
         assert_eq!(list[0]["revoked"], false);
         assert_eq!(list[1]["revoked"], true);
         assert_eq!(list[2]["revoked"], false);
-    }
+        log
+    };
 
-    let mut third = launch(None, directory.path().to_path_buf()).await;
+    // Keep the exclusive lock from the offline revoke until this listener
+    // takes ownership instead of dropping and immediately reopening it.
+    let mut third = launch(None, log).await;
     assert!(third.http(&auth).await.starts_with("HTTP/1.1 401"));
     let second_auth = format!("Cookie: {second_cookie}\r\nOrigin: {ORIGIN}\r\n");
     assert!(third.http(&second_auth).await.starts_with("HTTP/1.1 200"));
