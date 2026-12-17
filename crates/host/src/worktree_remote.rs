@@ -3,7 +3,9 @@
 
 use std::{sync::OnceLock, time::Duration};
 
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(any(target_os = "linux", test))]
+use serde_json::json;
 
 use crate::chat_remote::{Invocation, run_output, ssh_args};
 
