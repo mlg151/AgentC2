@@ -1396,7 +1396,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .path()
                     .parent()
                     .expect("discovered workspace directory"),
-                cleanup_events.clone(),
             )
         })
     } else {

@@ -1453,6 +1453,8 @@ async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
         Arc::default(),
         rebind_tx,
     ));
+    let attention = Arc::new(agentc2_core::attention_log::AttentionLog::open(dir.path()).unwrap());
+    seed_shared_store(&attention);
     let (quit, quit_rx) = watch::channel(false);
     let assets_ready = Arc::new(AtomicBool::new(false));
     let ready = assets_ready.clone();
@@ -1470,7 +1472,7 @@ async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
         bootstrap(),
         workspace.clone(),
         None,
-        None,
+        Some(attention.clone()),
     ));
 
     until(&control, |status| {
@@ -1535,6 +1537,7 @@ async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
         "cleanup": [{"hostId":"primary","provider":"claude","enabled":true,"days":30}],
     });
     assert_eq!(connected["value"]["settings"], projected);
+    assert_eq!(connected["value"]["attention"], json!([]));
     let response = request_at(
         old_addr,
         HOST,
@@ -1546,6 +1549,16 @@ async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
     let http_state: Value =
         serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(http_state["settings"], projected);
+    assert_eq!(http_state["attention"], json!([]));
+    assert_eq!(
+        rpc(
+            &mut first,
+            json!({"id":"inventory", "method":"inventory", "args":[]})
+        )
+        .await["result"]["attention"],
+        json!([])
+    );
+    assert_eq!(attention.load().unwrap().items.len(), 2);
     assert_eq!(
         rpc(&mut first, json!({"id":"read","method":"state","args":[]})).await["result"]["settings"],
         projected
@@ -1585,13 +1598,27 @@ async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
     assert_eq!(message(&mut second).await["event"], "connected");
     assert_eq!(control.status()["devices"].as_array().unwrap().len(), 2);
     assert!(control.status()["devices"][0].get("secretHash").is_none());
-    control.revoke(first_id).unwrap();
+    let status = control.revoke(first_id).unwrap();
     let frame = timeout(Duration::from_secs(3), first.next())
         .await
         .unwrap()
         .unwrap()
         .unwrap();
     assert!(matches!(frame, Message::Close(Some(frame)) if u16::from(frame.code) == 4001));
+    let update = timeout(Duration::from_secs(3), message(&mut second))
+        .await
+        .unwrap();
+    assert_eq!(update["event"], "remote:updated");
+    assert_eq!(update["value"], status);
+    assert_eq!(update["value"]["devices"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        rpc(
+            &mut second,
+            json!({"id":"still-authorized", "method":"remote:status", "args":[]})
+        )
+        .await["result"],
+        status
+    );
 
     let stale_invitation = control.pair().unwrap();
     drop(reservation);
@@ -2089,7 +2116,6 @@ fn private_attention_dir() -> tempfile::TempDir {
 
 /// The desktop raises these items into the shared store; the phone must see
 /// them seeded from the store rather than starting empty.
-#[cfg(unix)]
 fn seed_shared_store(log: &std::sync::Arc<agentc2_core::attention_log::AttentionLog>) {
     use agentc2_core::attention_log::Item;
     log.transaction(|state| {

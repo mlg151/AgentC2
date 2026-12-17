@@ -13,7 +13,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use tokio::sync::{OnceCell, mpsc, watch};
+use tokio::sync::{OnceCell, broadcast, mpsc, watch};
 
 use super::RequestLedger;
 use crate::{
@@ -57,6 +57,7 @@ pub struct RemoteControl {
     lifecycle: Mutex<Lifecycle>,
     rebind: mpsc::UnboundedSender<()>,
     ledger: OnceCell<Arc<RequestLedger>>,
+    events: broadcast::Sender<(String, Value)>,
     #[cfg(test)]
     pub(super) probe_started: Option<Arc<tokio::sync::Notify>>,
 }
@@ -92,6 +93,7 @@ impl RemoteControl {
             }),
             rebind,
             ledger: OnceCell::new(),
+            events: broadcast::channel(64).0,
             #[cfg(test)]
             probe_started: None,
         }
@@ -103,6 +105,10 @@ impl RemoteControl {
 
     pub fn revocation(&self) -> &Arc<RevocationRegistry> {
         &self.revocation
+    }
+
+    pub(super) fn events(&self) -> broadcast::Sender<(String, Value)> {
+        self.events.clone()
     }
 
     pub fn invitation_dir(&self) -> &Path {
@@ -284,7 +290,9 @@ impl RemoteControl {
     pub fn revoke(&self, id: &str) -> Result<Value, String> {
         let mut state = self.lifecycle();
         self.can_write(&mut state)?;
-        self.revoke_inner(&mut state, id, || Ok(()))
+        let status = self.revoke_inner(&mut state, id, || Ok(()))?;
+        let _ = self.events.send(("remote:updated".into(), status.clone()));
+        Ok(status)
     }
 
     pub(super) fn revoke_for(&self, peer: &Peer<'_>, id: &str) -> Result<Value, String> {

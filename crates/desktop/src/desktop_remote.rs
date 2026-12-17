@@ -7,36 +7,26 @@ use agentc2_core::{
 };
 use serde_json::{Value, json};
 use tauri::{AppHandle, Runtime, State, WebviewWindow};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 
 #[derive(Clone)]
 pub(super) struct DesktopRemote {
     pub control: Result<Arc<RemoteControl>, String>,
-    pub events: broadcast::Sender<(String, Value)>,
 }
 
 impl DesktopRemote {
-    pub fn open(
-        directory: &Path,
-        events: broadcast::Sender<(String, Value)>,
-    ) -> (Self, mpsc::UnboundedReceiver<()>) {
+    pub fn open(directory: &Path) -> (Self, mpsc::UnboundedReceiver<()>) {
         let (send, recv) = mpsc::unbounded_channel();
         let control = open(directory, send)
             .map(Arc::new)
             .map_err(|e| format!("Could not open saved remote access settings: {e}"));
-        (Self { control, events }, recv)
+        (Self { control }, recv)
     }
 
     pub fn enabled(&self) -> bool {
         self.control
             .as_ref()
             .is_ok_and(|control| control.status()["enabled"] == true)
-    }
-
-    fn changed(&self, status: &Value) {
-        let _ = self
-            .events
-            .send(("remote:updated".to_owned(), status.clone()));
     }
 }
 
@@ -138,14 +128,10 @@ pub(super) async fn remote_save<R: Runtime>(
     input: Value,
 ) -> Result<Value, String> {
     main_only(&window)?;
-    let remote = active(&state)?.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let status = control(&remote)?.save(&input)?;
-        remote.changed(&status);
-        Ok(status)
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    let control = control(active(&state)?)?.clone();
+    tauri::async_runtime::spawn_blocking(move || control.save(&input))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -167,14 +153,10 @@ pub(super) async fn remote_revoke<R: Runtime>(
     id: String,
 ) -> Result<Value, String> {
     main_only(&window)?;
-    let remote = active(&state)?.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let status = control(&remote)?.revoke(&id)?;
-        remote.changed(&status);
-        Ok(status)
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    let control = control(active(&state)?)?.clone();
+    tauri::async_runtime::spawn_blocking(move || control.revoke(&id))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]

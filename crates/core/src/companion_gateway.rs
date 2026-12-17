@@ -499,13 +499,11 @@ async fn serve_inner(
     // With a cleanup service, its shared fan-out also carries the pin and
     // state events, so every device sees one stream; otherwise this listener
     // keeps its own.
-    let events_tx = cleanup
-        .as_ref()
-        .map(|cleanup| cleanup.events.clone())
-        .unwrap_or_else(|| {
-            let (events_tx, _events_keepalive) = broadcast::channel::<(String, Value)>(64);
-            events_tx
-        });
+    let events_tx = match (&control, &cleanup) {
+        (Some(control), _) => control.events(),
+        (None, Some(cleanup)) => cleanup.events.clone(),
+        (None, None) => broadcast::channel(64).0,
+    };
     let cleanup_service = cleanup.map(|cleanup| cleanup.service);
     // The production listener runs on the control surface's own registry, so
     // a revocation issued anywhere — `remote:revoke`, a logout, the desktop —
@@ -543,6 +541,9 @@ async fn serve_inner(
     // so both clients see one list and phone acknowledgements survive a
     // desktop restart. Without a store the startup copy stands in.
     let attention_seed = match &attention {
+        // Saved items carry an unqualified session name, not a host identity.
+        // Production has no observed terminal that can qualify it.
+        _ if control.is_some() => json!([]),
         Some(store) => seed_attention(
             &store.load()?.items,
             &attention_host_id(terminal.as_ref(), &bootstrap),
@@ -982,6 +983,16 @@ async fn connection_session(
             push = events.recv() => {
                 match push {
                     Ok((event, value)) => {
+                        // Native revoke marks its target before publishing to
+                        // other phones, even if the wakeups race in select!.
+                        if *revocation.borrow() {
+                            close_revoked(&mut socket).await;
+                            break;
+                        }
+                        if *stopped.borrow() {
+                            close_disabled(&mut socket).await;
+                            break;
+                        }
                         // The deployed gateway re-broadcasts `state:updated`
                         // as the FULL shared state (settings/metadata/
                         // attention, main.cjs), so a cleanup or pin event
