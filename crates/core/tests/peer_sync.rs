@@ -142,6 +142,17 @@ fn has_host(node: &Node, id: &str) -> bool {
     })
 }
 
+fn has_deleted_session(node: &Node, key: &str) -> bool {
+    node.store.document().ok().is_some_and(|document| {
+        document
+            .get("deletedSessions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|value| value.as_str() == Some(key))
+    })
+}
+
 #[tokio::test]
 async fn pairs_and_exchanges_shared_configuration() {
     let a = Node::new();
@@ -636,6 +647,131 @@ async fn pull_tabs_replaces_local_tabs_with_the_peers_remote_ones() {
             .and_then(|workspace| workspace.get("tabs")),
         Some(&json!(["pullhost/tmux:unit1"])),
         "the pulled tabs did not reach the workspace store"
+    );
+
+    a.sync.close();
+    b.sync.close();
+}
+
+#[tokio::test]
+async fn pull_leaves_an_unrelated_callsign_untouched() {
+    let a = Node::new();
+    let b = Node::new();
+    a.enable("alpha").await;
+    b.enable("beta").await;
+    pair(&a, &b).await;
+
+    // beta needs the remote host so it will adopt the pulled tab.
+    add_shared_host(&b, "pullhost");
+
+    // An unrelated situation callsign for the session the pull is about to
+    // select. A narrow pull writes only the tab and selection fields, so this
+    // callsign must survive untouched (issue #105 review r2 F2).
+    let mut workspace = b
+        .store
+        .document()
+        .expect("document")
+        .get("workspace")
+        .cloned()
+        .expect("workspace");
+    workspace["situation"]["callsigns"] = json!({ "pullhost/tmux:unit1": "42" });
+    b.store.save_workspace(&workspace).expect("save workspace");
+
+    // alpha opens the remote session tab; a record change broadcasts the view.
+    let mut a_workspace = a
+        .store
+        .document()
+        .expect("document")
+        .get("workspace")
+        .cloned()
+        .expect("workspace");
+    a_workspace["tabs"] = json!(["pullhost/tmux:unit1"]);
+    a.store
+        .save_workspace(&a_workspace)
+        .expect("save workspace");
+    add_shared_host(&a, "pull-trigger");
+
+    let a_id = a.id();
+    assert!(
+        b.wait_for(
+            || b.sync.status()["peers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|peer| peer["id"] == a_id
+                    && peer["remoteTabs"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|tab| tab == "pullhost/tmux:unit1")),
+            Duration::from_secs(8),
+        )
+        .await,
+        "beta never saw alpha's remote tab"
+    );
+
+    let pulled = b.sync.pull_tabs(&a_id).expect("pull tabs");
+    assert_eq!(pulled["tabs"], json!(["pullhost/tmux:unit1"]));
+
+    let document = b.store.document().expect("document");
+    let ws = document.get("workspace").expect("workspace");
+    assert_eq!(
+        ws.get("tabs"),
+        Some(&json!(["pullhost/tmux:unit1"])),
+        "the pulled tab did not reach the workspace store"
+    );
+    assert_eq!(
+        ws.pointer("/situation/callsigns"),
+        Some(&json!({ "pullhost/tmux:unit1": "42" })),
+        "the pull clobbered an unrelated callsign"
+    );
+
+    a.sync.close();
+    b.sync.close();
+}
+
+#[tokio::test]
+async fn concurrent_distinct_records_survive_the_merge() {
+    let a = Node::new();
+    let b = Node::new();
+    a.enable("alpha").await;
+    b.enable("beta").await;
+    pair(&a, &b).await;
+
+    // Both installs record a distinct shared host back to back, so the two
+    // record sets are in flight together. The merge must accumulate both
+    // instead of letting one install overwrite the other (issue #105 review
+    // r2 F2).
+    add_shared_host(&a, "merge-alpha");
+    add_shared_host(&b, "merge-beta");
+
+    // A tombstone is a record too: beta forgets a session, and that deletion
+    // must survive the merge rather than be clobbered by a concurrent record
+    // install.
+    b.store
+        .forget_sessions(&["merge-beta/tmux:unit1".to_owned()])
+        .expect("forget session");
+    const TOMBSTONE: &str = "merge-beta/tmux:unit1";
+
+    assert!(
+        a.wait_for(
+            || has_host(&a, "merge-alpha")
+                && has_host(&a, "merge-beta")
+                && has_deleted_session(&a, TOMBSTONE),
+            Duration::from_secs(8),
+        )
+        .await,
+        "alpha never converged both distinct records and the tombstone"
+    );
+    assert!(
+        b.wait_for(
+            || has_host(&b, "merge-alpha")
+                && has_host(&b, "merge-beta")
+                && has_deleted_session(&b, TOMBSTONE),
+            Duration::from_secs(8),
+        )
+        .await,
+        "beta never converged both distinct records and the tombstone"
     );
 
     a.sync.close();

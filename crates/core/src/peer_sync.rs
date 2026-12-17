@@ -929,6 +929,22 @@ impl PeerSync {
 
     /// `revoke(id)` — drop a paired peer, disconnect it, and invalidate its
     /// credential on this computer.
+    ///
+    /// # Revocation linearization point
+    ///
+    /// Revocation linearizes at the instant this call removes the peer from the
+    /// trust state under the state lock. From that instant the peer is no
+    /// longer trusted: inbound frames are rechecked against the trust state and
+    /// rejected, and the live connection is cancelled so no further outbound
+    /// payload is admitted for it.
+    ///
+    /// This is a linearization point, not a hard serialization barrier, and the
+    /// residual window is stated rather than papered over: a send already in
+    /// flight when the cancel lands still delivers its one sealed snapshot (the
+    /// trust/cancel decision is not held across the async write — a std lock
+    /// cannot cross an await and this function cannot await), and bytes already
+    /// handed to the transport cannot be recalled. Revocation stops *new*
+    /// admissions; it does not retract frames already enqueued.
     pub fn revoke(&self, id: &str) -> Result<Value, String> {
         let inner = &self.inner;
         if !is_hex(id, 32) {
