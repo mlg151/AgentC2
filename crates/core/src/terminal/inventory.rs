@@ -10,7 +10,7 @@ use super::{Route, read_tmux, tmux_command, validate_name};
 const FORMAT: &str = concat!(
     "#{q:session_name}|#{session_attached}|#{pane_dead}|#{q:@hq_provider}|#{q:pane_current_command}|",
     "#{pane_dead_status}|#{pane_pid}|#{q:@hq_process_exit}|#{q:@hq_title}|",
-    "#{q:@hq_roe}|#{q:@hq_cwd}|#{q:@hq_preset_id}",
+    "#{q:@hq_roe}|#{q:@hq_cwd}|#{q:@hq_preset_id}|#{q:@hq_worktree}",
 );
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -35,6 +35,9 @@ pub struct TmuxSession {
     pub cwd: String,
     /// The launch preset's id (`@hq_preset_id`); empty for a plain launch.
     pub preset_id: String,
+    /// The isolated worktree operation this session carries (`@hq_worktree`);
+    /// empty for a plain launch.
+    pub worktree_operation: String,
 }
 
 /// Inventory of AgentC2-managed and provider-owned tmux sessions on an explicit
@@ -339,12 +342,13 @@ fn unescape_format(value: &str) -> String {
 
 fn session(line: &str) -> Option<TmuxSession> {
     // Eight fields in older fixtures, nine once `@hq_title` is present, and
-    // twelve once the launch metadata (`@hq_roe`, `@hq_cwd`, `@hq_preset_id`)
-    // is stamped. Older rows keep empty metadata.
+    // thirteen once the launch metadata (`@hq_roe`, `@hq_cwd`,
+    // `@hq_preset_id`, `@hq_worktree`) is stamped. Older rows keep empty
+    // metadata.
     // Split on unescaped `|` only: tmux escapes a literal pipe inside a field
     // as `\|`, so a naive split lets a title containing a pipe shift every
     // following metadata field.
-    let fields = split_unescaped(line, 12);
+    let fields = split_unescaped(line, 13);
     let mut fields = fields.into_iter();
     let (name, attached, dead, option, command) = (
         fields.next()?,
@@ -362,6 +366,7 @@ fn session(line: &str) -> Option<TmuxSession> {
     let roe_profile = unescape_format(fields.next().unwrap_or_default());
     let cwd = unescape_format(fields.next().unwrap_or_default());
     let preset_id = unescape_format(fields.next().unwrap_or_default());
+    let worktree_operation = unescape_format(fields.next().unwrap_or_default());
     if validate_name(name).is_err() || name.contains(':') {
         return None;
     }
@@ -429,6 +434,7 @@ fn session(line: &str) -> Option<TmuxSession> {
         roe_profile,
         cwd,
         preset_id,
+        worktree_operation,
     })
 }
 
@@ -453,13 +459,15 @@ mod tests {
         assert_eq!(unescape_format(""), "");
         // The stamped metadata rides the same escaping: a cwd with a space and
         // a title with a delimiter both survive the round trip.
-        let stamped =
-            session("hq-012345abcdef|0|0|codex|sh||12||My\\ title|full|/work\\ space|codex-preset")
-                .unwrap();
+        let stamped = session(
+            "hq-012345abcdef|0|0|codex|sh||12||My\\ title|full|/work\\ space|codex-preset|abc123",
+        )
+        .unwrap();
         assert_eq!(stamped.title, "My title");
         assert_eq!(stamped.cwd, "/work space");
         assert_eq!(stamped.preset_id, "codex-preset");
         assert_eq!(stamped.roe_profile, "full");
+        assert_eq!(stamped.worktree_operation, "abc123");
         // A literal pipe inside a field arrives escaped (`\|`): the split must
         // not treat it as a delimiter, or every later field shifts.
         let piped = session(
@@ -489,6 +497,7 @@ mod tests {
                 roe_profile: String::new(),
                 cwd: String::new(),
                 preset_id: String::new(),
+                worktree_operation: String::new(),
             }
         );
         // A ninth field carries the saved title; an eight-field line leaves it empty.

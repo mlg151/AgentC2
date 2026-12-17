@@ -3,7 +3,7 @@
 use js_sys::Function;
 use js_sys::Promise;
 use leptos::{html, mount::mount_to_body, prelude::*};
-use wasm_bindgen::{JsValue, closure::Closure, prelude::wasm_bindgen};
+use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::wasm_bindgen};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 mod attention;
@@ -17,6 +17,7 @@ mod situation;
 mod situation_room;
 mod terminal_history;
 mod workspace;
+mod worktree_ui;
 use attention::{Inbox, attention_panel};
 use chat::{ChatSnapshot, LiveChat, chat_panel};
 use workspace::{
@@ -135,13 +136,81 @@ async fn load_capability_reports(
     capabilities.set(reports);
 }
 
+/// The worktree RPC surface the JS side hands the preview: one invoke
+/// wrapper per deployed worktree dispatch action (`worktree_list`,
+/// `worktree_archive`, `diff_files`, `diff_detail`, `diff_hunk`). Every
+/// call resolves with the JSON string the wrapper stringifies and rejects
+/// with the preview's error string, exactly like the create callback.
+#[derive(Clone)]
+pub(crate) struct WorktreeApi {
+    list: Function,
+    archive: Function,
+    files: Function,
+    detail: Function,
+    hunk: Function,
+}
+
+impl WorktreeApi {
+    /// Pull the five wrappers out of the object preview.js publishes. A
+    /// missing wrapper means no worktree surface in this build, and the
+    /// drawer stays unavailable.
+    pub(crate) fn from_js(value: &JsValue) -> Option<Self> {
+        fn function(object: &JsValue, key: &str) -> Option<Function> {
+            js_sys::Reflect::get(object, &JsValue::from_str(key))
+                .ok()?
+                .dyn_into::<Function>()
+                .ok()
+        }
+        let object = value.dyn_ref::<js_sys::Object>()?;
+        Some(Self {
+            list: function(object, "list")?,
+            archive: function(object, "archive")?,
+            files: function(object, "files")?,
+            detail: function(object, "detail")?,
+            hunk: function(object, "hunk")?,
+        })
+    }
+
+    /// Invoke one wrapper with the deployed dispatch payload and await it.
+    pub(crate) async fn call(
+        &self,
+        which: u8,
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let function = match which {
+            0 => &self.list,
+            1 => &self.archive,
+            2 => &self.files,
+            3 => &self.detail,
+            _ => &self.hunk,
+        };
+        let reply = function
+            .call1(
+                &JsValue::UNDEFINED,
+                &JsValue::from_str(&payload.to_string()),
+            )
+            .map_err(|reason| {
+                reason
+                    .as_string()
+                    .unwrap_or_else(|| "The worktree call failed".into())
+            })?;
+        match JsFuture::from(Promise::resolve(&reply)).await {
+            Ok(value) => serde_json::from_str(&value.as_string().unwrap_or_default())
+                .map_err(|_| "Invalid worktree response".into()),
+            Err(reason) => Err(reason
+                .as_string()
+                .unwrap_or_else(|| "The worktree call failed".into())),
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit fields at the JS/WASM boundary"
+)]
 /// The launch dialog's request: the deployed createSession fields the preview
 /// can collect. Empty optional fields are left out so the backend applies its
 /// own defaults (the deployed transport default, the ROE resolution order).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the deployed launch request is a flat object at the IPC boundary"
-)]
 fn create_request(
     provider: &str,
     transport: &str,
@@ -152,6 +221,7 @@ fn create_request(
     cwd: &str,
     preset_id: &str,
     launch_id: &str,
+    isolated: Option<(String, String, String)>,
 ) -> JsValue {
     let request = js_sys::Object::new();
     let set = |key: &str, value: &str| {
@@ -180,6 +250,16 @@ fn create_request(
     // minting a second next to a possibly-running partial one.
     if !launch_id.is_empty() {
         set("launchId", launch_id);
+    }
+    // The deployed isolated-task input: `worktree` carries the operationId
+    // (the launch identity), the repository, the base ref, and the slug.
+    if let Some((repository, base_ref, slug)) = isolated {
+        let object = worktree_ui::worktree_object(launch_id, &repository, &base_ref, &slug);
+        if let Ok(string) = serde_json::to_string(&object)
+            && let Ok(parsed) = js_sys::JSON::parse(&string)
+        {
+            let _ = js_sys::Reflect::set(&request, &JsValue::from_str("worktree"), &parsed);
+        }
     }
     request.into()
 }
@@ -211,10 +291,15 @@ pub fn mount_preview(
     load_capabilities: Function,
     snapshots_json: String,
     live_chat: JsValue,
+    worktree_api: JsValue,
 ) -> Result<(), JsValue> {
     // The live chat surface is optional: a build without it stays on the
     // offline reader, exactly as a host without a worker does.
     let live = LiveChat::from_js(&live_chat);
+    // The worktree surface is optional the same way: a build without it
+    // keeps the drawer unavailable instead of failing the mount. A signal
+    // so every dialog closure can capture it by copy.
+    let worktree = RwSignal::new(WorktreeApi::from_js(&worktree_api));
     let (workspace, chat, inbox): (Option<Workspace>, Option<ChatSnapshot>, Option<Inbox>) =
         serde_json::from_str(&snapshots_json)
             .map_err(|_| JsValue::from_str("Invalid preview snapshots"))?;
@@ -259,6 +344,16 @@ pub fn mount_preview(
         // reuses it, so the backend can reconcile instead of relaunching.
         let create_launch_id = RwSignal::new(String::new());
         let regenerate_launch_id = move || create_launch_id.set(next_launch_id());
+        // The deployed isolated-task input: the checkbox, the base ref (HEAD
+        // by default), and the task slug (sanitized like the deployed
+        // dialog). The repository is the working-directory field.
+        let create_isolate = RwSignal::new(false);
+        let create_base_ref = RwSignal::new(String::from("HEAD"));
+        let create_slug = RwSignal::new(String::from("task"));
+        // The deployed dialog lists the host's worktree records so an
+        // existing task can be attached to or archived from the dialog.
+        let worktree_records = RwSignal::new(Vec::<serde_json::Value>::new());
+
         // The worker's capability verdicts, fetched when the dialog opens. A
         // failed fetch leaves every provider without structured chat, which
         // is the safe side: the backend gate stays authoritative either way.
@@ -489,8 +584,122 @@ pub fn mount_preview(
                                 &create_cwd.get_untracked(),
                                 &create_preset.get_untracked(),
                                 &create_launch_id.get_untracked(),
+                                create_isolate.get_untracked().then(|| {
+                                    (
+                                        create_cwd.get_untracked(),
+                                        create_base_ref.get_untracked(),
+                                        create_slug.get_untracked(),
+                                    )
+                                }),
                             ), selection, status);
-                        } />}}
+                        } />
+                    <label class="checkbox-label">
+                        <input type="checkbox" aria-label="Isolate this task in a Git worktree"
+                            checked=move || create_isolate.get()
+                            on:change=move |event| {
+                                let checked = event_target_checked(&event);
+                                create_isolate.set(checked);
+                                if checked {
+                                    // The deployed dialog lists the host's
+                                    // worktree records; a failed fetch leaves
+                                    // the list empty, which is the safe side.
+                                    if let Some(api) = worktree.get_untracked() {
+                                        let records = worktree_records;
+                                        spawn_local(async move {
+                                            match api.call(0, &serde_json::json!({})).await {
+                                                Ok(value) => records.set(value.as_array().cloned().unwrap_or_default()),
+                                                Err(_) => records.set(Vec::new()),
+                                            }
+                                        });
+                                    }
+                                }
+                            } />
+                        "Isolate this task in a Git worktree"
+                    </label>
+                    {move || create_isolate.get().then(|| view! {
+                        <input type="text" aria-label="Base ref" maxlength="200"
+                            placeholder="Base ref (for example HEAD)"
+                            prop:value=move || create_base_ref.get()
+                            on:input=move |event| create_base_ref.set(event_target_value(&event)) />
+                        <input type="text" aria-label="Task slug" maxlength="40"
+                            placeholder="Task slug"
+                            prop:value=move || create_slug.get()
+                            on:input=move |event| create_slug.set(worktree_ui::sanitize_slug(&event_target_value(&event))) />
+                        <div class="worktree-records" aria-label="Existing worktrees">
+                            {move || worktree_records.get().into_iter().filter_map(|record| {
+                                let operation_id = record
+                                    .get("operationId")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                if operation_id.is_empty() {
+                                    return None;
+                                }
+                                let field = |key: &str| {
+                                    record
+                                        .get(key)
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_owned()
+                                };
+                                let branch = field("branch");
+                                let state = field("state");
+                                let path = field("path");
+                                let repository = field("repository");
+                                let base_ref = field("baseRef");
+                                let slug = field("slug");
+                                let title = field("title");
+                                Some(view! {
+                                    <div class="worktree-row">
+                                        <span>
+                                            <code>{branch}</code>
+                                            <small>{state}{" · "}{path}</small>
+                                        </span>
+                                        <button type="button" on:click={
+                                            let operation_id = operation_id.clone();
+                                            let repository = repository.clone();
+                                            let base_ref = base_ref.clone();
+                                            let slug = slug.clone();
+                                            let title = title.clone();
+                                            move |_| {
+                                                // Attach to the selected record: the
+                                                // dialog takes over its identity,
+                                                // repository, base ref, and slug, and
+                                                // the launch reconciles the existing
+                                                // worktree instead of creating one.
+                                                create_isolate.set(true);
+                                                create_launch_id.set(operation_id.clone());
+                                                create_cwd.set(repository.clone());
+                                                create_base_ref.set(base_ref.clone());
+                                                create_slug.set(slug.clone());
+                                                create_title.set(title.clone());
+                                            }
+                                        }>"Attach"</button>
+                                        <button type="button" on:click={
+                                            let operation_id = operation_id.clone();
+                                            move |_| {
+                                                // Archive only touches a record that is
+                                                // owned, inactive, clean, and merged;
+                                                // the service refuses anything else.
+                                                let Some(api) = worktree.get_untracked() else {
+                                                    return;
+                                                };
+                                                let records = worktree_records;
+                                                let payload = serde_json::json!({"operationId": operation_id});
+                                                spawn_local(async move {
+                                                    let _ = api.call(1, &payload).await;
+                                                    match api.call(0, &serde_json::json!({})).await {
+                                                        Ok(value) => records.set(value.as_array().cloned().unwrap_or_default()),
+                                                        Err(_) => records.set(Vec::new()),
+                                                    }
+                                                });
+                                            }
+                                        }>"Archive"</button>
+                                    </div>
+                                })
+                            }).collect_view()}
+                        </div>
+                    })}}}
                     <button type="button" on:click={
                         let create = create_session.clone();
                         move |_| {
@@ -507,8 +716,23 @@ pub fn mount_preview(
                                 &create_cwd.get_untracked(),
                                 &create_preset.get_untracked(),
                                 &create_launch_id.get_untracked(),
+                                create_isolate.get_untracked().then(|| {
+                                    (
+                                        create_cwd.get_untracked(),
+                                        create_base_ref.get_untracked(),
+                                        create_slug.get_untracked(),
+                                    )
+                                }),
                             ), selection, status);
                         }
+                    }
+                    disabled=move || {
+                        create_isolate.get()
+                            && !worktree_ui::isolated_launch_ready(
+                                &create_cwd.get_untracked(),
+                                &create_base_ref.get_untracked(),
+                                &create_slug.get_untracked(),
+                            )
                     }>"Start"</button>
                 </div>
                 <div class="preview-content" class:with-workspace=show_sidebar>
@@ -576,7 +800,11 @@ pub fn mount_situation_room(
     history: Function,
     initial_session: String,
     snapshots_json: String,
+    worktree_api: JsValue,
 ) -> Result<(), JsValue> {
+    // The worktree surface is optional here the same way it is in the
+    // preview: a build without it keeps the drawer unavailable.
+    let worktree = WorktreeApi::from_js(&worktree_api);
     let (workspace, _chat, _inbox): (Option<Workspace>, Option<ChatSnapshot>, Option<Inbox>) =
         serde_json::from_str(&snapshots_json)
             .map_err(|_| JsValue::from_str("Invalid preview snapshots"))?;
@@ -665,6 +893,7 @@ pub fn mount_situation_room(
             create_session,
             undock_overwatch,
             history,
+            worktree,
         };
         let mut initial_tabs = restored.tabs().to_vec();
         if initial_tabs.is_empty() {

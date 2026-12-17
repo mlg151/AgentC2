@@ -34,6 +34,10 @@ pub(super) struct Session {
     /// reports samples.
     #[serde(default)]
     activity: Vec<usize>,
+    /// The isolated worktree operation this session carries (`@hq_worktree`);
+    /// empty for a plain launch.
+    #[serde(default)]
+    worktree_operation: String,
 }
 
 impl Session {
@@ -55,6 +59,10 @@ impl Session {
 
     pub(super) fn provider(&self) -> &str {
         &self.provider
+    }
+
+    pub(super) fn worktree_operation(&self) -> &str {
+        &self.worktree_operation
     }
 
     pub(super) fn kind(&self) -> &str {
