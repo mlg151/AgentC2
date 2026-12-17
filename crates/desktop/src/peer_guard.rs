@@ -32,8 +32,9 @@ use crate::terminal::GuardView;
 /// Who is actively using what, gathered synchronously at the moment the
 /// guard is consulted.
 pub(super) struct Ownership {
-    /// A history cleanup or a session launch is in flight.
-    pub cleanup_settling: bool,
+    /// A history cleanup or a session launch is in flight; `None` means the
+    /// cleanup runtime lock was contended and the state cannot be verified.
+    pub cleanup_settling: Option<bool>,
     /// The live chat registry's activity.
     pub chat: ChatActivity,
     /// The preview attachment state: `None` when it cannot be verified.
@@ -56,9 +57,15 @@ pub(super) fn install(
     let chats = Arc::clone(chats);
     let guard: Arc<PeerApplyGuard> = Arc::new(move |current: &Value, projected: &Value| {
         let ownership = Ownership {
+            // Nonblocking: cleanup execution holds this lock while it
+            // resolves routes through the workspace, and the guard runs
+            // under the workspace commit lock — blocking here could invert
+            // the order. A contended lock reads as unverifiable, which
+            // `decide` fails closed on; no cleanup runtime at all reads as
+            // idle (issue #105 review r2 F4).
             cleanup_settling: cleanup
                 .as_ref()
-                .is_some_and(|service| service.is_settling()),
+                .map_or(Some(false), |service| service.try_is_settling()),
             chat: chats.activity(),
             preview_attached: view.attached(),
             preview_route: view.route().cloned(),
@@ -66,6 +73,26 @@ pub(super) fn install(
         decide(current, projected, &ownership)
     });
     peer.set_apply_guard(Some(guard));
+}
+
+/// The commit-admission closure installed over the cleanup runtime (issue
+/// #105 review r2 F4): defer while cleanup or a launch is in flight, and
+/// fail closed when the runtime lock is contended. The check runs inside the
+/// store's commit transaction, which already holds the workspace lock that
+/// cleanup execution wants while it holds this one, so it must never block
+/// on the cleanup lock — a real lease would replace this fence later.
+pub(super) fn settling_admission(cleanup: Option<&Arc<CleanupService>>) -> Result<(), String> {
+    let Some(service) = cleanup else {
+        // No cleanup runtime is installed: there is nothing to fence over.
+        return Ok(());
+    };
+    match service.try_is_settling() {
+        Some(true) => Err("wait for history cleanup or a session launch to finish".to_owned()),
+        Some(false) => Ok(()),
+        None => {
+            Err("cannot verify cleanup or launch state; deferring the peer projection".to_owned())
+        }
+    }
 }
 
 /// Decide whether `projected` may be installed over `current`. `Err(reason)`
@@ -77,9 +104,19 @@ pub(super) fn decide(
 ) -> Result<(), String> {
     // Cleanup and launches mutate the same workspace sections a projection
     // commits; installing one inside that window could roll their writes
-    // back, exactly as the deployed saveSettings refuses.
-    if ownership.cleanup_settling {
-        return Err("wait for history cleanup or a session launch to finish".to_owned());
+    // back, exactly as the deployed saveSettings refuses. A contended runtime
+    // lock is unverifiable, not idle: fail closed rather than block (issue
+    // #105 review r2 F4).
+    match ownership.cleanup_settling {
+        Some(true) => {
+            return Err("wait for history cleanup or a session launch to finish".to_owned());
+        }
+        None => {
+            return Err(
+                "cannot verify cleanup or launch state; deferring the peer projection".to_owned(),
+            );
+        }
+        Some(false) => {}
     }
     let affected = affected_hosts(current, projected);
     if affected.is_empty() {
@@ -194,7 +231,7 @@ mod tests {
 
     fn ownership() -> Ownership {
         Ownership {
-            cleanup_settling: false,
+            cleanup_settling: Some(false),
             chat: ChatActivity::Idle,
             preview_attached: Some(false),
             preview_route: None,
@@ -210,8 +247,25 @@ mod tests {
         let current = settings(json!([one_host("a", "a.invalid")]));
         let projected = settings(json!([one_host("a", "a.invalid")]));
         let mut owner = ownership();
-        owner.cleanup_settling = true;
+        owner.cleanup_settling = Some(true);
         assert!(decide(&current, &projected, &owner).is_err());
+    }
+
+    #[test]
+    fn an_unverifiable_cleanup_state_defers_any_projection() {
+        // A contended cleanup runtime lock is not an idle lock: the guard
+        // runs under the workspace commit lock and must fail closed instead
+        // of blocking (issue #105 review r2 F4).
+        let current = settings(json!([one_host("a", "a.invalid")]));
+        let projected = settings(json!([one_host("a", "a.invalid")]));
+        let mut owner = ownership();
+        owner.cleanup_settling = None;
+        assert!(decide(&current, &projected, &owner).is_err());
+    }
+
+    #[test]
+    fn settling_admission_allows_an_absent_cleanup_service() {
+        assert!(settling_admission(None).is_ok());
     }
 
     #[test]

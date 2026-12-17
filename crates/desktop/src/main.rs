@@ -1460,14 +1460,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // point, and the gate's lock is never held across the action anyway.
         let admission_cleanup = cleanup_service.clone();
         sync.set_commit_admission(Some(Arc::new(move || {
-            if admission_cleanup
-                .as_ref()
-                .is_some_and(|service| service.is_settling())
-            {
-                Err("wait for history cleanup or a session launch to finish".to_owned())
-            } else {
-                Ok(())
-            }
+            peer_guard::settling_admission(admission_cleanup.as_ref())
         })));
         peer_guard::install(sync, cleanup_service.as_ref(), &chats, guard_view);
     }

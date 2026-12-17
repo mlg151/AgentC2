@@ -1088,3 +1088,311 @@ async fn the_guard_validates_the_projection_the_transaction_installs() {
         "the recomputed disable never installed"
     );
 }
+
+/// Issue #105 review r2 (F4) regression: the commit-admission fence defers a
+/// projection commit when the admission check fails — the same fail-closed
+/// path the desktop uses when the cleanup runtime lock is contended — and
+/// retries once it clears, without blocking or corrupting the workspace
+/// commit. The admission runs inside the store transaction right before a
+/// projection installs, so a rejection aborts with nothing written.
+#[tokio::test]
+async fn a_failing_commit_admission_defers_and_retries() {
+    let a = Node::new();
+    let b = Node::new();
+    a.enable("alpha").await;
+    b.enable("beta").await;
+    pair(&a, &b).await;
+
+    // Sync a shared host first (no fence yet, so the commit flows).
+    add_shared_host(&b, "admission-host");
+    assert!(
+        a.wait_for(
+            || hosts_of(&a.store.document().expect("document"))
+                .iter()
+                .any(|host| host["id"] == "admission-host"),
+            Duration::from_secs(10)
+        )
+        .await,
+        "the shared host never reached alpha"
+    );
+
+    // Install an admission fence that fails while `blocked` is set.
+    let blocked = Arc::new(AtomicBool::new(true));
+    let blocked_flag = Arc::clone(&blocked);
+    let admissions = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&admissions);
+    a.sync.set_commit_admission(Some(Arc::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        if blocked_flag.load(Ordering::SeqCst) {
+            Err("admission unavailable".to_owned())
+        } else {
+            Ok(())
+        }
+    })));
+
+    // B disables the shared host: A's projection would change, and the
+    // admission fence must defer the commit instead of installing it.
+    let mut settings = b
+        .store
+        .document()
+        .expect("document")
+        .get("settings")
+        .cloned()
+        .expect("settings");
+    settings["hosts"]
+        .as_array_mut()
+        .expect("hosts")
+        .iter_mut()
+        .find(|host| host["id"] == "admission-host")
+        .expect("the shared host")["enabled"] = json!(false);
+    b.store.save_settings(&settings).expect("save settings");
+
+    assert!(
+        a.wait_for(
+            || a.sync.status()["deferredApply"].is_string(),
+            Duration::from_secs(10)
+        )
+        .await,
+        "the admission fence never deferred the commit"
+    );
+    assert!(
+        admissions.load(Ordering::SeqCst) >= 1,
+        "the admission fence never ran at the install point"
+    );
+    let host = hosts_of(&a.store.document().expect("document"))
+        .into_iter()
+        .find(|host| host["id"] == "admission-host")
+        .expect("the shared host");
+    assert_eq!(
+        host["enabled"].as_bool(),
+        Some(true),
+        "the deferred projection installed its disable"
+    );
+
+    // Release the fence: the next reconcile installs the projection.
+    blocked.store(false, Ordering::SeqCst);
+    assert!(
+        a.wait_for(
+            || a.sync.status()["deferredApply"].is_null(),
+            Duration::from_secs(10)
+        )
+        .await,
+        "the deferral never cleared after release"
+    );
+    let host = hosts_of(&a.store.document().expect("document"))
+        .into_iter()
+        .find(|host| host["id"] == "admission-host")
+        .expect("the shared host");
+    assert_eq!(
+        host["enabled"].as_bool(),
+        Some(false),
+        "the released projection never installed"
+    );
+
+    a.sync.close();
+    b.sync.close();
+}
+
+/// Issue #105 review r2 (F5) regression: a peer revoked during the auth
+/// window cannot re-establish. After the revoke, A refuses every reconnect B
+/// attempts, so the revoked connection never comes back to send state.
+#[tokio::test]
+async fn a_revoked_peer_cannot_reconnect_after_auth() {
+    let a = Node::new();
+    let b = Node::new();
+    a.enable("alpha").await;
+    b.enable("beta").await;
+    pair(&a, &b).await;
+    let b_id = b.id();
+    let a_id = a.id();
+
+    // Confirm the connection is live and state flows.
+    add_shared_host(&b, "auth-host");
+    assert!(
+        a.wait_for(
+            || hosts_of(&a.store.document().expect("document"))
+                .iter()
+                .any(|host| host["id"] == "auth-host"),
+            Duration::from_secs(10)
+        )
+        .await,
+        "the shared host never reached alpha"
+    );
+
+    // Revoke B on A: A's connection to B is cancelled and B leaves A's trust
+    // store. B still trusts A, so B's reconciler keeps redialing.
+    a.sync.revoke(&b_id).expect("revoke");
+    assert!(
+        a.sync.status()["peers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|peer| peer["id"] != b_id),
+        "the revoked peer is still listed on alpha"
+    );
+
+    // Wait for B to observe the disconnect, then confirm it never reconnects:
+    // every dial is refused because A no longer trusts B.
+    assert!(
+        b.wait_for(
+            || b.sync.status()["peers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|peer| peer["id"] == a_id && peer["connected"] == false),
+            Duration::from_secs(5)
+        )
+        .await,
+        "beta never observed the disconnect"
+    );
+    assert!(
+        !b.wait_for(
+            || b.sync.status()["peers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|peer| peer["id"] == a_id && peer["connected"] == true),
+            Duration::from_secs(4)
+        )
+        .await,
+        "the revoked peer reconnected after auth"
+    );
+
+    a.sync.close();
+    b.sync.close();
+}
+
+/// Issue #105 review r2 (F5) regression: a revoked connection cannot mutate
+/// state. After the revoke, the peer's later edits never commit on the
+/// revoking node — the connection is gone, and the trust rechecks at frame
+/// commit refuse anything that slips through.
+#[tokio::test]
+async fn a_revoked_peer_cannot_mutate_state() {
+    let a = Node::new();
+    let b = Node::new();
+    a.enable("alpha").await;
+    b.enable("beta").await;
+    pair(&a, &b).await;
+    let b_id = b.id();
+    let a_id = a.id();
+
+    // B pushes a host; A applies it (the frame path is live).
+    add_shared_host(&b, "frame-host-1");
+    assert!(
+        a.wait_for(
+            || hosts_of(&a.store.document().expect("document"))
+                .iter()
+                .any(|host| host["id"] == "frame-host-1"),
+            Duration::from_secs(10)
+        )
+        .await,
+        "the first host never reached alpha"
+    );
+
+    // Revoke B on A and wait for B to observe the disconnect.
+    a.sync.revoke(&b_id).expect("revoke");
+    assert!(
+        b.wait_for(
+            || b.sync.status()["peers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|peer| peer["id"] == a_id && peer["connected"] == false),
+            Duration::from_secs(5)
+        )
+        .await,
+        "beta never observed the disconnect"
+    );
+
+    // B pushes another host after the revoke. Give B time to attempt
+    // reconnects (all refused); its later edit must never commit on A.
+    add_shared_host(&b, "frame-host-2");
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        !hosts_of(&a.store.document().expect("document"))
+            .iter()
+            .any(|host| host["id"] == "frame-host-2"),
+        "the revoked peer mutated alpha's state"
+    );
+
+    a.sync.close();
+    b.sync.close();
+}
+
+/// Issue #105 review r2 (F5) regression: concurrent outbound pairings
+/// recheck the fleet cap at insertion. The hub is pre-seeded with seven
+/// paired peers, so only one of two pairings started at the same time may
+/// insert — the other is refused at the trust insertion, not after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_pairings_recheck_the_cap_at_insert() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut seeded = serde_json::Map::new();
+    for index in 0..7 {
+        seeded.insert(
+            format!("{index:0>32}"),
+            json!({
+                "name": format!("seed-{index}"),
+                "secret": format!("{:0>64}", index),
+                "url": "",
+            }),
+        );
+    }
+    let saved = json!({
+        "version": 1,
+        "id": format!("{:0>32}", 999),
+        "config": {
+            "enabled": true,
+            "bindAddress": "127.0.0.1",
+            "port": 0,
+            "deviceName": "hub",
+        },
+        "peers": seeded,
+        "records": {},
+        "clock": 0,
+    });
+    std::fs::write(
+        dir.path().join("peer-sync.json"),
+        serde_json::to_vec_pretty(&saved).expect("serialise saved state"),
+    )
+    .expect("write saved state");
+    let store =
+        Arc::new(WorkspaceStore::open(&dir.path().join("workspace.json")).expect("open store"));
+    let hub = PeerSync::open(dir.path(), Arc::clone(&store)).expect("open hub");
+    assert_eq!(
+        hub.status()["peers"].as_array().map(Vec::len),
+        Some(7),
+        "the hub did not load its seeded trust store"
+    );
+
+    let p8 = Node::new();
+    p8.enable("p8").await;
+    let p9 = Node::new();
+    p9.enable("p9").await;
+    let pairing8 = p8.sync.pair().expect("pair 8");
+    let url8 = pairing8["url"].as_str().expect("url 8").to_owned();
+    let code8 = pairing8["code"].as_str().expect("code 8").to_owned();
+    let pairing9 = p9.sync.pair().expect("pair 9");
+    let url9 = pairing9["url"].as_str().expect("url 9").to_owned();
+    let code9 = pairing9["code"].as_str().expect("code 9").to_owned();
+
+    // Both pairings pass the pre-dial capacity check (7 < 8); only the
+    // insertion-time recheck can stop the second one.
+    let (first, second) = tokio::join!(hub.connect(&url8, &code8), hub.connect(&url9, &code9),);
+    let admitted = [first, second]
+        .iter()
+        .filter(|result| result.is_ok())
+        .count();
+    assert_eq!(
+        admitted, 1,
+        "the fleet cap admitted more than one concurrent pairing"
+    );
+    assert_eq!(
+        hub.status()["peers"].as_array().map(Vec::len),
+        Some(8),
+        "the hub did not end with exactly eight peers"
+    );
+
+    hub.close();
+    p8.sync.close();
+    p9.sync.close();
+}

@@ -1227,8 +1227,12 @@ impl Inner {
     }
 
     fn snapshot(&self) -> Value {
-        let state = self.state.lock().expect("State lock");
+        // Read the workspace first and only then the peer state. The commit
+        // transaction takes the workspace lock and then the peer state lock,
+        // so holding the peer state lock while reaching for the workspace
+        // here would invert that order and deadlock (issue #105 review r2 F4).
         let tabs = self.shared_tabs();
+        let state = self.state.lock().expect("State lock");
         json!({ "type": "state", "records": state.records, "tabs": tabs })
     }
 
@@ -1589,7 +1593,18 @@ impl Inner {
                 .state
                 .lock()
                 .map_err(|_| "State lock poisoned".to_owned())?;
+            // Bind the insertion to the current trust state. A revoke,
+            // disable, or close that landed during the handshake must not
+            // leave a peer inserted, and the cap and duplicate checks are
+            // authoritative here: the pre-dial checks raced with any other
+            // pairing that completed in between (issue #105 review r2 F5).
+            if !state.config.enabled || self.closed.load(Ordering::SeqCst) {
+                return Err(DIAL_FAILED.to_owned());
+            }
             if code.is_some() {
+                if state.peers.contains_key(&hello.id) || state.peers.len() >= MAX_PEERS {
+                    return Err(DIAL_FAILED.to_owned());
+                }
                 state.peers.insert(
                     hello.id.clone(),
                     PeerEntry {
@@ -1598,17 +1613,17 @@ impl Inner {
                         url: url.to_owned(),
                     },
                 );
-            } else if let Some(peer) = state.peers.get_mut(&hello.id) {
-                peer.name = hello.name.clone();
-                peer.url = url.to_owned();
-            }
-            // The deployed dial() refuses to attach once the peer is gone,
-            // sync is off, or the service has closed.
-            if !state.peers.contains_key(&hello.id)
-                || !state.config.enabled
-                || self.closed.load(Ordering::SeqCst)
-            {
-                return Err(DIAL_FAILED.to_owned());
+            } else {
+                // A reconnect must find the peer still paired; a revoke that
+                // landed mid-handshake drops it, and the connection is
+                // refused rather than attached to a stale credential.
+                match state.peers.get_mut(&hello.id) {
+                    Some(peer) => {
+                        peer.name = hello.name.clone();
+                        peer.url = url.to_owned();
+                    }
+                    None => return Err(DIAL_FAILED.to_owned()),
+                }
             }
         }
         self.persist()?;
@@ -1770,6 +1785,13 @@ impl Inner {
                     .state
                     .lock()
                     .map_err(|_| "State lock poisoned".to_owned())?;
+                // Bind the merge commit to the current trust state under the
+                // same lock that installs it: a revoke or disable that landed
+                // while the frame was being validated must not let this
+                // frame's records commit (issue #105 review r2 F5).
+                if !state.config.enabled || !state.peers.contains_key(peer_id) {
+                    return Err("Peer is no longer trusted".to_owned());
+                }
                 if merged != state.records {
                     let latest = merged.values().map(|row| row.clock).max();
                     state.clock = state.clock.max(latest.unwrap_or(state.clock));
@@ -2038,6 +2060,18 @@ async fn run_connection(
             let _ = old.cancel.send(true);
         }
     }
+    // A revoke or disable that landed during the handshake must not let this
+    // connection send the initial snapshot: recheck trust before the first
+    // frame and drop the connection if the peer is gone (issue #105 review
+    // r2 F5). The check sits between registration and the first send so a
+    // revoke is caught either before registering or right after.
+    {
+        let state = inner.state.lock().expect("State lock");
+        if !state.config.enabled || !state.peers.contains_key(&peer_id) {
+            cleanup(&inner, &peer_id, generation);
+            return;
+        }
+    }
     if let Some(value) = initial
         && let Ok(frame) = channel.seal(&value)
         && wire.send_text(&frame).await.is_err()
@@ -2120,5 +2154,76 @@ async fn cancelled(mut rx: watch::Receiver<bool>) {
         if rx.changed().await.is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #105 review r2 (F4) regression: `snapshot()` must read the
+    /// workspace before taking the peer state lock. The commit transaction
+    /// takes the workspace lock and then the peer state lock; if `snapshot()`
+    /// held the peer state lock while reaching for the workspace, the two
+    /// orders would invert and deadlock. The test holds the workspace lock
+    /// with a commit whose callback briefly touches the peer state lock (as
+    /// the real callback does) and then blocks; while `snapshot()` waits for
+    /// the workspace, the peer state lock must remain available.
+    #[test]
+    fn snapshot_reads_workspace_before_peer_state() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store =
+            Arc::new(WorkspaceStore::open(&dir.path().join("workspace.json")).expect("open store"));
+        let sync = PeerSync::open(dir.path(), Arc::clone(&store)).expect("open sync");
+        let inner = Arc::clone(&sync.inner);
+
+        // Hold the workspace lock with a commit whose callback touches the
+        // peer state lock the way `record_local_edits` does, then blocks.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let commit_inner = Arc::clone(&inner);
+        let commit = std::thread::spawn(move || {
+            store.commit_transaction(|_candidate| {
+                {
+                    let _state = commit_inner.state.lock().expect("state lock");
+                }
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv();
+                Ok(())
+            })
+        });
+        locked_rx.recv().expect("commit reached its blocking point");
+
+        // Now `snapshot()` waits for the workspace lock. Before the fix it
+        // held the peer state lock while doing so; the state lock must stay
+        // available for the commit.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let snapshot_sync = sync;
+        std::thread::spawn(move || {
+            let value = snapshot_sync.inner.snapshot();
+            let _ = done_tx.send(value);
+        });
+        let mut held_by_snapshot = false;
+        for _ in 0..20 {
+            if inner.state.try_lock().is_err() {
+                held_by_snapshot = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // Release the commit and let `snapshot()` finish either way.
+        release_tx.send(()).expect("release commit");
+        commit
+            .join()
+            .expect("commit thread panicked")
+            .expect("commit transaction failed");
+        let _snapshot = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("snapshot() did not complete after the workspace freed");
+        assert!(
+            !held_by_snapshot,
+            "snapshot() held the peer state lock while waiting for the workspace"
+        );
     }
 }
