@@ -161,3 +161,63 @@ main.overwatch-window { box-sizing: border-box; height: 100dvh; display: flex; f
 main.situation-room.fullscreen .situation-header, main.situation-room.fullscreen .orbat-rail { display: none; }
 main.situation-room.fullscreen { grid-template-rows: minmax(0, 1fr) auto auto; }
 main.situation-room.fullscreen .room-body { grid-template-columns: minmax(0, 1fr); }
+
+/* Issue #103 orchestration surface (CENTCOM // SPECOPS). */
+.orchestration-window {
+  min-height: 100%;
+  padding: 18px 22px;
+  color: #d7dee8;
+  background: #0b1017;
+  font: 13px/1.45 ui-sans-serif, system-ui, sans-serif;
+}
+.orchestration-header {
+  display: flex;
+  gap: 18px;
+  align-items: baseline;
+  padding-bottom: 12px;
+  border-bottom: 1px solid #223041;
+}
+.orchestration-header h2 {
+  margin: 0;
+  font-size: 16px;
+  letter-spacing: 0.06em;
+}
+.orchestration-status,
+.orchestration-authority,
+.orchestration-cost {
+  color: #8fa3b8;
+  font-size: 12px;
+}
+.orchestration-status[data-status="running"] { color: #5ad17e; }
+.orchestration-notice { color: #e3c56d; min-height: 1em; }
+.orchestration-error { color: #e07a7a; }
+.orchestration-section { margin-top: 18px; }
+.orchestration-section h3 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  color: #aebdcd;
+  letter-spacing: 0.04em;
+}
+.orchestration-card {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  margin: 6px 0;
+  padding: 8px 10px;
+  border: 1px solid #223041;
+  border-radius: 6px;
+  background: #101823;
+}
+.orchestration-card strong { color: #d7dee8; }
+.orchestration-id { color: #7d8fa2; font-family: ui-monospace, monospace; font-size: 11px; }
+.orchestration-card button,
+.orchestration-section button {
+  padding: 3px 10px;
+  border: 1px solid #2c3e52;
+  border-radius: 4px;
+  background: #16202c;
+  color: #cfe0f0;
+  cursor: pointer;
+}
+.orchestration-empty,
+.orchestration-row { color: #7d8fa2; margin: 4px 0; }

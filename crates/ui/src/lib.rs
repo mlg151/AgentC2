@@ -898,3 +898,251 @@ pub fn mount_overwatch(
     });
     Ok(())
 }
+/// The issue #103 orchestration surface: the CENTCOM approval queue and the
+/// SPECOPS mission board in one operator panel. Every mutation routes through
+/// the desktop IPC (scoped approvals, mission controls), and the panel reflects
+/// exactly what the engines report — no fabricated outcomes.
+#[wasm_bindgen]
+pub fn mount_orchestration(
+    load_centcom: Function,
+    load_specops: Function,
+    decide: Function,
+    control: Function,
+) -> Result<(), JsValue> {
+    let centcom = RwSignal::new(serde_json::json!({}));
+    let specops = RwSignal::new(serde_json::json!([]));
+    let notice = RwSignal::new(String::new());
+
+    mount_to_body(move || {
+        // Poll both engines so approvals, dispatch outcomes, and mission state
+        // stay current without a push channel (the preview has none). The
+        // effect must be created inside the mount's reactive scope.
+        Effect::new(move |_| {
+            let load_centcom = load_centcom.clone();
+            let load_specops = load_specops.clone();
+            spawn_local(async move {
+                loop {
+                    for (load, target) in [(&load_centcom, &centcom), (&load_specops, &specops)] {
+                        let Ok(promise) = load.call0(&JsValue::UNDEFINED) else {
+                            continue;
+                        };
+                        if let Ok(reply) = JsFuture::from(Promise::resolve(&promise)).await
+                            && let Ok(value) = serde_json::from_str::<serde_json::Value>(
+                                &reply.as_string().unwrap_or_default(),
+                            )
+                        {
+                            target.set(value);
+                        }
+                    }
+                    situation_room::sleep_ms(3000).await;
+                }
+            });
+        });
+        let state = centcom;
+        let missions = specops;
+        let decision = decide.clone();
+        let controller = control.clone();
+        let directives: Vec<serde_json::Value> = state
+            .get()
+            .get("directives")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let pending: Vec<serde_json::Value> = directives
+            .iter()
+            .filter(|directive| {
+                directive.get("state").and_then(serde_json::Value::as_str) == Some("pending")
+            })
+            .cloned()
+            .collect();
+        let recent: Vec<String> = audit_rows(&state.get());
+        let mission_rows: Vec<serde_json::Value> =
+            missions.get().as_array().cloned().unwrap_or_default();
+        let pending_empty = pending.is_empty();
+        let mission_rows_empty = mission_rows.is_empty();
+        let status = state
+            .get()
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("idle")
+            .to_owned();
+        let authority = state
+            .get()
+            .get("config")
+            .and_then(|config| config.get("authority"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("gated")
+            .to_owned();
+        let cost = state
+            .get()
+            .get("costUsd")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        view! {
+            <main class="orchestration-window">
+                <header class="orchestration-header">
+                    <h2>"CENTCOM // SPECOPS"</h2>
+                    <span class="orchestration-status" data-status=status>{format!("CENTCOM {status}")}</span>
+                    <span class="orchestration-authority">{format!("authority: {authority}")}</span>
+                    <span class="orchestration-cost">{format!("cost ${cost:.2}")}</span>
+                </header>
+                <p class="orchestration-notice">{move || notice.get()}</p>
+                <section class="orchestration-section">
+                    <h3>"Pending approvals"</h3>
+                    {pending.into_iter().map(|directive| {
+                        let id = directive.get("id").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+                        let operation = directive.get("operation").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+                        let approve_id = id.clone();
+                        let deny_id = id.clone();
+                        let approve_decision = decision.clone();
+                        let deny_decision = decision.clone();
+                        view! {
+                            <article class="orchestration-card">
+                                <strong>{operation}</strong>
+                                <span class="orchestration-id">{id}</span>
+                                <button type="button" on:click=move |_| {
+                                    let approve_decision = approve_decision.clone();
+                                    let approve_id = approve_id.clone();
+                                    spawn_local(async move {
+                                        send_decision(&approve_decision, "directive", &approve_id, "approve", &notice).await;
+                                    });
+                                }>"Approve"</button>
+                                <button type="button" on:click=move |_| {
+                                    let deny_decision = deny_decision.clone();
+                                    let deny_id = deny_id.clone();
+                                    spawn_local(async move {
+                                        send_decision(&deny_decision, "directive", &deny_id, "deny", &notice).await;
+                                    });
+                                }>"Deny"</button>
+                            </article>
+                        }
+                    }).collect::<Vec<_>>()}
+                    {pending_empty.then_some(view! {
+                        <p class="orchestration-empty">"No pending approvals."</p>
+                    })}
+                </section>
+                <section class="orchestration-section">
+                    <h3>"Recent outcomes"</h3>
+                    {recent.into_iter().map(|row| view! {
+                        <p class="orchestration-row">{row}</p>
+                    }).collect::<Vec<_>>()}
+                </section>
+                <section class="orchestration-section">
+                    <h3>"SPECOPS missions"</h3>
+                    {mission_rows.into_iter().map(|mission| {
+                        let id = mission.get("id").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+                        let stage = mission.get("stage").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+                        let mission_state = mission.get("state").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+                        let can_retry = mission.get("canRetry").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                        let can_resume = mission.get("canResume").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                        let resume_id = id.clone();
+                        let retry_id = id.clone();
+                        let cancel_id = id.clone();
+                        let resume_controller = controller.clone();
+                        let retry_controller = controller.clone();
+                        let cancel_controller = controller.clone();
+                        view! {
+                            <article class="orchestration-card" data-state=mission_state>
+                                <strong>{stage}</strong>
+                                <span class="orchestration-id">{format!("{mission_state} · {id}")}</span>
+                                {can_resume.then(|| view! {
+                                    <button type="button" on:click=move |_| {
+                                        let resume_controller = resume_controller.clone();
+                                        let resume_id = resume_id.clone();
+                                        spawn_local(async move {
+                                            send_control(&resume_controller, &resume_id, "resume", &notice).await;
+                                        });
+                                    }>"Resume"</button>
+                                })}
+                                {can_retry.then(|| view! {
+                                    <button type="button" on:click=move |_| {
+                                        let retry_controller = retry_controller.clone();
+                                        let retry_id = retry_id.clone();
+                                        spawn_local(async move {
+                                            send_control(&retry_controller, &retry_id, "retry", &notice).await;
+                                        });
+                                    }>"Retry"</button>
+                                })}
+                                <button type="button" on:click=move |_| {
+                                    let cancel_controller = cancel_controller.clone();
+                                    let cancel_id = cancel_id.clone();
+                                    spawn_local(async move {
+                                        send_control(&cancel_controller, &cancel_id, "cancel", &notice).await;
+                                    });
+                                }>"Cancel"</button>
+                            </article>
+                        }
+                    }).collect::<Vec<_>>()}
+                    {mission_rows_empty.then_some(view! {
+                        <p class="orchestration-empty">"No SPECOPS missions yet."</p>
+                    })}
+                </section>
+            </main>
+        }
+    });
+    Ok(())
+}
+
+/// Send a scoped approval decision and report the outcome.
+async fn send_decision(
+    decide: &js_sys::Function,
+    collection: &str,
+    id: &str,
+    decision: &str,
+    notice: &RwSignal<String>,
+) {
+    let args = js_sys::Array::new();
+    args.push(&JsValue::from_str(collection));
+    args.push(&JsValue::from_str(id));
+    args.push(&JsValue::from_str(decision));
+    match decide.apply(&JsValue::UNDEFINED, &args) {
+        Ok(reply) => match JsFuture::from(Promise::resolve(&reply)).await {
+            Ok(_) => notice.set(format!("{decision} {id}")),
+            Err(error) => notice.set(format!("{collection} {decision} failed: {error:?}")),
+        },
+        Err(error) => notice.set(format!("{collection} {decision} failed: {error:?}")),
+    }
+}
+
+/// Send a mission control action and report the outcome.
+async fn send_control(
+    control: &js_sys::Function,
+    id: &str,
+    action: &str,
+    notice: &RwSignal<String>,
+) {
+    let args = js_sys::Array::new();
+    args.push(&JsValue::from_str(id));
+    args.push(&JsValue::from_str(action));
+    match control.apply(&JsValue::UNDEFINED, &args) {
+        Ok(reply) => match JsFuture::from(Promise::resolve(&reply)).await {
+            Ok(_) => notice.set(format!("{action} {id}")),
+            Err(error) => notice.set(format!("{action} failed: {error:?}")),
+        },
+        Err(error) => notice.set(format!("{action} failed: {error:?}")),
+    }
+}
+
+/// Render the most recent audit rows as short strings for the outcome feed.
+fn audit_rows(state: &serde_json::Value) -> Vec<String> {
+    state
+        .get("auditLog")
+        .and_then(serde_json::Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .take(8)
+                .map(|row| {
+                    let outcome = row
+                        .get("outcome")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let operation = row
+                        .get("operation")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    format!("{operation} → {outcome}")
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
