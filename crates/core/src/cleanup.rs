@@ -767,7 +767,7 @@ impl CleanupService {
                 .collect();
             match (self.run_remote)(
                 json!({"action": "cleanup_delete", "provider": entry.provider, "items": batch}),
-                &route,
+                route,
             )
             .await
             {
