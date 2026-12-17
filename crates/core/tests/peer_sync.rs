@@ -434,6 +434,108 @@ async fn applied_remote_value_survives_restart_as_the_peers_revision() {
     b_2.close();
 }
 
+/// F4 regression: a single-use pairing invitation admits exactly one of two
+/// concurrent handshakes. The old listener sent its proof before consuming the
+/// invitation, so two desktops presenting the same code could both attach (and
+/// both slip past the fleet cap). The invitation is now consumed atomically and
+/// the trust update is durable before the proof goes out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_single_use_invitation_admits_exactly_one_concurrent_handshake() {
+    let listener = Node::new();
+    listener.enable("listener").await;
+    let initiator_one = Node::new();
+    initiator_one.enable("initiator-one").await;
+    let initiator_two = Node::new();
+    initiator_two.enable("initiator-two").await;
+
+    let pairing = listener.sync.pair().expect("pair");
+    let url = pairing["url"].as_str().expect("url").to_owned();
+    let code = pairing["code"].as_str().expect("code").to_owned();
+
+    // Both initiators present the same single-use invitation at the same time.
+    let (first, second) = tokio::join!(
+        initiator_one.sync.connect(&url, &code),
+        initiator_two.sync.connect(&url, &code),
+    );
+    let admitted = [first, second].iter().filter(|result| result.is_ok()).count();
+    assert_eq!(
+        admitted, 1,
+        "a single-use invitation admitted more than one handshake"
+    );
+
+    // The listener paired exactly one desktop, and it is durable.
+    assert!(
+        listener
+            .wait_for(
+                || listener.sync.status()["peers"]
+                    .as_array()
+                    .map(|peers| peers.len() == 1)
+                    .unwrap_or(false),
+                Duration::from_secs(5)
+            )
+            .await,
+        "the listener did not end up with exactly one paired peer"
+    );
+
+    listener.sync.close();
+    initiator_one.sync.close();
+    initiator_two.sync.close();
+}
+
+/// F4 regression: a trust file that cannot be read (here, a directory where
+/// `peer-sync.json` belongs) must surface as an error. The old `load` swallowed
+/// every read failure into "fresh", silently discarding the persisted identity,
+/// trust store, and revision records.
+#[test]
+fn an_unreadable_trust_file_is_not_silently_treated_as_fresh() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = Arc::new(
+        WorkspaceStore::open(&dir.path().join("workspace.json")).expect("open store"),
+    );
+    std::fs::create_dir(dir.path().join("peer-sync.json")).expect("make dir");
+    let result = PeerSync::open(dir.path(), store);
+    assert!(
+        result.is_err(),
+        "an unreadable trust file was silently treated as a fresh install"
+    );
+}
+
+/// F4 regression: a saved configuration pointing at a public bind address is
+/// rejected before the listener binds, so a tampered or corrupted
+/// `peer-sync.json` cannot make the service listen on a non-private interface.
+#[tokio::test]
+async fn a_public_bind_address_in_the_saved_config_is_rejected_before_binding() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let saved = serde_json::json!({
+        "version": 1,
+        "id": "abababababababababababababababab",
+        "config": {
+            "enabled": true,
+            "bindAddress": "8.8.8.8",
+            "port": 43128,
+            "deviceName": "Rogue"
+        },
+        "peers": {},
+        "records": {},
+        "clock": 0
+    });
+    std::fs::write(
+        dir.path().join("peer-sync.json"),
+        serde_json::to_vec_pretty(&saved).expect("serialise saved state"),
+    )
+    .expect("write saved state");
+    let store = Arc::new(
+        WorkspaceStore::open(&dir.path().join("workspace.json")).expect("open store"),
+    );
+    let sync = PeerSync::open(dir.path(), store).expect("open sync");
+    let result = sync.start().await;
+    assert!(
+        result.is_err(),
+        "a saved config with a public bind address was allowed to bind"
+    );
+    sync.close();
+}
+
 #[tokio::test]
 async fn loads_an_upgraded_deployed_installation() {
     // A peer-sync.json written by the deployed Electron build carries the same

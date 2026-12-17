@@ -220,6 +220,20 @@ fn validate_config(input: &Value) -> Result<PeerSyncConfig, String> {
     })
 }
 
+/// Re-validate a configuration loaded from `peer-sync.json` before it is used
+/// to bind the listener, so a tampered or corrupted file cannot point the
+/// service at a public address or a malformed device name.
+fn validate_saved_config(config: &PeerSyncConfig) -> Result<(), String> {
+    if config.bind_address.is_empty() || !private_address(&config.bind_address) {
+        return Err(invalid_config());
+    }
+    let name = config.device_name.trim();
+    if name.is_empty() || name.len() > 80 || name.bytes().any(|b| b < 0x20) {
+        return Err(invalid_config());
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Cryptography (mirrors peer-sync.cjs mac/derive/channel)
 // ---------------------------------------------------------------------------
@@ -421,8 +435,16 @@ impl SyncState {
     }
 
     fn load(path: &Path) -> Result<Self, String> {
-        let Ok(bytes) = std::fs::read(path) else {
-            return Ok(Self::fresh());
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            // A missing trust file is a fresh install. Any other read failure
+            // must not silently discard the persisted trust state.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::fresh())
+            }
+            Err(error) => {
+                return Err(format!("Cannot read the saved desktop sync state: {error}"))
+            }
         };
         let saved: SyncState = serde_json::from_slice(&bytes)
             .map_err(|_| "Invalid saved desktop sync state".to_owned())?;
@@ -572,6 +594,10 @@ struct Inner {
     /// The reason the most recent projection was deferred by the guard, surfaced
     /// in `status` until the apply succeeds again.
     deferred: Mutex<Option<String>>,
+    /// Serializes `persist` so two concurrent writes cannot store a stale
+    /// snapshot over a newer one, while the state lock is only held for the
+    /// (fast) serialization step and not for the file write.
+    persist_lock: Mutex<()>,
     connections: Arc<Semaphore>,
     applying: AtomicBool,
     closed: AtomicBool,
@@ -609,6 +635,7 @@ impl PeerSync {
                 failures: Mutex::new(HashMap::new()),
                 apply_guard: Mutex::new(None),
                 deferred: Mutex::new(None),
+                persist_lock: Mutex::new(()),
                 connections: Arc::new(Semaphore::new(MAX_SLOTS)),
                 applying: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
@@ -708,20 +735,22 @@ impl PeerSync {
         {
             return Ok(());
         }
-        let (bind, port, enabled) = {
+        let config = {
             let state = inner
                 .state
                 .lock()
                 .map_err(|_| "State lock poisoned".to_owned())?;
-            (
-                state.config.bind_address.clone(),
-                state.config.port,
-                state.config.enabled,
-            )
+            state.config.clone()
         };
-        if !enabled {
+        if !config.enabled {
             return Ok(());
         }
+        // Validate the saved configuration before binding, so a tampered or
+        // corrupted peer-sync.json cannot make the service listen on a public
+        // address or bind with a malformed device name.
+        validate_saved_config(&config)?;
+        let bind = config.bind_address.clone();
+        let port = config.port;
         let listener = TcpListener::bind((bind.as_str(), port))
             .await
             .map_err(|error| format!("Cannot listen on {bind}:{port}: {error}"))?;
@@ -965,24 +994,49 @@ impl Inner {
     }
 
     fn persist(&self) -> Result<(), String> {
-        let state = self
-            .state
+        // The persist lock orders concurrent writes so a stale snapshot can
+        // never land over a newer one; the state lock is only held for the
+        // (fast) serialization step, not for the file write.
+        let _write_order = self
+            .persist_lock
             .lock()
-            .map_err(|_| "State lock poisoned".to_owned())?;
-        let bytes =
-            serde_json::to_vec_pretty(&*state).map_err(|_| "Cannot serialise state".to_owned())?;
-        drop(state);
+            .map_err(|_| "Persist lock poisoned".to_owned())?;
+        let bytes = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| "State lock poisoned".to_owned())?;
+            serde_json::to_vec_pretty(&*state).map_err(|_| "Cannot serialise state".to_owned())?
+        };
         self.write_private(&bytes)
     }
 
     fn write_private(&self, bytes: &[u8]) -> Result<(), String> {
         let target = self.file();
-        let temporary = target.with_extension("json.tmp");
-        std::fs::write(&temporary, bytes).map_err(|error| error.to_string())?;
-        #[cfg(unix)]
+        let directory = target
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        // Private staging from creation: a uniquely named temporary file opened
+        // 0600 before any secret is written, so the credential is never briefly
+        // world-readable and concurrent writers never share a staging name. The
+        // rename is atomic, so readers see either the old or the new file.
+        let temporary = directory.join(format!("peer-sync.{}.tmp", random_hex(8)));
         {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
+            use std::io::Write as _;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            let mut file = options
+                .open(&temporary)
+                .map_err(|error| error.to_string())?;
+            file.write_all(bytes)
+                .and_then(|_| file.sync_all())
                 .map_err(|error| error.to_string())?;
         }
         std::fs::rename(&temporary, &target).map_err(|error| error.to_string())?;
@@ -1487,16 +1541,27 @@ impl Inner {
         } else {
             secret.clone()
         };
-        let server_proof = ServerProof {
-            proof: mac_hex(&secret, &format!("server:{transcript_str}")),
-        };
-        let server_text = serde_json::to_string(&server_proof).expect("server proof serialises");
-        if wire.send_text(&server_text).await.is_err() {
-            return;
-        }
+        // Update trust atomically and durably before the server proof goes out,
+        // so two concurrent handshakes cannot both win the same single-use
+        // invitation or slip past the fleet cap, and a handshake cannot attach
+        // after the service was disabled or the peer revoked.
         {
             let mut state = self.state.lock().expect("State lock");
+            if !state.config.enabled || self.closed.load(Ordering::SeqCst) {
+                return;
+            }
             if pairing {
+                if state.peers.contains_key(&request.id) || state.peers.len() >= MAX_PEERS {
+                    return;
+                }
+                // Consume the invitation exactly once; it must still be the one
+                // this client proved possession of.
+                let taken = self.pairing.lock().expect("Pairing lock").take();
+                match taken {
+                    Some(candidate)
+                        if candidate.expires_at > now_ms() && candidate.code == secret => {}
+                    _ => return,
+                }
                 state.peers.insert(
                     request.id.clone(),
                     PeerEntry {
@@ -1505,13 +1570,23 @@ impl Inner {
                         url: String::new(),
                     },
                 );
-                // The code is consumed once.
-                *self.pairing.lock().expect("Pairing lock") = None;
-            } else if let Some(peer) = state.peers.get_mut(&request.id) {
-                peer.name = request.name.clone();
+            } else {
+                // A reconnect must find the peer still paired; a revoke that
+                // landed mid-handshake drops it.
+                match state.peers.get_mut(&request.id) {
+                    Some(peer) => peer.name = request.name.clone(),
+                    None => return,
+                }
             }
         }
         if self.persist().is_err() {
+            return;
+        }
+        let server_proof = ServerProof {
+            proof: mac_hex(&secret, &format!("server:{transcript_str}")),
+        };
+        let server_text = serde_json::to_string(&server_proof).expect("server proof serialises");
+        if wire.send_text(&server_text).await.is_err() {
             return;
         }
         let channel = Channel::new(&credential, &transcript_str, false);
@@ -1521,6 +1596,17 @@ impl Inner {
 
     /// Process one decrypted inbound frame from a peer.
     async fn handle_inbound(&self, peer_id: &str, frame: &PeerFrame) -> Result<(), String> {
+        // Recheck trust before accepting anything from the wire: a peer revoked
+        // or disabled after the handshake must not keep feeding state in.
+        {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| "State lock poisoned".to_owned())?;
+            if !state.config.enabled || !state.peers.contains_key(peer_id) {
+                return Err("Peer is no longer trusted".to_owned());
+            }
+        }
         if (frame.kind != "state" && frame.kind != "view") || frame.tabs.len() > MAX_TABS_PER_FRAME
         {
             return Err("Invalid peer snapshot".to_owned());
