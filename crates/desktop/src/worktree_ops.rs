@@ -97,6 +97,15 @@ pub(super) async fn request(
     .map_err(|error| format!("Worktree request failed: {error}"))?
 }
 
+pub(super) fn dispatch_host_id(
+    route: &agentc2_core::terminal::Route<'_>,
+) -> Result<String, String> {
+    match route {
+        agentc2_core::terminal::Route::Local => Ok("local".to_owned()),
+        agentc2_core::terminal::Route::Ssh { .. } => Err(SSH_GAP.to_owned()),
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn service() -> Result<agentc2_host::worktree::Service, String> {
     let root = agentc2_host::worktree::default_root()
