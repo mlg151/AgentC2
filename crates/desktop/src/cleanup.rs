@@ -5,12 +5,7 @@
 //! companion shares the same service (and its event fan-out) through the
 //! gateway's `cleanup:*` methods.
 
-use std::{
-    collections::HashSet,
-    io,
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
+use std::{collections::HashSet, io, sync::Arc, time::Duration};
 
 use serde_json::{Value, json};
 use tauri::async_runtime;
@@ -19,30 +14,6 @@ use agentc2_core::{
     cleanup::{CleanupService, HostRoute, InventorySnapshot, RunRemoteFuture},
     workspace_store::WorkspaceStore,
 };
-
-/// The deployed cleanup helper source: the twelve Python modules in the
-/// exact order `service.cjs` concatenates them. The cleanup actions
-/// (`cleanup_preview` / `cleanup_delete` / `inventory`) ride it unchanged.
-fn cleanup_helper() -> &'static str {
-    static HELPER: OnceLock<String> = OnceLock::new();
-    HELPER.get_or_init(|| {
-        [
-            include_str!("../../../electron/github.py"),
-            include_str!("../../../electron/antigravity-cleanup.py"),
-            include_str!("../../../electron/session-cleanup.py"),
-            include_str!("../../../electron/worktrees.py"),
-            include_str!("../../../electron/worktree-diff.py"),
-            include_str!("../../../electron/sitrep.py"),
-            include_str!("../../../electron/exercises.py"),
-            include_str!("../../../electron/flash.py"),
-            include_str!("../../../electron/provider_telemetry.py"),
-            include_str!("../../../electron/oporders.py"),
-            include_str!("../../../electron/chat_remote.py"),
-            include_str!("../../../electron/remote.py"),
-        ]
-        .join("\n")
-    })
-}
 
 /// One configured host's execution route, as the deployed `runRemote` reads
 /// it: a local host runs `python3 -` here, any other host rides SSH with the
@@ -130,13 +101,16 @@ fn run_helper(
         Duration::from_secs(40)
     };
     let invocation = if route.local {
-        agentc2_host::chat_remote::local_invocation(payload, cleanup_helper())
+        agentc2_host::chat_remote::local_invocation(
+            payload,
+            agentc2_host::chat_remote::cleanup_helper(),
+        )
     } else {
         agentc2_host::chat_remote::ssh_invocation(
             &route.target,
             route.port,
             payload,
-            cleanup_helper(),
+            agentc2_host::chat_remote::cleanup_helper(),
         )?
     };
     agentc2_host::chat_remote::run(&invocation, deadline, "Remote helper failed", |_| {})
