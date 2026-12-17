@@ -9,6 +9,32 @@ const encoder = new TextEncoder();
 const INPUT_CHUNK = 16 * 1024;
 const INPUT_LIMIT = 4 * INPUT_CHUNK;
 
+// Observe xterm's deferred parser without racing or replacing its callback.
+function observeFirstWrite(setStatus, pending) {
+  let painted = false;
+  let heartbeat = '';
+  let error = '';
+  const report = event => {
+    const name = event.error?.name;
+    const type = ['TypeError', 'RangeError', 'ReferenceError', 'SyntaxError', 'DOMException', 'Error'].includes(name) ? name : 'other';
+    const line = Number.isInteger(event.lineno) ? event.lineno : 0;
+    const column = Number.isInteger(event.colno) ? event.colno : 0;
+    error = `; page error ${type} @ ${line}:${column}`;
+    setStatus(pending + heartbeat + error);
+  };
+  window.addEventListener('error', report, { once: true });
+  const frame = window.requestAnimationFrame(() => { painted = true; });
+  const timer = setTimeout(() => {
+    heartbeat = `; timer alive, frame=${painted}`;
+    setStatus(pending + heartbeat + error);
+  }, 1000);
+  return () => {
+    clearTimeout(timer);
+    window.cancelAnimationFrame(frame);
+    window.removeEventListener('error', report);
+  };
+}
+
 async function snapshot(signal, setCanDetach) {
   const deadline = performance.now() + 10_000;
   do {
@@ -115,10 +141,17 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
           } else {
             if (event.sequence !== sequence + 1) { gap = true; break; }
             sequence = event.sequence;
+            let stopObserving;
             if (frame.diagnostics && !acceptingInput) {
-              setStatus(`Waiting for tmux… output write #${sequence} pending, ${event.bytes.length} bytes`);
+              const pending = `Waiting for tmux… output write #${sequence} pending, ${event.bytes.length} bytes`;
+              setStatus(pending);
+              if (sequence === frame.sequence + 1) stopObserving = observeFirstWrite(setStatus, pending);
             }
-            await write(Uint8Array.from(event.bytes));
+            try {
+              await write(Uint8Array.from(event.bytes));
+            } finally {
+              stopObserving?.();
+            }
             if (frame.diagnostics && !acceptingInput) {
               setStatus(`Waiting for tmux… xterm callback #${sequence}`);
             }
