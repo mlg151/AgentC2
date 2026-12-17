@@ -27,21 +27,27 @@ modes=(
 )
 
 fail=0
-# Some self-hosted runners cannot map a WebKitGTK window at all (the preview
-# process runs and serves, but no view until its compositor gets a display).
-# Every mode then fails with the same "did not map" and proves nothing about
-# the checks, so probe once and skip the matrix with an explicit note instead
-# of spending ~25 minutes printing 0/2 for every mode. Where a window maps,
-# the full matrix below still runs every mode twice.
+# A runner that cannot map a WebKitGTK window fails every mode with the same
+# "did not map" and proves nothing about the checks. Probe once so the failure
+# is reported as such, with its evidence retained, instead of spending ~25
+# minutes printing 0/2 for every mode — the same outcome, but explicit and
+# visible in the required job rather than an early success.
 probe=$(mktemp)
+probe_log=test-results/rust-preview/preflight.log
+mkdir -p -- "$(dirname -- "$probe_log")"
 if ! timeout 900 npm exec --yes --package=node@22 -- xvfb-run -a dbus-run-session \
   -- env -u AGENTC2_COMPANION_BUILD bash tests/rust-preview-smoke.sh \
   >"$probe" 2>&1; then
+  cp -- "$probe" "$probe_log"
   if grep -q 'Preview window did not map' "$probe"; then
-    echo "preview matrix: skipped (this runner cannot map a WebKitGTK window; the packaged checks need a display that can present one)"
+    echo "preview matrix: FAIL — this runner cannot map a WebKitGTK window; the packaged checks need a display that can present one (see $probe_log)" >&2
     rm -f "$probe"
-    exit 0
+    exit 1
   fi
+  echo "preview matrix: FAIL — preflight probe failed; see $probe_log" >&2
+  tail -30 -- "$probe" >&2
+  rm -f "$probe"
+  exit 1
 fi
 rm -f "$probe"
 for mode in "${modes[@]}"; do

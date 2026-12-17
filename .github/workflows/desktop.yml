@@ -666,7 +666,7 @@ jobs:
     name: Quality gate
     timeout-minutes: 5
     if: always()
-    needs: [desktop, linux-ssh, linux-cleanup, coverage, rust-platforms, android, companion-coverage]
+    needs: [desktop, linux-ssh, linux-cleanup, coverage, rust-platforms, rust-packaged-native, android, companion-coverage]
     runs-on: [self-hosted, Linux, X64, agentc2]
     steps:
       - uses: actions/checkout@v7.0.1
