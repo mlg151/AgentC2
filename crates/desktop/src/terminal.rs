@@ -85,6 +85,7 @@ impl Preview {
             workspace_host_id: None,
             worktree_operation: None,
             worktree: None,
+            controller: std::sync::Mutex::new(None),
         })
     }
 

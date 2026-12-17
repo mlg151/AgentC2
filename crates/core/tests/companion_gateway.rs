@@ -1,14 +1,19 @@
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 
 use agentc2_core::{
     companion_access::AccessState,
-    companion_gateway::{Bootstrap, CompanionAssets, RevocationLog, serve},
+    companion_gateway::{
+        Bootstrap, CompanionAssets, RemoteControl, RevocationLog, RevocationRegistry, serve,
+    },
+    remote_access::RemoteAccessStore,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, from_slice, json, to_vec};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::mpsc,
     task::JoinHandle,
 };
 use tokio_tungstenite::{
@@ -48,6 +53,7 @@ fn bootstrap() -> Bootstrap {
         settings: json!({"hosts": []}),
         metadata: json!({}),
         attention: json!([]),
+        capabilities: vec![],
     }
 }
 
@@ -68,6 +74,7 @@ impl Fixture {
             None,
             None,
             assets,
+            None,
             None,
             None,
             None,
@@ -400,8 +407,10 @@ async fn claims_one_invitation_and_pairs_only_one_temporary_device() {
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     let (access, cookie) = access_fixture();
-    let link = access.issue_invitation(directory.path()).unwrap();
-    let invitation = access.claim_invitation(directory.path()).unwrap();
+    // The claim primitive: one file, one claim, and a directory is never
+    // claimed as an invitation.
+    access.issue_invitation(directory.path()).unwrap();
+    access.claim_invitation(directory.path()).unwrap();
     assert!(access.claim_invitation(directory.path()).is_err());
     let wrong_kind = directory.path().join("companion-invitation.json");
     std::fs::create_dir(&wrong_kind).unwrap();
@@ -411,6 +420,16 @@ async fn claims_one_invitation_and_pairs_only_one_temporary_device() {
     // Windows: std::fs::rename may move the directory, so do not assert it stays.
     #[cfg(unix)]
     assert!(wrong_kind.is_dir());
+    // The removal is cleanup, not an assertion: on Windows the failed claim
+    // may have moved the directory onto the claim's temp path, so it is not
+    // always there to remove. Either way the name is free for the issue below.
+    #[cfg(unix)]
+    std::fs::remove_dir(&wrong_kind).unwrap();
+    #[cfg(not(unix))]
+    let _ = std::fs::remove_dir(&wrong_kind);
+    // The endpoint reads the current invitation file on demand and retires it
+    // only with a valid token, so the pending link below survives until use.
+    let link = access.issue_invitation(directory.path()).unwrap();
     let token = link.url.split_once("#pair=").unwrap().1;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -423,7 +442,8 @@ async fn claims_one_invitation_and_pairs_only_one_temporary_device() {
         None,
         CompanionAssets::default(),
         None,
-        Some(invitation),
+        Some(directory.path().to_path_buf()),
+        None,
         None,
         None,
     ));
@@ -456,6 +476,9 @@ async fn claims_one_invitation_and_pairs_only_one_temporary_device() {
     assert!(paired.starts_with("HTTP/1.1 200"));
     assert!(paired.ends_with(r#"{"paired":true}"#));
     assert!(rejected.starts_with("HTTP/1.1 401"));
+    // Valid consumption is what retired the file: the directory now holds no
+    // pending link, so a later run finds nothing to consume.
+    assert!(!directory.path().join("companion-invitation.json").exists());
     let set_cookie = paired
         .lines()
         .find_map(|line| line.strip_prefix("set-cookie: "))
@@ -534,7 +557,6 @@ async fn refuses_a_twenty_first_paired_device_like_the_deployed_gateway() {
     let access = AccessState::parse(&to_vec(&saved).unwrap()).unwrap();
     let link = access.issue_invitation(directory.path()).unwrap();
     let token = link.url.split_once("#pair=").unwrap().1.to_owned();
-    let invite = access.claim_invitation(directory.path()).unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mut fixture = Fixture {
@@ -549,7 +571,8 @@ async fn refuses_a_twenty_first_paired_device_like_the_deployed_gateway() {
             None,
             CompanionAssets::default(),
             None,
-            Some(invite),
+            Some(directory.path().to_path_buf()),
+            None,
             None,
             None,
         )),
@@ -573,9 +596,9 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let launch = |invite| async {
+    let launch = |invitation_dir: Option<std::path::PathBuf>, log_dir: std::path::PathBuf| async move {
         let (access, cookie) = access_fixture();
-        let log = RevocationLog::open(directory.path()).unwrap();
+        let log = RevocationLog::open(&log_dir).unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(serve(
@@ -587,22 +610,25 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             None,
             CompanionAssets::default(),
             Some(log),
-            invite,
+            invitation_dir,
+            None,
             None,
             None,
         ));
         Fixture { addr, cookie, task }
     };
+    // Issuing leaves the pending link on disk; only a valid token consumes it.
     let issue = || {
         let (access, _) = access_fixture();
         let link = access.issue_invitation(directory.path()).unwrap();
-        (
-            link.url.split_once("#pair=").unwrap().1.to_owned(),
-            access.claim_invitation(directory.path()).unwrap(),
-        )
+        link.url.split_once("#pair=").unwrap().1.to_owned()
     };
-    let (token, invite) = issue();
-    let mut first = launch(Some(invite)).await;
+    let token = issue();
+    let mut first = launch(
+        Some(directory.path().to_path_buf()),
+        directory.path().to_path_buf(),
+    )
+    .await;
     let path = "/api/v1/pair";
     let response = pair(&first, ORIGIN, path, &token).await;
     assert!(response.starts_with("HTTP/1.1 200"));
@@ -620,8 +646,12 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
     first.task.abort();
     assert!((&mut first.task).await.unwrap_err().is_cancelled());
 
-    let (token, invite) = issue();
-    let mut second = launch(Some(invite)).await;
+    let token = issue();
+    let mut second = launch(
+        Some(directory.path().to_path_buf()),
+        directory.path().to_path_buf(),
+    )
+    .await;
     assert!(second.http(&auth).await.starts_with("HTTP/1.1 200"));
     let second_pair = pair(&second, ORIGIN, path, &token).await;
     assert!(second_pair.starts_with("HTTP/1.1 200"));
@@ -654,7 +684,7 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
         assert_eq!(list[2]["revoked"], false);
     }
 
-    let mut third = launch(None).await;
+    let mut third = launch(None, directory.path().to_path_buf()).await;
     assert!(third.http(&auth).await.starts_with("HTTP/1.1 401"));
     let second_auth = format!("Cookie: {second_cookie}\r\nOrigin: {ORIGIN}\r\n");
     assert!(third.http(&second_auth).await.starts_with("HTTP/1.1 200"));
@@ -683,6 +713,7 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap_err()
@@ -706,12 +737,77 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap_err()
         .kind(),
         std::io::ErrorKind::InvalidData
     );
+}
+
+#[tokio::test]
+async fn preview_invitation_survives_restart_until_valid_consumption() {
+    let directory = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    // The pending link is issued before the first run and stays on disk
+    // until a valid token consumes it: an unused invitation must survive an
+    // invalid attempt and a restart instead of being claimed away at
+    // startup, where an in-memory copy would vanish.
+    let (access, _) = access_fixture();
+    let link = access.issue_invitation(directory.path()).unwrap();
+    let token = link.url.split_once("#pair=").unwrap().1.to_owned();
+    let invitation_file = directory.path().join("companion-invitation.json");
+
+    let launch = |invitation_dir: std::path::PathBuf| async move {
+        let (access, cookie) = access_fixture();
+        let log = RevocationLog::open(&invitation_dir).unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(serve(
+            listener,
+            access,
+            bootstrap(),
+            None,
+            None,
+            None,
+            CompanionAssets::default(),
+            Some(log),
+            Some(invitation_dir),
+            None,
+            None,
+            None,
+        ));
+        Fixture { addr, cookie, task }
+    };
+
+    let mut first = launch(directory.path().to_path_buf()).await;
+    assert!(
+        pair(&first, ORIGIN, "/api/v1/pair", &"x".repeat(43))
+            .await
+            .starts_with("HTTP/1.1 401")
+    );
+    assert!(
+        invitation_file.exists(),
+        "an invalid attempt keeps the link"
+    );
+    first.task.abort();
+    let _ = (&mut first.task).await;
+    assert!(invitation_file.exists(), "a restart keeps the unused link");
+
+    let mut second = launch(directory.path().to_path_buf()).await;
+    let response = pair(&second, ORIGIN, "/api/v1/pair", &token).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        !invitation_file.exists(),
+        "valid consumption is what retires the link"
+    );
+    second.task.abort();
+    let _ = (&mut second.task).await;
 }
 
 #[test]
@@ -771,6 +867,7 @@ async fn persisted_logout_survives_restart_with_the_original_pairing_snapshot() 
             None,
             None,
             None,
+            None,
         ));
         Fixture { addr, cookie, task }
     };
@@ -820,7 +917,7 @@ async fn authenticates_real_http_and_websocket_requests_and_preserves_v1_message
     let state: Value = serde_json::from_str(body).unwrap();
     assert_eq!(
         state,
-        json!({"settings":{"hosts":[]},"metadata":{},"attention":[]})
+        json!({"settings":{"hosts":[]},"metadata":{},"attention":[],"capabilities":[]})
     );
     assert!(
         server
@@ -940,6 +1037,7 @@ async fn bounds_the_authenticated_connection_count_and_disallows_wildcard_bind()
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap_err()
@@ -1015,11 +1113,13 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
             settings: json!({"hosts": []}),
             metadata: json!({}),
             attention: json!([]),
+            capabilities: vec![],
         },
         Some(std::sync::Arc::clone(&store)),
         None,
         None,
         CompanionAssets::default(),
+        None,
         None,
         None,
         None,
@@ -1118,6 +1218,351 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
     assert_eq!(entry["project"], json!("desktop project"));
 }
 
+async fn send_request(socket: &mut Socket, value: Value) -> Value {
+    socket
+        .send(Message::Text(value.to_string().into()))
+        .await
+        .unwrap();
+    message(socket).await
+}
+
+#[tokio::test]
+async fn lifecycle_mutations_are_deduplicated_per_device_and_request_id() {
+    let server = Fixture::start(CompanionAssets::default()).await;
+    let mut socket = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
+    assert_eq!(message(&mut socket).await["event"], "connected");
+    // The design refusal of `create` is a recorded mutation outcome: a retry
+    // with the same id replays the identical frame instead of running again.
+    let create = json!({"id":"create-1","method":"create","args":["preset"]});
+    let first = send_request(&mut socket, create.clone()).await;
+    assert_eq!(
+        first["error"],
+        "Creating sessions needs launch presets and the provider CLI on the host. Create it from the desktop, then attach here."
+    );
+    assert_eq!(send_request(&mut socket, create).await, first);
+    // A different payload under the same id is a collision, never a re-run.
+    let collision = json!({"id":"create-1","method":"create","args":["other"]});
+    assert_eq!(
+        send_request(&mut socket, collision).await["error"],
+        "Request ID was already used"
+    );
+    // A different request id is unaffected by the recorded row.
+    let fresh = json!({"id":"create-2","method":"create","args":["preset"]});
+    assert_eq!(
+        send_request(&mut socket, fresh).await["error"],
+        first["error"]
+    );
+    // Reads are not deduplicated: the same read id can be reused freely.
+    for _ in 0..2 {
+        let read = json!({"id":"read-1","method":"state","args":[]});
+        assert_eq!(
+            send_request(&mut socket, read.clone()).await["result"]["attention"],
+            json!([])
+        );
+    }
+    socket.close(None).await.unwrap();
+}
+
+/// Send a request and wait for the reply carrying the same id, skipping the
+/// events a production gateway broadcasts alongside mutations.
+async fn rpc(socket: &mut Socket, request: Value) -> Value {
+    let id = request["id"].clone();
+    socket
+        .send(Message::Text(request.to_string().into()))
+        .await
+        .unwrap();
+    loop {
+        let response = message(socket).await;
+        if response["id"] == id {
+            return response;
+        }
+    }
+}
+
+#[tokio::test]
+async fn production_remote_methods_configure_pair_and_revoke() {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store_path = dir.path().join("remote-access.json");
+    let fixture: Value = from_slice(include_bytes!(
+        "../../../tests/fixtures/companion-access-v1.json"
+    ))
+    .unwrap();
+    // Seed the deployed store with the fixture device plus a second device to
+    // revoke over the gateway. The fixture cookie authorizes the first device.
+    let mut saved = fixture["saved"].clone();
+    saved["devices"].as_array_mut().unwrap().push(json!({
+        "id": "6e5a64bc-2222-4333-9444-555555555555",
+        "name": "Tablet",
+        "secretHash": "b".repeat(64),
+        "createdAt": "2026-01-01T00:00:00.000Z",
+        "expiresAt": 1901145600000i64,
+    }));
+    std::fs::write(&store_path, to_vec(&saved).unwrap()).unwrap();
+    let store = Arc::new(RemoteAccessStore::open(&store_path).unwrap());
+    let access = store.access();
+    let cookie = fixture["cookie"].as_str().unwrap().into();
+    let (rebind_tx, _rebind_rx) = mpsc::unbounded_channel();
+    let control = Arc::new(RemoteControl::new(
+        store.clone(),
+        dir.path().to_path_buf(),
+        Arc::new(RevocationRegistry::default()),
+        rebind_tx,
+    ));
+    // The desktop supervisor marks the listener running before it serves; the
+    // test plays that role so `remote:pair` has a live gateway to issue from.
+    control.set_running(true);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut production_bootstrap = bootstrap();
+    production_bootstrap.capabilities = vec![
+        "remote:status".to_owned(),
+        "remote:save".to_owned(),
+        "remote:pair".to_owned(),
+        "remote:revoke".to_owned(),
+        "remote:tailscale".to_owned(),
+    ];
+    let task = tokio::spawn(serve(
+        listener,
+        access,
+        production_bootstrap,
+        None,
+        None,
+        None,
+        CompanionAssets::default(),
+        None,
+        None,
+        None,
+        None,
+        Some(control),
+    ));
+    let server = Fixture { addr, cookie, task };
+    let mut socket = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
+    let connected = message(&mut socket).await;
+    assert_eq!(connected["event"], "connected");
+    // The production bootstrap advertises the remote methods to the phone.
+    assert_eq!(
+        connected["value"]["capabilities"],
+        json!([
+            "remote:status",
+            "remote:save",
+            "remote:pair",
+            "remote:revoke",
+            "remote:tailscale"
+        ])
+    );
+
+    // remote:status reflects the saved configuration.
+    let status = rpc(
+        &mut socket,
+        json!({"id": "status-1", "method": "remote:status", "args": []}),
+    )
+    .await;
+    assert_eq!(status["result"]["enabled"], json!(true));
+    assert_eq!(
+        status["result"]["url"],
+        json!("https://fixture.qa.ts.net:8443")
+    );
+    assert_eq!(status["result"]["devices"].as_array().unwrap().len(), 2);
+
+    // remote:tailscale returns the deployed projection shape, never an error.
+    let tailscale = rpc(
+        &mut socket,
+        json!({"id": "ts-1", "method": "remote:tailscale", "args": []}),
+    )
+    .await;
+    assert!(tailscale["result"]["installed"].is_boolean());
+
+    // remote:pair issues a one-use invitation link and writes the file.
+    let paired = rpc(
+        &mut socket,
+        json!({"id": "pair-1", "method": "remote:pair", "args": []}),
+    )
+    .await;
+    let url = paired["result"]["url"].as_str().unwrap().to_owned();
+    assert!(url.starts_with("https://fixture.qa.ts.net:8443/companion.html#pair="));
+    assert!(dir.path().join("companion-invitation.json").exists());
+
+    // remote:revoke drops the second device from the stored file and reports
+    // the refreshed status.
+    let revoked = rpc(
+        &mut socket,
+        json!({"id": "revoke-1", "method": "remote:revoke", "args": ["6e5a64bc-2222-4333-9444-555555555555"]}),
+    )
+    .await;
+    assert_eq!(revoked["result"]["devices"].as_array().unwrap().len(), 1);
+    let reloaded = RemoteAccessStore::open(&store_path).unwrap();
+    assert_eq!(
+        reloaded.status(false)["devices"].as_array().unwrap().len(),
+        1
+    );
+
+    // The mutation is deduplicated: a retry with the same id replays the
+    // recorded status instead of running the revocation again.
+    let replay = rpc(
+        &mut socket,
+        json!({"id": "revoke-1", "method": "remote:revoke", "args": ["6e5a64bc-2222-4333-9444-555555555555"]}),
+    )
+    .await;
+    assert_eq!(replay["result"]["devices"].as_array().unwrap().len(), 1);
+
+    // remote:save applies the new configuration, persists it, and stops the
+    // listener so the supervisor restarts it with the saved settings.
+    let saved = rpc(
+        &mut socket,
+        json!({
+            "id": "save-1",
+            "method": "remote:save",
+            "args": [{"enabled": true, "port": 43127, "url": "https://other.qa.ts.net", "transport": "https"}],
+        }),
+    )
+    .await;
+    assert_eq!(saved["result"]["url"], json!("https://other.qa.ts.net"));
+    let reloaded = RemoteAccessStore::open(&store_path).unwrap();
+    assert_eq!(
+        reloaded.status(false)["url"],
+        json!("https://other.qa.ts.net")
+    );
+    // The applied settings invalidated the pending invitation.
+    assert!(!dir.path().join("companion-invitation.json").exists());
+}
+
+/// Review finding F2: the listener authorizes against one live device set.
+/// A device paired earlier in the run keeps reconnecting after a second
+/// phone pairs, a revocation disconnects the open socket and blocks the
+/// reconnect, and no path consults a stale startup snapshot.
+#[tokio::test]
+async fn production_pairing_keeps_every_device_live_and_revocation_disconnects() {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store_path = dir.path().join("remote-access.json");
+    let fixture: Value = from_slice(include_bytes!(
+        "../../../tests/fixtures/companion-access-v1.json"
+    ))
+    .unwrap();
+    std::fs::write(&store_path, to_vec(&fixture["saved"]).unwrap()).unwrap();
+    let store = Arc::new(RemoteAccessStore::open(&store_path).unwrap());
+    let access = store.access();
+    let cookie = fixture["cookie"].as_str().unwrap().into();
+    let (rebind_tx, _rebind_rx) = mpsc::unbounded_channel();
+    let control = Arc::new(RemoteControl::new(
+        store.clone(),
+        dir.path().to_path_buf(),
+        Arc::new(RevocationRegistry::default()),
+        rebind_tx,
+    ));
+    control.set_running(true);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut production_bootstrap = bootstrap();
+    production_bootstrap.capabilities = vec![
+        "remote:status".to_owned(),
+        "remote:save".to_owned(),
+        "remote:pair".to_owned(),
+        "remote:revoke".to_owned(),
+        "remote:tailscale".to_owned(),
+    ];
+    let task = tokio::spawn(serve(
+        listener,
+        access,
+        production_bootstrap,
+        None,
+        None,
+        None,
+        CompanionAssets::default(),
+        None,
+        None,
+        None,
+        None,
+        Some(control),
+    ));
+    let server = Fixture { addr, cookie, task };
+
+    // The stored fixture device connects.
+    let mut first = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
+    assert_eq!(message(&mut first).await["event"], "connected");
+
+    let set_cookie = |response: String| -> String {
+        response
+            .lines()
+            .find_map(|line| line.strip_prefix("set-cookie: "))
+            .unwrap()
+            .split_once(';')
+            .unwrap()
+            .0
+            .to_owned()
+    };
+
+    // Pair a second phone, connect it, then pair a third.
+    let link = rpc(
+        &mut first,
+        json!({"id": "pair-1", "method": "remote:pair", "args": []}),
+    )
+    .await;
+    let url = link["result"]["url"].as_str().unwrap().to_owned();
+    let token = url.split_once("#pair=").unwrap().1.to_owned();
+    let response = pair(&server, ORIGIN, "/api/v1/pair", &token).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let second_cookie = set_cookie(response);
+    let mut second = server.ws(Some(ORIGIN), Some(&second_cookie)).await.unwrap();
+    assert_eq!(message(&mut second).await["event"], "connected");
+
+    let link = rpc(
+        &mut first,
+        json!({"id": "pair-2", "method": "remote:pair", "args": []}),
+    )
+    .await;
+    let url = link["result"]["url"].as_str().unwrap().to_owned();
+    let token = url.split_once("#pair=").unwrap().1.to_owned();
+    let response = pair(&server, ORIGIN, "/api/v1/pair", &token).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let _third_cookie = set_cookie(response);
+
+    // The stored device and the second phone both still connect after the
+    // third pairing — the old code kept only the latest pairing in memory,
+    // so the second phone would have been locked out.
+    let mut stored_again = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
+    assert_eq!(message(&mut stored_again).await["event"], "connected");
+    drop(stored_again);
+    let mut second_again = server.ws(Some(ORIGIN), Some(&second_cookie)).await.unwrap();
+    assert_eq!(message(&mut second_again).await["event"], "connected");
+    drop(second_again);
+
+    // Revoking the second phone over the gateway disconnects its open socket
+    // and its stored credential, so a reconnect is refused.
+    let document: Value = from_slice(&std::fs::read(&store_path).unwrap()).unwrap();
+    let ids: Vec<String> = document["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|device| device["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids.len(), 3);
+    let revoked = rpc(
+        &mut first,
+        json!({"id": "revoke-1", "method": "remote:revoke", "args": [ids[1]]}),
+    )
+    .await;
+    assert_eq!(revoked["result"]["devices"].as_array().unwrap().len(), 2);
+    assert!(
+        matches!(
+            second.next().await.unwrap().unwrap(),
+            Message::Close(Some(frame)) if u16::from(frame.code) == 4001
+        ),
+        "the revoked phone's open socket must close"
+    );
+    let auth = format!("Cookie: {second_cookie}\r\nOrigin: {ORIGIN}\r\n");
+    assert!(server.http(&auth).await.starts_with("HTTP/1.1 401"));
+}
+
 #[cfg(unix)]
 async fn connect_ws(addr: SocketAddr, cookie: &str) -> Socket {
     let mut request = format!("ws://{addr}/api/v1/socket")
@@ -1184,6 +1629,7 @@ async fn start_listener(
         settings: json!({"hosts": []}),
         metadata: json!({}),
         attention: Value::Array(Vec::new()),
+        capabilities: Vec::new(),
     };
     let task = tokio::spawn(serve(
         listener,
@@ -1197,6 +1643,7 @@ async fn start_listener(
         None,
         None,
         attention,
+        None,
     ));
     (addr, task)
 }
@@ -1460,6 +1907,7 @@ async fn cleanup_methods_route_to_the_shared_service_and_fan_out_events() {
             service: std::sync::Arc::clone(&service),
             events: events.clone(),
         }),
+        None,
         None,
     ));
 

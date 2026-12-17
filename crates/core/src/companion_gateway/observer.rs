@@ -59,6 +59,11 @@ pub struct ObservedTerminal {
     /// reason `stop` and `rename` are: the phone reuses the desktop's route
     /// gate and ownership checks instead of reimplementing them.
     pub worktree: Option<WorktreeSession>,
+    /// The phone currently holding control, shared by every socket watching
+    /// this session: `terminal:take` records and overwrites, `terminal:release`
+    /// clears, and `None` is the desktop's control. One controller per session,
+    /// the way the deployed terminal registry keys ownership per record.
+    pub controller: std::sync::Mutex<Option<String>>,
 }
 
 /// A sender that resolves once the desktop has stopped the attached session.
@@ -235,6 +240,18 @@ impl Control {
     }
 }
 
+/// The current controller of the shared session, tolerating a poisoned lock
+/// the way every other shared lock here does. `None` is the desktop's control.
+fn controller_of(source: &ObservedTerminal) -> Control {
+    source
+        .controller
+        .lock()
+        .ok()
+        .and_then(|holder| holder.clone())
+        .map(Control::Phone)
+        .unwrap_or_default()
+}
+
 #[derive(Default)]
 pub(super) struct View {
     // A handle stays bound to one output sequence even if the desktop replaces it.
@@ -243,7 +260,6 @@ pub(super) struct View {
     pending_utf8: Vec<u8>,
     connected: bool,
     dimensions: (u16, u16),
-    control: Control,
 }
 
 impl View {
@@ -259,16 +275,10 @@ impl View {
         expires_at: u64,
         client_id: &str,
     ) -> bool {
-        if request.method == "create" {
-            // Creating a provider session needs a launch preset from settings and
-            // the provider's own command on the host; this preview has neither.
-            return send_json_error(
-                socket,
-                Some(&request.id),
-                "Creating sessions needs launch presets and the provider CLI on the host. Create it from the desktop, then attach here.",
-            )
-            .await;
-        }
+        // Lifecycle mutations (`create`, `stop`, `interrupt`) never reach here:
+        // the gateway routes them through the deduplication ledger's
+        // [`View::lifecycle`] so the outcome is recorded before the frame
+        // travels. A retry replays it instead of repeating the action.
         // The first argument is the opaque handle from `terminal:open`, never the
         // session name; passing a name yields "Terminal view not found".
         let handle_arg = request.args.first().and_then(Value::as_str);
@@ -336,7 +346,7 @@ impl View {
                         self.dimensions,
                         ready,
                         None,
-                        self.control.clone(),
+                        controller_of(source),
                         client_id,
                     ),
                 };
@@ -362,7 +372,7 @@ impl View {
                             (cols, rows),
                             ready,
                             exit_code,
-                            self.control.clone(),
+                            controller_of(source),
                             client_id,
                         )),
                     },
@@ -404,7 +414,12 @@ impl View {
                     return send_json_error(socket, Some(&request.id), "Terminal is connecting")
                         .await;
                 }
-                self.control = Control::Phone(client_id.to_owned());
+                // One controller per session, shared by every socket: a second
+                // phone takes over, the way the deployed registry overwrites
+                // `record.owner`.
+                if let Ok(mut holder) = source.controller.lock() {
+                    *holder = Some(client_id.to_owned());
+                }
                 let (cols, rows, ready, exit_code) = display.status();
                 send_json(
                     socket,
@@ -415,7 +430,7 @@ impl View {
                             (cols, rows),
                             ready,
                             exit_code,
-                            self.control.clone(),
+                            controller_of(source),
                             client_id,
                         )),
                     },
@@ -425,7 +440,20 @@ impl View {
             // Hand control back to the desktop without closing the phone's view,
             // so the phone keeps observing but can no longer type.
             "terminal:release" => {
-                if !self.control.permits(client_id) {
+                // Only the current controller can hand control back; the
+                // registry is shared, so this clears the session's holder.
+                let released = source
+                    .controller
+                    .lock()
+                    .map(|mut holder| {
+                        let held = holder.as_deref() == Some(client_id);
+                        if held {
+                            *holder = None;
+                        }
+                        held
+                    })
+                    .unwrap_or(false);
+                if !released {
                     return send_json_error(
                         socket,
                         Some(&request.id),
@@ -433,7 +461,6 @@ impl View {
                     )
                     .await;
                 }
-                self.control = Control::Desktop;
                 let (cols, rows, ready, exit_code) = display.status();
                 send_json(
                     socket,
@@ -444,16 +471,17 @@ impl View {
                             (cols, rows),
                             ready,
                             exit_code,
-                            self.control.clone(),
+                            controller_of(source),
                             client_id,
                         )),
                     },
                 )
                 .await
             }
-            // The socket that holds control may write; everyone else is refused.
+            // The controller of the shared session may write; everyone else
+            // is refused, even another phone that holds its own view.
             "terminal:write" | "terminal:resize" => {
-                if !self.control.permits(client_id) {
+                if !controller_of(source).permits(client_id) {
                     return send_json_error(
                         socket,
                         Some(&request.id),
@@ -683,7 +711,14 @@ impl View {
             }
             "terminal:close" => {
                 // Closing drops this socket's view; the desktop's own attachment
-                // and the tmux session are untouched.
+                // and the tmux session are untouched. A controller's view closing
+                // hands control back to the desktop, the way the deployed
+                // registry clears `record.owner` with the last handle.
+                if let Ok(mut holder) = source.controller.lock()
+                    && holder.as_deref() == Some(client_id)
+                {
+                    *holder = None;
+                }
                 *self = Self::default();
                 let reply: Message<'_, ()> = Message::Reply {
                     id: &request.id,
@@ -755,16 +790,49 @@ impl View {
                     }
                 }
             }
+            _ => {
+                send_json_error(socket, Some(&request.id), "Unsupported companion operation").await
+            }
+        }
+    }
+
+    /// The lifecycle mutations the deployed `once` ledger deduplicates. They
+    /// return their reply instead of sending it, so the gateway records the
+    /// outcome before the frame travels and a retry replays it rather than
+    /// repeating an uncertain action.
+    pub(super) async fn lifecycle(
+        &mut self,
+        source: &ObservedTerminal,
+        request: &Request,
+        client_id: &str,
+    ) -> Result<(), String> {
+        match request.method.as_str() {
+            "create" => {
+                // Creating a provider session needs a launch preset from settings and
+                // the provider's own command on the host; this preview has neither.
+                Err("Creating sessions needs launch presets and the provider CLI on the host. Create it from the desktop, then attach here.".to_owned())
+            }
             "stop" | "interrupt" => {
                 // Only a session this preview created is its to end, and the
-                // phone must be its controller. Mirrors the deployed guard.
-                if !source.managed || !self.control.permits(client_id) {
-                    return send_json_error(
-                        socket,
-                        Some(&request.id),
-                        "This action is only available for AgentC2 sessions",
-                    )
-                    .await;
+                // phone must be the shared session's controller. Mirrors the
+                // deployed guard.
+                if !source.managed || !controller_of(source).permits(client_id) {
+                    return Err("This action is only available for AgentC2 sessions".to_owned());
+                }
+                // The deployed `action()` route acts on the requested name and
+                // host, so a request must target this gateway's one observed
+                // session under the identity its inventory reports; a stale or
+                // lying phone cannot reach a different session through it.
+                let host_id = source
+                    .workspace_host_id
+                    .as_deref()
+                    .unwrap_or(source.host_id.as_str());
+                let targets = (
+                    request.args.first().and_then(Value::as_str),
+                    request.args.get(1).and_then(Value::as_str),
+                );
+                if targets != (Some(source.name.as_str()), Some(host_id)) {
+                    return Err("Open the session and take control first".to_owned());
                 }
                 if request.method == "interrupt" {
                     // Interrupt sends Ctrl-C through the client, which the
@@ -772,54 +840,30 @@ impl View {
                     if let Some(input) = &source.input {
                         let _ = input.send(Input::Write(vec![0x03]));
                     }
-                    let reply: Message<'_, ()> = Message::Reply {
-                        id: &request.id,
-                        result: None,
-                    };
-                    return send_json(socket, reply).await;
+                    return Ok(());
                 }
                 let Some(stop) = &source.stop else {
-                    return send_json_error(
-                        socket,
-                        Some(&request.id),
-                        "Stopping is unavailable in this preview",
-                    )
-                    .await;
+                    return Err("Stopping is unavailable in this preview".to_owned());
                 };
                 let (reply, result) = tokio::sync::oneshot::channel();
                 if stop.send((client_id.to_owned(), reply)).is_err() {
-                    return send_json_error(
-                        socket,
-                        Some(&request.id),
-                        "Stopping is unavailable in this preview",
-                    )
-                    .await;
+                    return Err("Stopping is unavailable in this preview".to_owned());
                 }
                 match result.await {
-                    Ok(Ok(())) => {
-                        let msg: Message<'_, ()> = Message::Reply {
-                            id: &request.id,
-                            result: None,
-                        };
-                        send_json(socket, msg).await
-                    }
-                    _ => {
-                        send_json_error(
-                            socket,
-                            Some(&request.id),
-                            "The session could not be stopped",
-                        )
-                        .await
-                    }
+                    Ok(Ok(())) => Ok(()),
+                    _ => Err("The session could not be stopped".to_owned()),
                 }
             }
-            _ => {
-                send_json_error(socket, Some(&request.id), "Unsupported companion operation").await
-            }
+            _ => unreachable!("the gateway routes only lifecycle methods here"),
         }
     }
 
-    pub(super) async fn drain(&mut self, socket: &mut WebSocket, client_id: &str) -> bool {
+    pub(super) async fn drain(
+        &mut self,
+        socket: &mut WebSocket,
+        client_id: &str,
+        source: Option<&ObservedTerminal>,
+    ) -> bool {
         let (Some((id, display)), Some(sub)) = (self.handle.as_ref(), self.subscription.as_mut())
         else {
             return true;
@@ -853,7 +897,7 @@ impl View {
                         self.dimensions,
                         self.connected,
                         None,
-                        self.control.clone(),
+                        source.map(controller_of).unwrap_or_default(),
                         client_id,
                     );
                     if !send_json(
@@ -881,7 +925,7 @@ impl View {
                                 dimensions,
                                 false,
                                 Some(code),
-                                self.control.clone(),
+                                source.map(controller_of).unwrap_or_default(),
                                 client_id,
                             ),
                         },
@@ -906,7 +950,7 @@ impl View {
                             self.dimensions,
                             ready,
                             None,
-                            self.control.clone(),
+                            source.map(controller_of).unwrap_or_default(),
                             client_id,
                         );
                         return send_json(
@@ -1113,7 +1157,6 @@ mod tests {
     fn control_defaults_to_the_desktop() {
         assert_eq!(Control::default(), Control::Desktop);
         let view = View::default();
-        assert_eq!(view.control, Control::Desktop);
         assert!(view.handle.is_none() && view.subscription.is_none());
     }
 
