@@ -514,7 +514,7 @@ mod tests {
     #[test]
     fn operation_ids_and_slugs_follow_the_deployed_shapes() {
         assert!(valid_operation_id(&"a".repeat(32)));
-        assert!(valid_operation_id(&"0123456789abcdef0123456789abcdef"));
+        assert!(valid_operation_id("0123456789abcdef0123456789abcdef"));
         assert!(!valid_operation_id(&"A".repeat(32)));
         assert!(!valid_operation_id(&"a".repeat(31)));
         assert!(!valid_operation_id("../record"));
@@ -667,7 +667,7 @@ mod tests {
         // The ID is the deployed SHA-256 over the index bytes plus raw text.
         let mut digest = Sha256::new();
         digest.update(0u32.to_be_bytes());
-        digest.update(&hunks[0].text.as_bytes());
+        digest.update(hunks[0].text.as_bytes());
         assert_eq!(hunks[0].id, sha256_hex(&digest.finalize()));
         assert_ne!(hunks[0].id, hunks[1].id);
         // Binary and mode changes lose actionability.
