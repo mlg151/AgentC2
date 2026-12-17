@@ -36,6 +36,7 @@ use agentc2_core::{
     companion_access::AccessState,
     companion_gateway::{Bootstrap, CompanionAssets, RevocationLog, serve},
     hook_events,
+    peer_sync::PeerSync,
     workspace_snapshot::{
         WorkspaceSnapshot, export_notes_from_bytes, export_pin_from_bytes,
         export_project_from_bytes, read_workspace,
@@ -105,6 +106,7 @@ fn with_terminal<R: tauri::Runtime>(
     pin_export: WorkspaceExport,
     chats: Option<Arc<agentc2_core::companion_gateway::Chats>>,
     cleanup: Option<Arc<agentc2_core::cleanup::CleanupService>>,
+    peer_sync: Option<Arc<PeerSync>>,
 ) -> tauri::Builder<R> {
     #[cfg(target_os = "linux")]
     let builder = builder.manage(LocalSampler::default());
@@ -116,6 +118,7 @@ fn with_terminal<R: tauri::Runtime>(
         .manage(pin_export)
         .manage(chats.map(chat_bridge::ChatBridge::new))
         .manage(cleanup)
+        .manage(peer_sync)
         .invoke_handler(tauri::generate_handler![
             terminal_snapshot,
             terminal_poll,
@@ -161,7 +164,13 @@ fn with_terminal<R: tauri::Runtime>(
             local_host_resources,
             cleanup_preview,
             cleanup_execute,
-            cleanup_state
+            cleanup_state,
+            peer_sync_configure,
+            peer_sync_pair,
+            peer_sync_connect,
+            peer_sync_revoke,
+            peer_sync_status,
+            peer_sync_pull_tabs
         ])
 }
 
@@ -371,6 +380,63 @@ async fn attention_acknowledge(
             &agentc2_core::attention_log::now_iso_millis(),
         )
         .map_err(|_| "Could not save that acknowledgement".into())
+}
+
+/// Peer-sync desktop IPC (issue #105 finding 1). The Tauri builder owns the
+/// reconciliation service; these commands are the narrow surface the renderer
+/// drives it through. Sync only binds its listener once `configure` enables
+/// it, so a preview that never configures stays offline.
+fn peer_sync<'a>(
+    state: tauri::State<'a, Option<Arc<PeerSync>>>,
+) -> Result<Arc<PeerSync>, String> {
+    state
+        .inner()
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| "Peer sync is not available for this workspace".to_owned())
+}
+
+#[tauri::command]
+async fn peer_sync_configure(
+    state: tauri::State<'_, Option<Arc<PeerSync>>>,
+    config: Value,
+) -> Result<Value, String> {
+    peer_sync(state)?.configure(&config).await
+}
+
+#[tauri::command]
+fn peer_sync_pair(state: tauri::State<'_, Option<Arc<PeerSync>>>) -> Result<Value, String> {
+    peer_sync(state)?.pair()
+}
+
+#[tauri::command]
+async fn peer_sync_connect(
+    state: tauri::State<'_, Option<Arc<PeerSync>>>,
+    url: String,
+    code: String,
+) -> Result<Value, String> {
+    peer_sync(state)?.connect(&url, &code).await
+}
+
+#[tauri::command]
+fn peer_sync_revoke(
+    state: tauri::State<'_, Option<Arc<PeerSync>>>,
+    id: String,
+) -> Result<Value, String> {
+    peer_sync(state)?.revoke(&id)
+}
+
+#[tauri::command]
+fn peer_sync_status(state: tauri::State<'_, Option<Arc<PeerSync>>>) -> Result<Value, String> {
+    Ok(peer_sync(state)?.status())
+}
+
+#[tauri::command]
+fn peer_sync_pull_tabs(
+    state: tauri::State<'_, Option<Arc<PeerSync>>>,
+    id: String,
+) -> Result<Value, String> {
+    peer_sync(state)?.pull_tabs(&id)
 }
 
 #[cfg(target_os = "linux")]
@@ -1055,6 +1121,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(WorkspaceHandle::Store(store)) => Some(Arc::clone(store)),
         _ => None,
     };
+    // Peer-sync (issue #105 finding 1): the reconciliation service is owned by
+    // the Tauri builder and shares the desktop's writable store. It keeps its
+    // trust state beside the workspace file; opening it does not bind a
+    // listener, so a preview that never configures stays offline.
+    let peer_sync = companion_workspace.as_ref().and_then(|store| {
+        let directory = store.path().parent()?;
+        match PeerSync::open(directory, Arc::clone(store)) {
+            Ok(sync) => Some(Arc::new(sync)),
+            Err(error) => {
+                eprintln!("peer-sync is unavailable: {error}");
+                None
+            }
+        }
+    });
     // Saved-session cleanup and retention: one service over the writable
     // store, shared by the desktop IPC surface and the phone companion. Its
     // event sink and the gateway fan out on the same channel, so cleanup
@@ -1135,6 +1215,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(Mutex::new(export)),
         bridge_chats,
         cleanup_service,
+        peer_sync,
     )
     .setup(move |app| {
         let mut builder =
@@ -1342,6 +1423,7 @@ mod tests {
                 workspace_bytes.to_vec(),
                 pin_path.clone(),
             )))),
+            None,
             None,
             None,
         )
@@ -1695,6 +1777,7 @@ mod tests {
             Arc::new(Mutex::new(None)),
             None,
             cleanup,
+            None,
         )
         .build(tauri::generate_context!())
         .unwrap();
