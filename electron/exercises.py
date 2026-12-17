@@ -63,17 +63,23 @@ def exercise_snapshot(payload):
     return record, status, {"revision": revision, "headCommit": head, "patch": patch, "untracked": untracked, "warnings": warnings}
 
 
+def exercise_verification_rejected(payload, reason):
+    if payload.get("reportVerificationRejection") is True:
+        return {"verificationRejected": reason}
+    raise ValueError(reason)
+
+
 def exercise_inspect(payload):
     record, status, snap = exercise_snapshot(payload)
     test = None
     command = payload.get("testCommand") or ""
     if command:
         if status["active"] and not payload.get("markedComplete"):
-            raise ValueError("Mark this active contestant complete before running verification")
+            return exercise_verification_rejected(payload, "Mark this active contestant complete before running verification")
         test = sitrep_test(Path(record["path"]), command)
         _, _, after = exercise_snapshot(payload)
         if after["revision"] != snap["revision"]:
-            raise ValueError("Verification changed the contestant; inspect again before comparing")
+            return exercise_verification_rejected(payload, "Verification changed the contestant; inspect again before comparing")
     return {"operationId": record["operationId"], "baseCommit": record["baseCommit"], "branch": record["branch"], "path": record["path"], "active": status["active"], "headCommit": snap["headCommit"], "revision": snap["revision"], "patchBytes": len(snap["patch"]), "patch": snap["patch"].decode("utf-8", "replace")[:16000], "patchTruncated": len(snap["patch"]) > 16000, "untracked": snap["untracked"][:100], "warnings": snap["warnings"], "test": test}
 
 

@@ -154,6 +154,10 @@ class Exercises(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Verification changed the contestant"):
             scope["exercise_inspect"](self.request(0, testCommand="printf changed > file.txt"))
         self.assertEqual((Path(self.records[0]["path"]) / "file.txt").read_text(), "changed")
+        rejected = scope["exercise_inspect"](self.request(0, reportVerificationRejection=True, testCommand="printf updated > file.txt"))
+        self.assertEqual(rejected, {"verificationRejected": "Verification changed the contestant; inspect again before comparing"})
+        fresh = scope["exercise_inspect"](self.request(0, reportVerificationRejection=True, testCommand="printf verified"))
+        self.assertEqual(fresh["test"]["output"], "verified")
         self.assertEqual((self.repo / "file.txt").read_text(), "base\n")
 
     def test_promotion_empty_or_foreign_target_and_apply_failures(self):

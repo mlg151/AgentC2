@@ -108,12 +108,8 @@ pub async fn exercise_tool(
     let document = store
         .current_document()
         .map_err(|error| error.to_string())?;
-    let host = document["settings"]["hosts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|host| host["kind"] == "local" && host["enabled"] == true)
-        .and_then(|host| host["id"].as_str())
+    let host = crate::terminal::launch_host(&document["settings"], preview.route())?
+        .0
         .ok_or("Enable a local host for Joint Exercises")?;
     let records = document["exercises"]
         .as_array()
@@ -323,24 +319,22 @@ pub async fn exercise_tool(
                 record["contestants"][row]["evidence"] = json!({"checking":new_command_id()});
                 save(old, &record)?;
             }
-            let result = remote(inspect(
+            let mut request = inspect(
                 if verify {
                     old["testCommand"].as_str().unwrap_or_default()
                 } else {
                     ""
                 },
                 marked,
-            ))
-            .await?;
+            );
             if verify {
-                if !marked && result["active"] == true {
-                    return Err("Mark this active contestant complete before verification".into());
-                }
-                let checking = record.clone();
-                record["contestants"][row]["evidence"] = json!({"revision":result["revision"],"test":result["test"],"verifiedAt":time(),"explicitCompletion":true});
-                save(&checking, &record)?;
+                request["reportVerificationRejection"] = json!(true);
             }
-            Ok(result)
+            if verify {
+                settle_verification(&mut record, row, remote(request).await, save)
+            } else {
+                remote(request).await
+            }
         }
         "preview" | "promote" => {
             // Consume approval before a second preview, including on transport
@@ -447,6 +441,32 @@ pub async fn exercise_tool(
     }
 }
 
+fn settle_verification(
+    record: &mut Value,
+    row: usize,
+    result: Result<Value, String>,
+    save: impl FnOnce(&Value, &Value) -> Result<(), String>,
+) -> Result<Value, String> {
+    let result = result?; // A transport/protocol failure must retain the in-flight marker.
+    let rejection = result["verificationRejected"].as_str();
+    let evidence = if rejection.is_some() {
+        Value::Null
+    } else {
+        let revision = result["revision"]
+            .as_str()
+            .filter(|rev| worktree::valid_sha256_hex(rev))
+            .ok_or("Verification outcome is unresolved; no command was repeated")?;
+        json!({"revision":revision,"test":result["test"],"verifiedAt":time(),"explicitCompletion":true})
+    };
+    let checking = record.clone();
+    record["contestants"][row]["evidence"] = evidence;
+    save(&checking, record)?;
+    if let Some(reason) = rejection {
+        return Err(reason.to_owned());
+    }
+    Ok(result)
+}
+
 fn mark_launched(record: &mut Value, row: usize, name: Value) {
     record["contestants"][row]["name"] = name;
     record["contestants"][row]["state"] = json!("launched");
@@ -475,6 +495,45 @@ fn record_promotion(record: &mut Value, observed: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirmed_rejection_clears_verification_but_lost_result_survives_restart() {
+        let fixture = tempfile::tempdir().unwrap();
+        let file = fixture.path().join("workspace.json");
+        let exercise = "3".repeat(32);
+        let record = json!({"version":1,"id":exercise,"contestants":[{"evidence":{"checking":"command-id"}}]});
+        let store = agentc2_core::workspace_store::WorkspaceStore::open(&file).unwrap();
+        store
+            .save_exercise(&exercise, None, record.clone())
+            .unwrap();
+        let save = |old: &Value, new: &Value| {
+            store
+                .save_exercise(&exercise, Some(old), new.clone())
+                .map_err(|err| err.to_string())
+        };
+        let mut in_flight = record.clone();
+        assert!(settle_verification(&mut in_flight, 0, Err("lost response".into()), save).is_err());
+        drop(store);
+        let store = agentc2_core::workspace_store::WorkspaceStore::open(&file).unwrap();
+        let mut restarted = store.current_document().unwrap()["exercises"][0].clone();
+        assert_eq!(restarted, record);
+        let save = |old: &Value, new: &Value| {
+            store
+                .save_exercise(&exercise, Some(old), new.clone())
+                .map_err(|err| err.to_string())
+        };
+        let rejected = json!({"verificationRejected":"Verification changed the contestant"});
+        assert_eq!(
+            settle_verification(&mut restarted, 0, Ok(rejected), save).unwrap_err(),
+            "Verification changed the contestant"
+        );
+        drop(store);
+        let store = agentc2_core::workspace_store::WorkspaceStore::open(&file).unwrap();
+        assert!(
+            store.current_document().unwrap()["exercises"][0]["contestants"][0]["evidence"]
+                .is_null()
+        );
+    }
 
     #[test]
     fn uncertain_promotion_is_not_a_v1_success() {
