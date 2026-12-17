@@ -2218,10 +2218,17 @@ async fn run_connection(
     }
     if let Some(value) = initial
         && let Ok(frame) = channel.seal(&value)
-        && wire.send_text(&frame).await.is_err()
     {
-        cleanup(&inner, &peer_id, generation);
-        return;
+        // A revoke landing mid-write must not wait for the initial snapshot
+        // either: dropping the send future drops the wire with it.
+        let failed = tokio::select! {
+            _ = cancelled(cancel_rx.clone()) => true,
+            result = wire.send_text(&frame) => result.is_err(),
+        };
+        if failed {
+            cleanup(&inner, &peer_id, generation);
+            return;
+        }
     }
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2252,10 +2259,19 @@ async fn run_connection(
             outbound = rx.changed() => match outbound {
                 Ok(()) => {
                     let value: Value = rx.borrow_and_update().clone();
-                    if let Ok(frame) = channel.seal(&value)
-                        && wire.send_text(&frame).await.is_err()
-                    {
-                        break;
+                    if let Ok(frame) = channel.seal(&value) {
+                        // A revoke landing mid-write must not wait for the
+                        // frame to finish: dropping the send future drops the
+                        // wire with it, so the next queued frame is never
+                        // delivered and the partial frame is never retried.
+                        tokio::select! {
+                            _ = cancelled(cancel_rx.clone()) => break,
+                            result = wire.send_text(&frame) => {
+                                if result.is_err() {
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
                 Err(_) => break,
@@ -2453,16 +2469,17 @@ mod tests {
         let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = Arc::clone(&accepted);
         tokio::spawn(async move {
-            // Hold every accepted connection open; never complete the
-            // upgrade and never send a byte back.
-            let mut held = Vec::new();
-            loop {
-                let Ok((socket, _)) = listener.accept().await else {
-                    break;
-                };
-                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                held.push(socket);
-            }
+            // Single admission: read the initial upgrade request once — no
+            // auth, no logging — then catch the EOF/reset the bounded dial
+            // leaves when it drops the client at its deadline.
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut request = [0u8; 8192];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await;
+            let mut tail = [0u8; 1];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut tail).await;
         });
 
         let dir = tempfile::tempdir().expect("temp dir");
