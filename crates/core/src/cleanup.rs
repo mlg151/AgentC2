@@ -294,14 +294,13 @@ fn parse_timestamp_ms(value: &str) -> Option<u64> {
             cursor += 1;
         }
         let digits = std::str::from_utf8(&bytes[start..cursor]).ok()?;
-        if digits.is_empty() || digits.len() > 9 {
+        if digits.is_empty() {
             return None;
         }
-        let mut scale = 1;
-        for _ in digits.len()..9 {
-            scale *= 10;
-        }
-        millis = digits.parse::<u64>().ok()? * scale;
+        // Milliseconds precision: keep at most three fractional digits,
+        // padding a shorter fraction so `.1` still reads 100 ms.
+        let taken: String = digits.chars().take(3).collect();
+        millis = taken.parse::<u64>().ok()? * 10u64.pow(3 - taken.len() as u32);
     }
     let sign = match bytes.get(cursor) {
         Some(b'Z') | Some(b'z') => {
@@ -349,6 +348,29 @@ fn parse_timestamp_ms(value: &str) -> Option<u64> {
 
 fn session_string<'a>(session: &'a Value, field: &str) -> Option<&'a str> {
     session.get(field).and_then(Value::as_str)
+}
+
+/// The deployed `record` merge: newest results first, replacing any earlier
+/// records of the same operation, capped at 100. Pure, so the finalization
+/// path can build the same state before its single combined commit.
+fn merged_state(state: &Value, results: &[Value], operation_id: Option<&str>) -> Value {
+    let previous: Vec<Value> = state
+        .get("results")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| match operation_id {
+            Some(id) => item.get("operationId").and_then(Value::as_str) != Some(id),
+            None => true,
+        })
+        .cloned()
+        .collect();
+    let mut merged = results.to_vec();
+    merged.extend(previous);
+    merged.truncate(MAX_RESULTS);
+    let mut next = state.clone();
+    next["results"] = Value::Array(merged);
+    next
 }
 
 impl CleanupService {
@@ -778,14 +800,37 @@ impl CleanupService {
             })
             .filter_map(|result| result.get("key").and_then(Value::as_str).map(str::to_owned))
             .collect();
-        if !confirmed.is_empty() {
+        if confirmed.is_empty() {
+            self.record(&results, Some(&operation_id))
+                .map_err(|error| error.to_string())?;
+        } else {
+            // The confirmed outcomes and their tombstones commit together: a
+            // crash can never leave recorded results without the workspace
+            // references forgotten, or tombstones without the recorded
+            // results. The deployed event order survives: sessions:deleted,
+            // then the final state:updated.
+            let document = self
+                .store
+                .document()
+                .map_err(|error| error.to_string())?;
+            let state = document
+                .get("cleanupState")
+                .cloned()
+                .unwrap_or_else(|| json!({"lastRuns": {}, "results": []}));
+            let next = merged_state(&state, &results, Some(&operation_id));
             self.store
-                .forget_sessions(&confirmed)
+                .record_cleanup(&next, &confirmed)
                 .map_err(|error| error.to_string())?;
             self.emit("sessions:deleted", json!(confirmed));
+            let state = self
+                .store
+                .document()
+                .map_err(|error| error.to_string())?
+                .get("cleanupState")
+                .cloned()
+                .unwrap_or_default();
+            self.emit("state:updated", state);
         }
-        self.record(&results, Some(&operation_id))
-            .map_err(|error| error.to_string())?;
         Ok(results)
     }
 
@@ -797,22 +842,7 @@ impl CleanupService {
             .get("cleanupState")
             .cloned()
             .unwrap_or_else(|| json!({"lastRuns": {}, "results": []}));
-        let previous: Vec<Value> = state
-            .get("results")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|item| match operation_id {
-                Some(id) => item.get("operationId").and_then(Value::as_str) != Some(id),
-                None => true,
-            })
-            .cloned()
-            .collect();
-        let mut merged = results.to_vec();
-        merged.extend(previous);
-        merged.truncate(MAX_RESULTS);
-        let mut next = state;
-        next["results"] = Value::Array(merged);
+        let next = merged_state(&state, results, operation_id);
         self.store.save_cleanup_state(&next)?;
         self.emit("state:updated", next);
         Ok(())
@@ -866,10 +896,6 @@ impl CleanupService {
                     .collect()
             })
             .unwrap_or_default();
-        let mut state = document
-            .get("cleanupState")
-            .cloned()
-            .unwrap_or_else(|| json!({"lastRuns": {}, "results": []}));
         for policy in policies {
             let host_id = policy
                 .get("hostId")
@@ -890,6 +916,14 @@ impl CleanupService {
             if !enabled || !host_enabled {
                 continue;
             }
+            // Read the CURRENT document per scope: an earlier scope's recorded
+            // outcome must survive, never be overwritten by a stale snapshot.
+            let state = self
+                .store
+                .document()?
+                .get("cleanupState")
+                .cloned()
+                .unwrap_or_else(|| json!({"lastRuns": {}, "results": []}));
             // A missing or unparseable last run reads as due, as the deployed
             // `Date.parse(...) || 0` does.
             let last_run = state
@@ -906,13 +940,17 @@ impl CleanupService {
             }
             // Persist before dispatch: one bounded catch-up per day after
             // restart, including failed/unreachable hosts. Never replay an
-            // uncertain action.
+            // uncertain action. The stamp lands against the current document
+            // inside the store commit, so a concurrent outcome record is kept.
             let at = iso_utc(now);
-            if !state.get("lastRuns").is_some_and(Value::is_object) {
-                state["lastRuns"] = json!({});
-            }
-            state["lastRuns"][scope.clone()] = json!(at);
-            self.store.save_cleanup_state(&state)?;
+            let scope_stamped = scope.clone();
+            self.store.update_cleanup_state(move |state| {
+                if !state.get("lastRuns").is_some_and(Value::is_object) {
+                    state["lastRuns"] = json!({});
+                }
+                state["lastRuns"][scope_stamped.clone()] = json!(at);
+                Ok(())
+            })?;
             let input = json!({
                 "hostId": host_id,
                 "provider": provider,

@@ -802,3 +802,108 @@ async fn restart_keeps_results_and_does_not_repeat_a_daily_attempt() {
         .clone();
     assert!(last_runs.contains_key("default/claude"));
 }
+
+/// F5 regression: the last-run timestamp parser must scale fractional
+/// seconds to MILLISECONDS, not nanoseconds. A persisted `.999999999Z`
+/// read as nanoseconds would shift the timestamp ~277 h into the future
+/// and silently delay the next daily batch by more than a day.
+#[tokio::test]
+async fn fractional_last_run_timestamps_do_not_shift_the_schedule() {
+    let fixture = Fixture::new();
+    fixture.set_policy(json!({"hostId": HOST, "provider": "claude", "enabled": true, "days": 1}));
+    let cleanup = fixture.service();
+    // 25 h ago (the injected clock is 2027-01-15T08:00:00Z), with a full
+    // nine-digit fraction. Correctly parsed this is due; mis-scaled to
+    // nanoseconds it lands ~253 h in the future and is silently skipped.
+    let last_run = "2027-01-14T07:00:00.999999999Z";
+    let document = fixture.store.document().unwrap();
+    let mut state = document["cleanupState"].clone();
+    state["lastRuns"] = json!({"default/claude": last_run});
+    fixture.store.save_cleanup_state(&state).unwrap();
+    // History older than the 1-day cutoff, so the due scope actually deletes.
+    *fixture.session_activity.lock().unwrap() = Some("2027-01-14T07:00:00Z".into());
+
+    cleanup.run_due().await.unwrap();
+
+    let calls = fixture.calls.lock().unwrap().clone();
+    assert!(
+        calls.iter().any(|(action, _)| action == "cleanup_preview"),
+        "the 25 h-old fractional last run must still be due, not shifted ~253 h: {calls:?}"
+    );
+    let last_runs = fixture.cleanup_state()["lastRuns"]
+        .as_object()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        last_runs.get("default/claude").and_then(Value::as_str),
+        Some("2027-01-15T08:00:00.000Z"),
+        "the fresh run must restamp the scope"
+    );
+    let deleted = fixture.store.document().unwrap()["deletedSessions"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(
+        deleted.iter().any(|key| key == KEY),
+        "the due scope must have deleted the fixture history: {deleted:?}"
+    );
+}
+
+/// F5 regression: each due scope updates the CURRENT cleanup state inside
+/// the store commit. A second due scope must not overwrite the first
+/// scope's stamped last-run and recorded outcome with a stale snapshot.
+#[tokio::test]
+async fn each_due_scope_keeps_the_earlier_sciro_outcomes() {
+    let fixture = Fixture::new();
+    let document = fixture.store.document().unwrap();
+    let mut settings = document["settings"].clone();
+    settings["cleanup"] = json!([
+        {"hostId": HOST, "provider": "claude", "enabled": true, "days": 30},
+        {"hostId": HOST, "provider": "codex", "enabled": true, "days": 30},
+    ]);
+    fixture.store.save_settings(&settings).unwrap();
+    let cleanup = fixture.service();
+    // The fixture's 2020 activity is older than the 30-day cutoff, so the
+    // claude scope deletes; the codex scope finds no history and records a
+    // skipped outcome.
+    cleanup.run_due().await.unwrap();
+
+    let last_runs = fixture.cleanup_state()["lastRuns"]
+        .as_object()
+        .unwrap()
+        .clone();
+    assert!(
+        last_runs.contains_key("default/claude"),
+        "the first scope's stamp must survive the second scope: {last_runs:?}"
+    );
+    assert!(
+        last_runs.contains_key("default/codex"),
+        "the second scope must be stamped too: {last_runs:?}"
+    );
+    let results = fixture.cleanup_state()["results"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(
+        results
+            .iter()
+            .any(|result| result["status"] == json!("deleted")
+                && result["provider"] == json!("claude")),
+        "the first scope's deleted outcome must survive: {results:?}"
+    );
+    assert!(
+        results
+            .iter()
+            .any(|result| result["status"] == json!("skipped")
+                && result["provider"] == json!("codex")),
+        "the second scope's skipped outcome must be recorded: {results:?}"
+    );
+    let deleted = fixture.store.document().unwrap()["deletedSessions"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(
+        deleted.iter().any(|key| key == KEY),
+        "the confirmed tombstone must survive the second scope: {deleted:?}"
+    );
+}
