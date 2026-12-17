@@ -1,7 +1,8 @@
-// Run on a disposable Linux display: xvfb-run -a dbus-run-session -- node tests/rust-desktop-remote.cjs BINARY [PWA_BUILD].
+// Run under disposable Xvfb + dbus with a 1280x1200x24 screen.
+// Pass --deb PACKAGE for bundled assets, or BINARY PWA_BUILD for a source check.
 const assert = require('node:assert/strict');
-const { execFileSync, spawn } = require('node:child_process');
-const { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } = require('node:fs');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
+const { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } = require('node:fs');
 const http = require('node:http');
 const net = require('node:net');
 const os = require('node:os');
@@ -10,10 +11,11 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { cookie, saved } = require('./fixtures/companion-access-v1.json');
 
 const prefix = path.join(realpathSync(os.tmpdir()), 'agentc2-production-');
-const run = (name, ...args) => execFileSync(name, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+const run = (name, ...args) => execFileSync(name, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 }).trim();
 async function until(label, check) {
   let reason;
-  for (let attempt = 0; attempt < 160; attempt++) {
+  const deadline = performance.now() + 20000;
+  while (performance.now() < deadline) {
     try { const result = await check(); if (result) return result; }
     catch (error) { reason = error; }
     await delay(100);
@@ -22,24 +24,31 @@ async function until(label, check) {
 }
 
 async function main() {
-  const [binaryArg, assetsArg] = process.argv.slice(2);
-  assert.ok(binaryArg && process.env.DISPLAY, 'Use a built binary and a disposable Xvfb display.');
-  const binary = realpathSync(binaryArg);
+  const [binaryArg, assetsArg, ...rest] = process.argv.slice(2);
+  assert.ok(binaryArg && assetsArg && !rest.length && process.env.DISPLAY, 'Use --deb PACKAGE or BINARY PWA_BUILD and a disposable Xvfb display.');
+  const packaged = binaryArg === '--deb';
+  const packagePath = realpathSync(assetsArg);
+  run('openbox', '--version'); // Fail before allocating the fixture if the window manager is missing.
   const fixture = mkdtempSync(prefix);
+  const extracted = path.join(fixture, 'package');
+  const binary = packaged ? path.join(extracted, 'usr/bin/agentc2-rust-preview') : realpathSync(binaryArg);
   const directory = path.join(fixture, 'deployment');
   const home = path.join(fixture, 'home');
   const state = path.join(directory, 'remote-access.json');
-  const tmuxSocket = path.join(fixture, 'tmux');
   const workerSocket = path.join(home, '.cache', 'agentc2', 'chat-v1', 'worker.sock');
   const workerRoot = path.dirname(workerSocket);
   const evidence = path.resolve(process.env.AGENTC2_PREVIEW_EVIDENCE_DIR || 'test-results/rust-production-remote');
   mkdirSync(evidence, { recursive: true });
   mkdirSync(directory, { mode: 0o700 });
   mkdirSync(home, { mode: 0o700 });
-  const env = { ...process.env, HOME: home, AGENTC2_DATA_DIR: directory,
+  const bin = path.join(fixture, 'bin');
+  mkdirSync(bin);
+  writeFileSync(path.join(bin, 'tailscale'), '#!/bin/sh\nprintf \'%s\\n\' \'{"BackendState":"Running","Self":{"DNSName":"fixture.qa.ts.net."}}\'\n', { mode: 0o700 });
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: home, AGENTC2_DATA_DIR: directory,
     XDG_CONFIG_HOME: path.join(fixture, 'config'), XDG_DATA_HOME: path.join(fixture, 'data'), XDG_CACHE_HOME: path.join(fixture, 'cache'),
-    AGENTC2_COMPANION_BUILD: assetsArg ? realpathSync(assetsArg) : undefined,
-    TMUX: undefined, WEBKIT_DISABLE_DMABUF_RENDERER: '1', LIBGL_ALWAYS_SOFTWARE: '1' };
+    AGENTC2_COMPANION_BUILD: packaged ? undefined : packagePath,
+    TMUX: undefined, TMUX_TMPDIR: fixture, WEBKIT_DISABLE_DMABUF_RENDERER: '1',
+    WEBKIT_DISABLE_COMPOSITING_MODE: '1', LIBGL_ALWAYS_SOFTWARE: '1' };
   const manager = spawn('openbox', [], { stdio: 'ignore' });
   let desktop;
   let worker;
@@ -55,7 +64,8 @@ async function main() {
     });
   });
   const xdotool = (...args) => run('xdotool', ...args);
-  const tmux = (...args) => run('tmux', '-S', tmuxSocket, '-f', '/dev/null', ...args);
+  const tmux = (...args) => execFileSync('tmux', ['-f', '/dev/null', ...args], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  const production = ['--discover-workspace', '--workspace-writable', '--production-companion'];
   const start = (...flags) => {
     desktop = spawn(binary, flags, { env, stdio: ['ignore', 'ignore', 'inherit'] });
     return until('desktop window', () => {
@@ -70,67 +80,172 @@ async function main() {
     xdotool('key', '--clearmodifiers', keys);
   };
 
+  const screen = (window) => execFileSync('import', ['-window', window, 'png:-']);
+  const locate = async (window, text, last = false) => until(`visible ${text}`, () => {
+    // Never store temporary OCR frames: the pairing card contains a live token.
+    const input = execFileSync('convert', ['png:-', '-colorspace', 'Gray', '-negate', '-resize', '150%', 'png:-'], { input: screen(window) });
+    const tsv = execFileSync('tesseract', ['stdin', 'stdout', '--psm', '11', 'tsv'], { input, encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] });
+    const words = tsv.split('\n').map((line) => line.split('\t')).filter((row) => row[0] === '5');
+    const expected = text.toLowerCase().split(' ');
+    const matches = words.map((word, index) => {
+      const phrase = words.slice(index, index + expected.length);
+      if (phrase.length !== expected.length || !phrase.every((row, i) => row.slice(1, 5).join() === word.slice(1, 5).join() && row[11].toLowerCase() === expected[i])) return null;
+      const [left, top, , height] = word.slice(6, 10).map(Number);
+      const right = Number(phrase.at(-1)[6]) + Number(phrase.at(-1)[8]);
+      return [Math.round((left + right) / 3), Math.round((top + height / 2) / 1.5)];
+    }).filter(Boolean).sort((a, b) => a[1] - b[1]);
+    return last ? matches.at(-1) : matches[0];
+  });
+  const click = async (window, text, last) => {
+    const [x, y] = await locate(window, text, last);
+    xdotool('mousemove', '--window', window, x, y, 'click', '1');
+  };
   let port;
-  const get = (resource, headers = {}) => new Promise((resolve, reject) => {
-    const req = http.get({ host: '127.0.0.1', port, path: resource, headers: { Host: new URL(saved.url).host, ...headers } }, (response) => {
+  const request = (resource, headers = {}, body) => new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: resource, method: body ? 'POST' : 'GET', headers: { Host: new URL(saved.url).host, ...headers } }, (response) => {
       response.resume();
-      response.once('end', () => resolve(response.statusCode));
+      response.once('end', () => resolve(response));
     });
     req.once('error', reject);
     req.setTimeout(1000, () => req.destroy(new Error('Listener timed out')));
+    req.end(body);
   });
+  const get = async (resource, headers) => (await request(resource, headers)).statusCode;
   const offline = async () => {
     try { await get('/'); return false; }
     catch (error) { if (error.code === 'ECONNREFUSED') return true; throw error; }
   };
 
+  const reservation = net.createServer((socket) => socket.destroy());
+  const reserve = (bindPort) => new Promise((resolve, reject) => {
+    reservation.once('error', reject);
+    reservation.listen(bindPort, '127.0.0.1', () => { reservation.off('error', reject); resolve(); });
+  });
+  const freePort = () => new Promise((resolve) => reservation.close(resolve));
   try {
-    const reservation = net.createServer();
-    await new Promise((resolve, reject) => { reservation.once('error', reject); reservation.listen(0, '127.0.0.1', resolve); });
+    if (packaged) run('dpkg-deb', '-x', packagePath, extracted);
+    await reserve(0);
     port = reservation.address().port;
-    await new Promise((resolve) => reservation.close(resolve));
+    await freePort();
     writeFileSync(state, JSON.stringify({ ...saved, port }), { mode: 0o600 });
-    tmux('new-session', '-d', '-s', 'untouched', 'sleep 90');
+    tmux('new-session', '-d', '-s', 'untouched', 'sleep 600');
+    const pane = tmux('display-message', '-p', '-t', '=untouched', '#{session_id}:#{pane_pid}');
     await until('Openbox ready', () => run('xprop', '-root', '_NET_SUPPORTING_WM_CHECK').includes('window id'));
 
-    let window = await start();
-    await delay(700);
-    assert.ok(await offline(), 'the default preview may not load an enabled deployed gateway');
-    shortcut(window, 'alt+F4');
-    await until('default preview exits on close', () => !exists());
-    assert.equal(desktop.exitCode, 0);
+    // Materialize a deployed workspace before testing read-only discovery.
+    writeFileSync(path.join(directory, 'workspace.json'), JSON.stringify(require('./fixtures/workspace-v1.json')), { mode: 0o600 });
+    for (const [flags, expected] of [
+      [['--production-companion'], 'requires --discover-workspace --workspace-writable'],
+      [['--discover-workspace', '--production-companion'], 'requires --discover-workspace --workspace-writable'],
+      [[...production, '--companion', 'unused.json', 'unused-assets', '--local-session', 'untouched'], 'cannot be used with preview --companion'],
+    ]) {
+      const denied = spawnSync(binary, flags, { env, encoding: 'utf8', timeout: 5000 });
+      assert.equal(denied.status, 1);
+      assert.ok(denied.stderr.includes(expected), denied.stderr);
+    }
+    const original = readFileSync(state, 'utf8');
+    for (const flags of [[], ['--discover-workspace'], production.slice(0, 2)]) {
+      const window = await start(...flags);
+      await delay(700);
+      assert.ok(await offline(), 'preview without production opt-in must not load an enabled gateway');
+      assert.equal(existsSync(path.join(directory, 'companion-invitations')), false);
+      assert.equal(readFileSync(state, 'utf8'), original);
+      shortcut(window, 'alt+F4');
+      await until('desktop without companion opt-in exits on close', () => !exists());
+      assert.equal(desktop.exitCode, 0);
+    }
 
-    window = await start('--discover-workspace', '--workspace-writable');
-    await until('deployed credential authorizes through the listener', async () => await get('/api/v1/state', { Cookie: cookie }) === 200);
+    await reserve(port);
+    let window = await start(...production);
+    xdotool('windowsize', '--sync', window, '1000', '1040');
+    await click(window, 'Remote access');
+    await locate(window, 'Could not listen');
+    writeFileSync(path.join(evidence, 'native-remote-bind-conflict.png'), screen(window));
+    await click(window, 'Apply remote access');
+    await locate(window, 'cannot be changed');
+    assert.equal(readFileSync(state, 'utf8'), original);
+    const overlap = spawnSync(binary, production, { env, encoding: 'utf8', timeout: 5000 });
+    assert.equal(overlap.status, 1);
+    assert.match(overlap.stderr, /another process already owns this workspace file/i);
+    await freePort();
+    await until('deployed credential authorizes after bind recovery', async () => await get('/api/v1/state', { Cookie: cookie }) === 200);
+    await locate(window, 'Gateway running');
+    writeFileSync(path.join(evidence, 'native-remote-ready.png'), screen(window));
     assert.equal(await get('/api/v1/state'), 401);
     assert.equal(await get('/', { 'tailscale-funnel-request': 'true' }), 403);
     assert.equal(await get('/companion.html'), 200);
     assert.equal(await get('/index.html'), 404);
     worker = await until('detached v1 worker', health);
+    const survivors = async () => {
+      assert.equal((await health()).bootId, worker.bootId);
+      assert.equal(tmux('display-message', '-p', '-t', '=untouched', '#{session_id}:#{pane_pid}'), pane);
+    };
+    await click(window, 'Pair a device');
+    const [linkX, linkY] = await locate(window, 'Pairing link');
+    xdotool('mousemove', '--window', window, linkX, linkY + 26, 'click', '1', 'key', '--clearmodifiers', 'ctrl+a', 'ctrl+c');
+    // GTK is already required by WebKit. Read the fixture-only clipboard
+    // without another package or retaining any QR image or bearer token.
+    const token = await until('pairing link on the isolated clipboard', () => run('python3', '-c', `
+from ctypes import CDLL, c_void_p, c_char_p
+import sys
+lib = CDLL('libgtk-3.so.0')
+if not lib.gtk_init_check(None, None): sys.exit(1)
+lib.gdk_atom_intern_static_string.argtypes = [c_char_p]
+lib.gdk_atom_intern_static_string.restype = c_void_p
+lib.gtk_clipboard_get.argtypes = [c_void_p]
+lib.gtk_clipboard_get.restype = c_void_p
+lib.gtk_clipboard_wait_for_text.argtypes = [c_void_p]
+lib.gtk_clipboard_wait_for_text.restype = c_char_p
+clip = lib.gtk_clipboard_get(lib.gdk_atom_intern_static_string(b'CLIPBOARD'))
+sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
+`).match(/#pair=([A-Za-z0-9_-]{43})$/)?.[1]);
+    const postPair = () => request('/api/v1/pair', { Origin: saved.url, 'Content-Type': 'application/json' }, JSON.stringify({ token, name: 'Native fixture phone' }));
+    const paired = await postPair();
+    assert.equal(paired.statusCode, 200);
+    const newCookie = paired.headers['set-cookie']?.[0]?.split(';')[0];
+    assert.equal(typeof newCookie, 'string');
+    assert.equal(await get('/api/v1/state', { Cookie: newCookie }), 200);
+    assert.equal((await postPair()).statusCode, 401);
+    shortcut(window, 'Escape'); // Hide the consumed link before opening the device list.
+    await click(window, 'Remote access');
+    await locate(window, 'Native fixture phone');
+    await click(window, 'Revoke', true);
+    await until('device revoked from the native panel', async () => await get('/api/v1/state', { Cookie: newCookie }) === 401);
+    assert.equal(await get('/api/v1/state', { Cookie: cookie }), 200);
+    shortcut(window, 'Escape');
     shortcut(window, 'alt+F4');
     await until('enabled close minimizes the main window', () => { try { return !visible(window); } catch { return true; } });
     assert.ok(exists());
     assert.equal(await get('/api/v1/state', { Cookie: cookie }), 200);
-    tmux('has-session', '-t', '=untouched');
+    await survivors();
     xdotool('windowactivate', '--sync', window);
     await until('main window restores from background', () => visible(window));
-    run('import', '-window', window, path.join(evidence, 'desktop-restored.png'));
-    shortcut(window, 'ctrl+q');
+    await click(window, 'Remote access');
+    await click(window, 'Quit AgentC2', true);
     await until('explicit Quit exits', () => !exists());
     assert.equal(desktop.exitCode, 0);
     assert.ok(await offline());
     assert.equal(JSON.parse(readFileSync(state)).enabled, true);
-    assert.equal((await health()).bootId, worker.bootId);
-    tmux('has-session', '-t', '=untouched');
+    await survivors();
 
-    window = await start('--discover-workspace', '--workspace-writable');
+    window = await start(...production);
+    xdotool('windowsize', '--sync', window, '1000', '1040');
     await until('same device reconnects after restart', async () => await get('/api/v1/state', { Cookie: cookie }) === 200);
-    assert.equal((await health()).bootId, worker.bootId);
-    shortcut(window, 'ctrl+q');
+    assert.equal(await get('/api/v1/state', { Cookie: newCookie }), 401);
+    await click(window, 'Remote access');
+    await locate(window, 'Gateway running');
+    await click(window, 'Enable remote access');
+    await click(window, 'Apply remote access');
+    await until('native disable retires the gateway', offline);
+    assert.equal(JSON.parse(readFileSync(state)).enabled, false);
+    await survivors();
+    await click(window, 'Quit AgentC2', true);
     await until('restarted desktop quits', () => !exists());
     assert.equal(desktop.exitCode, 0);
-    console.log(`PASS only writable desktop serves; background/restore, Quit, and restart preserve the detached worker and tmux. Evidence: ${evidence}`);
+    await survivors();
+    console.log(`PASS ${packaged ? 'Debian package' : 'source binary'}: opt-in, overlap, bind recovery, native pair/revoke, background/restore, Quit, restart, disable, and unchanged v1 worker/tmux. Evidence: ${evidence}`);
   } finally {
+    if (reservation.listening) await freePort();
     if (desktop && exists()) desktop.kill();
     manager.kill();
     try { tmux('kill-server'); } catch { /* No fixture server left. */ }

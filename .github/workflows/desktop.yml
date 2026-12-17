@@ -206,7 +206,7 @@ jobs:
           # and pass, and builds the deb so the packaged checks have something to
           # run against. The release job publishes Electron packages only.
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libwebkit2gtk-4.1-dev xvfb xdotool imagemagick tesseract-ocr dbus-x11
+          sudo apt-get install -y --no-install-recommends pkg-config libwebkit2gtk-4.1-dev xvfb xdotool imagemagick tesseract-ocr dbus-x11 openbox
           export PATH="$CARGO_HOME/bin:$PATH"
           npm run build:rust-preview
           # The deb the packaged checks extract. Debug profile keeps the build

@@ -26,6 +26,18 @@ modes=(
   "AGENTC2_PREVIEW_CHECK_CHAT=1 AGENTC2_PREVIEW_CHECK_CHAT_RENAME=1"
 )
 
+# The production check uses the Debian resources, not the preview phone asset
+# override. This leg is required even when the legacy matrix skips its display probe.
+production_evidence=${AGENTC2_PREVIEW_EVIDENCE_DIR:-"$PWD/test-results/rust-preview"}/production
+mkdir -p -- "$production_evidence" || exit 1
+if ! AGENTC2_PREVIEW_EVIDENCE_DIR="$production_evidence" timeout 240 npm exec --yes --package=node@22 -- \
+  xvfb-run -a -s '-screen 0 1280x1200x24' dbus-run-session -- node tests/rust-desktop-remote.cjs \
+  --deb 'target/debug/bundle/deb/AgentC2 Rust Preview_0.1.0_amd64.deb' >"$production_evidence/run.log" 2>&1; then
+  printf 'FAIL production companion Debian smoke (see %s)\n' "$production_evidence/run.log" >&2
+  exit 1
+fi
+printf 'PASS production companion Debian smoke (see %s)\n' "$production_evidence/run.log"
+
 fail=0
 # Some self-hosted runners cannot map a WebKitGTK window at all (the preview
 # process runs and serves, but no view until its compositor gets a display).

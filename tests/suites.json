@@ -891,7 +891,7 @@
     "tests/rust-preview-smoke.sh": "Driven by `scripts/check-rust-packaged.sh`, which the required Linux job runs against the deb it builds. Locally it needs Xvfb, WebKitGTK, xdotool, ImageMagick, and Tesseract, which is why it is not part of a suite group; it uses disposable tmux locally or the explicit loopback SSH fixture.",
     "tests/rust-preview-companion.cjs": "Browser subprocess of the packaged smoke, enabled by `AGENTC2_COMPANION_BUILD` with a companion-only bundle and a local Chromium. Run by the same required Linux job through `scripts/check-rust-packaged.sh`.",
     "tests/rust-desktop-remote-ui.cjs": "Browser fixture for the built Rust Remote access panel, requires npm run build:rust-preview and installed Chromium. Uses stub IPC and captures sanitized screenshots.",
-    "tests/rust-desktop-remote.cjs": "Focused production lifecycle smoke against an already built Rust desktop. Run using xvfb-run and dbus-run-session on Linux with Openbox, X11 utilities, tmux, and the companion-only assets. The supervised gateway regressions run in the required Rust workspace suite.",
+    "tests/rust-desktop-remote.cjs": "Driven by the required Linux Debian leg in scripts/check-rust-packaged.sh. Needs Xvfb, dbus-run-session, Openbox, X11 utilities, ImageMagick, Tesseract and tmux; uses a disposable desktop home and the package's bundled companion assets.",
     "tests/launch-modes.cjs": "Opt-in SSH host with installed provider CLIs; verifies real launch and resume flags.",
     "tests/claude-gated.cjs": "Opt-in installed Claude CLI boundary probe against a local model fixture; no paid calls.",
     "tests/chat-live.py": "Opt-in installed-provider smoke using host credentials and real provider turns.",
