@@ -63,10 +63,8 @@ fn main() {
             "cleanup_execute",
             "cleanup_state",
             "worktree_list",
-            "worktree_archive",
             "worktree_files",
             "worktree_detail",
-            "worktree_hunk",
             "worktree_artifact",
         ]),
     ))

@@ -170,17 +170,15 @@ async fn load_capability_reports(
 pub(crate) struct WorktreeApi {
     pub(crate) read_only: bool,
     list: Function,
-    archive: Function,
+    archive: Option<Function>,
     files: Function,
     detail: Function,
-    hunk: Function,
+    pub(crate) hunk: Option<Function>,
     pub(crate) inspect: Option<Function>,
 }
 
 impl WorktreeApi {
-    /// Pull the five wrappers out of the object preview.js publishes. A
-    /// missing wrapper means no worktree surface in this build, and the
-    /// drawer stays unavailable.
+    /// The read wrappers are required; mutation wrappers are optional.
     pub(crate) fn from_js(value: &JsValue) -> Option<Self> {
         fn function(object: &JsValue, key: &str) -> Option<Function> {
             js_sys::Reflect::get(object, &JsValue::from_str(key))
@@ -195,10 +193,10 @@ impl WorktreeApi {
                 .and_then(|value| value.as_bool())
                 .unwrap_or(false),
             list: function(object, "list")?,
-            archive: function(object, "archive")?,
+            archive: function(object, "archive"),
             files: function(object, "files")?,
             detail: function(object, "detail")?,
-            hunk: function(object, "hunk")?,
+            hunk: function(object, "hunk"),
             inspect: function(object, "inspect"),
         })
     }
@@ -211,10 +209,16 @@ impl WorktreeApi {
     ) -> Result<serde_json::Value, String> {
         let function = match which {
             0 => &self.list,
-            1 => &self.archive,
+            1 => self
+                .archive
+                .as_ref()
+                .ok_or("Worktree archive is unavailable")?,
             2 => &self.files,
             3 => &self.detail,
-            4 => &self.hunk,
+            4 => self
+                .hunk
+                .as_ref()
+                .ok_or("Worktree hunk edits are unavailable")?,
             5 => self
                 .inspect
                 .as_ref()
@@ -729,7 +733,7 @@ pub fn mount_preview(
                                     .unwrap_or(false);
                                 let writable = worktree.get().is_some_and(|api| !api.read_only);
                                 let retry = writable.then(|| worktree_ui::retry_action(&state, sitrep_source, owned)).flatten();
-                                let archive = writable && worktree_ui::archive_enabled(
+                                let archive = writable && worktree.get().is_some_and(|api| api.archive.is_some()) && worktree_ui::archive_enabled(
                                     owned,
                                     status_field("exists")
                                         .and_then(serde_json::Value::as_bool)

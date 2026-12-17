@@ -183,10 +183,8 @@ fn with_terminal<R: tauri::Runtime>(
             attention_acknowledge,
             local_host_resources,
             worktree_list,
-            worktree_archive,
             worktree_files,
             worktree_detail,
-            worktree_hunk,
             worktree_artifact,
             cleanup_preview,
             cleanup_execute,
@@ -434,7 +432,7 @@ fn worktree_payload(payload: &str) -> Result<Value, String> {
         .ok_or_else(|| "Invalid worktree request".to_owned())
 }
 
-#[tauri::command]
+// Internal exercise operation; not exposed as a worktree review command.
 async fn worktree_archive(
     payload: String,
     preview: tauri::State<'_, Preview>,
@@ -468,19 +466,6 @@ async fn worktree_detail(
     worktree_ops::request(
         &preview,
         worktree_ops::Action::Detail,
-        worktree_payload(&payload)?,
-    )
-    .await
-}
-
-#[tauri::command]
-async fn worktree_hunk(
-    payload: String,
-    preview: tauri::State<'_, Preview>,
-) -> Result<Value, String> {
-    worktree_ops::request(
-        &preview,
-        worktree_ops::Action::Hunk,
         worktree_payload(&payload)?,
     )
     .await

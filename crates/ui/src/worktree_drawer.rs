@@ -478,7 +478,7 @@ impl WorktreeDrawer {
                                                                             let text = hunk.get("text")
                                                                                 .and_then(|value| value.as_str())
                                                                                 .unwrap_or_default();
-                                                                            let actionable = !worktree_api.get_untracked().is_some_and(|api| api.read_only)
+                                                                            let actionable = api.as_ref().is_some_and(|api| !api.read_only && api.hunk.is_some())
                                                                                 && crate::worktree_ui::hunk_actionable(hunk);
                                                                             let selected = hunk_id == selected_hunk;
                                                                             view! {
