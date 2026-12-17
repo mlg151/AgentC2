@@ -684,6 +684,24 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
         log
     };
 
+    // The rejected cookie must be rejected from the durable record, not just
+    // the in-memory set that performed the offline revoke. Read the same file
+    // through a second descriptor that shares this owner's lock, so the
+    // assertion does not drop and reopen the real lock.
+    {
+        let access = access_fixture().0;
+        let on_disk = log
+            .devices(&access, u64::MAX)
+            .expect("the log exposes its durable rows");
+        let revoked = on_disk
+            .iter()
+            .filter(|row| row["revoked"].as_bool() == Some(true))
+            .count();
+        assert_eq!(
+            revoked, 1,
+            "exactly the revoked device is recorded as revoked"
+        );
+    }
     // Keep the exclusive lock from the offline revoke until this listener
     // takes ownership instead of dropping and immediately reopening it.
     let mut third = launch(None, log).await;
