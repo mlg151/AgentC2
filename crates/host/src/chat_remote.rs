@@ -147,7 +147,7 @@ fn build(payload: &Value, helper: &str, ssh: Option<(&str, u16)>) -> io::Result<
     })
 }
 
-fn ssh_args(target: &str, port: u16) -> io::Result<Vec<String>> {
+pub(crate) fn ssh_args(target: &str, port: u16) -> io::Result<Vec<String>> {
     let target = target.trim();
     if target.is_empty() || target.starts_with('-') || port == 0 {
         return Err(io::Error::new(

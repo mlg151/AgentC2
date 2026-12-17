@@ -7,6 +7,7 @@ pub mod claude;
 pub mod codex;
 #[cfg(target_os = "linux")]
 pub mod health;
+pub mod history_lock;
 pub mod journal;
 pub mod opencode;
 #[cfg(target_os = "linux")]
