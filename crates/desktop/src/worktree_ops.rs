@@ -91,7 +91,6 @@ pub(super) async fn request(
             Action::Detail => detail(&payload),
             Action::Hunk => hunk(&payload),
             Action::Inspect => inspect(&payload),
-            Action::Artifact => Err("A reviewed worktree file is required".to_owned()),
         }
     })
     .await

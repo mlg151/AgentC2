@@ -424,7 +424,7 @@ impl WorktreeDrawer {
                                                         }.into_any()
                                                     } else {
                                                         view! {
-                                                            {api.clone().filter(|api| api.inspect.is_some()).zip(diff_snapshot.get()).map(|(api, (mut scope, file_id))| {
+                                                            {api.clone().filter(|api| api.inspect.is_some() && detail["revision"].as_str().is_some_and(|revision| !revision.is_empty())).zip(diff_snapshot.get()).map(|(api, (mut scope, file_id))| {
                                                                 let generation = diff_generation.get();
                                                                 scope["fileId"] = serde_json::json!(file_id);
                                                                 scope["revision"] = detail["revision"].clone();

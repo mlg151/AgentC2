@@ -268,6 +268,10 @@ fn ssh_helper_only_reads_the_selected_host() {
             "SSH worktree review is read-only"
         );
     }
+    assert_eq!(
+        helper(&home, protocol(), "artifact", &payload)["error"],
+        "Unsupported SSH worktree action"
+    );
     assert!(!home.join(".agentc2-history.lock").exists());
     assert!(Path::new(record["path"].as_str().unwrap()).is_dir());
 }
@@ -384,14 +388,9 @@ subprocess.run(['agentc2-host', 'worktree', 'prepare'], input=json.dumps(payload
         .find(|row| &row["operationId"] == id)
         .unwrap();
     assert_eq!(record["status"]["owned"], true);
-    let artifact = json!({"operationId": id, "path": "README"});
-    assert_eq!(
-        request(TARGET, 22, Action::Artifact, &artifact).unwrap()["text"],
-        "Disposable SSH worktree CI fixture\n"
-    );
     for action in [Action::Archive, Action::Hunk] {
         assert_eq!(
-            request(TARGET, 22, action, &artifact).unwrap_err(),
+            request(TARGET, 22, action, &json!({"operationId": id})).unwrap_err(),
             "SSH worktree review is read-only"
         );
     }

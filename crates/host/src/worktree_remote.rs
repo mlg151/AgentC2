@@ -43,7 +43,6 @@ pub enum Action {
     Files,
     Detail,
     Hunk,
-    Artifact,
     Inspect,
 }
 
@@ -55,7 +54,6 @@ impl Action {
             Self::Files => "files",
             Self::Detail => "detail",
             Self::Hunk => "hunk",
-            Self::Artifact => "artifact",
             Self::Inspect => "inspect",
         }
     }
@@ -165,7 +163,6 @@ pub fn serve(version: &str, action: &str, input: impl std::io::Read) -> Value {
             "list" => Ok(Value::Array(service.list_bounded(OUTPUT_LIMIT / 2)?)),
             "files" => service.files(&payload),
             "detail" => service.detail(&payload),
-            "artifact" => service.artifact_read(&payload),
             "inspect" => service.inspect(&payload),
             "archive" | "hunk" => Err("SSH worktree review is read-only".to_owned()),
             _ => Err("Unsupported SSH worktree action".to_owned()),
@@ -214,7 +211,7 @@ mod tests {
     #[test]
     fn route_has_one_strict_destination_and_payload_is_not_a_command() {
         let payload = json!({"hostId":"foreign", "path":"$(not a command)"});
-        let invocation = invocation("fixture-ci", 2222, Action::Artifact, &payload).unwrap();
+        let invocation = invocation("fixture-ci", 2222, Action::Inspect, &payload).unwrap();
         assert!(
             invocation
                 .args
@@ -234,7 +231,7 @@ mod tests {
                 "agentc2-host",
                 MODE,
                 protocol(),
-                "artifact"
+                "inspect"
             ]
         );
         assert_eq!(

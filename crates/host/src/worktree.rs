@@ -1826,13 +1826,14 @@ impl Service {
         let entries = self.diff_paths(&record)?;
         let file = entries
             .iter()
-            .find(|entry| payload["fileId"].as_str() == Some(&entry.id))
+            .find(|entry| !entry.untracked && payload["fileId"].as_str() == Some(&entry.id))
             .ok_or("Changed file is unavailable; refresh the diff")?;
         let path = std::str::from_utf8(&file.path).map_err(|_| "Artifact path is not UTF-8")?;
         let reviewed = |record| -> Result<bool, String> {
             let detail = self.diff_file(record, file)?;
             Ok(!detail.binary
                 && !detail.large
+                && !detail.revision.is_empty()
                 && payload["revision"].as_str() == Some(&detail.revision))
         };
         if !reviewed(&record)? {

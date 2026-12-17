@@ -577,6 +577,21 @@ print(json.dumps({"ok": True, "state": result["worktree"]["state"]}))
         "name": name, "operationId": operation_id, "fileId": files[0]["id"],
         "revision": detail["revision"], "path": "not-the-reviewed-file",
     });
+    std::fs::write(worktree.join("untracked.txt"), "not a reviewed artifact\n").unwrap();
+    let untracked = fixture
+        .service
+        .files(&request)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["untracked"] == true)
+        .unwrap()["id"]
+        .clone();
+    let mut unreviewed = reviewed.clone();
+    unreviewed["fileId"] = untracked;
+    unreviewed["revision"] = json!("");
+    assert!(fixture.service.inspect(&unreviewed).is_err());
     let artifact = fixture.service.inspect(&reviewed).unwrap();
     assert_eq!(artifact["path"], "changes.txt");
     assert_eq!(artifact["text"], changes);
