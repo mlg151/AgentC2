@@ -51,7 +51,10 @@ impl Pairing {
     /// The currently claimable invitation: read from the directory on demand
     /// without removing it, the way the deployed pair endpoint reads the
     /// pending link. Only a valid token retires the file.
-    fn current_invitation(&self, access: &crate::companion_access::AccessState) -> Option<Invitation> {
+    fn current_invitation(
+        &self,
+        access: &crate::companion_access::AccessState,
+    ) -> Option<Invitation> {
         access.read_invitation(&self.directory).ok()
     }
 }

@@ -514,7 +514,10 @@ async fn logout(State(gateway): State<Arc<Gateway>>, uri: Uri, headers: HeaderMa
                 }
             }
             (
-                [(header::SET_COOKIE, gateway.access.lock().unwrap().clear_cookie())],
+                [(
+                    header::SET_COOKIE,
+                    gateway.access.lock().unwrap().clear_cookie(),
+                )],
                 Json(json!({"loggedOut": true})),
             )
                 .into_response()
@@ -561,8 +564,7 @@ async fn upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let Ok((device_id, client_name, expires_at, revocation)) =
-        gateway.authorize(&headers, true)
+    let Ok((device_id, client_name, expires_at, revocation)) = gateway.authorize(&headers, true)
     else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
@@ -1483,8 +1485,7 @@ async fn handle_session_pin(
                 "session:pinned".to_owned(),
                 json!({"key": key, "pinned": pinned}),
             ));
-            let state =
-                live_bootstrap(bootstrap, attention, Some(workspace), production.is_some());
+            let state = live_bootstrap(bootstrap, attention, Some(workspace), production.is_some());
             let _ = events.send((
                 "state:updated".to_owned(),
                 json!({

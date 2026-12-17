@@ -77,7 +77,7 @@ impl Fixture {
             None,
             None,
             None,
-        None,
+            None,
         ));
         Self { addr, cookie, task }
     }
@@ -565,7 +565,7 @@ async fn refuses_a_twenty_first_paired_device_like_the_deployed_gateway() {
             None,
             Some(directory.path().to_path_buf()),
             None,
-        None,
+            None,
         )),
     };
     let response = pair(&fixture, ORIGIN, "/api/v1/pair", &token).await;
@@ -603,7 +603,7 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             Some(log),
             invitation_dir,
             None,
-        None,
+            None,
         ));
         Fixture { addr, cookie, task }
     };
@@ -702,8 +702,8 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             Some(RevocationLog::open(directory.path()).unwrap()),
             None,
             None,
-        None,
-)
+            None,
+        )
         .await
         .unwrap_err()
         .kind(),
@@ -725,8 +725,8 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             Some(RevocationLog::open(directory.path()).unwrap()),
             None,
             None,
-        None,
-)
+            None,
+        )
         .await
         .unwrap_err()
         .kind(),
@@ -778,7 +778,10 @@ async fn preview_invitation_survives_restart_until_valid_consumption() {
             .await
             .starts_with("HTTP/1.1 401")
     );
-    assert!(invitation_file.exists(), "an invalid attempt keeps the link");
+    assert!(
+        invitation_file.exists(),
+        "an invalid attempt keeps the link"
+    );
     first.task.abort();
     let _ = (&mut first.task).await;
     assert!(invitation_file.exists(), "a restart keeps the unused link");
@@ -850,7 +853,7 @@ async fn persisted_logout_survives_restart_with_the_original_pairing_snapshot() 
             Some(log),
             None,
             None,
-        None,
+            None,
         ));
         Fixture { addr, cookie, task }
     };
@@ -1019,8 +1022,8 @@ async fn bounds_the_authenticated_connection_count_and_disallows_wildcard_bind()
             None,
             None,
             None,
-        None,
-)
+            None,
+        )
         .await
         .unwrap_err()
         .kind(),
@@ -1104,7 +1107,7 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
         None,
         None,
         None,
-    None,
+        None,
     ));
 
     // The phone sees the seeded metadata live, not the empty startup copy.
@@ -1463,11 +1466,7 @@ async fn production_pairing_keeps_every_device_live_and_revocation_disconnects()
         None,
         Some(control),
     ));
-    let server = Fixture {
-        addr,
-        cookie,
-        task,
-    };
+    let server = Fixture { addr, cookie, task };
 
     // The stored fixture device connects.
     let mut first = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
@@ -1485,19 +1484,24 @@ async fn production_pairing_keeps_every_device_live_and_revocation_disconnects()
     };
 
     // Pair a second phone, connect it, then pair a third.
-    let link = rpc(&mut first, json!({"id": "pair-1", "method": "remote:pair", "args": []})).await;
+    let link = rpc(
+        &mut first,
+        json!({"id": "pair-1", "method": "remote:pair", "args": []}),
+    )
+    .await;
     let url = link["result"]["url"].as_str().unwrap().to_owned();
     let token = url.split_once("#pair=").unwrap().1.to_owned();
     let response = pair(&server, ORIGIN, "/api/v1/pair", &token).await;
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     let second_cookie = set_cookie(response);
-    let mut second = server
-        .ws(Some(ORIGIN), Some(&second_cookie))
-        .await
-        .unwrap();
+    let mut second = server.ws(Some(ORIGIN), Some(&second_cookie)).await.unwrap();
     assert_eq!(message(&mut second).await["event"], "connected");
 
-    let link = rpc(&mut first, json!({"id": "pair-2", "method": "remote:pair", "args": []})).await;
+    let link = rpc(
+        &mut first,
+        json!({"id": "pair-2", "method": "remote:pair", "args": []}),
+    )
+    .await;
     let url = link["result"]["url"].as_str().unwrap().to_owned();
     let token = url.split_once("#pair=").unwrap().1.to_owned();
     let response = pair(&server, ORIGIN, "/api/v1/pair", &token).await;
@@ -1510,10 +1514,7 @@ async fn production_pairing_keeps_every_device_live_and_revocation_disconnects()
     let mut stored_again = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
     assert_eq!(message(&mut stored_again).await["event"], "connected");
     drop(stored_again);
-    let mut second_again = server
-        .ws(Some(ORIGIN), Some(&second_cookie))
-        .await
-        .unwrap();
+    let mut second_again = server.ws(Some(ORIGIN), Some(&second_cookie)).await.unwrap();
     assert_eq!(message(&mut second_again).await["event"], "connected");
     drop(second_again);
 

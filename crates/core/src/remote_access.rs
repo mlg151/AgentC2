@@ -149,10 +149,7 @@ impl RemoteAccessStore {
         // write succeeds, so a failed persist cannot leave the revoked
         // device accepted in memory.
         let mut document = state.document.clone();
-        let Some(rows) = document
-            .get_mut("devices")
-            .and_then(Value::as_array_mut)
-        else {
+        let Some(rows) = document.get_mut("devices").and_then(Value::as_array_mut) else {
             return Err("Device not found".to_owned());
         };
         let before = rows.len();

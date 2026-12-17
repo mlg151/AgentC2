@@ -66,18 +66,28 @@ struct Entry {
     error: Option<String>,
 }
 
+/// The per-key execution locks: one flight per ledger key at a time, so a
+/// concurrent duplicate waits for the running flight instead of running
+/// the mutation a second time.
+type FlightLocks = std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
+
+/// The deployed `requests` writer: hands over the full snapshot and reports
+/// write failures, so the caller can refuse the transition instead of
+/// dropping the error.
+type PersistRows = Arc<dyn Fn(Vec<PersistedEntry>) -> io::Result<()> + Send + Sync>;
+
 /// Deployed `once` semantics. `run` executes at most once per key; every
 /// later caller with the same id and signature receives the recorded outcome.
 pub struct RequestLedger {
     entries: Mutex<HashMap<String, Entry>>,
     // One execution per key at a time: a concurrent duplicate waits for the
     // running flight, then replays its outcome from `entries`.
-    flights: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    flights: FlightLocks,
     // Durable transitions are serialized: each write snapshots under the
     // entries lock and replaces the whole file, so a later write can never
     // land behind an earlier snapshot and lose a committed transition.
     persist_write: Mutex<()>,
-    persist: Option<Arc<dyn Fn(Vec<PersistedEntry>) -> io::Result<()> + Send + Sync>>,
+    persist: Option<PersistRows>,
 }
 
 impl RequestLedger {
@@ -291,7 +301,7 @@ impl RequestLedger {
 /// Removes the flight entry on every exit path — done, error, or a
 /// cancelled request — so a dead flight never blocks a later retry.
 struct FlightCleanup<'a> {
-    flights: &'a std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    flights: &'a FlightLocks,
     key: String,
 }
 
@@ -463,8 +473,10 @@ mod tests {
         // retry of an object-argument request collides as "already used".
         let ledger = RequestLedger::new();
         let request = request("req-order", "create", json!([{"zeta": 1, "alpha": 2}]));
-        let electron_signature =
-            format!("{:x}", Sha256::digest(br#"["create",[{"zeta":1,"alpha":2}]]"#));
+        let electron_signature = format!(
+            "{:x}",
+            Sha256::digest(br#"["create",[{"zeta":1,"alpha":2}]]"#)
+        );
         ledger
             .restore(vec![PersistedEntry {
                 key: "device/req-order".to_owned(),
@@ -532,7 +544,8 @@ mod tests {
         // A restart restores the unfinished row; the retry is refused instead
         // of repeating the action.
         let restarted = RequestLedger::new();
-        restarted.restore(rows.lock().unwrap().clone()).await;
+        let frozen = rows.lock().unwrap().clone();
+        restarted.restore(frozen).await;
         let retry_request = request("req-crash", "stop", json!([]));
         let retry = restarted
             .once("device", &retry_request, || async {
