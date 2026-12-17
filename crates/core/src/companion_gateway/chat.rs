@@ -17,7 +17,8 @@ use std::{
     future::Future,
     io,
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::atomic::{AtomicU64, Ordering},
+    sync::{Arc, OnceLock, Weak},
     time::Duration,
 };
 
@@ -189,17 +190,30 @@ fn refused(message: &str) -> io::Error {
 pub struct Chats {
     backend: Arc<dyn ChatBackend>,
     interval: Duration,
+    /// The canonical host identity of the configured route. Every record is
+    /// keyed against it and `open` refuses any other caller-supplied host ID,
+    /// so one worker session can never grow independent owners or mutation
+    /// queues from differently labelled opens (the deployed `resolveHost`).
+    host_id: String,
     state: Mutex<State>,
-    me: OnceLock<Arc<Chats>>,
+    /// A weak self-reference for the poll tasks: the registry is freed with
+    /// its last external owner instead of pinning itself forever.
+    me: OnceLock<Weak<Chats>>,
+    /// The global poll-token source: tokens are never reused, so a poll task
+    /// from a disposed record can never match a recreated one.
+    poll_seq: AtomicU64,
 }
 
 impl Chats {
     /// `interval` overrides the deployed 750 ms poll cadence for tests;
-    /// production passes [`POLL_INTERVAL`].
-    pub fn new(backend: Arc<dyn ChatBackend>, interval: Duration) -> Arc<Self> {
+    /// production passes [`POLL_INTERVAL`]. `host_id` is the canonical
+    /// identity of the configured route: the record key, the inventory rows,
+    /// and the `open` check all use it, never a caller-invented one.
+    pub fn new(backend: Arc<dyn ChatBackend>, interval: Duration, host_id: String) -> Arc<Self> {
         let chats = Arc::new(Self {
             backend,
             interval,
+            host_id,
             state: Mutex::new(State {
                 sessions: HashMap::new(),
                 handles: HashMap::new(),
@@ -207,16 +221,14 @@ impl Chats {
                 epochs: HashMap::new(),
             }),
             me: OnceLock::new(),
+            poll_seq: AtomicU64::new(0),
         });
-        let _ = chats.me.set(Arc::clone(&chats));
+        let _ = chats.me.set(Arc::downgrade(&chats));
         chats
     }
 
-    fn arc(&self) -> Arc<Chats> {
-        self.me
-            .get()
-            .expect("Chats constructed through new")
-            .clone()
+    fn arc(&self) -> Option<Arc<Chats>> {
+        self.me.get().and_then(Weak::upgrade)
     }
 
     /// Attach a connected client and hand back its push channel. The deployed
@@ -275,18 +287,23 @@ impl Chats {
         Ok(reports)
     }
 
-    /// The deployed `list(hostId)`: validated session inventory.
+    /// The deployed `list(hostId)`: validated session inventory, stamped with
+    /// the canonical host identity so every client opens records under the
+    /// gateway's configured route instead of a caller-invented one.
     pub async fn list(&self) -> io::Result<Value> {
-        let inventory = self.backend.list().await?;
-        let Some(items) = inventory.as_array() else {
+        let mut inventory = self.backend.list().await?;
+        let Some(items) = inventory.as_array_mut() else {
             return Err(invalid("Invalid chat session inventory"));
         };
-        for item in items {
+        for item in items.iter_mut() {
             let Some(id) = item.get("id").and_then(Value::as_str) else {
                 return Err(invalid("Invalid chat session inventory"));
             };
             if !valid_session_id(id) || !capabilities(&item["capabilities"]) {
                 return Err(invalid("Invalid chat session inventory"));
+            }
+            if let Some(object) = item.as_object_mut() {
+                object.insert("hostId".to_owned(), Value::from(self.host_id.as_str()));
             }
         }
         Ok(inventory)
@@ -304,6 +321,12 @@ impl Chats {
     ) -> io::Result<String> {
         if !valid_session_id(identifier) {
             return Err(invalid("Invalid chat session ID"));
+        }
+        // The deployed `resolveHost` rejects any host this gateway does not
+        // serve; here that is exactly one configured route, so a mismatched
+        // host ID can never mint an independent record for the session.
+        if host_id != self.host_id {
+            return Err(invalid("Unknown chat host"));
         }
         let epoch = {
             let state = self.state.lock().await;
@@ -327,7 +350,7 @@ impl Chats {
         if views >= MAX_VIEWS_PER_CLIENT {
             return Err(refused("Close a chat view before opening another"));
         }
-        let key = format!("{host_id}/{identifier}");
+        let key = format!("{}/{}", self.host_id, identifier);
         let id = Uuid::new_v4().to_string();
         state.handles.insert(
             id.clone(),
@@ -616,6 +639,54 @@ impl Chats {
         self.backend.command(command).await
     }
 
+    /// The deployed `action()` route for chat-transport sessions: a terminal
+    /// stop or interrupt lands on the same ownership check and mutation queue
+    /// as every other chat mutation, through the calling client's own handle
+    /// on the session's record — including while a dispatched command awaits
+    /// its acknowledgement, because `submit` holds the queue across the
+    /// worker round-trip. A client without a handle on the record is told to
+    /// open the chat and take control, exactly as deployed.
+    pub async fn control(
+        &self,
+        client_id: &str,
+        session_id: &str,
+        operation: &str,
+    ) -> io::Result<Value> {
+        if !valid_session_id(session_id) {
+            return Err(invalid("Invalid chat session ID"));
+        }
+        if operation != "stop" && operation != "interrupt" {
+            return Err(invalid("Invalid chat control operation"));
+        }
+        let handle_id = {
+            let state = self.state.lock().await;
+            let refused = || refused("Open the chat and take control before changing this session");
+            let record = state
+                .sessions
+                .get(&format!("{}/{}", self.host_id, session_id))
+                .ok_or_else(refused)?;
+            record
+                .handles
+                .iter()
+                .find(|id| {
+                    state
+                        .handles
+                        .get(*id)
+                        .is_some_and(|handle| handle.client == client_id)
+                })
+                .cloned()
+                .ok_or_else(refused)?
+        };
+        let command = json!({
+            "protocolVersion": 1,
+            "commandId": Uuid::new_v4().to_string(),
+            "operation": operation,
+            "sessionId": session_id,
+            "payload": {},
+        });
+        self.submit(client_id, &handle_id, &command).await
+    }
+
     /// The deployed `receipt(client, id, commandId)`: resolve one durable
     /// receipt, checked to belong to this chat. This is how an uncertain submit
     /// is recovered — by identity, never by resubmission.
@@ -756,7 +827,8 @@ impl Chats {
 
     /// Start the poll task for a record that has a ready handle and no running
     /// poll — the deployed `schedule()`, which refuses while a timer or flight
-    /// is already pending.
+    /// is already pending. The token comes from the registry-wide sequence, so
+    /// a recreated record can never reuse a token a stale task still holds.
     async fn ensure_poll(&self, key: &str) {
         let mut state = self.state.lock().await;
         let Some(record) = state.sessions.get(key) else {
@@ -773,23 +845,30 @@ impl Chats {
         if !any_ready || running {
             return;
         }
+        let token = self.poll_seq.fetch_add(1, Ordering::Relaxed) + 1;
         if let Some(record) = state.sessions.get_mut(key) {
-            record.poll_token += 1;
+            record.poll_token = token;
             record.poll_running = true;
         }
-        let token = state
-            .sessions
-            .get(key)
-            .map_or(0, |record| record.poll_token);
         drop(state);
-        tokio::spawn(poll_loop(self.arc(), key.to_owned(), token));
+        // A weak reference: the poll task ends with the registry instead of
+        // keeping it alive forever.
+        let Some(chats) = self.arc() else {
+            return;
+        };
+        tokio::spawn(poll_loop(Arc::downgrade(&chats), key.to_owned(), token));
     }
 
-    /// The deployed `poll(record)`: read from the minimum ready cursor and push
-    /// per-handle events. Failures mark the record reconnecting and keep the
-    /// journal authoritative; nothing here replays a command.
+    /// The deployed `poll(record)`: read from the minimum ready cursor and
+    /// push per-handle events to the handles that participated at dispatch.
+    /// A handle that became ready during the read is not delivered this page —
+    /// it would jump over the events before its own cursor — and receives
+    /// them on the next poll instead. The record's poll token fences the
+    /// result: a page read for a disposed record never lands on a recreated
+    /// one. Failures mark the record reconnecting and keep the journal
+    /// authoritative; nothing here replays a command.
     async fn poll(&self, key: &str) {
-        let (host_id, session_id, cursors) = {
+        let (host_id, session_id, participating, token) = {
             let state = self.state.lock().await;
             let Some(record) = state.sessions.get(key) else {
                 return;
@@ -797,20 +876,31 @@ impl Chats {
             if record.disposed {
                 return;
             }
-            let cursors: Vec<(String, i64)> = record
+            let participating: Vec<(String, String, i64)> = record
                 .handles
                 .iter()
                 .filter_map(|id| {
                     let handle = state.handles.get(id)?;
-                    handle.ready.then(|| (handle.client.clone(), handle.cursor))
+                    handle
+                        .ready
+                        .then(|| (id.clone(), handle.client.clone(), handle.cursor))
                 })
                 .collect();
-            if cursors.is_empty() {
+            if participating.is_empty() {
                 return;
             }
-            (record.host_id.clone(), record.session_id.clone(), cursors)
+            (
+                record.host_id.clone(),
+                record.session_id.clone(),
+                participating,
+                record.poll_token,
+            )
         };
-        let after = cursors.iter().map(|(_, cursor)| *cursor).min().unwrap_or(0);
+        let after = participating
+            .iter()
+            .map(|(_, _, cursor)| *cursor)
+            .min()
+            .unwrap_or(0);
         match self.read(&host_id, &session_id, after, DEFAULT_PAGE).await {
             Ok(page) => {
                 let mut state = self.state.lock().await;
@@ -818,7 +908,7 @@ impl Chats {
                     let Some(record) = state
                         .sessions
                         .get_mut(key)
-                        .filter(|record| !record.disposed)
+                        .filter(|record| !record.disposed && record.poll_token == token)
                     else {
                         return;
                     };
@@ -836,11 +926,10 @@ impl Chats {
                 };
                 let page_cursor = page["cursor"].as_i64().unwrap_or(0);
                 let events = page["events"].as_array().cloned().unwrap_or_default();
-                // Deliver to the ready handles as they stand now; one that
-                // closed during the read is simply gone, exactly like the
-                // deployed poll skipping handles it no longer holds.
-                let delivered = self.ready_handles(&state, key);
-                for (handle_id, client_id, _) in delivered {
+                // Deliver to the dispatched participants only; one that closed
+                // or lost readiness during the read is skipped, exactly like
+                // the deployed poll iterating the handles it captured.
+                for (handle_id, client_id, _dispatched_cursor) in participating {
                     let Some(handle) = state.handles.get(&handle_id) else {
                         continue;
                     };
@@ -887,7 +976,7 @@ impl Chats {
                     let Some(record) = state
                         .sessions
                         .get_mut(key)
-                        .filter(|record| !record.disposed)
+                        .filter(|record| !record.disposed && record.poll_token == token)
                     else {
                         return;
                     };
@@ -904,31 +993,19 @@ impl Chats {
             }
         }
     }
-
-    /// The ready handles of one record, for the poll branch.
-    fn ready_handles(&self, state: &State, key: &str) -> Vec<(String, String, i64)> {
-        let Some(record) = state.sessions.get(key) else {
-            return Vec::new();
-        };
-        record
-            .handles
-            .iter()
-            .filter_map(|id| {
-                let handle = state.handles.get(id)?;
-                handle
-                    .ready
-                    .then(|| (id.clone(), handle.client.clone(), handle.cursor))
-            })
-            .collect()
-    }
 }
 
 /// The poll task: one per record, the deployed per-record timer made explicit.
 /// It sleeps the deployed delay (0 while more pages remain, the interval when
 /// idle, 2 s while reconnecting), polls, and delivers to ready handles. A stale
 /// token — a replaced or disposed record — ends the task without a delivery.
-async fn poll_loop(chats: Arc<Chats>, key: String, token: u64) {
+async fn poll_loop(chats: Weak<Chats>, key: String, token: u64) {
     loop {
+        // The registry may have been freed with its last owner: the task ends
+        // with it instead of keeping it alive.
+        let Some(chats) = chats.upgrade() else {
+            return;
+        };
         let delay = {
             let mut state = chats.state.lock().await;
             let Some(record) = state.sessions.get(&key) else {

@@ -8,7 +8,10 @@ use std::{
     collections::HashMap,
     net::{Ipv4Addr, SocketAddr},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -18,8 +21,11 @@ use agentc2_core::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, from_slice, json, to_vec};
+use sha2::{Digest, Sha256};
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::Notify,
     task::JoinHandle,
     time::timeout,
 };
@@ -154,6 +160,15 @@ fn session_object() -> Value {
 
 struct FakeWorker {
     journal: Arc<Mutex<Journal>>,
+    /// Hold the next history read after it was dispatched: the worker owns
+    /// the page while the reply is still in flight.
+    hold_history: Arc<AtomicBool>,
+    /// Hold the next command dispatch after the worker recorded it: the
+    /// command and its receipt are durable at the worker while only the
+    /// acknowledgement is in flight.
+    hold_commands: Arc<AtomicBool>,
+    /// Released by `notify_waiters` to let a held read or dispatch finish.
+    gate: Arc<Notify>,
 }
 
 impl FakeWorker {
@@ -172,6 +187,9 @@ impl FakeWorker {
         }
         Arc::new(Self {
             journal: Arc::new(Mutex::new(journal)),
+            hold_history: Arc::new(AtomicBool::new(false)),
+            hold_commands: Arc::new(AtomicBool::new(false)),
+            gate: Arc::new(Notify::new()),
         })
     }
 
@@ -184,6 +202,14 @@ impl FakeWorker {
         let mut journal = self.journal.lock().unwrap();
         journal.uncertain = uncertain;
         journal.fail_history = fail_history;
+    }
+
+    fn hold_history(&self) {
+        self.hold_history.store(true, Ordering::SeqCst);
+    }
+
+    fn hold_commands(&self) {
+        self.hold_commands.store(true, Ordering::SeqCst);
     }
 
     fn command_count(&self) -> usize {
@@ -214,16 +240,25 @@ impl ChatBackend for FakeWorker {
     ) -> Pin<Box<dyn std::future::Future<Output = std::io::Result<Value>> + Send + '_>> {
         let journal = self.journal.clone();
         let session_id = session_id.to_owned();
+        let hold = self.hold_history.clone();
+        let gate = self.gate.clone();
         Box::pin(async move {
-            let mut journal = journal.lock().unwrap();
-            journal.history_calls += 1;
-            if journal.fail_history {
-                return Err(std::io::Error::other("worker socket closed"));
+            let page = {
+                let mut journal = journal.lock().unwrap();
+                journal.history_calls += 1;
+                if journal.fail_history {
+                    return Err(std::io::Error::other("worker socket closed"));
+                }
+                if session_id != SESSION {
+                    return Err(std::io::Error::other("unknown session"));
+                }
+                journal.page(after, limit)
+            };
+            if hold.load(Ordering::SeqCst) {
+                // The page is the worker's to deliver; hold it in flight.
+                gate.notified().await;
             }
-            if session_id != SESSION {
-                return Err(std::io::Error::other("unknown session"));
-            }
-            Ok(journal.page(after, limit))
+            Ok(page)
         })
     }
 
@@ -233,45 +268,58 @@ impl ChatBackend for FakeWorker {
     ) -> Pin<Box<dyn std::future::Future<Output = std::io::Result<Value>> + Send + '_>> {
         let journal = self.journal.clone();
         let command = command.clone();
+        let hold = self.hold_commands.clone();
+        let gate = self.gate.clone();
         Box::pin(async move {
-            let mut journal = journal.lock().unwrap();
-            let command_id = command["commandId"].as_str().unwrap_or_default().to_owned();
-            // The worker deduplicates by command ID: a repeat of a settled
-            // command returns its durable receipt, never a second dispatch.
-            if let Some(receipt) = journal.receipts.get(&command_id) {
-                return Ok(receipt.clone());
+            // The worker records the command and its durable receipt first;
+            // only the acknowledgement is in flight afterwards, so a fenced
+            // reply never loses the ability to reconcile by command ID.
+            let outcome = {
+                let mut journal = journal.lock().unwrap();
+                let command_id = command["commandId"].as_str().unwrap_or_default().to_owned();
+                // The worker deduplicates by command ID: a repeat of a settled
+                // command returns its durable receipt, never a second dispatch.
+                if let Some(receipt) = journal.receipts.get(&command_id) {
+                    Ok(receipt.clone())
+                } else {
+                    journal.commands.push(command.clone());
+                    if journal.uncertain {
+                        // The deployed uncertainty path: the command was handed to the
+                        // worker, but the acknowledgement never arrived.
+                        journal.receipts.insert(
+                            command_id.clone(),
+                            json!({
+                                "commandId": command_id,
+                                "sessionId": SESSION,
+                                "state": "unknown",
+                                "result": null,
+                                "error": "Provider acknowledgement is unresolved",
+                            }),
+                        );
+                        Err(std::io::Error::other(
+                            "Provider did not acknowledge the command",
+                        ))
+                    } else {
+                        journal.append(
+                            "message.completed",
+                            json!({"role": "user", "text": "delivered"}),
+                        );
+                        let receipt = json!({
+                            "commandId": command_id,
+                            "sessionId": SESSION,
+                            "state": "completed",
+                            "result": null,
+                            "error": null,
+                        });
+                        journal.receipts.insert(command_id, receipt.clone());
+                        Ok(receipt)
+                    }
+                }
+            };
+            if hold.load(Ordering::SeqCst) {
+                gate.notified().await;
             }
-            journal.commands.push(command.clone());
-            if journal.uncertain {
-                // The deployed uncertainty path: the command was handed to the
-                // worker, but the acknowledgement never arrived.
-                journal.receipts.insert(
-                    command_id.clone(),
-                    json!({
-                        "commandId": command_id,
-                        "sessionId": SESSION,
-                        "state": "unknown",
-                        "result": null,
-                        "error": "Provider acknowledgement is unresolved",
-                    }),
-                );
-                return Err(std::io::Error::other(
-                    "Provider did not acknowledge the command",
-                ));
-            }
-            journal.append(
-                "message.completed",
-                json!({"role": "user", "text": "delivered"}),
-            );
-            let receipt = json!({
-                "commandId": command_id,
-                "sessionId": SESSION,
-                "state": "completed",
-                "result": null,
-                "error": null,
-            });
-            journal.receipts.insert(command_id, receipt.clone());
-            Ok(receipt)
+            outcome
         })
     }
 
@@ -337,7 +385,15 @@ impl Fixture {
     async fn start(events: usize) -> Self {
         let (access, cookie) = access_fixture();
         let worker = FakeWorker::new(events);
-        let chats = Chats::new(worker.clone(), Duration::from_millis(50));
+        Self::start_with(access, cookie, worker).await
+    }
+
+    async fn start_with(access: AccessState, cookie: String, worker: Arc<FakeWorker>) -> Self {
+        let chats = Chats::new(
+            worker.clone(),
+            Duration::from_millis(50),
+            HOST_ID.to_owned(),
+        );
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(serve(
@@ -363,7 +419,29 @@ impl Fixture {
         }
     }
 
+    /// Revoke one device the way the phone's logout does: the in-memory
+    /// revocation watch fires for its established sockets.
+    async fn logout(&self, cookie: &str) -> String {
+        let mut stream = TcpStream::connect(self.addr).await.unwrap();
+        stream
+            .write_all(
+                format!(
+                    "POST /api/v1/logout HTTP/1.1\r\nHost: {HOST}\r\nOrigin: {ORIGIN}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
     async fn ws(&self) -> Result<Socket, Error> {
+        self.ws_cookie(&self.cookie).await
+    }
+
+    async fn ws_cookie(&self, cookie: &str) -> Result<Socket, Error> {
         let mut request = format!("ws://{}/api/v1/socket", self.addr)
             .into_client_request()
             .unwrap();
@@ -373,7 +451,7 @@ impl Fixture {
             .insert("origin", ORIGIN.parse().unwrap());
         request
             .headers_mut()
-            .insert("cookie", self.cookie.clone().parse().unwrap());
+            .insert("cookie", cookie.parse().unwrap());
         connect_async(request).await.map(|(socket, _)| socket)
     }
 }
@@ -402,6 +480,21 @@ impl Client {
                 return value;
             }
         }
+    }
+
+    /// Send one request without waiting for its reply: the fence tests need
+    /// a request in flight while the device is revoked underneath it.
+    async fn send_only(&mut self, method: &str, args: Value) {
+        self.next += 1;
+        let id = format!("req-{}", self.next);
+        self.socket
+            .send(Message::Text(
+                json!({"id": id, "method": method, "args": args})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
     }
 
     /// Wait for one pushed event matching the predicate, skipping unrelated
@@ -882,4 +975,147 @@ async fn the_wire_contract_rejects_invalid_identities_and_commands() {
     // `chat:state`/`chat:events` are pushed events, not requests.
     let state = client.send("chat:state", json!([handle])).await;
     assert_eq!(state["error"], "Unsupported companion operation");
+}
+
+/// F6: a chat RPC in flight is fenced like a terminal RPC — when the device
+/// is revoked underneath it, the socket closes and the late page is never
+/// delivered.
+#[tokio::test]
+async fn a_revoked_device_gets_no_late_chat_reply() {
+    let fixture = Fixture::start(1).await;
+    let mut client = connect(&fixture).await;
+    let open = client.send("chat:open", json!([SESSION, HOST_ID])).await;
+    let handle = open["result"].as_str().unwrap().to_owned();
+    fixture.worker.hold_history();
+    client
+        .send_only("chat:history", json!([handle, 0, 200]))
+        .await;
+    // Wait until the worker actually holds the page in flight: the open's own
+    // existence read plus the held request, and nothing else — the handle
+    // stays unready, so no poll task competes for the journal.
+    for _ in 0..200 {
+        if fixture.worker.history_calls() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(fixture.worker.history_calls(), 2);
+    let response = fixture.logout(&fixture.cookie).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    // The fence closes the socket before the held page can be answered.
+    let history_id = format!("req-{}", client.next);
+    let mut saw_reply = false;
+    loop {
+        let frame = timeout(Duration::from_secs(2), client.socket.next())
+            .await
+            .expect("the revoked socket must close")
+            .unwrap()
+            .unwrap();
+        if let Message::Close(Some(close)) = &frame {
+            assert_eq!(u16::from(close.code), 4001);
+            break;
+        }
+        if let Ok(value) = from_slice::<Value>(&frame.into_data())
+            && value.get("id").and_then(Value::as_str) == Some(history_id.as_str())
+        {
+            saw_reply = true;
+        }
+    }
+    assert!(
+        !saw_reply,
+        "the revoked device must not receive the late history page"
+    );
+    // Releasing the hold afterwards changes nothing: the socket is closed.
+    fixture.worker.gate.notify_waiters();
+}
+
+/// F6: fencing the reply never loses already-dispatched work. The worker
+/// recorded the command and its receipt before the fence fired, and another
+/// device still reconciles the outcome by the original command ID.
+#[tokio::test]
+async fn a_dispatched_command_keeps_its_receipt_when_the_socket_is_fenced() {
+    let mut snapshot: Value = from_slice(include_bytes!(
+        "../../../tests/fixtures/companion-access-v1.json"
+    ))
+    .unwrap();
+    let cookie = snapshot["cookie"].as_str().unwrap().to_owned();
+    let other_secret = "Z".repeat(43);
+    let other_cookie = format!("__Host-agenthq={other_secret}");
+    let devices = snapshot["saved"]["devices"].as_array_mut().unwrap();
+    let mut other = devices[0].clone();
+    other["id"] = json!("another-fixture-phone");
+    other["secretHash"] = json!(format!("{:x}", Sha256::digest(&other_secret)));
+    devices.push(other);
+    let access = AccessState::parse(&to_vec(&snapshot["saved"]).unwrap()).unwrap();
+    let worker = FakeWorker::new(0);
+    worker.hold_commands();
+    let fixture = Fixture::start_with(access, cookie.clone(), worker.clone()).await;
+    let mut client = connect(&fixture).await;
+    let open = client.send("chat:open", json!([SESSION, HOST_ID])).await;
+    let handle = open["result"].as_str().unwrap().to_owned();
+    client.send("chat:ready", json!([handle])).await;
+    client.send("chat:take", json!([handle])).await;
+    let command_id = "77777777-8888-4999-8888-777777777777";
+    client
+        .send_only(
+            "chat:submit",
+            json!([handle, send_command(command_id, "delivered once")]),
+        )
+        .await;
+    // Wait until the worker recorded the command: the dispatch happened.
+    for _ in 0..200 {
+        if worker.command_count() >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(worker.command_count(), 1);
+    let response = fixture.logout(&fixture.cookie).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    // The submit reply is fenced: the socket closes without it.
+    let submit_id = format!("req-{}", client.next);
+    loop {
+        let frame = timeout(Duration::from_secs(2), client.socket.next())
+            .await
+            .expect("the revoked socket must close")
+            .unwrap()
+            .unwrap();
+        if let Message::Close(Some(close)) = &frame {
+            assert_eq!(u16::from(close.code), 4001);
+            break;
+        }
+        let Ok(value) = from_slice::<Value>(&frame.into_data()) else {
+            continue;
+        };
+        assert_ne!(
+            value.get("id").and_then(Value::as_str),
+            Some(submit_id.as_str()),
+            "the revoked device must not receive the fenced submit reply"
+        );
+    }
+    worker.gate.notify_waiters();
+    // A different device reconciles the dispatched command by its ID: the
+    // receipt is durable at the worker and the layer never repeats the
+    // command.
+    let mut witness = connect_fixture(&fixture, &other_cookie).await;
+    let open = witness.send("chat:open", json!([SESSION, HOST_ID])).await;
+    let handle = open["result"].as_str().unwrap().to_owned();
+    let receipt = witness
+        .send("chat:receipt", json!([handle, command_id]))
+        .await;
+    let receipt = receipt["result"].clone();
+    assert_eq!(
+        receipt["commandId"],
+        json!(command_id),
+        "receipt: {receipt}"
+    );
+    assert_eq!(receipt["state"], json!("completed"));
+    assert_eq!(worker.command_count(), 1);
+}
+
+async fn connect_fixture(fixture: &Fixture, cookie: &str) -> Client {
+    let mut socket = fixture.ws_cookie(cookie).await.unwrap();
+    let connected = next_value(&mut socket).await;
+    assert_eq!(connected["event"], "connected");
+    Client { socket, next: 0 }
 }

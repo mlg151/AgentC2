@@ -726,7 +726,28 @@ async fn connection_session(
                 .await
             }
             Ok(request) if CHAT_METHODS.contains(&request.method.as_str()) => {
-                handle_chat_request(&mut socket, &request, chats, &client_id).await
+                // The same fences the terminal RPCs run behind: a revoked,
+                // stopped, or expired device must not receive a late chat
+                // reply, and a chat dispatch that has not started yet must
+                // not start. A dispatch already handed to the worker is not
+                // cancelled here — its receipt stays resolvable by the
+                // original command ID, and this layer never repeats it.
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => {
+                        close_revoked(&mut socket).await;
+                        false
+                    }
+                    _ = stopped.changed() => {
+                        close_disabled(&mut socket).await;
+                        false
+                    }
+                    _ = &mut deadline => {
+                        close_expired(&mut socket).await;
+                        false
+                    }
+                    sent = handle_chat_request(&mut socket, &request, chats, &client_id) => sent,
+                }
             }
             Ok(request) => match terminal {
                 Some(source)

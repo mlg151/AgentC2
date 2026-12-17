@@ -557,7 +557,7 @@ fn check_phone_observer(
             let stop_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let counter = stop_seen.clone();
             tokio::spawn(async move {
-                while let Some(reply) = stops.recv().await {
+                while let Some((_client_id, reply)) = stops.recv().await {
                     counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let _ = reply.send(Ok(()));
                 }

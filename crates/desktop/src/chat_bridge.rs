@@ -37,6 +37,13 @@ impl ChatBridge {
         }
     }
 
+    /// The shared registry, for the desktop's own funnels: terminal stop and
+    /// interrupt on a chat-transport session run through the same ownership
+    /// check and queue as every other chat mutation.
+    pub fn chats(&self) -> &Arc<Chats> {
+        &self.chats
+    }
+
     /// Register the desktop client the first time a command needs it.
     async fn ensure_registered(&self) {
         if !*self.registered.lock().await {
