@@ -50,6 +50,30 @@ if ! timeout 900 npm exec --yes --package=node@22 -- xvfb-run -a dbus-run-sessio
   exit 1
 fi
 rm -f "$probe"
+# The DEB is only half the shipped story: prove the AppImage launches and
+# reaches the same idle screen, and retain its hash beside the DEB's.
+bundles=target/debug/bundle
+shopt -s nullglob
+appimages=("$bundles"/appimage/*.AppImage)
+shopt -u nullglob
+if ((${#appimages[@]} == 0)); then
+  echo "appimage: MISSING — build it with --bundles deb,appimage" >&2
+  fail=1
+else
+  for index in "${!appimages[@]}"; do
+    if timeout 300 npm exec --yes --package=node@22 -- xvfb-run -a dbus-run-session \
+      -- env -u AGENTC2_COMPANION_BUILD bash tests/rust-preview-smoke.sh "${appimages[index]}" \
+      >/tmp/rust-preview-appimage.log 2>&1; then
+      printf '%-62s PASS\n' "appimage $(basename "${appimages[index]}")"
+    else
+      echo "appimage: FAIL (see /tmp/rust-preview-appimage.log)" >&2
+      tail -20 /tmp/rust-preview-appimage.log >&2
+      fail=1
+    fi
+  done
+  mkdir -p test-results/rust-preview
+  sha256sum "${appimages[@]}" >>"test-results/rust-preview/package-sha256.txt"
+fi
 for mode in "${modes[@]}"; do
   passed=0
   for _ in $(seq "$runs"); do

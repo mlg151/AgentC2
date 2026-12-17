@@ -203,15 +203,16 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: '0'
         run: |
           # This job proves the desktop IPC handlers and the WASM shell compile
-          # and pass, and builds the deb so the packaged checks have something to
-          # run against. The release job publishes Electron packages only.
+          # and pass, and builds the deb and AppImage so the packaged checks have
+          # something to run against. The release job publishes Electron only.
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libwebkit2gtk-4.1-dev xvfb xdotool imagemagick tesseract-ocr dbus-x11
+          sudo apt-get install -y --no-install-recommends pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libfuse2 xvfb x11-utils xdotool xclip imagemagick tesseract-ocr dbus-x11
           export PATH="$CARGO_HOME/bin:$PATH"
           npm run build:rust-preview
-          # The deb the packaged checks extract. Debug profile keeps the build
-          # short; the preview is never shipped from here.
-          (cd crates/desktop && npx tauri build --debug --features preview --bundles deb -- --locked)
+          # The packages the checks extract. Debug profile keeps the build
+          # short; the preview is never shipped from here. The AppImage bundler
+          # extracts itself, so hosted runners need not expose FUSE.
+          (cd crates/desktop && APPIMAGE_EXTRACT_AND_RUN=1 npx tauri build --debug --features preview --bundles deb,appimage -- --locked)
           # Run the same script a developer runs, so the two cannot drift. It
           # covers formatting, the workspace and UI tests, both clippy passes,
           # the suite inventory, the worker upgrade suite, the diff check, and
