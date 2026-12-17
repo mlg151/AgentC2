@@ -686,7 +686,7 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
     assert!(RevocationLog::open(directory.path()).is_err());
     second.task.abort();
     assert!((&mut second.task).await.unwrap_err().is_cancelled());
-    {
+    let log = {
         let (access, _) = access_fixture();
         let log = reopened(directory.path()).await;
         let list = log.devices(&access, 0).unwrap();
@@ -703,9 +703,12 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
         assert_eq!(list[0]["revoked"], false);
         assert_eq!(list[1]["revoked"], true);
         assert_eq!(list[2]["revoked"], false);
-    }
+        log
+    };
 
-    let mut third = launch(None, RevocationLog::open(directory.path()).unwrap()).await;
+    // Keep the exclusive lock from the offline revoke until this listener
+    // takes ownership instead of dropping and immediately reopening it.
+    let mut third = launch(None, log).await;
     assert!(third.http(&auth).await.starts_with("HTTP/1.1 401"));
     let second_auth = format!("Cookie: {second_cookie}\r\nOrigin: {ORIGIN}\r\n");
     assert!(third.http(&second_auth).await.starts_with("HTTP/1.1 200"));
