@@ -70,13 +70,14 @@ window.agentc2Chat = {
 };
 
 function setLocalPresets(select, provider, workspace) {
-  const localIds = new Set(workspace?.settings?.hosts.filter(host => host.enabled && host.kind === 'local').map(host => host.id));
-  const presets = workspace?.settings?.presets.filter(preset => preset.provider === provider && (!preset.hostId || localIds.has(preset.hostId))) || [];
+  const localIds = new Set(workspace?.settings?.hosts?.filter(host => host.enabled && host.kind === 'local').map(host => host.id));
+  const presets = workspace?.settings?.presets?.filter(preset => preset.provider === provider && (!preset.hostId || localIds.has(preset.hostId))) || [];
   select.replaceChildren(new Option('Default provider command', ''), ...presets.map(preset => new Option(preset.name, preset.id)));
 }
 
 function mountSitRep(workspace) {
   const panel = document.createElement('details');
+  panel.id = 'sitrep-handoff';
   panel.innerHTML = `<summary>SitRep handoff</summary><form>
     <p>Share a reviewed patch from the attached owned worktree with a new local recipient.</p>
     <label>Objective <input name="objective" maxlength="2000" required></label>
@@ -149,6 +150,7 @@ function mountSitRep(workspace) {
 function mountLoopBreaker(workspace) {
   if (!workspace?.writable) return;
   const panel = document.createElement('details');
+  panel.id = 'loop-breaker';
   panel.innerHTML = `<summary>Loop Breaker</summary><p>Review verified failures in the attached, enabled Claude terminal.</p>
     <button type="button" data-action="review">Review current fault</button>
     <button type="button" data-action="interrupt" disabled>Interrupt this faulted session</button>
@@ -165,6 +167,134 @@ function mountLoopBreaker(workspace) {
     } catch (error) { fault = null; status.textContent = String(error); }
     buttons.forEach(button => { button.disabled = button.dataset.action === 'interrupt' ? fault?.status !== 'review' : button.dataset.action === 'reset' && !fault; });
   };
+  document.querySelector('main')?.append(panel);
+}
+
+function mountExercises(workspace) {
+  if (!workspace?.writable) return;
+  const panel = document.createElement('details');
+  panel.id = 'joint-exercises';
+  panel.innerHTML = `<summary>Joint Exercises</summary><form>
+    <p>Dispatch two or three contestants in separate local worktrees at one Git commit.</p>
+    <label>Exercise title <input name="title" required maxlength="100"></label>
+    <label>Primary checkout <input name="repository" required maxlength="4096"></label>
+    <label>Base ref <input name="baseRef" value="HEAD" required maxlength="200"></label>
+    <label>Shared task <textarea name="prompt" rows="3" required maxlength="12000"></textarea></label>
+    <label>Optional verification command <input name="testCommand" maxlength="500"></label>
+    <div data-setup></div><button type="submit">Create exercise</button>
+  </form><label>Saved exercise <select data-exercises></select></label>
+  <button type="button" data-refresh>Refresh saved exercises</button>
+  <button type="button" data-cancel>Cancel remaining dispatch</button>
+  <button type="button" data-discard disabled>Cancel promotion review</button>
+  <pre role="status" style="white-space:pre-wrap"></pre><div data-comparison></div>`;
+  const form = panel.querySelector('form');
+  for (let index = 1; index <= 3; index++) {
+    const fields = document.createElement('fieldset');
+    fields.innerHTML = `<legend>Contestant ${index}${index === 3 ? ' (optional)' : ''}</legend>
+      <label>Provider <select name="provider${index}">${index === 3 ? '<option value="">None</option>' : ''}<option>codex</option><option>claude</option><option>antigravity</option><option>opencode</option></select></label>
+      <label>Launch preset <select name="preset${index}"></select></label>
+      <label>Rules of Engagement <select name="roe${index}"><option value="">Use launch default</option><option value="gated">Gated</option><option value="provider-default">Provider default</option><option value="full">Full</option></select></label>`;
+    form.querySelector('[data-setup]').append(fields);
+    const provider = form.elements[`provider${index}`];
+    const presets = () => setLocalPresets(form.elements[`preset${index}`], provider.value, workspace);
+    if (index === 2) provider.value = 'claude';
+    provider.onchange = presets;
+    presets();
+  }
+  const select = panel.querySelector('[data-exercises]');
+  const cancel = panel.querySelector('[data-cancel]');
+  const discard = panel.querySelector('[data-discard]');
+  const status = panel.querySelector('pre');
+  const comparison = panel.querySelector('[data-comparison]');
+  comparison.style.cssText = 'display:grid;gap:1rem;grid-template-columns:repeat(auto-fit,minmax(min(26ch,100%),1fr));';
+  let records = [];
+  let busy = false;
+  let approval;
+  let snapshots = new Map();
+  const request = (action, input = null) => invoke('exercise_tool', { action, input });
+  const selected = () => records.find(row => row.id === select.value);
+  function render() {
+    const exercise = selected();
+    cancel.disabled = busy || !exercise || exercise.state === 'cancelled' || Boolean(exercise.promotion);
+    discard.disabled = busy || !approval;
+    for (const node of [select, panel.querySelector('[data-refresh]'), ...form.elements]) node.disabled = busy;
+    comparison.replaceChildren();
+    if (!exercise) return;
+    for (const item of exercise.contestants) {
+      const card = document.createElement('section');
+      const title = document.createElement('h3');
+      const evidence = snapshots.get(item.id);
+      const saved = item.evidence?.revision === evidence?.revision || !evidence ? item.evidence : null;
+      const test = saved?.test;
+      title.textContent = `${item.provider} · ${item.state}${item.name ? ` · ${item.name}` : ''}`;
+      const details = document.createElement('pre');
+      details.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere';
+      details.textContent = [item.error, item.markedComplete ? 'Marked complete' : '', item.state === 'launching' ? 'Launch outcome unresolved: inspect; no launch will be resent.' : '', 'Cost and run time unavailable.', saved ? test ? `Verification: ${test.command}\n${test.timedOut ? 'Timed out' : `Exit ${test.exitCode}`} · ${test.durationMs} ms\n${test.output}` : 'No verification command was selected.' : '', ...(evidence?.warnings || []), ...(evidence?.untracked || []), evidence ? `${evidence.branch} · ${evidence.patchBytes} bytes${evidence.patchTruncated ? ' (preview truncated)' : ''}\n${evidence.patch}` : 'Inspect to view the tracked patch.'].filter(Boolean).join('\n\n');
+      card.append(title, details);
+      const button = (label, action, extra) => {
+        const node = document.createElement('button');
+        node.type = 'button';
+        node.textContent = label;
+        node.disabled = busy;
+        node.onclick = () => run(action, { id: exercise.id, contestantId: item.id, ...extra });
+        card.append(node);
+      };
+      if (item.state === 'queued' && !exercise.promotion && exercise.state !== 'cancelled') button('Launch contestant', 'launch');
+      if (['launching', 'launched'].includes(item.state)) button('Inspect changes', 'inspect');
+      if (item.state === 'launched') {
+        if (!item.markedComplete && !exercise.promotion) button('Mark complete', 'complete');
+        if (!exercise.promotion) button('Run verification', 'verify');
+        if (saved && exercise.state !== 'cancelled' && (!exercise.promotion || exercise.promotion.contestantId === item.id)) button(exercise.promotion ? 'Inspect promotion outcome' : 'Preview promotion', 'preview');
+        if (approval?.contestantId === item.id) button('Promote reviewed result', 'promote', { reviewToken: approval.token });
+        if (exercise.promotion?.applied && exercise.promotion.contestantId !== item.id && evidence?.active === false) button('Archive inactive loser', 'archive', { headCommit: evidence.headCommit });
+      }
+      comparison.append(card);
+    }
+  }
+  async function run(action, input) {
+    if (busy) return;
+    busy = true;
+    const previous = approval;
+    approval = undefined;
+    render();
+    status.textContent = 'Working…';
+    try {
+      if (previous && action !== 'promote') await request('cancelReview');
+      const result = action === 'cancelReview' ? null : await request(action, input);
+      if (action === 'inspect' || action === 'verify') snapshots.set(input.contestantId, result);
+      if (action === 'archive') snapshots.delete(input.contestantId);
+      records = action === 'list' ? result : await request('list');
+      const current = action === 'create' ? result.id : input?.id || select.value;
+      select.replaceChildren(...records.map(record => new Option(`${record.title} · ${record.state}`, record.id)));
+      if (records.some(record => record.id === current)) select.value = current;
+      if (action === 'preview' || action === 'promote') {
+        if (result.reviewToken) approval = { token: result.reviewToken, contestantId: input.contestantId };
+        status.textContent = `${result.applied ? 'Exact result staged in the target; commit it manually.' : approval ? 'Ready for your explicit promotion approval.' : 'Promotion not available.'}\n${result.target} · ${result.branch} · ${result.headCommit}\n${result.paths} changed path(s) · ${result.patchBytes} bytes`;
+      } else if (action === 'cancel') status.textContent = 'Remaining dispatch cancelled. Existing contestants were not stopped.';
+      else if (action === 'cancelReview') status.textContent = 'Promotion review cancelled. No changes were staged.';
+      else if (action === 'archive') status.textContent = 'Inactive, clean, merged loser archived.';
+      else if (selected()) status.textContent = `${selected().repository} · base ${selected().baseCommit}`;
+      else status.textContent = 'No saved exercises on the local host.';
+    } catch (error) {
+      status.textContent = String(error);
+      if (['launch', 'promote', 'archive', 'verify'].includes(action)) {
+        status.textContent += '\nInspect the saved exercise and its worktrees. No action was resent.';
+        try { records = await request('list'); } catch { /* Original outcome stays visible. */ }
+      }
+    } finally { busy = false; render(); }
+  }
+  form.onsubmit = event => {
+    event.preventDefault();
+    const draft = Object.fromEntries(new FormData(form));
+    const contestants = [1, 2, 3].filter(index => draft[`provider${index}`]).map(index => ({ provider: draft[`provider${index}`], presetId: draft[`preset${index}`], roeProfile: draft[`roe${index}`] }));
+    void run('create', { ...draft, contestants });
+  };
+  select.onchange = () => { snapshots = new Map(); void run('list'); };
+  panel.querySelector('[data-refresh]').onclick = () => run('list');
+  cancel.onclick = () => run('cancel', { id: selected().id });
+  discard.onclick = () => run('cancelReview');
+  panel.addEventListener('toggle', () => { if (panel.open) void run('list'); });
+  render();
   document.querySelector('main')?.append(panel);
 }
 
@@ -327,6 +457,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     mountSitRep(workspace);
     mountLoopBreaker(workspace);
     mountOpOrders(workspace);
+    mountExercises(workspace);
     startup.remove();
     // The same shared-snapshot poll keeps the room synced with edits from
     // another device while the room itself is not mid-save.
@@ -386,6 +517,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
   mountSitRep(workspace);
   mountLoopBreaker(workspace);
   mountOpOrders(workspace);
+  mountExercises(workspace);
   startup.remove();
   void establishChatWorker();
   // The preview has no push channel without the tauri event plugin: poll the
@@ -408,6 +540,16 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
 }).catch(() => {
   startup.textContent = 'Could not start the Rust preview.';
 });
+
+// Chords open the review panels, never dispatch a mutation on their own.
+window._agentc2_open_session_tool = id => {
+  const panel = document.getElementById(({ handoff: 'sitrep-handoff', exercise: 'joint-exercises', faultStop: 'loop-breaker' })[id]);
+  if (!panel) return false;
+  panel.open = true;
+  panel.querySelector('summary').focus();
+  panel.scrollIntoView({ block: 'nearest' });
+  return true;
+};
 
 // The Situation Room's global key handler: forward every keydown to the
 // WASM hook and preventDefault exactly when it consumed the event, so the

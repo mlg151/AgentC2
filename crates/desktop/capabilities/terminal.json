@@ -19,6 +19,7 @@
     "allow-terminal-dev-url",
     "allow-sitrep-tool",
     "allow-loop-tool",
+    "allow-exercise-tool",
     "allow-terminal-inventory",
     "allow-terminal-attach",
     "allow-terminal-detach",

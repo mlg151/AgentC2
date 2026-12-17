@@ -7,6 +7,7 @@ mod cleanup;
 #[cfg(target_os = "linux")]
 mod companion_health;
 mod dev_tunnel;
+mod exercises;
 mod loop_breaker;
 mod oporders;
 mod session_ops;
@@ -122,6 +123,7 @@ fn with_terminal<R: tauri::Runtime>(
     builder
         .manage(Arc::new(oporders::OpOrders::default()))
         .manage(Arc::new(sitrep::SitRep::default()))
+        .manage(exercises::ExerciseReview::default())
         .manage(tokio::sync::Mutex::new(()))
         .manage(preview)
         .manage(workspace)
@@ -157,6 +159,7 @@ fn with_terminal<R: tauri::Runtime>(
             dev_tunnel::terminal_dev_url,
             sitrep::sitrep_tool,
             loop_breaker::loop_tool,
+            exercises::exercise_tool,
             chat_snapshot,
             chat_history,
             chat_rename_plan,

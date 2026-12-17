@@ -24,6 +24,7 @@ fn main() {
             "terminal_dev_url",
             "sitrep_tool",
             "loop_tool",
+            "exercise_tool",
             "terminal_inventory",
             "terminal_attach",
             "terminal_detach",

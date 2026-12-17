@@ -89,6 +89,8 @@ def exercise_target(payload, apply=False):
     if head != record["baseCommit"]:
         raise ValueError("Target HEAD differs from the reviewed base commit")
     branch = worktree_git("-C", str(target), "symbolic-ref", "--short", "HEAD")
+    if "expectedBranch" in payload and payload["expectedBranch"] != branch:
+        raise ValueError("Target branch differs from the reviewed branch")
     if not snap["patch"]:
         raise ValueError("Winner has no tracked changes to promote")
     if worktree_git("-C", str(target), "status", "--porcelain=v1", "--untracked-files=all"):
