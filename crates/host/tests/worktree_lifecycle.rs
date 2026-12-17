@@ -286,6 +286,131 @@ fn ssh_helper_checks_build_route_owner_and_revision_before_mutation() {
 }
 
 #[test]
+#[ignore = "requires the isolated Linux SSH CI fixture and preinstalled matching helper"]
+fn live_ssh_worktree_fixture() {
+    use agentc2_host::worktree_remote::{Action, request};
+    use std::{io::Write, process::Stdio};
+
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    assert_eq!(
+        std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+        Ok("github-hosted")
+    );
+    assert_eq!(std::env::var("AGENTC2_WORKTREE_SSH_CI").as_deref(), Ok("1"));
+    const TARGET: &str = "agentc2-ci";
+    const OPTS: &[&str] = &[
+        "-T",
+        "-a",
+        "-x",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "ControlPath=none",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-p",
+        "22",
+    ];
+    let known_hosts =
+        PathBuf::from(std::env::var_os("RUNNER_TEMP").unwrap()).join("agentc2-ci-known-hosts");
+    assert!(
+        known_hosts.is_file(),
+        "disposable known-hosts file is missing"
+    );
+    let config = Command::new("ssh")
+        .args(OPTS)
+        .args(["-G", "--", TARGET])
+        .output()
+        .unwrap();
+    assert!(
+        config.status.success(),
+        "could not resolve the disposable SSH alias"
+    );
+    let config = String::from_utf8(config.stdout).unwrap();
+    for (key, expected) in [
+        ("hostname", "127.0.0.1"),
+        ("user", "agentc2-qa"),
+        ("port", "22"),
+        ("hostkeyalias", TARGET),
+        ("userknownhostsfile", known_hosts.to_str().unwrap()),
+    ] {
+        assert!(
+            config
+                .lines()
+                .any(|line| line.split_once(' ') == Some((key, expected))),
+            "disposable SSH alias did not match {key}"
+        );
+    }
+    assert!(
+        !config
+            .lines()
+            .any(|line| line.starts_with("proxycommand ") || line.starts_with("proxyjump ")),
+        "disposable SSH fixture must not use a proxy"
+    );
+    request(TARGET, 22, Action::List, &Value::Null)
+        .expect("match the fixture helper before preparing a repository");
+
+    let setup = r#"
+import json, os, pathlib, pwd, subprocess, tempfile, uuid
+assert pwd.getpwuid(os.getuid()).pw_name == 'agentc2-qa' and os.environ['HOME'] == '/home/agentc2-qa'
+repo = pathlib.Path(tempfile.mkdtemp(prefix='agentc2-worktree-ci-', dir=os.environ['HOME']))
+def git(*args):
+    subprocess.run(['git', '-C', str(repo), *args], check=True)
+git('init', '-q')
+(repo / 'README').write_text('Disposable SSH worktree CI fixture\n')
+git('add', 'README')
+git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Base')
+payload = {'operationId': uuid.uuid4().hex, 'repository': str(repo), 'slug': 'ssh-ci', 'provider': 'codex'}
+subprocess.run(['agentc2-host', 'worktree', 'prepare'], input=json.dumps(payload), text=True, check=True)
+"#;
+    let mut child = Command::new("ssh")
+        .args(OPTS)
+        .args(["--", TARGET, "python3", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(setup.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "disposable repository preparation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let prepared: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let id = &prepared["worktree"]["operationId"];
+    let records = request(TARGET, 22, Action::List, &Value::Null).unwrap();
+    let record = records
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| &row["operationId"] == id)
+        .unwrap();
+    assert_eq!(record["status"]["owned"], true);
+    let stale = json!({"operationId": id, "expectedHeadCommit": "0".repeat(40)});
+    assert!(
+        request(TARGET, 22, Action::Archive, &stale)
+            .unwrap_err()
+            .contains("HEAD changed")
+    );
+    let reviewed = json!({"operationId": id, "expectedHeadCommit": record["status"]["headCommit"]});
+    assert_eq!(
+        request(TARGET, 22, Action::Archive, &reviewed).unwrap()["state"],
+        "archived"
+    );
+}
+
+#[test]
 fn prepare_creates_record_and_owned_worktree() {
     let fixture = Fixture::new();
     let result = fixture.service.prepare(&fixture.payload(1)).unwrap();
