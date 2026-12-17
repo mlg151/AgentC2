@@ -101,10 +101,33 @@ fn run_helper(
         Duration::from_secs(40)
     };
     let invocation = if route.local {
-        agentc2_host::chat_remote::local_invocation(
+        let invocation = agentc2_host::chat_remote::local_invocation(
             payload,
             agentc2_host::chat_remote::cleanup_helper(),
-        )
+        );
+        // The deployed local host runs every local command through the
+        // default WSL distribution (local.cjs `localCommand`), so cleanup
+        // on Windows resolves the same WSL home the deployed helper uses.
+        #[cfg(windows)]
+        let invocation = {
+            let system_root =
+                std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+            let mut args = vec![
+                "--exec".to_string(),
+                "python3".to_string(),
+            ];
+            args.extend(invocation.args);
+            agentc2_host::chat_remote::Invocation {
+                binary: std::path::Path::new(&system_root)
+                    .join("System32")
+                    .join("wsl.exe")
+                    .to_string_lossy()
+                    .into_owned(),
+                args,
+                stdin: invocation.stdin,
+            }
+        };
+        invocation
     } else {
         agentc2_host::chat_remote::ssh_invocation(
             &route.target,
@@ -177,6 +200,7 @@ pub(crate) fn build(
             let document = store.document()?;
             let route = route_for(&document, host_id)?;
             Ok(HostRoute {
+                local: route.local,
                 target: route.target,
                 port: route.port,
             })
@@ -235,13 +259,16 @@ pub(crate) fn build(
         }) as Arc<dyn Fn() -> agentc2_core::cleanup::InventoryFuture + Send + Sync>
     };
     let run_remote = {
-        let store = Arc::clone(&store);
-        Arc::new(move |payload: Value, host_id: &str| -> RunRemoteFuture {
-            let store = Arc::clone(&store);
-            let host_id = host_id.to_owned();
+        Arc::new(move |payload: Value, host_route: &HostRoute| -> RunRemoteFuture {
+            // The route the service validated for this preview/execute: a
+            // settings change between preview and deletion can never
+            // redirect the mutation to a different host.
+            let route = Route {
+                local: host_route.local,
+                target: host_route.target.clone(),
+                port: host_route.port,
+            };
             Box::pin(async move {
-                let document = store.document()?;
-                let route = route_for(&document, &host_id)?;
                 let action = payload
                     .get("action")
                     .and_then(Value::as_str)
@@ -258,7 +285,7 @@ pub(crate) fn build(
                 .await
                 .map_err(|_| io::Error::other("Remote helper failed"))?
             })
-        }) as Arc<dyn Fn(Value, &str) -> RunRemoteFuture + Send + Sync>
+        }) as Arc<dyn Fn(Value, &HostRoute) -> RunRemoteFuture + Send + Sync>
     };
     let sink = Arc::new(move |event: &str, value: Value| {
         let _ = events.send((event.to_owned(), value));
@@ -282,7 +309,7 @@ pub(crate) async fn cleanup_preview(
                 .into(),
         );
     };
-    service.preview(&input).await
+    service.preview(&input, None).await
 }
 
 #[tauri::command]
@@ -297,7 +324,7 @@ pub(crate) async fn cleanup_execute(
                 .into(),
         );
     };
-    let results = service.execute(&token, &keys, false).await?;
+    let results = service.execute(&token, &keys, false, None).await?;
     Ok(Value::Array(results))
 }
 

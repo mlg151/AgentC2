@@ -450,9 +450,19 @@ enum MetadataEdit {
 async fn workspace_export_metadata(
     workspace: tauri::State<'_, Option<WorkspaceHandle>>,
     pin_export: tauri::State<'_, WorkspaceExport>,
+    cleanup: tauri::State<'_, Option<Arc<agentc2_core::cleanup::CleanupService>>>,
     key: String,
     edit: MetadataEdit,
 ) -> Result<(), String> {
+    // A session being deleted must not gain a new edit: the deletion's
+    // tombstone pass and this write would race on the same metadata entry.
+    if cleanup
+        .inner()
+        .as_ref()
+        .is_some_and(|service| service.is_deleting(&key))
+    {
+        return Err("Wait for history cleanup before editing this session".into());
+    }
     if let Some(WorkspaceHandle::Store(store)) = workspace.inner() {
         let store = Arc::clone(store);
         // The writable surface: the edit lands in the deployed workspace file
@@ -505,20 +515,21 @@ async fn workspace_save_settings(
     let Some(WorkspaceHandle::Store(store)) = workspace.inner() else {
         return Err("Workspace settings are read-only in this preview".into());
     };
-    // The deployed saveSettings refuses while a history cleanup is in flight,
-    // so a settings change can never race the deletion that reviews it.
-    if cleanup
-        .inner()
-        .as_ref()
-        .is_some_and(|service| service.is_busy())
-    {
-        return Err("Wait for history cleanup before changing settings".into());
-    }
+    // The deployed saveSettings refuses while a history cleanup is in
+    // flight. The gate is held across the write, so a cleanup can never
+    // start between the check and the commit.
+    let service = cleanup.inner().as_ref().cloned();
     let store = Arc::clone(store);
     async_runtime::spawn_blocking(move || {
-        store
-            .save_settings(&settings)
-            .map_err(|error| format!("Could not save settings: {error}"))
+        let save = || {
+            store
+                .save_settings(&settings)
+                .map_err(|error| format!("Could not save settings: {error}"))
+        };
+        match service {
+            Some(service) => service.with_settings_gate(save),
+            None => save(),
+        }
     })
     .await
     .map_err(|_| "Could not save settings")?

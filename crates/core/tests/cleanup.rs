@@ -76,6 +76,7 @@ impl Fixture {
                         return Err(std::io::Error::other("Unknown host"));
                     }
                     Ok(HostRoute {
+                        local: false,
                         target: "fixture-host".into(),
                         port: 22,
                     })
@@ -119,7 +120,7 @@ impl Fixture {
                 })
             }) as agentc2_core::cleanup::InventoryFuture
         });
-        let runner = Arc::new(move |payload: Value, _host_id: &str| {
+        let runner = Arc::new(move |payload: Value, _route: &HostRoute| {
             let calls = Arc::clone(&calls);
             let deletes = Arc::clone(&deletes);
             let outcome = Arc::clone(&outcome);
@@ -256,7 +257,7 @@ impl Fixture {
 }
 
 type InventoryFn = Arc<dyn Fn() -> agentc2_core::cleanup::InventoryFuture + Send + Sync>;
-type RunnerFn = Arc<dyn Fn(Value, &str) -> agentc2_core::cleanup::RunRemoteFuture + Send + Sync>;
+type RunnerFn = Arc<dyn Fn(Value, &agentc2_core::cleanup::HostRoute) -> agentc2_core::cleanup::RunRemoteFuture + Send + Sync>;
 type SinkFn = Arc<dyn Fn(&str, Value) + Send + Sync>;
 type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 
@@ -276,31 +277,31 @@ async fn validation_rejects_the_deployed_invalid_shapes() {
     let fixture = Fixture::new();
     let cleanup = fixture.service();
     let error = cleanup
-        .preview(&json!({"hostId": HOST, "provider": "terminal", "days": 30}))
+        .preview(&json!({"hostId": HOST, "provider": "terminal", "days": 30}), None)
         .await
         .unwrap_err();
     assert!(error.contains("provider"), "{error}");
     let error = cleanup
-        .preview(&json!({"hostId": "unknown", "provider": "claude", "days": 30}))
+        .preview(&json!({"hostId": "unknown", "provider": "claude", "days": 30}), None)
         .await
         .unwrap_err();
     assert!(error.contains("Unknown host"), "{error}");
     for days in [json!(0), json!(1.5), json!("30"), json!(36501)] {
         let error = cleanup
-            .preview(&json!({"hostId": HOST, "provider": "claude", "days": days}))
+            .preview(&json!({"hostId": HOST, "provider": "claude", "days": days}), None)
             .await
             .unwrap_err();
         assert!(error.contains("age between 1 and 36500"), "{error}");
     }
     for ids in [json!([]), json!(["short"]), json!(["a".repeat(101)])] {
         let error = cleanup
-            .preview(&json!({"hostId": HOST, "provider": "claude", "days": 30, "ids": ids}))
+            .preview(&json!({"hostId": HOST, "provider": "claude", "days": 30, "ids": ids}), None)
             .await
             .unwrap_err();
         assert!(error.contains("up to 50 saved conversations"), "{error}");
     }
     let error = cleanup
-        .preview(&json!({"hostId": HOST, "provider": "claude", "days": 30, "allowPinned": "yes"}))
+        .preview(&json!({"hostId": HOST, "provider": "claude", "days": 30, "allowPinned": "yes"}), None)
         .await
         .unwrap_err();
     assert!(error.contains("pinned history override"), "{error}");
@@ -355,7 +356,7 @@ async fn pinned_and_provider_pinned_histories_are_protected() {
     let fixture = Fixture::new();
     let cleanup = fixture.service();
     fixture.pin(KEY, true);
-    let preview = cleanup.preview(&request()).await.unwrap();
+    let preview = cleanup.preview(&request(), None).await.unwrap();
     assert_eq!(preview["items"][0]["eligible"], json!(false));
     let reason = preview["items"][0]["reason"].as_str().unwrap();
     assert!(reason.contains("Pinned"), "{reason}");
@@ -363,7 +364,7 @@ async fn pinned_and_provider_pinned_histories_are_protected() {
     // The provider's own pin record protects too, even without a local pin.
     fixture.pin(KEY, false);
     *fixture.provider_pinned.lock().unwrap() = true;
-    let preview = cleanup.preview(&request()).await.unwrap();
+    let preview = cleanup.preview(&request(), None).await.unwrap();
     assert_eq!(preview["items"][0]["eligible"], json!(false));
     *fixture.provider_pinned.lock().unwrap() = false;
 
@@ -372,16 +373,16 @@ async fn pinned_and_provider_pinned_histories_are_protected() {
         .preview(&json!({
             "hostId": HOST, "provider": "claude", "days": 30,
             "ids": [ID], "allowPinned": true
-        }))
+        }), None)
         .await
         .unwrap();
     assert_eq!(preview["items"][0]["eligible"], json!(true));
     // …but a normal preview followed by a pin excludes it from execution.
-    let preview = cleanup.preview(&request()).await.unwrap();
+    let preview = cleanup.preview(&request(), None).await.unwrap();
     let token = preview["token"].as_str().unwrap().to_string();
     fixture.pin(KEY, true);
     let results = cleanup
-        .execute(&token, &[KEY.to_string()], false)
+        .execute(&token, &[KEY.to_string()], false, None)
         .await
         .unwrap();
     assert_eq!(results[0]["status"], json!("excluded"));
@@ -392,7 +393,7 @@ async fn pinned_and_provider_pinned_histories_are_protected() {
     );
     // The token is consumed even by an excluded batch.
     let error = cleanup
-        .execute(&token, &[KEY.to_string()], false)
+        .execute(&token, &[KEY.to_string()], false, None)
         .await
         .unwrap_err();
     assert!(error.contains("expired"), "{error}");
@@ -405,7 +406,7 @@ async fn activity_cutoffs_and_unknown_activity_stay_ineligible() {
     // The injected clock reads 2027-01-15; a history from a week earlier is
     // newer than the 30-day cutoff.
     *fixture.activity.lock().unwrap() = Some("2027-01-10T00:00:00Z".into());
-    let preview = cleanup.preview(&request()).await.unwrap();
+    let preview = cleanup.preview(&request(), None).await.unwrap();
     assert_eq!(preview["items"][0]["eligible"], json!(false));
     let reason = preview["items"][0]["reason"].as_str().unwrap();
     assert!(
@@ -415,7 +416,7 @@ async fn activity_cutoffs_and_unknown_activity_stay_ineligible() {
 
     // Unknown activity is unknown, not eligible.
     *fixture.activity.lock().unwrap() = None;
-    let preview = cleanup.preview(&request()).await.unwrap();
+    let preview = cleanup.preview(&request(), None).await.unwrap();
     assert_eq!(preview["items"][0]["eligible"], json!(false));
     let reason = preview["items"][0]["reason"].as_str().unwrap();
     assert!(reason.contains("Last activity is unknown"), "{reason}");
@@ -423,7 +424,7 @@ async fn activity_cutoffs_and_unknown_activity_stay_ineligible() {
     // A session row newer than the cutoff is never even a candidate.
     *fixture.activity.lock().unwrap() = Some(OLD_ACTIVITY.into());
     *fixture.session_activity.lock().unwrap() = Some("2027-01-14T00:00:00Z".into());
-    let preview = cleanup.preview(&request()).await.unwrap();
+    let preview = cleanup.preview(&request(), None).await.unwrap();
     assert_eq!(
         preview["items"].as_array().unwrap().len(),
         0,
@@ -437,17 +438,17 @@ async fn launch_coordination_blocks_both_directions() {
     let fixture = Fixture::new();
     let cleanup = fixture.service();
     let guard = cleanup.begin_launch(HOST).unwrap();
-    let error = cleanup.preview(&request()).await.unwrap_err();
+    let error = cleanup.preview(&request(), None).await.unwrap_err();
     assert!(error.contains("launches"), "{error}");
     drop(guard);
-    let preview = cleanup.preview(&request()).await.unwrap();
+    let preview = cleanup.preview(&request(), None).await.unwrap();
     let token = preview["token"].as_str().unwrap().to_string();
     // While a deletion is busy, a launch refuses…
     let release = fixture.pause_delete();
     let executing = {
         let cleanup = Arc::clone(&cleanup);
         let token = token.clone();
-        tokio::spawn(async move { cleanup.execute(&token, &[KEY.to_string()], false).await })
+        tokio::spawn(async move { cleanup.execute(&token, &[KEY.to_string()], false, None).await })
     };
     fixture
         .wait_for(|| *fixture.deletes.lock().unwrap() > 0)
@@ -464,31 +465,31 @@ async fn launch_coordination_blocks_both_directions() {
     // A released launch guard lets a preview through again.
     let guard = cleanup.begin_launch(HOST).unwrap();
     drop(guard);
-    cleanup.preview(&request()).await.unwrap();
+    cleanup.preview(&request(), None).await.unwrap();
 }
 
 #[tokio::test]
 async fn previews_expire_and_are_consumed_once() {
     let fixture = Fixture::new();
     let cleanup = fixture.service();
-    let preview = cleanup.preview(&request()).await.unwrap();
+    let preview = cleanup.preview(&request(), None).await.unwrap();
     let token = preview["token"].as_str().unwrap().to_string();
     fixture.clock.fetch_add(5 * 60_000 + 1, Ordering::Relaxed);
     let error = cleanup
-        .execute(&token, &[KEY.to_string()], false)
+        .execute(&token, &[KEY.to_string()], false, None)
         .await
         .unwrap_err();
     assert!(error.contains("expired"), "{error}");
     // A fresh preview is consumed by its first execution.
     fixture.clock.fetch_sub(5 * 60_000 + 1, Ordering::Relaxed);
-    let preview = cleanup.preview(&request()).await.unwrap();
+    let preview = cleanup.preview(&request(), None).await.unwrap();
     let token = preview["token"].as_str().unwrap().to_string();
     cleanup
-        .execute(&token, &[KEY.to_string()], false)
+        .execute(&token, &[KEY.to_string()], false, None)
         .await
         .unwrap();
     let error = cleanup
-        .execute(&token, &[KEY.to_string()], false)
+        .execute(&token, &[KEY.to_string()], false, None)
         .await
         .unwrap_err();
     assert!(error.contains("expired"), "{error}");
@@ -500,17 +501,17 @@ async fn an_unreachable_remote_leaves_unknown_outcomes_never_replayed() {
     let fixture = Fixture::new();
     let cleanup = fixture.service();
     *fixture.outcome.lock().unwrap() = "unknown".into();
-    let preview = cleanup.preview(&request()).await.unwrap();
+    let preview = cleanup.preview(&request(), None).await.unwrap();
     let token = preview["token"].as_str().unwrap().to_string();
     let results = cleanup
-        .execute(&token, &[KEY.to_string()], false)
+        .execute(&token, &[KEY.to_string()], false, None)
         .await
         .unwrap();
     assert_eq!(results[0]["status"], json!("unknown"));
     let detail = results[0]["detail"].as_str().unwrap();
     assert!(detail.contains("no action was replayed"), "{detail}");
     let error = cleanup
-        .execute(&token, &[KEY.to_string()], false)
+        .execute(&token, &[KEY.to_string()], false, None)
         .await
         .unwrap_err();
     assert!(error.contains("expired"), "{error}");
@@ -533,13 +534,13 @@ async fn an_unreachable_remote_leaves_unknown_outcomes_never_replayed() {
 async fn an_inflight_deletion_is_recoverable_after_a_crash() {
     let fixture = Fixture::new();
     let cleanup = fixture.service();
-    let preview = cleanup.preview(&request()).await.unwrap();
+    let preview = cleanup.preview(&request(), None).await.unwrap();
     let token = preview["token"].as_str().unwrap().to_string();
     let release = fixture.pause_delete();
     let executing = {
         let cleanup = Arc::clone(&cleanup);
         let token = token.clone();
-        tokio::spawn(async move { cleanup.execute(&token, &[KEY.to_string()], false).await })
+        tokio::spawn(async move { cleanup.execute(&token, &[KEY.to_string()], false, None).await })
     };
     fixture
         .wait_for(|| {
@@ -589,10 +590,10 @@ async fn confirmed_deletions_clean_workspace_references_and_tombstone() {
         }
     });
     fixture.store.save_workspace(&layout).unwrap();
-    let preview = cleanup.preview(&request()).await.unwrap();
+    let preview = cleanup.preview(&request(), None).await.unwrap();
     let token = preview["token"].as_str().unwrap().to_string();
     let results = cleanup
-        .execute(&token, &[KEY.to_string()], false)
+        .execute(&token, &[KEY.to_string()], false, None)
         .await
         .unwrap();
     assert_eq!(results[0]["status"], json!("deleted"));
@@ -648,12 +649,12 @@ async fn partial_failures_report_each_outcome() {
     let cleanup = fixture.service();
     *fixture.outcome.lock().unwrap() = "mixed".into();
     let preview = cleanup
-        .preview(&json!({"hostId": HOST, "provider": "claude", "days": 30, "ids": [ID, SECOND]}))
+        .preview(&json!({"hostId": HOST, "provider": "claude", "days": 30, "ids": [ID, SECOND]}), None)
         .await
         .unwrap();
     let token = preview["token"].as_str().unwrap().to_string();
     let results = cleanup
-        .execute(&token, &[KEY.to_string(), SECOND_KEY.to_string()], false)
+        .execute(&token, &[KEY.to_string(), SECOND_KEY.to_string()], false, None)
         .await
         .unwrap();
     assert_eq!(results[0]["status"], json!("deleted"));
@@ -906,4 +907,66 @@ async fn each_due_scope_keeps_the_earlier_sciro_outcomes() {
         deleted.iter().any(|key| key == KEY),
         "the confirmed tombstone must survive the second scope: {deleted:?}"
     );
+}
+
+/// F2 regression: previews are bound to the paired device that obtained
+/// them (the deployed app binds the latest preview to its device) — another
+/// paired device, or the unbound desktop context, cannot confirm them.
+#[tokio::test]
+async fn previews_are_bound_to_the_device_that_obtained_them() {
+    let fixture = Fixture::new();
+    let cleanup = fixture.service();
+    let preview = cleanup
+        .preview(&request(), Some("device-a"))
+        .await
+        .unwrap();
+    let token = preview["token"].as_str().unwrap().to_string();
+
+    let error = cleanup
+        .execute(&token, &[KEY.to_string()], false, Some("device-b"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        "Cleanup preview was created by another device; preview again"
+    );
+    let error = cleanup
+        .execute(&token, &[KEY.to_string()], false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        "Cleanup preview was created by another device; preview again"
+    );
+    // The owning device still can, and the failed attempts kept the token.
+    let results = cleanup
+        .execute(&token, &[KEY.to_string()], false, Some("device-a"))
+        .await
+        .unwrap();
+    assert_eq!(results[0]["status"], json!("deleted"));
+}
+
+/// F2 regression: a dropped execute future (a cancelled connection) must
+/// still clear busy and the deletion set — otherwise cleanup stays blocked
+/// until restart.
+#[tokio::test]
+async fn a_cancelled_execute_never_leaves_cleanup_busy() {
+    let fixture = Fixture::new();
+    let cleanup = fixture.service();
+    let preview = cleanup.preview(&request(), None).await.unwrap();
+    let token = preview["token"].as_str().unwrap().to_string();
+    let _release = fixture.pause_delete();
+    let executing = {
+        let cleanup = Arc::clone(&cleanup);
+        tokio::spawn(async move {
+            cleanup.execute(&token, &[KEY.to_string()], false, None).await
+        })
+    };
+    fixture.wait_for(|| cleanup.is_busy()).await;
+    executing.abort();
+    fixture.wait_for(|| !cleanup.is_busy()).await;
+    assert!(!cleanup.is_deleting(KEY));
+    // Cleanup is usable again: a fresh preview works.
+    let preview = cleanup.preview(&request(), None).await.unwrap();
+    assert!(preview["token"].as_str().is_some());
 }

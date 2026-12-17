@@ -210,7 +210,7 @@ pub(super) async fn terminal_create(
                 _ => None,
             }
             .unwrap_or_else(|| "default".to_owned());
-            Some(service.begin_launch(&host_id).map_err(|error| error)?)
+            Some(service.begin_launch(&host_id)?)
         }
         None => None,
     };

@@ -480,7 +480,7 @@ async fn upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let Ok((_, client_name, expires_at, revocation)) = gateway.authorize(&headers, true) else {
+    let Ok((device_id, client_name, expires_at, revocation)) = gateway.authorize(&headers, true) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     if uri.query().is_some() {
@@ -496,7 +496,9 @@ async fn upgrade(
         // A single v1 history reply can contain 4M characters, each taking
         // up to six JSON bytes. Sends remain serial with a fixed deadline.
         .max_write_buffer_size(MAX_HISTORY_CHARS * 6 + 4096)
-        .on_upgrade(move |socket| async move {
+        .on_upgrade(move |socket| {
+            let device_id = device_id.clone();
+            async move {
             let _permit = permit;
             connection(
                 socket,
@@ -513,8 +515,10 @@ async fn upgrade(
                 client_name,
                 chats,
                 gateway.cleanup.as_ref(),
+                device_id,
             )
             .await;
+            }
         })
 }
 
@@ -537,6 +541,7 @@ async fn connection(
     client_name: String,
     chats: Option<Arc<Chats>>,
     cleanup: Option<&Arc<CleanupService>>,
+    device_id: String,
 ) {
     let client_id = format!("web:{}", Uuid::new_v4());
     let (chat_tx, chat_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -561,6 +566,7 @@ async fn connection(
         chat_rx,
         chats.as_ref(),
         cleanup,
+        device_id,
     )
     .await;
     if let Some(chats) = &chats {
@@ -585,6 +591,7 @@ async fn connection_session(
     mut chat_rx: tokio::sync::mpsc::UnboundedReceiver<Push>,
     chats: Option<&Arc<Chats>>,
     cleanup: Option<&Arc<CleanupService>>,
+    device_id: String,
 ) {
     let mut events = events_tx.subscribe();
     if stopped.has_changed().is_err() {
@@ -647,6 +654,25 @@ async fn connection_session(
             push = events.recv() => {
                 match push {
                     Ok((event, value)) => {
+                        // The deployed gateway re-broadcasts `state:updated`
+                        // as the FULL shared state (settings/metadata/
+                        // attention, main.cjs), so a cleanup or pin event
+                        // never clobbers the phone's CompanionState with a
+                        // partial payload.
+                        let value = if event == "state:updated" {
+                            let state = live_bootstrap(
+                                bootstrap,
+                                &current_attention(&attention_list),
+                                workspace,
+                            );
+                            json!({
+                                "settings": state.settings,
+                                "metadata": state.metadata,
+                                "attention": state.attention,
+                            })
+                        } else {
+                            value
+                        };
                         if expired(&mut socket, expires_at).await
                             || !send_json(
                                 &mut socket,
@@ -826,6 +852,7 @@ async fn connection_session(
                     bootstrap,
                     &current_attention(&attention_list),
                     &events_tx,
+                    cleanup,
                 )
                 .await
             }
@@ -937,7 +964,28 @@ async fn connection_session(
                 }
             }
             Ok(request) if CLEANUP_METHODS.contains(&request.method.as_str()) => {
-                handle_cleanup_request(&mut socket, &request, cleanup).await
+                // The same fences the terminal RPCs and chat dispatches run
+                // behind: a revoked, stopped, or expired device must not
+                // start a cleanup mutation. A mutation accepted here is not
+                // cancelled when this connection drops — it runs to
+                // completion and records its outcome, recoverable from
+                // cleanup:state.
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => {
+                        close_revoked(&mut socket).await;
+                        false
+                    }
+                    _ = stopped.changed() => {
+                        close_disabled(&mut socket).await;
+                        false
+                    }
+                    _ = &mut deadline => {
+                        close_expired(&mut socket).await;
+                        false
+                    }
+                    sent = handle_cleanup_request(&mut socket, &request, cleanup, &device_id) => sent,
+                }
             }
             Ok(request) if CHAT_METHODS.contains(&request.method.as_str()) => {
                 // The same fences the terminal RPCs run behind: a revoked,
@@ -1286,6 +1334,7 @@ async fn handle_cleanup_request(
     socket: &mut WebSocket,
     request: &Request,
     cleanup: Option<&Arc<CleanupService>>,
+    device: &str,
 ) -> bool {
     let Some(cleanup) = cleanup else {
         return send_json_error(
@@ -1300,7 +1349,7 @@ async fn handle_cleanup_request(
             let Some(input) = request.args.first() else {
                 return send_json_error(socket, Some(&request.id), "Invalid cleanup preview").await;
             };
-            match cleanup.preview(input).await {
+            match cleanup.preview(input, Some(device)).await {
                 Ok(value) => {
                     send_json(
                         socket,
@@ -1329,8 +1378,17 @@ async fn handle_cleanup_request(
                 };
                 batch.push(key.to_owned());
             }
-            match cleanup.execute(token, &batch, false).await {
-                Ok(value) => {
+            // The mutation runs on its own task: when this connection
+            // drops mid-deletion the task still finishes, records the
+            // outcome, and leaves it recoverable from cleanup:state.
+            let service = Arc::clone(cleanup);
+            let token = token.to_owned();
+            let device = device.to_owned();
+            let task = tokio::spawn(async move {
+                service.execute(&token, &batch, false, Some(&device)).await
+            });
+            match task.await {
+                Ok(Ok(value)) => {
                     send_json(
                         socket,
                         Message::Reply {
@@ -1340,7 +1398,10 @@ async fn handle_cleanup_request(
                     )
                     .await
                 }
-                Err(error) => send_json_error(socket, Some(&request.id), &error).await,
+                Ok(Err(error)) => send_json_error(socket, Some(&request.id), &error).await,
+                Err(_) => {
+                    send_json_error(socket, Some(&request.id), "Cleanup failed").await
+                }
             }
         }
         // "cleanup:state"
@@ -1367,6 +1428,7 @@ async fn handle_session_pin(
     bootstrap: &Bootstrap,
     attention: &Value,
     events: &broadcast::Sender<(String, Value)>,
+    cleanup: Option<&Arc<CleanupService>>,
 ) -> bool {
     let (Some(key), Some(pinned)) = (
         request.args.first().and_then(Value::as_str),
@@ -1382,6 +1444,18 @@ async fn handle_session_pin(
         )
         .await;
     };
+    // A session being deleted must not gain a new pin: the deletion's
+    // tombstone pass and this edit would race on the same metadata entry.
+    if let Some(cleanup) = cleanup
+        && cleanup.is_deleting(key)
+    {
+        return send_json_error(
+            socket,
+            Some(&request.id),
+            "Wait for history cleanup before editing this session",
+        )
+        .await;
+    }
     match workspace.set_session_metadata(key, MetadataField::Pinned, json!(pinned)) {
         Ok(()) => {
             // The deployed service emits `session:pinned` and then

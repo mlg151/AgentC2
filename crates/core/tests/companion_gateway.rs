@@ -1359,7 +1359,7 @@ fn cleanup_fake_service(
 
     let deletes = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&deletes);
-    let runner = Arc::new(move |payload: Value, _host_id: &str| {
+    let runner = Arc::new(move |payload: Value, _route: &HostRoute| {
         let counter = Arc::clone(&counter);
         Box::pin(async move {
             match payload["action"].as_str() {
@@ -1421,6 +1421,7 @@ fn cleanup_fake_service(
                     return Err(std::io::Error::other("Unknown host"));
                 }
                 Ok(HostRoute {
+                    local: false,
                     target: "fixture".into(),
                     port: 22,
                 })
@@ -1511,6 +1512,21 @@ async fn cleanup_methods_route_to_the_shared_service_and_fan_out_events() {
     );
     let pending = message(&mut socket).await;
     assert_eq!(pending["event"], "state:updated");
+    // F1: the broadcast carries the FULL shared state the way the deployed
+    // gateway does, never the cleanup-only payload that would clobber the
+    // phone's CompanionState.
+    assert!(
+        pending["value"]["settings"].is_object(),
+        "state:updated must carry settings: {:?}",
+        pending["value"]
+    );
+    assert!(pending["value"]["metadata"].is_object());
+    assert!(pending["value"]["attention"].is_array());
+    assert!(
+        pending["value"].get("lastRuns").is_none(),
+        "state:updated must not be the raw cleanup state: {:?}",
+        pending["value"]
+    );
     let deleted = message(&mut socket).await;
     assert_eq!(deleted["event"], "sessions:deleted");
     assert_eq!(deleted["value"], json!(["default/claude:fixture-old"]));

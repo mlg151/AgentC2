@@ -35,6 +35,9 @@ const MAX_BATCH: usize = 50;
 /// One configured host's route, as the deployed `runRemote` reads it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct HostRoute {
+    /// True for the deployed local host (Windows routes it through the
+    /// default WSL distribution), false for an SSH target.
+    pub local: bool,
     pub target: String,
     pub port: u16,
 }
@@ -52,7 +55,7 @@ pub type RunRemoteFuture = Pin<Box<dyn Future<Output = io::Result<Value>> + Send
 
 type HostResolver = Arc<dyn Fn(&str) -> io::Result<HostRoute> + Send + Sync>;
 type InventorySource = Arc<dyn Fn() -> InventoryFuture + Send + Sync>;
-type RemoteRunner = Arc<dyn Fn(Value, &str) -> RunRemoteFuture + Send + Sync>;
+type RemoteRunner = Arc<dyn Fn(Value, &HostRoute) -> RunRemoteFuture + Send + Sync>;
 type EventSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
 type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
@@ -93,6 +96,11 @@ struct Preview {
     items: Vec<Value>,
     expires_at: u64,
     truncated: bool,
+    /// The paired device that obtained this preview, when the request came
+    /// through the companion gateway. The deployed app binds the latest
+    /// preview to the device that obtained it; a preview is only executable
+    /// by the device it was created for (`None` = the desktop itself).
+    device: Option<String>,
 }
 
 impl Preview {
@@ -135,6 +143,21 @@ impl Drop for LaunchGuard {
                 inner.launches.remove(&self.host_id);
             }
         }
+    }
+}
+
+/// Clears the busy flag and the deletion set when an execute future ends —
+/// normally, or dropped by a cancelled caller. Without it, a dropped execute
+/// future would leave cleanup permanently blocked until restart.
+struct ExecuteGuard<'a> {
+    service: &'a CleanupService,
+}
+
+impl Drop for ExecuteGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.service.lock();
+        inner.busy = false;
+        inner.deleting.clear();
     }
 }
 
@@ -431,7 +454,7 @@ impl CleanupService {
     /// histories, unknown activity, and rows newer than the cutoff are marked
     /// ineligible with the deployed reasons; the deployed adapter's own
     /// eligibility verdict always wins.
-    pub async fn preview(&self, input: &Value) -> Result<Value, String> {
+    pub async fn preview(&self, input: &Value, device: Option<&str>) -> Result<Value, String> {
         let options = validate(input, &self.resolve_host)?;
         {
             let inner = self.lock();
@@ -497,7 +520,7 @@ impl CleanupService {
         };
         let result = (self.run_remote)(
             json!({"action": "cleanup_preview", "provider": options.provider, "ids": candidates}),
-            &options.host_id,
+            &route,
         )
         .await
         .map_err(|error| error.to_string())?;
@@ -577,6 +600,7 @@ impl CleanupService {
             items,
             expires_at: now + PREVIEW_TTL_MS,
             truncated,
+            device: device.map(str::to_owned),
         };
         let value = entry.to_value();
         let mut inner = self.lock();
@@ -599,9 +623,10 @@ impl CleanupService {
         token: &str,
         keys: &[String],
         automatic: bool,
+        device: Option<&str>,
     ) -> Result<Vec<Value>, String> {
         let now = (self.now)();
-        let (entry, at) = {
+        let (entry, at, route) = {
             let mut inner = self.lock();
             let entry = inner
                 .previews
@@ -613,6 +638,12 @@ impl CleanupService {
             };
             if entry.expires_at < now {
                 return Err("Cleanup preview expired; preview again".to_string());
+            }
+            // The deployed app binds the latest preview to the device that
+            // obtained it: another paired device cannot confirm someone
+            // else's preview.
+            if entry.device.as_deref() != device {
+                return Err("Cleanup preview was created by another device; preview again".to_string());
             }
             if keys.is_empty() || keys.len() > MAX_BATCH {
                 return Err("Choose eligible histories from this preview".to_string());
@@ -644,14 +675,15 @@ impl CleanupService {
             // token before the first remote call.
             inner.previews.retain(|preview| preview.token != token);
             inner.busy = true;
-            (entry.clone(), iso_utc(now))
+            (entry.clone(), iso_utc(now), route)
         };
-        let outcome = self.execute_inner(&entry, keys, automatic, &at).await;
-        {
-            let mut inner = self.lock();
-            inner.busy = false;
-            inner.deleting.clear();
-        }
+        // The guard clears busy and the deletion set whether this future
+        // finishes or is dropped: a cancelled connection must never leave
+        // cleanup permanently blocked.
+        let outcome = {
+            let _guard = ExecuteGuard { service: self };
+            self.execute_inner(&entry, keys, automatic, &at, &route).await
+        };
         // The deployed refresh runs even after a failed pass, best effort.
         let _ = (self.inventory)().await;
         outcome
@@ -663,6 +695,7 @@ impl CleanupService {
         keys: &[String],
         automatic: bool,
         at: &str,
+        route: &HostRoute,
     ) -> Result<Vec<Value>, String> {
         let operation_id = uuid::Uuid::new_v4().to_string();
         let document = self.store.document().map_err(|error| error.to_string())?;
@@ -731,7 +764,7 @@ impl CleanupService {
                 .collect();
             match (self.run_remote)(
                 json!({"action": "cleanup_delete", "provider": entry.provider, "items": batch}),
-                &entry.host_id,
+                &route,
             )
             .await
             {
@@ -957,7 +990,7 @@ impl CleanupService {
                 "days": policy.get("days"),
                 "allowPinned": false,
             });
-            match self.preview(&input).await {
+            match self.preview(&input, None).await {
                 Ok(entry) => {
                     // Settings can change while the preview is in flight; the
                     // deployed re-read wins.
@@ -1003,7 +1036,7 @@ impl CleanupService {
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_string();
-                        if self.execute(&token, &keys, true).await.is_err() {
+                        if self.execute(&token, &keys, true, None).await.is_err() {
                             self.record_failed(host_id, provider)?;
                         }
                     } else {
@@ -1074,6 +1107,18 @@ impl CleanupService {
 
     pub fn is_deleting(&self, key: &str) -> bool {
         self.lock().deleting.contains(key)
+    }
+
+    /// The deployed saveSettings gate, held across the write: a cleanup can
+    /// never start between the busy check and the settings commit.
+    pub fn with_settings_gate<T>(
+        &self,
+        action: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        if self.lock().busy {
+            return Err("Wait for history cleanup before changing settings".into());
+        }
+        action()
     }
 
     /// The persisted cleanup state: retention last-run timestamps and the
