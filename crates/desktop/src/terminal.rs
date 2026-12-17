@@ -83,6 +83,8 @@ impl Preview {
             stop: None,
             rename: None,
             workspace_host_id: None,
+            worktree_operation: None,
+            worktree: None,
         })
     }
 
@@ -563,7 +565,7 @@ fn forget_stopped_session(workspace: &Option<crate::WorkspaceHandle>, name: &str
         let referenced = document
             .get(field)
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|key| references(key));
+            .is_some_and(&references);
         if referenced {
             document[field] = serde_json::Value::Null;
         }
@@ -862,7 +864,7 @@ async fn attach_session(
         .as_ref()
         .is_some_and(|terminal| terminal.name == id && terminal.stream.is_some());
     if already_attached {
-        return Ok(with_activity(&preview, sessions));
+        return Ok(with_activity(preview, sessions));
     }
     // A session this preview created keeps its managed flag across a detach
     // and re-attach: the flag authorizes stop, and dropping it on re-attach
@@ -894,7 +896,7 @@ async fn attach_session(
     // The samples come from the observer this attach created, because output
     // that arrived before the shared handle was published still belongs here.
     let activity = observer.activity();
-    Ok(with_activity_samples(sessions, &preview, activity))
+    Ok(with_activity_samples(sessions, preview, activity))
 }
 
 /// Stamp the attached row with activity samples; every other row has none.

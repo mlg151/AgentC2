@@ -12,6 +12,7 @@
 
 use serde_json::{Value, json};
 
+#[cfg(not(target_os = "linux"))]
 const UNSUPPORTED: &str = "Isolated worktree launches are only available on Linux";
 
 /// The dispatch refusal for an SSH selection: the worktree service runs
@@ -20,6 +21,37 @@ const UNSUPPORTED: &str = "Isolated worktree launches are only available on Linu
 /// keeps an SSH launch from provisioning a local worktree before failing on
 /// the remote path.
 pub(super) const SSH_GAP: &str = "Isolated worktree tasks run where the host binary runs; the selected SSH host does not have the Rust worktree service yet. Use a local host for isolated tasks in this build.";
+
+/// The hunk mutation binds to the session that demonstrably carries the
+/// record: the named session must exist on the selected route and its
+/// worktree marker must name this operation. A stale or foreign session
+/// never receives a mutation. This is the desktop's answer to the deployed
+/// `assertManagedOwner` on the write path — the host service alone cannot
+/// tell which session the user is reviewing, and identical diffs in two
+/// worktrees share identical file, hunk, and revision ids.
+pub(super) async fn assert_hunk_owner(
+    route: &agentc2_core::terminal::Route<'_>,
+    home: &std::path::Path,
+    name: &str,
+    operation_id: &str,
+) -> Result<(), String> {
+    match agentc2_core::terminal::session_presence(*route, home, name).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return Err(
+                "This session is no longer available; refresh the review before acting".to_owned()
+            )
+        }
+        Err(error) => return Err(format!("The session could not be verified: {error}")),
+    }
+    let marker = agentc2_core::terminal::session_option(*route, home, name, "@hq_worktree")
+        .await
+        .unwrap_or_default();
+    if marker != operation_id {
+        return Err("This hunk cannot be changed here".to_owned());
+    }
+    Ok(())
+}
 
 /// The dispatch's host identity for the local route, or the SSH refusal.
 /// The desktop stamps this into every worktree dispatch so the review scope
@@ -179,5 +211,88 @@ pub fn artifact(payload: &Value) -> Result<Value, String> {
     {
         let _ = payload;
         Err(UNSUPPORTED.to_owned())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod ownership_proof {
+    use super::*;
+
+    /// The hunk mutation binds to the session carrying the record: a session
+    /// without the marker, a session carrying another operation's record, and
+    /// a session that no longer exists are all refused, and only the carrier
+    /// session receives the mutation.
+    #[test]
+    fn the_hunk_mutation_binds_to_the_carrier_session() {
+        let scratch = tempfile::tempdir().unwrap();
+        // SAFETY: the shared lock serialises environment changes, and the
+        // previous value is restored before returning.
+        let _serial = crate::session_ops::tmux_env::lock();
+        let previous = std::env::var_os("TMUX_TMPDIR");
+        unsafe { std::env::set_var("TMUX_TMPDIR", scratch.path()) };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let name = "hq-eeeeeeeeeeee";
+        let operation = "0".repeat(32);
+        let tmux = |args: &[&str]| {
+            std::process::Command::new("tmux")
+                .args(args)
+                .env_remove("TMUX")
+                .output()
+                .unwrap();
+        };
+        // A session that exists but carries no worktree marker.
+        tmux(&["new-session", "-d", "-s", name, "sleep", "300"]);
+        let missing = runtime.block_on(assert_hunk_owner(
+            &agentc2_core::terminal::Route::Local,
+            scratch.path(),
+            name,
+            &operation,
+        ));
+        assert_eq!(
+            missing.unwrap_err(),
+            "This hunk cannot be changed here",
+            "a markerless session never receives the mutation"
+        );
+        // A session carrying another operation's record.
+        tmux(&["set-option", "-t", name, "@hq_worktree", &"1".repeat(32)]);
+        let foreign = runtime.block_on(assert_hunk_owner(
+            &agentc2_core::terminal::Route::Local,
+            scratch.path(),
+            name,
+            &operation,
+        ));
+        assert_eq!(
+            foreign.unwrap_err(),
+            "This hunk cannot be changed here",
+            "another operation's session never receives the mutation"
+        );
+        // The carrier session receives the mutation.
+        tmux(&["set-option", "-t", name, "@hq_worktree", &operation]);
+        runtime
+            .block_on(assert_hunk_owner(
+                &agentc2_core::terminal::Route::Local,
+                scratch.path(),
+                name,
+                &operation,
+            ))
+            .expect("the carrier session receives the mutation");
+        // A session that no longer exists is never a mutation target.
+        tmux(&["kill-session", "-t", name]);
+        let gone = runtime.block_on(assert_hunk_owner(
+            &agentc2_core::terminal::Route::Local,
+            scratch.path(),
+            name,
+            &operation,
+        ));
+        assert_eq!(
+            gone.unwrap_err(),
+            "This session is no longer available; refresh the review before acting"
+        );
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("TMUX_TMPDIR", value),
+                None => std::env::remove_var("TMUX_TMPDIR"),
+            }
+        }
     }
 }

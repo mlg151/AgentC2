@@ -9,7 +9,9 @@ mod revocations;
 pub use assets::CompanionAssets;
 pub use chat::{CHAT_EVENTS, ChatBackend, Chats, HANDLED as CHAT_HANDLED, POLL_INTERVAL, Push};
 use observer::View;
-pub use observer::{ObservedTerminal, RenameSession, StopSession};
+pub use observer::{
+    ObservedTerminal, RenameSession, StopSession, WorktreeRequest, WorktreeSession,
+};
 use pairing::Pairing;
 pub use revocations::RevocationLog;
 
@@ -1016,7 +1018,7 @@ async fn connection_session(
                 Some(source)
                     if matches!(
                         request.method.as_str(),
-                        m if TERMINAL_METHODS.contains(&m)
+                        m if TERMINAL_METHODS.contains(&m) || WORKTREE_METHODS.contains(&m)
                     ) =>
                 {
                     tokio::select! {
@@ -1045,6 +1047,8 @@ async fn connection_session(
                         "terminal:write" | "terminal:resize"
                     ) {
                         "Terminal control is unavailable in the read-only preview"
+                    } else if WORKTREE_METHODS.contains(&request.method.as_str()) {
+                        "Isolated worktree operations are unavailable in this preview"
                     } else {
                         "Unsupported companion operation"
                     };
@@ -1105,6 +1109,19 @@ const TERMINAL_METHODS: [&str; 13] = [
     "interrupt",
     "session:rename",
     "create",
+];
+
+/// The deployed companion's isolated worktree methods, routed to the same
+/// observer: the desktop resolves them through the host worktree service with
+/// its own route gate and ownership checks. The observer's match must handle
+/// every entry; the routing test fails if a method is added to one side and
+/// not the other.
+const WORKTREE_METHODS: [&str; 5] = [
+    "worktrees:list",
+    "worktrees:archive",
+    "diff:files",
+    "diff:detail",
+    "diff:hunk",
 ];
 
 /// The `chat:*` request methods this gateway routes to the handle-and-
@@ -1508,14 +1525,18 @@ async fn send(socket: &mut WebSocket, frame: Frame) -> bool {
 
 #[cfg(test)]
 mod method_tests {
-    use super::{CHAT_METHODS, TERMINAL_METHODS};
+    use super::{CHAT_METHODS, TERMINAL_METHODS, WORKTREE_METHODS};
 
     #[test]
     fn routed_terminal_methods_are_all_handled_by_the_observer() {
         // Adding a method to one list and not the other would route a request
         // the observer answers with a refusal, or gate one it never receives.
         let handled = super::observer::HANDLED;
-        let mut routed = TERMINAL_METHODS;
+        let mut routed: Vec<&str> = TERMINAL_METHODS
+            .iter()
+            .chain(WORKTREE_METHODS.iter())
+            .copied()
+            .collect();
         let mut handled = handled;
         routed.sort_unstable();
         handled.sort_unstable();

@@ -50,6 +50,15 @@ pub struct ObservedTerminal {
     pub stop: Option<StopSession>,
     /// Sets the session's saved title on the host, for the same reason.
     pub rename: Option<RenameSession>,
+    /// The isolated worktree operation this session carries (`@hq_worktree`);
+    /// `None` for a plain launch. The companion inventory publishes the
+    /// identity so a phone can bind its review to the record the session
+    /// owns, exactly as the deployed centcom bindings do.
+    pub worktree_operation: Option<String>,
+    /// Isolated worktree operations supplied by the desktop, for the same
+    /// reason `stop` and `rename` are: the phone reuses the desktop's route
+    /// gate and ownership checks instead of reimplementing them.
+    pub worktree: Option<WorktreeSession>,
 }
 
 /// A sender that resolves once the desktop has stopped the attached session.
@@ -63,6 +72,52 @@ pub type StopSession =
 /// has saved it.
 pub type RenameSession =
     tokio::sync::mpsc::UnboundedSender<(String, tokio::sync::oneshot::Sender<Result<(), String>>)>;
+
+/// The deployed companion's isolated worktree surface: listing, archive, and
+/// diff review. The desktop resolves every request through the host worktree
+/// service, which re-runs its own route gate, record checks, and — for the
+/// hunk mutation — the session binding the deployed `assertManagedOwner`
+/// runs. The gateway validates the wire shape exactly as the deployed
+/// `diffRequest` does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorktreeRequest {
+    List,
+    Archive { operation_id: String },
+    Files { name: String, operation_id: String },
+    Detail { name: String, operation_id: String, file_id: String },
+    Hunk {
+        name: String,
+        operation_id: String,
+        file_id: String,
+        revision: String,
+        hunk_id: String,
+        operation: String,
+    },
+}
+
+/// A worktree request plus the channel that resolves once the desktop's host
+/// service has answered. `None` on the preview means the surface is refused.
+pub type WorktreeSession = tokio::sync::mpsc::UnboundedSender<(
+    WorktreeRequest,
+    tokio::sync::oneshot::Sender<Result<Value, String>>,
+)>;
+
+/// The deployed `TMUX_NAME`: a managed session name and nothing else.
+fn valid_session_name(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.starts_with(b"hq-")
+        && bytes.len() == 15
+        && bytes[3..].iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+}
+
+/// The deployed 64-lowercase-hex identifier shape used for file, revision,
+/// and hunk ids in the diff wire.
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
 
 pub(super) fn inventory(
     source: Option<&ObservedTerminal>,
@@ -106,6 +161,9 @@ pub(super) fn inventory(
             // attention inbox only shows managed sessions.
             "kind": kind, "state": state, "canAttach": !closed, "stale": closed,
             "managed": managed, "canStop": managed, "canInterrupt": false, "canResume": false,
+            // The deployed centcom bindings publish the worktree identity per
+            // unit; the phone binds its review surface to it.
+            "worktreeOperation": source.worktree_operation.as_deref().filter(|value| !value.is_empty()),
         }));
         // The phone's Attention tab reads this list. Exit evidence is confirmed
         // only when the attachment's exit code is pane-exit evidence — a
@@ -444,6 +502,119 @@ impl View {
                 };
                 send_json(socket, reply).await
             }
+            // The deployed companion's isolated worktree surface. Listing and
+            // diff reads are open to the connected phone; the hunk mutation
+            // binds to the session this socket controls, exactly as the
+            // deployed `diffRequest` runs `assertManagedOwner` for a managed
+            // session. Every request resolves through the desktop's host
+            // service, which re-runs its own route gate and record checks.
+            "worktrees:list" | "worktrees:archive" | "diff:files" | "diff:detail" | "diff:hunk" => {
+                let Some(worktree) = source.worktree.as_ref() else {
+                    return send_json_error(
+                        socket,
+                        Some(&request.id),
+                        "Isolated worktree operations are unavailable in this preview",
+                    )
+                    .await;
+                };
+                let planned = match request.method.as_str() {
+                    "worktrees:list" => Ok(WorktreeRequest::List),
+                    "worktrees:archive" => {
+                        let operation_id =
+                            request.args.first().and_then(Value::as_str).unwrap_or_default();
+                        if !crate::worktree::valid_operation_id(operation_id) {
+                            Err("Invalid worktree operation ID")
+                        } else {
+                            Ok(WorktreeRequest::Archive {
+                                operation_id: operation_id.to_owned(),
+                            })
+                        }
+                    }
+                    _ => {
+                        // diff:files / diff:detail / diff:hunk carry the
+                        // deployed input object as the first argument, and the
+                        // gateway validates exactly as `diffRequest` does.
+                        let Some(input) = request.args.first() else {
+                            return send_json_error(socket, Some(&request.id), "Invalid worktree diff request").await;
+                        };
+                        let name = input.get("name").and_then(Value::as_str).unwrap_or_default();
+                        let operation_id =
+                            input.get("operationId").and_then(Value::as_str).unwrap_or_default();
+                        if !valid_session_name(name)
+                            || !crate::worktree::valid_operation_id(operation_id)
+                        {
+                            return send_json_error(socket, Some(&request.id), "Invalid worktree diff request").await;
+                        }
+                        let file_id =
+                            input.get("fileId").and_then(Value::as_str).unwrap_or_default().to_owned();
+                        if request.method != "diff:files" && !valid_sha256(&file_id) {
+                            return send_json_error(socket, Some(&request.id), "Invalid changed file").await;
+                        }
+                        match request.method.as_str() {
+                            "diff:files" => Ok(WorktreeRequest::Files {
+                                name: name.to_owned(),
+                                operation_id: operation_id.to_owned(),
+                            }),
+                            "diff:detail" => Ok(WorktreeRequest::Detail {
+                                name: name.to_owned(),
+                                operation_id: operation_id.to_owned(),
+                                file_id,
+                            }),
+                            _ => {
+                                // The hunk mutation binds to the session this
+                                // socket controls, mirroring the deployed
+                                // ownership check on a managed session.
+                                if !self.control.permits(client_id) {
+                                    return send_json_error(
+                                        socket,
+                                        Some(&request.id),
+                                        "Take control of this session first",
+                                    )
+                                    .await;
+                                }
+                                let revision = input.get("revision").and_then(Value::as_str).unwrap_or_default().to_owned();
+                                let hunk_id = input.get("hunkId").and_then(Value::as_str).unwrap_or_default().to_owned();
+                                let operation = input.get("operation").and_then(Value::as_str).unwrap_or_default().to_owned();
+                                if !valid_sha256(&revision)
+                                    || !valid_sha256(&hunk_id)
+                                    || !matches!(operation.as_str(), "stage" | "revert")
+                                {
+                                    return send_json_error(socket, Some(&request.id), "Invalid hunk action").await;
+                                }
+                                Ok(WorktreeRequest::Hunk {
+                                    name: name.to_owned(),
+                                    operation_id: operation_id.to_owned(),
+                                    file_id,
+                                    revision,
+                                    hunk_id,
+                                    operation,
+                                })
+                            }
+                        }
+                    }
+                };
+                let Ok(planned) = planned else {
+                    return send_json_error(socket, Some(&request.id), planned.unwrap_err()).await;
+                };
+                let (reply, resolved) = tokio::sync::oneshot::channel();
+                if worktree.send((planned, reply)).is_err() {
+                    return send_json_error(
+                        socket,
+                        Some(&request.id),
+                        "Isolated worktree operations are unavailable in this preview",
+                    )
+                    .await;
+                }
+                match resolved.await {
+                    Ok(Ok(value)) => {
+                        send_json(socket, Message::Reply { id: &request.id, result: Some(value) }).await
+                    }
+                    Ok(Err(reason)) => send_json_error(socket, Some(&request.id), &reason).await,
+                    Err(_) => {
+                        send_json_error(socket, Some(&request.id), "The worktree operation could not be completed").await
+                    }
+                }
+            }
             "terminal:close" => {
                 // Closing drops this socket's view; the desktop's own attachment
                 // and the tmux session are untouched.
@@ -749,7 +920,7 @@ fn decode(pending: &mut Vec<u8>, bytes: &[u8]) -> String {
 /// `session:pin` is not here: the gateway commits pins through the shared
 /// workspace store in the connection loop.
 #[cfg(test)]
-pub(super) const HANDLED: [&str; 13] = [
+pub(super) const HANDLED: [&str; 18] = [
     "terminal:open",
     "terminal:ready",
     "terminal:state",
@@ -763,6 +934,11 @@ pub(super) const HANDLED: [&str; 13] = [
     "interrupt",
     "session:rename",
     "create",
+    "worktrees:list",
+    "worktrees:archive",
+    "diff:files",
+    "diff:detail",
+    "diff:hunk",
 ];
 
 #[cfg(test)]
@@ -779,6 +955,26 @@ mod tests {
             !Control::Desktop.permits("web:a"),
             "desktop control is not phone control"
         );
+    }
+
+    #[test]
+    fn the_hunk_mutation_binds_to_the_controller() {
+        // The condition the `diff:hunk` branch checks before mutating: only
+        // the socket holding control may stage or revert, exactly as the
+        // deployed `assertManagedOwner` refuses every other client. Control
+        // transfer is the handoff — a phone that took control mutates, one
+        // that released does not.
+        let controlled = Control::Phone("web:a".into());
+        assert!(controlled.permits("web:a"), "controller may mutate");
+        assert!(!controlled.permits("web:b"), "another phone may not");
+        assert!(
+            !Control::Desktop.permits("web:a"),
+            "desktop control is not phone control"
+        );
+        // After a release the control returns to the desktop and the former
+        // controller loses the mutation right.
+        let released = Control::Desktop;
+        assert!(!released.permits("web:a"), "a released phone may not mutate");
     }
 
     #[test]

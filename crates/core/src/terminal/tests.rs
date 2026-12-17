@@ -585,7 +585,9 @@ fn check_phone_observer(
                 health: None,
                 input: Some(input),
                 workspace_host_id: None,
-            };
+                        worktree_operation: None,
+            worktree: None,
+        };
             let bootstrap = Bootstrap {
                 settings: json!({}),
                 metadata: json!({}),
