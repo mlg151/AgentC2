@@ -342,3 +342,66 @@ async fn loads_an_upgraded_deployed_installation() {
     assert_eq!(peers[0]["name"].as_str(), Some("Deployed peer"));
     sync.close();
 }
+
+#[tokio::test]
+async fn pull_tabs_replaces_local_tabs_with_the_peers_remote_ones() {
+    let a = Node::new();
+    let b = Node::new();
+    a.enable("alpha").await;
+    b.enable("beta").await;
+    pair(&a, &b).await;
+
+    // B needs a remote host for the pulled tab to reference; B only adopts
+    // tabs whose host is one of its own non-local hosts.
+    add_shared_host(&b, "pullhost");
+
+    // A opens a remote session tab. Tabs are not shared records, so they
+    // travel inside the snapshot: a record change makes A broadcast them.
+    let mut workspace = a
+        .store
+        .document()
+        .expect("document")
+        .get("workspace")
+        .cloned()
+        .expect("workspace");
+    workspace["tabs"] = json!(["pullhost/tmux:unit1"]);
+    a.store.save_workspace(&workspace).expect("save workspace");
+    add_shared_host(&a, "pull-trigger");
+
+    // Wait until B has seen A's tab in the peer's reported remote tabs.
+    let a_id = a.id();
+    assert!(
+        b.wait_for(
+            || b.sync.status()["peers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|peer| peer["id"] == a_id
+                    && peer["remoteTabs"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|tab| tab == "pullhost/tmux:unit1")),
+            Duration::from_secs(8),
+        )
+        .await,
+        "beta never saw alpha's remote tab"
+    );
+
+    // The explicit pull replaces beta's open tabs with alpha's remote ones
+    // and selects the first, exactly as the deployed pullTabs does.
+    let pulled = b.sync.pull_tabs(&a_id).expect("pull tabs");
+    assert_eq!(pulled["tabs"], json!(["pullhost/tmux:unit1"]));
+    assert_eq!(pulled["selectedKey"], json!("pullhost/tmux:unit1"));
+    let document = b.store.document().expect("document");
+    assert_eq!(
+        document
+            .get("workspace")
+            .and_then(|workspace| workspace.get("tabs")),
+        Some(&json!(["pullhost/tmux:unit1"])),
+        "the pulled tabs did not reach the workspace store"
+    );
+
+    a.sync.close();
+    b.sync.close();
+}
