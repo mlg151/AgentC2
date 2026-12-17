@@ -938,58 +938,59 @@ pub fn mount_orchestration(
                 }
             });
         });
-        let state = centcom;
-        let missions = specops;
         let decision = decide.clone();
         let controller = control.clone();
-        let directives: Vec<serde_json::Value> = state
-            .get()
-            .get("directives")
-            .and_then(serde_json::Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let pending: Vec<serde_json::Value> = directives
-            .iter()
-            .filter(|directive| {
-                directive.get("state").and_then(serde_json::Value::as_str) == Some("pending")
-            })
-            .cloned()
-            .collect();
-        let recent: Vec<String> = audit_rows(&state.get());
-        let mission_rows: Vec<serde_json::Value> =
-            missions.get().as_array().cloned().unwrap_or_default();
-        let pending_empty = pending.is_empty();
-        let mission_rows_empty = mission_rows.is_empty();
-        let status = state
-            .get()
-            .get("status")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("idle")
-            .to_owned();
-        let authority = state
-            .get()
-            .get("config")
-            .and_then(|config| config.get("authority"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("gated")
-            .to_owned();
-        let cost = state
-            .get()
-            .get("costUsd")
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(0.0);
+        // Derive every list from the live engine signals so the first poll and
+        // each later one re-render the panel. Reading these eagerly (as a plain
+        // let) would freeze the queues on the pre-poll empty state.
+        let pending = Memo::new(move |_| {
+            centcom
+                .get()
+                .get("directives")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|directive| {
+                    directive.get("state").and_then(serde_json::Value::as_str) == Some("pending")
+                })
+                .collect::<Vec<serde_json::Value>>()
+        });
+        let recent = Memo::new(move |_| audit_rows(&centcom.get()));
+        let mission_rows =
+            Memo::new(move |_| specops.get().as_array().cloned().unwrap_or_default());
         view! {
             <main class="orchestration-window">
                 <header class="orchestration-header">
                     <h2>"CENTCOM // SPECOPS"</h2>
-                    <span class="orchestration-status" data-status=status>{format!("CENTCOM {status}")}</span>
-                    <span class="orchestration-authority">{format!("authority: {authority}")}</span>
-                    <span class="orchestration-cost">{format!("cost ${cost:.2}")}</span>
+                    {move || {
+                        let state = centcom.get();
+                        let status = state
+                            .get("status")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("idle")
+                            .to_owned();
+                        let authority = state
+                            .get("config")
+                            .and_then(|config| config.get("authority"))
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("gated")
+                            .to_owned();
+                        let cost = state
+                            .get("costUsd")
+                            .and_then(serde_json::Value::as_f64)
+                            .unwrap_or(0.0);
+                        view! {
+                            <span class="orchestration-status" data-status=status>{format!("CENTCOM {status}")}</span>
+                            <span class="orchestration-authority">{format!("authority: {authority}")}</span>
+                            <span class="orchestration-cost">{format!("cost ${cost:.2}")}</span>
+                        }
+                    }}
                 </header>
                 <p class="orchestration-notice">{move || notice.get()}</p>
                 <section class="orchestration-section">
                     <h3>"Pending approvals"</h3>
-                    {pending.into_iter().map(|directive| {
+                    {move || pending.get().into_iter().map(|directive| {
                         let id = directive.get("id").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
                         let operation = directive.get("operation").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
                         let approve_id = id.clone();
@@ -1017,19 +1018,19 @@ pub fn mount_orchestration(
                             </article>
                         }
                     }).collect::<Vec<_>>()}
-                    {pending_empty.then_some(view! {
+                    {move || pending.get().is_empty().then_some(view! {
                         <p class="orchestration-empty">"No pending approvals."</p>
                     })}
                 </section>
                 <section class="orchestration-section">
                     <h3>"Recent outcomes"</h3>
-                    {recent.into_iter().map(|row| view! {
+                    {move || recent.get().into_iter().map(|row| view! {
                         <p class="orchestration-row">{row}</p>
                     }).collect::<Vec<_>>()}
                 </section>
                 <section class="orchestration-section">
                     <h3>"SPECOPS missions"</h3>
-                    {mission_rows.into_iter().map(|mission| {
+                    {move || mission_rows.get().into_iter().map(|mission| {
                         let id = mission.get("id").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
                         let stage = mission.get("stage").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
                         let mission_state = mission.get("state").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
@@ -1073,7 +1074,7 @@ pub fn mount_orchestration(
                             </article>
                         }
                     }).collect::<Vec<_>>()}
-                    {mission_rows_empty.then_some(view! {
+                    {move || mission_rows.get().is_empty().then_some(view! {
                         <p class="orchestration-empty">"No SPECOPS missions yet."</p>
                     })}
                 </section>
