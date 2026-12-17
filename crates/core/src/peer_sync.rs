@@ -2490,4 +2490,64 @@ mod tests {
             "exactly one upgrade attempt reached the blackhole"
         );
     }
+
+    /// F6: the shared write deadline bounds a send that never drains. The
+    /// send future is injected as pending so the bound is exercised
+    /// deterministically instead of depending on TCP buffer behaviour; the
+    /// paused clock measures the bound without a real wait.
+    #[tokio::test(start_paused = true)]
+    async fn write_bounded_times_out_a_pending_send() {
+        let result =
+            Wire::write_bounded(std::future::pending::<Result<(), std::io::Error>>()).await;
+        assert!(
+            result.is_err(),
+            "a pending write must hit the write deadline"
+        );
+    }
+
+    /// F6: the reconnect dial slot is owned by its task and released by token.
+    /// A guard whose token no longer matches must not free a slot a newer dial
+    /// has claimed — that stale release was the overlap left open.
+    #[tokio::test]
+    async fn a_stale_dial_slot_guard_cannot_release_a_newer_claim() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store =
+            Arc::new(WorkspaceStore::open(&dir.path().join("workspace.json")).expect("store"));
+        let sync = PeerSync::open(dir.path(), Arc::clone(&store)).expect("sync");
+        let inner = Arc::clone(&sync.inner);
+
+        // A stale guard for an old claim (token 1) must not evict a newer claim.
+        inner
+            .dialing
+            .lock()
+            .expect("dialing lock")
+            .insert("peer".to_owned(), 2);
+        let stale = DialSlot {
+            inner: Arc::clone(&inner),
+            id: "peer".to_owned(),
+            token: 1,
+        };
+        drop(stale);
+        assert_eq!(
+            inner.dialing.lock().expect("dialing lock").get("peer"),
+            Some(&2),
+            "a stale token must not release the live slot"
+        );
+
+        // The matching guard releases its own claim.
+        let owner = DialSlot {
+            inner: Arc::clone(&inner),
+            id: "peer".to_owned(),
+            token: 2,
+        };
+        drop(owner);
+        assert!(
+            !inner
+                .dialing
+                .lock()
+                .expect("dialing lock")
+                .contains_key("peer"),
+            "the owning guard must release its own slot"
+        );
+    }
 }

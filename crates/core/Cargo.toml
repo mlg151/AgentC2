@@ -27,4 +27,4 @@ url = "2"
 uuid = { version = "1", features = ["v4", "v5"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["io-util", "rt-multi-thread"] }
+tokio = { version = "1", features = ["io-util", "rt-multi-thread", "test-util"] }
