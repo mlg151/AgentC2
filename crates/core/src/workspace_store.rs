@@ -902,6 +902,15 @@ fn save_fault() -> u8 {
     SAVE_FAULT.with(std::cell::Cell::get)
 }
 
+/// Set the per-thread save fault on the calling thread (1 = fail the save
+/// before the rename, an interrupted save). Test-build only; unit tests in
+/// other modules of this crate use it to prove a failed workspace write never
+/// leaves peer-sync state ahead of the document.
+#[cfg(test)]
+pub(crate) fn set_save_fault(value: u8) {
+    SAVE_FAULT.with(|cell| cell.set(value));
+}
+
 /// Temp file + fsync + rename, then a best-effort directory fsync so the
 /// rename itself survives a power loss. The deployed save writes then
 /// renames without fsync; this improves on it without changing the

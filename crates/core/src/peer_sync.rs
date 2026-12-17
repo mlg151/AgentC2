@@ -982,57 +982,76 @@ impl PeerSync {
                 .ok_or_else(|| "Connect this desktop before pulling its tabs".to_owned())?;
             view.tabs.clone()
         };
-        let document = inner.store.document().map_err(|error| error.to_string())?;
-        let remote_hosts: HashSet<String> = document
-            .get("settings")
-            .and_then(|settings| settings.get("hosts"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|host| host.get("kind").and_then(Value::as_str) != Some("local"))
-            .filter_map(|host| host.get("id").and_then(Value::as_str))
-            .map(str::to_owned)
-            .collect();
-        let deleted: HashSet<&str> = document
-            .get("deletedSessions")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        let tabs: Vec<String> = tabs
-            .into_iter()
-            .filter(|key| {
-                remote_hosts.contains(key.split('/').next().unwrap_or_default())
-                    && !deleted.contains(key.as_str())
-            })
-            .collect();
-        let selected = tabs.first().cloned();
-        let selected_value = selected
-            .as_ref()
-            .map(|tab| Value::String(tab.clone()))
-            .unwrap_or(Value::Null);
-        let mut workspace = document
-            .get("workspace")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        workspace["tabs"] =
-            Value::Array(tabs.iter().map(|tab| Value::String(tab.clone())).collect());
-        workspace["selectedKey"] = selected_value.clone();
-        workspace["splitKey"] = Value::Null;
-        if let Some(situation) = workspace
-            .get_mut("situation")
-            .and_then(Value::as_object_mut)
-        {
-            situation.insert("anchorKey".to_owned(), selected_value);
-            situation.insert("targetKey".to_owned(), Value::Null);
-            situation.insert("focusedPane".to_owned(), Value::String("anchor".to_owned()));
-        }
+        // A narrow transactional pull: read-modify-write the live document
+        // under the store's commit lock and touch only the tab and selection
+        // fields. The old shape read the whole layout up front and saved it
+        // back afterwards, so a callsign or pane setting saved in that gap was
+        // reverted by a stale full-layout overwrite (issue #105 review r2 F2).
+        // Every other section of the live document is left untouched.
+        let mut pulled = Value::Null;
         inner
             .store
-            .save_workspace(&workspace)
+            .commit_transaction(|document| {
+                let remote_hosts: HashSet<String> = document
+                    .get("settings")
+                    .and_then(|settings| settings.get("hosts"))
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|host| host.get("kind").and_then(Value::as_str) != Some("local"))
+                    .filter_map(|host| host.get("id").and_then(Value::as_str))
+                    .map(str::to_owned)
+                    .collect();
+                let deleted: HashSet<&str> = document
+                    .get("deletedSessions")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                // Adopt only the peer's own remote hosts, skip tombstoned
+                // sessions, and dedupe while keeping order (the old save path
+                // deduped inside save_workspace).
+                let mut seen = HashSet::new();
+                let tabs: Vec<String> = tabs
+                    .iter()
+                    .filter(|key| {
+                        remote_hosts.contains(key.split('/').next().unwrap_or_default())
+                            && !deleted.contains(key.as_str())
+                            && seen.insert((*key).clone())
+                    })
+                    .cloned()
+                    .collect();
+                let selected_value = tabs
+                    .first()
+                    .map(|tab| Value::String(tab.clone()))
+                    .unwrap_or(Value::Null);
+                let workspace = document
+                    .as_object_mut()
+                    .expect("the commit candidate is a document object")
+                    .entry("workspace".to_owned())
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .expect("the workspace section is an object");
+                workspace.insert(
+                    "tabs".to_owned(),
+                    Value::Array(tabs.iter().map(|tab| Value::String(tab.clone())).collect()),
+                );
+                workspace.insert("selectedKey".to_owned(), selected_value.clone());
+                workspace.insert("splitKey".to_owned(), Value::Null);
+                if let Some(situation) = workspace
+                    .get_mut("situation")
+                    .and_then(Value::as_object_mut)
+                {
+                    situation.insert("anchorKey".to_owned(), selected_value);
+                    situation.insert("targetKey".to_owned(), Value::Null);
+                    situation.insert("focusedPane".to_owned(), Value::String("anchor".to_owned()));
+                }
+                pulled = Value::Object(workspace.clone());
+                Ok(())
+            })
             .map_err(|error| error.to_string())?;
-        Ok(workspace)
+        Ok(pulled)
     }
 }
 
@@ -1340,6 +1359,7 @@ impl Inner {
         // leave with a concurrent local save. `project` validates the sections.
         let mut recaptured = false;
         let mut applied = false;
+        let mut applied_extract: Option<BTreeMap<String, Value>> = None;
         let mut deferred: Option<String> = None;
         let committed = self.store.commit_transaction(|candidate| {
             recaptured = self
@@ -1421,19 +1441,13 @@ impl Inner {
                     }
                 }
                 applied = true;
-                // Advance the persisted baseline to the post-projection
-                // document so a restart never re-records an already-applied
-                // remote value as a newer local revision that could beat a
-                // legitimate offline edit.
-                let next = peer_state::extract(candidate).map_err(io::Error::other)?;
-                let mut state = self
-                    .state
-                    .lock()
-                    .map_err(|_| io::Error::other("State lock poisoned"))?;
-                state.baseline = Some(next.clone());
-                if let Ok(mut previous) = self.previous.lock() {
-                    *previous = next;
-                }
+                // Capture the post-projection baseline here, but apply it only
+                // after the workspace write commits (below). Advancing it
+                // inside the transaction — before the rename can fail — would
+                // leave the baseline ahead of the document on a failed write,
+                // and the next tick would re-record the old value as a new
+                // local revision (issue #105 review r2 F3(A)).
+                applied_extract = Some(peer_state::extract(candidate).map_err(io::Error::other)?);
             }
             Ok(())
         });
@@ -1449,6 +1463,21 @@ impl Inner {
             return Ok(());
         }
         committed.map_err(|error| error.to_string())?;
+        if let Some(next) = applied_extract {
+            // The workspace write committed: advance the baseline to the
+            // post-projection document now, so a restart never re-records an
+            // already-applied remote value as a newer local revision. A failed
+            // write never reaches here, so the baseline is never left ahead of
+            // the document (issue #105 review r2 F3(A)).
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| "State lock poisoned".to_owned())?;
+            state.baseline = Some(next.clone());
+            if let Ok(mut previous) = self.previous.lock() {
+                *previous = next;
+            }
+        }
         self.clear_deferred();
         if captured || recaptured || applied {
             self.publish_records()?;
@@ -1770,16 +1799,19 @@ impl Inner {
             }
         }
         if frame.kind == "state" {
-            let merged = {
-                let state = self
-                    .state
-                    .lock()
-                    .map_err(|_| "State lock poisoned".to_owned())?;
-                peer_state::merge_records(&state.records, &frame.records)?
-            };
-            // Validate the materialized configuration before accepting it.
+            // Read the document first — the store lock is released before the
+            // state lock is taken — so validation has a fresh input without
+            // ever holding the state lock across the store lock. The commit
+            // transaction takes workspace then state; the reverse would invert
+            // that order (issue #105 review r2 F4).
             let document = self.store.document().map_err(|error| error.to_string())?;
-            peer_state::project(&document, &merged)?;
+            // Merge, validate, and install under one state-lock hold. The old
+            // shape computed the merge, released the lock to validate, then
+            // re-acquired it to install; a second frame or a local capture
+            // could move the record set in that gap and have its edits or
+            // tombstones overwritten by this install (issue #105 review r2
+            // F2). Holding the lock makes the record generation consistent
+            // from merge through install.
             let changed = {
                 let mut state = self
                     .state
@@ -1792,6 +1824,9 @@ impl Inner {
                 if !state.config.enabled || !state.peers.contains_key(peer_id) {
                     return Err("Peer is no longer trusted".to_owned());
                 }
+                let merged = peer_state::merge_records(&state.records, &frame.records)?;
+                // Validate the materialized configuration before accepting it.
+                peer_state::project(&document, &merged)?;
                 if merged != state.records {
                     let latest = merged.values().map(|row| row.clock).max();
                     state.clock = state.clock.max(latest.unwrap_or(state.clock));
@@ -2063,14 +2098,28 @@ async fn run_connection(
     // A revoke or disable that landed during the handshake must not let this
     // connection send the initial snapshot: recheck trust before the first
     // frame and drop the connection if the peer is gone (issue #105 review
-    // r2 F5). The check sits between registration and the first send so a
-    // revoke is caught either before registering or right after.
+    // r2 F5). This is a point-in-time check, not serialization against a
+    // concurrent revoke — see the cancel check below for the exact window it
+    // leaves open.
     {
         let state = inner.state.lock().expect("State lock");
         if !state.config.enabled || !state.peers.contains_key(&peer_id) {
             cleanup(&inner, &peer_id, generation);
             return;
         }
+    }
+    // Narrow the admission further: a revoke or replacement that completed
+    // after the trust check but before the first send has already set the
+    // cancel signal, so checking it here drops the connection instead of
+    // sending the initial snapshot to a peer that was just revoked. This is
+    // still not serialization: a revoke landing after this read but during
+    // the async send below still delivers one snapshot before the cancel
+    // branch tears the connection down. Serializing the send against revoke
+    // would need the trust/cancel decision held across the async write, which
+    // a std lock cannot do and the synchronous revoke() cannot await.
+    if *cancel_rx.borrow() {
+        cleanup(&inner, &peer_id, generation);
+        return;
     }
     if let Some(value) = initial
         && let Ok(frame) = channel.seal(&value)
@@ -2224,6 +2273,73 @@ mod tests {
         assert!(
             !held_by_snapshot,
             "snapshot() held the peer state lock while waiting for the workspace"
+        );
+    }
+
+    /// Issue #105 review r2 (F3(A)) regression: the peer baseline must advance
+    /// only after the workspace write commits. The old shape advanced the
+    /// in-memory baseline inside the transaction callback, before the rename
+    /// could fail; an interrupted save then left the baseline ahead of the
+    /// document, and the next tick re-issued the old workspace value as a new
+    /// local revision. This injects a save failure before the rename and
+    /// asserts the baseline still matches the document afterwards, so no local
+    /// revision is created for a value the workspace never received.
+    #[test]
+    fn a_failed_projection_commit_does_not_advance_the_baseline() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store =
+            Arc::new(WorkspaceStore::open(&dir.path().join("workspace.json")).expect("open store"));
+        let sync = PeerSync::open(dir.path(), Arc::clone(&store)).expect("open peer sync");
+        let inner = &sync.inner;
+
+        // The baseline starts at the current (fresh) document.
+        let document = store.document().expect("document");
+        let baseline = peer_state::extract(&document).expect("extract");
+        inner.state.lock().expect("state lock").baseline = Some(baseline.clone());
+        *inner.previous.lock().expect("previous lock") = baseline;
+
+        // A remote host record makes the projection differ from the document,
+        // so reconcile attempts to install it.
+        let host = json!({
+            "id": "remote-host-1",
+            "name": "Remote One",
+            "target": "remote-host-1.invalid",
+            "port": 22,
+            "enabled": true,
+        });
+        inner.state.lock().expect("state lock").records.insert(
+            peer_state::key_for("host", "remote-host-1"),
+            RecordRow {
+                clock: 1,
+                peer: "a".repeat(32),
+                deleted: false,
+                value: Some(host),
+            },
+        );
+
+        // Fail the workspace write before the rename (an interrupted save).
+        crate::workspace_store::set_save_fault(1);
+        let result = inner.reconcile_inner();
+        crate::workspace_store::set_save_fault(0);
+        assert!(
+            result.is_err(),
+            "the injected save fault should fail the reconcile commit"
+        );
+
+        // The failed write must not have advanced the baseline: it still
+        // matches the (unchanged) document, so the next tick never re-issues
+        // the old value as a new local revision.
+        let current = peer_state::extract(&store.document().expect("document")).expect("extract");
+        let baseline = inner.state.lock().expect("state lock").baseline.clone();
+        assert_eq!(
+            baseline.as_ref(),
+            Some(&current),
+            "the failed commit advanced the baseline past the document"
+        );
+        assert_eq!(
+            &*inner.previous.lock().expect("previous lock"),
+            &current,
+            "the failed commit advanced `previous` past the document"
         );
     }
 }
