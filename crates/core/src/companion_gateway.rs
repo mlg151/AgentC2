@@ -42,6 +42,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
+    attention_log::{AttentionLog, Item},
     cleanup::CleanupService,
     companion_access::{AccessError, AccessState, Invitation},
     companion_wire::{MAX_MESSAGE_BYTES, Message, Request, SOCKET_PATH},
@@ -95,12 +96,20 @@ struct Gateway {
     /// keeps the read-only refusal of `chat:*` methods.
     chats: Option<Arc<Chats>>,
     assets: CompanionAssets,
-    /// Attention ids the phone acknowledged for the life of this listener.
+    /// Attention ids acknowledged for this listener's lifetime that are not
+    /// in the shared store — observer-raised alerts live and die with it.
     acknowledged: std::sync::Mutex<std::collections::HashSet<String>>,
     /// The desktop's cleanup service, shared so the phone can preview and
     /// confirm saved-history cleanup through the same state machine the
     /// desktop drives. `None` keeps the read-only refusal of `cleanup:*`.
     cleanup: Option<Arc<CleanupService>>,
+    /// The shared inbox the desktop also commits to, so phone and desktop
+    /// acknowledgements land in one store and survive a desktop restart.
+    /// None keeps memory-only behaviour.
+    attention: Option<Arc<AttentionLog>>,
+    /// The live attention list every socket reads: seeded from the shared
+    /// store and reloaded after each committed acknowledgement.
+    attention_list: Arc<Mutex<Value>>,
 }
 
 /// The cleanup service plus its event fan-out. The desktop builds one service
@@ -112,13 +121,82 @@ pub struct CleanupGateway {
     pub events: broadcast::Sender<(String, Value)>,
 }
 
+/// The workspace-qualified host id the shared inbox's session keys use,
+/// matching the observer's inventory keys: the store's first configured host
+/// when shared, otherwise the preview terminal's own host.
+fn attention_host_id(terminal: Option<&ObservedTerminal>, bootstrap: &Bootstrap) -> String {
+    terminal
+        .map(|source| {
+            source
+                .workspace_host_id
+                .as_deref()
+                .unwrap_or(source.host_id.as_str())
+                .to_owned()
+        })
+        .or_else(|| {
+            bootstrap
+                .settings
+                .get("hosts")
+                .and_then(Value::as_array)
+                .and_then(|hosts| hosts.first())
+                .and_then(|host| host.get("id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "default".into())
+}
+
+/// Map the shared store's persisted items onto the phone's attention shape:
+/// host-qualified session keys (so the PWA's visibility filter matches
+/// inventory rows), stable item ids, and identifier fields only — never
+/// message text.
+fn seed_attention(items: &[Item], host_id: &str) -> Value {
+    Value::Array(
+        items
+            .iter()
+            .map(|item| {
+                json!({
+                    // A pre-id state file still loads; give its items a
+                    // stable derived id so the phone can acknowledge them.
+                    "id": if item.id.is_empty() { format!("legacy:{}", item.signature) } else { item.id.clone() },
+                    "sessionKey": format!("{host_id}/tmux:{}", item.session),
+                    "hostId": host_id,
+                    "title": item.session,
+                    "provider": if item.provider.is_empty() { "terminal" } else { item.provider.as_str() },
+                    "createdAt": item.at,
+                    "acknowledged": item.acknowledged,
+                    "requestId": item.request_id,
+                    "signature": item.signature,
+                    "kind": item.kind,
+                    "confidence": item.confidence,
+                    "detail": item.detail,
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// The live attention list, tolerating a poisoned lock the way every other
+/// shared lock here does.
+fn current_attention(list: &Arc<Mutex<Value>>) -> Value {
+    list.lock().map(|list| list.clone()).unwrap_or_default()
+}
+
 /// The phone-safe bootstrap with live workspace metadata: when the gateway
 /// shares the writable store, the metadata the phone sees reflects the store
 /// rather than a startup copy, so desktop edits propagate to the phone. An
 /// unreadable store falls back to the startup copy.
-fn live_bootstrap(bootstrap: &Bootstrap, workspace: Option<&Arc<WorkspaceStore>>) -> Bootstrap {
+fn live_bootstrap(
+    bootstrap: &Bootstrap,
+    attention: &Value,
+    workspace: Option<&Arc<WorkspaceStore>>,
+) -> Bootstrap {
     let Some(workspace) = workspace else {
-        return bootstrap.clone();
+        return Bootstrap {
+            settings: bootstrap.settings.clone(),
+            metadata: bootstrap.metadata.clone(),
+            attention: attention.clone(),
+        };
     };
     let metadata = workspace
         .metadata_summary()
@@ -126,7 +204,7 @@ fn live_bootstrap(bootstrap: &Bootstrap, workspace: Option<&Arc<WorkspaceStore>>
     Bootstrap {
         settings: bootstrap.settings.clone(),
         metadata,
-        attention: bootstrap.attention.clone(),
+        attention: attention.clone(),
     }
 }
 
@@ -137,15 +215,11 @@ fn live_bootstrap(bootstrap: &Bootstrap, workspace: Option<&Arc<WorkspaceStore>>
 /// workspace identity. Without a store the inventory is served unchanged.
 fn observed_inventory(
     terminal: Option<&ObservedTerminal>,
-    bootstrap: &Bootstrap,
+    attention: &Value,
     acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
     workspace: Option<&Arc<WorkspaceStore>>,
 ) -> Value {
-    let inventory = observer::inventory(
-        terminal,
-        &bootstrap.attention,
-        acknowledged_ids(acknowledged),
-    );
+    let inventory = observer::inventory(terminal, attention, acknowledged_ids(acknowledged));
     if let (Some(terminal), Some(workspace)) = (terminal, workspace)
         && let Some(rows) = inventory.get("sessions").and_then(Value::as_array)
     {
@@ -176,6 +250,7 @@ pub async fn serve(
     revocation_log: Option<RevocationLog>,
     invitation: Option<Invitation>,
     cleanup: Option<CleanupGateway>,
+    attention: Option<Arc<AttentionLog>>,
 ) -> io::Result<()> {
     if listener.local_addr()?.ip() != Ipv4Addr::LOCALHOST {
         return Err(io::Error::new(
@@ -224,6 +299,16 @@ pub async fn serve(
             )
         })
         .collect();
+    // The phone seeds its inbox from the shared store the desktop commits to,
+    // so both clients see one list and phone acknowledgements survive a
+    // desktop restart. Without a store the startup copy stands in.
+    let attention_seed = match &attention {
+        Some(store) => seed_attention(
+            &store.load()?.items,
+            &attention_host_id(terminal.as_ref(), &bootstrap),
+        ),
+        None => bootstrap.attention.clone(),
+    };
     let router = Router::new()
         .route(STATE_PATH, get(http_state))
         .route("/api/v1/pair", post(pairing::pair).fallback(static_asset))
@@ -237,6 +322,8 @@ pub async fn serve(
             revocation_log,
             pairing: invitation.map(Pairing::new).map(Mutex::new),
             acknowledged: std::sync::Mutex::new(std::collections::HashSet::new()),
+            attention,
+            attention_list: Arc::new(Mutex::new(attention_seed)),
             bootstrap,
             workspace,
             events: events_tx,
@@ -364,6 +451,7 @@ async fn http_state(State(gateway): State<Arc<Gateway>>, uri: Uri, headers: Head
     match gateway.authorize(&headers, false) {
         Ok(_) if uri.query().is_none() => Json(live_bootstrap(
             &gateway.bootstrap,
+            &current_attention(&gateway.attention_list),
             gateway.workspace.as_ref(),
         ))
         .into_response(),
@@ -419,6 +507,8 @@ async fn upgrade(
                 gateway.stopped.clone(),
                 gateway.terminal.as_ref(),
                 &gateway.acknowledged,
+                gateway.attention_list.clone(),
+                gateway.attention.as_ref(),
                 gateway.events.clone(),
                 client_name,
                 chats,
@@ -441,6 +531,8 @@ async fn connection(
     stopped: watch::Receiver<()>,
     terminal: Option<&ObservedTerminal>,
     acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
+    attention_list: Arc<Mutex<Value>>,
+    attention: Option<&Arc<AttentionLog>>,
     events_tx: broadcast::Sender<(String, Value)>,
     client_name: String,
     chats: Option<Arc<Chats>>,
@@ -462,6 +554,8 @@ async fn connection(
         stopped,
         terminal,
         acknowledged,
+        attention_list,
+        attention,
         events_tx,
         client_id.clone(),
         chat_rx,
@@ -484,6 +578,8 @@ async fn connection_session(
     mut stopped: watch::Receiver<()>,
     terminal: Option<&ObservedTerminal>,
     acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
+    attention_list: Arc<Mutex<Value>>,
+    attention: Option<&Arc<AttentionLog>>,
     events_tx: broadcast::Sender<(String, Value)>,
     client_id: String,
     mut chat_rx: tokio::sync::mpsc::UnboundedReceiver<Push>,
@@ -504,7 +600,9 @@ async fn connection_session(
         (display, closed)
     });
     // One identity per socket, announced once and reused for every control frame.
-    let connected = live_bootstrap(bootstrap, workspace);
+    // The caller registers and passes the client_id (live chat keys handles by
+    // it), so this socket reuses it instead of minting a second identity.
+    let connected = live_bootstrap(bootstrap, &current_attention(&attention_list), workspace);
     if expired(&mut socket, expires_at).await
         || !send_json(
             &mut socket,
@@ -622,7 +720,12 @@ async fn connection_session(
                     &mut socket,
                     Message::Event {
                         event: "inventory:updated",
-                        value: observed_inventory(terminal, bootstrap, acknowledged, workspace),
+                        value: observed_inventory(
+                            terminal,
+                            &current_attention(&attention_list),
+                            acknowledged,
+                            workspace,
+                        ),
                     },
                 ).await { break; }
                 continue;
@@ -706,13 +809,25 @@ async fn connection_session(
                     &mut socket,
                     Message::Reply {
                         id: &request.id,
-                        result: Some(live_bootstrap(bootstrap, workspace)),
+                        result: Some(live_bootstrap(
+                            bootstrap,
+                            &current_attention(&attention_list),
+                            workspace,
+                        )),
                     },
                 )
                 .await
             }
             Ok(request) if request.method == "session:pin" => {
-                handle_session_pin(&mut socket, &request, workspace, bootstrap, &events_tx).await
+                handle_session_pin(
+                    &mut socket,
+                    &request,
+                    workspace,
+                    bootstrap,
+                    &current_attention(&attention_list),
+                    &events_tx,
+                )
+                .await
             }
             Ok(request) if request.method == "inventory" => {
                 send_json(
@@ -721,7 +836,7 @@ async fn connection_session(
                         id: &request.id,
                         result: Some(observed_inventory(
                             terminal,
-                            bootstrap,
+                            &current_attention(&attention_list),
                             acknowledged,
                             workspace,
                         )),
@@ -731,29 +846,95 @@ async fn connection_session(
             }
             Ok(request) if request.method == "acknowledge" => {
                 // Idempotent: an unknown or already-acknowledged id still
-                // succeeds, as the deployed `acknowledge` does.
+                // succeeds, as the deployed `acknowledge` does. Storage
+                // failures are reported, never swallowed.
                 let target = request.args.first().and_then(Value::as_str);
-                if let Some(target) = target
-                    && let Ok(mut ids) = acknowledged.lock()
-                {
-                    if target == "all" {
-                        ids.insert("all".into());
+                let mut failure: Option<String> = None;
+                if let Some(target) = target {
+                    // Bulk "all" acknowledges the concrete items present at
+                    // commit time — never a flag that would hide future
+                    // alerts, as the deployed store's snapshot does.
+                    let present: Vec<String> = observer::inventory(
+                        terminal,
+                        &current_attention(&attention_list),
+                        acknowledged_ids(acknowledged),
+                    )
+                    .get("attention")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| {
+                                item.get("id").and_then(Value::as_str).map(str::to_owned)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                    let ids: Vec<String> = if target == "all" {
+                        present
                     } else {
-                        ids.insert(target.to_owned());
+                        vec![target.to_owned()]
+                    };
+                    let mut stored: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    if let Some(store) = attention {
+                        match store.acknowledge_item_ids(&ids) {
+                            Ok(matched) => stored = matched.into_iter().collect(),
+                            Err(error) => {
+                                failure =
+                                    Some(format!("Could not save the acknowledgement: {error}"))
+                            }
+                        }
+                    }
+                    if failure.is_none() {
+                        // Observer-raised ids are not in the shared store;
+                        // they live for this listener's lifetime.
+                        if let Ok(mut cache) = acknowledged.lock() {
+                            for id in &ids {
+                                if !stored.contains(id) {
+                                    cache.insert(id.clone());
+                                }
+                            }
+                        }
+                        // Publish the updated inbox: reload the single store
+                        // into the shared list every socket reads.
+                        if let Some(store) = attention {
+                            match store.load() {
+                                Ok(state) => {
+                                    let host = attention_host_id(terminal, bootstrap);
+                                    if let Ok(mut current) = attention_list.lock() {
+                                        *current = seed_attention(&state.items, &host);
+                                    }
+                                }
+                                Err(error) => {
+                                    failure = Some(format!("Could not reload the inbox: {error}"))
+                                }
+                            }
+                        }
                     }
                 }
-                send_json(
-                    &mut socket,
-                    Message::Reply {
-                        id: &request.id,
-                        result: Some(observer::inventory(
-                            terminal,
-                            &bootstrap.attention,
-                            acknowledged_ids(acknowledged),
-                        )),
-                    },
-                )
-                .await
+                if let Some(failure) = failure {
+                    send_json_error(&mut socket, Some(&request.id), &failure).await
+                } else {
+                    // The reply carries the updated inbox to the acking
+                    // phone; the desktop reads the same store on its next
+                    // poll, and every other socket re-reads the live list on
+                    // its next inventory, so no fanout is needed here — the
+                    // v1 wire keeps strict request/reply interleaving.
+                    send_json(
+                        &mut socket,
+                        Message::Reply {
+                            id: &request.id,
+                            result: Some(observed_inventory(
+                                terminal,
+                                &current_attention(&attention_list),
+                                acknowledged,
+                                workspace,
+                            )),
+                        },
+                    )
+                    .await
+                }
             }
             Ok(request) if CLEANUP_METHODS.contains(&request.method.as_str()) => {
                 handle_cleanup_request(&mut socket, &request, cleanup).await
@@ -1184,6 +1365,7 @@ async fn handle_session_pin(
     request: &Request,
     workspace: Option<&Arc<WorkspaceStore>>,
     bootstrap: &Bootstrap,
+    attention: &Value,
     events: &broadcast::Sender<(String, Value)>,
 ) -> bool {
     let (Some(key), Some(pinned)) = (
@@ -1210,7 +1392,7 @@ async fn handle_session_pin(
                 "session:pinned".to_owned(),
                 json!({"key": key, "pinned": pinned}),
             ));
-            let state = live_bootstrap(bootstrap, Some(workspace));
+            let state = live_bootstrap(bootstrap, attention, Some(workspace));
             let _ = events.send((
                 "state:updated".to_owned(),
                 json!({
