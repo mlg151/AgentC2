@@ -454,12 +454,33 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: .github/scripts/test-rust-nsis.ps1 target/debug/bundle
+      - name: Provision native tmux on Intel macOS
+        if: runner.os == 'macOS' && runner.arch == 'X64'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          # Homebrew no longer bottles tmux's Intel dependency tree on this runner.
+          # Use the native conda-forge binary in a disposable prefix instead.
+          tool="$RUNNER_TEMP/micromamba"
+          prefix="$RUNNER_TEMP/preview-tmux"
+          curl --fail --silent --show-error --location --max-time 60 \
+            https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-0/micromamba-osx-64 -o "$tool"
+          printf '%s  %s\n' 8421462a1ef1df9f7acd114f9e2a24c1332ce4f4e29f44465b4acb44e2755172 "$tool" | shasum -a 256 -c -
+          chmod u+x "$tool"
+          mkdir -p "$RUNNER_TEMP/tmux-mamba"
+          HOME="$RUNNER_TEMP/tmux-mamba" MAMBA_ROOT_PREFIX="$RUNNER_TEMP/tmux-mamba" "$tool" create --yes --no-rc \
+            --override-channels -c https://conda.anaconda.org/conda-forge -p "$prefix" 'tmux=3.8_=hc40d260_2'
+          arch=$(lipo -archs "$prefix/bin/tmux")
+          echo "Native fixture tmux architecture: $arch"
+          test "$arch" = x86_64
+          "$prefix/bin/tmux" -V
+          printf '%s\n' "$prefix/bin" >>"$GITHUB_PATH"
       - name: Mount/extract and test native PTYs from the DMG and ZIP packages
         if: runner.os == 'macOS'
         timeout-minutes: 8
         shell: bash
         run: |
-          command -v tmux >/dev/null || brew install tmux
+          if [[ "$RUNNER_ARCH" == ARM64 ]]; then command -v tmux >/dev/null || brew install tmux; fi
           bash .github/scripts/test-rust-macos.sh target/debug/bundle
       - name: Retain the exact tested Rust packages and hashes
         if: always()
