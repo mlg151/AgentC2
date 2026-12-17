@@ -1090,3 +1090,48 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
     assert_eq!(entry["pinned"], json!(true));
     assert_eq!(entry["project"], json!("desktop project"));
 }
+
+async fn send_request(socket: &mut Socket, value: Value) -> Value {
+    socket
+        .send(Message::Text(value.to_string().into()))
+        .await
+        .unwrap();
+    message(socket).await
+}
+
+#[tokio::test]
+async fn lifecycle_mutations_are_deduplicated_per_device_and_request_id() {
+    let server = Fixture::start(CompanionAssets::default()).await;
+    let mut socket = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
+    assert_eq!(message(&mut socket).await["event"], "connected");
+    // The design refusal of `create` is a recorded mutation outcome: a retry
+    // with the same id replays the identical frame instead of running again.
+    let create = json!({"id":"create-1","method":"create","args":["preset"]});
+    let first = send_request(&mut socket, create.clone()).await;
+    assert_eq!(
+        first["error"],
+        "Creating sessions needs launch presets and the provider CLI on the host. Create it from the desktop, then attach here."
+    );
+    assert_eq!(send_request(&mut socket, create).await, first);
+    // A different payload under the same id is a collision, never a re-run.
+    let collision = json!({"id":"create-1","method":"create","args":["other"]});
+    assert_eq!(
+        send_request(&mut socket, collision).await["error"],
+        "Request ID was already used"
+    );
+    // A different request id is unaffected by the recorded row.
+    let fresh = json!({"id":"create-2","method":"create","args":["preset"]});
+    assert_eq!(
+        send_request(&mut socket, fresh).await["error"],
+        first["error"]
+    );
+    // Reads are not deduplicated: the same read id can be reused freely.
+    for _ in 0..2 {
+        let read = json!({"id":"read-1","method":"state","args":[]});
+        assert_eq!(
+            send_request(&mut socket, read.clone()).await["result"]["attention"],
+            json!([])
+        );
+    }
+    socket.close(None).await.unwrap();
+}

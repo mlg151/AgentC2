@@ -2,10 +2,13 @@
 //! loopback socket, a phone-safe bootstrap, and optionally a terminal to observe.
 
 mod assets;
+mod ledger;
 mod observer;
 mod pairing;
 mod revocations;
 pub use assets::CompanionAssets;
+pub use ledger::PersistedEntry;
+use ledger::RequestLedger;
 use observer::View;
 pub use observer::{ObservedTerminal, RenameSession, StopSession};
 use pairing::Pairing;
@@ -89,6 +92,11 @@ struct Gateway {
     stopped: watch::Receiver<()>,
     terminal: Option<ObservedTerminal>,
     assets: CompanionAssets,
+    /// The deployed v1 request-deduplication ledger: every mutating request
+    /// runs at most once per (device, request id), and replays its recorded
+    /// outcome on a retry. In memory for the preview; the production gateway
+    /// persists it into the deployed file.
+    ledger: RequestLedger,
     /// Attention ids the phone acknowledged for the life of this listener.
     acknowledged: std::sync::Mutex<std::collections::HashSet<String>>,
 }
@@ -213,6 +221,7 @@ pub async fn serve(
             stopped,
             terminal,
             assets,
+            ledger: RequestLedger::new(),
         }));
     axum::serve(listener, router).await
 }
@@ -354,7 +363,7 @@ async fn upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let Ok((_, expires_at, revocation)) = gateway.authorize(&headers, true) else {
+    let Ok((device_id, expires_at, revocation)) = gateway.authorize(&headers, true) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     if uri.query().is_some() {
@@ -381,6 +390,8 @@ async fn upgrade(
                 gateway.terminal.as_ref(),
                 &gateway.acknowledged,
                 gateway.events.clone(),
+                device_id,
+                &gateway.ledger,
             )
             .await;
         })
@@ -397,6 +408,8 @@ async fn connection(
     terminal: Option<&ObservedTerminal>,
     acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
     events_tx: broadcast::Sender<(String, Value)>,
+    device_id: String,
+    ledger: &RequestLedger,
 ) {
     let mut events = events_tx.subscribe();
     if stopped.has_changed().is_err() {
@@ -651,6 +664,51 @@ async fn connection(
                 )
                 .await
             }
+            Ok(request) if LIFECYCLE_METHODS.contains(&request.method.as_str()) => {
+                // The deployed `once` ledger: an uncertain mutation runs at
+                // most once per (device, request id); a retry replays the
+                // recorded outcome instead of repeating the action.
+                let outcome = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => {
+                        close_revoked(&mut socket).await;
+                        None
+                    }
+                    _ = stopped.changed() => {
+                        close_disabled(&mut socket).await;
+                        None
+                    }
+                    _ = &mut deadline => {
+                        close_expired(&mut socket).await;
+                        None
+                    }
+                    outcome = ledger.once(&device_id, &request, || async {
+                        match terminal {
+                            Some(source) => view.lifecycle(source, &request, &client_id).await,
+                            None => Err(match request.method.as_str() {
+                                "create" => {
+                                    "Creating sessions needs launch presets and the provider CLI on the host. Create it from the desktop, then attach here."
+                                }
+                                _ => "Unsupported companion operation",
+                            }
+                            .to_owned()),
+                        }
+                    }) => Some(outcome),
+                };
+                match outcome {
+                    None => false,
+                    Some(Err(error)) => {
+                        send_json_error(&mut socket, Some(&request.id), &error).await
+                    }
+                    Some(Ok(result)) => {
+                        let reply: Message<'_, Value> = Message::Reply {
+                            id: &request.id,
+                            result,
+                        };
+                        send_json(&mut socket, reply).await
+                    }
+                }
+            }
             Ok(request) => match terminal {
                 Some(source)
                     if matches!(
@@ -748,6 +806,12 @@ const TERMINAL_METHODS: [&str; 13] = [
     "session:rename",
     "create",
 ];
+
+/// The mutations the deployed `once` ledger deduplicates: uncertain lifecycle
+/// actions run at most once per (device, request id). The observer's
+/// `lifecycle` handler answers each one and the ledger records the outcome,
+/// so a retry replays it instead of repeating the action.
+const LIFECYCLE_METHODS: [&str; 3] = ["create", "stop", "interrupt"];
 
 fn acknowledged_ids(
     acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,

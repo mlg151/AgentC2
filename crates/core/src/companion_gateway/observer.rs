@@ -181,15 +181,21 @@ impl View {
         expires_at: u64,
         client_id: &str,
     ) -> bool {
-        if request.method == "create" {
-            // Creating a provider session needs a launch preset from settings and
-            // the provider's own command on the host; this preview has neither.
-            return send_json_error(
-                socket,
-                Some(&request.id),
-                "Creating sessions needs launch presets and the provider CLI on the host. Create it from the desktop, then attach here.",
-            )
-            .await;
+        if matches!(request.method.as_str(), "create" | "stop" | "interrupt") {
+            // Lifecycle mutations answer through `lifecycle`, which returns the
+            // reply so the gateway's deduplication ledger can record the
+            // outcome before the frame travels.
+            let reply = self.lifecycle(source, &request, client_id).await;
+            return match reply {
+                Ok(()) => {
+                    let msg: Message<'_, ()> = Message::Reply {
+                        id: &request.id,
+                        result: None,
+                    };
+                    send_json(socket, msg).await
+                }
+                Err(error) => send_json_error(socket, Some(&request.id), &error).await,
+            };
         }
         // The first argument is the opaque handle from `terminal:open`, never the
         // session name; passing a name yields "Terminal view not found".
@@ -509,16 +515,33 @@ impl View {
                     }
                 }
             }
+            _ => {
+                send_json_error(socket, Some(&request.id), "Unsupported companion operation").await
+            }
+        }
+    }
+
+    /// The lifecycle mutations the deployed `once` ledger deduplicates. They
+    /// return their reply instead of sending it, so the gateway records the
+    /// outcome before the frame travels and a retry replays it rather than
+    /// repeating an uncertain action.
+    pub(super) async fn lifecycle(
+        &mut self,
+        source: &ObservedTerminal,
+        request: &Request,
+        client_id: &str,
+    ) -> Result<(), String> {
+        match request.method.as_str() {
+            "create" => {
+                // Creating a provider session needs a launch preset from settings and
+                // the provider's own command on the host; this preview has neither.
+                Err("Creating sessions needs launch presets and the provider CLI on the host. Create it from the desktop, then attach here.".to_owned())
+            }
             "stop" | "interrupt" => {
                 // Only a session this preview created is its to end, and the
                 // phone must be its controller. Mirrors the deployed guard.
                 if !source.managed || !self.control.permits(client_id) {
-                    return send_json_error(
-                        socket,
-                        Some(&request.id),
-                        "This action is only available for AgentC2 sessions",
-                    )
-                    .await;
+                    return Err("This action is only available for AgentC2 sessions".to_owned());
                 }
                 if request.method == "interrupt" {
                     // Interrupt sends Ctrl-C through the client, which the
@@ -526,50 +549,21 @@ impl View {
                     if let Some(input) = &source.input {
                         let _ = input.send(Input::Write(vec![0x03]));
                     }
-                    let reply: Message<'_, ()> = Message::Reply {
-                        id: &request.id,
-                        result: None,
-                    };
-                    return send_json(socket, reply).await;
+                    return Ok(());
                 }
                 let Some(stop) = &source.stop else {
-                    return send_json_error(
-                        socket,
-                        Some(&request.id),
-                        "Stopping is unavailable in this preview",
-                    )
-                    .await;
+                    return Err("Stopping is unavailable in this preview".to_owned());
                 };
                 let (reply, result) = tokio::sync::oneshot::channel();
                 if stop.send(reply).is_err() {
-                    return send_json_error(
-                        socket,
-                        Some(&request.id),
-                        "Stopping is unavailable in this preview",
-                    )
-                    .await;
+                    return Err("Stopping is unavailable in this preview".to_owned());
                 }
                 match result.await {
-                    Ok(Ok(())) => {
-                        let msg: Message<'_, ()> = Message::Reply {
-                            id: &request.id,
-                            result: None,
-                        };
-                        send_json(socket, msg).await
-                    }
-                    _ => {
-                        send_json_error(
-                            socket,
-                            Some(&request.id),
-                            "The session could not be stopped",
-                        )
-                        .await
-                    }
+                    Ok(Ok(())) => Ok(()),
+                    _ => Err("The session could not be stopped".to_owned()),
                 }
             }
-            _ => {
-                send_json_error(socket, Some(&request.id), "Unsupported companion operation").await
-            }
+            _ => unreachable!("the gateway routes only lifecycle methods here"),
         }
     }
 
