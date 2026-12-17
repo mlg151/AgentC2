@@ -1,7 +1,10 @@
 //! Desktop orchestration surface for issue #103: the CENTCOM and SPECOPS
-//! engines behind the preview's IPC, with the data directories the deployed
-//! Electron service uses (`AGENTC2_DATA_DIR`, else `~/.agentc2/{centcom,specops}`)
-//! so in-flight state carries across a restart or an upgrade from Electron.
+//! engines behind the preview's IPC. The preview is a validation tool, so it
+//! never opens or writes the deployed Electron stores (`AGENTC2_DATA_DIR` or
+//! `~/.agentc2`); it keeps its state in an explicitly separate preview
+//! directory so a sandbox can never clobber an in-flight operator store.
+//! Cross-host upgrade inheritance stays out of scope until real wiring and
+//! handoff are proven.
 //!
 //! The preview is a sandbox: it has no live SSH/tmux/GitHub host. The adapters
 //! below are deliberately honest — they record what an operator approved and
@@ -79,7 +82,7 @@ impl AutomationAdapter for PreviewAutomations {
 /// available so an operator can inspect durable mission records.
 struct PreviewHost;
 
-const PREVIEW_NO_HOST: &str = "The preview has no live GitHub host; configure AGENTC2_DATA_DIR and a host to run SPECOPS missions.";
+const PREVIEW_NO_HOST: &str = "The preview has no live GitHub host; SPECOPS missions need a reviewed, authorized host before they can run.";
 
 impl SpecopsHost for PreviewHost {
     fn run_remote(&self, _payload: &Value, _host_id: &str) -> Result<Value, String> {
@@ -116,24 +119,25 @@ impl SpecopsHost for PreviewHost {
     }
 }
 
-/// The two orchestration engines the preview serves, opened from the deployed
-/// data directories so state carries across restart and upgrade.
+/// The two orchestration engines the preview serves, opened from an isolated
+/// preview directory so they never touch a deployed operator store.
 pub struct Orchestration {
     pub centcom: Mutex<CentcomEngine>,
     pub specops: Mutex<SpecopsEngine>,
 }
 
 impl Orchestration {
-    /// The base data directory: `AGENTC2_DATA_DIR` when set, else `~/.agentc2`,
-    /// matching the deployed Electron service so an upgrade inherits state.
-    pub fn base_directory(home: &Path) -> std::path::PathBuf {
-        std::env::var_os("AGENTC2_DATA_DIR")
-            .filter(|value| !value.is_empty())
-            .map_or_else(|| home.join(".agentc2"), std::path::PathBuf::from)
+    /// The preview's own data directory. The `--orchestration` surface is a
+    /// validation tool and must never open or write the deployed Electron
+    /// stores, so it keeps its state here — explicitly separate from
+    /// `AGENTC2_DATA_DIR` and `~/.agentc2` — reusing the engines' private-file
+    /// conventions (0700 directory, 0600 files, atomic rename).
+    pub fn preview_directory(home: &Path) -> std::path::PathBuf {
+        home.join(".agentc2-preview")
     }
 
     pub fn open(home: &Path) -> Result<Self, String> {
-        let base = Self::base_directory(home);
+        let base = Self::preview_directory(home);
         let centcom = CentcomEngine::open_with(
             base.join("centcom"),
             default_operations(),
