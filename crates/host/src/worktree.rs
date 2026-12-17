@@ -945,6 +945,17 @@ impl Service {
                     && record.get("state").and_then(Value::as_str) == Some("ready")
             })
             && sitrep.is_none();
+        if payload["recoverSitrep"] == true
+            && (!recovery
+                || !payload["expectedSitrepRequestDigest"]
+                    .as_str()
+                    .is_some_and(wt::valid_sha256_hex)
+                || record.as_ref().is_none_or(|existing| {
+                    existing["requestDigest"] != payload["expectedSitrepRequestDigest"]
+                }))
+        {
+            return Err("SitRep recovery record changed; review it again".to_owned());
+        }
         if let Some(existing) = &record {
             let digest_matches = existing.get("requestDigest") == Some(&json!(digest));
             let identity = existing.get("path") == Some(&json!(path_text))

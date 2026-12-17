@@ -46,7 +46,7 @@ fn the_submit_gate_requires_repository_base_ref_and_a_valid_slug() {
 
 #[test]
 fn the_worktree_object_carries_the_deployed_fields() {
-    let object = worktree_object("abc123", "/repo", "HEAD", "task", false);
+    let object = worktree_object("abc123", "/repo", "HEAD", "task", None);
     assert_eq!(
         object,
         json!({
@@ -103,13 +103,14 @@ fn the_diff_scope_and_hunk_payload_carry_the_deployed_keys() {
 
 #[test]
 fn the_recover_flag_is_sent_only_when_set() {
-    let plain = worktree_object("abc123", "/repo", "HEAD", "task", false);
+    let plain = worktree_object("abc123", "/repo", "HEAD", "task", None);
     assert!(plain.get("recoverSitrep").is_none());
-    let recovering = worktree_object("abc123", "/repo", "HEAD", "task", true);
-    assert_eq!(
-        recovering.get("recoverSitrep"),
-        Some(&serde_json::json!(true))
-    );
+    let digest = "a".repeat(64);
+    let record = serde_json::json!({"sitrepSource":{"hostId":"local","operationId":"source"},"requestDigest":digest});
+    let recovery = worktree_ui::sitrep_recovery_digest(&record).unwrap();
+    let recovering = worktree_object("abc123", "/repo", "HEAD", "task", Some(recovery));
+    assert_eq!(recovering["recoverSitrep"], serde_json::json!(true));
+    assert_eq!(recovering["expectedSitrepRequestDigest"], digest);
 }
 
 #[test]

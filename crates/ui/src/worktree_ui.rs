@@ -32,7 +32,7 @@ pub fn worktree_object(
     repository: &str,
     base_ref: &str,
     slug: &str,
-    recover_sitrep: bool,
+    recover_sitrep: Option<&str>,
 ) -> Value {
     let mut object = json!({
         "operationId": operation_id,
@@ -42,10 +42,21 @@ pub fn worktree_object(
     });
     // The deployed dialog sends the flag only when set; an absent key and
     // false must not diverge on the recovery path.
-    if recover_sitrep {
+    if let Some(digest) = recover_sitrep {
         object["recoverSitrep"] = json!(true);
+        object["expectedSitrepRequestDigest"] = json!(digest);
     }
     object
+}
+
+pub fn sitrep_recovery_digest(record: &Value) -> Option<&str> {
+    record["sitrepSource"].as_object()?;
+    record["requestDigest"].as_str().filter(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 /// The deployed retry button: offered for a record that can still be

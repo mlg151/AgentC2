@@ -105,6 +105,7 @@ pub fn prepare_launch(
                 .cloned()
                 .unwrap_or(Value::Null),
             "recoverSitrep": worktree.get("recoverSitrep").cloned().unwrap_or(Value::Null),
+            "expectedSitrepRequestDigest": worktree.get("expectedSitrepRequestDigest").cloned().unwrap_or(Value::Null),
             "rustExerciseId": worktree.get("rustExerciseId").cloned().unwrap_or(Value::Null),
         });
         service()?.prepare(&payload)

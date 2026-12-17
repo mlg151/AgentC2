@@ -450,11 +450,33 @@ fn sitrep_patch_applies_once_and_recovers_without_reapplying() {
     let mut recovery = fixture.payload(12);
     recovery["instructions"] = json!("Re-entered objective");
     recovery["recoverSitrep"] = json!(true);
+    let restarted = Service::open(fixture.root.path().join("owned"));
+    let listed = restarted
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|record| record["operationId"] == recovery["operationId"])
+        .unwrap();
+    assert!(listed["sitrepSource"].is_object());
+    assert!(
+        restarted
+            .prepare(&recovery)
+            .unwrap_err()
+            .contains("recovery record changed")
+    );
+    recovery["expectedSitrepRequestDigest"] = json!("0".repeat(64));
+    assert!(
+        restarted
+            .prepare(&recovery)
+            .unwrap_err()
+            .contains("recovery record changed")
+    );
+    recovery["expectedSitrepRequestDigest"] = listed["requestDigest"].clone();
     std::fs::write(worktree_12.join("README.md"), "unexpected change\n").unwrap();
-    let error = fixture.service.prepare(&recovery).unwrap_err();
+    let error = restarted.prepare(&recovery).unwrap_err();
     assert!(error.contains("changed after transfer"), "{error}");
     std::fs::write(worktree_12.join("README.md"), "fixture\nhandoff\n").unwrap();
-    let recovered = fixture.service.prepare(&recovery).unwrap();
+    let recovered = restarted.prepare(&recovery).unwrap();
     assert_eq!(
         recovered["worktree"]["sitrepSource"]["operationId"],
         json!("source")
