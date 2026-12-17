@@ -662,8 +662,19 @@ elif [[ ${AGENTC2_PREVIEW_CHECK_ATTENTION:-0} == 1 || ${AGENTC2_PREVIEW_CHECK_CR
   :
 else
   # The reply is typed before any resize, so wait for it without a crop; the
-  # workspace sidebar is present only in workspace mode.
-  wait_rendered 'RECEIVED AGENTC2' "$evidence/round-trip.png"
+  # workspace sidebar is present only in workspace mode. When OCR abstains on a
+  # dark capture, the pane is the authority: it distinguishes "the keystrokes
+  # never arrived" from "they arrived but this capture could not be read", which
+  # the screenshot alone cannot.
+  if ! wait_rendered 'RECEIVED AGENTC2' "$evidence/round-trip.png"; then
+    tmux_cmd capture-pane -p -t "$pane" >"$evidence/round-trip-pane.txt"
+    if grep -Fq 'RECEIVED AGENTC2' "$evidence/round-trip-pane.txt"; then
+      printf 'Round-trip: input arrived in the pane, but the screenshot OCR could not read it; see %s\n' "$evidence/round-trip-pane.txt" >&2
+    else
+      printf 'Round-trip: the typed input never reached the pane; see %s\n' "$evidence/round-trip-pane.txt" >&2
+    fi
+    exit 1
+  fi
   before=$(tmux_cmd display-message -p -t "$pane" '#{pane_width}x#{pane_height}')
   xdotool windowsize "$window" 850 520
   for _ in {1..40}; do
