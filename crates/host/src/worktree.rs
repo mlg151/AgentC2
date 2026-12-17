@@ -70,7 +70,9 @@ enum Outcome {
         stderr: Vec<u8>,
     },
     TimedOut,
-    LimitExceeded,
+    LimitExceeded {
+        stderr: bool,
+    },
 }
 
 enum Chunk {
@@ -82,7 +84,7 @@ enum Chunk {
 fn spawn_reader<R: Read + Send + 'static>(
     stream: Option<R>,
     is_stdout: bool,
-    sender: mpsc::Sender<Chunk>,
+    sender: mpsc::SyncSender<Chunk>,
 ) {
     thread::spawn(move || {
         let mut stream = match stream {
@@ -119,6 +121,14 @@ fn run_capped(
     stderr_limit: usize,
 ) -> io::Result<Outcome> {
     let mut command = Command::new(program);
+    if program == "git" {
+        command
+            .args(["-c", "core.fsmonitor=false"])
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_WORK_TREE");
+    }
     command
         .args(args)
         .stdin(if stdin.is_some() {
@@ -138,7 +148,7 @@ fn run_capped(
             let _ = sink.write_all(&data);
         });
     }
-    let (sender, receiver) = mpsc::channel::<Chunk>();
+    let (sender, receiver) = mpsc::sync_channel::<Chunk>(4);
     spawn_reader(child.stdout.take(), true, sender.clone());
     spawn_reader(child.stderr.take(), false, sender.clone());
     drop(sender);
@@ -155,7 +165,7 @@ fn run_capped(
                     if stdout.len() > stdout_limit {
                         let _ = child.kill();
                         let _ = child.wait();
-                        return Ok(Outcome::LimitExceeded);
+                        return Ok(Outcome::LimitExceeded { stderr: false });
                     }
                 }
                 Ok(Chunk::Err(bytes)) => {
@@ -163,7 +173,7 @@ fn run_capped(
                     if stderr.len() > stderr_limit {
                         let _ = child.kill();
                         let _ = child.wait();
-                        return Ok(Outcome::LimitExceeded);
+                        return Ok(Outcome::LimitExceeded { stderr: true });
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -171,18 +181,25 @@ fn run_capped(
             }
         }
         if let Some(code) = child.try_wait()? {
-            // The child exited: collect the remaining buffered output with a
-            // short bounded drain so a descendant cannot strand us.
-            let drain_deadline = Instant::now() + Duration::from_millis(250);
-            while Instant::now() < drain_deadline {
-                match receiver.recv_timeout(Duration::from_millis(10)) {
-                    Ok(Chunk::Out(bytes)) => stdout.extend_from_slice(&bytes),
-                    Ok(Chunk::Err(bytes)) => stderr.extend_from_slice(&bytes),
-                    Err(_) => break,
+            // A descendant could keep the pipe open. A timed-out or
+            // truncated drain is never a successful Git/tmux snapshot.
+            loop {
+                match receiver.recv_timeout(timeout.saturating_sub(start.elapsed())) {
+                    Ok(Chunk::Out(bytes)) => {
+                        stdout.extend_from_slice(&bytes);
+                        if stdout.len() > stdout_limit {
+                            return Ok(Outcome::LimitExceeded { stderr: false });
+                        }
+                    }
+                    Ok(Chunk::Err(bytes)) => {
+                        stderr.extend_from_slice(&bytes);
+                        if stderr.len() > stderr_limit {
+                            return Ok(Outcome::LimitExceeded { stderr: true });
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => return Ok(Outcome::TimedOut),
                 }
-            }
-            if stdout.len() > stdout_limit || stderr.len() > stderr_limit {
-                return Ok(Outcome::LimitExceeded);
             }
             return Ok(Outcome::Done {
                 code: code.code().unwrap_or(-1),
@@ -203,7 +220,7 @@ fn run_capped(
 /// back as exit code 127/124 with a message on stderr.
 fn run_tolerant(program: &str, args: &[&str], timeout: Duration) -> (i32, Vec<u8>, Vec<u8>) {
     let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
-    match run_capped(program, &args, None, timeout, usize::MAX, usize::MAX) {
+    match run_capped(program, &args, None, timeout, 2 * 1024 * 1024, STDERR_LIMIT) {
         Ok(Outcome::Done {
             code,
             stdout,
@@ -214,7 +231,11 @@ fn run_tolerant(program: &str, args: &[&str], timeout: Duration) -> (i32, Vec<u8
             Vec::new(),
             format!("Command timed out: {program}").into_bytes(),
         ),
-        Ok(Outcome::LimitExceeded) => (124, Vec::new(), Vec::new()),
+        Ok(Outcome::LimitExceeded { .. }) => (
+            124,
+            Vec::new(),
+            b"Repository command output exceeded the size limit".to_vec(),
+        ),
         Err(_) => (
             127,
             Vec::new(),
@@ -261,107 +282,31 @@ fn diff_git(
     data: Option<&[u8]>,
     limit: usize,
 ) -> Result<Vec<u8>, String> {
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(worktree)
-        .args(args)
-        .stdin(if data.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => return Err(format!("Git diff failed: {error}")),
-    };
-    if let Some(data) = data {
-        let data = data.to_vec();
-        let mut sink = child.stdin.take().expect("piped stdin");
-        thread::spawn(move || {
-            let _ = sink.write_all(&data);
-        });
-    }
-    let (sender, receiver) = mpsc::channel::<Chunk>();
-    spawn_reader(child.stdout.take(), true, sender.clone());
-    spawn_reader(child.stderr.take(), false, sender.clone());
-    drop(sender);
-    let mut stdout: Vec<u8> = Vec::new();
-    let mut stderr: Vec<u8> = Vec::new();
-    let start = Instant::now();
-    loop {
-        loop {
-            match receiver.try_recv() {
-                Ok(Chunk::Out(bytes)) => {
-                    stdout.extend_from_slice(&bytes);
-                    if stdout.len() > limit {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err("Diff exceeds the 512 KB display limit".to_owned());
-                    }
-                }
-                Ok(Chunk::Err(bytes)) => {
-                    stderr.extend_from_slice(&bytes);
-                    if stderr.len() > STDERR_LIMIT {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err("Git diff error output exceeds 8 KB".to_owned());
-                    }
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => break,
-            }
+    let args: Vec<_> = [OsStr::new("-C"), worktree]
+        .into_iter()
+        .chain(args.iter().copied())
+        .collect();
+    match run_capped("git", &args, data, DIFF_TIMEOUT, limit, STDERR_LIMIT)
+        .map_err(|error| format!("Git diff failed: {error}"))?
+    {
+        Outcome::Done {
+            code: 0, stdout, ..
+        } => Ok(stdout),
+        Outcome::Done { stderr, .. } => {
+            let message: String = String::from_utf8_lossy(&stderr).chars().take(500).collect();
+            Err(if message.is_empty() {
+                "Git diff failed".to_owned()
+            } else {
+                message
+            })
         }
-        if let Some(code) = child.try_wait().map_err(|error| error.to_string())? {
-            // The process has exited, so both pipes are at EOF and the
-            // readers finish on their own. Drain until the channel
-            // disconnects: a deadline here could publish a partial
-            // snapshot on a loaded machine. The same caps apply, because
-            // the tail of a huge diff is still part of the output.
-            loop {
-                match receiver.recv() {
-                    Ok(Chunk::Out(bytes)) => {
-                        stdout.extend_from_slice(&bytes);
-                        if stdout.len() > limit {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return Err("Diff exceeds the 512 KB display limit".to_owned());
-                        }
-                    }
-                    Ok(Chunk::Err(bytes)) => {
-                        stderr.extend_from_slice(&bytes);
-                        if stderr.len() > STDERR_LIMIT {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return Err("Git diff error output exceeds 8 KB".to_owned());
-                        }
-                    }
-                    // std::sync::mpsc hands back Err only when every
-                    // sender is gone, which is the readers' EOF.
-                    Err(_) => break,
-                }
-            }
-            if code.code().unwrap_or(-1) != 0 {
-                let message = String::from_utf8_lossy(&stderr)
-                    .chars()
-                    .take(500)
-                    .collect::<String>();
-                return Err(if message.is_empty() {
-                    "Git diff failed".to_owned()
-                } else {
-                    message
-                });
-            }
-            return Ok(stdout);
+        Outcome::TimedOut => Err("Git diff timed out".to_owned()),
+        Outcome::LimitExceeded { stderr: false } => {
+            Err("Diff exceeds the 512 KB display limit".to_owned())
         }
-        if start.elapsed() >= DIFF_TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Git diff timed out".to_owned());
+        Outcome::LimitExceeded { stderr: true } => {
+            Err("Git diff error output exceeds 8 KB".to_owned())
         }
-        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -668,12 +613,23 @@ impl Service {
         }
         // Git's back pointer must name this checkout's .git file, not a
         // different checkout that was pointed at the same admin directory.
-        Ok(fs::read_to_string(admin.join("gitdir"))
-            .ok()
-            .as_deref()
-            .map(str::trim_end)
-            .map(Path::new)
-            == Some(target.join(".git").as_path()))
+        let Ok(back_pointer) = open(
+            admin.join("gitdir"),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return Ok(false);
+        };
+        let back_pointer = fs::File::from(back_pointer);
+        if !back_pointer
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() <= 4096)
+        {
+            return Ok(false);
+        }
+        let mut text = String::new();
+        Ok(back_pointer.take(4097).read_to_string(&mut text).is_ok()
+            && Path::new(text.trim_end_matches('\n')) == target.join(".git"))
     }
 
     /// The deployed `worktree_state`: tmux activity, the deterministic
@@ -812,42 +768,52 @@ impl Service {
     /// The deployed `worktree_list`: readable records with their status,
     /// unreadable ones as placeholders, capped at the first 200 records.
     pub fn list(&self) -> Result<Vec<Value>, String> {
+        self.list_bounded(usize::MAX)
+    }
+
+    pub(crate) fn list_bounded(&self, mut budget: usize) -> Result<Vec<Value>, String> {
         let directory = self.root.join("records");
-        if !directory.exists() {
-            return Ok(Vec::new());
-        }
-        let mut entries: Vec<(String, PathBuf)> = Vec::new();
+        let mut entries = std::collections::BTreeSet::new();
         if let Ok(read) = fs::read_dir(&directory) {
             for entry in read.flatten() {
                 let path = entry.path();
                 if path.extension().and_then(OsStr::to_str) == Some("json")
-                    && let Some(stem) = path.file_stem().and_then(OsStr::to_str)
+                    && path.file_stem().and_then(OsStr::to_str).is_some()
                 {
-                    entries.push((stem.to_owned(), path));
+                    entries.insert(path);
+                    if entries.len() > 200 {
+                        entries.pop_last();
+                    }
                 }
             }
         }
-        entries.sort_by(|left, right| left.1.cmp(&right.1));
-        entries.truncate(200);
         let mut result = Vec::new();
-        for (operation_id, _) in entries {
-            if !wt::valid_operation_id(&operation_id) {
+        for path in entries {
+            let Some(operation_id) = path
+                .file_stem()
+                .and_then(OsStr::to_str)
+                .filter(|id| wt::valid_operation_id(id))
+            else {
                 continue;
-            }
-            match self.load_record(&operation_id) {
-                Ok(Some(record)) => match self.state(&record, true) {
+            };
+            let entry = match self.load_record(operation_id) {
+                Ok(Some(mut record)) => match self.state(&record, true) {
                     Ok(status) => {
-                        let mut entry = record;
-                        entry["status"] = status;
-                        result.push(entry);
+                        record["status"] = status;
+                        record
                     }
-                    Err(_) => result.push(unreadable_record(&operation_id)),
+                    Err(_) => unreadable_record(operation_id),
                 },
-                // The deployed helper would crash on a record that vanished
-                // mid-list; skipping it is the sane reading of the same race.
-                Ok(None) => {}
-                Err(_) => result.push(unreadable_record(&operation_id)),
+                Ok(None) => continue,
+                Err(_) => unreadable_record(operation_id),
+            };
+            if budget != usize::MAX {
+                let bytes = serde_json::to_vec(&entry).map_err(|error| error.to_string())?;
+                budget = budget
+                    .checked_sub(bytes.len() + 1)
+                    .ok_or("SSH worktree list exceeds the size limit")?;
             }
+            result.push(entry);
         }
         Ok(result)
     }

@@ -326,7 +326,7 @@ fn platform_ssh_binary(windows: bool, system_root: Option<&std::ffi::OsStr>) -> 
     return "ssh".into();
 }
 
-fn ssh_binary() -> std::path::PathBuf {
+pub fn ssh_binary() -> std::path::PathBuf {
     platform_ssh_binary(
         cfg!(target_os = "windows"),
         std::env::var_os("SystemRoot").as_deref(),

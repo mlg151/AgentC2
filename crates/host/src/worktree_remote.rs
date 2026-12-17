@@ -9,6 +9,10 @@ use crate::chat_remote::{Invocation, run_output, ssh_args};
 
 pub const MODE: &str = "worktree-ssh";
 const INPUT_LIMIT: usize = 16 * 1024;
+#[cfg(target_os = "linux")]
+const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+pub const HOST_DEADLINE: Duration = Duration::from_secs(45);
 const UNAVAILABLE: &str = "SSH worktree helper unavailable; install the matching agentc2-host on the configured host's PATH";
 
 /// The private route protocol and the source fingerprint for its worktree implementation.
@@ -99,7 +103,10 @@ fn invocation(
         return Err("SSH worktree request exceeds the size limit".to_owned());
     }
     Ok(Invocation {
-        binary: "ssh".to_owned(),
+        binary: agentc2_core::terminal::ssh_binary()
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "Invalid system SSH executable path".to_owned())?,
         args,
         stdin,
     })
@@ -151,7 +158,7 @@ pub fn serve(version: &str, action: &str, input: impl std::io::Read) -> Value {
         let root = crate::worktree::default_root().ok_or("Worktree storage is unavailable")?;
         let service = crate::worktree::Service::open(root);
         match action {
-            "list" => Ok(Value::Array(service.list()?)),
+            "list" => Ok(Value::Array(service.list_bounded(OUTPUT_LIMIT / 2)?)),
             "files" => service.files(&payload),
             "detail" => service.detail(&payload),
             "artifact" => service.artifact_read(&payload),
@@ -165,9 +172,39 @@ pub fn serve(version: &str, action: &str, input: impl std::io::Read) -> Value {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub fn write_response(response: &Value, mut output: impl std::io::Write) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(response)?;
+    if bytes.len() > OUTPUT_LIMIT {
+        return serde_json::to_writer(output, &json!({"protocol": protocol(), "error": "SSH worktree response exceeds the size limit"})).map_err(Into::into);
+    }
+    output.write_all(&bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_input_and_wire_response_have_independent_size_limits() {
+        let oversized = vec![b' '; INPUT_LIMIT + 1];
+        let result = serve(protocol(), "list", oversized.as_slice());
+        assert_eq!(
+            result["error"],
+            "SSH worktree request exceeds the size limit"
+        );
+
+        let response = json!({"protocol": protocol(), "result": "x".repeat(OUTPUT_LIMIT)});
+        let mut output = Vec::new();
+        write_response(&response, &mut output).unwrap();
+        let wire: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(
+            wire["error"],
+            "SSH worktree response exceeds the size limit"
+        );
+        assert!(!output.is_empty() && output.len() < 1024);
+    }
 
     #[test]
     fn route_has_one_strict_destination_and_payload_is_not_a_command() {
@@ -180,6 +217,10 @@ mod tests {
                 .any(|s| s == "StrictHostKeyChecking=yes")
         );
         assert!(invocation.args.iter().any(|s| s == "ControlPath=none"));
+        assert_eq!(
+            std::path::Path::new(&invocation.binary),
+            agentc2_core::terminal::ssh_binary()
+        );
         assert_eq!(
             &invocation.args[invocation.args.len() - 6..],
             [
