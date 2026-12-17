@@ -248,6 +248,7 @@ jobs:
           npx playwright-core install chromium
           export AGENTC2_COMPANION_BUILD="$PWD/test-results/rust-companion-ui"
           export AGENTC2_PREVIEW_CHROMIUM="$(node -e "console.log(require('playwright-core').chromium.executablePath())")"
+          AGENTC2_PREVIEW_EVIDENCE_DIR="$PWD/test-results/rust-preview/remote-ui" node tests/rust-desktop-remote-ui.cjs
           ./scripts/check-rust-packaged.sh
       - run: node scripts/run-tests.cjs linux-web
       - run: xvfb-run -a node scripts/run-tests.cjs linux-chat

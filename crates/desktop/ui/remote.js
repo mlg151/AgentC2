@@ -6,39 +6,6 @@ export async function installRemoteAccess(invoke) {
   const initial = await invoke('remote_status');
   if (!initial) return;
   const platform = navigator.platform.startsWith('Win') ? 'win32' : navigator.platform.startsWith('Mac') ? 'darwin' : 'linux';
-  const api = {
-    platform,
-    remoteStatus: async () => {
-      try {
-        const status = await invoke('remote_status');
-        showWriteGate(status);
-        return status;
-      } catch (error) {
-        showWriteGate(null);
-        throw error;
-      }
-    },
-    saveRemote: (input) => invoke('remote_save', { input }),
-    pairRemote: () => invoke('remote_pair'),
-    revokeRemote: (id) => invoke('remote_revoke', { id }),
-    tailscaleStatus: () => invoke('remote_tailscale'),
-    writeClipboard: async (value) => navigator.clipboard.writeText(value),
-    onRemoteStatus: (callback) => {
-      // Poll only while the dialog is open. Keep one request in flight.
-      let pending = false;
-      let closed = false;
-      const timer = setInterval(async () => {
-        if (pending) return;
-        pending = true;
-        try {
-          const status = await api.remoteStatus();
-          if (!closed && status && !status.unavailable) callback(status);
-        } catch { /* Native shutdown ends the dialog too. */ }
-        finally { pending = false; }
-      }, 750);
-      return () => { closed = true; clearInterval(timer); };
-    },
-  };
   const button = document.createElement('button');
   button.type = 'button';
   button.textContent = 'Remote access';
@@ -66,7 +33,9 @@ export async function installRemoteAccess(invoke) {
   };
   document.querySelector('main > header').append(button);
   document.body.append(dialog);
+  let generation = 0;
   button.onclick = () => {
+    const opened = ++generation;
     if (initial.unavailable) {
       showWriteGate(initial);
       dialog.showModal();
@@ -74,6 +43,47 @@ export async function installRemoteAccess(invoke) {
     }
     content.disabled = true;
     gate.hidden = true;
+    let revision = 0;
+    let saving = false;
+    const snapshot = async (command, args) => {
+      const requested = ++revision;
+      const current = () => dialog.open && opened === generation && requested === revision;
+      let status;
+      try { status = await invoke(command, args); }
+      catch (error) {
+        if (current()) showWriteGate(null);
+        throw error;
+      }
+      if (!current()) throw new Error('Stale Remote access response');
+      showWriteGate(status);
+      return status;
+    };
+    const api = {
+      platform,
+      remoteStatus: () => snapshot('remote_status'),
+      saveRemote: async (input) => {
+        saving = true;
+        try { return await snapshot('remote_save', { input }); }
+        finally { saving = false; }
+      },
+      pairRemote: () => invoke('remote_pair'),
+      revokeRemote: (id) => invoke('remote_revoke', { id }),
+      tailscaleStatus: () => invoke('remote_tailscale'),
+      writeClipboard: async (value) => navigator.clipboard.writeText(value),
+      onRemoteStatus: (callback) => {
+        let pending = false;
+        const timer = setInterval(async () => {
+          if (pending || saving || !dialog.open || opened !== generation) return;
+          pending = true;
+          try {
+            const status = await api.remoteStatus();
+            if (status && !status.unavailable) callback(status);
+          } catch { /* Ignore stale responses; a current failure disables the form. */ }
+          finally { pending = false; }
+        }, 750);
+        return () => clearInterval(timer);
+      },
+    };
     const root = createRoot(content);
     root.render(createElement(RemoteAccess, {
       api,

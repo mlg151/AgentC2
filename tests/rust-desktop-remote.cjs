@@ -171,7 +171,6 @@ async function main() {
     xdotool('windowsize', '--sync', window, '1000', '1040');
     await click(window, 'Remote access');
     await locate(window, 'Could not listen');
-    await locate(window, 'cannot be changed');
     writeFileSync(path.join(evidence, 'native-remote-bind-conflict.png'), screen(window));
     assert.equal(readFileSync(state, 'utf8'), original);
     const overlap = spawnSync(binary, production, { env, encoding: 'utf8', timeout: 5000 });
@@ -180,7 +179,7 @@ async function main() {
     await freePort();
     await until('deployed credential authorizes after bind recovery', async () => await get('/api/v1/state', { Cookie: cookie }) === 200);
     await locate(window, 'Gateway running');
-    await until('startup deferral clears on bind recovery', () => !findText(window, 'cannot be changed').length);
+    await until('startup deferral clears on bind recovery', () => !findText(window, 'Could not listen').length);
     writeFileSync(path.join(evidence, 'native-remote-ready.png'), screen(window));
     assert.equal(await get('/api/v1/state'), 401);
     assert.equal(await get('/', { 'tailscale-funnel-request': 'true' }), 403);

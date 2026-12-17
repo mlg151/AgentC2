@@ -1393,7 +1393,10 @@ async fn rpc(socket: &mut Socket, request: Value) -> Value {
 #[tokio::test]
 async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
     use agentc2_core::workspace_store::WorkspaceStore;
-    use std::time::Duration;
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
     use tokio::{
         sync::watch,
         time::{sleep, timeout},
@@ -1451,16 +1454,39 @@ async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
         rebind_tx,
     ));
     let (quit, quit_rx) = watch::channel(false);
+    let assets_ready = Arc::new(AtomicBool::new(false));
+    let ready = assets_ready.clone();
     let task = tokio::spawn(supervise(
         control.clone(),
         rebind_rx,
         quit_rx,
-        || Ok(CompanionAssets::default()),
+        move || {
+            if ready.load(Ordering::Relaxed) {
+                Ok(CompanionAssets::default())
+            } else {
+                Err(std::io::Error::other("fixture asset missing"))
+            }
+        },
         bootstrap(),
         workspace.clone(),
         None,
         None,
     ));
+
+    until(&control, |status| {
+        status["error"]
+            .as_str()
+            .unwrap()
+            .contains("Could not load companion assets")
+    })
+    .await;
+    let status = control.desktop_status();
+    assert_eq!(status["error"], "");
+    assert_eq!(
+        status["writeBlocked"],
+        "Could not load companion assets: fixture asset missing. Repair the desktop installation."
+    );
+    assets_ready.store(true, Ordering::Relaxed);
 
     until(&control, |status| {
         status["running"] == false
@@ -1475,7 +1501,7 @@ async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
         control.desktop_status()["writeBlocked"]
             .as_str()
             .unwrap()
-            .contains("Quit any Electron desktop")
+            .contains("Could not listen")
     );
     assert!(control.pair().is_err());
     assert!(control.revoke(first_id).is_err());
@@ -1621,7 +1647,9 @@ async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
     })
     .await
     .unwrap();
-    control.save(&update).unwrap();
+    let saved = control.save(&update).unwrap();
+    assert_eq!(saved["running"], false);
+    assert!(saved["writeBlocked"].is_string());
     until(&control, |status| status["running"] == true).await;
     assert!(
         ws(next_addr, Some(ORIGIN), Some(second_cookie))
@@ -1701,6 +1729,7 @@ async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
             .unwrap()
             .contains("changed on disk")
     );
+    assert_eq!(restarted.desktop_status()["error"], "");
     assert!(restarted.save(&update).is_err());
     assert!(restarted.revoke(first_id).is_err());
     assert!(restarted.pair().is_err());

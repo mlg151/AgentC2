@@ -373,13 +373,15 @@ pub async fn supervise(
         if access.enabled() {
             let serving = async {
                 let assets = load_assets().map_err(|error| {
-                    io::Error::other(format!("Could not load companion assets: {error}"))
+                    io::Error::other(format!(
+                        "Could not load companion assets: {error}. Repair the desktop installation."
+                    ))
                 })?;
                 let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, access.port()))
                     .await
                     .map_err(|error| {
                         io::Error::other(format!(
-                            "Could not listen on 127.0.0.1:{}: {error}",
+                            "Could not listen on 127.0.0.1:{}: {error}. Quit Electron if it is using this workspace; otherwise free the port. This desktop will retry.",
                             access.port()
                         ))
                     })?;

@@ -158,7 +158,7 @@ impl RemoteControl {
     fn can_write(&self, state: &mut Lifecycle) -> Result<(), String> {
         self.check_current(state)?;
         if state.claim_pending {
-            return Err("Remote access cannot be changed until the listener owns its saved port. Quit any Electron desktop using this workspace. If another app holds the port, free it. This desktop will retry.".to_owned());
+            return Err("Remote access cannot be changed while the listener starts. Quit Electron if it is using this workspace.".to_owned());
         }
         Ok(())
     }
@@ -200,9 +200,20 @@ impl RemoteControl {
     /// Native settings only. The deployed phone status shape stays unchanged.
     pub fn desktop_status(&self) -> Value {
         let mut state = self.lifecycle();
-        let blocked = self.can_write(&mut state).err();
+        self.desktop_snapshot(&mut state)
+    }
+
+    fn desktop_snapshot(&self, state: &mut Lifecycle) -> Value {
+        let blocked = self.can_write(state).err();
         let mut status = self.store.status(state.running);
-        status["writeBlocked"] = json!(blocked);
+        if let Some(reason) = blocked {
+            let error = status["error"].as_str().unwrap_or_default();
+            status["writeBlocked"] = json!(if error.is_empty() { &reason } else { error });
+            // The native panel reports this once, alongside the disabled controls.
+            status["error"] = json!("");
+        } else {
+            status["writeBlocked"] = Value::Null;
+        }
         status
     }
 
@@ -224,7 +235,8 @@ impl RemoteControl {
     pub fn save(&self, input: &Value) -> Result<Value, String> {
         let mut state = self.lifecycle();
         self.can_write(&mut state)?;
-        self.save_inner(&mut state, input, || Ok(()))
+        self.save_inner(&mut state, input, || Ok(()))?;
+        Ok(self.desktop_snapshot(&mut state))
     }
 
     pub(super) fn save_for(&self, peer: &Peer<'_>, input: &Value) -> Result<Value, String> {
