@@ -213,4 +213,55 @@ mod tests {
         assert!(open(&workspace, mpsc::unbounded_channel().0).is_err());
         assert_eq!(fs::read(saved).unwrap(), bad);
     }
+
+    #[test]
+    fn backstop_relies_on_live_disk_state_not_a_stale_writer_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::DirBuilder::new()
+            .mode(0o755)
+            .create(&workspace)
+            .unwrap();
+        let saved = workspace.join("remote-access.json");
+        let save = |control: &RemoteControl, input: Value| {
+            control
+                .save(&input)
+                .map_err(|error| format!("save refused: {error}"))
+        };
+        let settings =
+            |url: &str| json!({"enabled": false, "port": 43127, "url": url, "transport": "https"});
+
+        // Both desktops opened the same default; the other writer saves first.
+        let first = open(&workspace, mpsc::unbounded_channel().0).unwrap();
+        let stale = open(&workspace, mpsc::unbounded_channel().0).unwrap();
+        save(&first, settings("")).unwrap();
+        let error = save(&stale, settings("")).unwrap_err();
+        assert!(error.contains("changed on disk"), "{error}");
+        let on_disk = fs::read(&saved).unwrap();
+        drop(stale);
+
+        // A revoked phone stays revoked: neither a fresh open nor a stale
+        // writer that never saw the device can bring it back.
+        let phone = json!({
+            "id": "6e5a64bc-2222-4333-9444-555555555555",
+            "name": "Phone",
+            "secretHash": "a".repeat(64),
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "expiresAt": 1901145600000u64,
+        });
+        let mut document: Value = serde_json::from_slice(&on_disk).unwrap();
+        document["devices"] = json!([phone]);
+        fs::write(&saved, serde_json::to_vec(&document).unwrap()).unwrap();
+        let current = open(&workspace, mpsc::unbounded_channel().0).unwrap();
+        current
+            .revoke("6e5a64bc-2222-4333-9444-555555555555")
+            .unwrap();
+        let revoked = fs::read(&saved).unwrap();
+        assert!(!String::from_utf8_lossy(&revoked).contains("6e5a64bc"));
+        drop(first);
+        drop(current);
+        let reopened = open(&workspace, mpsc::unbounded_channel().0).unwrap();
+        assert_eq!(reopened.status()["devices"], json!([]));
+        assert_eq!(fs::read(&saved).unwrap(), revoked);
+    }
 }
