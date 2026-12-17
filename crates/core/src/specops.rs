@@ -923,7 +923,15 @@ impl SpecopsEngine {
         self.flights.insert(id.to_string());
         let result = self.tick_inner(index);
         self.flights.remove(id);
-        result
+        match result {
+            Ok(()) => Ok(()),
+            // Observation, malformed verdict, or transport uncertainty becomes
+            // an operator-visible halt instead of a propagated error that
+            // leaves the mission `running` for the next poll to hit again.
+            // The visit and command identity persist untouched, so a
+            // reconnect observes the existing receipt instead of resending.
+            Err(error) => self.halt(index, &error),
+        }
     }
 
     fn tick_inner(&mut self, index: usize) -> Result<(), String> {

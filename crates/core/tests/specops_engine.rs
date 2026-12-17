@@ -25,6 +25,7 @@ struct FakeHost {
     sessions: Mutex<HashMap<String, Arc<FakeSession>>>,
     launches: Mutex<Vec<Value>>,
     commands: Mutex<Vec<Value>>,
+    receipt_fault: Mutex<Option<String>>,
 }
 
 impl FakeHost {
@@ -35,7 +36,18 @@ impl FakeHost {
             sessions: Mutex::new(HashMap::new()),
             launches: Mutex::new(Vec::new()),
             commands: Mutex::new(Vec::new()),
+            receipt_fault: Mutex::new(None),
         }
+    }
+
+    /// Fail every subsequent receipt poll with a transport-style error.
+    fn fail_receipts(&self, message: &str) {
+        *self.receipt_fault.lock().unwrap() = Some(message.to_string());
+    }
+
+    /// Clear a receipt fault so later polls succeed again.
+    fn clear_receipts(&self) {
+        *self.receipt_fault.lock().unwrap() = None;
     }
 
     fn queue(&self, responses: Vec<Result<Value, String>>) {
@@ -148,6 +160,9 @@ impl SpecopsHost for FakeHost {
             return Ok(json!({"state": "accepted"}));
         }
         if action == "receipt" {
+            if let Some(fault) = self.receipt_fault.lock().unwrap().clone() {
+                return Err(fault);
+            }
             let command_id = args["commandId"].as_str().unwrap().to_string();
             return Ok(json!({"state": "completed", "result": {"turnId": command_id}}));
         }
@@ -435,6 +450,89 @@ fn resume_observation_reconnects_without_resending() {
     engine.tick(&id).unwrap();
     // No second send: the visit was already dispatched.
     assert_eq!(host.commands.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn observation_failures_halt_visibly_and_resume_only_via_original_receipt() {
+    let dir = TempDir::new().unwrap();
+    let host = Arc::new(FakeHost::new(github_readiness(false)));
+    let mut engine = SpecopsEngine::open(dir.path(), host.clone()).unwrap();
+    // Single reviewer stage: a completion without a verdict is malformed.
+    let mut workflow = default_workflows()[0].clone();
+    workflow["stages"] = json!([
+        {"id": "review", "profile": "opus", "rank": "flag_officer", "role": "reviewer",
+         "prompt_template": "Review", "transitions": {"on_approve": "COMPLETE", "on_deny": "review"}},
+    ]);
+    workflow["completion_action"] = json!(null);
+    configure_workflow(&mut engine, workflow);
+    let id = engine
+        .launch(&launch_input("issue-to-pr"))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    engine.tick(&id).unwrap(); // dispatch the stage prompt once
+    assert_eq!(host.commands.lock().unwrap().len(), 1);
+    let session_id = host.active_session();
+    let last_visit = |run: &Value| run["visits"].as_array().unwrap().last().unwrap().clone();
+    // A transport failure on the receipt poll must halt visibly instead of
+    // escaping as a bare error that leaves the mission running.
+    host.fail_receipts("transport down");
+    engine.tick(&id).unwrap();
+    let run = run_at(&engine, &id);
+    assert_eq!(run["state"], json!("halted"), "{run:?}");
+    assert!(
+        run["error"].as_str().unwrap().contains("transport down"),
+        "{run:?}"
+    );
+    // Resume observes the existing receipt — never a resend — and a second
+    // transport failure halts the same visible way with the visit intact.
+    engine.control(&id, "resume").unwrap();
+    engine.tick(&id).unwrap();
+    assert_eq!(
+        host.commands.lock().unwrap().len(),
+        1,
+        "resume must not resend the original command"
+    );
+    let run = run_at(&engine, &id);
+    assert_eq!(run["state"], json!("halted"), "{run:?}");
+    let visit = last_visit(&run);
+    assert_eq!(visit["sessionId"], json!(session_id));
+    assert!(visit["sent"].as_bool().unwrap());
+    assert!(visit["sendId"].as_str().unwrap().len() > 0);
+    // A malformed reviewer verdict on a completed turn halts visibly too;
+    // the turn's completion persists, so the retry ledger owns the next
+    // attempt and no command is re-sent for the halted mission.
+    host.clear_receipts();
+    host.queue(github_readiness(false));
+    let id2 = engine
+        .launch(&launch_input("issue-to-pr"))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    engine.tick(&id2).unwrap();
+    host.finish_turn(&host.active_session(), "no verdict line here", None);
+    engine.tick(&id2).unwrap();
+    let run = run_at(&engine, &id2);
+    assert_eq!(run["state"], json!("halted"), "{run:?}");
+    assert!(
+        run["error"].as_str().unwrap().contains("AGENTC2_VERDICT"),
+        "{run:?}"
+    );
+    assert_eq!(run["canRetry"], json!(true), "completed turn keeps retry available");
+    let visit = last_visit(&run);
+    assert_eq!(visit["sessionId"], json!(host.active_session()));
+    assert!(visit["sent"].as_bool().unwrap());
+    assert_eq!(
+        host.commands.lock().unwrap().len(),
+        2,
+        "halted missions never re-send; only the new mission dispatched"
+    );
+    // Repeated ticks on halted missions stay no-ops.
+    engine.tick(&id).unwrap();
+    engine.tick(&id2).unwrap();
+    assert_eq!(host.commands.lock().unwrap().len(), 2);
 }
 
 #[test]
