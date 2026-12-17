@@ -357,8 +357,18 @@ fn value_or_null(value: Option<&Value>) -> Value {
     value.cloned().unwrap_or(Value::Null)
 }
 
-fn truthy_string(value: Option<&Value>) -> bool {
-    value.is_some_and(|value| !value.is_null() && value.as_str().is_some_and(|text| !text.is_empty()))
+/// Python truthiness: the deployed code tests `payload.get(key)` directly,
+/// where None/null/False/0/""/empty containers are false and everything
+/// else is true.
+fn truthy_value(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_f64() != Some(0.0),
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+    }
 }
 
 /// One file's diff, as `diff_file` builds it internally (the header stays
@@ -696,10 +706,14 @@ impl Service {
             return Err("Worktree lock directory is unsafe".to_owned());
         }
         // O_NOFOLLOW rejects a symlinked lock file exactly as the deployed
-        // os.open does; any other open error propagates.
+        // os.open does; any other open error propagates. CLOEXEC is
+        // mandatory: a child spawned inside work() (tmux in particular,
+        // whose server outlives the call) would otherwise inherit the fd
+        // and hold the flock open after this frame returns, deadlocking
+        // the next acquire on the same operation.
         let lock = open(
             locks.join(format!("{operation_id}.lock")),
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::from_bits_truncate(0o600),
         )
         .map_err(|error| format!("Worktree lock could not be opened: {error}"))?;
@@ -721,8 +735,8 @@ impl Service {
             .get("provider")
             .and_then(Value::as_str)
             .ok_or("Isolated tasks require a new agent")?;
-        if truthy_string(payload.get("conversationId"))
-            || truthy_string(payload.get("agentId"))
+        if truthy_value(payload.get("conversationId"))
+            || truthy_value(payload.get("agentId"))
             || !matches!(provider, "codex" | "claude" | "antigravity" | "opencode")
         {
             return Err("Isolated tasks require a new agent".to_owned());
@@ -852,7 +866,7 @@ impl Service {
             }
             _ => {}
         }
-        let sitrep_source = |record: &Value| truthy_string(record.get("sitrepSource"));
+        let sitrep_source = |record: &Value| truthy_value(record.get("sitrepSource"));
         let recovery = payload.get("recoverSitrep") == Some(&json!(true))
             && record.as_ref().is_some_and(|record| {
                 sitrep_source(record)
@@ -933,7 +947,7 @@ impl Service {
                 "slug": slug,
                 "title": payload.get("title").and_then(Value::as_str).unwrap_or_default(),
                 "presetName": payload.get("preset").and_then(|preset| preset.get("name")).and_then(Value::as_str).unwrap_or_default(),
-                "hasInstructions": payload.get("instructions").is_some_and(|value| !value.is_null() && value.as_str().is_some_and(|value| !value.is_empty())),
+                "hasInstructions": truthy_value(payload.get("instructions")),
                 "state": "provisioning",
                 "sitrepSource": sitrep.and_then(|sitrep| sitrep.get("source")).cloned().unwrap_or(Value::Null),
             });
@@ -1046,7 +1060,7 @@ impl Service {
             record["provider"] = value_or_null(payload.get("provider"));
             record["title"] = json!(payload.get("title").and_then(Value::as_str).unwrap_or_default());
             record["presetName"] = json!(payload.get("preset").and_then(|preset| preset.get("name")).and_then(Value::as_str).unwrap_or_default());
-            record["hasInstructions"] = json!(payload.get("instructions").is_some_and(|value| !value.is_null() && value.as_str().is_some_and(|value| !value.is_empty())));
+            record["hasInstructions"] = json!(truthy_value(payload.get("instructions")));
             self.save_record(&record)?;
         }
         if status.get("active").and_then(Value::as_bool) == Some(true) {
