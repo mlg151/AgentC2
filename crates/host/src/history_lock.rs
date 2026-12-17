@@ -79,7 +79,9 @@ pub fn acquire_local(home: &Path) -> io::Result<HistoryLock> {
             _local: Some(lock),
             _remote: None,
         }),
-        Err(error) if error == rustix::io::Errno::WOULDBLOCK || error == rustix::io::Errno::AGAIN => {
+        Err(error)
+            if error == rustix::io::Errno::WOULDBLOCK || error == rustix::io::Errno::AGAIN =>
+        {
             Err(io::Error::other(BUSY))
         }
         Err(error) => Err(io::Error::other(error)),
@@ -102,8 +104,7 @@ pub fn acquire_local(home: &Path) -> io::Result<HistoryLock> {
 /// so the lock lives in the same WSL home the deployed helper uses.
 #[cfg(windows)]
 pub fn acquire_local(_home: &Path) -> io::Result<HistoryLock> {
-    let system_root =
-        std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
     let binary = std::path::Path::new(&system_root)
         .join("System32")
         .join("wsl.exe");

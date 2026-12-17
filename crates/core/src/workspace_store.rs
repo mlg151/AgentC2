@@ -590,9 +590,9 @@ impl WorkspaceStore {
             } else {
                 rows.into_iter()
                     .filter(|row| {
-                        !deleted.iter().any(|key| {
-                            row.get("key").and_then(Value::as_str) == Some(key.as_str())
-                        })
+                        !deleted
+                            .iter()
+                            .any(|key| row.get("key").and_then(Value::as_str) == Some(key.as_str()))
                     })
                     .collect()
             };
@@ -1299,8 +1299,11 @@ fn forget_in_document(document: &mut Value, keys: &[String]) -> io::Result<()> {
     // forgetSessions does.
     if let Some(attention) = document.get_mut("attention").and_then(Value::as_array_mut) {
         attention.retain(|item| {
-            !deleted_set
-                .contains(item.get("sessionKey").and_then(Value::as_str).unwrap_or_default())
+            !deleted_set.contains(
+                item.get("sessionKey")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            )
         });
     }
     if let Some(cursors) = document

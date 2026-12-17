@@ -643,7 +643,9 @@ impl CleanupService {
             // obtained it: another paired device cannot confirm someone
             // else's preview.
             if entry.device.as_deref() != device {
-                return Err("Cleanup preview was created by another device; preview again".to_string());
+                return Err(
+                    "Cleanup preview was created by another device; preview again".to_string(),
+                );
             }
             if keys.is_empty() || keys.len() > MAX_BATCH {
                 return Err("Choose eligible histories from this preview".to_string());
@@ -682,7 +684,8 @@ impl CleanupService {
         // cleanup permanently blocked.
         let outcome = {
             let _guard = ExecuteGuard { service: self };
-            self.execute_inner(&entry, keys, automatic, &at, &route).await
+            self.execute_inner(&entry, keys, automatic, &at, &route)
+                .await
         };
         // The deployed refresh runs even after a failed pass, best effort.
         let _ = (self.inventory)().await;
@@ -842,10 +845,7 @@ impl CleanupService {
             // references forgotten, or tombstones without the recorded
             // results. The deployed event order survives: sessions:deleted,
             // then the final state:updated.
-            let document = self
-                .store
-                .document()
-                .map_err(|error| error.to_string())?;
+            let document = self.store.document().map_err(|error| error.to_string())?;
             let state = document
                 .get("cleanupState")
                 .cloned()

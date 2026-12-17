@@ -387,8 +387,9 @@ fn acquire_history_lock(
     home: &std::path::Path,
 ) -> Result<agentc2_host::history_lock::HistoryLock, String> {
     match route {
-        agentc2_core::terminal::Route::Local => agentc2_host::history_lock::acquire_local(home)
-            .map_err(|error| error.to_string()),
+        agentc2_core::terminal::Route::Local => {
+            agentc2_host::history_lock::acquire_local(home).map_err(|error| error.to_string())
+        }
         agentc2_core::terminal::Route::Ssh { target, port } => {
             agentc2_host::history_lock::acquire_remote(target, *port)
                 .map_err(|error| error.to_string())

@@ -112,10 +112,7 @@ fn run_helper(
         let invocation = {
             let system_root =
                 std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-            let mut args = vec![
-                "--exec".to_string(),
-                "python3".to_string(),
-            ];
+            let mut args = vec!["--exec".to_string(), "python3".to_string()];
             args.extend(invocation.args);
             agentc2_host::chat_remote::Invocation {
                 binary: std::path::Path::new(&system_root)
@@ -259,33 +256,35 @@ pub(crate) fn build(
         }) as Arc<dyn Fn() -> agentc2_core::cleanup::InventoryFuture + Send + Sync>
     };
     let run_remote = {
-        Arc::new(move |payload: Value, host_route: &HostRoute| -> RunRemoteFuture {
-            // The route the service validated for this preview/execute: a
-            // settings change between preview and deletion can never
-            // redirect the mutation to a different host.
-            let route = Route {
-                local: host_route.local,
-                target: host_route.target.clone(),
-                port: host_route.port,
-            };
-            Box::pin(async move {
-                let action = payload
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let provider = payload
-                    .get("provider")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                async_runtime::spawn_blocking(move || {
-                    let mut payload = payload;
-                    run_helper(&route, &mut payload, &action, provider.as_deref())
+        Arc::new(
+            move |payload: Value, host_route: &HostRoute| -> RunRemoteFuture {
+                // The route the service validated for this preview/execute: a
+                // settings change between preview and deletion can never
+                // redirect the mutation to a different host.
+                let route = Route {
+                    local: host_route.local,
+                    target: host_route.target.clone(),
+                    port: host_route.port,
+                };
+                Box::pin(async move {
+                    let action = payload
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let provider = payload
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    async_runtime::spawn_blocking(move || {
+                        let mut payload = payload;
+                        run_helper(&route, &mut payload, &action, provider.as_deref())
+                    })
+                    .await
+                    .map_err(|_| io::Error::other("Remote helper failed"))?
                 })
-                .await
-                .map_err(|_| io::Error::other("Remote helper failed"))?
-            })
-        }) as Arc<dyn Fn(Value, &HostRoute) -> RunRemoteFuture + Send + Sync>
+            },
+        ) as Arc<dyn Fn(Value, &HostRoute) -> RunRemoteFuture + Send + Sync>
     };
     let sink = Arc::new(move |event: &str, value: Value| {
         let _ = events.send((event.to_owned(), value));

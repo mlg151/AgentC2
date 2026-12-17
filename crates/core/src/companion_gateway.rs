@@ -480,7 +480,8 @@ async fn upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let Ok((device_id, client_name, expires_at, revocation)) = gateway.authorize(&headers, true) else {
+    let Ok((device_id, client_name, expires_at, revocation)) = gateway.authorize(&headers, true)
+    else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     if uri.query().is_some() {
@@ -499,25 +500,25 @@ async fn upgrade(
         .on_upgrade(move |socket| {
             let device_id = device_id.clone();
             async move {
-            let _permit = permit;
-            connection(
-                socket,
-                &gateway.bootstrap,
-                gateway.workspace.as_ref(),
-                expires_at,
-                revocation,
-                gateway.stopped.clone(),
-                gateway.terminal.as_ref(),
-                &gateway.acknowledged,
-                gateway.attention_list.clone(),
-                gateway.attention.as_ref(),
-                gateway.events.clone(),
-                client_name,
-                chats,
-                gateway.cleanup.as_ref(),
-                device_id,
-            )
-            .await;
+                let _permit = permit;
+                connection(
+                    socket,
+                    &gateway.bootstrap,
+                    gateway.workspace.as_ref(),
+                    expires_at,
+                    revocation,
+                    gateway.stopped.clone(),
+                    gateway.terminal.as_ref(),
+                    &gateway.acknowledged,
+                    gateway.attention_list.clone(),
+                    gateway.attention.as_ref(),
+                    gateway.events.clone(),
+                    client_name,
+                    chats,
+                    gateway.cleanup.as_ref(),
+                    device_id,
+                )
+                .await;
             }
         })
 }
@@ -1384,9 +1385,10 @@ async fn handle_cleanup_request(
             let service = Arc::clone(cleanup);
             let token = token.to_owned();
             let device = device.to_owned();
-            let task = tokio::spawn(async move {
-                service.execute(&token, &batch, false, Some(&device)).await
-            });
+            let task =
+                tokio::spawn(
+                    async move { service.execute(&token, &batch, false, Some(&device)).await },
+                );
             match task.await {
                 Ok(Ok(value)) => {
                     send_json(
@@ -1399,9 +1401,7 @@ async fn handle_cleanup_request(
                     .await
                 }
                 Ok(Err(error)) => send_json_error(socket, Some(&request.id), &error).await,
-                Err(_) => {
-                    send_json_error(socket, Some(&request.id), "Cleanup failed").await
-                }
+                Err(_) => send_json_error(socket, Some(&request.id), "Cleanup failed").await,
             }
         }
         // "cleanup:state"

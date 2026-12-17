@@ -257,7 +257,11 @@ impl Fixture {
 }
 
 type InventoryFn = Arc<dyn Fn() -> agentc2_core::cleanup::InventoryFuture + Send + Sync>;
-type RunnerFn = Arc<dyn Fn(Value, &agentc2_core::cleanup::HostRoute) -> agentc2_core::cleanup::RunRemoteFuture + Send + Sync>;
+type RunnerFn = Arc<
+    dyn Fn(Value, &agentc2_core::cleanup::HostRoute) -> agentc2_core::cleanup::RunRemoteFuture
+        + Send
+        + Sync,
+>;
 type SinkFn = Arc<dyn Fn(&str, Value) + Send + Sync>;
 type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 
@@ -277,31 +281,46 @@ async fn validation_rejects_the_deployed_invalid_shapes() {
     let fixture = Fixture::new();
     let cleanup = fixture.service();
     let error = cleanup
-        .preview(&json!({"hostId": HOST, "provider": "terminal", "days": 30}), None)
+        .preview(
+            &json!({"hostId": HOST, "provider": "terminal", "days": 30}),
+            None,
+        )
         .await
         .unwrap_err();
     assert!(error.contains("provider"), "{error}");
     let error = cleanup
-        .preview(&json!({"hostId": "unknown", "provider": "claude", "days": 30}), None)
+        .preview(
+            &json!({"hostId": "unknown", "provider": "claude", "days": 30}),
+            None,
+        )
         .await
         .unwrap_err();
     assert!(error.contains("Unknown host"), "{error}");
     for days in [json!(0), json!(1.5), json!("30"), json!(36501)] {
         let error = cleanup
-            .preview(&json!({"hostId": HOST, "provider": "claude", "days": days}), None)
+            .preview(
+                &json!({"hostId": HOST, "provider": "claude", "days": days}),
+                None,
+            )
             .await
             .unwrap_err();
         assert!(error.contains("age between 1 and 36500"), "{error}");
     }
     for ids in [json!([]), json!(["short"]), json!(["a".repeat(101)])] {
         let error = cleanup
-            .preview(&json!({"hostId": HOST, "provider": "claude", "days": 30, "ids": ids}), None)
+            .preview(
+                &json!({"hostId": HOST, "provider": "claude", "days": 30, "ids": ids}),
+                None,
+            )
             .await
             .unwrap_err();
         assert!(error.contains("up to 50 saved conversations"), "{error}");
     }
     let error = cleanup
-        .preview(&json!({"hostId": HOST, "provider": "claude", "days": 30, "allowPinned": "yes"}), None)
+        .preview(
+            &json!({"hostId": HOST, "provider": "claude", "days": 30, "allowPinned": "yes"}),
+            None,
+        )
         .await
         .unwrap_err();
     assert!(error.contains("pinned history override"), "{error}");
@@ -370,10 +389,13 @@ async fn pinned_and_provider_pinned_histories_are_protected() {
 
     // An explicit manual override reviews a pinned history…
     let preview = cleanup
-        .preview(&json!({
-            "hostId": HOST, "provider": "claude", "days": 30,
-            "ids": [ID], "allowPinned": true
-        }), None)
+        .preview(
+            &json!({
+                "hostId": HOST, "provider": "claude", "days": 30,
+                "ids": [ID], "allowPinned": true
+            }),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(preview["items"][0]["eligible"], json!(true));
@@ -448,7 +470,11 @@ async fn launch_coordination_blocks_both_directions() {
     let executing = {
         let cleanup = Arc::clone(&cleanup);
         let token = token.clone();
-        tokio::spawn(async move { cleanup.execute(&token, &[KEY.to_string()], false, None).await })
+        tokio::spawn(async move {
+            cleanup
+                .execute(&token, &[KEY.to_string()], false, None)
+                .await
+        })
     };
     fixture
         .wait_for(|| *fixture.deletes.lock().unwrap() > 0)
@@ -540,7 +566,11 @@ async fn an_inflight_deletion_is_recoverable_after_a_crash() {
     let executing = {
         let cleanup = Arc::clone(&cleanup);
         let token = token.clone();
-        tokio::spawn(async move { cleanup.execute(&token, &[KEY.to_string()], false, None).await })
+        tokio::spawn(async move {
+            cleanup
+                .execute(&token, &[KEY.to_string()], false, None)
+                .await
+        })
     };
     fixture
         .wait_for(|| {
@@ -649,12 +679,20 @@ async fn partial_failures_report_each_outcome() {
     let cleanup = fixture.service();
     *fixture.outcome.lock().unwrap() = "mixed".into();
     let preview = cleanup
-        .preview(&json!({"hostId": HOST, "provider": "claude", "days": 30, "ids": [ID, SECOND]}), None)
+        .preview(
+            &json!({"hostId": HOST, "provider": "claude", "days": 30, "ids": [ID, SECOND]}),
+            None,
+        )
         .await
         .unwrap();
     let token = preview["token"].as_str().unwrap().to_string();
     let results = cleanup
-        .execute(&token, &[KEY.to_string(), SECOND_KEY.to_string()], false, None)
+        .execute(
+            &token,
+            &[KEY.to_string(), SECOND_KEY.to_string()],
+            false,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(results[0]["status"], json!("deleted"));
@@ -916,10 +954,7 @@ async fn each_due_scope_keeps_the_earlier_sciro_outcomes() {
 async fn previews_are_bound_to_the_device_that_obtained_them() {
     let fixture = Fixture::new();
     let cleanup = fixture.service();
-    let preview = cleanup
-        .preview(&request(), Some("device-a"))
-        .await
-        .unwrap();
+    let preview = cleanup.preview(&request(), Some("device-a")).await.unwrap();
     let token = preview["token"].as_str().unwrap().to_string();
 
     let error = cleanup
@@ -959,7 +994,9 @@ async fn a_cancelled_execute_never_leaves_cleanup_busy() {
     let executing = {
         let cleanup = Arc::clone(&cleanup);
         tokio::spawn(async move {
-            cleanup.execute(&token, &[KEY.to_string()], false, None).await
+            cleanup
+                .execute(&token, &[KEY.to_string()], false, None)
+                .await
         })
     };
     fixture.wait_for(|| cleanup.is_busy()).await;
