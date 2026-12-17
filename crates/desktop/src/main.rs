@@ -1162,11 +1162,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // shell keeps the attachment inside the Rust side.
     let initial_session = startup.name.clone();
     let preview = Preview::new(startup, home.clone());
-    // The orchestration engines (CENTCOM + SPECOPS) for issue #103. Opening
-    // them is best-effort: a missing or unwritable data directory disables the
-    // orchestration commands with a clear error instead of bricking startup.
-    let orchestration: OrchestrationState =
-        orchestration::Orchestration::open(&home).ok().map(Arc::new);
+    // The orchestration engines (CENTCOM + SPECOPS) for issue #103. Only the
+    // explicit `--orchestration` surface may open the deployed CENTCOM/SPECOPS
+    // stores; an ordinary preview never touches them. Opening is best-effort:
+    // a missing or unwritable data directory disables the orchestration
+    // commands with a clear error instead of bricking startup.
+    let orchestration: OrchestrationState = if orchestration_surface {
+        orchestration::Orchestration::open(&home).ok().map(Arc::new)
+    } else {
+        None
+    };
     let phone_metadata: BTreeMap<String, serde_json::Value> = match workspace.as_ref() {
         Some(WorkspaceHandle::Snapshot(snapshot)) => metadata_summary(snapshot),
         Some(WorkspaceHandle::Store(store)) => metadata_summary(&store.snapshot()?),
