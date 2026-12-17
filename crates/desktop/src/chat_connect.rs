@@ -57,7 +57,7 @@ fn helper() -> &'static str {
 
 /// The deployed v1 worker bundle, embedded at build time from `electron/` so
 /// the app offers exactly the worker it would run. Cached once per process.
-fn worker_bundle() -> &'static BTreeMap<String, String> {
+pub(crate) fn worker_bundle() -> &'static BTreeMap<String, String> {
     static BUNDLE: OnceLock<BTreeMap<String, String>> = OnceLock::new();
     BUNDLE.get_or_init(|| {
         let mut files = BTreeMap::new();
@@ -130,7 +130,7 @@ fn worker_bundle() -> &'static BTreeMap<String, String> {
 }
 
 /// The deployed `sourceDigest` of the embedded bundle.
-fn worker_digest() -> &'static str {
+pub(crate) fn worker_digest() -> &'static str {
     static DIGEST: OnceLock<String> = OnceLock::new();
     DIGEST.get_or_init(|| {
         agentc2_host::worker_bundle::digest(

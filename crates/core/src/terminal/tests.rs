@@ -602,6 +602,7 @@ fn check_phone_observer(
                 None,
                 None,
                 None,
+                None,
             ));
             let connect = || async {
                 let mut request = format!("ws://{addr}/api/v1/socket")

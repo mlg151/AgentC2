@@ -1158,6 +1158,47 @@ fn live_session(session: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// A stale inventory reply must not resurrect a tombstoned session: the
+/// cache write filters against the CURRENT deletedSessions inside the store
+/// commit, the way the deployed setCachedUnits cannot undo forgetSessions.
+#[test]
+fn a_stale_inventory_sync_cannot_resurrect_a_tombstoned_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = WorkspaceStore::open(&dir.path().join("workspace.json")).unwrap();
+    store
+        .forget_sessions(&["default/claude:gone".to_string()])
+        .unwrap();
+    store
+        .sync_cached_units(
+            "default",
+            vec![
+                json!({
+                    "key": "default/claude:gone",
+                    "id": "gone",
+                    "provider": "claude",
+                    "kind": "conversation",
+                    "title": "Gone",
+                    "updatedAt": "2020-01-01T00:00:00Z",
+                }),
+                json!({
+                    "key": "default/claude:live",
+                    "id": "live",
+                    "provider": "claude",
+                    "kind": "conversation",
+                    "title": "Live",
+                    "updatedAt": "2020-01-01T00:00:00Z",
+                }),
+            ],
+        )
+        .unwrap();
+    let cached = store.document().unwrap()["cachedUnits"]["default"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(cached.len(), 1, "the tombstoned row must stay filtered");
+    assert_eq!(cached[0]["key"], json!("default/claude:live"));
+}
+
 mod deployed {
     use serde_json::{Value, json};
 
