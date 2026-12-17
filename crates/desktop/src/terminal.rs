@@ -357,7 +357,10 @@ async fn check_workdir(route: Route<'_>, home: &Path, cwd: &str) -> Result<(), S
 /// exactly as the deployed interrupt does. Ownership mirrors stop: only a
 /// managed session this preview attached may be interrupted.
 #[tauri::command]
-pub(super) async fn terminal_interrupt(preview: State<'_, Preview>) -> Result<(), String> {
+pub(super) async fn terminal_interrupt(
+    preview: State<'_, Preview>,
+    bridge: State<'_, Option<super::chat_bridge::ChatBridge>>,
+) -> Result<(), String> {
     // Read the name in its own scope: a guard held across an await is not Send.
     let name = {
         let state = preview.lock()?;
@@ -366,7 +369,7 @@ pub(super) async fn terminal_interrupt(preview: State<'_, Preview>) -> Result<()
             None => return Err("No terminal session selected".into()),
         }
     };
-    interrupt_session(&preview, &name).await
+    interrupt_session(&preview, &name, bridge.inner().as_ref()).await
 }
 
 /// The deployed stop forgets the session from the workspace: tab, metadata,
@@ -412,7 +415,11 @@ fn forget_stopped_session(workspace: &Option<crate::WorkspaceHandle>, name: &str
 /// session is interrupted through the worker; an inventory row's provider can
 /// be inferred for an unowned pane, so ownership is read from the session's
 /// own `@hq_provider` option, never from the row.
-async fn interrupt_session(preview: &Preview, name: &str) -> Result<(), String> {
+async fn interrupt_session(
+    preview: &Preview,
+    name: &str,
+    bridge: Option<&super::chat_bridge::ChatBridge>,
+) -> Result<(), String> {
     if let Some(chat_session_id) = agentc2_core::terminal::session_option(
         preview.route(),
         &preview.home,
@@ -421,12 +428,26 @@ async fn interrupt_session(preview: &Preview, name: &str) -> Result<(), String> 
     )
     .await
     {
-        return super::session_ops::chat_control(
-            preview.chat_host(),
-            &chat_session_id,
-            "interrupt",
-        )
-        .await;
+        // A structured chat session is interrupted through the worker under
+        // the chat registry's ownership check and queue, never by a direct
+        // submit that bypasses the one-controller rule (the deployed
+        // `action()` route).
+        return match bridge {
+            Some(bridge) => bridge
+                .chats()
+                .control(
+                    super::chat_bridge::DESKTOP_CLIENT,
+                    &chat_session_id,
+                    "interrupt",
+                )
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            None => {
+                super::session_ops::chat_control(preview.chat_host(), &chat_session_id, "interrupt")
+                    .await
+            }
+        };
     }
     // Interrupt is idempotent by end state: a session already gone has nothing
     // to interrupt, and a retry must not report failure for it.
@@ -463,21 +484,36 @@ async fn interrupt_session(preview: &Preview, name: &str) -> Result<(), String> 
 pub(super) async fn terminal_stop(
     preview: State<'_, Preview>,
     workspace: State<'_, Option<crate::WorkspaceHandle>>,
+    bridge: State<'_, Option<super::chat_bridge::ChatBridge>>,
 ) -> Result<(), String> {
-    stop_attached(&preview, workspace.inner()).await
+    stop_attached(&preview, workspace.inner(), bridge.inner().as_ref()).await
 }
 
 /// Stop one named managed session on an explicit route. Used by the phone, which
 /// has no attachment of its own, so it needs the name rather than the preview.
 pub(super) async fn stop_session(
+    chats: &Arc<agentc2_core::companion_gateway::Chats>,
     ssh: Option<&(String, u16)>,
     home: &Path,
     name: &str,
+    client_id: &str,
 ) -> Result<(), String> {
     let route = ssh.map_or(Route::Local, |(target, port)| Route::Ssh {
         target,
         port: *port,
     });
+    // A chat-transport session ends through the worker under the chat
+    // registry's ownership check and queue, never by killing the placeholder
+    // pane (the deployed `action()` route).
+    if let Some(chat_session_id) =
+        agentc2_core::terminal::session_option(route, home, name, "@hq_chat_session_id").await
+    {
+        return chats
+            .control(client_id, &chat_session_id, "stop")
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+    }
     let provider = list_sessions(route, home)
         .await
         .map_err(|_| "Could not list sessions on the selected tmux route".to_owned())?
@@ -495,6 +531,7 @@ pub(super) async fn stop_session(
 pub(super) async fn stop_attached(
     preview: &Preview,
     workspace: &Option<crate::WorkspaceHandle>,
+    bridge: Option<&super::chat_bridge::ChatBridge>,
 ) -> Result<(), String> {
     // Read the name in its own scope: a guard held across an await is not Send.
     let name = {
@@ -504,8 +541,10 @@ pub(super) async fn stop_attached(
             None => return Err("No terminal session selected".into()),
         }
     };
-    // A structured chat session is stopped through the worker: killing the
-    // placeholder pane would leave the provider running under worker control.
+    // A structured chat session is stopped through the worker under the chat
+    // registry's ownership check and queue: killing the placeholder pane would
+    // leave the provider running under worker control, and a direct submit
+    // would bypass the one-controller rule (the deployed `action()` route).
     if let Some(chat_session_id) = agentc2_core::terminal::session_option(
         preview.route(),
         &preview.home,
@@ -514,8 +553,18 @@ pub(super) async fn stop_attached(
     )
     .await
     {
-        return super::session_ops::chat_control(preview.chat_host(), &chat_session_id, "stop")
-            .await;
+        return match bridge {
+            Some(bridge) => bridge
+                .chats()
+                .control(super::chat_bridge::DESKTOP_CLIENT, &chat_session_id, "stop")
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            None => {
+                super::session_ops::chat_control(preview.chat_host(), &chat_session_id, "stop")
+                    .await
+            }
+        };
     }
     // Stop is idempotent by end state: a session already gone is stopped, and
     // the workspace forgets it the same way a confirmed stop does.

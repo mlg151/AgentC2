@@ -1,5 +1,6 @@
 pub mod attention;
 pub mod attention_log;
+pub mod chat_protocol;
 pub mod companion_access;
 pub mod companion_gateway;
 pub mod companion_wire;

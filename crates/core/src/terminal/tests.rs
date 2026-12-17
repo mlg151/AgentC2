@@ -557,7 +557,7 @@ fn check_phone_observer(
             let stop_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let counter = stop_seen.clone();
             tokio::spawn(async move {
-                while let Some(reply) = stops.recv().await {
+                while let Some((_client_id, reply)) = stops.recv().await {
                     counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let _ = reply.send(Ok(()));
                 }
@@ -597,6 +597,7 @@ fn check_phone_observer(
                 bootstrap,
                 None,
                 Some(source),
+                None,
                 Default::default(),
                 None,
                 None,
@@ -762,7 +763,10 @@ fn check_phone_observer(
             // in both fields once the preview has created it.
             assert_eq!(session["managed"], true);
             assert_eq!(session["kind"], "managed");
-            // Structured chat needs a live worker; every chat method says so.
+            // Structured chat needs a live worker; the request methods say so
+            // when this listener has no chat registry attached. `chat:state`
+            // and `chat:events` are pushed events, not requests, so the
+            // deployed gateway's unknown-operation answer is the right one.
             for method in [
                 "chat:open",
                 "chat:ready",
@@ -772,12 +776,17 @@ fn check_phone_observer(
                 "chat:close",
                 "chat:prune",
                 "chat:receipt",
-                "chat:state",
-                "chat:events",
             ] {
                 assert_eq!(
                     call(&mut phone, method, json!([handle])).await["error"],
                     "Structured chat needs a live worker on the host. The preview reads saved transcripts offline; open chat from the desktop.",
+                    "{method}"
+                );
+            }
+            for method in ["chat:state", "chat:events"] {
+                assert_eq!(
+                    call(&mut phone, method, json!([handle])).await["error"],
+                    "Unsupported companion operation",
                     "{method}"
                 );
             }

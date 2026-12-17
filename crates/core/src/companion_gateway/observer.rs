@@ -53,8 +53,11 @@ pub struct ObservedTerminal {
 }
 
 /// A sender that resolves once the desktop has stopped the attached session.
+/// The requesting client's identity rides along: a chat-transport session
+/// stops through the chat registry's ownership check, which needs to know who
+/// asked (the deployed `action()` route).
 pub type StopSession =
-    tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<Result<(), String>>>;
+    tokio::sync::mpsc::UnboundedSender<(String, tokio::sync::oneshot::Sender<Result<(), String>>)>;
 
 /// A rename request: the new title plus the channel that resolves once the host
 /// has saved it.
@@ -541,7 +544,7 @@ impl View {
                     .await;
                 };
                 let (reply, result) = tokio::sync::oneshot::channel();
-                if stop.send(reply).is_err() {
+                if stop.send((client_id.to_owned(), reply)).is_err() {
                     return send_json_error(
                         socket,
                         Some(&request.id),

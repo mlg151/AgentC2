@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod chat_bridge;
 mod chat_connect;
 mod chat_snapshot;
 #[cfg(target_os = "linux")]
@@ -8,6 +9,11 @@ mod session_ops;
 mod terminal;
 mod workspace_source;
 
+use chat_bridge::{
+    chat_live_capabilities, chat_live_close, chat_live_drain, chat_live_history, chat_live_list,
+    chat_live_open, chat_live_prune, chat_live_ready, chat_live_receipt, chat_live_submit,
+    chat_live_take,
+};
 use chat_connect::{
     ChatHost, chat_worker_capabilities, chat_worker_connect, chat_worker_receipt,
     chat_worker_resume,
@@ -95,6 +101,7 @@ fn with_terminal<R: tauri::Runtime>(
     chat: Option<ChatSnapshot>,
     inbox: Option<Inbox>,
     pin_export: WorkspaceExport,
+    chats: Option<Arc<agentc2_core::companion_gateway::Chats>>,
 ) -> tauri::Builder<R> {
     #[cfg(target_os = "linux")]
     let builder = builder.manage(LocalSampler::default());
@@ -104,6 +111,7 @@ fn with_terminal<R: tauri::Runtime>(
         .manage(chat)
         .manage(inbox)
         .manage(pin_export)
+        .manage(chats.map(chat_bridge::ChatBridge::new))
         .invoke_handler(tauri::generate_handler![
             terminal_snapshot,
             terminal_poll,
@@ -133,6 +141,17 @@ fn with_terminal<R: tauri::Runtime>(
             chat_worker_receipt,
             chat_worker_capabilities,
             chat_worker_selected_host,
+            chat_live_capabilities,
+            chat_live_list,
+            chat_live_open,
+            chat_live_ready,
+            chat_live_history,
+            chat_live_submit,
+            chat_live_take,
+            chat_live_close,
+            chat_live_receipt,
+            chat_live_prune,
+            chat_live_drain,
             attention_inbox,
             attention_acknowledge,
             local_host_resources
@@ -494,6 +513,22 @@ fn load_companion_access(config: &Path) -> Result<AccessState, Box<dyn std::erro
     Ok(AccessState::parse(&json).map_err(|_| "Invalid companion pairing snapshot")?)
 }
 
+/// The workspace's first configured host id — the identity the roster
+/// advertises for the preview's sessions when a writable store is shared.
+fn first_configured_host_id(workspace: Option<&Arc<WorkspaceStore>>) -> Option<String> {
+    workspace
+        .and_then(|store| store.document().ok())
+        .and_then(|document| {
+            document
+                .get("settings")?
+                .get("hosts")?
+                .get(0)?
+                .get("id")?
+                .as_str()
+                .map(str::to_owned)
+        })
+}
+
 fn start_companion(
     preview: &Preview,
     config: &Path,
@@ -503,6 +538,7 @@ fn start_companion(
     share_health: bool,
     metadata: &BTreeMap<String, serde_json::Value>,
     workspace: Option<Arc<WorkspaceStore>>,
+    chats: Arc<agentc2_core::companion_gateway::Chats>,
 ) -> Result<async_runtime::JoinHandle<std::io::Result<()>>, Box<dyn std::error::Error>> {
     let access = load_companion_access(config)?;
     if !access.enabled() {
@@ -522,18 +558,7 @@ fn start_companion(
     // configured host, so a pin on an advertised row passes the deployed
     // eligibility rule (the host must exist in settings.hosts). Without a
     // store, the preview host id stands in.
-    let workspace_host_id = workspace
-        .as_ref()
-        .and_then(|store| store.document().ok())
-        .and_then(|document| {
-            document
-                .get("settings")?
-                .get("hosts")?
-                .get(0)?
-                .get("id")?
-                .as_str()
-                .map(str::to_owned)
-        });
+    let workspace_host_id = first_configured_host_id(workspace.as_ref());
     source.workspace_host_id = workspace_host_id.clone();
     // The phone stops a session through the desktop's own ownership checks.
     let (stop, mut stops) = tokio::sync::mpsc::unbounded_channel();
@@ -571,10 +596,19 @@ fn start_companion(
     // The stop worker needs only the route and home, which are plain data the
     // preview owns; copy them here so it does not borrow the preview.
     let (stop_ssh, stop_home) = preview.stop_target();
+    let stop_chats = Arc::clone(&chats);
     async_runtime::spawn(async move {
-        while let Some(reply) = stops.recv().await {
-            let _ = reply
-                .send(terminal::stop_session(stop_ssh.as_ref(), &stop_home, &source_name).await);
+        while let Some((client_id, reply)) = stops.recv().await {
+            let _ = reply.send(
+                terminal::stop_session(
+                    &stop_chats,
+                    stop_ssh.as_ref(),
+                    &stop_home,
+                    &source_name,
+                    &client_id,
+                )
+                .await,
+            );
         }
     });
     // Phone-safe projection: the one host this preview owns, plus the saved pin
@@ -619,6 +653,7 @@ fn start_companion(
         bootstrap,
         workspace,
         Some(source),
+        Some(chats),
         assets,
         revocations,
         invitation,
@@ -853,6 +888,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(WorkspaceHandle::Store(store)) => Some(Arc::clone(store)),
         _ => None,
     };
+    // The live structured chat: the #97 worker behind the gateway's handle-and-
+    // subscription layer, on the host this preview targets. The registry is
+    // built with or without the companion: the desktop's IPC bridge serves the
+    // live panel standalone, and the companion gateway shares the same
+    // registry so both clients see the same handles, owner, and receipts. The
+    // canonical host identity matches the roster's advertised host, so a
+    // differently labelled open can never mint an independent record.
+    let chats = agentc2_core::companion_gateway::Chats::new(
+        crate::chat_connect::WorkerChatBackend::new(preview.chat_host()),
+        agentc2_core::companion_gateway::POLL_INTERVAL,
+        first_configured_host_id(companion_workspace.as_ref())
+            .unwrap_or_else(|| "preview".to_owned()),
+    );
     let companion = companion
         .map(|(config, assets)| {
             start_companion(
@@ -864,9 +912,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 share_health,
                 &phone_metadata,
                 companion_workspace,
+                Arc::clone(&chats),
             )
+            .map(|task| (task, Arc::clone(&chats)))
         })
         .transpose()?;
+    let bridge_chats = Some(Arc::clone(&chats));
     // Attention state lives beside the preview data, in a private directory.
     let inbox = match attention {
         Some(directory) => {
@@ -896,6 +947,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         chat,
         inbox,
         Arc::new(Mutex::new(export)),
+        bridge_chats,
     )
     .setup(move |app| {
         let mut builder =
@@ -921,7 +973,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     })
     .run(tauri::generate_context!());
-    if let Some(task) = companion {
+    if let Some((task, _)) = companion {
         task.abort();
     }
     result?;
@@ -1104,6 +1156,7 @@ mod tests {
                 workspace_bytes.to_vec(),
                 pin_path.clone(),
             )))),
+            None,
         )
         .build(tauri::generate_context!())
         .unwrap();
@@ -1432,6 +1485,7 @@ mod tests {
             None,
             None,
             Arc::new(Mutex::new(None)),
+            None,
         )
         .build(tauri::generate_context!())
         .unwrap();
