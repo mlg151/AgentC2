@@ -305,6 +305,259 @@ pub(super) async fn chat_worker_capabilities(
     Ok(result)
 }
 
+// ── The gateway's live-chat backend ─────────────────────────────────────
+
+use std::{
+    future::Future,
+    io,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use agentc2_core::companion_gateway::ChatBackend;
+use agentc2_host::worker::Read;
+
+/// The deployed worker directory: `$HOME/.cache/agentc2/chat-v1`, exactly
+/// where the deployed helper keeps it (`chat_remote.py`).
+fn local_worker_root() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| {
+        Path::new(&home)
+            .join(".cache")
+            .join("agentc2")
+            .join("chat-v1")
+    })
+}
+
+/// A worker connection is gone when its socket is missing or refuses; the
+/// deployed helper reads those as "not running" and the next exchange
+/// re-establishes it. Everything else is a real failure and stays one.
+fn is_worker_gone(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    )
+}
+
+/// The companion gateway's `ChatBackend`: the #97 worker, reached the deployed
+/// way. A local host reuses or bootstraps the persistent worker through the
+/// lifecycle layer and then talks to its socket directly; an SSH host exchanges
+/// through the deployed helper. The worker bundle is offered on the first
+/// exchange (or after a failure), never repeated on the steady path — the
+/// deployed `chatBootstrapped` rule. A lost connection is cleared so the next
+/// call re-ensures; an uncertain command is never repeated here, its receipt is
+/// resolved by identity through [`ChatBackend::receipt`].
+pub(super) struct WorkerChatBackend {
+    host: ChatHost,
+    /// The local worker's private directory once the lifecycle ensured it.
+    root: tokio::sync::Mutex<Option<PathBuf>>,
+    /// The SSH bundle-offered flag, mirroring the deployed `chatBootstrapped`.
+    bootstrapped: AtomicBool,
+}
+
+impl WorkerChatBackend {
+    pub(super) fn new(host: ChatHost) -> Arc<Self> {
+        Arc::new(Self {
+            host,
+            root: tokio::sync::Mutex::new(None),
+            bootstrapped: AtomicBool::new(false),
+        })
+    }
+
+    /// The local worker's private directory, ensured through the #97 lifecycle
+    /// (reuse, upgrade, or bootstrap) the first time and re-ensured after the
+    /// worker goes away. The lifecycle blocks on locks and a launcher
+    /// subprocess, so it runs off the async executor.
+    async fn established_local(&self) -> io::Result<PathBuf> {
+        if let Some(root) = self.root.lock().await.clone() {
+            return Ok(root);
+        }
+        if !cfg!(target_os = "linux") {
+            return Err(io::Error::other(
+                "The local persistent chat worker requires Linux",
+            ));
+        }
+        let root = local_worker_root()
+            .ok_or_else(|| io::Error::other("Cannot locate the local worker directory"))?;
+        let files = worker_bundle().clone();
+        let digest = worker_digest().to_string();
+        let connection = tauri::async_runtime::spawn_blocking(move || {
+            agentc2_host::chat_lifecycle::ensure(&root, &files, &digest, true)
+        })
+        .await
+        .map_err(|_| io::Error::other("Chat worker request failed"))?
+        .map_err(|error| io::Error::other(error.to_string()))?;
+        *self.root.lock().await = Some(connection.root.clone());
+        Ok(connection.root)
+    }
+
+    /// One local read against the established worker, re-ensuring if the
+    /// worker went away. Nothing is ever resubmitted here: a failed command
+    /// surfaces as uncertain, and its receipt resolves by identity.
+    async fn local_call(&self, read: Read<'_>) -> io::Result<Value> {
+        let root = self.established_local().await?;
+        match agentc2_host::worker::request(&root, read).await {
+            Err(error) if is_worker_gone(&error) => {
+                self.root.lock().await.take();
+                Err(error)
+            }
+            result => result,
+        }
+    }
+
+    /// One local command under the deployed helper's shared bootstrap lock.
+    async fn local_submit(&self, command: &Value) -> io::Result<Value> {
+        let root = self.established_local().await?;
+        match agentc2_host::worker::submit(&root, command).await {
+            Err(error) if is_worker_gone(&error) => {
+                self.root.lock().await.take();
+                Err(error)
+            }
+            result => result,
+        }
+    }
+
+    /// One SSH helper exchange with the deployed `chatBootstrapped` rule: the
+    /// bundle is offered on the first exchange (or after a failure) so the
+    /// helper can bootstrap or upgrade the remote worker; steady-path requests
+    /// rely on the running worker.
+    async fn exchange(&self, request: Value) -> io::Result<Value> {
+        let offer = !self.bootstrapped.swap(false, Ordering::SeqCst);
+        let result = run_chat(self.host.clone(), request, offer, HELPER_TIMEOUT).await;
+        self.bootstrapped.store(result.is_ok(), Ordering::SeqCst);
+        result.map_err(io::Error::other)
+    }
+}
+
+impl ChatBackend for WorkerChatBackend {
+    fn capabilities(&self) -> Pin<Box<dyn Future<Output = io::Result<Value>> + Send + '_>> {
+        Box::pin(async move {
+            match &self.host {
+                ChatHost::Local => {
+                    self.local_call(Read::Capabilities {
+                        prepare_provider: None,
+                    })
+                    .await
+                }
+                ChatHost::Ssh { .. } => {
+                    self.exchange(json!({"protocolVersion": 1, "action": "capabilities"}))
+                        .await
+                }
+            }
+        })
+    }
+
+    fn list(&self) -> Pin<Box<dyn Future<Output = io::Result<Value>> + Send + '_>> {
+        Box::pin(async move {
+            match &self.host {
+                ChatHost::Local => self.local_call(Read::List).await,
+                ChatHost::Ssh { .. } => {
+                    self.exchange(json!({"protocolVersion": 1, "action": "list"}))
+                        .await
+                }
+            }
+        })
+    }
+
+    fn history(
+        &self,
+        session_id: &str,
+        after: i64,
+        limit: u16,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Value>> + Send + '_>> {
+        let session_id = session_id.to_owned();
+        Box::pin(async move {
+            match &self.host {
+                ChatHost::Local => {
+                    self.local_call(Read::History {
+                        session_id: &session_id,
+                        after,
+                        limit,
+                    })
+                    .await
+                }
+                ChatHost::Ssh { .. } => {
+                    self.exchange(json!({
+                        "protocolVersion": 1,
+                        "action": "history",
+                        "sessionId": session_id,
+                        "after": after,
+                        "limit": limit,
+                    }))
+                    .await
+                }
+            }
+        })
+    }
+
+    fn command(
+        &self,
+        command: &Value,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Value>> + Send + '_>> {
+        let command = command.clone();
+        Box::pin(async move {
+            match &self.host {
+                ChatHost::Local => self.local_submit(&command).await,
+                ChatHost::Ssh { .. } => {
+                    self.exchange(
+                        json!({"protocolVersion": 1, "action": "command", "command": command}),
+                    )
+                    .await
+                }
+            }
+        })
+    }
+
+    fn receipt(
+        &self,
+        command_id: &str,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Value>> + Send + '_>> {
+        let command_id = command_id.to_owned();
+        Box::pin(async move {
+            match &self.host {
+                ChatHost::Local => {
+                    self.local_call(Read::Receipt {
+                        command_id: &command_id,
+                    })
+                    .await
+                }
+                ChatHost::Ssh { .. } => {
+                    self.exchange(
+                        json!({"protocolVersion": 1, "action": "receipt", "commandId": command_id}),
+                    )
+                    .await
+                }
+            }
+        })
+    }
+
+    fn prune(
+        &self,
+        session_id: &str,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Value>> + Send + '_>> {
+        let session_id = session_id.to_owned();
+        Box::pin(async move {
+            match &self.host {
+                ChatHost::Local => {
+                    self.local_call(Read::Prune {
+                        session_id: &session_id,
+                    })
+                    .await
+                }
+                ChatHost::Ssh { .. } => {
+                    self.exchange(
+                        json!({"protocolVersion": 1, "action": "prune", "sessionId": session_id}),
+                    )
+                    .await
+                }
+            }
+        })
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
@@ -375,5 +628,235 @@ mod tests {
             "00000000-0000-0000-0000-000000000001"
         ));
         assert!(!agentc2_host::chat_protocol::command_id("nope"));
+    }
+
+    // ── The gateway backend against a loopback v1 worker ────────────────
+    //
+    // The fake stands in for the deployed worker's socket: one JSON line per
+    // request, one `{ok, result|error}` line per reply. It pins the backend's
+    // dispatch, the worker-gone cache reset, and the uncertainty contract —
+    // a failed command is never repeated, its receipt resolves by identity.
+
+    const BACKEND_SESSION: &str = "chat-00000000000000000000000000000001";
+
+    fn capabilities_set() -> Value {
+        json!([
+            {"provider": "codex", "version": "0.163.0", "status": "supported", "reason": null,
+             "streaming": true, "history": true, "resume": true, "interrupt": true,
+             "approvals": true, "questions": true, "steering": false, "forks": false, "attachments": false},
+            {"provider": "claude", "version": null, "status": "unverified", "reason": "not probed",
+             "streaming": false, "history": false, "resume": false, "interrupt": false,
+             "approvals": false, "questions": false, "steering": false, "forks": false, "attachments": false},
+            {"provider": "antigravity", "version": null, "status": "unverified", "reason": "not probed",
+             "streaming": false, "history": false, "resume": false, "interrupt": false,
+             "approvals": false, "questions": false, "steering": false, "forks": false, "attachments": false},
+            {"provider": "opencode", "version": null, "status": "unverified", "reason": "not probed",
+             "streaming": false, "history": false, "resume": false, "interrupt": false,
+             "approvals": false, "questions": false, "steering": false, "forks": false, "attachments": false},
+        ])
+    }
+
+    /// A loopback worker socket in `dir`, answering the actions the backend
+    /// dispatches. `reject_command` makes one command exchange fail the way a
+    /// lost acknowledgement does; the command is still recorded, so a test can
+    /// prove nothing was resubmitted.
+    fn spawn_fake_worker(
+        dir: &Path,
+        reject_command: bool,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        // The deployed worker directory carries its bootstrap lock; a command
+        // exchange refuses without it, exactly like the real worker.
+        let lock = dir.join("bootstrap.lock");
+        std::fs::write(&lock, []).unwrap();
+        std::fs::set_permissions(&lock, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let socket_path = dir.join("worker.sock");
+        let _ = std::fs::remove_file(&socket_path);
+        // Bind and tighten the socket before returning: a connecting client
+        // must never observe the default-mode socket the bind creates.
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        std::fs::set_permissions(
+            &socket_path,
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+        let commands: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&commands);
+        let handle = tokio::spawn(async move {
+            let mut rejected = false;
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut line = String::new();
+                if BufReader::new(&mut stream)
+                    .read_line(&mut line)
+                    .await
+                    .unwrap_or(0)
+                    == 0
+                {
+                    continue;
+                }
+                let Ok(request) = serde_json::from_str::<Value>(line.trim()) else {
+                    continue;
+                };
+                let response = match request["action"].as_str() {
+                    Some("history") => json!({"ok": true, "result": {
+                        "session": {"id": BACKEND_SESSION, "capabilities": capabilities_set()[0]},
+                        "events": [], "cursor": 0, "latestCursor": 0, "hasMore": false,
+                        "retainedFrom": 1, "truncated": false,
+                        "pendingRequests": [], "pendingCommands": [],
+                    }}),
+                    Some("command") => {
+                        let command_id = request["command"]["commandId"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned();
+                        recorded.lock().unwrap().push(command_id.clone());
+                        if reject_command && !rejected {
+                            rejected = true;
+                            json!({"ok": false, "error": "Provider acknowledgement is unresolved"})
+                        } else {
+                            json!({"ok": true, "result": {
+                                "commandId": command_id,
+                                "sessionId": BACKEND_SESSION,
+                                "state": "completed",
+                                "result": null,
+                                "error": null,
+                            }})
+                        }
+                    }
+                    Some("receipt") => json!({"ok": true, "result": {
+                        "commandId": request["commandId"].as_str(),
+                        "sessionId": BACKEND_SESSION,
+                        "state": "unknown",
+                        "result": null,
+                        "error": "Provider acknowledgement is unresolved",
+                    }}),
+                    Some("capabilities") => json!({"ok": true, "result": capabilities_set()}),
+                    Some("list") => json!({"ok": true, "result": [
+                        {"id": BACKEND_SESSION, "capabilities": capabilities_set()[0], "canStop": true},
+                    ]}),
+                    Some("prune") => json!({"ok": true, "result": {"pruned": true}}),
+                    _ => json!({"ok": false, "error": "Unknown chat operation"}),
+                };
+                let mut body = serde_json::to_vec(&response).unwrap();
+                body.push(b'\n');
+                let _ = stream.write_all(&body).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (handle, commands)
+    }
+
+    #[tokio::test]
+    async fn the_local_backend_round_trips_the_worker_protocol() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_handle, commands) = spawn_fake_worker(dir.path(), false);
+        let backend = Arc::new(WorkerChatBackend {
+            host: ChatHost::Local,
+            root: tokio::sync::Mutex::new(Some(dir.path().to_path_buf())),
+            bootstrapped: AtomicBool::new(false),
+        });
+
+        let page = backend.history(BACKEND_SESSION, 0, 200).await.unwrap();
+        assert_eq!(page["session"]["id"], BACKEND_SESSION);
+        let receipt = backend
+            .command(&json!({
+                "protocolVersion": 1,
+                "commandId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                "operation": "send",
+                "sessionId": BACKEND_SESSION,
+                "payload": {"text": "hello"},
+            }))
+            .await
+            .unwrap();
+        assert_eq!(receipt["state"], "completed");
+        assert_eq!(
+            *commands.lock().unwrap(),
+            vec!["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"]
+        );
+        let receipt = backend
+            .receipt("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+            .await
+            .unwrap();
+        assert_eq!(receipt["state"], "unknown");
+        let capabilities = backend.capabilities().await.unwrap();
+        assert!(agentc2_host::chat_protocol::capabilities_response(
+            &capabilities
+        ));
+        let list = backend.list().await.unwrap();
+        assert_eq!(list[0]["id"], BACKEND_SESSION);
+        let pruned = backend.prune(BACKEND_SESSION).await.unwrap();
+        assert_eq!(pruned["pruned"], true);
+    }
+
+    #[tokio::test]
+    async fn a_failed_command_is_never_repeated_and_resolves_by_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_handle, commands) = spawn_fake_worker(dir.path(), true);
+        let backend = Arc::new(WorkerChatBackend {
+            host: ChatHost::Local,
+            root: tokio::sync::Mutex::new(Some(dir.path().to_path_buf())),
+            bootstrapped: AtomicBool::new(false),
+        });
+
+        // The command exchange fails the way a lost acknowledgement does.
+        let failed = backend
+            .command(&json!({
+                "protocolVersion": 1,
+                "commandId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                "operation": "send",
+                "sessionId": BACKEND_SESSION,
+                "payload": {"text": "uncertain turn"},
+            }))
+            .await;
+        assert!(failed.is_err(), "{failed:?}");
+        // The backend never resubmits: exactly one command reached the worker.
+        assert_eq!(
+            *commands.lock().unwrap(),
+            vec!["bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"]
+        );
+        // The uncertain submit resolves by its original command ID.
+        let receipt = backend
+            .receipt("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+            .await
+            .unwrap();
+        assert_eq!(receipt["state"], "unknown");
+        assert_eq!(receipt["sessionId"], BACKEND_SESSION);
+    }
+
+    #[tokio::test]
+    async fn a_gone_worker_clears_the_established_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (handle, _commands) = spawn_fake_worker(dir.path(), false);
+        let backend = Arc::new(WorkerChatBackend {
+            host: ChatHost::Local,
+            root: tokio::sync::Mutex::new(Some(dir.path().to_path_buf())),
+            bootstrapped: AtomicBool::new(false),
+        });
+
+        backend.history(BACKEND_SESSION, 0, 200).await.unwrap();
+        // The worker process goes away: the socket refuses, the read fails, and
+        // the established connection is forgotten so the next call re-ensures.
+        handle.abort();
+        let _ = handle.await;
+        // Give the listener a moment to release the socket.
+        for _ in 0..40 {
+            match backend.history(BACKEND_SESSION, 0, 200).await {
+                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => break,
+                Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+                Ok(_) => panic!("the gone worker must not answer"),
+            }
+        }
+        assert!(backend.root.lock().await.is_none());
     }
 }

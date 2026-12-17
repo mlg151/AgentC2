@@ -8,6 +8,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 mod attention;
 mod chat;
+mod chat_live;
 mod commands;
 mod history_search;
 mod host_resources;
@@ -17,7 +18,7 @@ mod situation_room;
 mod terminal_history;
 mod workspace;
 use attention::{Inbox, attention_panel};
-use chat::{ChatSnapshot, chat_panel};
+use chat::{ChatSnapshot, LiveChat, chat_panel};
 use workspace::{
     Inventory, Session, Workspace, inventory_panel, refresh_inventory, workspace_panel,
 };
@@ -209,7 +210,11 @@ pub fn mount_preview(
     create_session: Function,
     load_capabilities: Function,
     snapshots_json: String,
+    live_chat: JsValue,
 ) -> Result<(), JsValue> {
+    // The live chat surface is optional: a build without it stays on the
+    // offline reader, exactly as a host without a worker does.
+    let live = LiveChat::from_js(&live_chat);
     let (workspace, chat, inbox): (Option<Workspace>, Option<ChatSnapshot>, Option<Inbox>) =
         serde_json::from_str(&snapshots_json)
             .map_err(|_| JsValue::from_str("Invalid preview snapshots"))?;
@@ -541,7 +546,7 @@ pub fn mount_preview(
                                 );
                             }))
                         })}
-                        {chat.map(|chat| chat_panel(chat, load_history, load_chat_listing, plan_chat_rename))}
+                        {chat.map(|chat| chat_panel(chat, load_history, load_chat_listing, plan_chat_rename, live.clone()))}
                     </aside>
                     <div id="terminal" aria-label="tmux terminal" hidden=true node_ref=terminal></div>
                 </div>

@@ -2,10 +2,12 @@
 //! loopback socket, a phone-safe bootstrap, and optionally a terminal to observe.
 
 mod assets;
+mod chat;
 mod observer;
 mod pairing;
 mod revocations;
 pub use assets::CompanionAssets;
+pub use chat::{CHAT_EVENTS, ChatBackend, Chats, HANDLED as CHAT_HANDLED, POLL_INTERVAL, Push};
 use observer::View;
 pub use observer::{ObservedTerminal, RenameSession, StopSession};
 use pairing::Pairing;
@@ -89,6 +91,9 @@ struct Gateway {
     connections: Arc<Semaphore>,
     stopped: watch::Receiver<()>,
     terminal: Option<ObservedTerminal>,
+    /// The live structured chat registry, shared by every connection. `None`
+    /// keeps the read-only refusal of `chat:*` methods.
+    chats: Option<Arc<Chats>>,
     assets: CompanionAssets,
     /// Attention ids acknowledged for this listener's lifetime that are not
     /// in the shared store — observer-raised alerts live and die with it.
@@ -226,6 +231,7 @@ pub async fn serve(
     bootstrap: Bootstrap,
     workspace: Option<Arc<WorkspaceStore>>,
     terminal: Option<ObservedTerminal>,
+    chat: Option<Arc<Chats>>,
     assets: CompanionAssets,
     revocation_log: Option<RevocationLog>,
     invitation: Option<Invitation>,
@@ -299,6 +305,7 @@ pub async fn serve(
             connections: Arc::new(Semaphore::new(CONNECTION_LIMIT)),
             stopped,
             terminal,
+            chats: chat,
             assets,
         }));
     axum::serve(listener, router).await
@@ -354,7 +361,7 @@ impl Gateway {
         &self,
         headers: &HeaderMap,
         require_origin: bool,
-    ) -> Result<(String, u64, watch::Sender<bool>), AccessError> {
+    ) -> Result<(String, String, u64, watch::Sender<bool>), AccessError> {
         let pairing = self.pairing.as_ref().map(|pairing| pairing.lock().unwrap());
         let extra = pairing.as_ref().and_then(|state| state.device.as_ref());
         let device = self.access.authorize_with_extra(
@@ -371,7 +378,12 @@ impl Gateway {
         if *revocation.borrow() {
             return Err(AccessError::NotPaired);
         }
-        Ok((device.id.clone(), device.expires_at, revocation.clone()))
+        Ok((
+            device.id.clone(),
+            device.name.clone(),
+            device.expires_at,
+            revocation.clone(),
+        ))
     }
 }
 
@@ -380,7 +392,7 @@ async fn logout(State(gateway): State<Arc<Gateway>>, uri: Uri, headers: HeaderMa
         return http_error(StatusCode::SERVICE_UNAVAILABLE, "Remote access disabled");
     }
     match gateway.authorize(&headers, true) {
-        Ok((id, _, revocation)) if uri.query().is_none() => {
+        Ok((id, _, _, revocation)) if uri.query().is_none() => {
             revocation.send_replace(true);
             if gateway.revocation_log.is_some() {
                 let gateway = gateway.clone();
@@ -442,7 +454,7 @@ async fn upgrade(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let Ok((_, expires_at, revocation)) = gateway.authorize(&headers, true) else {
+    let Ok((_, client_name, expires_at, revocation)) = gateway.authorize(&headers, true) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     if uri.query().is_some() {
@@ -452,6 +464,7 @@ async fn upgrade(
     let Ok(permit) = Arc::clone(&gateway.connections).try_acquire_owned() else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    let chats = gateway.chats.clone();
     ws.max_message_size(MAX_MESSAGE_BYTES)
         .max_frame_size(MAX_MESSAGE_BYTES)
         // A single v1 history reply can contain 4M characters, each taking
@@ -471,13 +484,63 @@ async fn upgrade(
                 gateway.attention_list.clone(),
                 gateway.attention.as_ref(),
                 gateway.events.clone(),
+                client_name,
+                chats,
             )
             .await;
         })
 }
 
+/// Owns the per-socket chat client: registers the push channel while the
+/// socket lives, then closes every handle it held — the deployed gateway's
+/// `chats.disconnect(client.id)` on socket close.
 #[allow(clippy::too_many_arguments)]
 async fn connection(
+    socket: WebSocket,
+    bootstrap: &Bootstrap,
+    workspace: Option<&Arc<WorkspaceStore>>,
+    expires_at: u64,
+    revocation: watch::Receiver<bool>,
+    stopped: watch::Receiver<()>,
+    terminal: Option<&ObservedTerminal>,
+    acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
+    attention_list: Arc<Mutex<Value>>,
+    attention: Option<&Arc<AttentionLog>>,
+    events_tx: broadcast::Sender<(String, Value)>,
+    client_name: String,
+    chats: Option<Arc<Chats>>,
+) {
+    let client_id = format!("web:{}", Uuid::new_v4());
+    let (chat_tx, chat_rx) = tokio::sync::mpsc::unbounded_channel();
+    if let Some(chats) = &chats {
+        chats
+            .register_client(&client_id, &client_name, chat_tx)
+            .await;
+    }
+    connection_session(
+        socket,
+        bootstrap,
+        workspace,
+        expires_at,
+        revocation,
+        stopped,
+        terminal,
+        acknowledged,
+        attention_list,
+        attention,
+        events_tx,
+        client_id.clone(),
+        chat_rx,
+        chats.as_ref(),
+    )
+    .await;
+    if let Some(chats) = &chats {
+        chats.unregister_client(&client_id).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connection_session(
     mut socket: WebSocket,
     bootstrap: &Bootstrap,
     workspace: Option<&Arc<WorkspaceStore>>,
@@ -489,6 +552,9 @@ async fn connection(
     attention_list: Arc<Mutex<Value>>,
     attention: Option<&Arc<AttentionLog>>,
     events_tx: broadcast::Sender<(String, Value)>,
+    client_id: String,
+    mut chat_rx: tokio::sync::mpsc::UnboundedReceiver<Push>,
+    chats: Option<&Arc<Chats>>,
 ) {
     let mut events = events_tx.subscribe();
     if stopped.has_changed().is_err() {
@@ -504,7 +570,8 @@ async fn connection(
         (display, closed)
     });
     // One identity per socket, announced once and reused for every control frame.
-    let client_id = format!("web:{}", Uuid::new_v4());
+    // The caller registers and passes the client_id (live chat keys handles by
+    // it), so this socket reuses it instead of minting a second identity.
     let connected = live_bootstrap(bootstrap, &current_attention(&attention_list), workspace);
     if expired(&mut socket, expires_at).await
         || !send_json(
@@ -645,6 +712,19 @@ async fn connection(
                 } else {
                     health = None;
                 }
+                continue;
+            }
+            // The chat poll branch's pushes to ready handles, delivered like
+            // the deployed gateway's per-client `chat:state`/`chat:events`.
+            push = chat_rx.recv(), if chats.is_some() => {
+                let Some(push) = push else { break; };
+                let (event, value) = match push {
+                    Push::State { value, .. } => ("chat:state", value),
+                    Push::Events { value, .. } => ("chat:events", value),
+                };
+                if expired(&mut socket, expires_at).await || !send_json(&mut socket, Message::Event {
+                    event, value,
+                }).await { break; }
                 continue;
             }
             frame = socket.recv() => frame,
@@ -826,6 +906,30 @@ async fn connection(
                     .await
                 }
             }
+            Ok(request) if CHAT_METHODS.contains(&request.method.as_str()) => {
+                // The same fences the terminal RPCs run behind: a revoked,
+                // stopped, or expired device must not receive a late chat
+                // reply, and a chat dispatch that has not started yet must
+                // not start. A dispatch already handed to the worker is not
+                // cancelled here — its receipt stays resolvable by the
+                // original command ID, and this layer never repeats it.
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => {
+                        close_revoked(&mut socket).await;
+                        false
+                    }
+                    _ = stopped.changed() => {
+                        close_disabled(&mut socket).await;
+                        false
+                    }
+                    _ = &mut deadline => {
+                        close_expired(&mut socket).await;
+                        false
+                    }
+                    sent = handle_chat_request(&mut socket, &request, chats, &client_id) => sent,
+                }
+            }
             Ok(request) => match terminal {
                 Some(source)
                     if matches!(
@@ -854,10 +958,7 @@ async fn connection(
                     // The preview companion is read-only by design. Name the
                     // control methods explicitly so a phone that tries to take
                     // control gets a clear reason instead of a generic failure.
-                    let message = if request.method.starts_with("chat:") {
-                        // Structured chat needs a live worker connection and SDK.
-                        "Structured chat needs a live worker on the host. The preview reads saved transcripts offline; open chat from the desktop."
-                    } else if matches!(
+                    let message = if matches!(
                         request.method.as_str(),
                         "terminal:write" | "terminal:resize"
                     ) {
@@ -922,6 +1023,22 @@ const TERMINAL_METHODS: [&str; 13] = [
     "interrupt",
     "session:rename",
     "create",
+];
+
+/// The `chat:*` request methods this gateway routes to the handle-and-
+/// subscription layer. `chat:state`/`chat:events` are pushed events, not
+/// requests. `routed_chat_methods_are_all_handled` fails if this list and
+/// [`chat::HANDLED`] diverge.
+const CHAT_METHODS: [&str; 9] = [
+    "chat:capabilities",
+    "chat:open",
+    "chat:ready",
+    "chat:history",
+    "chat:take",
+    "chat:submit",
+    "chat:receipt",
+    "chat:prune",
+    "chat:close",
 ];
 
 fn acknowledged_ids(
@@ -995,6 +1112,141 @@ async fn close_expired(socket: &mut WebSocket) {
 /// and survives a restart. The deployed service eligibility applies inside
 /// the store (host exists, deleted sessions refused, unknown sessions must be
 /// cached); the live deletion flight stays with the caller that owns it.
+/// Route one `chat:*` request to the handle-and-subscription layer, matching
+/// the deployed `gateway.cjs` argument order and reply shapes. `chat:close` is
+/// a void operation (no `result`), as the v1 wire distinguishes it.
+async fn handle_chat_request(
+    socket: &mut WebSocket,
+    request: &Request,
+    chats: Option<&Arc<Chats>>,
+    client_id: &str,
+) -> bool {
+    let Some(chats) = chats else {
+        // Structured chat needs a live worker connection and SDK.
+        return send_json_error(
+            socket,
+            Some(&request.id),
+            "Structured chat needs a live worker on the host. The preview reads saved transcripts offline; open chat from the desktop.",
+        )
+        .await;
+    };
+    let args = &request.args;
+    let text = |index: usize| args.get(index).and_then(Value::as_str);
+    let handle = || {
+        text(0)
+            .map(str::to_owned)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Chat view is disconnected"))
+    };
+    let number = |index: usize| {
+        args.get(index)
+            .and_then(Value::as_i64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid chat number"))
+    };
+    let result: io::Result<Option<Value>> = async {
+        match request.method.as_str() {
+            "chat:capabilities" => chats.capabilities().await.map(Some),
+            "chat:open" => {
+                let Some(identifier) = text(0) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Invalid chat session ID",
+                    ));
+                };
+                let host_id = text(1).unwrap_or("default");
+                chats
+                    .open(client_id, identifier, host_id)
+                    .await
+                    .map(|id| Some(Value::String(id)))
+            }
+            "chat:ready" => {
+                let handle = handle()?;
+                let after = if args.get(1).is_some() {
+                    Some(number(1)?)
+                } else {
+                    None
+                };
+                chats.ready(client_id, &handle, after).await.map(Some)
+            }
+            "chat:history" => {
+                let handle = handle()?;
+                let after = if args.get(1).is_some() { number(1)? } else { 0 };
+                let limit = if args.get(2).is_some() {
+                    u16::try_from(number(2)?).unwrap_or(u16::MAX)
+                } else {
+                    200
+                };
+                chats
+                    .history(client_id, &handle, after, limit)
+                    .await
+                    .map(Some)
+            }
+            "chat:take" => {
+                let handle = handle()?;
+                chats.take(client_id, &handle).await.map(Some)
+            }
+            "chat:submit" => {
+                let handle = handle()?;
+                let Some(command) = args.get(1) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Invalid chat command",
+                    ));
+                };
+                chats.submit(client_id, &handle, command).await.map(Some)
+            }
+            "chat:receipt" => {
+                let handle = handle()?;
+                let Some(command_id) = text(1) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Invalid chat command ID",
+                    ));
+                };
+                chats
+                    .receipt(client_id, &handle, command_id)
+                    .await
+                    .map(Some)
+            }
+            "chat:prune" => {
+                let handle = handle()?;
+                chats.prune(client_id, &handle).await.map(Some)
+            }
+            "chat:close" => {
+                let handle = handle()?;
+                chats.close(client_id, &handle).await.map(|()| None)
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Unsupported companion operation",
+            )),
+        }
+    }
+    .await;
+    match result {
+        Ok(Some(value)) => {
+            send_json(
+                socket,
+                Message::Reply {
+                    id: &request.id,
+                    result: Some(value),
+                },
+            )
+            .await
+        }
+        Ok(None) => {
+            send_json(
+                socket,
+                Message::Reply {
+                    id: &request.id,
+                    result: Option::<Value>::None,
+                },
+            )
+            .await
+        }
+        Err(error) => send_json_error(socket, Some(&request.id), &error.to_string()).await,
+    }
+}
+
 async fn handle_session_pin(
     socket: &mut WebSocket,
     request: &Request,
@@ -1069,7 +1321,7 @@ async fn send(socket: &mut WebSocket, frame: Frame) -> bool {
 
 #[cfg(test)]
 mod method_tests {
-    use super::TERMINAL_METHODS;
+    use super::{CHAT_METHODS, TERMINAL_METHODS};
 
     #[test]
     fn routed_terminal_methods_are_all_handled_by_the_observer() {
@@ -1089,6 +1341,28 @@ mod method_tests {
                 .len(),
             "terminal methods must not repeat"
         );
+    }
+
+    #[test]
+    fn routed_chat_methods_are_all_handled() {
+        // Adding a method to one list and not the other would route a request
+        // the chat layer answers with a refusal, or gate one it never receives.
+        let handled = super::chat::HANDLED;
+        let mut routed = CHAT_METHODS;
+        let mut handled = handled;
+        routed.sort_unstable();
+        handled.sort_unstable();
+        assert_eq!(routed, handled);
+        assert_eq!(
+            routed.len(),
+            routed
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            "chat methods must not repeat"
+        );
+        // The pushed event names are part of the same wire contract.
+        assert_eq!(super::chat::CHAT_EVENTS, ["chat:state", "chat:events"]);
     }
 }
 
