@@ -1789,6 +1789,32 @@ impl Service {
         Ok(json!({"changed": true}))
     }
 
+    /// Inspect only the exact changed file and revision shown in the drawer.
+    pub fn inspect(&self, payload: &Value) -> Result<Value, String> {
+        let record = self.diff_unit(payload)?;
+        let entries = self.diff_paths(&record)?;
+        let file = entries
+            .iter()
+            .find(|entry| payload["fileId"].as_str() == Some(&entry.id))
+            .ok_or("Changed file is unavailable; refresh the diff")?;
+        let path = std::str::from_utf8(&file.path).map_err(|_| "Artifact path is not UTF-8")?;
+        let reviewed = |record| -> Result<bool, String> {
+            let detail = self.diff_file(record, file)?;
+            Ok(!detail.binary
+                && !detail.large
+                && payload["revision"].as_str() == Some(&detail.revision))
+        };
+        if !reviewed(&record)? {
+            return Err("The diff changed; refresh before inspecting".to_owned());
+        }
+        let result =
+            self.artifact_read(&json!({"operationId": record["operationId"], "path": path}))?;
+        if self.diff_unit(payload)? != record || !reviewed(&record)? {
+            return Err("The diff changed; refresh before inspecting".to_owned());
+        }
+        Ok(result)
+    }
+
     /// The deployed `artifact_read`: an O_NOFOLLOW walk of the owned
     /// worktree, a regular text file under the size cap, unchanged while
     /// reading, with an optional revision gate.

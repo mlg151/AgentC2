@@ -564,7 +564,7 @@ print(json.dumps({"ok": True, "state": result["worktree"]["state"]}))
     // reviewable hunk end to end.
     let mut changes = std::fs::read_to_string(worktree.join("changes.txt")).unwrap();
     changes.push_str("line 31 changed by review\n");
-    std::fs::write(worktree.join("changes.txt"), changes).unwrap();
+    std::fs::write(worktree.join("changes.txt"), &changes).unwrap();
     let request = json!({"operationId": operation_id, "name": name});
     let files = fixture.service.files(&request).unwrap();
     assert_eq!(files.as_array().unwrap().len(), 1);
@@ -573,6 +573,22 @@ print(json.dumps({"ok": True, "state": result["worktree"]["state"]}))
         .detail(&json!({"operationId": operation_id, "name": name, "fileId": files[0]["id"]}))
         .unwrap();
     assert_eq!(detail["unstaged"].as_array().unwrap().len(), 1);
+    let reviewed = json!({
+        "name": name, "operationId": operation_id, "fileId": files[0]["id"],
+        "revision": detail["revision"], "path": "not-the-reviewed-file",
+    });
+    let artifact = fixture.service.inspect(&reviewed).unwrap();
+    assert_eq!(artifact["path"], "changes.txt");
+    assert_eq!(artifact["text"], changes);
+    std::fs::write(worktree.join("changes.txt"), "changed after review\n").unwrap();
+    assert!(
+        fixture
+            .service
+            .inspect(&reviewed)
+            .unwrap_err()
+            .contains("diff changed")
+    );
+    std::fs::write(worktree.join("changes.txt"), changes).unwrap();
     fixture.act(&files[0], &detail, &detail["unstaged"][0], "stage");
     assert!(
         git(&worktree, &["diff", "--cached", "--", "changes.txt"])

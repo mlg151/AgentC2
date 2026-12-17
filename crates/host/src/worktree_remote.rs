@@ -44,6 +44,7 @@ pub enum Action {
     Detail,
     Hunk,
     Artifact,
+    Inspect,
 }
 
 impl Action {
@@ -55,6 +56,7 @@ impl Action {
             Self::Detail => "detail",
             Self::Hunk => "hunk",
             Self::Artifact => "artifact",
+            Self::Inspect => "inspect",
         }
     }
 
@@ -164,6 +166,7 @@ pub fn serve(version: &str, action: &str, input: impl std::io::Read) -> Value {
             "files" => service.files(&payload),
             "detail" => service.detail(&payload),
             "artifact" => service.artifact_read(&payload),
+            "inspect" => service.inspect(&payload),
             "archive" | "hunk" => Err("SSH worktree review is read-only".to_owned()),
             _ => Err("Unsupported SSH worktree action".to_owned()),
         }

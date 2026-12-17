@@ -174,6 +174,7 @@ pub(crate) struct WorktreeApi {
     files: Function,
     detail: Function,
     hunk: Function,
+    pub(crate) inspect: Option<Function>,
 }
 
 impl WorktreeApi {
@@ -198,6 +199,7 @@ impl WorktreeApi {
             files: function(object, "files")?,
             detail: function(object, "detail")?,
             hunk: function(object, "hunk")?,
+            inspect: function(object, "inspect"),
         })
     }
 
@@ -212,7 +214,12 @@ impl WorktreeApi {
             1 => &self.archive,
             2 => &self.files,
             3 => &self.detail,
-            _ => &self.hunk,
+            4 => &self.hunk,
+            5 => self
+                .inspect
+                .as_ref()
+                .ok_or("Artifact inspection is unavailable")?,
+            _ => return Err("Unknown worktree action".to_owned()),
         };
         let reply = function
             .call1(
@@ -614,7 +621,8 @@ pub fn mount_preview(
                         placeholder="Working directory, then Enter (for example /tmp)"
                         on:input=move |event| create_cwd.set(event_target_value(&event))
                         on:keydown=move |event: leptos::ev::KeyboardEvent| {
-                            if event.key() != "Enter" || !create_open.get_untracked() {
+                            if event.key() != "Enter" || !create_open.get_untracked()
+                                 || (create_isolate.get_untracked() && worktree.get_untracked().is_some_and(|api| api.read_only)) {
                                 return;
                             }
                             event.prevent_default();
@@ -885,11 +893,12 @@ pub fn mount_preview(
                     }
                     disabled=move || {
                         create_isolate.get()
-                            && !worktree_ui::isolated_launch_ready(
-                                &create_cwd.get_untracked(),
-                                &create_base_ref.get_untracked(),
-                                &create_slug.get_untracked(),
-                            )
+                            && (worktree.get().is_some_and(|api| api.read_only)
+                                || !worktree_ui::isolated_launch_ready(
+                                    &create_cwd.get_untracked(),
+                                    &create_base_ref.get_untracked(),
+                                    &create_slug.get_untracked(),
+                                ))
                     }>"Start"</button>
                 </div>
                 <div class="preview-content" class:with-workspace=show_sidebar>

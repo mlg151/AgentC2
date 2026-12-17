@@ -242,6 +242,18 @@ jobs:
           mkdir -p test-results
           cargo test --locked -p agentc2-host --test worktree_lifecycle -- --ignored --exact live_ssh_worktree_fixture --nocapture \
             2>&1 | tee test-results/rust-worktree-ssh.log
+      - name: Packaged read-only review of a deployed SSH worktree
+        timeout-minutes: 5
+        env:
+          AGENTC2_PREVIEW_CHECK_SSH_WORKTREE: '1'
+          AGENTC2_PREVIEW_SSH_PORT: '22'
+          AGENTC2_PREVIEW_EVIDENCE_DIR: test-results/rust-worktree-native
+          WEBKIT_DISABLE_COMPOSITING_MODE: '1'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends python3-pyatspi at-spi2-core
+          xvfb-run -a -s '-screen 0 1440x1000x24' dbus-run-session -- bash tests/rust-preview-smoke.sh
       - name: Linux python suites including the Rust contract suite
         env:
           CARGO_HOME: ${{ runner.temp }}/rust/cargo

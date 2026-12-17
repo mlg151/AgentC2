@@ -90,7 +90,8 @@ pub(super) async fn request(
             Action::Files => files(&payload),
             Action::Detail => detail(&payload),
             Action::Hunk => hunk(&payload),
-            Action::Artifact => artifact(&payload),
+            Action::Inspect => inspect(&payload),
+            Action::Artifact => Err("A reviewed worktree file is required".to_owned()),
         }
     })
     .await
@@ -233,11 +234,11 @@ pub fn hunk(payload: &Value) -> Result<Value, String> {
     }
 }
 
-/// The deployed `artifact_read`.
-pub fn artifact(payload: &Value) -> Result<Value, String> {
+/// Inspect the artifact for the reviewed changed-file ID and revision.
+pub fn inspect(payload: &Value) -> Result<Value, String> {
     #[cfg(target_os = "linux")]
     {
-        service()?.artifact_read(payload)
+        service()?.inspect(payload)
     }
     #[cfg(not(target_os = "linux"))]
     {

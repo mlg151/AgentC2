@@ -476,7 +476,7 @@ async fn worktree_artifact(
 ) -> Result<Value, String> {
     worktree_ops::request(
         &preview,
-        worktree_ops::Action::Artifact,
+        worktree_ops::Action::Inspect,
         worktree_payload(&payload)?,
     )
     .await

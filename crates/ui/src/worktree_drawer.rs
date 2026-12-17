@@ -326,6 +326,7 @@ impl WorktreeDrawer {
             diff_scope_key: _,
             toggle_request: _,
         } = self;
+        let artifact = RwSignal::new(None::<(u64, Value, String)>);
         move || {
             open.get().then(move || {
                         let files = diff_files.get();
@@ -423,6 +424,32 @@ impl WorktreeDrawer {
                                                         }.into_any()
                                                     } else {
                                                         view! {
+                                                            {api.clone().filter(|api| api.inspect.is_some()).zip(diff_snapshot.get()).map(|(api, (mut scope, file_id))| {
+                                                                let generation = diff_generation.get();
+                                                                scope["fileId"] = serde_json::json!(file_id);
+                                                                scope["revision"] = detail["revision"].clone();
+                                                                let reviewed = scope.clone();
+                                                                view! {
+                                                                    <button type="button" disabled=stale
+                                                                        on:click=move |_| {
+                                                                            let scope = scope.clone();
+                                                                            let api = api.clone();
+                                                                            artifact.set(None);
+                                                                            spawn_local(async move {
+                                                                                let content = match api.call(5, &scope).await {
+                                                                                    Ok(value) => value["text"].as_str().unwrap_or_default().to_owned(),
+                                                                                    Err(error) => format!("Inspection unavailable: {error}"),
+                                                                                };
+                                                                                if open.get_untracked() && diff_generation.get_untracked() == generation {
+                                                                                    artifact.set(Some((generation, scope, content)));
+                                                                                }
+                                                                            });
+                                                                        }>"Inspect file"</button>
+                                                                    {move || artifact.get().filter(|(at, scope, _)| {
+                                                                        *at == generation && *scope == reviewed
+                                                                    }).map(|(_, _, content)| view! { <section aria-label="Worktree artifact"><pre>{content}</pre></section> })}
+                                                                }
+                                                            })}
                                                             <pre class="diff-summary">{summary}</pre>
                                                             {if !staged.is_empty() {
                                                                 view! {

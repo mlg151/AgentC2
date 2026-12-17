@@ -61,6 +61,7 @@ window.agentc2Worktree = {
   files: (payload) => invoke('worktree_files', { payload }).then(JSON.stringify),
   detail: (payload) => invoke('worktree_detail', { payload }).then(JSON.stringify),
   hunk: (payload) => invoke('worktree_hunk', { payload }).then(JSON.stringify),
+  inspect: (payload) => invoke('worktree_artifact', { payload }).then(JSON.stringify),
 };
 
 window.agentc2Chat = {
