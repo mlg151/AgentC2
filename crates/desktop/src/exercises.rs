@@ -89,7 +89,7 @@ pub async fn exercise_tool(
         return Err("Joint Exercises require a writable workspace".into());
     };
     let store = Arc::clone(store);
-    crate::worktree_ops::dispatch_host_id(&preview.route())?;
+    crate::worktree_ops::require_local(preview.route())?;
     if !cfg!(target_os = "linux") {
         return Err("Joint Exercises require the Linux worktree service".into());
     }
