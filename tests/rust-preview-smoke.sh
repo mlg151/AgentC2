@@ -60,6 +60,7 @@ AGENTC2_PREVIEW_CHECK_DETACH|zero|AGENTC2_PREVIEW_CHECK_INVENTORY
 AGENTC2_PREVIEW_CHECK_DETACH|unset|AGENTC2_COMPANION_BUILD
 AGENTC2_PREVIEW_CHECK_CREATE|unset|AGENTC2_COMPANION_BUILD
 AGENTC2_PREVIEW_CHECK_HISTORY|unset|AGENTC2_COMPANION_BUILD
+AGENTC2_PREVIEW_CHECK_CLOSE|unset|AGENTC2_COMPANION_BUILD
 AGENTC2_PREVIEW_CHECK_CHAT|unset|AGENTC2_COMPANION_BUILD
 AGENTC2_PREVIEW_CHECK_INVENTORY|unset|AGENTC2_COMPANION_BUILD
 AGENTC2_PREVIEW_CHECK_ATTENTION|unset|AGENTC2_COMPANION_BUILD
@@ -121,8 +122,10 @@ tmux_cmd() {
   fi
 }
 pid=''
+wm=''
 cleanup() {
   if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+  if [[ -n $wm ]]; then kill "$wm" 2>/dev/null || true; wait "$wm" 2>/dev/null || true; fi
   if [[ -z $port ]]; then
     tmux_cmd kill-server 2>/dev/null || true
   elif ((remote_created)); then
@@ -287,6 +290,10 @@ fi
 if [[ -n ${AGENTC2_COMPANION_BUILD:-} && ${AGENTC2_PREVIEW_CHECK_PHONE_PAIR:-0} == 1 ]]; then
   (umask 077; "$executable" --issue-companion-invitation "$fixture/remote-access.json" "$fixture/invitation" >"$fixture/invitation/link.json")
 fi
+if [[ ${AGENTC2_PREVIEW_CHECK_CLOSE:-0} == 1 ]]; then
+  openbox --sm-disable >"$evidence/openbox.log" 2>&1 &
+  wm=$!
+fi
 "$executable" "${launch[@]}" >"$evidence/native.log" 2>&1 &
 pid=$!
 window=$(wait_window)
@@ -383,9 +390,33 @@ if [[ ${AGENTC2_PREVIEW_CHECK_HISTORY:-0} == 1 ]]; then
   history_state=$(tmux_cmd display-message -p -t "$pane" '#{pane_width}x#{pane_height}:#{pane_in_mode}')
   xdotool mousemove --window "$window" 202 79 click 1
   # Ignore the dimmed terminal behind the dialog when reading its contents.
-  modal_crop=800x450+100+80
-  wait_rendered 'SCROLLBACK FIXTURE' "$evidence/terminal-history.png" "$modal_crop"
-  xdotool key Tab
+  modal_x=100 modal_y=80
+  modal_crop="800x450+$modal_x+$modal_y"
+  wait_rendered 'SCROLLBACK FIXTURE FIRST' "$evidence/terminal-history.png" "$modal_crop"
+  xdotool mousemove --window "$window" 230 310 click --repeat 12 5
+  wait_rendered 'Find text' "$evidence/history-wheel.png" "$modal_crop"
+  if [[ $(<"$evidence/rendered.txt") == *'SCROLLBACK FIXTURE FIRST'* ]]; then
+    printf 'Mouse wheel did not move the retained history viewport; see %s\n' "$evidence" >&2; exit 1
+  fi
+  # The preformatted history viewport is focusable, unlike its search field.
+  xdotool click 1 key Home
+  wait_rendered 'SCROLLBACK FIXTURE FIRST' "$evidence/history-keyboard.png" "$modal_crop"
+  # Copy visible history into the real X11 clipboard, then paste it into Find.
+  if ! read -r copy_start copy_end copy_y find_x find_y < <(convert "$evidence/history-keyboard.png" -crop "$modal_crop" +repage png:- |
+    tesseract stdin stdout --psm 6 tsv 2>/dev/null |
+    awk -v left="$modal_x" -v top="$modal_y" '$1 == 5 && $12 == "Find" { fx=int($7+$9/2)+left; fy=int($8+$10/2)+top }
+         $1 == 5 && $12 == "SCROLLBACK" { x=$7+left-1; y=int($8+$10/2)+top }
+         $1 == 5 && $12 == "FIRST" && x && fx && !found++ { print x, $7+$9+left+3, y, fx, fy }'); then
+    printf 'Could not locate the rendered history selection; see %s\n' "$evidence" >&2; exit 1
+  fi
+  xdotool mousemove --window "$window" "$copy_start" "$copy_y" mousedown 1 \
+    mousemove --window "$window" "$copy_end" "$copy_y" mouseup 1 key ctrl+c
+  if [[ $(timeout 3 xclip -selection clipboard -out) != 'SCROLLBACK FIXTURE FIRST' ]]; then
+    printf 'Native selection did not copy the visible history text; see %s\n' "$evidence" >&2; exit 1
+  fi
+  xdotool mousemove --window "$window" "$find_x" "$find_y" click 1 key ctrl+v
+  wait_rendered '1 of 1' "$evidence/history-paste.png" "$modal_crop"
+  xdotool key ctrl+a
   xdotool type --clearmodifiers 'scrollback fixture'
   wait_rendered '1 of 2' "$evidence/history-first-match.png" "$modal_crop"
   xdotool key Return
@@ -399,7 +430,7 @@ if [[ ${AGENTC2_PREVIEW_CHECK_HISTORY:-0} == 1 ]]; then
   wait_rendered 'Connected to tmux' "$evidence/history-closed.png"
   [[ $(<"$evidence/rendered.txt") != *'SCROLLBACK FIXTURE'* ]]
   xdotool mousemove --window "$window" 333 145 click 1
-  printf 'PASS packaged terminal history shows off-screen output without resizing or changing pane mode\n'
+  printf 'PASS packaged history wheel, keyboard scrolling, system copy/paste, and search without changing tmux pane mode\n'
 fi
 if [[ ${AGENTC2_PREVIEW_CHECK_ATTENTION:-0} != 1 ]]; then
   # An inventory-only preview has no attention state, so the section must be absent.
@@ -724,4 +755,19 @@ if [[ ${AGENTC2_PREVIEW_CHECK_DETACH:-0} == 1 ]]; then
   [[ -z $(tmux_cmd list-clients -t "=$session") ]]
   tmux_cmd has-session -t "=$session"
   printf 'PASS packaged detach closes only the client and can reattach to the same session\n'
+fi
+if [[ ${AGENTC2_PREVIEW_CHECK_CLOSE:-0} == 1 ]]; then
+  # Use the window manager's close action, not a process kill or tmux detach.
+  xdotool windowactivate --sync "$window" key alt+F4
+  for _ in {1..50}; do
+    if ! kill -0 "$pid" 2>/dev/null; then break; fi
+    sleep 0.2
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    printf 'Linux window close did not exit the preview with access disabled; see %s\n' "$evidence" >&2; exit 1
+  fi
+  wait "$pid"
+  pid=''
+  tmux_cmd has-session -t "=$session"
+  printf 'PASS native Linux window close exits with access disabled and leaves the tmux session running\n'
 fi

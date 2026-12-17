@@ -206,7 +206,7 @@ jobs:
           # and pass. Package both Linux formats; the release job still publishes
           # Electron desktop packages only.
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libfuse2 xvfb x11-utils xdotool imagemagick tesseract-ocr dbus-x11
+          sudo apt-get install -y --no-install-recommends pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libfuse2 xvfb x11-utils xdotool xclip imagemagick tesseract-ocr dbus-x11
           export PATH="$CARGO_HOME/bin:$PATH"
           npm run build:rust-preview
           # Debug profile keeps the preview build short. The AppImage bundler
@@ -247,6 +247,14 @@ jobs:
           export AGENTC2_COMPANION_BUILD="$PWD/test-results/rust-companion-ui"
           export AGENTC2_PREVIEW_CHROMIUM="$(node -e "console.log(require('playwright-core').chromium.executablePath())")"
           ./scripts/check-rust-packaged.sh --ci
+      - name: Retain the exact tested Rust packages and hashes (Linux)
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Rust-Packages-linux-x64
+          path: ${{ runner.temp }}/rust-tested-packages/
+          if-no-files-found: error
+          retention-days: 14
       - run: node scripts/run-tests.cjs linux-web
       - run: xvfb-run -a node scripts/run-tests.cjs linux-chat
       - name: Terminal, workspace, SPECOPS, and companion regressions
@@ -426,10 +434,20 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: .github/scripts/test-rust-nsis.ps1 target/debug/bundle
-      - name: Mount/extract and launch the DMG and ZIP packages
+      - name: Mount/extract and test native PTYs from the DMG and ZIP packages
         if: runner.os == 'macOS'
         shell: bash
-        run: bash .github/scripts/test-rust-macos.sh target/debug/bundle
+        run: |
+          command -v tmux >/dev/null || brew install tmux
+          bash .github/scripts/test-rust-macos.sh target/debug/bundle
+      - name: Retain the exact tested Rust packages and hashes
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Rust-Packages-${{ matrix.platform }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/rust-tested-packages/
+          if-no-files-found: error
+          retention-days: 14
       - name: Upload Rust packaged runtime diagnostics
         if: always()
         uses: actions/upload-artifact@v7.0.2

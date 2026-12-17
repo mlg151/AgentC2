@@ -18,6 +18,14 @@ try {
   fs.mkdirSync(path.join(directory, 'tests'));
   fs.writeFileSync(path.join(directory, 'tests', 'forgotten.cjs'), '');
   assert.throws(() => validate(directory, { suites: [], nested: {}, optional: {} }), /Unregistered test entrypoint/);
+  const entry = '.github/scripts/test-fixture.sh';
+  fs.mkdirSync(path.join(directory, '.github/scripts'), { recursive: true });
+  fs.writeFileSync(path.join(directory, entry), '');
+  const fixtureInventory = { suites: [], nested: {}, optional: { 'tests/forgotten.cjs': 'Fixture' } };
+  assert.throws(() => validate(directory, fixtureInventory), /Unregistered test entrypoint: \.github\/scripts/);
+  assert.throws(() => validate(directory, { ...fixtureInventory, requiredWorkflow: { [entry]: '' } }), /Invalid required workflow suite/);
+  assert.throws(() => validate(directory, { ...fixtureInventory, requiredWorkflow: { 'tests/forgotten.cjs': 'linux-ssh', [entry]: 'linux-ssh' } }), /Invalid required workflow suite/);
+  validate(directory, { ...fixtureInventory, requiredWorkflow: { [entry]: 'linux-ssh' } });
 } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 console.log('PASS gate rejects non-success and missing dependencies; inventory rejects unregistered tests');
 // Reproduce the old Windows CI skip without needing a Windows host or WSL.
@@ -67,10 +75,15 @@ options=()
 while [[ $# -gt 0 && $1 != bash ]]; do options+=("$1"); shift; done
 exec env "\${options[@]}" bash -c 'echo "Preview window did not map" >&2; exit 1'
 `, { mode: 0o700 });
-    const unmapped = gate();
+    fs.writeFileSync(path.join(fixture, 'companion.html'), 'not the PWA');
+    Object.assign(env, { AGENTC2_COMPANION_BUILD: fixture, AGENTC2_PREVIEW_CHROMIUM: process.execPath, AGENTC2_PREVIEW_SSH_PORT: '22', RUNNER_TEMP: fixture });
+    const unmapped = gate('--ci');
     assert.equal(unmapped.status, 1, unmapped.stderr);
     assert.match(unmapped.stderr, /FAIL packaged preview: preflight/);
     assert.match(unmapped.stderr, /Preview window did not map/);
+    const checksums = spawnSync('sha256sum', ['--check', 'SHA256SUMS.txt'], { cwd: path.join(fixture, 'rust-tested-packages'), encoding: 'utf8' });
+    assert.equal(checksums.status, 0, checksums.stderr);
+    assert.match(checksums.stdout, /fixture_amd64.deb: OK\nfixture_amd64.AppImage: OK/);
   } finally { fs.rmSync(fixture, { recursive: true, force: true }); }
   console.log('PASS Linux packaged gate fixtures reject missing DEB/AppImage/phone inputs and an unmapped window');
 }
@@ -96,6 +109,13 @@ const linuxPackaged = workflow.jobs['linux-ssh'].steps.find((step) => step.run?.
 assert.ok(linuxPackaged && !linuxPackaged.if && !linuxPackaged['continue-on-error']);
 assert.equal(linuxPackaged.env.AGENTC2_PREVIEW_SSH_PORT, '22');
 const inventory = require('./suites.json');
+for (const [file, job] of Object.entries(inventory.requiredWorkflow)) {
+  assert.ok(workflow.jobs['quality-gate'].needs.includes(job), `${file} must run in a required job`);
+  if (file.startsWith('.github/')) assert.ok(workflow.jobs[job].steps.some((step) => step.run?.includes(file)), `${file} is not invoked by ${job}`);
+}
+for (const job of [workflow.jobs['linux-ssh'], packaged]) {
+  assert.ok(job.steps.some((step) => step.with?.name?.startsWith('Rust-Packages-') && step.with.path.endsWith('/rust-tested-packages/') && step.with['if-no-files-found'] === 'error'));
+}
 assert.ok(inventory.suites.some((suite) => suite.id === 'chat-upgrade-python' && suite.file === 'tests/chat-upgrade.py' && suite.group === 'linux-python'), 'Seamless worker upgrades must remain a required suite');
 // The step precedes the command with a PATH export, so match the command itself
 // rather than the whole `run` block.

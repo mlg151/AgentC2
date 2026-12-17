@@ -21,9 +21,13 @@ public static class PreviewWindow {
 '@
 
 $evidence = New-Item -ItemType Directory -Force 'test-results/rust-nsis'
-Get-FileHash -LiteralPath $packages[0].FullName -Algorithm SHA256 | Format-List | Out-File (Join-Path $evidence 'package-sha256.txt')
+$retained = New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP 'rust-tested-packages')
+$installer = Join-Path $retained $packages[0].Name
+Copy-Item -LiteralPath $packages[0].FullName -Destination $installer
+$hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+"$hash  $($packages[0].Name)`n" | Set-Content (Join-Path $retained 'SHA256SUMS.txt') -Encoding utf8 -NoNewline
 $install = Join-Path $env:RUNNER_TEMP "rust-nsis-$PID"
-$setup = Start-Process -FilePath $packages[0].FullName -ArgumentList "/S /D=$install" -Wait -PassThru
+$setup = Start-Process -FilePath $installer -ArgumentList "/S /D=$install" -Wait -PassThru
 if ($setup.ExitCode -ne 0) { throw "NSIS installer exited $($setup.ExitCode): $($packages[0].FullName)" }
 $executable = Join-Path $install 'agentc2-rust-preview.exe'
 if (!(Test-Path -LiteralPath $executable -PathType Leaf)) { throw "NSIS did not install $executable" }
@@ -38,8 +42,11 @@ try {
 $session = "nsis-$PID"
 $app = $null
 try {
-  Invoke-WSL tmux -f /dev/null new-session -d -s $session sh -c 'stty -echo; read -r token; case $token in AGENTC2) echo RECEIVED AGENTC2;; esac; exec sleep 120'
-  Invoke-WSL tmux set-option -t "=$session" status off
+  $paneId = Invoke-WSL tmux -f /dev/null new-session -dP -F '#{pane_id}' -s $session sh -c 'stty -echo; read -r token; case $token in AGENTC2) echo RECEIVED AGENTC2;; esac; exec sleep 120'
+  if ($paneId -notmatch '^%[0-9]+$' -or (Invoke-WSL tmux display-message -p -t $paneId '#{session_name}') -ne $session) {
+    throw "Unexpected WSL tmux pane '$paneId' for fixture '$session'"
+  }
+  Invoke-WSL tmux set-option -t "=${session}:" status off
   $app = Start-Process -FilePath $executable -ArgumentList '--local-session', $session -PassThru -RedirectStandardOutput (Join-Path $evidence 'native.log') -RedirectStandardError (Join-Path $evidence 'native-stderr.log')
 
   $deadline = [DateTime]::UtcNow.AddSeconds(40)
@@ -57,10 +64,10 @@ try {
   $deadline = [DateTime]::UtcNow.AddSeconds(30)
   do {
     $before = Invoke-WSL tmux list-clients -t "=$session" -F '#{client_width} #{client_height}'
-    if ($before -match '^([0-9]+) ([0-9]+)$' -and [int]$Matches[1] -gt 30 -and [int]$Matches[2] -gt 10) { break }
+    if ($before -ne '100 30' -and $before -match '^([0-9]+) ([0-9]+)$') { break }
     Start-Sleep -Milliseconds 200
   } while ([DateTime]::UtcNow -lt $deadline)
-  if ($before -notmatch '^([0-9]+) ([0-9]+)$' -or [int]$Matches[1] -le 30 -or [int]$Matches[2] -le 10) { throw "No usable Windows PTY attached to WSL tmux (client dimensions: '$before')" }
+  if ($before -eq '100 30' -or $before -notmatch '^([0-9]+) ([0-9]+)$') { throw "Installed preview did not attach and fit the WSL tmux client (dimensions: '$before')" }
   $columns = [int]$Matches[1]
   $rows = [int]$Matches[2]
 
@@ -69,7 +76,7 @@ try {
   [System.Windows.Forms.SendKeys]::SendWait('AGENTC2{ENTER}')
   $deadline = [DateTime]::UtcNow.AddSeconds(15)
   do {
-    $pane = Invoke-WSL tmux capture-pane -p -t "=$session"
+    $pane = Invoke-WSL tmux capture-pane -p -t $paneId
     if ($pane -contains 'RECEIVED AGENTC2') { break }
     Start-Sleep -Milliseconds 200
   } while ([DateTime]::UtcNow -lt $deadline)

@@ -31,6 +31,12 @@ if [[ ${1:-} == --ci ]]; then
   if [[ ${AGENTC2_PREVIEW_SSH_PORT:-} != 22 ]]; then
     echo 'Required Linux SSH probe needs AGENTC2_PREVIEW_SSH_PORT=22 and the disposable agentc2-ci fixture' >&2; exit 1
   fi
+  retained="${RUNNER_TEMP:?Required Linux CI needs RUNNER_TEMP}/rust-tested-packages"
+  mkdir -p -- "$retained" || exit 1
+  cp -p -- "${debs[0]}" "${appimages[0]}" "$retained/" || exit 1
+  debs=("$retained/${debs[0]##*/}")
+  appimages=("$retained/${appimages[0]##*/}")
+  (cd -- "$retained" && sha256sum -- "${debs[0]##*/}" "${appimages[0]##*/}" >SHA256SUMS.txt) || exit 1
 fi
 mkdir -p -- "$evidence" || exit 1
 sha256sum -- "${debs[0]}" "${appimages[@]}" >"$evidence/package-sha256.txt" || exit 1
@@ -41,6 +47,7 @@ modes=(
   "AGENTC2_PREVIEW_CHECK_STOP=1"
   "AGENTC2_PREVIEW_CHECK_DETACH=1"
   "AGENTC2_PREVIEW_CHECK_HISTORY=1"
+  "AGENTC2_PREVIEW_CHECK_CLOSE=1"
   "AGENTC2_PREVIEW_CHECK_CREATE=1"
   "AGENTC2_PREVIEW_CHECK_RESOURCES=1"
   "AGENTC2_PREVIEW_CHECK_WORKSPACE=1"
