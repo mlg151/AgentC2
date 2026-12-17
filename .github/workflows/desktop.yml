@@ -371,18 +371,32 @@ jobs:
         env:
           CARGO_HOME: ${{ runner.temp }}/rust/cargo
           RUSTUP_HOME: ${{ runner.temp }}/rust/rustup
-          # The desktop shell cannot *link* without a webview, but `cargo check`
-          # never links, so it is the only place a non-Linux build break such as
-          # an unconditional import of a Linux-only module gets caught.
           CARGO_TARGET_DIR: ${{ runner.temp }}/rust/target
         run: |
           export PATH="$CARGO_HOME/bin:$PATH"
           cargo check --locked -p agentc2-core -p agentc2-ui -p agentc2-host
-          if [ "$RUNNER_OS" = Windows ]; then
-            npm run build:rust-preview
-            cargo check --locked -p agentc2-desktop --features preview
-          fi
           cargo clippy --locked -p agentc2-core -p agentc2-ui -p agentc2-host --all-targets -- -D warnings
+      # The desktop shell cannot *link* without a webview, but `cargo check`
+      # never links: it is the only place a non-Linux build break (an
+      # unconditional import of a Linux-only module, say) gets caught before a
+      # packaging job runs. It needs the generated frontend, exactly as a real
+      # package does.
+      - uses: actions/setup-node@v7.1.0
+        if: runner.os == 'Windows'
+        with:
+          node-version-file: .nvmrc
+      - name: Type-check the Windows desktop shell
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          CARGO_HOME: ${{ runner.temp }}/rust/cargo
+          RUSTUP_HOME: ${{ runner.temp }}/rust/rustup
+          CARGO_TARGET_DIR: ${{ runner.temp }}/rust/target
+        run: |
+          export PATH="$CARGO_HOME/bin:$PATH"
+          npm ci --ignore-scripts
+          npm run build:rust-preview
+          cargo check --locked -p agentc2-desktop --features preview
       - name: Platform-independent Rust tests
         shell: bash
         env:
