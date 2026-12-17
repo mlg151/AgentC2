@@ -11,12 +11,16 @@ use std::{
     io::Write,
     path::Path,
     process::{Command, Stdio},
+    thread,
+    time::Duration,
 };
 
 use serde_json::{Value, json};
 
 const SESSION: &str = "fixture-session-0001";
 const KEEP: &str = "fixture-session-0002";
+const GUARD_REASON: &str =
+    "A live provider process cannot be safely correlated; stop it before cleanup";
 
 /// One helper exchange with the disposable home: the deployed invocation
 /// (`python3 -`, helper source on stdin, base64 payload as argv[1]) and the
@@ -54,6 +58,36 @@ fn ok_result(home: &Path, payload: &Value) -> Value {
     let envelope = run_helper(home, payload);
     assert_eq!(envelope["ok"], json!(true), "helper error: {}", envelope);
     envelope["result"].clone()
+}
+
+/// The deployed adapter refuses cleanup while a live provider process exists
+/// anywhere on the machine — including the host crate's own fixture tests
+/// spawning `agentc2-host claude …` in a parallel cargo test binary. Wait
+/// (bounded) for that machine-level guard to clear before driving the
+/// adapters, so the tests are deterministic under parallel runs instead of
+/// racing them; a guard that never clears is a failure, not a skip.
+fn wait_for_guard_clear(root: &Path) {
+    for _ in 0..90 {
+        let preview = ok_result(
+            root,
+            &json!({"action": "cleanup_preview", "provider": "claude", "ids": ["guard-probe-000000"]}),
+        );
+        if preview["items"][0]["reason"].as_str() != Some(GUARD_REASON) {
+            return;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    panic!("the provider-activity guard never cleared");
+}
+
+/// Whether a delete outcome was refused by the machine-level activity guard
+/// rather than by the history itself; batch validation happens before the
+/// first mutation, so such an outcome changes nothing and is safe to retry.
+fn guard_blocked(outcome: &Value) -> bool {
+    outcome["detail"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("cannot be safely correlated")
 }
 
 /// A disposable Claude provider home: one owned conversation with its
@@ -117,6 +151,7 @@ fn claude_delete_removes_only_the_reviewed_conversation() {
 
     // The preview reviews the owned files with a fingerprint and the
     // deployed shape; the host lock is taken under the disposable home.
+    wait_for_guard_clear(root);
     let preview = ok_result(
         root,
         &json!({"action": "cleanup_preview", "provider": "claude", "ids": [SESSION]}),
@@ -137,15 +172,21 @@ fn claude_delete_removes_only_the_reviewed_conversation() {
 
     // The confirmed delete removes the reviewed files and their index and
     // history entries, under the same lock, and leaves everything else.
-    let deleted = ok_result(
-        root,
-        &json!({
-            "action": "cleanup_delete",
-            "provider": "claude",
-            "items": [{"id": SESSION, "fingerprint": item["fingerprint"]}],
-        }),
-    );
-    let outcome = &deleted["items"][0];
+    // A delete refused by the machine-level activity guard (a parallel
+    // fixture process) changes nothing, so retry it after the guard clears.
+    let delete_payload = json!({
+        "action": "cleanup_delete",
+        "provider": "claude",
+        "items": [{"id": SESSION, "fingerprint": item["fingerprint"]}],
+    });
+    let mut outcome = ok_result(root, &delete_payload)["items"][0].clone();
+    for _ in 0..3 {
+        if !guard_blocked(&outcome) {
+            break;
+        }
+        wait_for_guard_clear(root);
+        outcome = ok_result(root, &delete_payload)["items"][0].clone();
+    }
     assert_eq!(outcome["id"], json!(SESSION));
     assert_eq!(outcome["status"], json!("deleted"));
     assert_eq!(outcome["estimated"], json!(false));
@@ -189,6 +230,7 @@ fn claude_delete_refuses_a_changed_fingerprint() {
     let home = disposable_home();
     let root = home.path();
     let project = root.join(".claude").join("projects").join("proj-fixture");
+    wait_for_guard_clear(root);
     let preview = ok_result(
         root,
         &json!({"action": "cleanup_preview", "provider": "claude", "ids": [SESSION]}),
@@ -206,17 +248,22 @@ fn claude_delete_refuses_a_changed_fingerprint() {
         ),
     )
     .unwrap();
-    let deleted = ok_result(
-        root,
-        &json!({
-            "action": "cleanup_delete",
-            "provider": "claude",
-            "items": [{"id": SESSION, "fingerprint": fingerprint}],
-        }),
-    );
-    assert_eq!(deleted["items"][0]["status"], json!("changed"));
+    let delete_payload = json!({
+        "action": "cleanup_delete",
+        "provider": "claude",
+        "items": [{"id": SESSION, "fingerprint": fingerprint}],
+    });
+    let mut outcome = ok_result(root, &delete_payload)["items"][0].clone();
+    for _ in 0..3 {
+        if !guard_blocked(&outcome) {
+            break;
+        }
+        wait_for_guard_clear(root);
+        outcome = ok_result(root, &delete_payload)["items"][0].clone();
+    }
+    assert_eq!(outcome["status"], json!("changed"));
     assert_eq!(
-        deleted["items"][0]["detail"],
+        outcome["detail"],
         json!("History changed after preview; preview again")
     );
     assert!(project.join(format!("{SESSION}.jsonl")).exists());
@@ -234,6 +281,7 @@ fn claude_preview_flags_ambiguous_ownership() {
         second.join(format!("{SESSION}.jsonl")),
     )
     .unwrap();
+    wait_for_guard_clear(root);
     let preview = ok_result(
         root,
         &json!({"action": "cleanup_preview", "provider": "claude", "ids": [SESSION]}),
