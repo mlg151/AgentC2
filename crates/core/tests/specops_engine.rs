@@ -465,9 +465,7 @@ fn observation_failures_halt_visibly_and_resume_only_via_original_receipt() {
     ]);
     workflow["completion_action"] = json!(null);
     configure_workflow(&mut engine, workflow);
-    let id = engine
-        .launch(&launch_input("issue-to-pr"))
-        .unwrap()["id"]
+    let id = engine.launch(&launch_input("issue-to-pr")).unwrap()["id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -499,15 +497,13 @@ fn observation_failures_halt_visibly_and_resume_only_via_original_receipt() {
     let visit = last_visit(&run);
     assert_eq!(visit["sessionId"], json!(session_id));
     assert!(visit["sent"].as_bool().unwrap());
-    assert!(visit["sendId"].as_str().unwrap().len() > 0);
+    assert!(!visit["sendId"].as_str().unwrap().is_empty());
     // A malformed reviewer verdict on a completed turn halts visibly too;
     // the turn's completion persists, so the retry ledger owns the next
     // attempt and no command is re-sent for the halted mission.
     host.clear_receipts();
     host.queue(github_readiness(false));
-    let id2 = engine
-        .launch(&launch_input("issue-to-pr"))
-        .unwrap()["id"]
+    let id2 = engine.launch(&launch_input("issue-to-pr")).unwrap()["id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -520,7 +516,11 @@ fn observation_failures_halt_visibly_and_resume_only_via_original_receipt() {
         run["error"].as_str().unwrap().contains("AGENTC2_VERDICT"),
         "{run:?}"
     );
-    assert_eq!(run["canRetry"], json!(true), "completed turn keeps retry available");
+    assert_eq!(
+        run["canRetry"],
+        json!(true),
+        "completed turn keeps retry available"
+    );
     let visit = last_visit(&run);
     assert_eq!(visit["sessionId"], json!(host.active_session()));
     assert!(visit["sent"].as_bool().unwrap());
