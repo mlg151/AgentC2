@@ -629,7 +629,7 @@ impl View {
                                 // The hunk mutation binds to the session this
                                 // socket controls, mirroring the deployed
                                 // ownership check on a managed session.
-                                if !self.control.permits(client_id) {
+                                if !controller_of(source).permits(client_id) {
                                     return send_json_error(
                                         socket,
                                         Some(&request.id),
