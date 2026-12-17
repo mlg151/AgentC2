@@ -8,14 +8,19 @@ function validate(base = root, data = inventory) {
   const files = fs.readdirSync(path.join(base, 'tests'), { recursive: true })
     .map((file) => `tests/${file.replaceAll('\\', '/')}`)
     .filter((file) => /\.([cm]?[jt]sx?|py|sh|ps1)$/.test(file) && !/^tests\/(fixtures|helpers)\//.test(file));
+  const workflow = data.requiredWorkflow || {};
+  const workflowScripts = path.join(base, '.github/scripts');
+  if (fs.existsSync(workflowScripts)) {
+    for (const script of fs.readdirSync(workflowScripts).filter((name) => /^test-.*\.(sh|ps1)$/.test(name))) files.push(`.github/scripts/${script}`);
+  }
   const groups = new Set(['core', 'desktop', 'packaged', 'updater', 'windows', 'linux-python', 'linux-web', 'linux-ui', 'linux-chat', 'cleanup']);
   const ids = new Set();
   const commands = new Set();
-  const registered = new Set([...Object.keys(data.nested), ...Object.keys(data.optional)]);
+  const registered = new Set([...Object.keys(data.nested), ...Object.keys(data.optional), ...Object.keys(workflow)]);
   for (const suite of data.suites) {
     if (!suite.id || ids.has(suite.id) || !groups.has(suite.group) || !files.includes(suite.file)) throw Error(`Invalid suite: ${JSON.stringify(suite)}`);
     const command = JSON.stringify([suite.file, suite.args || [], suite.env || {}]);
-    if (commands.has(command) || data.nested[suite.file] || data.optional[suite.file]) throw Error(`Duplicate suite registration: ${suite.file}`);
+    if (commands.has(command) || data.nested[suite.file] || data.optional[suite.file] || workflow[suite.file]) throw Error(`Duplicate suite registration: ${suite.file}`);
     commands.add(command);
     ids.add(suite.id); registered.add(suite.file);
   }
@@ -23,6 +28,9 @@ function validate(base = root, data = inventory) {
     if (!parents.length || parents.some((id) => !ids.has(id))) throw Error(`Invalid nested suite: ${file}`);
   }
   for (const [file, reason] of Object.entries(data.optional)) if (!reason) throw Error(`Missing optional reason: ${file}`);
+  for (const [file, job] of Object.entries(workflow)) {
+    if (!job || data.optional[file] || data.nested[file]) throw Error(`Invalid required workflow suite: ${file}`);
+  }
   for (const file of files) if (!registered.has(file)) throw Error(`Unregistered test entrypoint: ${file}`);
   for (const file of registered) if (!files.includes(file)) throw Error(`Missing test entrypoint: ${file}`);
 }

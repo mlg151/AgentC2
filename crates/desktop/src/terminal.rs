@@ -1300,6 +1300,7 @@ pub(super) enum Snapshot {
         sequence: u64,
         cols: u16,
         rows: u16,
+        diagnostics: bool,
     },
 }
 
@@ -1320,6 +1321,21 @@ pub(super) struct Batch {
     activity: [usize; 5],
 }
 
+fn trace_pty_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("AGENTC2_PREVIEW_PTY_DIAGNOSTICS").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+fn trace_pty(message: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    if trace_pty_enabled() {
+        let _ = writeln!(std::io::stderr().lock(), "preview PTY {message}");
+    }
+}
+
 #[tauri::command]
 pub(super) async fn terminal_snapshot(preview: State<'_, Preview>) -> Result<Snapshot, String> {
     let mut state = preview.lock()?;
@@ -1338,8 +1354,10 @@ pub(super) async fn terminal_snapshot(preview: State<'_, Preview>) -> Result<Sna
                 sequence: frame.sequence,
                 cols: frame.cols,
                 rows: frame.rows,
+                diagnostics: trace_pty_enabled(),
             };
             terminal.view = Some(view);
+            trace_pty(format_args!("snapshot: returning"));
             Ok(snapshot)
         }
         Err(SubscribeError::Snapshot(RedrawError::IncompleteOutput)) => {
@@ -1352,6 +1370,11 @@ pub(super) async fn terminal_snapshot(preview: State<'_, Preview>) -> Result<Sna
 
 #[tauri::command]
 pub(super) async fn terminal_poll(preview: State<'_, Preview>) -> Result<Batch, String> {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static TRACE_POLL: AtomicU8 = AtomicU8::new(0);
+    if trace_pty_enabled() && TRACE_POLL.fetch_or(1, Ordering::Relaxed) & 1 == 0 {
+        trace_pty(format_args!("poll: entered"));
+    }
     let mut state = preview.lock()?;
     let terminal = state.as_mut().ok_or("No preview session configured")?;
     let view = terminal
@@ -1392,6 +1415,18 @@ pub(super) async fn terminal_poll(preview: State<'_, Preview>) -> Result<Batch, 
             }
         }
     }
+    drop(state);
+    if trace_pty_enabled() {
+        let flag = if batch.ready { 4 } else { 2 };
+        if TRACE_POLL.fetch_or(flag, Ordering::Relaxed) & flag == 0 {
+            trace_pty(format_args!(
+                "poll: events={} ready={} disconnected={}",
+                batch.events.len(),
+                batch.ready,
+                batch.disconnected
+            ));
+        }
+    }
     Ok(batch)
 }
 
@@ -1404,7 +1439,14 @@ pub(super) async fn terminal_input(
         return Err("Terminal input exceeds 16 KiB".into());
     }
     let mut state = preview.lock()?;
-    send_input(&mut state, Input::Write(bytes)).map_err(|error| error.to_string())
+    let count = bytes.len();
+    let result = send_input(&mut state, Input::Write(bytes));
+    drop(state);
+    trace_pty(format_args!(
+        "input: count={count} accepted={}",
+        result.is_ok()
+    ));
+    result
 }
 
 #[tauri::command]
@@ -1414,7 +1456,13 @@ pub(super) async fn terminal_resize(
     rows: u16,
 ) -> Result<(), String> {
     let mut state = preview.lock()?;
-    send_input(&mut state, Input::Resize(cols, rows)).map_err(|error| error.to_string())
+    let result = send_input(&mut state, Input::Resize(cols, rows));
+    drop(state);
+    trace_pty(format_args!(
+        "resize: cols={cols} rows={rows} accepted={}",
+        result.is_ok()
+    ));
+    result
 }
 
 /// Shared terminals own their attachment through the writer thread; unshared ones
@@ -1498,5 +1546,87 @@ mod tests {
         assert!(ensure_unshared(true).is_err());
         assert_eq!(preview.take_detachable().unwrap().unwrap().name, "test");
         assert!(preview.take_detachable().unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod native_input_tests {
+    use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// Packaged probes failed once the renderer awaited an async write wrapper
+    /// while xterm's completion callback was still pending. Prove the harness
+    /// can observe both: input written through the real PTY reaches it, and an
+    /// async wrapper ordering keeps the xterm callback pending.
+    #[test]
+    fn native_input_reaches_the_pty_and_async_wrappers_stall_the_callback() {
+        let pty = NativePtySystem::default()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args(["-c", "exec cat"]);
+        let _child = pty.slave.spawn_command(command).unwrap();
+        drop(pty.slave);
+        let mut reader = pty.master.try_clone_reader().unwrap();
+        let mut writer = pty.master.take_writer().unwrap();
+
+        let (send, recv) = mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 1024];
+            while let Ok(read) = reader.read(&mut chunk) {
+                if read == 0 || send.send(chunk[..read].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        let echoed = |needle: &str| -> bool {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut seen = Vec::new();
+            while Instant::now() < deadline {
+                if let Ok(chunk) = recv.recv_timeout(Duration::from_millis(200)) {
+                    seen.extend(chunk);
+                    if String::from_utf8_lossy(&seen).contains(needle) {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        writer.write_all(b"NATIVE_INPUT\n").unwrap();
+        writer.flush().unwrap();
+        assert!(echoed("NATIVE_INPUT"), "typed input never reached the PTY");
+
+        let (callback, completed) = mpsc::channel();
+        let wrapper = |_payload: &[u8]| {
+            let callback = callback.clone();
+            std::thread::spawn(move || {
+                // An async wrapper parks the completion behind another task,
+                // exactly like `async data => { await feed(data); }`.
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = callback.send(());
+            })
+        };
+        wrapper(b"WRAPPED\n");
+        assert!(
+            completed.recv_timeout(Duration::from_millis(50)).is_err(),
+            "the harness cannot observe a parked write callback"
+        );
+        assert!(
+            completed.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "write callback never completed"
+        );
+        writer.write_all(b"AFTER_CALLBACK\n").unwrap();
+        writer.flush().unwrap();
+        assert!(
+            echoed("AFTER_CALLBACK"),
+            "output stopped after the parked write"
+        );
     }
 }

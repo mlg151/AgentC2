@@ -1,5 +1,33 @@
 use super::*;
 
+#[test]
+fn conpty_answers_only_the_initial_exact_cursor_query() {
+    for (bytes, expected) in [
+        (&b"\x1b[6n\x1b[6n"[..], &b"\x1b[1;1R"[..]),
+        (&b"banner\x1b[6n"[..], &b""[..]),
+        (&b"\x1b[6x\x1b[6n"[..], &b""[..]),
+        (&b"\x1b[6"[..], &b""[..]),
+    ] {
+        let input = Arc::new(Mutex::new(Vec::new()));
+        let mut reader = CursorReader {
+            reader: bytes,
+            input: Arc::clone(&input),
+            pending: b"\x1b[6n",
+        };
+        let mut observed = Vec::new();
+        let mut chunk = [0; 2];
+        loop {
+            let count = reader.read(&mut chunk).unwrap();
+            if count == 0 {
+                break;
+            }
+            observed.extend_from_slice(&chunk[..count]);
+        }
+        assert_eq!(observed, bytes);
+        assert_eq!(*input.lock().unwrap(), expected);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn collects_a_nonzero_pty_exit_code() {

@@ -156,8 +156,8 @@ jobs:
   linux-ssh:
     name: Isolated Linux SSH regressions
     runs-on: ubuntu-22.04
-    # ponytail: 40 was too tight for the linux-chat suite under runner contention; raise headroom.
-    timeout-minutes: 60
+    # Keep time for linux-chat, native bundling, and the packaged matrix.
+    timeout-minutes: 75
     env:
       AGENTC2_HOST: agentc2-ci
       # The Rust chat lifecycle's disposable SSH leg: the helper over SSH to the
@@ -203,15 +203,15 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: '0'
         run: |
           # This job proves the desktop IPC handlers and the WASM shell compile
-          # and pass, and builds the deb so the packaged checks have something to
-          # run against. The release job publishes Electron packages only.
+          # and pass. Package both Linux formats; the release job still publishes
+          # Electron desktop packages only.
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libwebkit2gtk-4.1-dev xvfb xdotool imagemagick tesseract-ocr dbus-x11
+          sudo apt-get install -y --no-install-recommends pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libfuse2 xvfb x11-utils xdotool xclip imagemagick tesseract-ocr dbus-x11
           export PATH="$CARGO_HOME/bin:$PATH"
           npm run build:rust-preview
-          # The deb the packaged checks extract. Debug profile keeps the build
-          # short; the preview is never shipped from here.
-          (cd crates/desktop && npx tauri build --debug --features preview --bundles deb -- --locked)
+          # Debug profile keeps the preview build short. The AppImage bundler
+          # may itself use AppImage helpers; hosted runners need not expose FUSE.
+          (cd crates/desktop && APPIMAGE_EXTRACT_AND_RUN=1 npx tauri build --debug --features preview --bundles deb,appimage -- --locked)
           # Run the same script a developer runs, so the two cannot drift. It
           # covers formatting, the workspace and UI tests, both clippy passes,
           # the suite inventory, the worker upgrade suite, the diff check, and
@@ -228,12 +228,10 @@ jobs:
           # toolchain must be on PATH for the suite runner as well.
           export PATH="$CARGO_HOME/bin:$PATH"
           node scripts/run-tests.cjs linux-python
-      # The packaged checks extract the deb built above and drive it under Xvfb.
-      # They are optional in the suite inventory because they need a display,
-      # WebKitGTK, xdotool, ImageMagick, and Tesseract; this job has all of them.
-      - name: Packaged preview checks
+      - name: Required Linux packaged runtime and PWA checks
         env:
           AGENTC2_PREVIEW_MATRIX_RUNS: '2'
+          AGENTC2_PREVIEW_SSH_PORT: '22'
           # WebKitGTK on the headless self-hosted runner never maps a viewable
           # window unless it composites without a GPU; force software rendering.
           # `check-rust-packaged.sh` re-exports these only if already set.
@@ -248,7 +246,15 @@ jobs:
           npx playwright-core install chromium
           export AGENTC2_COMPANION_BUILD="$PWD/test-results/rust-companion-ui"
           export AGENTC2_PREVIEW_CHROMIUM="$(node -e "console.log(require('playwright-core').chromium.executablePath())")"
-          ./scripts/check-rust-packaged.sh
+          ./scripts/check-rust-packaged.sh --ci
+      - name: Retain the exact tested Rust packages and hashes (Linux)
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Rust-Packages-linux-x64
+          path: ${{ runner.temp }}/rust-tested-packages/
+          if-no-files-found: error
+          retention-days: 14
       - run: node scripts/run-tests.cjs linux-web
       - run: xvfb-run -a node scripts/run-tests.cjs linux-chat
       - name: Terminal, workspace, SPECOPS, and companion regressions
@@ -367,6 +373,110 @@ jobs:
           cargo test --locked -p agentc2-core --lib
           cargo test --locked -p agentc2-core --tests
           cargo test --locked -p agentc2-host --tests
+
+  rust-packaged-native:
+    name: Rust packaged runtime (${{ matrix.platform }}-${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            platform: win
+            arch: x64
+            bundles: nsis
+          - runner: macos-15-intel
+            platform: mac
+            arch: x64
+            bundles: app,dmg
+          - runner: macos-15
+            platform: mac
+            arch: arm64
+            bundles: app,dmg
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+          architecture: ${{ matrix.arch }}
+      - name: Verify native runner architecture
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          case "$RUNNER_ARCH:$TARGET_ARCH" in
+            X64:x64|ARM64:arm64) ;;
+            *) echo "Expected a native $TARGET_ARCH runner; got $RUNNER_OS/$RUNNER_ARCH" >&2; exit 1 ;;
+          esac
+          node -e "if (process.arch !== process.env.TARGET_ARCH) throw Error('Native Node architecture mismatch')"
+      - run: npm ci --ignore-scripts
+      - name: Build the Rust preview packages with the pinned toolchain
+        shell: bash
+        env:
+          BUNDLES: ${{ matrix.bundles }}
+        run: |
+          rust_dir="$RUNNER_TEMP/rust"
+          if [[ "$RUNNER_OS" == Windows ]]; then rust_dir=$(cygpath -u "$rust_dir"); fi
+          export CARGO_HOME="$rust_dir/cargo" RUSTUP_HOME="$rust_dir/rustup"
+          ./scripts/setup-rust-preview.sh
+          export PATH="$CARGO_HOME/bin:$PATH"
+          npm run build:rust-preview
+          cd crates/desktop
+          npx tauri build --debug --features preview --bundles "$BUNDLES" -- --locked
+      - name: Provision Ubuntu WSL1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .github/scripts/setup-windows-wsl.ps1
+      - name: Install NSIS and test the Windows PTY over WSL
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .github/scripts/test-rust-nsis.ps1 target/debug/bundle
+      - name: Provision native tmux on Intel macOS
+        if: runner.os == 'macOS' && runner.arch == 'X64'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          # Homebrew no longer bottles tmux's Intel dependency tree on this runner.
+          # Use the native conda-forge binary in a disposable prefix instead.
+          tool="$RUNNER_TEMP/micromamba"
+          prefix="$RUNNER_TEMP/preview-tmux"
+          curl --fail --silent --show-error --location --max-time 60 \
+            https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-0/micromamba-osx-64 -o "$tool"
+          printf '%s  %s\n' 8421462a1ef1df9f7acd114f9e2a24c1332ce4f4e29f44465b4acb44e2755172 "$tool" | shasum -a 256 -c -
+          chmod u+x "$tool"
+          mkdir -p "$RUNNER_TEMP/tmux-mamba"
+          HOME="$RUNNER_TEMP/tmux-mamba" MAMBA_ROOT_PREFIX="$RUNNER_TEMP/tmux-mamba" "$tool" create --yes --no-rc \
+            --override-channels -c https://conda.anaconda.org/conda-forge -p "$prefix" 'tmux=3.8_=hc40d260_2'
+          arch=$(lipo -archs "$prefix/bin/tmux")
+          echo "Native fixture tmux architecture: $arch"
+          test "$arch" = x86_64
+          "$prefix/bin/tmux" -V
+          printf '%s\n' "$prefix/bin" >>"$GITHUB_PATH"
+      - name: Mount/extract and test native PTYs from the DMG and ZIP packages
+        if: runner.os == 'macOS'
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          if [[ "$RUNNER_ARCH" == ARM64 ]]; then command -v tmux >/dev/null || brew install tmux; fi
+          bash .github/scripts/test-rust-macos.sh target/debug/bundle
+      - name: Retain the exact tested Rust packages and hashes
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Rust-Packages-${{ matrix.platform }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/rust-tested-packages/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload Rust packaged runtime diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Rust-Packaged-QA-${{ matrix.platform }}-${{ matrix.arch }}
+          path: test-results/rust-*/
+          retention-days: 14
 
   coverage:
     name: Production coverage acceptance
@@ -536,7 +646,7 @@ jobs:
     name: Quality gate
     timeout-minutes: 5
     if: always()
-    needs: [desktop, linux-ssh, linux-cleanup, coverage, rust-platforms, android, companion-coverage]
+    needs: [desktop, linux-ssh, linux-cleanup, coverage, rust-platforms, rust-packaged-native, android, companion-coverage]
     runs-on: [self-hosted, Linux, X64, agentc2]
     steps:
       - uses: actions/checkout@v7.0.1

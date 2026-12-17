@@ -4,7 +4,7 @@
 //! companion gateway, so every layer validates the same wire contract the
 //! deployed worker enforces.
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 pub const VERSION: u64 = 1;
 pub const WIRE_BYTES: usize = 1_048_576;
@@ -23,6 +23,69 @@ const CAPABILITIES: [&str; 9] = [
     "forks",
     "attachments",
 ];
+
+/// Deployed worker actions other than command submission, shared by the
+/// Linux socket client and the remote helper. Prune and retire may mutate.
+pub enum Read<'a> {
+    Health,
+    /// SDK preparation is live work, so the worker may defer retirement.
+    Capabilities {
+        prepare_provider: Option<&'a str>,
+    },
+    List,
+    History {
+        session_id: &'a str,
+        after: i64,
+        limit: u16,
+    },
+    Receipt {
+        command_id: &'a str,
+    },
+    /// Remove a stopped session's transcript, never its receipts. Do not
+    /// retry an uncertain response.
+    Prune {
+        session_id: &'a str,
+    },
+    /// Ask the worker to stop; only the worker can confirm it owns no live
+    /// sessions, pending commands, or SDK preparation.
+    Retire,
+}
+
+impl Read<'_> {
+    pub fn message(self) -> Result<Value, &'static str> {
+        Ok(match self {
+            Self::Health => json!({"protocolVersion": VERSION, "action": "health"}),
+            Self::Capabilities { prepare_provider } => {
+                let mut message = json!({"protocolVersion": VERSION, "action": "capabilities"});
+                if let Some(provider) = prepare_provider {
+                    if !PROVIDERS.contains(&provider) {
+                        return Err("Invalid provider runtime");
+                    }
+                    message["prepareProvider"] = json!(provider);
+                }
+                message
+            }
+            Self::List => json!({"protocolVersion": VERSION, "action": "list"}),
+            Self::History {
+                session_id,
+                after,
+                limit,
+            } => {
+                json!({"protocolVersion": VERSION, "action": "history", "sessionId": session_id, "after": after, "limit": limit})
+            }
+            Self::Receipt { command_id } => {
+                json!({"protocolVersion": VERSION, "action": "receipt", "commandId": command_id})
+            }
+            Self::Prune { session_id: id } => {
+                if !session_id(id) {
+                    return Err("Invalid chat session ID");
+                }
+                json!({"protocolVersion": VERSION, "action": "prune", "sessionId": id})
+            }
+            Self::Retire => json!({"protocolVersion": VERSION, "action": "retire"}),
+        })
+    }
+}
 
 type Object = Map<String, Value>;
 
@@ -270,7 +333,41 @@ pub fn checked_command_bytes(value: &Value) -> Result<Vec<u8>, InvalidCommand> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    #[test]
+    fn worker_read_keeps_v1_fields_and_validation() {
+        assert_eq!(
+            Read::History {
+                session_id: "chat-test",
+                after: 42,
+                limit: 10
+            }
+            .message()
+            .unwrap(),
+            json!({"protocolVersion": 1, "action": "history", "sessionId": "chat-test", "after": 42, "limit": 10})
+        );
+        assert_eq!(
+            Read::Capabilities {
+                prepare_provider: Some("codex")
+            }
+            .message()
+            .unwrap(),
+            json!({"protocolVersion": 1, "action": "capabilities", "prepareProvider": "codex"})
+        );
+        assert!(
+            Read::Capabilities {
+                prepare_provider: Some("unknown")
+            }
+            .message()
+            .is_err()
+        );
+        assert!(
+            Read::Prune {
+                session_id: "not-managed-chat"
+            }
+            .message()
+            .is_err()
+        );
+    }
 
     fn report(provider: &str) -> Value {
         json!({
