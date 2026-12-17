@@ -15,6 +15,7 @@ mod host_resources;
 mod overwatch;
 mod situation;
 mod situation_room;
+mod worktree_drawer;
 mod terminal_history;
 mod workspace;
 mod worktree_ui;
@@ -356,6 +357,11 @@ pub fn mount_preview(
         let can_detach = RwSignal::new(false);
         let can_reconnect = RwSignal::new(false);
         let selection = RwSignal::new(TerminalAction::Open);
+        // The worktree review is reachable from the normal launch and attach
+        // flows on this surface, exactly as it is in the Situation Room.
+        let drawer = worktree_drawer::WorktreeDrawer::new(worktree, selection, inventory);
+        // The review button moves its capture; the drawer view keeps a handle.
+        let drawer_view = drawer.clone();
         let create_open = RwSignal::new(false);
         let create_cwd = RwSignal::new(String::new());
         let create_provider = RwSignal::new(String::from("terminal"));
@@ -453,6 +459,9 @@ pub fn mount_preview(
                         disabled=move || inventory.with(|state| matches!(state, Inventory::Loading))
                         on:click=move |_| refresh_inventory(inventory, &load_inventory)
                     >"List tmux sessions"</button>
+                    <button type="button" on:click=move |_| drawer.toggle()>
+                        "Review worktree diff"
+                    </button>
                     {terminal_history::history_dialog(capture_pane)}
                     <button type="button" hidden=move || !can_detach.get() on:click=move |_| {
                         if can_detach.get_untracked() {
@@ -637,22 +646,20 @@ pub fn mount_preview(
                                 create_recover_sitrep.set(false);
                                 create_worktree_notice.set(String::new());
                                 worktree_records.set(Vec::new());
-                                if checked {
-                                    if let Some(api) = worktree.get_untracked() {
-                                        let records = worktree_records;
-                                        let notice = create_worktree_notice;
-                                        spawn_local(async move {
-                                            match api.call(0, &serde_json::json!({})).await {
-                                                Ok(value) => {
-                                                    records.set(value.as_array().cloned().unwrap_or_default());
-                                                }
-                                                Err(error) => {
-                                                    records.set(Vec::new());
-                                                    notice.set(error);
-                                                }
+                                if checked && let Some(api) = worktree.get_untracked() {
+                                    let records = worktree_records;
+                                    let notice = create_worktree_notice;
+                                    spawn_local(async move {
+                                        match api.call(0, &serde_json::json!({})).await {
+                                            Ok(value) => {
+                                                records.set(value.as_array().cloned().unwrap_or_default());
                                             }
-                                        });
-                                    }
+                                            Err(error) => {
+                                                records.set(Vec::new());
+                                                notice.set(error);
+                                            }
+                                        }
+                                    });
                                 }
                             } />
                         "Isolate this task in a Git worktree"
@@ -915,6 +922,7 @@ pub fn mount_preview(
                     </aside>
                     <div id="terminal" aria-label="tmux terminal" hidden=true node_ref=terminal></div>
                 </div>
+                {drawer_view.view()}
             </main>
         }
     });
