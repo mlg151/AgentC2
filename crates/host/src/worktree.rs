@@ -532,7 +532,7 @@ impl Service {
             .map_err(|error| format!("Worktree ownership record could not be read: {error}"))?;
         let record: Value = serde_json::from_str(&text)
             .map_err(|error| format!("Worktree ownership record is invalid: {error}"))?;
-        if record.get("operationId").and_then(Value::as_str) != Some(operation_id) {
+        if !wt::record_matches_file(&record, operation_id) {
             return Err("Worktree ownership record changed".to_owned());
         }
         Ok(Some(record))

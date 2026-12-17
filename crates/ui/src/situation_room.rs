@@ -313,7 +313,6 @@ pub(super) fn situation_room(
     // to the same drawer.
     let drawer_view = drawer.clone();
 
-
     // The one-second clock the mission timer and preview ages read.
     Effect::new(move |_| {
         spawn_local(async move {

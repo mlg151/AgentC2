@@ -425,12 +425,17 @@ pub async fn create_provider(
         .await
         .map_err(|error| format!("The session could not be reconciled: {error}"))?;
     if let Some(id) = presence {
-        let marker = agentc2_core::terminal::session_option_checked(route, home, &id, "@hq_provider")
-            .await
-            .map_err(|error| format!("The session could not be reconciled: {error}"))?;
+        let marker =
+            agentc2_core::terminal::session_option_checked(route, home, &id, "@hq_provider")
+                .await
+                .map_err(|error| format!("The session could not be reconciled: {error}"))?;
         if matches!(
             marker.as_deref(),
-            Some("codex") | Some("claude") | Some("antigravity") | Some("opencode") | Some("terminal")
+            Some("codex")
+                | Some("claude")
+                | Some("antigravity")
+                | Some("opencode")
+                | Some("terminal")
         ) {
             return Ok(());
         }
@@ -1076,7 +1081,9 @@ mod create_provider_proof {
             scratch.path(),
             name,
         ));
-        let id = presence.unwrap().expect("the live session reads as present");
+        let id = presence
+            .unwrap()
+            .expect("the live session reads as present");
         assert!(id.starts_with('$'), "tmux ids carry their $ prefix: {id}");
         let _ = runtime.block_on(agentc2_core::terminal::kill_session(
             agentc2_core::terminal::Route::Local,
@@ -1132,9 +1139,15 @@ mod create_provider_proof {
             name,
             &plan,
         ));
-        assert!(result.is_ok(), "the marked session must reconcile: {result:?}");
+        assert!(
+            result.is_ok(),
+            "the marked session must reconcile: {result:?}"
+        );
         let (ok, after) = tmux(&["display-message", "-p", "-t", name, "#{pane_id}"]);
-        assert!(ok && after == before, "the reused session keeps its pane: {before} -> {after}");
+        assert!(
+            ok && after == before,
+            "the reused session keeps its pane: {before} -> {after}"
+        );
         let _ = tmux(&["kill-session", "-t", name]);
         unsafe {
             match previous {
@@ -1185,11 +1198,20 @@ mod create_provider_proof {
             name,
             &plan,
         ));
-        assert!(result.is_ok(), "the replacement create must succeed: {result:?}");
+        assert!(
+            result.is_ok(),
+            "the replacement create must succeed: {result:?}"
+        );
         let (ok, marker) = tmux(&["show-options", "-qv", "-t", name, "@hq_provider"]);
-        assert!(ok && marker == "codex", "the replacement carries the marker");
+        assert!(
+            ok && marker == "codex",
+            "the replacement carries the marker"
+        );
         let (_, after) = tmux(&["display-message", "-p", "-t", name, "#{pane_id}"]);
-        assert_ne!(after, before, "the markerless session was replaced, not reused");
+        assert_ne!(
+            after, before,
+            "the markerless session was replaced, not reused"
+        );
         let _ = tmux(&["kill-session", "-t", name]);
         unsafe {
             match previous {

@@ -1707,7 +1707,12 @@ mod provider_command_tests {
         assert_eq!(slice_utf16_units("  raw   title ", 100), "  raw   title ");
         assert_eq!(slice_utf16_units(&"a".repeat(150), 100).len(), 100);
         // A non-BMP character is two UTF-16 units and never split.
-        assert_eq!(slice_utf16_units(&"\u{1F600}".repeat(60), 100).chars().count(), 50);
+        assert_eq!(
+            slice_utf16_units(&"\u{1F600}".repeat(60), 100)
+                .chars()
+                .count(),
+            50
+        );
         assert_eq!(normalize_title("opencode", ""), "Opencode session");
         assert_eq!(
             normalize_title("codex", &"x".repeat(120)).chars().count(),

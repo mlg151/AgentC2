@@ -80,10 +80,12 @@ pub async fn session_option_checked(
         false,
         &["show-options", "-qv", "-t", id, option],
     )?;
-    let (success, bytes, stderr) =
-        timeout(Duration::from_secs(15), read_tmux_output(&command, 64 * 1024))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux option read timed out"))??;
+    let (success, bytes, stderr) = timeout(
+        Duration::from_secs(15),
+        read_tmux_output(&command, 64 * 1024),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux option read timed out"))??;
     if success {
         let value = String::from_utf8_lossy(&bytes).trim().to_owned();
         return Ok((!value.is_empty()).then_some(value));
@@ -179,9 +181,12 @@ pub async fn session_presence(
         false,
         &["list-sessions", "-F", "#{session_id}\t#{session_name}"],
     )?;
-    let (success, bytes, stderr) = timeout(Duration::from_secs(15), read_tmux_output(&command, 64 * 1024))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux session listing timed out"))??;
+    let (success, bytes, stderr) = timeout(
+        Duration::from_secs(15),
+        read_tmux_output(&command, 64 * 1024),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux session listing timed out"))??;
     if success {
         for line in String::from_utf8_lossy(&bytes).lines() {
             let Some((id, session_name)) = line.split_once('\t') else {

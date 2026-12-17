@@ -616,7 +616,10 @@ fn glob_named_files_do_not_pull_another_files_hunks() {
         .iter()
         .map(|hunk| hunk["text"].as_str().unwrap())
         .collect();
-    assert!(text.contains("star changed"), "the named file's hunk is missing");
+    assert!(
+        text.contains("star changed"),
+        "the named file's hunk is missing"
+    );
     assert!(
         !text.contains("plain changed"),
         "the glob pathspec pulled the plain file's hunk into the review"

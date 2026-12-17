@@ -39,8 +39,8 @@ pub(super) async fn assert_hunk_owner(
         Ok(Some(_)) => {}
         Ok(None) => {
             return Err(
-                "This session is no longer available; refresh the review before acting".to_owned()
-            )
+                "This session is no longer available; refresh the review before acting".to_owned(),
+            );
         }
         Err(error) => return Err(format!("The session could not be verified: {error}")),
     }

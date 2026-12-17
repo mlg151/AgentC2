@@ -82,9 +82,18 @@ pub type RenameSession =
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorktreeRequest {
     List,
-    Archive { operation_id: String },
-    Files { name: String, operation_id: String },
-    Detail { name: String, operation_id: String, file_id: String },
+    Archive {
+        operation_id: String,
+    },
+    Files {
+        name: String,
+        operation_id: String,
+    },
+    Detail {
+        name: String,
+        operation_id: String,
+        file_id: String,
+    },
     Hunk {
         name: String,
         operation_id: String,
@@ -107,7 +116,9 @@ fn valid_session_name(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.starts_with(b"hq-")
         && bytes.len() == 15
-        && bytes[3..].iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+        && bytes[3..]
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
 }
 
 /// The deployed 64-lowercase-hex identifier shape used for file, revision,
@@ -520,8 +531,11 @@ impl View {
                 let planned = match request.method.as_str() {
                     "worktrees:list" => Ok(WorktreeRequest::List),
                     "worktrees:archive" => {
-                        let operation_id =
-                            request.args.first().and_then(Value::as_str).unwrap_or_default();
+                        let operation_id = request
+                            .args
+                            .first()
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
                         if !crate::worktree::valid_operation_id(operation_id) {
                             Err("Invalid worktree operation ID")
                         } else {
@@ -535,20 +549,43 @@ impl View {
                         // deployed input object as the first argument, and the
                         // gateway validates exactly as `diffRequest` does.
                         let Some(input) = request.args.first() else {
-                            return send_json_error(socket, Some(&request.id), "Invalid worktree diff request").await;
+                            return send_json_error(
+                                socket,
+                                Some(&request.id),
+                                "Invalid worktree diff request",
+                            )
+                            .await;
                         };
-                        let name = input.get("name").and_then(Value::as_str).unwrap_or_default();
-                        let operation_id =
-                            input.get("operationId").and_then(Value::as_str).unwrap_or_default();
+                        let name = input
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let operation_id = input
+                            .get("operationId")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
                         if !valid_session_name(name)
                             || !crate::worktree::valid_operation_id(operation_id)
                         {
-                            return send_json_error(socket, Some(&request.id), "Invalid worktree diff request").await;
+                            return send_json_error(
+                                socket,
+                                Some(&request.id),
+                                "Invalid worktree diff request",
+                            )
+                            .await;
                         }
-                        let file_id =
-                            input.get("fileId").and_then(Value::as_str).unwrap_or_default().to_owned();
+                        let file_id = input
+                            .get("fileId")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
                         if request.method != "diff:files" && !valid_sha256(&file_id) {
-                            return send_json_error(socket, Some(&request.id), "Invalid changed file").await;
+                            return send_json_error(
+                                socket,
+                                Some(&request.id),
+                                "Invalid changed file",
+                            )
+                            .await;
                         }
                         match request.method.as_str() {
                             "diff:files" => Ok(WorktreeRequest::Files {
@@ -572,14 +609,31 @@ impl View {
                                     )
                                     .await;
                                 }
-                                let revision = input.get("revision").and_then(Value::as_str).unwrap_or_default().to_owned();
-                                let hunk_id = input.get("hunkId").and_then(Value::as_str).unwrap_or_default().to_owned();
-                                let operation = input.get("operation").and_then(Value::as_str).unwrap_or_default().to_owned();
+                                let revision = input
+                                    .get("revision")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                let hunk_id = input
+                                    .get("hunkId")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                let operation = input
+                                    .get("operation")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned();
                                 if !valid_sha256(&revision)
                                     || !valid_sha256(&hunk_id)
                                     || !matches!(operation.as_str(), "stage" | "revert")
                                 {
-                                    return send_json_error(socket, Some(&request.id), "Invalid hunk action").await;
+                                    return send_json_error(
+                                        socket,
+                                        Some(&request.id),
+                                        "Invalid hunk action",
+                                    )
+                                    .await;
                                 }
                                 Ok(WorktreeRequest::Hunk {
                                     name: name.to_owned(),
@@ -607,11 +661,23 @@ impl View {
                 }
                 match resolved.await {
                     Ok(Ok(value)) => {
-                        send_json(socket, Message::Reply { id: &request.id, result: Some(value) }).await
+                        send_json(
+                            socket,
+                            Message::Reply {
+                                id: &request.id,
+                                result: Some(value),
+                            },
+                        )
+                        .await
                     }
                     Ok(Err(reason)) => send_json_error(socket, Some(&request.id), &reason).await,
                     Err(_) => {
-                        send_json_error(socket, Some(&request.id), "The worktree operation could not be completed").await
+                        send_json_error(
+                            socket,
+                            Some(&request.id),
+                            "The worktree operation could not be completed",
+                        )
+                        .await
                     }
                 }
             }
@@ -974,7 +1040,10 @@ mod tests {
         // After a release the control returns to the desktop and the former
         // controller loses the mutation right.
         let released = Control::Desktop;
-        assert!(!released.permits("web:a"), "a released phone may not mutate");
+        assert!(
+            !released.permits("web:a"),
+            "a released phone may not mutate"
+        );
     }
 
     #[test]

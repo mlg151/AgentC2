@@ -429,7 +429,10 @@ fn with_worktree_host(mut payload: Value, host_id: String) -> Value {
 }
 
 #[tauri::command]
-async fn worktree_archive(payload: String, preview: tauri::State<'_, Preview>) -> Result<Value, String> {
+async fn worktree_archive(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
     let payload = worktree_payload(&payload)?;
     let host_id = crate::worktree_ops::dispatch_host_id(&preview.route())?;
     // Archive coordinates with launch under the deployed shared history
@@ -447,7 +450,10 @@ async fn worktree_archive(payload: String, preview: tauri::State<'_, Preview>) -
 }
 
 #[tauri::command]
-async fn worktree_files(payload: String, preview: tauri::State<'_, Preview>) -> Result<Value, String> {
+async fn worktree_files(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
     let payload = worktree_payload(&payload)?;
     let host_id = crate::worktree_ops::dispatch_host_id(&preview.route())?;
     let payload = with_worktree_host(payload, host_id);
@@ -457,7 +463,10 @@ async fn worktree_files(payload: String, preview: tauri::State<'_, Preview>) -> 
 }
 
 #[tauri::command]
-async fn worktree_detail(payload: String, preview: tauri::State<'_, Preview>) -> Result<Value, String> {
+async fn worktree_detail(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
     let payload = worktree_payload(&payload)?;
     let host_id = crate::worktree_ops::dispatch_host_id(&preview.route())?;
     let payload = with_worktree_host(payload, host_id);
@@ -467,7 +476,10 @@ async fn worktree_detail(payload: String, preview: tauri::State<'_, Preview>) ->
 }
 
 #[tauri::command]
-async fn worktree_hunk(payload: String, preview: tauri::State<'_, Preview>) -> Result<Value, String> {
+async fn worktree_hunk(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
     let payload = worktree_payload(&payload)?;
     let host_id = crate::worktree_ops::dispatch_host_id(&preview.route())?;
     // The mutation binds to the session that demonstrably carries the record:
@@ -477,8 +489,14 @@ async fn worktree_hunk(payload: String, preview: tauri::State<'_, Preview>) -> R
     crate::worktree_ops::assert_hunk_owner(
         &preview.route(),
         &preview.home,
-        payload.get("name").and_then(Value::as_str).unwrap_or_default(),
-        payload.get("operationId").and_then(Value::as_str).unwrap_or_default(),
+        payload
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        payload
+            .get("operationId")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
     )
     .await?;
     let payload = with_worktree_host(payload, host_id);
@@ -488,7 +506,10 @@ async fn worktree_hunk(payload: String, preview: tauri::State<'_, Preview>) -> R
 }
 
 #[tauri::command]
-async fn worktree_artifact(payload: String, preview: tauri::State<'_, Preview>) -> Result<Value, String> {
+async fn worktree_artifact(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
     let payload = worktree_payload(&payload)?;
     let host_id = crate::worktree_ops::dispatch_host_id(&preview.route())?;
     let payload = with_worktree_host(payload, host_id);
@@ -797,13 +818,15 @@ fn start_companion(
     // The session's worktree identity rides the companion inventory, exactly
     // as the deployed centcom bindings publish it per unit.
     let (identity_ssh, identity_home) = preview.stop_target();
-    let identity_route = identity_ssh.as_ref().map_or(
-        agentc2_core::terminal::Route::Local,
-        |(target, port)| agentc2_core::terminal::Route::Ssh {
-            target,
-            port: *port,
-        },
-    );
+    let identity_route =
+        identity_ssh
+            .as_ref()
+            .map_or(agentc2_core::terminal::Route::Local, |(target, port)| {
+                agentc2_core::terminal::Route::Ssh {
+                    target,
+                    port: *port,
+                }
+            });
     source.worktree_operation = async_runtime::block_on(agentc2_core::terminal::session_option(
         identity_route,
         &identity_home,
@@ -820,13 +843,15 @@ fn start_companion(
     let (wt_ssh, wt_home) = preview.stop_target();
     async_runtime::spawn(async move {
         while let Some((request, reply)) = worktree_queue.recv().await {
-            let route = wt_ssh.as_ref().map_or(
-                agentc2_core::terminal::Route::Local,
-                |(target, port)| agentc2_core::terminal::Route::Ssh {
-                    target,
-                    port: *port,
-                },
-            );
+            let route =
+                wt_ssh
+                    .as_ref()
+                    .map_or(agentc2_core::terminal::Route::Local, |(target, port)| {
+                        agentc2_core::terminal::Route::Ssh {
+                            target,
+                            port: *port,
+                        }
+                    });
             // The same route gate the desktop IPC runs: an SSH selection is
             // refused before any local state is touched.
             let result = match crate::worktree_ops::dispatch_host_id(&route) {
@@ -835,9 +860,7 @@ fn start_companion(
                     agentc2_core::companion_gateway::WorktreeRequest::List => {
                         crate::worktree_ops::list()
                     }
-                    agentc2_core::companion_gateway::WorktreeRequest::Archive {
-                        operation_id,
-                    } => {
+                    agentc2_core::companion_gateway::WorktreeRequest::Archive { operation_id } => {
                         // Archive coordinates with launch under the deployed
                         // shared history lock, exactly as the desktop IPC does.
                         match crate::session_ops::acquire_history_lock(&route, &wt_home) {
@@ -871,7 +894,10 @@ fn start_companion(
                         hunk_id,
                         operation,
                     } => match crate::worktree_ops::assert_hunk_owner(
-                        &route, &wt_home, &name, &operation_id,
+                        &route,
+                        &wt_home,
+                        &name,
+                        &operation_id,
                     )
                     .await
                     {

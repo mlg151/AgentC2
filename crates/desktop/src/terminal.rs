@@ -255,8 +255,7 @@ pub(super) async fn terminal_create(
     // concurrent launch, archive, or cleanup can never interleave with
     // them: two callers can never both receive `ready`, and archive can
     // never remove a directory between prepare and create.
-    let _history_lock =
-        super::session_ops::acquire_history_lock(&preview.route(), &preview.home)?;
+    let _history_lock = super::session_ops::acquire_history_lock(&preview.route(), &preview.home)?;
     let request = super::session_ops::CreateRequest {
         provider,
         preset_id,
@@ -331,10 +330,8 @@ pub(super) async fn terminal_create(
         // UTF-16 units and the raw instructions sliced to 20000, not the
         // normalized session title, so a retry of the same dialog input
         // reconciles the same record instead of failing the digest.
-        let raw_title = agentc2_core::launch::slice_utf16_units(
-            request.title.as_deref().unwrap_or(""),
-            100,
-        );
+        let raw_title =
+            agentc2_core::launch::slice_utf16_units(request.title.as_deref().unwrap_or(""), 100);
         let raw_instructions = agentc2_core::launch::slice_utf16_units(
             request.instructions.as_deref().unwrap_or(""),
             20000,

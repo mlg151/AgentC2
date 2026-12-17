@@ -106,24 +106,69 @@ fn the_recover_flag_is_sent_only_when_set() {
     let plain = worktree_object("abc123", "/repo", "HEAD", "task", false);
     assert!(plain.get("recoverSitrep").is_none());
     let recovering = worktree_object("abc123", "/repo", "HEAD", "task", true);
-    assert_eq!(recovering.get("recoverSitrep"), Some(&serde_json::json!(true)));
+    assert_eq!(
+        recovering.get("recoverSitrep"),
+        Some(&serde_json::json!(true))
+    );
 }
 
 #[test]
 fn retry_and_archive_gates_mirror_the_deployed_dialog() {
     use serde_json::json;
-    assert_eq!(worktree_ui::retry_action("ready", false, false), Some(("Use for retry", false)));
+    assert_eq!(
+        worktree_ui::retry_action("ready", false, false),
+        Some(("Use for retry", false))
+    );
     assert_eq!(worktree_ui::retry_action("launched", false, true), None);
     // A retained SitRep patch is only offered once the record is ready.
     assert_eq!(worktree_ui::retry_action("provisioning", true, false), None);
-    assert_eq!(worktree_ui::retry_action("ready", true, true), Some(("Recover SitRep", false)));
+    assert_eq!(
+        worktree_ui::retry_action("ready", true, true),
+        Some(("Recover SitRep", false))
+    );
     assert_eq!(worktree_ui::retry_action("provisioning", true, true), None);
-    assert!(worktree_ui::archive_enabled(true, true, false, &json!(false), &json!(true)));
-    assert!(!worktree_ui::archive_enabled(true, true, true, &json!(false), &json!(true)));
-    assert!(!worktree_ui::archive_enabled(true, true, false, &json!(true), &json!(true)));
-    assert!(!worktree_ui::archive_enabled(true, true, false, &json!(null), &json!(true)));
-    assert!(!worktree_ui::archive_enabled(false, true, false, &json!(false), &json!(true)));
-    assert!(!worktree_ui::archive_enabled(true, true, false, &json!(false), &json!(false)));
+    assert!(worktree_ui::archive_enabled(
+        true,
+        true,
+        false,
+        &json!(false),
+        &json!(true)
+    ));
+    assert!(!worktree_ui::archive_enabled(
+        true,
+        true,
+        true,
+        &json!(false),
+        &json!(true)
+    ));
+    assert!(!worktree_ui::archive_enabled(
+        true,
+        true,
+        false,
+        &json!(true),
+        &json!(true)
+    ));
+    assert!(!worktree_ui::archive_enabled(
+        true,
+        true,
+        false,
+        &json!(null),
+        &json!(true)
+    ));
+    assert!(!worktree_ui::archive_enabled(
+        false,
+        true,
+        false,
+        &json!(false),
+        &json!(true)
+    ));
+    assert!(!worktree_ui::archive_enabled(
+        true,
+        true,
+        false,
+        &json!(false),
+        &json!(false)
+    ));
     assert!(worktree_ui::retry_notice(true, true).starts_with("The reviewed SitRep patch"));
     assert!(worktree_ui::retry_notice(false, true).starts_with("Re-enter the original"));
     assert!(worktree_ui::retry_notice(false, false).starts_with("Review the launch settings"));

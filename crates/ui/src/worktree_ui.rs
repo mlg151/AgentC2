@@ -70,12 +70,14 @@ pub fn retry_action(state: &str, sitrep_source: bool, owned: bool) -> Option<(&'
 
 /// The deployed archive gate: only an owned, existing, inactive, clean, and
 /// merged worktree can be archived from the dialog.
-pub fn archive_enabled(owned: bool, exists: bool, active: bool, dirty: &Value, merged: &Value) -> bool {
-    owned
-        && exists
-        && !active
-        && dirty == &Value::Bool(false)
-        && merged == &Value::Bool(true)
+pub fn archive_enabled(
+    owned: bool,
+    exists: bool,
+    active: bool,
+    dirty: &Value,
+    merged: &Value,
+) -> bool {
+    owned && exists && !active && dirty == &Value::Bool(false) && merged == &Value::Bool(true)
 }
 
 /// The deployed retry notice: the visible reason a retry re-enters the
