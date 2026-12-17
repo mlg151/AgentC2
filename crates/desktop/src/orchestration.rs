@@ -174,12 +174,12 @@ mod tests {
         std::fs::create_dir_all(base.join("specops")).unwrap();
         std::fs::write(
             base.join("centcom").join("centcom.json"),
-            r#"{"version":1,"status":"idle","costUsd":0.0,"directives":[{"version":1,"id":"b7f3a9c2d1e4f6a8b0c2d4e6f8a0b2c4","operation":"session.stop","input":{},"preconditions":{},"evidenceHash":"seed","state":"pending","createdAt":0,"resolvedAt":null,"error":null}],"auditLog":[{"operation":"session.stop","outcome":"accepted","at":0}],"outcomes":[],"pendingAlerts":[]}"#,
+            r#"{"version":1,"status":"idle","costUsd":0.0,"directives":[{"version":1,"id":"b7f3a9c2d1e4f6a8b0c2d4e6f8a0b2c4","kind":"agentc2.action","operation":"unit.stop","params":{"operation":"unit.stop","input":{"key":"fixture-unit-01"}},"preconditions":{},"binding":{"version":1,"evidenceHash":"48d9ba80733ec78651f5ebaea2827eb3680c0f949f03629a7d2d539a03b1d8f6"},"state":"pending","createdAt":0,"resolvedAt":null,"error":null},{"version":1,"id":"c8e4b0d3f2a5c7b9d1e3f5a7c9b1d3e5","kind":"agentc2.action","operation":"unit.stop","params":{"operation":"unit.stop","input":{"key":"some-other-unit"}},"preconditions":{},"binding":{"version":1,"evidenceHash":"48d9ba80733ec78651f5ebaea2827eb3680c0f949f03629a7d2d539a03b1d8f6"},"state":"pending","createdAt":0,"resolvedAt":null,"error":null}],"auditLog":[],"outcomes":[],"pendingAlerts":[]}"#,
         )
         .unwrap();
         std::fs::write(
             base.join("specops").join("runs.json"),
-            r#"[{"version":1,"id":"a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6","hostId":"preview","repo":"acme/widgets","repository":{},"baseCommit":"","workflow":{},"profiles":[],"source":{"number":42},"state":"halted","stage":"recon","visits":[],"denials":{},"error":"preview","createdAt":0,"costUsd":0.0,"costKnown":true,"worktree":null}]"#,
+            r#"[{"version":1,"id":"a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6","hostId":"preview","repo":"acme/widgets","repository":{},"baseCommit":"","workflow":{},"profiles":[],"source":{"number":42},"state":"halted","stage":"recon","visits":[{"stage":"recon","outcome":"blocked","sessionId":"","completion":null,"launchBlocked":true}],"denials":{"recon":1},"error":"preview halt reason","createdAt":0,"costUsd":0.0,"costKnown":true,"worktree":null}]"#,
         )
         .unwrap();
         let orchestration = Orchestration::open(&home).expect("seeded preview store must open");
@@ -187,15 +187,61 @@ mod tests {
         let pending = state["directives"].as_array().unwrap();
         assert_eq!(
             pending.len(),
-            1,
-            "seeded pending directive must survive load"
+            2,
+            "seeded pending directives must survive load"
         );
         assert_eq!(pending[0]["state"], json!("pending"));
-        let missions = orchestration.specops.lock().unwrap().list();
+        // A correctly bound directive approves and resolves to the honest
+        // preview outcome — never a fabricated live success.
+        orchestration
+            .centcom
+            .lock()
+            .unwrap()
+            .decide_directive("b7f3a9c2d1e4f6a8b0c2d4e6f8a0b2c4", "approve")
+            .expect("bound directive must approve");
+        let state = orchestration.centcom.lock().unwrap().public_state();
+        let bound = state["directives"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == json!("b7f3a9c2d1e4f6a8b0c2d4e6f8a0b2c4"))
+            .unwrap();
         assert_eq!(
-            missions.as_array().unwrap().len(),
-            1,
-            "seeded mission must be listed"
+            bound["state"],
+            json!("uncertain"),
+            "preview approval resolves as accepted-unverified, never a live success"
+        );
+        // A stale binding rejects the approval before any side effect...
+        assert!(
+            orchestration
+                .centcom
+                .lock()
+                .unwrap()
+                .decide_directive("c8e4b0d3f2a5c7b9d1e3f5a7c9b1d3e5", "approve")
+                .is_err(),
+            "stale binding must reject approval"
+        );
+        // ...while the denial itself still records (deny is not binding-gated).
+        orchestration
+            .centcom
+            .lock()
+            .unwrap()
+            .decide_directive("c8e4b0d3f2a5c7b9d1e3f5a7c9b1d3e5", "deny")
+            .expect("denial of a stale directive must record");
+        let missions = orchestration.specops.lock().unwrap().list();
+        let mission = &missions.as_array().unwrap()[0];
+        assert_eq!(
+            mission["canRetry"],
+            json!(true),
+            "launch-blocked visit makes retry available"
+        );
+        assert_eq!(mission["sourceLinks"].as_array().unwrap().len(), 1);
+        assert!(!mission["error"].as_str().unwrap().is_empty());
+        assert!(
+            mission["denials"]
+                .as_object()
+                .unwrap()
+                .contains_key("recon")
         );
         std::fs::remove_dir_all(&home).ok();
     }

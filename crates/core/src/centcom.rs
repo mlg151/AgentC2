@@ -1873,6 +1873,17 @@ impl CentcomEngine {
             "at": self.now(),
             "trigger": "user",
         });
+        // Label the row with the reviewed operation so denials (which carry
+        // no result payload) stay attributable in the audit trail.
+        let operation = match Self::operation_request(record, "action") {
+            Ok((operation, _)) => operation,
+            Err(_) => record
+                .get("operation")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        };
+        entry["operation"] = json!(operation);
         if let Some(result) = result.filter(|v| !v.is_null()) {
             entry["result"] = result.clone();
         }
