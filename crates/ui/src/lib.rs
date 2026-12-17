@@ -710,6 +710,7 @@ pub fn mount_preview(
                                     .unwrap_or(false);
                                 let status = record.get("status");
                                 let status_field = |key: &str| status.and_then(|status| status.get(key));
+                                let reviewed_head = status_field("headCommit").cloned();
                                 let owned = status_field("owned")
                                     .and_then(serde_json::Value::as_bool)
                                     .unwrap_or(false);
@@ -827,10 +828,12 @@ pub fn mount_preview(
                                                     worktree_busy.set(true);
                                                     let records = worktree_records;
                                                     let notice = create_worktree_notice;
-                                                    let payload = serde_json::json!({"operationId": operation_id});
+                                                    let payload = serde_json::json!({"operationId": operation_id, "expectedHeadCommit": reviewed_head});
                                                     spawn_local(async move {
                                                         notice.set(String::new());
-                                                        let _ = api.call(1, &payload).await;
+                                                        if let Err(error) = api.call(1, &payload).await {
+                                                            notice.set(error);
+                                                        }
                                                         match api.call(0, &serde_json::json!({})).await {
                                                             Ok(value) => records.set(value.as_array().cloned().unwrap_or_default()),
                                                             Err(_) => records.set(Vec::new()),

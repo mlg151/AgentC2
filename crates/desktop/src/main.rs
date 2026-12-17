@@ -405,27 +405,16 @@ async fn local_host_resources(
 
 #[tauri::command]
 async fn worktree_list(preview: tauri::State<'_, Preview>) -> Result<Value, String> {
-    // An SSH selection is refused before any local state is touched; the
-    // local service only ever serves the local route.
-    crate::worktree_ops::dispatch_host_id(&preview.route())?;
-    tauri::async_runtime::spawn_blocking(crate::worktree_ops::list)
-        .await
-        .map_err(|error| format!("Worktree inventory failed: {error}"))?
+    worktree_ops::request(&preview, worktree_ops::Action::List, Value::Null).await
 }
 
-/// The worktree commands take the deployed dispatch payload as a JSON
-/// string; the host service validates every field.
+/// Worktree review commands take the deployed JSON payload; the execution
+/// route is chosen by the native preview and never by these arguments.
 fn worktree_payload(payload: &str) -> Result<Value, String> {
-    serde_json::from_str(payload).map_err(|_| "Invalid worktree request".to_owned())
-}
-
-/// Stamp the dispatch's host identity into the review scope, exactly as the
-/// deployed renderer includes `hostId` in its diff dispatch. The service
-/// keys records by name and operation id, as the deployed helper does; the
-/// host id names where those records live.
-fn with_worktree_host(mut payload: Value, host_id: String) -> Value {
-    payload["hostId"] = Value::String(host_id);
-    payload
+    serde_json::from_str::<Value>(payload)
+        .ok()
+        .filter(Value::is_object)
+        .ok_or_else(|| "Invalid worktree request".to_owned())
 }
 
 #[tauri::command]
@@ -433,20 +422,12 @@ async fn worktree_archive(
     payload: String,
     preview: tauri::State<'_, Preview>,
 ) -> Result<Value, String> {
-    let payload = worktree_payload(&payload)?;
-    let host_id = crate::worktree_ops::dispatch_host_id(&preview.route())?;
-    // Archive coordinates with launch under the deployed shared history
-    // lock: it can never remove a clean directory between prepare and
-    // create, and a launch in flight blocks it exactly as the deployed
-    // history lock does.
-    let _history_lock = crate::session_ops::acquire_history_lock(
-        &agentc2_core::terminal::Route::Local,
-        &preview.home,
-    )?;
-    let payload = with_worktree_host(payload, host_id);
-    tauri::async_runtime::spawn_blocking(move || crate::worktree_ops::archive(&payload))
-        .await
-        .map_err(|error| format!("Worktree archive failed: {error}"))?
+    worktree_ops::request(
+        &preview,
+        worktree_ops::Action::Archive,
+        worktree_payload(&payload)?,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -454,12 +435,12 @@ async fn worktree_files(
     payload: String,
     preview: tauri::State<'_, Preview>,
 ) -> Result<Value, String> {
-    let payload = worktree_payload(&payload)?;
-    let host_id = crate::worktree_ops::dispatch_host_id(&preview.route())?;
-    let payload = with_worktree_host(payload, host_id);
-    tauri::async_runtime::spawn_blocking(move || crate::worktree_ops::files(&payload))
-        .await
-        .map_err(|error| format!("Worktree diff failed: {error}"))?
+    worktree_ops::request(
+        &preview,
+        worktree_ops::Action::Files,
+        worktree_payload(&payload)?,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -467,12 +448,12 @@ async fn worktree_detail(
     payload: String,
     preview: tauri::State<'_, Preview>,
 ) -> Result<Value, String> {
-    let payload = worktree_payload(&payload)?;
-    let host_id = crate::worktree_ops::dispatch_host_id(&preview.route())?;
-    let payload = with_worktree_host(payload, host_id);
-    tauri::async_runtime::spawn_blocking(move || crate::worktree_ops::detail(&payload))
-        .await
-        .map_err(|error| format!("Worktree diff failed: {error}"))?
+    worktree_ops::request(
+        &preview,
+        worktree_ops::Action::Detail,
+        worktree_payload(&payload)?,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -480,29 +461,12 @@ async fn worktree_hunk(
     payload: String,
     preview: tauri::State<'_, Preview>,
 ) -> Result<Value, String> {
-    let payload = worktree_payload(&payload)?;
-    let host_id = crate::worktree_ops::dispatch_host_id(&preview.route())?;
-    // The mutation binds to the session that demonstrably carries the record:
-    // the named session must exist on the selected route and its worktree
-    // marker must name this operation. The host service alone cannot tell
-    // which session the user is reviewing.
-    crate::worktree_ops::assert_hunk_owner(
-        &preview.route(),
-        &preview.home,
-        payload
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
-        payload
-            .get("operationId")
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
+    worktree_ops::request(
+        &preview,
+        worktree_ops::Action::Hunk,
+        worktree_payload(&payload)?,
     )
-    .await?;
-    let payload = with_worktree_host(payload, host_id);
-    tauri::async_runtime::spawn_blocking(move || crate::worktree_ops::hunk(&payload))
-        .await
-        .map_err(|error| format!("Worktree diff failed: {error}"))?
+    .await
 }
 
 #[tauri::command]
@@ -510,12 +474,12 @@ async fn worktree_artifact(
     payload: String,
     preview: tauri::State<'_, Preview>,
 ) -> Result<Value, String> {
-    let payload = worktree_payload(&payload)?;
-    let host_id = crate::worktree_ops::dispatch_host_id(&preview.route())?;
-    let payload = with_worktree_host(payload, host_id);
-    tauri::async_runtime::spawn_blocking(move || crate::worktree_ops::artifact(&payload))
-        .await
-        .map_err(|error| format!("Worktree diff failed: {error}"))?
+    worktree_ops::request(
+        &preview,
+        worktree_ops::Action::Artifact,
+        worktree_payload(&payload)?,
+    )
+    .await
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -852,11 +816,10 @@ fn start_companion(
                             port: *port,
                         }
                     });
-            // The same route gate the desktop IPC runs: an SSH selection is
-            // refused before any local state is touched.
-            let result = match crate::worktree_ops::dispatch_host_id(&route) {
+            // Companion worktree routing is unchanged; the SSH slice is desktop only.
+            let result = match crate::worktree_ops::require_local(route) {
                 Err(gap) => Err(gap),
-                Ok(_) => match request {
+                Ok(()) => match request {
                     agentc2_core::companion_gateway::WorktreeRequest::List => {
                         crate::worktree_ops::list()
                     }

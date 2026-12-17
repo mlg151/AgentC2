@@ -256,6 +256,10 @@ pub(super) async fn terminal_create(
     // concurrent launch, archive, or cleanup can never interleave with
     // them: two callers can never both receive `ready`, and archive can
     // never remove a directory between prepare and create.
+    // Remote provisioning is not admitted without durable create reconciliation.
+    if worktree.is_some() {
+        super::worktree_ops::require_local(preview.route())?;
+    }
     let _history_lock = super::session_ops::acquire_history_lock(&preview.route(), &preview.home)?;
     let request = super::session_ops::CreateRequest {
         provider,
@@ -318,12 +322,6 @@ pub(super) async fn terminal_create(
             .worktree
             .as_ref()
             .expect("operation id came from the worktree object");
-        // An SSH selection is refused before any local state is touched:
-        // the worktree service runs where the host binary runs, and the SSH
-        // host does not have the Rust binary yet. This keeps an SSH launch
-        // from provisioning a local worktree before failing on the remote
-        // path.
-        crate::worktree_ops::dispatch_host_id(&preview.route())?;
         let preset = (!plan.preset_id.is_empty())
             .then(|| workspace_preset_raw(workspace.inner(), &plan.preset_id, &plan.provider))
             .flatten();
