@@ -5,6 +5,9 @@
 //! companion shares the same service (and its event fan-out) through the
 //! gateway's `cleanup:*` methods.
 
+#[cfg(all(test, target_os = "linux"))]
+mod image_fixture;
+
 use std::{collections::HashSet, io, sync::Arc, time::Duration};
 
 use serde_json::{Value, json};
@@ -100,11 +103,22 @@ fn run_helper(
     } else {
         Duration::from_secs(40)
     };
+    run_helper_source(
+        route,
+        payload,
+        agentc2_host::chat_remote::cleanup_helper(),
+        deadline,
+    )
+}
+
+fn run_helper_source(
+    route: &Route,
+    payload: &Value,
+    source: &str,
+    deadline: Duration,
+) -> io::Result<Value> {
     let invocation = if route.local {
-        let invocation = agentc2_host::chat_remote::local_invocation(
-            payload,
-            agentc2_host::chat_remote::cleanup_helper(),
-        );
+        let invocation = agentc2_host::chat_remote::local_invocation(payload, source);
         // The deployed local host runs every local command through the
         // default WSL distribution (local.cjs `localCommand`), so cleanup
         // on Windows resolves the same WSL home the deployed helper uses.
@@ -126,14 +140,108 @@ fn run_helper(
         };
         invocation
     } else {
-        agentc2_host::chat_remote::ssh_invocation(
-            &route.target,
-            route.port,
-            payload,
-            agentc2_host::chat_remote::cleanup_helper(),
-        )?
+        if !agentc2_core::terminal::valid_ssh_target(&route.target, route.port) {
+            return Err(io::Error::other("Invalid configured SSH target or port"));
+        }
+        let mut invocation =
+            agentc2_host::chat_remote::ssh_invocation(&route.target, route.port, payload, source)?;
+        invocation.binary = agentc2_core::terminal::ssh_binary()
+            .to_string_lossy()
+            .into_owned();
+        invocation
     };
     agentc2_host::chat_remote::run(&invocation, deadline, "Remote helper failed", |_| {})
+}
+
+/// Session tools use the same configured route and strict deployed helper transport.
+pub(crate) fn run_oporder_helper(document: &Value, mut payload: Value) -> io::Result<Value> {
+    let route = route_for(
+        document,
+        payload["order"]["hostId"].as_str().unwrap_or_default(),
+    )?;
+    run_helper(&route, &mut payload, "session tool", None)
+}
+
+pub(crate) fn run_selected_helper(
+    ssh: Option<(String, u16)>,
+    mut payload: Value,
+) -> io::Result<Value> {
+    let local = ssh.is_none();
+    let (target, port) = ssh.unwrap_or_else(|| ("localhost".into(), 22));
+    run_helper(
+        &Route {
+            local,
+            target,
+            port,
+        },
+        &mut payload,
+        "session tool",
+        None,
+    )
+}
+
+/// Stream the bounded PNG to the deployed storage helper over the selected route.
+pub(crate) fn upload_selected_image(ssh: Option<(String, u16)>, png: String) -> io::Result<Value> {
+    let invocation = image_invocation(ssh, png)?;
+    agentc2_host::chat_remote::run(
+        &invocation,
+        Duration::from_secs(60),
+        "Image upload failed",
+        |_| {},
+    )
+}
+
+fn image_invocation(
+    ssh: Option<(String, u16)>,
+    png: String,
+) -> io::Result<agentc2_host::chat_remote::Invocation> {
+    let target = ssh.as_ref().map(|(target, port)| (target.as_str(), *port));
+    if let Some((target, port)) = target
+        && !agentc2_core::terminal::valid_ssh_target(target, port)
+    {
+        return Err(io::Error::other("Invalid configured SSH target or port"));
+    }
+    let mut invocation = agentc2_host::chat_remote::private_stdin_invocation(
+        target,
+        &image_upload_source(),
+        png.into_bytes(),
+    )?;
+    if target.is_some() {
+        invocation.binary = agentc2_core::terminal::ssh_binary()
+            .to_string_lossy()
+            .into_owned();
+    }
+    Ok(invocation)
+}
+
+fn image_upload_source() -> String {
+    let source = r#"
+import base64, io, json, sys
+try:
+    limit = ((8 * 1024 * 1024 + 2) // 3) * 4
+    encoded = sys.stdin.buffer.read(limit + 1)
+    if len(encoded) > limit:
+        raise ValueError('Clipboard PNG is too large')
+    raw = base64.b64decode(encoded, validate=True)
+    if len(raw) > 8 * 1024 * 1024 or len(raw) < 45:
+        raise ValueError('Clipboard PNG is missing, invalid, or larger than 8 MB')
+    width, height = int.from_bytes(raw[16:20], 'big'), int.from_bytes(raw[20:24], 'big')
+    if not (0 < width <= 10000 and 0 < height <= 10000 and width * height <= 24000000):
+        raise ValueError('Clipboard image dimensions are too large')
+    sys.stdin = io.TextIOWrapper(io.BytesIO(raw))
+    from contextlib import redirect_stdout
+    output = io.StringIO()
+    with redirect_stdout(output):
+        exec(compile(UPLOAD, 'agentc2-image-upload.py', 'exec'), {})
+    print(json.dumps({'ok': True, 'result': json.loads(output.getvalue())}))
+except (ValueError, SystemExit):
+    print(json.dumps({'ok': False, 'error': 'Clipboard PNG was rejected; no path was pasted'}))
+"#;
+    format!(
+        "UPLOAD = {}\n{source}",
+        serde_json::to_string(include_str!("../../../electron/image-upload.py"))
+            .expect("serialize source")
+    )
 }
 
 /// The deployed inventory for one host: the remote `inventory` action with

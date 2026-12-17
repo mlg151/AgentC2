@@ -247,14 +247,14 @@ fn connection_key(route: &HostRoute) -> String {
     json!([route.target, route.port]).to_string()
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
 /// RFC 3339 UTC with milliseconds, the shape the deployed writers persist.
-fn iso_utc(millis: u64) -> String {
+pub(crate) fn iso_utc(millis: u64) -> String {
     let seconds = millis / 1000;
     let remainder = millis % 1000;
     let (days, second_of_day) = (

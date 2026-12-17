@@ -147,6 +147,44 @@ fn build(payload: &Value, helper: &str, ssh: Option<(&str, u16)>) -> io::Result<
     })
 }
 
+/// Run fixed helper code with private data exclusively on stdin.
+pub fn private_stdin_invocation(
+    ssh: Option<(&str, u16)>,
+    program: &str,
+    stdin: Vec<u8>,
+) -> io::Result<Invocation> {
+    let (binary, args) = match ssh {
+        Some((target, port)) => {
+            let mut args = ssh_args(target, port)?;
+            args.pop(); // Replace python3's source-on-stdin flag with a fixed program.
+            args.extend(["-c".to_owned(), agentc2_core::launch::shlex_join(program)]);
+            ("ssh".to_owned(), args)
+        }
+        None if cfg!(windows) => {
+            let system = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+            (
+                std::path::Path::new(&system)
+                    .join("System32")
+                    .join("wsl.exe")
+                    .to_string_lossy()
+                    .into_owned(),
+                vec![
+                    "--exec".into(),
+                    "python3".into(),
+                    "-c".into(),
+                    program.into(),
+                ],
+            )
+        }
+        None => ("python3".to_owned(), vec!["-c".into(), program.into()]),
+    };
+    Ok(Invocation {
+        binary,
+        args,
+        stdin,
+    })
+}
+
 pub(crate) fn ssh_args(target: &str, port: u16) -> io::Result<Vec<String>> {
     let target = target.trim();
     if target.is_empty() || target.starts_with('-') || port == 0 {

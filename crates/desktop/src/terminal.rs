@@ -22,6 +22,7 @@ pub(super) struct Preview {
     // Readers share; attach, detach, and reconnect take it exclusively so a
     // listing can never overlap a selection change.
     listing: tokio::sync::RwLock<()>,
+    pub(super) opening_forward: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -32,6 +33,7 @@ pub(super) struct Startup {
 
 struct Terminal {
     name: String,
+    attachment: Arc<()>,
     shared: Option<watch::Sender<TerminalObserver>>,
     input: Option<tokio::sync::mpsc::UnboundedSender<Input>>,
     history: Option<Arc<TerminalHistory>>,
@@ -39,6 +41,7 @@ struct Terminal {
     view: Option<Subscription>,
     /// True only for a session this preview created, which it may then stop.
     managed: bool,
+    forwards: Vec<crate::dev_tunnel::Forward>,
 }
 
 impl Preview {
@@ -48,6 +51,7 @@ impl Preview {
             ssh: startup.ssh,
             home,
             listing: tokio::sync::RwLock::new(()),
+            opening_forward: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -123,6 +127,90 @@ impl Preview {
                 target,
                 port: *port,
             })
+    }
+
+    /// Keep a selected tool action bound to the attached terminal while it runs.
+    pub(super) async fn tool_scope(
+        &self,
+        mutation: bool,
+    ) -> Result<(tokio::sync::RwLockReadGuard<'_, ()>, String), String> {
+        let selection = self.listing.read().await;
+        let state = self.lock()?;
+        let terminal = state
+            .as_ref()
+            .filter(|terminal| {
+                terminal.view.is_some()
+                    && terminal.stream.as_ref().is_some_and(TerminalStream::ready)
+            })
+            .ok_or("Connect to the target terminal first")?;
+        if mutation {
+            // Shared previews do not expose the phone controller's lease to
+            // the desktop tool. Fail closed rather than racing a phone take.
+            ensure_unshared(terminal.shared.is_some())?;
+        }
+        Ok((selection, terminal.name.clone()))
+    }
+
+    pub(super) fn tool_attachment(&self) -> Result<Arc<()>, String> {
+        self.lock()?
+            .as_ref()
+            .map(|terminal| Arc::clone(&terminal.attachment))
+            .ok_or_else(|| "Terminal is detached".into())
+    }
+
+    pub(super) fn paste_tool_path(
+        &self,
+        name: &str,
+        attachment: &Arc<()>,
+        path: &str,
+        bracketed: bool,
+    ) -> Result<(), String> {
+        let mut state = self.lock()?;
+        let terminal = state
+            .as_ref()
+            .filter(|terminal| {
+                terminal.name == name
+                    && Arc::ptr_eq(&terminal.attachment, attachment)
+                    && terminal.view.is_some()
+                    && terminal.stream.as_ref().is_some_and(TerminalStream::ready)
+            })
+            .ok_or("Terminal changed during image upload; no path was pasted")?;
+        ensure_unshared(terminal.shared.is_some())?;
+        let quoted = agentc2_core::launch::shlex_join_all(&[path.to_owned()]);
+        let paste = if bracketed {
+            format!("\u{1b}[200~{quoted}\u{1b}[201~")
+        } else {
+            quoted
+        };
+        send_input(&mut state, Input::Write(paste.into_bytes()))
+    }
+
+    pub(super) fn forward_port(&self, destination: (&str, u16)) -> Result<Option<u16>, String> {
+        let mut state = self.lock()?;
+        let terminal = state.as_mut().ok_or("No terminal session selected")?;
+        terminal
+            .forwards
+            .retain_mut(crate::dev_tunnel::Forward::alive);
+        if let Some(forward) = terminal
+            .forwards
+            .iter()
+            .find(|forward| forward.destination == destination)
+        {
+            return Ok(Some(forward.port));
+        }
+        if terminal.forwards.len() >= 8 {
+            return Err("Too many development forwards; detach to close them".into());
+        }
+        Ok(None)
+    }
+
+    pub(super) fn keep_forward(&self, forward: crate::dev_tunnel::Forward) -> Result<(), String> {
+        self.lock()?
+            .as_mut()
+            .ok_or("No terminal session selected")?
+            .forwards
+            .push(forward);
+        Ok(())
     }
 
     fn take_detachable(&self) -> Result<Option<Terminal>, String> {
@@ -202,6 +290,41 @@ fn workspace_preset_raw(
         .cloned()
 }
 
+/// Isolated tools use the local host service; do not borrow an SSH preset.
+pub(super) fn validate_local_preset(
+    workspace: &Option<crate::WorkspaceHandle>,
+    preset_id: Option<&str>,
+    provider: &str,
+) -> Result<(), String> {
+    if let Some(preset_id) = preset_id {
+        let preset = workspace_preset_raw(workspace, preset_id, provider)
+            .ok_or("Launch preset is unavailable")?;
+        if let Some(host_id) = preset["hostId"].as_str().filter(|id| !id.is_empty()) {
+            let settings = match workspace {
+                Some(crate::WorkspaceHandle::Snapshot(snapshot)) => snapshot.settings.clone(),
+                Some(crate::WorkspaceHandle::Store(store)) => {
+                    store
+                        .snapshot()
+                        .map_err(|error| error.to_string())?
+                        .settings
+                }
+                None => return Err("Launch preset is unavailable".into()),
+            };
+            if !settings["hosts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|host| {
+                    host["id"] == host_id && host["kind"] == "local" && host["enabled"] == true
+                })
+            {
+                return Err("Launch preset belongs to a different host".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Create and attach a managed session: the plain login shell by default, or
 /// a configured provider preset with the deployed launch rules (ROE profile,
 /// resume path, starting instructions). The preview names it and owns the
@@ -232,19 +355,22 @@ pub(super) async fn terminal_create(
     // The deployed createSession coordinates with history cleanup in both
     // directions: a launch cannot start while a cleanup batch is running,
     // and the guard releases on every exit path, including an early error.
-    let _launch_guard = match cleanup.inner() {
-        Some(service) => {
-            let host_id = match workspace.inner() {
-                Some(crate::WorkspaceHandle::Store(store)) => {
-                    crate::first_configured_host_id(Some(store))
-                }
-                _ => None,
-            }
-            .unwrap_or_else(|| "default".to_owned());
-            Some(service.begin_launch(&host_id)?)
+    let settings = match workspace.inner() {
+        Some(crate::WorkspaceHandle::Snapshot(snapshot)) => snapshot.settings.clone(),
+        Some(crate::WorkspaceHandle::Store(store)) => {
+            store
+                .snapshot()
+                .map_err(|error| error.to_string())?
+                .settings
         }
-        None => None,
+        None => serde_json::Value::Null,
     };
+    let (host_id, host_roe) = launch_host(&settings, preview.route())?;
+    let _launch_guard = cleanup
+        .inner()
+        .as_ref()
+        .map(|service| service.begin_launch(host_id.unwrap_or("default")))
+        .transpose()?;
     let shared = preview
         .lock()?
         .as_ref()
@@ -282,11 +408,14 @@ pub(super) async fn terminal_create(
     // A plain terminal launch runs the account's login shell, resolved on the
     // host; provider launches never need it.
     let shell = super::session_ops::login_shell(preview.route(), &preview.home).await;
-    let plan = super::session_ops::provider_plan(
+    let hook_path = (cfg!(target_os = "linux") && preview.selected_chat_host().is_none())
+        .then(|| super::loop_breaker::hook_path(&preview.home, &name));
+    let plan = super::session_ops::provider_plan_with_hook(
         &request,
         &workspace_presets(workspace.inner()),
         &shell,
-        workspace_roe_default(workspace.inner()).as_deref(),
+        host_roe,
+        hook_path.as_deref().and_then(std::path::Path::to_str),
     )?;
     // The deployed create resolves an empty working directory to the host's
     // home and refuses a directory that does not exist; never fall back to
@@ -431,6 +560,15 @@ pub(super) async fn terminal_create(
             error: None,
         });
     }
+    if plan.install_hook
+        && agentc2_core::terminal::session_presence(preview.route(), &preview.home, &name)
+            .await
+            .map_err(|error| error.to_string())?
+            .is_none()
+    {
+        super::loop_breaker::install_hook(&preview.home, &name)
+            .map_err(|error| format!("Could not install the Claude attention hook: {error}"))?;
+    }
     let launch = super::session_ops::ProviderLaunch {
         provider: &plan.provider,
         cwd: &plan.cwd,
@@ -473,22 +611,35 @@ pub struct CreateOutcome {
     pub error: Option<String>,
 }
 
-/// The host's saved ROE default for the preview's single host, exactly as the
-/// deployed `resolveRoeProfile` reads `settings.roe.hostDefaults[hostId]`.
-fn workspace_roe_default(workspace: &Option<crate::WorkspaceHandle>) -> Option<String> {
-    let settings = match workspace {
-        Some(crate::WorkspaceHandle::Snapshot(snapshot)) => Some(snapshot.settings.clone()),
-        Some(crate::WorkspaceHandle::Store(store)) => {
-            store.snapshot().map(|snapshot| snapshot.settings).ok()
-        }
-        None => None,
+/// Only the host matching the actual execution route supplies the launch default.
+pub(super) fn launch_host<'s>(
+    settings: &'s serde_json::Value,
+    route: Route<'_>,
+) -> Result<(Option<&'s str>, Option<&'s str>), String> {
+    let mut matches =
+        settings["hosts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|host| match route {
+                Route::Local => host["kind"] == "local",
+                Route::Ssh { target, port } => {
+                    host["kind"] != "local"
+                        && host["target"] == target
+                        && host["port"].as_u64().unwrap_or(22) == u64::from(port)
+                }
+            });
+    let Some(host) = matches.next() else {
+        return Ok((None, None));
     };
-    settings?
-        .get("roe")?
-        .get("hostDefaults")?
-        .get("default")?
+    if matches.next().is_some() || host["enabled"] != true {
+        return Err("Launch host is disabled or ambiguous".into());
+    }
+    let id = host["id"]
         .as_str()
-        .map(str::to_owned)
+        .filter(|id| !id.is_empty())
+        .ok_or("Invalid launch host")?;
+    Ok((Some(id), settings["roe"]["hostDefaults"][id].as_str()))
 }
 
 /// The deployed working-directory check: the directory must exist on the host
@@ -794,13 +945,23 @@ pub(super) async fn terminal_rename(
 #[tauri::command]
 pub(super) async fn terminal_inventory(
     preview: State<'_, Preview>,
+    workspace: State<'_, Option<crate::WorkspaceHandle>>,
+    oporders: State<'_, Arc<crate::oporders::OpOrders>>,
 ) -> Result<Vec<TmuxSession>, String> {
     let _listing = preview
         .listing
         .try_read()
         .map_err(|_| "Session refresh already running")?;
-    let sessions = preview.inventory().await?;
-    Ok(with_activity(&preview, sessions))
+    let sessions = preview.inventory().await;
+    if cfg!(target_os = "linux")
+        && matches!(preview.route(), Route::Local)
+        && let Some(crate::WorkspaceHandle::Store(store)) = workspace.inner()
+    {
+        oporders
+            .inner()
+            .observe_local(Arc::clone(store), sessions.is_ok());
+    }
+    Ok(with_activity(&preview, sessions?))
 }
 
 #[tauri::command]
@@ -990,6 +1151,7 @@ async fn reset_attachment(preview: &Preview, reconnect: bool) -> Result<(), Stri
         terminal.filter(|_| reconnect).map(|mut terminal| {
             terminal.view = None;
             terminal.stream = None;
+            terminal.attachment = Arc::new(());
             terminal
         })
     })
@@ -1089,12 +1251,14 @@ impl Terminal {
     fn new(name: String) -> Self {
         Self {
             name,
+            attachment: Arc::new(()),
             shared: None,
             input: None,
             history: None,
             stream: None,
             view: None,
             managed: false,
+            forwards: Vec::new(),
         }
     }
 
@@ -1290,6 +1454,37 @@ fn send_input(state: &mut Option<Terminal>, command: Input) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sitrep_and_exercise_use_the_verified_local_host_default() {
+        use serde_json::json;
+        let settings = json!({"hosts":[{"id":"default","kind":"ssh","target":"remote.test","port":22,"enabled":true}, {"id":"local-practice","kind":"local","enabled":true}], "roe":{"hostDefaults":{"default":"full","local-practice":"gated"}}});
+        let (host, profile) = launch_host(&settings, Route::Local).unwrap();
+        assert_eq!(host, Some("local-practice"));
+        for (slug, provider) in [("sitrep-fixture", "claude"), ("exercise-1", "codex")] {
+            let id = "9".repeat(32);
+            let mut worktree = json!({"operationId":id,"repository":"/fixture","baseRef":"HEAD","slug":slug,"expectedWorktreeRevision":"absent"});
+            if slug == "sitrep-fixture" {
+                worktree["sitrep"] = json!({"source":{"name":"hq-123456789abc"}});
+            }
+            let request = super::super::session_ops::CreateRequest {
+                provider: Some(provider.into()),
+                worktree: Some(worktree),
+                launch_id: Some(id),
+                ..Default::default()
+            };
+            let plan = super::super::session_ops::provider_plan_with_hook(
+                &request,
+                &[],
+                "/bin/sh",
+                profile,
+                None,
+            )
+            .unwrap();
+            assert_eq!(plan.roe_profile, "gated", "{slug}");
+            assert!(!plan.launch.contains("--dangerously"), "{slug}");
+        }
+    }
 
     #[test]
     fn shared_terminal_cannot_be_detached() {
