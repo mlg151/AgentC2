@@ -6,7 +6,7 @@ const { check } = require('../scripts/quality-gate.cjs');
 const { validate } = require('../scripts/run-tests.cjs');
 // `rust-platforms` was added to the gate: it type-checks the shared crates and
 // runs the platform-independent Rust suites on real Windows and macOS runners.
-const success = Object.fromEntries(['desktop', 'linux-ssh', 'linux-cleanup', 'coverage', 'rust-platforms', 'android', 'companion-coverage'].map((name) => [name, { result: 'success' }]));
+const success = Object.fromEntries(['desktop', 'linux-ssh', 'linux-cleanup', 'coverage', 'rust-platforms', 'rust-packaged-native', 'android', 'companion-coverage'].map((name) => [name, { result: 'success' }]));
 assert.doesNotThrow(() => check(success));
 for (const name of Object.keys(success)) {
   for (const result of ['failure', 'cancelled', 'skipped', 'pending', undefined]) assert.throws(() => check({ ...success, [name]: { result } }));
@@ -42,7 +42,9 @@ console.log('PASS unavailable WSL prerequisites fail even with CI=true');
 if (process.platform === 'linux') {
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-packaged-gate-'));
   try {
-    const env = { ...process.env, PATH: `${fixture}:${process.env.PATH}`, AGENTC2_PREVIEW_BUNDLE_DIR: fixture, AGENTC2_PREVIEW_EVIDENCE_DIR: fixture };
+    const env = { ...process.env, PATH: `${fixture}:${process.env.PATH}`, AGENTC2_PREVIEW_BUNDLE_DIR: fixture, AGENTC2_PREVIEW_EVIDENCE_DIR: fixture, AGENTC2_PREVIEW_MATRIX_RUNS: '1' };
+    delete env.AGENTC2_COMPANION_BUILD;
+    delete env.AGENTC2_PREVIEW_CHROMIUM;
     const gate = (...args) => spawnSync('bash', ['scripts/check-rust-packaged.sh', ...args], { cwd: path.resolve(__dirname, '..'), env, encoding: 'utf8', timeout: 10000 });
     const missingDeb = gate('--ci');
     assert.equal(missingDeb.status, 1, missingDeb.stderr);
@@ -52,14 +54,25 @@ if (process.platform === 'linux') {
     const missingAppImage = gate('--ci');
     assert.equal(missingAppImage.status, 1, missingAppImage.stderr);
     assert.match(missingAppImage.stderr, /exactly one executable amd64 AppImage/);
-    // Inject the old unmapped-window diagnostic; this is a gate fixture, not a runtime test.
-    fs.writeFileSync(path.join(fixture, 'npm'), '#!/bin/sh\necho "Preview window did not map" >&2\nexit 1\n', { mode: 0o700 });
+    fs.mkdirSync(path.join(fixture, 'appimage'));
+    fs.writeFileSync(path.join(fixture, 'appimage', 'fixture_amd64.AppImage'), 'not a package', { mode: 0o700 });
+    const missingPhone = gate('--ci');
+    assert.equal(missingPhone.status, 1, missingPhone.stderr);
+    assert.match(missingPhone.stderr, /Required phone probe needs/);
+    // Exercise the real env arguments, then inject the old window error without a display.
+    fs.writeFileSync(path.join(fixture, 'npm'), `#!/bin/bash
+while [[ $# -gt 0 && $1 != env ]]; do shift; done
+shift
+options=()
+while [[ $# -gt 0 && $1 != bash ]]; do options+=("$1"); shift; done
+exec env "\${options[@]}" bash -c 'echo "Preview window did not map" >&2; exit 1'
+`, { mode: 0o700 });
     const unmapped = gate();
     assert.equal(unmapped.status, 1, unmapped.stderr);
     assert.match(unmapped.stderr, /FAIL packaged preview: preflight/);
     assert.match(unmapped.stderr, /Preview window did not map/);
   } finally { fs.rmSync(fixture, { recursive: true, force: true }); }
-  console.log('PASS Linux packaged gate fixtures reject a missing DEB, missing AppImage, and unmapped window');
+  console.log('PASS Linux packaged gate fixtures reject missing DEB/AppImage/phone inputs and an unmapped window');
 }
 const workflow = require('js-yaml').load(fs.readFileSync(path.join(__dirname, '../.github/workflows/desktop.yml'), 'utf8'));
 assert.equal(workflow.jobs['quality-gate'].if, 'always()');
@@ -67,6 +80,21 @@ assert.deepEqual([...workflow.jobs['quality-gate'].needs].sort(), Object.keys(su
 assert.deepEqual(workflow.jobs.release.needs, ['quality-gate']);
 assert.equal(workflow.jobs.desktop.strategy['fail-fast'], false);
 assert.equal(workflow.jobs.desktop.strategy.matrix.include.length, 4);
+const packaged = workflow.jobs['rust-packaged-native'];
+assert.equal(packaged.strategy['fail-fast'], false);
+assert.equal(packaged.if, undefined, 'Native runtime evidence must not be conditional on the event');
+assert.equal(packaged['continue-on-error'], undefined);
+assert.deepEqual(packaged.strategy.matrix.include.map(({ runner, arch, bundles }) => [runner, arch, bundles]), [
+  ['windows-2022', 'x64', 'nsis'], ['macos-15-intel', 'x64', 'app,dmg'], ['macos-15', 'arm64', 'app,dmg'],
+]);
+for (const [os, script] of [['Windows', 'test-rust-nsis.ps1'], ['macOS', 'test-rust-macos.sh']]) {
+  const step = packaged.steps.find((step) => step.run?.includes(script));
+  assert.equal(step?.if, `runner.os == '${os}'`);
+  assert.equal(step['continue-on-error'], undefined);
+}
+const linuxPackaged = workflow.jobs['linux-ssh'].steps.find((step) => step.run?.includes('./scripts/check-rust-packaged.sh --ci'));
+assert.ok(linuxPackaged && !linuxPackaged.if && !linuxPackaged['continue-on-error']);
+assert.equal(linuxPackaged.env.AGENTC2_PREVIEW_SSH_PORT, '22');
 const inventory = require('./suites.json');
 assert.ok(inventory.suites.some((suite) => suite.id === 'chat-upgrade-python' && suite.file === 'tests/chat-upgrade.py' && suite.group === 'linux-python'), 'Seamless worker upgrades must remain a required suite');
 // The step precedes the command with a PATH export, so match the command itself

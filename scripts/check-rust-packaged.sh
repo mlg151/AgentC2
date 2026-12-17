@@ -55,8 +55,8 @@ probe() {
   local label=$1 seconds=$2 package=$3; shift 3
   local log="$evidence/$label.log" status
   printf 'Packaged preview: %s (%s)\n' "$label" "$package"
-  timeout "$seconds" npm exec --yes --package=node@22 -- xvfb-run -a dbus-run-session \
-    -- env AGENTC2_PREVIEW_EVIDENCE_DIR="$evidence/$label" "$@" bash tests/rust-preview-smoke.sh "$package" >"$log" 2>&1
+  AGENTC2_PREVIEW_EVIDENCE_DIR="$evidence/$label" timeout "$seconds" npm exec --yes --package=node@22 \
+    -- xvfb-run -a dbus-run-session -- env "$@" bash tests/rust-preview-smoke.sh "$package" >"$log" 2>&1
   status=$?
   if ((status != 0)); then
     printf 'FAIL packaged preview: %s (exit %s; %s)\n' "$label" "$status" "$log" >&2
