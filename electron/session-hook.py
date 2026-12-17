@@ -13,6 +13,25 @@ import uuid
 FLASH_TTL = 300
 
 
+def pane_process(pane):
+    """A Linux process lifetime, only if this hook descends from the pane leader."""
+    if not os.environ.get("TMUX"):
+        return None
+    try:
+        leader = int(subprocess.check_output(["tmux", "display-message", "-p", "-t", pane, "#{pane_pid}"], text=True, timeout=1).strip())
+        ancestor = os.getppid()
+        for _ in range(64):
+            if ancestor <= 1:
+                return None
+            stat = Path(f"/proc/{ancestor}/stat").read_text().rsplit(")", 1)[1].split()
+            if ancestor == leader:
+                return f"{leader}/{stat[19]}"
+            ancestor = int(stat[1])
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+    return None
+
+
 def flash_request(payload):
     if payload.get("hook_event_name") != "PermissionRequest":
         return None
@@ -130,6 +149,7 @@ def main():
         pane = os.environ.get("TMUX_PANE", "")
         if provider == "claude" and re.fullmatch(r"%[0-9]{1,12}", pane):
             event["pane"] = pane
+            event["paneProcess"] = pane_process(pane)
         if request_id:
             event["requestId"] = request_id
             event["tool"] = payload.get("tool_name")

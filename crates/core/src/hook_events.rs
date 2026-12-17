@@ -25,6 +25,8 @@ pub struct HookEvent {
     pub source: Option<String>,
     #[serde(default)]
     pub pane: Option<String>,
+    #[serde(rename = "paneProcess", default)]
+    pub pane_process: Option<String>,
     #[serde(default)]
     pub session: Option<String>,
     #[serde(default)]
@@ -159,6 +161,7 @@ mod tests {
             at: "2026-01-01T00:00:00Z".into(),
             source: Some("claude".into()),
             pane: None,
+            pane_process: None,
             session: Some("s".into()),
             turn: Some("t".into()),
             request_id: None,

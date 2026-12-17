@@ -79,6 +79,7 @@ pub(super) fn install_hook(home: &std::path::Path, name: &str) -> std::io::Resul
 fn clear_streak(state: &mut Value) {
     state["signature"] = json!("");
     state["failurePane"] = Value::Null;
+    state["failureProcess"] = Value::Null;
     state["count"] = json!(0);
     state["firstAt"] = json!(0);
 }
@@ -157,6 +158,7 @@ fn observe(state: &mut Value, events: &[HookEvent], head: Option<&str>, policy: 
                 let first = state["firstAt"].as_i64().unwrap_or_default();
                 let same = state["signature"].as_str() == Some(signature)
                     && state["failurePane"].as_str() == event.pane.as_deref()
+                    && state["failureProcess"].as_str() == event.pane_process.as_deref()
                     && at >= first
                     && at - first <= window;
                 let count = if same {
@@ -167,6 +169,7 @@ fn observe(state: &mut Value, events: &[HookEvent], head: Option<&str>, policy: 
                 state["count"] = json!(count);
                 state["signature"] = json!(signature);
                 state["failurePane"] = json!(event.pane);
+                state["failureProcess"] = json!(event.pane_process);
                 state["firstAt"] = json!(if same { first } else { at });
                 if state["fault"].is_null()
                     && count >= threshold
@@ -199,6 +202,7 @@ struct InterruptTarget {
     generation: String,
     pane: String,
     pane_pid: String,
+    process: String,
     started: i64,
 }
 
@@ -206,8 +210,24 @@ impl InterruptTarget {
     fn matches_fault(&self, fault: &Value) -> bool {
         fault["generation"] == self.generation
             && fault["pane"] == self.pane
-            && fault["panePid"] == self.pane_pid
+            && fault["paneProcess"] == self.process
     }
+
+    fn matches_event(&self, event: &HookEvent) -> bool {
+        event.pane.as_deref() == Some(&self.pane)
+            && event.pane_process.as_deref() == Some(&self.process)
+            && parse_time_ms(&event.at).is_some_and(|at| at >= self.started)
+    }
+}
+
+fn pane_process(pid: &str) -> Option<String> {
+    if pid.is_empty() || !pid.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, fields) = stat.rsplit_once(')')?;
+    let start = fields.split_ascii_whitespace().nth(19)?;
+    Some(format!("{pid}/{start}"))
 }
 
 async fn interrupt_target(
@@ -250,6 +270,8 @@ async fn interrupt_target(
         generation: format!("{server}/{session_id}/{created}"),
         pane: (*pane).to_owned(),
         pane_pid: (*pane_pid).to_owned(),
+        process: pane_process(pane_pid)
+            .ok_or("Claude pane process generation cannot be verified")?,
         started,
     })
 }
@@ -355,7 +377,7 @@ pub async fn loop_tool(
             if !state["fault"].is_null()
                 && state["fault"]["status"] == "review"
                 && (state["fault"]["generation"] != target.generation
-                    || !state["fault"]["pane"].is_string())
+                    || !state["fault"]["paneProcess"].is_string())
             {
                 state["fault"]["status"] = json!("unknown");
                 state["fault"]["result"] = json!(
@@ -376,7 +398,7 @@ pub async fn loop_tool(
             if unit.worktree_operation.is_empty() || head.is_some() {
                 let events: Vec<_> = read_events(home, &name)
                     .into_iter()
-                    .filter(|event| parse_time_ms(&event.at).is_some_and(|at| at >= target.started))
+                    .filter(|event| target.matches_event(event))
                     .collect();
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -386,16 +408,9 @@ pub async fn loop_tool(
                 observe(&mut state, &events, head.as_deref(), policy, now);
                 if new_fault && !state["fault"].is_null() {
                     state["fault"]["generation"] = json!(target.generation);
-                    if state["failurePane"] == target.pane {
-                        state["fault"]["pane"] = json!(target.pane);
-                        state["fault"]["panePid"] = json!(target.pane_pid);
-                        interrupt = action == "poll" && policy["autoInterrupt"] == true;
-                    } else {
-                        state["fault"]["status"] = json!("unknown");
-                        state["fault"]["result"] = json!(
-                            "Hook evidence did not identify the active Claude pane. No interrupt was sent."
-                        );
-                    }
+                    state["fault"]["pane"] = json!(target.pane);
+                    state["fault"]["paneProcess"] = json!(target.process);
+                    interrupt = action == "poll" && policy["autoInterrupt"] == true;
                 }
             }
         }
@@ -522,13 +537,120 @@ mod tests {
         assert!(!log.contains("private-input") && !log.contains("private-output"));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tmux_respawn_before_first_poll_drops_prior_hook_evidence() {
+        use std::process::Command;
+        struct Socket(std::path::PathBuf);
+        impl Socket {
+            fn tmux(&self, args: &[&str]) -> String {
+                let out = Command::new("tmux")
+                    .arg("-S")
+                    .arg(&self.0)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8(out.stdout).unwrap().trim().to_owned()
+            }
+        }
+        impl Drop for Socket {
+            fn drop(&mut self) {
+                let _ = Command::new("tmux")
+                    .arg("-S")
+                    .arg(&self.0)
+                    .arg("kill-server")
+                    .output();
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let socket = Socket(home.path().join("socket"));
+        let name = "hq-012345abcdef";
+        install_hook(home.path(), name).unwrap();
+        let script = home.path().join("emit.sh");
+        std::fs::write(&script, format!(r#"for i in 1 2; do
+python3 '{}' claude hook <<'JSON'
+{{"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_input":{{"command":"printf fixture"}},"error":"Exit code 1"}}
+JSON
+done
+exec sleep 30
+"#, hook_path(home.path(), name).display())).unwrap();
+        let pane = socket.tmux(&[
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-dP",
+            "-F",
+            "#{pane_id}",
+            "-s",
+            name,
+            "/bin/sh",
+            script.to_str().unwrap(),
+        ]);
+        let target = || {
+            let pane_pid = socket.tmux(&["display-message", "-p", "-t", &pane, "#{pane_pid}"]);
+            InterruptTarget {
+                process: pane_process(&pane_pid).unwrap(),
+                pane: pane.clone(),
+                pane_pid,
+                started: 0,
+                generation: "fixture".into(),
+            }
+        };
+        let original = target();
+        let events = (0..100)
+            .find_map(|_| {
+                let events = read_events(home.path(), name);
+                if events.len() == 2 {
+                    return Some(events);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                None
+            })
+            .expect("hook should emit two failures from inside tmux");
+        assert!(events.iter().all(|event| original.matches_event(event)));
+        let mut legacy = events[0].clone();
+        legacy.pane_process = None;
+        assert!(
+            !original.matches_event(&legacy),
+            "legacy evidence is not interruptible"
+        );
+        socket.tmux(&["respawn-pane", "-k", "-t", &pane, "/bin/sleep", "30"]);
+        let replacement = target();
+        assert_ne!(replacement.process, original.process);
+        let scoped: Vec<_> = events
+            .into_iter()
+            .filter(|event| replacement.matches_event(event))
+            .collect();
+        let mut state = json!({"fault":null});
+        observe(
+            &mut state,
+            &scoped,
+            None,
+            &json!({"threshold":2,"autoInterrupt":true}),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64,
+        );
+        assert!(
+            state["fault"].is_null(),
+            "the old streak cannot create a review or auto-interrupt"
+        );
+    }
+
     #[test]
     fn split_pane_and_respawn_cannot_inherit_claude_approval() {
-        let fault = json!({"generation":"100/$0/123", "pane":"%0", "panePid":"1000"});
+        let fault = json!({"generation":"100/$0/123", "pane":"%0", "paneProcess":"1000/12"});
         let mut target = InterruptTarget {
             generation: "100/$0/123".into(),
             pane: "%0".into(),
             pane_pid: "1000".into(),
+            process: "1000/12".into(),
             started: 123,
         };
         assert!(target.matches_fault(&fault));
@@ -538,7 +660,7 @@ mod tests {
             "same session, shell in another pane"
         );
         target.pane = "%0".into();
-        target.pane_pid = "1001".into();
+        target.process = "1000/13".into(); // Same PID can be recycled.
         assert!(!target.matches_fault(&fault), "same pane, new process");
     }
 

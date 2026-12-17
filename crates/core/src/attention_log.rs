@@ -829,6 +829,7 @@ mod tests {
             at: at.into(),
             source: None,
             pane: None,
+            pane_process: None,
             session: None,
             turn: None,
             request_id: None,
