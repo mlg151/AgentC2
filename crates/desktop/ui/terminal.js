@@ -9,10 +9,23 @@ const encoder = new TextEncoder();
 const INPUT_CHUNK = 16 * 1024;
 const INPUT_LIMIT = 4 * INPUT_CHUNK;
 
+// A stalled IPC promise or xterm parser callback must not leave the view in
+// Waiting forever. Do not proceed to input or resize when a startup stage fails.
+async function awaitTerminalStartup(promise, deadline, stage) {
+  let timer;
+  try {
+    return await Promise.race([promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Timed out waiting for tmux (${stage})`)), Math.max(0, deadline - performance.now()));
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function snapshot(signal, setCanDetach) {
   const deadline = performance.now() + 10_000;
   do {
-    const frame = await invoke('terminal_snapshot');
+    const frame = await awaitTerminalStartup(invoke('terminal_snapshot'), deadline, 'snapshot response');
     if (signal.aborted) return;
     setCanDetach(frame.detachable === true, frame.detachable === true || frame.status === 'closed');
     if (frame.status === 'closed') throw new Error(`tmux connection closed (client exit ${frame.code})`);
@@ -177,23 +190,39 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   try {
     while (!signal.aborted) {
       setStatus('Waiting for tmux…');
+      const deadline = performance.now() + 20_000;
+      const startup = (promise, stage) => {
+        if (acceptingInput) return promise;
+        if (frame.diagnostics) setStatus(`Waiting for tmux… ${stage}`);
+        return awaitTerminalStartup(promise, deadline, stage);
+      };
       term.reset();
       term.resize(frame.cols, frame.rows);
-      await write(frame.text);
+      await startup(write(frame.text), 'snapshot write');
       let sequence = frame.sequence;
-      const deadline = performance.now() + 20_000;
       while (!signal.aborted) {
-        const batch = await invoke('terminal_poll');
+        const batch = await startup(invoke('terminal_poll'), 'poll response');
+        if (frame.diagnostics && !acceptingInput) {
+          setStatus(`Waiting for tmux… poll resolved: ${batch.events.length} events, ready=${batch.ready}`);
+        }
         let gap = false;
         for (const event of batch.events) {
           if (signal.aborted) break;
           if (event.type === 'resize') {
+            if (frame.diagnostics && !acceptingInput) {
+              setStatus(`Waiting for tmux… resize event: ${event.cols}×${event.rows}`);
+            }
             term.resize(event.cols, event.rows);
             void resize();
           } else {
             if (event.sequence !== sequence + 1) { gap = true; break; }
             sequence = event.sequence;
-            await write(Uint8Array.from(event.bytes));
+            const bytes = Uint8Array.from(event.bytes);
+            const stage = `output write #${sequence}, ${bytes.length} bytes`;
+            await startup(write(bytes), stage);
+            if (frame.diagnostics && !acceptingInput) {
+              setStatus(`Waiting for tmux… xterm callback #${sequence}`);
+            }
           }
         }
         if (signal.aborted || gap) break;

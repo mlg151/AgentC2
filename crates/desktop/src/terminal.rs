@@ -1314,6 +1314,7 @@ pub(super) enum Snapshot {
         sequence: u64,
         cols: u16,
         rows: u16,
+        diagnostics: bool,
     },
 }
 
@@ -1352,6 +1353,7 @@ pub(super) async fn terminal_snapshot(preview: State<'_, Preview>) -> Result<Sna
                 sequence: frame.sequence,
                 cols: frame.cols,
                 rows: frame.rows,
+                diagnostics: trace_pty_enabled(),
             };
             terminal.view = Some(view);
             Ok(snapshot)
