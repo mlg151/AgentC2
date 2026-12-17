@@ -384,6 +384,7 @@ function mountOpOrders(workspace) {
     <button type="button" data-action="apply" disabled>Apply reviewed OpOrder</button>
     <button type="button" data-action="cancel">Cancel review</button>
     <button type="button" data-action="pause" disabled>Pause sync</button>
+    <p role="status" data-conflict></p>
     <pre role="status" style="white-space:pre-wrap"></pre>`;
   const select = panel.querySelector('select');
   const editor = panel.querySelector('textarea');
@@ -408,9 +409,20 @@ function mountOpOrders(workspace) {
     status.textContent = '';
     syncButtons();
   };
+  const conflict = panel.querySelector('[data-conflict]');
+  const refreshConflict = async () => {
+    const id = select.value;
+    try {
+      const conflicts = await invoke('oporder_tool', { action: 'conflicts', input: null });
+      if (id === select.value) conflict.textContent = conflicts?.[id] ? `Sync needs review: ${conflicts[id].detail}` : '';
+    } catch (error) {
+      if (id === select.value) conflict.textContent = String(error);
+    }
+  };
   options('');
   selectOrder();
-  select.addEventListener('change', selectOrder);
+  select.addEventListener('change', () => { selectOrder(); void refreshConflict(); });
+  panel.addEventListener('toggle', () => { if (panel.open) void refreshConflict(); });
   editor.addEventListener('input', () => { revision = undefined; status.textContent = 'Order edited; preview again.'; syncButtons(); });
   buttons.forEach(button => button.addEventListener('click', async () => {
     const action = button.dataset.action;
@@ -430,13 +442,14 @@ function mountOpOrders(workspace) {
         orders = saved.settings.opOrders || [];
         options(action === 'pause' ? input : JSON.parse(editor.value).id);
         selectOrder();
-        status.textContent = action === 'apply' ? 'Reviewed OpOrder applied.' : 'Sync paused; remote files were not changed.';
+        status.textContent = action === 'apply' ? 'Reviewed OpOrder applied.' : 'Paused; this order will no longer be checked on connect.';
       }
     } catch (error) {
       status.textContent = String(error);
     } finally {
       busy = false;
       syncButtons();
+      void refreshConflict();
     }
   }));
   appendSessionTool(panel);

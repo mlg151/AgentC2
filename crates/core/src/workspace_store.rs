@@ -660,6 +660,40 @@ impl WorkspaceStore {
         })
     }
 
+    /// Atomically update an OpOrder's conflict and optionally its enrollment.
+    pub fn save_oporder_state(
+        &self,
+        previous: &Value,
+        settings: Option<&Value>,
+        order: &Value,
+        conflict: Option<&str>,
+    ) -> io::Result<()> {
+        if let Some(settings) = settings {
+            validate_settings(settings)?;
+        }
+        let id = order["id"]
+            .as_str()
+            .filter(|id| valid_id(id, 80))
+            .ok_or_else(|| invalid_input("Invalid OpOrder ID"))?;
+        let host = order["hostId"]
+            .as_str()
+            .filter(|id| valid_id(id, 80))
+            .ok_or_else(|| invalid_input("Invalid OpOrder host"))?;
+        self.commit(|document| {
+            if &document["settings"] != previous {
+                return Err(invalid_input("Workspace settings changed; preview again"));
+            }
+            if let Some(settings) = settings { document["settings"] = settings.clone(); }
+            let conflicts = document.as_object_mut().unwrap().entry("opOrderConflicts").or_insert_with(|| json!({})).as_object_mut().ok_or_else(|| invalid_data("Invalid OpOrder conflicts"))?;
+            if let Some(detail) = conflict {
+                conflicts.insert(id.to_owned(), json!({"id":id,"hostId":host,"detail":detail.chars().take(300).collect::<String>(),"at":crate::cleanup::iso_utc(crate::cleanup::now_ms())}));
+            } else {
+                conflicts.remove(id);
+            }
+            Ok(())
+        })
+    }
+
     /// Build the candidate before contacting the host. Enrollment itself is
     /// committed separately, after the host observes every reviewed section.
     pub fn settings_with_oporder(settings: &Value, order: Value) -> io::Result<Value> {

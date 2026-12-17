@@ -945,13 +945,23 @@ pub(super) async fn terminal_rename(
 #[tauri::command]
 pub(super) async fn terminal_inventory(
     preview: State<'_, Preview>,
+    workspace: State<'_, Option<crate::WorkspaceHandle>>,
+    oporders: State<'_, Arc<crate::oporders::OpOrders>>,
 ) -> Result<Vec<TmuxSession>, String> {
     let _listing = preview
         .listing
         .try_read()
         .map_err(|_| "Session refresh already running")?;
-    let sessions = preview.inventory().await?;
-    Ok(with_activity(&preview, sessions))
+    let sessions = preview.inventory().await;
+    if cfg!(target_os = "linux")
+        && matches!(preview.route(), Route::Local)
+        && let Some(crate::WorkspaceHandle::Store(store)) = workspace.inner()
+    {
+        oporders
+            .inner()
+            .observe_local(Arc::clone(store), sessions.is_ok());
+    }
+    Ok(with_activity(&preview, sessions?))
 }
 
 #[tauri::command]
