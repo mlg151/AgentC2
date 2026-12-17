@@ -303,6 +303,137 @@ async fn restart_reconciles_without_losing_peers_or_data() {
     reopened.close();
 }
 
+/// F2 regression: an already-applied remote value must keep the peer's
+/// revision across a restart. The old code updated only the in-memory
+/// `previous` after an apply, so on restart the applied remote value was
+/// re-captured as a newer *local* revision and could beat a legitimate offline
+/// edit. The applied baseline is now recoverable from `peer-sync.json`, so the
+/// restart re-records nothing and the record keeps the original peer.
+#[tokio::test]
+async fn applied_remote_value_survives_restart_as_the_peers_revision() {
+    let dir_a = tempfile::tempdir().expect("a dir");
+    let dir_b = tempfile::tempdir().expect("b dir");
+    let a_store = Arc::new(
+        WorkspaceStore::open(&dir_a.path().join("workspace.json")).expect("a store"),
+    );
+    let a = PeerSync::open(dir_a.path(), Arc::clone(&a_store)).expect("a sync");
+    a.configure(&json!({
+        "enabled": true, "bindAddress": "127.0.0.1", "port": 0, "deviceName": "alpha",
+    }))
+    .await
+    .expect("configure a");
+    let a_id = a.status()["id"].as_str().expect("a id").to_owned();
+
+    let b_store = Arc::new(
+        WorkspaceStore::open(&dir_b.path().join("workspace.json")).expect("b store"),
+    );
+    let b = PeerSync::open(dir_b.path(), Arc::clone(&b_store)).expect("b sync");
+    b.configure(&json!({
+        "enabled": true, "bindAddress": "127.0.0.1", "port": 0, "deviceName": "beta",
+    }))
+    .await
+    .expect("configure b");
+
+    // Pair B with A and wait for the connection.
+    let pairing = a.pair().expect("pair");
+    b.connect(
+        pairing["url"].as_str().expect("url"),
+        pairing["code"].as_str().expect("code"),
+    )
+    .await
+    .expect("connect");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !b
+        .status()["peers"]
+        .as_array()
+        .map(|peers| {
+            peers
+                .iter()
+                .any(|peer| peer["id"] == a_id.as_str() && peer["connected"] == true)
+        })
+        .unwrap_or(false)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the paired peer never connected"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // A adds a shared host; B applies it over the wire.
+    let mut settings = a_store
+        .document()
+        .expect("a document")
+        .get("settings")
+        .cloned()
+        .expect("a settings");
+    settings["hosts"]
+        .as_array_mut()
+        .expect("a hosts")
+        .push(json!({
+            "id": "f2-host", "name": "F2 host", "target": "f2-host.invalid",
+            "port": 22, "enabled": true,
+        }));
+    a_store.save_settings(&settings).expect("save a settings");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while !b_store
+        .document()
+        .expect("b document")
+        .get("settings")
+        .and_then(|settings| settings.get("hosts"))
+        .and_then(Value::as_array)
+        .map(|hosts| {
+            hosts
+                .iter()
+                .any(|host| host.get("id").and_then(Value::as_str) == Some("f2-host"))
+        })
+        .unwrap_or(false)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the remote host never reached B"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // A normal application restart: reopen the same workspace and peer-sync
+    // directories. The reconciler window below is exactly where the old code
+    // re-recorded the applied remote value as a newer local revision. The first
+    // store and service are dropped first so the workspace lock is released.
+    b.close();
+    drop(b);
+    drop(b_store);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let b_store_2 = Arc::new(
+        WorkspaceStore::open(&dir_b.path().join("workspace.json")).expect("b store 2"),
+    );
+    let b_2 = PeerSync::open(dir_b.path(), Arc::clone(&b_store_2)).expect("b sync 2");
+    b_2.configure(&json!({
+        "enabled": true, "bindAddress": "127.0.0.1", "port": 0, "deviceName": "beta",
+    }))
+    .await
+    .expect("configure b 2");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let saved: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir_b.path().join("peer-sync.json")).expect("read peer-sync"),
+    )
+    .expect("parse peer-sync");
+    let key = serde_json::to_string(&["host", "f2-host"]).expect("record key");
+    let record = saved["records"]
+        .get(&key)
+        .unwrap_or_else(|| panic!("the f2-host record vanished: {saved}"));
+    assert_eq!(
+        record["peer"].as_str(),
+        Some(a_id.as_str()),
+        "an already-applied remote value was re-recorded as a newer local revision after restart"
+    );
+
+    a.close();
+    b_2.close();
+}
+
 #[tokio::test]
 async fn loads_an_upgraded_deployed_installation() {
     // A peer-sync.json written by the deployed Electron build carries the same

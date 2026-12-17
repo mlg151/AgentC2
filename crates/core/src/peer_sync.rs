@@ -79,6 +79,15 @@ const MAX_TABS_PER_FRAME: usize = 100;
 /// authentication problem, however it happened.
 const DIAL_FAILED: &str = "Desktop pairing or authentication failed. Check the address and code.";
 
+/// A guard the desktop installs before reconciliation commits a projection.
+/// It receives the current settings and the projected settings and returns
+/// `Err(reason)` to **defer** the write while a guard condition holds (for
+/// example a host with an open terminal or chat would be removed, disabled, or
+/// retargeted). The reconciler retries on a later tick once the condition
+/// clears, and the reason is surfaced in [`PeerSync::status`]. This mirrors the
+/// deployed `saveSettings` active-session guards.
+pub type PeerApplyGuard = dyn Fn(&Value, &Value) -> Result<(), String> + Send + Sync;
+
 // ---------------------------------------------------------------------------
 // Configuration and endpoint validation (mirrors peer-sync.cjs config/endpoint)
 // ---------------------------------------------------------------------------
@@ -555,6 +564,14 @@ struct Inner {
     outbound: Mutex<HashMap<String, ConnectionHandle>>,
     views: Mutex<HashMap<String, PeerView>>,
     failures: Mutex<HashMap<String, Failure>>,
+    /// The desktop's active-session guard, consulted before a projection is
+    /// committed. `None` means no guard is installed (the core tests and a
+    /// headless service); the desktop installs one so a remote update cannot
+    /// remove, disable, or retarget a host with an open terminal or chat.
+    apply_guard: Mutex<Option<Arc<PeerApplyGuard>>>,
+    /// The reason the most recent projection was deferred by the guard, surfaced
+    /// in `status` until the apply succeeds again.
+    deferred: Mutex<Option<String>>,
     connections: Arc<Semaphore>,
     applying: AtomicBool,
     closed: AtomicBool,
@@ -590,6 +607,8 @@ impl PeerSync {
                 outbound: Mutex::new(HashMap::new()),
                 views: Mutex::new(HashMap::new()),
                 failures: Mutex::new(HashMap::new()),
+                apply_guard: Mutex::new(None),
+                deferred: Mutex::new(None),
                 connections: Arc::new(Semaphore::new(MAX_SLOTS)),
                 applying: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
@@ -598,6 +617,17 @@ impl PeerSync {
                 stopped,
             }),
         })
+    }
+
+    /// Install (or clear) the desktop's active-session guard. The guard is
+    /// consulted before every projection is committed; returning `Err(reason)`
+    /// defers the write and the reason appears in `status` until the apply
+    /// succeeds. The desktop installs this so a remote update cannot remove,
+    /// disable, or retarget a host with an open terminal or chat.
+    pub fn set_apply_guard(&self, guard: Option<Arc<PeerApplyGuard>>) {
+        if let Ok(mut slot) = self.inner.apply_guard.lock() {
+            *slot = guard;
+        }
     }
 
     /// The current identity, config, and per-peer connection summary.
@@ -628,6 +658,7 @@ impl PeerSync {
         // calling address() would re-lock state and deadlock this mutex.
         let bound_port = *inner.bound_port.lock().expect("Bound port lock");
         let running = inner.server.lock().expect("Server lock").is_some();
+        let deferred = inner.deferred.lock().expect("Deferred lock").clone();
         let address = if state.config.enabled && bound_port > 0 {
             format!("ws://{}:{bound_port}{SYNC_PATH}", state.config.bind_address)
         } else {
@@ -642,6 +673,7 @@ impl PeerSync {
             "running": running,
             "address": address,
             "error": "",
+            "deferredApply": deferred,
             "peers": peers,
         })
     }
@@ -704,6 +736,12 @@ impl PeerSync {
             let _ = stopped;
         });
         *inner.server.lock().expect("Server lock") = Some(handle);
+        // Capture startup and offline edits before any remote state can be
+        // accepted, so a local edit made while sync was disabled or before a
+        // restart is recorded before a projection can land on top of it.
+        if let Err(error) = self.inner.reconcile().await {
+            eprintln!("peer-sync startup reconcile failed: {error}");
+        }
         self.spawn_reconciler();
         Arc::clone(&self.inner).reconnect();
         Ok(())
@@ -721,11 +759,8 @@ impl PeerSync {
                     _ = ticker.tick() => {
                         if inner.closed.load(Ordering::SeqCst) { break; }
                         Arc::clone(&inner).reconnect();
-                        if let Err(error) = inner.capture() {
-                            eprintln!("peer-sync capture failed: {error}");
-                        }
-                        if let Err(error) = inner.apply().await {
-                            eprintln!("peer-sync apply failed: {error}");
+                        if let Err(error) = inner.reconcile().await {
+                            eprintln!("peer-sync reconcile failed: {error}");
                         }
                     }
                 }
@@ -996,11 +1031,15 @@ impl Inner {
         }
     }
 
-    /// `capture()` — diff the shared document against the last extract, record
-    /// every local change as a revision, and broadcast when anything moved.
-    fn capture(&self) -> Result<bool, String> {
-        let document = self.store.document().map_err(|error| error.to_string())?;
-        let next = peer_state::extract(&document)?;
+    /// `record_local_edits` — diff the document's shared extract against the
+    /// last applied snapshot, record every local change as a revision owned by
+    /// this desktop, and advance the in-memory baseline. This runs inside the
+    /// store's commit critical section (via `reconcile`) so a local edit can
+    /// never be projected over before it is captured. It only mutates the
+    /// in-memory record set; `reconcile` persists and broadcasts afterwards.
+    /// Returns whether any record moved.
+    fn record_local_edits(&self, document: &Value) -> Result<bool, String> {
+        let next = peer_state::extract(document)?;
         let mut changed = false;
         {
             let mut state = self
@@ -1043,16 +1082,6 @@ impl Inner {
             *previous = next.clone();
             state.baseline = Some(next);
         }
-        if changed {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| "State lock poisoned".to_owned())?;
-            peer_state::validate_records(&state.records)?;
-            drop(state);
-            self.persist()?;
-            self.broadcast();
-        }
         Ok(changed)
     }
 
@@ -1084,54 +1113,182 @@ impl Inner {
         }
     }
 
-    /// `apply()` — project the records onto the store and commit the combined
-    /// configuration when it differs from what is on disk.
-    async fn apply(&self) -> Result<(), String> {
+    /// `reconcile()` — atomically capture local edits, project the merged
+    /// shared records, and commit the combined configuration. Capture and
+    /// projection run inside a single store commit critical section, so a
+    /// projection computed from an earlier snapshot can never land between a
+    /// local save and its own write, and a concurrent local save can never be
+    /// clobbered mid-reconcile. The `applying` flag keeps two reconciles from
+    /// computing from the same record set and replacing each other's results.
+    async fn reconcile(&self) -> Result<(), String> {
         if self.applying.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        let result = self.apply_inner();
+        let result = self.reconcile_inner();
         self.applying.store(false, Ordering::SeqCst);
         result
     }
 
-    fn apply_inner(&self) -> Result<(), String> {
+    fn reconcile_inner(&self) -> Result<(), String> {
+        // Capture local edits first so the record set is fresh before anything
+        // is projected. This is the F2 ordering: a local edit is recorded
+        // before a remote projection can land on top of it, and the projection
+        // never runs against a record set that is missing an un-captured edit.
         let document = self.store.document().map_err(|error| error.to_string())?;
-        let projection = {
+        let captured = self.record_local_edits(&document)?;
+        let records = {
             let state = self
                 .state
                 .lock()
                 .map_err(|_| "State lock poisoned".to_owned())?;
-            peer_state::project(&document, &state.records)?
+            state.records.clone()
         };
-        let deleted = Value::Array(
-            projection
-                .deleted_sessions
-                .iter()
-                .map(|session| Value::String(session.clone()))
-                .collect::<Vec<_>>(),
-        );
+        // `project` validates the settings it produces, so it only runs against
+        // the fresh record set captured above.
+        let projection = peer_state::project(&document, &records)?;
+        let deleted = deleted_sessions_value(&projection);
         let changed = document.get("settings") != Some(&projection.settings)
             || document.get("workspace") != Some(&projection.workspace)
             || document.get("deletedSessions") != Some(&deleted);
-        if changed {
-            self.store
-                .apply_peer_sync(
-                    &projection.settings,
-                    &projection.workspace,
-                    &projection.deleted_sessions,
-                    &projection.attention,
-                )
-                .map_err(|error| error.to_string())?;
-            // Mark the write as already reconciled so the next capture does not
-            // re-record it as a local edit.
-            let applied = self.store.document().map_err(|error| error.to_string())?;
-            let next = peer_state::extract(&applied)?;
-            if let Ok(mut previous) = self.previous.lock() {
-                *previous = next;
+        if !changed {
+            // Nothing to install, but captured local edits still need to reach
+            // peers and survive a restart.
+            if captured {
+                self.publish_records()?;
+            }
+            self.clear_deferred();
+            return Ok(());
+        }
+        // The desktop's active-session guard defers the write while a host with
+        // an open terminal or chat would be removed, disabled, or retargeted.
+        // Checked before the commit so a deferred reconcile never rewrites the
+        // document; the reconciler retries on a later tick once it clears.
+        if let Some(guard) = self
+            .apply_guard
+            .lock()
+            .expect("Apply guard lock")
+            .clone()
+        {
+            let current = document.get("settings").cloned().unwrap_or(Value::Null);
+            if let Err(reason) = guard(&current, &projection.settings) {
+                self.set_deferred(Some(reason));
+                if captured {
+                    self.publish_records()?;
+                }
+                return Ok(());
             }
         }
+        // Atomic step: re-capture (a save may have landed since the hint), re-
+        // project on the staged candidate, and install the sections under the
+        // store's commit lock, so the projection and the capture cannot inter-
+        // leave with a concurrent local save. `project` validates the sections.
+        let mut recaptured = false;
+        let mut applied = false;
+        self.store
+            .commit_transaction(|candidate| {
+                recaptured = self
+                    .record_local_edits(candidate)
+                    .map_err(io::Error::other)?;
+                let records = {
+                    let state = self
+                        .state
+                        .lock()
+                        .map_err(|_| io::Error::other("State lock poisoned"))?;
+                    state.records.clone()
+                };
+                let projection =
+                    peer_state::project(candidate, &records).map_err(io::Error::other)?;
+                let deleted = deleted_sessions_value(&projection);
+                let still_changed = candidate.get("settings") != Some(&projection.settings)
+                    || candidate.get("workspace") != Some(&projection.workspace)
+                    || candidate.get("deletedSessions") != Some(&deleted);
+                if still_changed {
+                    let old_connections = host_connection_keys(candidate.get("settings"));
+                    let new_connections = host_connection_keys(Some(&projection.settings));
+                    let deleted_set: HashSet<String> =
+                        projection.deleted_sessions.iter().cloned().collect();
+                    candidate["settings"] = projection.settings.clone();
+                    candidate["workspace"] = projection.workspace.clone();
+                    candidate["deletedSessions"] = deleted;
+                    if projection.attention.is_array() {
+                        candidate["attention"] = projection.attention.clone();
+                    }
+                    // Drop cached inventory for deleted sessions and for hosts
+                    // whose connection changed or vanished, so no stale cache
+                    // stays attached to the old connection.
+                    if let Some(units) = candidate
+                        .get_mut("cachedUnits")
+                        .and_then(Value::as_object_mut)
+                    {
+                        units.retain(|host_id, _| {
+                            if deleted_set.contains(host_id) {
+                                return false;
+                            }
+                            match (old_connections.get(host_id), new_connections.get(host_id)) {
+                                (Some(old), Some(next)) => old == next,
+                                _ => false,
+                            }
+                        });
+                        for rows in units.values_mut() {
+                            if let Some(list) = rows.as_array_mut() {
+                                list.retain(|unit| {
+                                    !deleted_set.contains(
+                                        unit.get("key").and_then(Value::as_str)
+                                            .unwrap_or_default(),
+                                    )
+                                });
+                            }
+                        }
+                    }
+                    applied = true;
+                    // Advance the persisted baseline to the post-projection
+                    // document so a restart never re-records an already-applied
+                    // remote value as a newer local revision that could beat a
+                    // legitimate offline edit.
+                    let next =
+                        peer_state::extract(candidate).map_err(io::Error::other)?;
+                    let mut state = self
+                        .state
+                        .lock()
+                        .map_err(|_| io::Error::other("State lock poisoned"))?;
+                    state.baseline = Some(next.clone());
+                    if let Ok(mut previous) = self.previous.lock() {
+                        *previous = next;
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|error| error.to_string())?;
+        self.clear_deferred();
+        if captured || recaptured || applied {
+            self.publish_records()?;
+        }
         Ok(())
+    }
+
+    /// Validate the record set, persist `peer-sync.json`, and broadcast the
+    /// current snapshot. Called after records move, whether or not the document
+    /// projection committed.
+    fn publish_records(&self) -> Result<(), String> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "State lock poisoned".to_owned())?;
+        peer_state::validate_records(&state.records)?;
+        drop(state);
+        self.persist()?;
+        self.broadcast();
+        Ok(())
+    }
+
+    fn set_deferred(&self, reason: Option<String>) {
+        if let Ok(mut slot) = self.deferred.lock() {
+            *slot = reason;
+        }
+    }
+
+    fn clear_deferred(&self) {
+        self.set_deferred(None);
     }
 
     fn note_failure(&self, id: &str, error: &str) {
@@ -1400,11 +1557,12 @@ impl Inner {
             };
             // Only echo and re-project when the merge actually moved records;
             // re-broadcasting an unchanged snapshot is what makes two peers
-            // ping-pong forever.
+            // ping-pong forever. The reconcile captures any pending local
+            // edits before the remote projection lands.
             if changed {
                 self.persist()?;
                 self.broadcast();
-                self.apply().await?;
+                self.reconcile().await?;
             }
         }
         if let Ok(mut views) = self.views.lock() {
@@ -1440,6 +1598,45 @@ fn local_host_ids(document: &Value) -> HashSet<String> {
         .filter_map(|host| host.get("id").and_then(Value::as_str))
         .map(str::to_owned)
         .collect()
+}
+
+/// The `deletedSessions` array a projection installs.
+fn deleted_sessions_value(projection: &peer_state::Projection) -> Value {
+    Value::Array(
+        projection
+            .deleted_sessions
+            .iter()
+            .map(|session| Value::String(session.clone()))
+            .collect(),
+    )
+}
+
+/// The deployed `connectionKey`: a local host is always `local`, anything else
+/// is keyed by its SSH target and port. Used to decide which cached units stay
+/// attached when a projection changes a host's connection.
+fn connection_key(host: &Value) -> String {
+    if host.get("kind").and_then(Value::as_str) == Some("local") {
+        return "local".to_owned();
+    }
+    let target = host.get("target").and_then(Value::as_str).unwrap_or_default();
+    let port = host.get("port").and_then(Value::as_u64).unwrap_or_default();
+    format!("ssh/{target}/{port}")
+}
+
+/// Map of host id -> connection key for a settings object (or `None`).
+fn host_connection_keys(settings: Option<&Value>) -> HashMap<String, String> {
+    let mut keys = HashMap::new();
+    if let Some(hosts) = settings
+        .and_then(|settings| settings.get("hosts"))
+        .and_then(Value::as_array)
+    {
+        for host in hosts {
+            if let Some(id) = host.get("id").and_then(Value::as_str) {
+                keys.insert(id.to_owned(), connection_key(host));
+            }
+        }
+    }
+    keys
 }
 
 async fn recv_json<T: DeserializeOwned>(wire: &mut Wire, timeout: Duration) -> Result<T, String> {

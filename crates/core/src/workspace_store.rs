@@ -426,44 +426,19 @@ impl WorkspaceStore {
     /// workspace, deleted sessions, and attention are written together, and
     /// cached units for deleted sessions are dropped, mirroring the deployed
     /// peer-sync `apply` write (which bypasses saveWorkspace normalization).
-    pub fn apply_peer_sync(
+    /// Run `mutate` against the live document inside a single commit critical
+    /// section — the same staged, write-atomic path every save uses. Peer-sync
+    /// reconciliation uses this to capture local edits and project the merged
+    /// shared records in one atomic step, so a projection computed from an
+    /// earlier snapshot can never land between a local save and its own write,
+    /// and a concurrent local save can never be clobbered mid-reconcile. A
+    /// rejected mutation leaves the live document untouched, exactly like the
+    /// other save methods.
+    pub fn commit_transaction(
         &self,
-        settings: &Value,
-        workspace: &Value,
-        deleted_sessions: &[String],
-        attention: &Value,
+        mutate: impl FnOnce(&mut Value) -> io::Result<()>,
     ) -> io::Result<()> {
-        validate_settings(settings)?;
-        validate_workspace(workspace)?;
-        self.commit(|document| {
-            document["settings"] = settings.clone();
-            document["workspace"] = workspace.clone();
-            document["deletedSessions"] = Value::Array(
-                deleted_sessions
-                    .iter()
-                    .map(|session| Value::String(session.clone()))
-                    .collect(),
-            );
-            if attention.is_array() {
-                document["attention"] = attention.clone();
-            }
-            let deleted: HashSet<&str> = deleted_sessions.iter().map(String::as_str).collect();
-            if let Some(units) = document
-                .get_mut("cachedUnits")
-                .and_then(Value::as_object_mut)
-            {
-                for rows in units.values_mut() {
-                    if let Some(list) = rows.as_array_mut() {
-                        list.retain(|unit| {
-                            !deleted.contains(
-                                unit.get("key").and_then(Value::as_str).unwrap_or_default(),
-                            )
-                        });
-                    }
-                }
-            }
-            Ok(())
-        })
+        self.commit(mutate)
     }
 
     /// Replace the `workspace` layout after the deployed `saveWorkspace`
