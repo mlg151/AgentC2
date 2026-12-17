@@ -55,6 +55,14 @@ fn main() {
             "cleanup_preview",
             "cleanup_execute",
             "cleanup_state",
+            "centcom_state",
+            "centcom_outcomes",
+            "centcom_coordination",
+            "centcom_decide",
+            "specops_list",
+            "specops_launch",
+            "specops_control",
+            "specops_configure",
         ]),
     ))
     .expect("configure preview IPC");
