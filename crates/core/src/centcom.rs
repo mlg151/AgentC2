@@ -2081,7 +2081,13 @@ impl CentcomEngine {
                 .find(|spec| spec.operation == operation)
             {
                 Some(spec) if spec.classification == "query" && spec.available => {
-                    Ok(json!({"operation": operation, "status": "executed"}))
+                    // This build wires no query executor, so there is no live
+                    // fleet evidence to return. Report that honestly instead of
+                    // fabricating an "executed" success; real fleet reads land
+                    // with the executor that discovers the fleet.
+                    Err(format!(
+                        "Query {operation} has no wired executor in this build; no live fleet evidence"
+                    ))
                 }
                 Some(spec) => Err(spec
                     .unavailable_reason

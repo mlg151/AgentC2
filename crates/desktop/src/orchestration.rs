@@ -13,7 +13,6 @@ use agentc2_core::centcom::{
 };
 use agentc2_core::specops::{ChatPage, SessionLaunchError, SpecopsEngine, SpecopsHost};
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -40,13 +39,10 @@ impl DirectiveExecutor for PreviewExecutor {
     }
 }
 
-/// In-memory automation drafts for the preview. Deployed automations persist
-/// to the host's settings store; the preview keeps reviewed drafts for the
-/// lifetime of the process and says so on readback.
-#[derive(Default)]
-struct PreviewAutomations {
-    saved: Mutex<HashMap<String, Value>>,
-}
+/// Automation adapter for the preview. The preview has no durable settings
+/// store, so it can validate and preview a draft but never persists or applies
+/// one; recording "applied" from process memory would be a fake success.
+struct PreviewAutomations;
 
 impl AutomationAdapter for PreviewAutomations {
     fn validate(&self, kind: &str, payload: &Value) -> Result<Value, String> {
@@ -64,19 +60,17 @@ impl AutomationAdapter for PreviewAutomations {
         if kind != "centcom_trigger" {
             return Err(format!("Unsupported automation kind: {kind}"));
         }
-        Ok(self.saved.lock().unwrap().get("triggers").cloned())
+        // Nothing is ever persisted, so there is never a saved artifact.
+        Ok(None)
     }
-    fn apply(&self, kind: &str, payload: &Value) -> Result<Value, String> {
+    fn apply(&self, kind: &str, _payload: &Value) -> Result<Value, String> {
         if kind != "centcom_trigger" {
             return Err(format!("Unsupported automation kind: {kind}"));
         }
-        let artifact =
-            json!({"cooldownSeconds": payload["cooldownSeconds"].as_i64().unwrap_or(60)});
-        self.saved
-            .lock()
-            .unwrap()
-            .insert("triggers".into(), artifact.clone());
-        Ok(artifact)
+        Err(
+            "The preview has no durable settings store; automation changes cannot be applied."
+                .to_string(),
+        )
     }
 }
 
@@ -144,7 +138,7 @@ impl Orchestration {
             base.join("centcom"),
             default_operations(),
             Some(Box::new(PreviewExecutor)),
-            Some(Box::new(PreviewAutomations::default())),
+            Some(Box::new(PreviewAutomations)),
         )?;
         let specops = SpecopsEngine::open(base.join("specops"), std::sync::Arc::new(PreviewHost))?;
         Ok(Self {
