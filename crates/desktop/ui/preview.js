@@ -57,11 +57,11 @@ const chatEntryPoints = {
 // The worktree dispatch surface, one wrapper per deployed action. Each
 // wrapper resolves with the JSON string the Rust side parses.
 window.agentc2Worktree = {
+  readOnly: window.__AGENTC2_WORKTREE_READ_ONLY === true,
   list: () => invoke('worktree_list').then(JSON.stringify),
-  archive: (payload) => invoke('worktree_archive', { payload }).then(JSON.stringify),
   files: (payload) => invoke('worktree_files', { payload }).then(JSON.stringify),
   detail: (payload) => invoke('worktree_detail', { payload }).then(JSON.stringify),
-  hunk: (payload) => invoke('worktree_hunk', { payload }).then(JSON.stringify),
+  inspect: (payload) => invoke('worktree_artifact', { payload }).then(JSON.stringify),
 };
 
 window.agentc2Chat = {

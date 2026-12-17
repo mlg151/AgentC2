@@ -11,6 +11,21 @@ use serde_json::json;
 use worktree_ui::*;
 
 #[test]
+fn review_never_drops_a_workspace_host_qualifier() {
+    assert_eq!(
+        review_selection("tmux:hq-one", true),
+        Some((None, "hq-one"))
+    );
+    assert_eq!(
+        review_selection("local/tmux:hq-one", false),
+        Some((Some("local"), "hq-one"))
+    );
+    assert_eq!(review_selection("local/tmux:hq-one", true), None);
+    assert_eq!(review_selection("other/tmux:hq-one", false), None);
+    assert_eq!(review_selection("other/tmux:hq-one", true), None);
+}
+
+#[test]
 fn slug_sanitization_matches_the_deployed_dialog() {
     // The deployed dialog lowercases first, then replaces anything outside
     // [a-z0-9-] with a hyphen; the 40-character cap matches its maxLength.

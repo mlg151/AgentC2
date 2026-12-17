@@ -168,17 +168,17 @@ async fn load_capability_reports(
 /// with the preview's error string, exactly like the create callback.
 #[derive(Clone)]
 pub(crate) struct WorktreeApi {
+    pub(crate) read_only: bool,
     list: Function,
-    archive: Function,
+    archive: Option<Function>,
     files: Function,
     detail: Function,
-    hunk: Function,
+    pub(crate) hunk: Option<Function>,
+    pub(crate) inspect: Option<Function>,
 }
 
 impl WorktreeApi {
-    /// Pull the five wrappers out of the object preview.js publishes. A
-    /// missing wrapper means no worktree surface in this build, and the
-    /// drawer stays unavailable.
+    /// The read wrappers are required; mutation wrappers are optional.
     pub(crate) fn from_js(value: &JsValue) -> Option<Self> {
         fn function(object: &JsValue, key: &str) -> Option<Function> {
             js_sys::Reflect::get(object, &JsValue::from_str(key))
@@ -188,11 +188,16 @@ impl WorktreeApi {
         }
         let object = value.dyn_ref::<js_sys::Object>()?;
         Some(Self {
+            read_only: js_sys::Reflect::get(object, &JsValue::from_str("readOnly"))
+                .ok()
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false),
             list: function(object, "list")?,
-            archive: function(object, "archive")?,
+            archive: function(object, "archive"),
             files: function(object, "files")?,
             detail: function(object, "detail")?,
-            hunk: function(object, "hunk")?,
+            hunk: function(object, "hunk"),
+            inspect: function(object, "inspect"),
         })
     }
 
@@ -204,10 +209,21 @@ impl WorktreeApi {
     ) -> Result<serde_json::Value, String> {
         let function = match which {
             0 => &self.list,
-            1 => &self.archive,
+            1 => self
+                .archive
+                .as_ref()
+                .ok_or("Worktree archive is unavailable")?,
             2 => &self.files,
             3 => &self.detail,
-            _ => &self.hunk,
+            4 => self
+                .hunk
+                .as_ref()
+                .ok_or("Worktree hunk edits are unavailable")?,
+            5 => self
+                .inspect
+                .as_ref()
+                .ok_or("Artifact inspection is unavailable")?,
+            _ => return Err("Unknown worktree action".to_owned()),
         };
         let reply = function
             .call1(
@@ -609,7 +625,8 @@ pub fn mount_preview(
                         placeholder="Working directory, then Enter (for example /tmp)"
                         on:input=move |event| create_cwd.set(event_target_value(&event))
                         on:keydown=move |event: leptos::ev::KeyboardEvent| {
-                            if event.key() != "Enter" || !create_open.get_untracked() {
+                            if event.key() != "Enter" || !create_open.get_untracked()
+                                 || (create_isolate.get_untracked() && worktree.get_untracked().is_some_and(|api| api.read_only)) {
                                 return;
                             }
                             event.prevent_default();
@@ -635,7 +652,7 @@ pub fn mount_preview(
                             ), selection, status);
                         } />
                     <label class="checkbox-label">
-                        <input type="checkbox" aria-label="Isolate this task in a Git worktree"
+                        <input type="checkbox" aria-label={move || if worktree.get().is_some_and(|api| api.read_only) { "SSH worktrees (read-only)" } else { "Isolate this task in a Git worktree" }}
                             checked=move || create_isolate.get()
                             on:change=move |event| {
                                 let checked = event_target_checked(&event);
@@ -662,7 +679,7 @@ pub fn mount_preview(
                                     });
                                 }
                             } />
-                        "Isolate this task in a Git worktree"
+                        {move || if worktree.get().is_some_and(|api| api.read_only) { "SSH worktrees (read-only)" } else { "Isolate this task in a Git worktree" }}
                     </label>
                     {move || create_isolate.get().then(|| view! {
                         <input type="text" aria-label="Base ref" maxlength="200"
@@ -710,11 +727,13 @@ pub fn mount_preview(
                                     .unwrap_or(false);
                                 let status = record.get("status");
                                 let status_field = |key: &str| status.and_then(|status| status.get(key));
+                                let reviewed_head = status_field("headCommit").cloned();
                                 let owned = status_field("owned")
                                     .and_then(serde_json::Value::as_bool)
                                     .unwrap_or(false);
-                                let retry = worktree_ui::retry_action(&state, sitrep_source, owned);
-                                let archive = worktree_ui::archive_enabled(
+                                let writable = worktree.get().is_some_and(|api| !api.read_only);
+                                let retry = writable.then(|| worktree_ui::retry_action(&state, sitrep_source, owned)).flatten();
+                                let archive = writable && worktree.get().is_some_and(|api| api.archive.is_some()) && worktree_ui::archive_enabled(
                                     owned,
                                     status_field("exists")
                                         .and_then(serde_json::Value::as_bool)
@@ -827,10 +846,12 @@ pub fn mount_preview(
                                                     worktree_busy.set(true);
                                                     let records = worktree_records;
                                                     let notice = create_worktree_notice;
-                                                    let payload = serde_json::json!({"operationId": operation_id});
+                                                    let payload = serde_json::json!({"operationId": operation_id, "expectedHeadCommit": reviewed_head});
                                                     spawn_local(async move {
                                                         notice.set(String::new());
-                                                        let _ = api.call(1, &payload).await;
+                                                        if let Err(error) = api.call(1, &payload).await {
+                                                            notice.set(error);
+                                                        }
                                                         match api.call(0, &serde_json::json!({})).await {
                                                             Ok(value) => records.set(value.as_array().cloned().unwrap_or_default()),
                                                             Err(_) => records.set(Vec::new()),
@@ -876,11 +897,12 @@ pub fn mount_preview(
                     }
                     disabled=move || {
                         create_isolate.get()
-                            && !worktree_ui::isolated_launch_ready(
-                                &create_cwd.get_untracked(),
-                                &create_base_ref.get_untracked(),
-                                &create_slug.get_untracked(),
-                            )
+                            && (worktree.get().is_some_and(|api| api.read_only)
+                                || !worktree_ui::isolated_launch_ready(
+                                    &create_cwd.get_untracked(),
+                                    &create_base_ref.get_untracked(),
+                                    &create_slug.get_untracked(),
+                                ))
                     }>"Start"</button>
                 </div>
                 <div class="preview-content" class:with-workspace=show_sidebar>
@@ -985,12 +1007,7 @@ pub fn mount_situation_room(
         let selection = RwSignal::new(if !initial_session.is_empty() {
             TerminalAction::Attach(initial_session)
         } else if let Some(anchor) = restored_anchor {
-            TerminalAction::Attach(
-                anchor
-                    .rsplit_once('/')
-                    .map_or(anchor.as_str(), |(_, suffix)| suffix)
-                    .to_owned(),
-            )
+            TerminalAction::Attach(anchor)
         } else {
             TerminalAction::Open
         });

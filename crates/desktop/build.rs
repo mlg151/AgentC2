@@ -70,6 +70,10 @@ fn main() {
             "remote_revoke",
             "remote_tailscale",
             "desktop_quit",
+            "worktree_list",
+            "worktree_files",
+            "worktree_detail",
+            "worktree_artifact",
         ]),
     ))
     .expect("configure preview IPC");

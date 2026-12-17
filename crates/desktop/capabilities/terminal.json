@@ -62,6 +62,10 @@
     "allow-remote-pair",
     "allow-remote-revoke",
     "allow-remote-tailscale",
-    "allow-desktop-quit"
+    "allow-desktop-quit",
+    "allow-worktree-list",
+    "allow-worktree-files",
+    "allow-worktree-detail",
+    "allow-worktree-artifact"
   ]
 }

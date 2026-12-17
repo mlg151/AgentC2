@@ -2,25 +2,18 @@
 //! dispatch actions (`worktree_list`, `worktree_launch`, `worktree_archive`,
 //! `diff_files`, `diff_detail`, `diff_hunk`, `artifact_read`).
 //!
-//! The host worktree service owns the records, provisioning, and diff
-//! review; this module only adapts it to the desktop's process-local
-//! storage. The deployed flow runs the same Python on the target host over
-//! SSH; the Rust port keeps the worktree on the local host, and a session
-//! on another host reviews it through its own record. Isolation therefore
-//! needs the Linux host service; every other platform refuses before
-//! touching a record.
+//! Adapt the local host service and the explicitly configured SSH helper.
+//! Local launches retain their existing provisioning and recovery path.
 
 use serde_json::{Value, json};
 
 #[cfg(not(target_os = "linux"))]
 const UNSUPPORTED: &str = "Isolated worktree launches are only available on Linux";
 
-/// The dispatch refusal for an SSH selection: the worktree service runs
-/// where the host binary runs, and the SSH host does not have the Rust
-/// binary yet. Refusing here — before any local state is touched — is what
-/// keeps an SSH launch from provisioning a local worktree before failing on
-/// the remote path.
-pub(super) const SSH_GAP: &str = "Isolated worktree tasks run where the host binary runs; the selected SSH host does not have the Rust worktree service yet. Use a local host for isolated tasks in this build.";
+use agentc2_core::terminal::Route;
+pub(super) use agentc2_host::worktree_remote::Action;
+
+const SSH_GAP: &str = "SSH isolated launch and companion worktree dispatch are unavailable in this build; use a local route.";
 
 /// The hunk mutation binds to the session that demonstrably carries the
 /// record: the named session must exist on the selected route and its
@@ -53,9 +46,57 @@ pub(super) async fn assert_hunk_owner(
     Ok(())
 }
 
-/// The dispatch's host identity for the local route, or the SSH refusal.
-/// The desktop stamps this into every worktree dispatch so the review scope
-/// names the host the records live on.
+pub(super) fn require_local(route: Route<'_>) -> Result<(), String> {
+    match route {
+        Route::Local => Ok(()),
+        Route::Ssh { .. } => Err(SSH_GAP.to_owned()),
+    }
+}
+
+/// The target comes from the native preview's explicit route, never from IPC.
+pub(super) async fn request(
+    preview: &crate::terminal::Preview,
+    action: Action,
+    payload: Value,
+) -> Result<Value, String> {
+    let (ssh, home) = preview.stop_target();
+    if ssh.is_some() && matches!(action, Action::Archive | Action::Hunk) {
+        return Err("SSH worktree review is read-only".to_owned());
+    }
+    if let Some(host) = payload.get("hostId")
+        && (ssh.is_some() || host.as_str() != Some("local"))
+    {
+        return Err("The selected host does not match the worktree route".to_owned());
+    }
+    if ssh.is_none() && matches!(action, Action::Hunk) {
+        assert_hunk_owner(
+            &Route::Local,
+            &home,
+            payload["name"].as_str().unwrap_or_default(),
+            payload["operationId"].as_str().unwrap_or_default(),
+        )
+        .await?;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some((target, port)) = ssh {
+            return agentc2_host::worktree_remote::request(&target, port, action, &payload);
+        }
+        match action {
+            Action::List => list(),
+            Action::Archive => {
+                let _lock = super::session_ops::acquire_history_lock(&Route::Local, &home)?;
+                archive(&payload)
+            }
+            Action::Files => files(&payload),
+            Action::Detail => detail(&payload),
+            Action::Hunk => hunk(&payload),
+            Action::Inspect => inspect(&payload),
+        }
+    })
+    .await
+    .map_err(|error| format!("Worktree request failed: {error}"))?
+}
+
 pub(super) fn dispatch_host_id(
     route: &agentc2_core::terminal::Route<'_>,
 ) -> Result<String, String> {
@@ -253,11 +294,11 @@ pub fn hunk(payload: &Value) -> Result<Value, String> {
     }
 }
 
-/// The deployed `artifact_read`.
-pub fn artifact(payload: &Value) -> Result<Value, String> {
+/// Inspect the artifact for the reviewed changed-file ID and revision.
+pub fn inspect(payload: &Value) -> Result<Value, String> {
     #[cfg(target_os = "linux")]
     {
-        service()?.artifact_read(payload)
+        service()?.inspect(payload)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -269,6 +310,36 @@ pub fn artifact(payload: &Value) -> Result<Value, String> {
 #[cfg(all(test, target_os = "linux"))]
 mod ownership_proof {
     use super::*;
+
+    #[test]
+    fn ssh_desktop_refuses_writes_and_foreign_host_keys_before_connecting() {
+        let preview = crate::terminal::Preview::new(
+            crate::terminal::Startup {
+                name: None,
+                ssh: Some(("not-used.invalid".into(), 22)),
+            },
+            std::path::PathBuf::new(),
+        );
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for action in [Action::Archive, Action::Hunk] {
+            assert_eq!(
+                runtime
+                    .block_on(request(&preview, action, Value::Null))
+                    .unwrap_err(),
+                "SSH worktree review is read-only"
+            );
+        }
+        assert_eq!(
+            runtime
+                .block_on(request(
+                    &preview,
+                    Action::Files,
+                    json!({"hostId":"foreign"})
+                ))
+                .unwrap_err(),
+            "The selected host does not match the worktree route"
+        );
+    }
 
     #[test]
     fn ready_chat_record_stays_unresolved_without_worker_receipt() {
