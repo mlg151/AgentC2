@@ -877,6 +877,23 @@ impl Service {
         if let Some(sitrep) = sitrep {
             request["sitrepDigest"] = value_or_null(sitrep.get("digest"));
         }
+        // Older worktree helpers ignore Rust exercise ownership, so their
+        // generic retry must not have the fingerprint of a contestant launch.
+        if let Some(exercise) = payload
+            .get("rustExerciseId")
+            .filter(|value| !value.is_null())
+        {
+            let exercise = exercise
+                .as_str()
+                .filter(|id| wt::valid_operation_id(id))
+                .ok_or("Invalid Rust exercise ownership")?;
+            if sitrep.is_some() || payload["recoverSitrep"] == true {
+                return Err(
+                    "Rust exercise ownership cannot be combined with SitRep recovery".to_owned(),
+                );
+            }
+            request["rustExerciseId"] = json!(exercise);
+        }
         request["repository"] = json!(root_text);
         request["baseRef"] = json!(base_ref);
         request["branch"] = json!(branch);
@@ -993,7 +1010,7 @@ impl Service {
                         .to_owned(),
                 );
             }
-            let fresh = json!({
+            let mut fresh = json!({
                 "operationId": operation_id,
                 "requestDigest": digest,
                 "repository": root_text,
@@ -1011,6 +1028,9 @@ impl Service {
                 "state": "provisioning",
                 "sitrepSource": sitrep.and_then(|sitrep| sitrep.get("source")).cloned().unwrap_or(Value::Null),
             });
+            if let Some(exercise) = request.get("rustExerciseId") {
+                fresh["rustExerciseId"] = exercise.clone();
+            }
             self.save_record(&fresh)?;
             record = Some(fresh);
         }

@@ -111,10 +111,9 @@ pub async fn exercise_tool(
     let host = crate::terminal::launch_host(&document["settings"], preview.route())?
         .0
         .ok_or("Enable a local host for Joint Exercises")?;
-    let records = document["exercises"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+    let records = store
+        .exercise_records()
+        .map_err(|error| error.to_string())?;
     if action == "list" {
         return Ok(Value::Array(
             records
@@ -220,7 +219,7 @@ pub async fn exercise_tool(
             old["title"].as_str().unwrap_or_default(),
             contestant["provider"].as_str().unwrap_or_default()
         );
-        let worktree = json!({"operationId":contestant_id,"repository":old["repository"],"baseRef":old["baseCommit"],"slug":contestant["slug"],"expectedWorktreeRevision":"absent"});
+        let worktree = json!({"operationId":contestant_id,"repository":old["repository"],"baseRef":old["baseCommit"],"slug":contestant["slug"],"expectedWorktreeRevision":"absent","rustExerciseId":exercise});
         let result = terminal_create(
             preview,
             workspace,
@@ -241,11 +240,11 @@ pub async fn exercise_tool(
         )
         .await;
         let fresh = store
-            .current_document()
+            .exercise_records()
             .map_err(|error| error.to_string())?;
-        let previous = fresh["exercises"]
-            .as_array()
-            .and_then(|rows| rows.iter().find(|record| record["id"] == exercise))
+        let previous = fresh
+            .iter()
+            .find(|record| record["id"] == exercise)
             .ok_or("Exercise was removed during launch")?;
         let mut next = previous.clone();
         match result {
@@ -267,11 +266,18 @@ pub async fn exercise_tool(
     }
     if contestant["state"] == "launching" && action == "reconcile" {
         let operation = contestant_id.to_owned();
+        let exercise_id = exercise.to_owned();
         let repository = old["repository"].clone();
         let base = old["baseCommit"].clone();
         let provider = contestant["provider"].clone();
         let status = tauri::async_runtime::spawn_blocking(move || {
-            crate::worktree_ops::exercise_launch_status(&operation, &repository, &base, &provider)
+            crate::worktree_ops::exercise_launch_status(
+                &exercise_id,
+                &operation,
+                &repository,
+                &base,
+                &provider,
+            )
         })
         .await
         .map_err(|error| error.to_string())??;
@@ -515,7 +521,7 @@ mod tests {
         assert!(settle_verification(&mut in_flight, 0, Err("lost response".into()), save).is_err());
         drop(store);
         let store = agentc2_core::workspace_store::WorkspaceStore::open(&file).unwrap();
-        let mut restarted = store.current_document().unwrap()["exercises"][0].clone();
+        let mut restarted = store.exercise_records().unwrap()[0].clone();
         assert_eq!(restarted, record);
         let save = |old: &Value, new: &Value| {
             store
@@ -529,10 +535,7 @@ mod tests {
         );
         drop(store);
         let store = agentc2_core::workspace_store::WorkspaceStore::open(&file).unwrap();
-        assert!(
-            store.current_document().unwrap()["exercises"][0]["contestants"][0]["evidence"]
-                .is_null()
-        );
+        assert!(store.exercise_records().unwrap()[0]["contestants"][0]["evidence"].is_null());
     }
 
     #[test]

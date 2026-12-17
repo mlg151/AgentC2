@@ -105,6 +105,7 @@ pub fn prepare_launch(
                 .cloned()
                 .unwrap_or(Value::Null),
             "recoverSitrep": worktree.get("recoverSitrep").cloned().unwrap_or(Value::Null),
+            "rustExerciseId": worktree.get("rustExerciseId").cloned().unwrap_or(Value::Null),
         });
         service()?.prepare(&payload)
     }
@@ -139,6 +140,7 @@ pub fn confirm(operation_id: &str, name: &str) -> Result<Value, String> {
 
 /// Reconcile a contestant without issuing another create.
 pub fn exercise_launch_status(
+    exercise: &str,
     operation: &str,
     repository: &Value,
     base: &Value,
@@ -146,11 +148,11 @@ pub fn exercise_launch_status(
 ) -> Result<Option<Value>, String> {
     #[cfg(target_os = "linux")]
     {
-        reconcile_terminal_exercise(&service()?, operation, repository, base, provider)
+        reconcile_terminal_exercise(&service()?, exercise, operation, repository, base, provider)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (operation, repository, base, provider);
+        let _ = (exercise, operation, repository, base, provider);
         Err(UNSUPPORTED.to_owned())
     }
 }
@@ -158,6 +160,7 @@ pub fn exercise_launch_status(
 #[cfg(target_os = "linux")]
 fn reconcile_terminal_exercise(
     service: &agentc2_host::worktree::Service,
+    exercise: &str,
     operation: &str,
     repository: &Value,
     base: &Value,
@@ -169,7 +172,8 @@ fn reconcile_terminal_exercise(
     if record["transport"] != "terminal" {
         return Err("Structured chat dispatch is unresolved without a worker receipt; no launch was replayed".into());
     }
-    if &record["repository"] != repository
+    if record["rustExerciseId"] != exercise
+        || &record["repository"] != repository
         || &record["baseCommit"] != base
         || &record["provider"] != provider
         || service.state(&record, false)?["owned"] != true
@@ -279,6 +283,7 @@ mod ownership_proof {
             let reopened = agentc2_host::worktree::Service::open(root.path().to_path_buf());
             let error = reconcile_terminal_exercise(
                 &reopened,
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                 &id,
                 &record["repository"],
                 &record["baseCommit"],
