@@ -280,7 +280,9 @@ class Gateway {
       case 'state': return this.bootstrap();
       case 'inventory': return service.inventory();
       case 'health': return service.health();
-      case 'acknowledge': return service.acknowledge(args[0]);
+      // The reply carries the updated inventory, like the Rust listener: the
+      // phone applies it directly instead of waiting for a refresh.
+      case 'acknowledge': return Promise.resolve(service.acknowledge(args[0])).then(() => service.inventory());
       case 'session:pin': return service.setSessionPinned(args[0], args[1]);
       case 'session:rename': return service.renameSession(args[0], args[1]);
       case 'create': return this.once(device, request, () => service.create(args[0], false));

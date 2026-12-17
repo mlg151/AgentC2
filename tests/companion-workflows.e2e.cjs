@@ -13,13 +13,15 @@ const path = require('node:path');
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-companion-filters-'));
   const store = new Store(directory), events = new EventEmitter();
   const unit = (id, title, extra = {}) => ({ key: `default/tmux:${id}`, id, title, provider: 'codex', hostId: 'default', hostName: 'Alpha host', cwd: '/workspace', kind: 'managed', managed: true, state: 'live', updatedAt: null, ...extra });
-  const sessions = [unit('hq-111111111111', 'Alpha managed', { canStop: true }), unit('hq-222222222222', 'Beta managed', { key: 'beta/tmux:hq-222222222222', hostId: 'beta', hostName: 'Beta host', provider: 'claude' }), unit('hq-333333333333', 'Unknown managed', { state: 'unknown', stale: true }), unit('external', 'External session', { kind: 'external-tmux', managed: false, canAttach: true, canStop: false, canInterrupt: false }), unit('saved', 'Saved history', { key: 'default/codex:saved', kind: 'conversation', managed: false })];
+  const sessions = [unit('hq-111111111111', 'Alpha managed', { canStop: true }), unit('hq-222222222222', 'Beta managed', { key: 'beta/tmux:hq-222222222222', hostId: 'beta', hostName: 'Beta host', provider: 'claude' }), unit('hq-333333333333', 'Unknown managed', { state: 'unknown', stale: true }), unit('external', 'External session', { kind: 'external-tmux', managed: false, canAttach: true, canStop: false, canInterrupt: false }), unit('saved', 'Saved history', { key: 'default/codex:saved', kind: 'conversation', managed: false, transport: 'chat' })];
   store.data.settings.hosts = [{ id: 'default', name: 'Alpha host', target: 'fixture.invalid', port: 22, enabled: true }, { id: 'beta', name: 'Beta host', target: 'fixture.invalid', port: 22, enabled: true }];
   store.data.workspace.metadata = { [sessions[0].key]: { pinned: true, project: 'Managed project', notes: '' }, [sessions[3].key]: { pinned: false, project: 'External project', notes: '' } };
-  store.data.attention = [0, 3].map((index) => ({ id: String(index), sessionKey: sessions[index].key, hostId: 'default', title: sessions[index].title, provider: 'codex', createdAt: new Date().toISOString(), acknowledged: false, signature: 'fixture', kind: 'input', confidence: 'confirmed', detail: 'Fixture input request' }));
+  // The external session's input request is an inferred signal; the managed
+  // one is confirmed, so the inbox shows both badge states.
+  store.data.attention = [0, 3].map((index) => ({ id: String(index), sessionKey: sessions[index].key, hostId: 'default', title: sessions[index].title, provider: 'codex', createdAt: new Date().toISOString(), acknowledged: false, signature: 'fixture', kind: 'input', confidence: index === 3 ? 'inferred' : 'confirmed', detail: 'Fixture input request' }));
   let inventoryReads = 0;
   const launches = []; let failCreate = true, failInventory = false;
-  const service = { create: async (input, requirePreset) => { assert.equal(requirePreset, false); launches.push(input); if (failCreate) throw new Error('Fixture host refused this launch'); const session = unit('hq-444444444444', input.title, {canAttach: false, hostId: input.hostId, provider: input.provider}); sessions.push(session); failInventory = true; return {name:session.id}; }, events, store, terminals: { handles: new Map(), disconnect() {} }, chats: { disconnect() {} }, inventory: async () => { inventoryReads++; if (failInventory) { failInventory = false; throw new Error('Fixture inventory is delayed'); } return { hosts: [], sessions, attention: store.data.attention, faults: [] }; }, health: async () => [] };
+  const service = { create: async (input, requirePreset) => { assert.equal(requirePreset, false); launches.push(input); if (failCreate) throw new Error('Fixture host refused this launch'); const session = unit('hq-444444444444', input.title, {canAttach: false, hostId: input.hostId, provider: input.provider}); sessions.push(session); failInventory = true; return {name:session.id}; }, events, store, terminals: { handles: new Map(), disconnect() {} }, chats: { disconnect() {} }, inventory: async () => { inventoryReads++; if (failInventory) { failInventory = false; throw new Error('Fixture inventory is delayed'); } return { hosts: [], sessions, attention: store.data.attention, faults: [] }; }, acknowledge: (id) => { store.data.attention = store.data.attention.map((item) => id === 'all' || item.id === id ? { ...item, acknowledged: true } : item); return store.data.attention; }, health: async () => [] };
   const gateway = new Gateway({ directory, assets: path.resolve(__dirname, '../dist'), service, secure: false });
   const screenshots = process.env.AGENTC2_QA_SCREENSHOT_DIR || path.join(os.tmpdir(), 'agentc2-v0417-phone'); fs.mkdirSync(screenshots, { recursive: true });
   let browser, stopCoverage;
@@ -79,6 +81,21 @@ const path = require('node:path');
     await page.locator('.phone-session-heading').filter({ hasText: 'Alpha managed' }).waitFor();
     assert.equal(await page.getByRole('button', { name: 'Stop', exact: true }).count(), 1, 'managed sessions keep Stop');
     assert.equal(await page.getByRole('button', { name: 'Rename', exact: true }).count(), 1, 'managed sessions keep Rename');
+    // The ack reply keeps the inbox in step: inferred signals are marked, the
+    // acknowledged state survives the reply, acknowledging everything empties
+    // the inbox, and chat-transport sessions open the chat view.
+    await page.getByRole('button', { name: /^Attention/ }).click();
+    assert.equal(await page.locator('.phone-attention').filter({ hasText: 'External session' }).locator('.phone-inferred').count(), 1, 'inferred signals are marked');
+    await page.getByLabel('Show acknowledged').check();
+    await page.locator('.phone-attention').filter({ hasText: 'Alpha managed' }).getByRole('button', { name: 'Acknowledge', exact: true }).click();
+    await page.locator('.phone-attention').filter({ hasText: 'Alpha managed' }).getByRole('button', { name: 'Acknowledged', exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Acknowledge all' }).click();
+    await page.getByLabel('Show acknowledged').uncheck();
+    await page.getByText('No attention items.', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Sessions', exact: true }).click();
+    await page.getByRole('button', { name: 'Managed only', exact: true }).click();
+    await rows.filter({ hasText: 'Saved history' }).click();
+    await page.locator('.phone-chat-detail').waitFor();
     await page.getByRole('button', { name: 'Tools', exact: true }).click();
     await page.screenshot({ path: path.join(screenshots, 'phone-tools.png'), fullPage: true });
     await page.getByRole('button', { name: 'Settings & remote access', exact: true }).click();
