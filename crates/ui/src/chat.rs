@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
-use super::chat_live::{self, Item, TERMINAL_FALLBACK};
+use super::chat_live::{self, Item, TERMINAL_FALLBACK, Timeline};
 
 /// The live-chat RPC surface the JS side hands the panel: one invoke wrapper
 /// per gateway chat RPC plus the push drain. Every call resolves with the JSON
@@ -106,9 +106,9 @@ struct Open {
     // The session view the last page carried: state, capabilities, the active
     // turn, and whether the worker can still stop it.
     session: Value,
-    items: Vec<Item>,
-    first_sequence: Option<i64>,
-    retained_from: i64,
+    // The transcript, reconciled by item identity and cursor the way the
+    // deployed reader does — never a per-page reduce-and-append.
+    timeline: Timeline,
     has_earlier: bool,
     truncated: bool,
     // The control state the last push carried.
@@ -122,8 +122,6 @@ struct Open {
     // The last submit whose outcome is uncertain: the same command ID can be
     // retried (the journal deduplicates) but never a new one.
     uncertain: Option<Value>,
-    // The highest event sequence applied to this view; pages never repeat it.
-    last_sequence: i64,
 }
 
 #[derive(Default)]
@@ -245,41 +243,23 @@ fn load(
 
 const UNKNOWN: &str = "Could not check that rename.";
 
-/// Reach the JS global `setInterval` through `js_sys`: the preview has no
-/// timer dependency, and the deployed client hears pushes on a fixed 750 ms
-/// rhythm, so a plain interval is the whole transport. Returns the interval
-/// function itself so the view can tear its interval down later.
-fn interval_function() -> Option<js_sys::Function> {
+/// Reach a JS global function through `js_sys`: the preview has no timer
+/// dependency, and the deployed client hears pushes on a fixed 750 ms rhythm,
+/// so a plain interval is the whole transport.
+fn global_function(name: &str) -> Option<js_sys::Function> {
     let window = js_sys::global().dyn_into::<js_sys::Object>().ok()?;
-    js_sys::Reflect::get(&window, &JsValue::from_str("setInterval"))
+    js_sys::Reflect::get(&window, &JsValue::from_str(name))
         .ok()?
         .dyn_into::<js_sys::Function>()
         .ok()
 }
 
-/// Reduce one pushed or read page into the open view: fresh events join the
-/// transcript and the page's recovery metadata, control state, and pending
-/// requests/commands replace the view's.
+/// Reduce one pushed or read page into the open view: the transcript is
+/// reconciled by item identity and cursor (never a per-page append), the
+/// retention boundary drops pruned content, and the page's recovery metadata,
+/// control state, and pending requests/commands replace the view's.
 fn apply_page(open: &mut Open, page: &Value) {
-    let events = page["events"].as_array().cloned().unwrap_or_default();
-    // The deployed reader never repeats an event the client already has: a
-    // re-applied page contributes only the tail past the last sequence.
-    let events: Vec<Value> = events
-        .into_iter()
-        .filter(|event| {
-            event["sequence"]
-                .as_i64()
-                .is_some_and(|sequence| sequence > open.last_sequence)
-        })
-        .collect();
-    if !events.is_empty() {
-        open.items.extend(chat_live::reduce(&events));
-        open.last_sequence = events
-            .iter()
-            .filter_map(|event| event["sequence"].as_i64())
-            .max()
-            .unwrap_or(open.last_sequence);
-    }
+    chat_live::reduce_page(&mut open.timeline, page);
     // The journal is the source of truth for unsettled commands: a page
     // resolves uncertainty only with a settled receipt, never by arrival.
     if let Some(uncertain) = open.uncertain.as_ref()
@@ -300,13 +280,6 @@ fn apply_page(open: &mut Open, page: &Value) {
             open.uncertain = None;
         }
     }
-    if let Some(sequence) = events.first().and_then(|event| event["sequence"].as_i64()) {
-        open.first_sequence = Some(
-            open.first_sequence
-                .map_or(sequence, |current| current.min(sequence)),
-        );
-    }
-    open.retained_from = page["retainedFrom"].as_i64().unwrap_or(open.retained_from);
     open.has_earlier = open.has_earlier || page["hasMore"].as_bool().unwrap_or(false);
     open.truncated = page["truncated"].as_bool().unwrap_or(open.truncated);
     if let Some(session) = page["session"].as_object() {
@@ -494,9 +467,7 @@ fn live_open(state: RwSignal<Live>, rpc: LiveChat, session: LiveSession) {
             session_id: session.id.clone(),
             title: session.title.clone(),
             session: json!({}),
-            items: Vec::new(),
-            first_sequence: None,
-            retained_from: 0,
+            timeline: Timeline::default(),
             has_earlier: false,
             truncated: false,
             connection: "connected".into(),
@@ -507,12 +478,16 @@ fn live_open(state: RwSignal<Live>, rpc: LiveChat, session: LiveSession) {
             busy: true,
             error: None,
             uncertain: None,
-            last_sequence: 0,
         });
         live.generation += 1;
     });
     let generation = state.with_untracked(|live| live.generation);
-    let (open_rpc, ready, drain) = (rpc.open.clone(), rpc.ready.clone(), rpc.drain.clone());
+    let (open_rpc, ready, drain, close) = (
+        rpc.open.clone(),
+        rpc.ready.clone(),
+        rpc.drain.clone(),
+        rpc.close.clone(),
+    );
     spawn_local(async move {
         let opened = call_rpc(
             &open_rpc,
@@ -536,7 +511,17 @@ fn live_open(state: RwSignal<Live>, rpc: LiveChat, session: LiveSession) {
                 return;
             }
         };
+        // The view may have closed while the open was in flight: never leak
+        // the handle a replaced or closed view would leave registered.
+        if state.with_untracked(|live| live.generation != generation || live.open.is_none()) {
+            let _ = call_rpc(&close, &[JsValue::from_str(&handle)]).await;
+            return;
+        }
         let page = call_rpc(&ready, &[JsValue::from_str(&handle), JsValue::NULL]).await;
+        if state.with_untracked(|live| live.generation != generation || live.open.is_none()) {
+            let _ = call_rpc(&close, &[JsValue::from_str(&handle)]).await;
+            return;
+        }
         state.update(|live| {
             if live.generation != generation {
                 return;
@@ -564,10 +549,9 @@ fn live_open(state: RwSignal<Live>, rpc: LiveChat, session: LiveSession) {
 /// The push drain: poll the registry's pushes at the deployed 750 ms rhythm
 /// and apply them until the view closes or its generation moves on.
 fn start_drain(state: RwSignal<Live>, drain: Function, generation: u64) {
-    // ponytail: one interval per open view, torn down when the view closes;
-    // the preview has no timer dependency, so `setInterval` is reached
-    // through `js_sys` and the closure leaks with the page like the other
-    // preview polls.
+    // One interval per open view, torn down with `clearInterval` when the view
+    // closes or its generation moves on; the preview has no timer dependency,
+    // so the timer functions are reached through `js_sys`.
     let holder = RwSignal::new((None::<js_sys::Function>, None::<JsValue>));
     let closure = Closure::<dyn Fn()>::new(move || {
         let current = state.with_untracked(|live| live.generation);
@@ -592,13 +576,20 @@ fn start_drain(state: RwSignal<Live>, drain: Function, generation: u64) {
                     return;
                 };
                 for push in pushed.as_array().cloned().unwrap_or_default() {
-                    if push["event"].as_str() != Some("chat:events") {
-                        continue;
-                    }
                     if push["value"]["id"].as_str() != Some(handle.as_str()) {
                         continue;
                     }
-                    apply_page(open, &push["value"]);
+                    match push["event"].as_str() {
+                        Some("chat:events") => apply_page(open, &push["value"]),
+                        // A standalone control-state push applies at once,
+                        // the way the deployed gateway delivers it.
+                        Some("chat:state") => {
+                            if let Some(state) = push["value"].as_object() {
+                                apply_state(open, state);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             });
         });
@@ -606,11 +597,17 @@ fn start_drain(state: RwSignal<Live>, drain: Function, generation: u64) {
     let Ok(self_fn) = closure.into_js_value().dyn_into::<js_sys::Function>() else {
         return;
     };
-    let Some(interval) = interval_function() else {
+    // The holder must retain the *clearer*: storing the `setInterval` used to
+    // start the interval would make teardown call it again instead of clearing
+    // it, leaking the closure. Without a clearer the interval must not start.
+    let Some(clear) = global_function("clearInterval") else {
+        return;
+    };
+    let Some(interval) = global_function("setInterval") else {
         return;
     };
     if let Ok(id) = interval.call2(&JsValue::UNDEFINED, &self_fn, &JsValue::from_f64(750.0)) {
-        holder.set((Some(interval), Some(id)));
+        holder.set((Some(clear), Some(id)));
     }
 }
 
@@ -669,10 +666,10 @@ fn live_close(state: RwSignal<Live>, rpc: LiveChat) {
 /// transcript's first sequence, prepended, capped at the deployed window.
 fn live_replay(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
     let pending = state.with_untracked(|live| match live.open.as_ref() {
-        Some(open) if open.first_sequence.is_some() => {
+        Some(open) if open.timeline.first_sequence.is_some() => {
             let after = std::cmp::max(
-                open.retained_from - 1,
-                open.first_sequence.unwrap_or(1) - 201,
+                open.timeline.retained_from - 1,
+                open.timeline.first_sequence.unwrap_or(1) - 201,
             );
             Some((open.handle.clone(), after))
         }
@@ -701,20 +698,12 @@ fn live_replay(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
             };
             match page {
                 Ok(page) => {
-                    let events = page["events"].as_array().cloned().unwrap_or_default();
-                    let fresh = chat_live::reduce(&events);
-                    let mut items = fresh;
-                    items.extend(open.items.iter().cloned());
-                    open.items = items;
-                    if let Some(sequence) =
-                        events.first().and_then(|event| event["sequence"].as_i64())
-                    {
-                        open.first_sequence = Some(sequence);
-                    }
+                    // The identity reducer reconciles the older page into the
+                    // timeline; sorting by sequence keeps it ahead of the newer
+                    // events, so no manual prepend is needed.
+                    chat_live::reduce_page(&mut open.timeline, &page);
                     open.has_earlier = page["hasMore"].as_bool().unwrap_or(false);
                     open.truncated = page["truncated"].as_bool().unwrap_or(open.truncated);
-                    open.retained_from =
-                        page["retainedFrom"].as_i64().unwrap_or(open.retained_from);
                 }
                 Err(error) => open.error = Some(error),
             }
@@ -912,9 +901,7 @@ fn live_transcript(
         session_id,
         title,
         session,
-        items,
-        first_sequence,
-        retained_from,
+        timeline,
         has_earlier: _,
         truncated,
         connection,
@@ -938,9 +925,11 @@ fn live_transcript(
     let unknown_settling = settling
         .iter()
         .any(|command| command["state"].as_str() == Some("unknown"));
-    let transcript_items = items
+    let (first_sequence, retained_from) = (timeline.first_sequence, timeline.retained_from);
+    let transcript_items = timeline
+        .entries
         .into_iter()
-        .map(|item| match item {
+        .map(|entry| match entry.item {
             Item::Message { role, text } => {
                 let html = markdown(&text);
                 let label = if role == "user" { "You" } else { "Agent" };

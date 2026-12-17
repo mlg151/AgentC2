@@ -5,6 +5,7 @@
 
 use pulldown_cmark::{CowStr, Event, Parser, Tag, TagEnd, html};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::{JsCast, JsValue};
 
@@ -121,81 +122,225 @@ impl Item {
     }
 }
 
-/// Reduce one ordered run of events into display items. `message.delta`
-/// streams into the open message; the lifecycle types that carry no display
-/// value (`usage.updated`, `provider.event`) are skipped, as the deployed
-/// view does not render them as transcript lines.
-pub fn reduce(events: &[Value]) -> Vec<Item> {
-    let mut items: Vec<Item> = Vec::new();
-    for event in events {
-        let data = &event["data"];
-        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
-        match event["type"].as_str().unwrap_or_default() {
-            "message.completed" => {
+/// One timeline entry: a display item keyed by the identity the deployed
+/// reducer uses, plus the sequence that orders it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub id: String,
+    pub sequence: i64,
+    pub item: Item,
+}
+
+/// The accumulated live transcript: identity-keyed entries ordered by
+/// sequence, the window of sequences already applied, and the retention
+/// boundary the journal prunes below.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Timeline {
+    pub entries: Vec<Entry>,
+    pub first_sequence: Option<i64>,
+    pub last_sequence: i64,
+    pub retained_from: i64,
+}
+
+/// Reduce one history page into the timeline the way the deployed
+/// `reduceChatTimeline` does: reconcile events by item identity instead of
+/// appending a per-page reduce, skip events already inside the applied window,
+/// drop content the journal no longer retains, and keep the ordering by
+/// sequence.
+///
+/// `ponytail:` request/approval lines stay per-event instead of reconciling
+/// into one keyed request item — the panel reads pending requests from the
+/// page's `pendingRequests`, so a keyed request item would carry no state the
+/// panel does not already have. Message and tool events reconcile by identity,
+/// which is what stops overlapping pages from duplicating them.
+pub fn reduce_page(timeline: &mut Timeline, page: &Value) {
+    let retained_from = page["retainedFrom"]
+        .as_i64()
+        .filter(|value| *value >= 1)
+        .unwrap_or(timeline.retained_from);
+    // Content below a retention boundary that advanced is gone from the journal.
+    if retained_from > timeline.retained_from {
+        timeline
+            .entries
+            .retain(|entry| entry.sequence >= retained_from);
+    }
+    timeline.retained_from = retained_from;
+    // A first sequence below the new boundary is stale; new events recompute it.
+    if timeline
+        .first_sequence
+        .is_some_and(|first| first < retained_from)
+    {
+        timeline.first_sequence = None;
+    }
+
+    let first_known = timeline.first_sequence.unwrap_or(0);
+    let last_known = timeline.last_sequence;
+    let events = page["events"].as_array().cloned().unwrap_or_default();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for (position, entry) in timeline.entries.iter().enumerate() {
+        index.insert(entry.id.clone(), position);
+    }
+    for event in &events {
+        let sequence = event["sequence"].as_i64().unwrap_or(0);
+        // The deployed reader never repeats an event already applied.
+        if first_known > 0 && sequence >= first_known && sequence <= last_known {
+            continue;
+        }
+        timeline.first_sequence = Some(match timeline.first_sequence {
+            Some(current) if current >= retained_from => current.min(sequence),
+            _ => sequence,
+        });
+        timeline.last_sequence = timeline.last_sequence.max(sequence);
+        reconcile(&mut timeline.entries, &mut index, event, sequence);
+    }
+    if let Some(cursor) = page["cursor"].as_i64() {
+        timeline.last_sequence = timeline.last_sequence.max(cursor);
+    }
+    timeline.entries.sort_by_key(|entry| entry.sequence);
+}
+
+/// Reconcile one event into the timeline: message and tool events update the
+/// entry already carrying their identity, status lines stay per-event.
+fn reconcile(
+    entries: &mut Vec<Entry>,
+    index: &mut HashMap<String, usize>,
+    event: &Value,
+    sequence: i64,
+) {
+    let event_type = event["type"].as_str().unwrap_or_default();
+    let data = &event["data"];
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    let item_id = event["itemId"].as_str().filter(|value| !value.is_empty());
+    let identity = |prefix: &str| match item_id {
+        Some(item_id) => format!("{prefix}:{item_id}"),
+        None => format!("{prefix}:{sequence}"),
+    };
+    let existing = |id: &str| index.get(id).and_then(|&position| entries.get(position));
+    let (id, item) = match event_type {
+        "message.delta" => {
+            let id = identity("message");
+            let delta = text(&data["text"]);
+            let role = {
                 let role = text(&data["role"]);
-                let text = text(&data["text"]);
-                // The completed message is the final form of a streamed one:
-                // it replaces the open message of the same role instead of
-                // duplicating it, exactly as the deployed timeline does.
-                match items.last_mut() {
-                    Some(Item::Message {
-                        role: open,
-                        text: open_text,
-                    }) if open == &role => *open_text = text,
-                    _ => items.push(Item::Message { role, text }),
-                }
-            }
-            "message.delta" => {
-                let delta = text(&data["text"]);
-                let role = text(&data["role"]);
-                // A delta streams into the open message only while the roles
-                // match; a role change starts a new one, as the deployed
-                // timeline reducer does.
-                match items.last_mut() {
-                    Some(Item::Message {
-                        role: open,
-                        text: open_text,
-                    }) if open == &role => open_text.push_str(&delta),
-                    _ => items.push(Item::Message { role, text: delta }),
-                }
-            }
-            "tool.started" => items.push(Item::Tool {
-                name: text(&data["name"]),
-                phase: ToolPhase::Started,
-                detail: text(&data["input"]),
-            }),
-            "tool.completed" => items.push(Item::Tool {
-                name: text(&data["name"]),
-                phase: if data["isError"] == Value::Bool(true) {
-                    ToolPhase::Failed
+                if role.is_empty() {
+                    "assistant".to_owned()
                 } else {
-                    ToolPhase::Completed
+                    role
+                }
+            };
+            // Stream into the message already carrying this identity; a
+            // completed message is never reopened, because `reduce_page` skips
+            // events inside the applied window and the journal orders deltas
+            // before the completion.
+            let next = match existing(&id) {
+                Some(Entry {
+                    item: Item::Message { text: current, .. },
+                    ..
+                }) => Item::Message {
+                    role,
+                    text: format!("{current}{delta}"),
                 },
-                detail: text(&data["output"]),
-            }),
-            "approval.requested" => items.push(Item::Status {
+                _ => Item::Message { role, text: delta },
+            };
+            (id, next)
+        }
+        "message.completed" => {
+            let id = identity("message");
+            (
+                id,
+                Item::Message {
+                    role: text(&data["role"]),
+                    text: text(&data["text"]),
+                },
+            )
+        }
+        "tool.started" => {
+            let id = identity("tool");
+            // A tool that already settled keeps its settled phase and output;
+            // a fresh start opens the running line with its input.
+            let (phase, detail) = match existing(&id) {
+                Some(Entry {
+                    item: Item::Tool { phase, detail, .. },
+                    ..
+                }) if matches!(phase, ToolPhase::Completed | ToolPhase::Failed) => {
+                    (*phase, detail.clone())
+                }
+                _ => (ToolPhase::Started, String::new()),
+            };
+            (
+                id,
+                Item::Tool {
+                    name: text(&data["name"]),
+                    phase,
+                    detail,
+                },
+            )
+        }
+        "tool.completed" => {
+            let id = identity("tool");
+            let phase = if data["isError"] == Value::Bool(true) {
+                ToolPhase::Failed
+            } else {
+                ToolPhase::Completed
+            };
+            (
+                id,
+                Item::Tool {
+                    name: text(&data["name"]),
+                    phase,
+                    detail: text(&data["output"]),
+                },
+            )
+        }
+        "approval.requested" => (
+            format!("status:approval:{sequence}"),
+            Item::Status {
                 text: "An action needs your approval".to_owned(),
-            }),
-            "question.requested" => items.push(Item::Status {
+            },
+        ),
+        "question.requested" => (
+            format!("status:question:{sequence}"),
+            Item::Status {
                 text: "The agent has a question".to_owned(),
-            }),
-            "request.resolved" => items.push(Item::Status {
+            },
+        ),
+        "request.resolved" => (
+            format!("status:resolved:{sequence}"),
+            Item::Status {
                 text: "A pending request was resolved".to_owned(),
-            }),
-            "turn.completed" => items.push(Item::Status {
+            },
+        ),
+        "turn.completed" => (
+            format!("status:turn:{sequence}"),
+            Item::Status {
                 text: "Turn completed".to_owned(),
-            }),
-            "session.updated" => items.push(Item::Status {
+            },
+        ),
+        "session.updated" => (
+            format!("status:session:{sequence}"),
+            Item::Status {
                 text: format!("Session state: {}", text(&data["state"])),
-            }),
-            "error" => items.push(Item::Status {
+            },
+        ),
+        "error" => (
+            format!("status:error:{sequence}"),
+            Item::Status {
                 text: format!("Error: {}", text(&data["message"])),
-            }),
-            // `usage.updated` and `provider.event` carry no transcript line.
-            _ => {}
+            },
+        ),
+        // `usage.updated` and `provider.event` carry no transcript line.
+        _ => return,
+    };
+    match index.get(&id) {
+        Some(&position) => {
+            entries[position].item = item;
+            entries[position].sequence = entries[position].sequence.min(sequence);
+        }
+        None => {
+            index.insert(id.clone(), entries.len());
+            entries.push(Entry { id, sequence, item });
         }
     }
-    items
 }
 
 /// A fresh v4 command ID. The gateway validates the UUID shape before
@@ -361,8 +506,16 @@ pub fn pending_commands(page: &Value) -> Vec<Value> {
 mod tests {
     use super::*;
 
-    fn event(event_type: &str, data: Value) -> Value {
-        json!({"type": event_type, "data": data})
+    fn event(sequence: i64, event_type: &str, data: Value) -> Value {
+        json!({"sequence": sequence, "type": event_type, "data": data, "itemId": null, "turnId": null})
+    }
+
+    fn item_event(sequence: i64, item_id: &str, event_type: &str, data: Value) -> Value {
+        json!({"sequence": sequence, "type": event_type, "data": data, "itemId": item_id, "turnId": null})
+    }
+
+    fn page(events: Value, retained_from: i64, cursor: i64) -> Value {
+        json!({"events": events, "retainedFrom": retained_from, "cursor": cursor})
     }
 
     #[test]
@@ -424,28 +577,261 @@ mod tests {
     }
 
     #[test]
+    fn a_started_and_completed_tool_reconcile_into_one_item() {
+        // The deployed reducer keys a tool by its item identity, so a started
+        // and completed event are one line transitioning to done — not two.
+        let mut timeline = Timeline::default();
+        reduce_page(
+            &mut timeline,
+            &page(
+                json!([item_event(
+                    1,
+                    "t1",
+                    "tool.started",
+                    json!({"name": "shell", "input": "echo hi"})
+                )]),
+                1,
+                1,
+            ),
+        );
+        reduce_page(
+            &mut timeline,
+            &page(
+                json!([item_event(
+                    2,
+                    "t1",
+                    "tool.completed",
+                    json!({"name": "shell", "output": "hi", "isError": false})
+                )]),
+                1,
+                2,
+            ),
+        );
+        assert_eq!(timeline.entries.len(), 1);
+        assert_eq!(
+            timeline.entries[0].item,
+            Item::Tool {
+                name: "shell".into(),
+                phase: ToolPhase::Completed,
+                detail: "hi".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_streamed_message_completed_replaces_the_stream() {
+        let mut timeline = Timeline::default();
+        reduce_page(
+            &mut timeline,
+            &page(
+                json!([
+                    item_event(
+                        1,
+                        "m1",
+                        "message.delta",
+                        json!({"role": "assistant", "text": "Hel"})
+                    ),
+                    item_event(
+                        2,
+                        "m1",
+                        "message.delta",
+                        json!({"role": "assistant", "text": "lo"})
+                    ),
+                ]),
+                1,
+                2,
+            ),
+        );
+        reduce_page(
+            &mut timeline,
+            &page(
+                json!([item_event(
+                    3,
+                    "m1",
+                    "message.completed",
+                    json!({"role": "assistant", "text": "Hello"})
+                )]),
+                1,
+                3,
+            ),
+        );
+        assert_eq!(timeline.entries.len(), 1);
+        assert_eq!(
+            timeline.entries[0].item,
+            Item::Message {
+                role: "assistant".into(),
+                text: "Hello".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_delta_without_an_open_message_starts_one() {
+        let mut timeline = Timeline::default();
+        reduce_page(
+            &mut timeline,
+            &page(
+                json!([event(
+                    1,
+                    "message.delta",
+                    json!({"role": "assistant", "text": "streamed"})
+                )]),
+                1,
+                1,
+            ),
+        );
+        assert_eq!(
+            timeline.entries[0].item,
+            Item::Message {
+                role: "assistant".into(),
+                text: "streamed".into()
+            }
+        );
+    }
+
+    #[test]
+    fn overlapping_pages_do_not_duplicate_events() {
+        let mut timeline = Timeline::default();
+        reduce_page(
+            &mut timeline,
+            &page(
+                json!([event(
+                    1,
+                    "message.completed",
+                    json!({"role": "user", "text": "hi"})
+                )]),
+                1,
+                1,
+            ),
+        );
+        // An overlapping re-read carries the applied event plus a new one.
+        reduce_page(
+            &mut timeline,
+            &page(
+                json!([
+                    event(
+                        1,
+                        "message.completed",
+                        json!({"role": "user", "text": "hi"})
+                    ),
+                    event(
+                        2,
+                        "message.completed",
+                        json!({"role": "assistant", "text": "hey"})
+                    ),
+                ]),
+                1,
+                2,
+            ),
+        );
+        assert_eq!(timeline.entries.len(), 2);
+    }
+
+    #[test]
+    fn pruned_content_is_removed_when_retention_advances() {
+        let mut timeline = Timeline::default();
+        reduce_page(
+            &mut timeline,
+            &page(
+                json!([
+                    event(1, "message.completed", json!({"role": "user", "text": "a"})),
+                    event(2, "message.completed", json!({"role": "user", "text": "b"})),
+                    event(3, "message.completed", json!({"role": "user", "text": "c"})),
+                ]),
+                1,
+                3,
+            ),
+        );
+        assert_eq!(timeline.entries.len(), 3);
+        // The journal retained from sequence 2: the first entry is gone.
+        reduce_page(&mut timeline, &page(json!([]), 2, 3));
+        assert_eq!(timeline.entries.len(), 2);
+        assert!(timeline.entries.iter().all(|entry| entry.sequence >= 2));
+    }
+
+    #[test]
+    fn entries_stay_sorted_by_sequence() {
+        let mut timeline = Timeline::default();
+        reduce_page(
+            &mut timeline,
+            &page(
+                json!([
+                    event(5, "message.completed", json!({"role": "user", "text": "e"})),
+                    event(3, "message.completed", json!({"role": "user", "text": "c"})),
+                ]),
+                1,
+                5,
+            ),
+        );
+        let sequences: Vec<i64> = timeline
+            .entries
+            .iter()
+            .map(|entry| entry.sequence)
+            .collect();
+        assert_eq!(sequences, vec![3, 5]);
+    }
+
+    #[test]
     fn the_journal_reduces_into_messages_tools_and_statuses() {
-        let items = reduce(&[
-            event("message.completed", json!({"role": "user", "text": "hi"})),
-            event("message.delta", json!({"role": "assistant", "text": "Hel"})),
-            event("message.delta", json!({"role": "assistant", "text": "lo"})),
-            event(
-                "message.completed",
-                json!({"role": "assistant", "text": "Hello"}),
+        let mut timeline = Timeline::default();
+        reduce_page(
+            &mut timeline,
+            &page(
+                json!([
+                    event(
+                        1,
+                        "message.completed",
+                        json!({"role": "user", "text": "hi"})
+                    ),
+                    item_event(
+                        2,
+                        "m1",
+                        "message.delta",
+                        json!({"role": "assistant", "text": "Hel"})
+                    ),
+                    item_event(
+                        3,
+                        "m1",
+                        "message.delta",
+                        json!({"role": "assistant", "text": "lo"})
+                    ),
+                    item_event(
+                        4,
+                        "m1",
+                        "message.completed",
+                        json!({"role": "assistant", "text": "Hello"})
+                    ),
+                    item_event(
+                        5,
+                        "t1",
+                        "tool.started",
+                        json!({"name": "shell", "input": "echo hi"})
+                    ),
+                    item_event(
+                        6,
+                        "t1",
+                        "tool.completed",
+                        json!({"name": "shell", "output": "hi", "isError": false})
+                    ),
+                    item_event(
+                        7,
+                        "t2",
+                        "tool.completed",
+                        json!({"name": "rm", "output": "no", "isError": true})
+                    ),
+                    event(8, "turn.completed", json!({})),
+                    event(9, "usage.updated", json!({"tokens": 10})),
+                    event(10, "provider.event", json!({"raw": true})),
+                ]),
+                1,
+                8,
             ),
-            event("tool.started", json!({"name": "shell", "input": "echo hi"})),
-            event(
-                "tool.completed",
-                json!({"name": "shell", "output": "hi", "isError": false}),
-            ),
-            event(
-                "tool.completed",
-                json!({"name": "rm", "output": "no", "isError": true}),
-            ),
-            event("turn.completed", json!({})),
-            event("usage.updated", json!({"tokens": 10})),
-            event("provider.event", json!({"raw": true})),
-        ]);
+        );
+        let items: Vec<Item> = timeline
+            .entries
+            .iter()
+            .map(|entry| entry.item.clone())
+            .collect();
         assert_eq!(
             items,
             vec![
@@ -456,11 +842,6 @@ mod tests {
                 Item::Message {
                     role: "assistant".into(),
                     text: "Hello".into()
-                },
-                Item::Tool {
-                    name: "shell".into(),
-                    phase: ToolPhase::Started,
-                    detail: "echo hi".into()
                 },
                 Item::Tool {
                     name: "shell".into(),
@@ -476,21 +857,6 @@ mod tests {
                     text: "Turn completed".into()
                 },
             ]
-        );
-    }
-
-    #[test]
-    fn a_delta_without_an_open_message_starts_one() {
-        let items = reduce(&[event(
-            "message.delta",
-            json!({"role": "assistant", "text": "streamed"}),
-        )]);
-        assert_eq!(
-            items,
-            vec![Item::Message {
-                role: "assistant".into(),
-                text: "streamed".into()
-            }]
         );
     }
 
