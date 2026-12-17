@@ -124,6 +124,11 @@ impl SpecopsHost for PreviewHost {
 pub struct Orchestration {
     pub centcom: Mutex<CentcomEngine>,
     pub specops: Mutex<SpecopsEngine>,
+    /// Held for the store's lifetime: an exclusive `flock` on `owner.lock`
+    /// so a second preview instance can never open (or race) the same store
+    /// while one is live. The kernel releases it on drop or process exit,
+    /// so a crash cannot leave a stale ownership claim behind.
+    owner: std::fs::File,
 }
 
 impl Orchestration {
@@ -138,6 +143,23 @@ impl Orchestration {
 
     pub fn open(home: &Path) -> Result<Self, String> {
         let base = Self::preview_directory(home);
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let owner = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(base.join("owner.lock"))
+            .map_err(|error| format!("preview owner lock: {error}"))?;
+        // Fail closed while any other live instance owns this store: a
+        // staged approval is only durable under a single writer.
+        if unsafe { libc::flock(owner.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(
+                "another preview instance already owns this store; refusing to share it"
+                    .to_string(),
+            );
+        }
         let centcom = CentcomEngine::open_with(
             base.join("centcom"),
             default_operations(),
@@ -148,6 +170,7 @@ impl Orchestration {
         Ok(Self {
             centcom: Mutex::new(centcom),
             specops: Mutex::new(specops),
+            owner,
         })
     }
 }
@@ -242,6 +265,62 @@ mod tests {
                 .as_object()
                 .unwrap()
                 .contains_key("recon")
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// The preview store is single-owner: a second live open fails closed,
+    /// and a restart reopens the same committed state without ever creating
+    /// or touching the deployed store.
+    #[test]
+    fn preview_store_is_single_owner_and_restarts_without_deployed_store() {
+        let home = std::env::temp_dir().join(format!(
+            "agentc2-preview-owner-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let base = Orchestration::preview_directory(&home);
+        std::fs::create_dir_all(base.join("centcom")).unwrap();
+        std::fs::create_dir_all(base.join("specops")).unwrap();
+        std::fs::write(
+            base.join("centcom").join("centcom.json"),
+            r#"{"version":1,"status":"idle","costUsd":0.0,"directives":[{"version":1,"id":"b7f3a9c2d1e4f6a8b0c2d4e6f8a0b2c4","kind":"agentc2.action","operation":"unit.stop","params":{"operation":"unit.stop","input":{"key":"fixture-unit-01"}},"preconditions":{},"binding":{"version":1,"evidenceHash":"48d9ba80733ec78651f5ebaea2827eb3680c0f949f03629a7d2d539a03b1d8f6"},"state":"pending","createdAt":0,"resolvedAt":null,"error":null}],"auditLog":[],"outcomes":[],"pendingAlerts":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(base.join("specops").join("runs.json"), "[]").unwrap();
+        let first = Orchestration::open(&home).expect("first open owns the store");
+        assert!(
+            Orchestration::open(&home).is_err(),
+            "a second live owner must be refused while the first holds the lock"
+        );
+        first
+            .centcom
+            .lock()
+            .unwrap()
+            .decide_directive("b7f3a9c2d1e4f6a8b0c2d4e6f8a0b2c4", "approve")
+            .expect("bound directive approves");
+        drop(first);
+        let reopened = Orchestration::open(&home).expect("restart reopens the store");
+        let state = reopened.centcom.lock().unwrap().public_state();
+        assert_eq!(
+            state["directives"].as_array().unwrap().len(),
+            1,
+            "committed decision survives the restart"
+        );
+        assert_eq!(
+            state["directives"].as_array().unwrap()[0]["state"],
+            json!("uncertain")
+        );
+        assert!(
+            !home.join(".agentc2").exists(),
+            "the deployed store is never created by the preview"
+        );
+        assert!(
+            base.join("owner.lock").exists(),
+            "the single-owner lock file lives in the preview store"
         );
         std::fs::remove_dir_all(&home).ok();
     }
