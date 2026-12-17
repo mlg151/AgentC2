@@ -206,34 +206,50 @@ function mountPeerSync(workspace) {
     <p>Share settings, layout, and notes with a paired desktop over the private network. This desktop is the only one that may write its own workspace; a peer's changes are deferred while a session is attached.</p>
     <form data-role="config">
       <label>Device name <input name="deviceName" maxlength="60"></label>
-      <label>Bind address <input name="bindAddress" value="0.0.0.0" size="16"></label>
-      <label>Port <input name="port" value="43128" type="number" min="1024" max="65535"></label>
+      <label>Bind address <input name="bindAddress" size="16" placeholder="127.0.0.1"></label>
+      <label>Port <input name="port" type="number" min="0" max="65535" placeholder="0 for any free port"></label>
       <label><input type="checkbox" name="enabled"> Enable desktop sync</label>
       <button type="submit">Save</button>
     </form>
     <p role="status"></p>
+    <p data-role="pairing" hidden></p>
+    <p data-role="notice" role="note"></p>
     <button type="button" data-action="pair" disabled>Pair a desktop</button>
     <form data-role="connect">
-      <label>Peer URL <input name="url" placeholder="ws://100.64.0.2:43128/sync" size="32"></label>
-      <label>Pairing code <input name="code" maxlength="64" size="20"></label>
+      <label>Peer URL <input name="url" type="url" size="32" placeholder="ws://100.64.0.2:43128/peer-sync"></label>
+      <label>Pairing code <input name="code" type="password" autocomplete="off" maxlength="64" size="20"></label>
       <button type="submit">Connect</button>
     </form>
     <ul data-role="peers"></ul>`;
   const status = panel.querySelector('[role=status]');
+  const pairing = panel.querySelector('[data-role=pairing]');
+  const notice = panel.querySelector('[data-role=notice]');
   const peers = panel.querySelector('[data-role=peers]');
+  // One-shot feedback (an error, a pulled tab list) must survive the poll that
+  // runs every few seconds, so it lives outside the polled status line.
+  const say = (text) => { notice.textContent = text; };
   const form = panel.querySelector('form');
   let current;
   async function refresh() {
     try {
       current = await invoke('peer_sync_status');
     } catch (error) {
-      status.textContent = `Desktop sync unavailable: ${error}`;
+      say(`Desktop sync unavailable: ${error}`);
       return;
     }
     status.textContent = current.running
       ? `Listening on ${current.address}`
       : current.enabled ? (current.error || 'Enabled, not yet listening') : 'Disabled';
     panel.querySelector('[data-action=pair]').disabled = !current.running;
+    // Status reports the saved configuration plus the port the listener bound,
+    // so preserve the bound port while the user is mid-edit rather than
+    // overwriting their draft on every poll.
+    if (!form.dataset.dirty) {
+      form.deviceName.value = current.deviceName || '';
+      form.bindAddress.value = current.bindAddress || '127.0.0.1';
+      form.port.value = current.port || 0;
+      form.enabled.checked = current.enabled === true;
+    }
     peers.replaceChildren(...(current.peers || []).map((peer) => {
       const row = document.createElement('li');
       row.textContent = `${peer.name || peer.id} · ${peer.connected ? 'connected' : 'offline'}${peer.error ? ` · ${peer.error}` : ''} `;
@@ -242,8 +258,8 @@ function mountPeerSync(workspace) {
       pull.textContent = 'Pull tabs';
       pull.onclick = async () => {
         pull.disabled = true;
-        try { await invoke('peer_sync_pull_tabs', { id: peer.id }); status.textContent = `Pulled tabs from ${peer.name || peer.id}`; }
-        catch (error) { status.textContent = String(error); }
+        try { await invoke('peer_sync_pull_tabs', { id: peer.id }); say(`Pulled tabs from ${peer.name || peer.id}`); }
+        catch (error) { say(String(error)); }
         finally { pull.disabled = false; void refresh(); }
       };
       const revoke = document.createElement('button');
@@ -252,13 +268,14 @@ function mountPeerSync(workspace) {
       revoke.onclick = async () => {
         revoke.disabled = true;
         try { await invoke('peer_sync_revoke', { id: peer.id }); }
-        catch (error) { status.textContent = String(error); }
+        catch (error) { say(String(error)); }
         finally { revoke.disabled = false; void refresh(); }
       };
       row.append(pull, revoke);
       return row;
     }));
   }
+  form.oninput = () => { form.dataset.dirty = '1'; };
   form.onsubmit = async (event) => {
     event.preventDefault();
     const data = new FormData(form);
@@ -268,7 +285,7 @@ function mountPeerSync(workspace) {
         deviceName: data.get('deviceName'), bindAddress: data.get('bindAddress'),
         port: Number(data.get('port')),
       } });
-    } catch (error) { status.textContent = String(error); }
+    } catch (error) { say(String(error)); }
     void refresh();
   };
   const connectForm = panel.querySelector('form[data-role=connect]');
@@ -277,19 +294,22 @@ function mountPeerSync(workspace) {
     const data = new FormData(connectForm);
     const url = String(data.get('url') || '').trim();
     const code = String(data.get('code') || '').trim();
-    if (!url || !code) { status.textContent = 'Enter the peer URL and its pairing code.'; return; }
+    if (!url || !code) { say('Enter the peer URL and its pairing code.'); return; }
     try {
       await invoke('peer_sync_connect', { url, code });
       connectForm.reset();
-      status.textContent = 'Paired. The two desktops will exchange shared records.';
-    } catch (error) { status.textContent = String(error); }
+      say('Paired. The two desktops will exchange shared records.');
+    } catch (error) { say(String(error)); }
     void refresh();
   };
   panel.querySelector('[data-action=pair]').onclick = async () => {
     try {
       const code = await invoke('peer_sync_pair');
-      status.textContent = `Pairing code ${code.code} valid until ${new Date(code.expiresAt).toLocaleTimeString()} at ${code.url}. Enter it on the other desktop with Connect.`;
-    } catch (error) { status.textContent = String(error); }
+      pairing.hidden = false;
+      pairing.textContent = `Pairing code ${code.code} (valid until ${new Date(code.expiresAt).toLocaleTimeString()}). On the other desktop, enter ${code.url} with this code and choose Connect.`;
+      // A single-use code should not linger in the panel after it expires.
+      setTimeout(() => { pairing.hidden = true; pairing.textContent = ''; }, Math.max(0, code.expiresAt - Date.now()));
+    } catch (error) { say(String(error)); }
   };
   setInterval(() => { if (document.visibilityState === 'visible') void refresh(); }, 3000);
   void refresh();
