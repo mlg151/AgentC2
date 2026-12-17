@@ -13,7 +13,7 @@
 use std::{sync::Arc, time::Duration};
 
 use agentc2_core::{peer_sync::PeerSync, workspace_store::WorkspaceStore};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// One isolated desktop installation: its own workspace store and peer-sync
 /// state directory, exactly as a real install has its own user-data folder.
@@ -29,8 +29,7 @@ impl Node {
     fn new() -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = Arc::new(
-            WorkspaceStore::open(&dir.path().join("workspace.json"))
-                .expect("open workspace store"),
+            WorkspaceStore::open(&dir.path().join("workspace.json")).expect("open workspace store"),
         );
         let sync = PeerSync::open(dir.path(), Arc::clone(&store)).expect("open peer sync");
         Node { dir, store, sync }
@@ -49,7 +48,10 @@ impl Node {
     }
 
     fn id(&self) -> String {
-        self.sync.status()["id"].as_str().expect("peer id").to_owned()
+        self.sync.status()["id"]
+            .as_str()
+            .expect("peer id")
+            .to_owned()
     }
 
     /// Poll `check` until it holds or the timeout expires, yielding to the
@@ -127,10 +129,11 @@ fn hosts_of(document: &Value) -> Vec<Value> {
 }
 
 fn has_host(node: &Node, id: &str) -> bool {
-    node.store
-        .document()
-        .ok()
-        .is_some_and(|document| hosts_of(&document).iter().any(|host| host.get("id").and_then(Value::as_str) == Some(id)))
+    node.store.document().ok().is_some_and(|document| {
+        hosts_of(&document)
+            .iter()
+            .any(|host| host.get("id").and_then(Value::as_str) == Some(id))
+    })
 }
 
 #[tokio::test]
@@ -246,9 +249,8 @@ async fn restart_reconciles_without_losing_peers_or_data() {
     let dir = tempfile::tempdir().expect("temp dir");
     // First run: configure and pair with a second install so the persisted
     // trust store gains exactly one peer.
-    let a_store = Arc::new(
-        WorkspaceStore::open(&dir.path().join("workspace.json")).expect("open store"),
-    );
+    let a_store =
+        Arc::new(WorkspaceStore::open(&dir.path().join("workspace.json")).expect("open store"));
     let a = PeerSync::open(dir.path(), Arc::clone(&a_store)).expect("open sync");
     a.configure(&json!({
         "enabled": true, "bindAddress": "127.0.0.1", "port": 0, "deviceName": "alpha",
@@ -285,9 +287,8 @@ async fn restart_reconciles_without_losing_peers_or_data() {
     // store stands in for the freshly launched application; the peer-sync
     // state must come back intact — same identity, one peer, no duplication.
     let fresh = tempfile::tempdir().expect("fresh dir");
-    let reopened_store = Arc::new(
-        WorkspaceStore::open(&fresh.path().join("workspace.json")).expect("reopen store"),
-    );
+    let reopened_store =
+        Arc::new(WorkspaceStore::open(&fresh.path().join("workspace.json")).expect("reopen store"));
     let reopened = PeerSync::open(dir.path(), Arc::clone(&reopened_store)).expect("reopen sync");
     let status = reopened.status();
     assert_eq!(
@@ -325,11 +326,11 @@ async fn loads_an_upgraded_deployed_installation() {
         "records": {},
         "clock": 0,
     });
-    std::fs::write(dir.path().join("peer-sync.json"), saved.to_string()).expect("write saved state");
+    std::fs::write(dir.path().join("peer-sync.json"), saved.to_string())
+        .expect("write saved state");
 
-    let store = Arc::new(
-        WorkspaceStore::open(&dir.path().join("workspace.json")).expect("open store"),
-    );
+    let store =
+        Arc::new(WorkspaceStore::open(&dir.path().join("workspace.json")).expect("open store"));
     let sync = PeerSync::open(dir.path(), store).expect("load upgraded state");
     let status = sync.status();
     assert_eq!(status["id"].as_str(), Some(peer_id.as_str()));

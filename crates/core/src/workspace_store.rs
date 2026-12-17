@@ -455,8 +455,9 @@ impl WorkspaceStore {
                 for rows in units.values_mut() {
                     if let Some(list) = rows.as_array_mut() {
                         list.retain(|unit| {
-                            !deleted
-                                .contains(unit.get("key").and_then(Value::as_str).unwrap_or_default())
+                            !deleted.contains(
+                                unit.get("key").and_then(Value::as_str).unwrap_or_default(),
+                            )
                         });
                     }
                 }
