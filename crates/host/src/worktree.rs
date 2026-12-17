@@ -70,7 +70,9 @@ enum Outcome {
         stderr: Vec<u8>,
     },
     TimedOut,
-    LimitExceeded,
+    LimitExceeded {
+        stderr: bool,
+    },
 }
 
 enum Chunk {
@@ -82,7 +84,7 @@ enum Chunk {
 fn spawn_reader<R: Read + Send + 'static>(
     stream: Option<R>,
     is_stdout: bool,
-    sender: mpsc::Sender<Chunk>,
+    sender: mpsc::SyncSender<Chunk>,
 ) {
     thread::spawn(move || {
         let mut stream = match stream {
@@ -119,6 +121,14 @@ fn run_capped(
     stderr_limit: usize,
 ) -> io::Result<Outcome> {
     let mut command = Command::new(program);
+    if program == "git" {
+        command
+            .args(["-c", "core.fsmonitor=false"])
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_WORK_TREE");
+    }
     command
         .args(args)
         .stdin(if stdin.is_some() {
@@ -138,7 +148,7 @@ fn run_capped(
             let _ = sink.write_all(&data);
         });
     }
-    let (sender, receiver) = mpsc::channel::<Chunk>();
+    let (sender, receiver) = mpsc::sync_channel::<Chunk>(4);
     spawn_reader(child.stdout.take(), true, sender.clone());
     spawn_reader(child.stderr.take(), false, sender.clone());
     drop(sender);
@@ -155,7 +165,7 @@ fn run_capped(
                     if stdout.len() > stdout_limit {
                         let _ = child.kill();
                         let _ = child.wait();
-                        return Ok(Outcome::LimitExceeded);
+                        return Ok(Outcome::LimitExceeded { stderr: false });
                     }
                 }
                 Ok(Chunk::Err(bytes)) => {
@@ -163,7 +173,7 @@ fn run_capped(
                     if stderr.len() > stderr_limit {
                         let _ = child.kill();
                         let _ = child.wait();
-                        return Ok(Outcome::LimitExceeded);
+                        return Ok(Outcome::LimitExceeded { stderr: true });
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -171,14 +181,24 @@ fn run_capped(
             }
         }
         if let Some(code) = child.try_wait()? {
-            // The child exited: collect the remaining buffered output with a
-            // short bounded drain so a descendant cannot strand us.
-            let drain_deadline = Instant::now() + Duration::from_millis(250);
-            while Instant::now() < drain_deadline {
-                match receiver.recv_timeout(Duration::from_millis(10)) {
-                    Ok(Chunk::Out(bytes)) => stdout.extend_from_slice(&bytes),
-                    Ok(Chunk::Err(bytes)) => stderr.extend_from_slice(&bytes),
-                    Err(_) => break,
+            // A descendant could keep the pipe open. A timed-out or
+            // truncated drain is never a successful Git/tmux snapshot.
+            loop {
+                match receiver.recv_timeout(timeout.saturating_sub(start.elapsed())) {
+                    Ok(Chunk::Out(bytes)) => {
+                        stdout.extend_from_slice(&bytes);
+                        if stdout.len() > stdout_limit {
+                            return Ok(Outcome::LimitExceeded { stderr: false });
+                        }
+                    }
+                    Ok(Chunk::Err(bytes)) => {
+                        stderr.extend_from_slice(&bytes);
+                        if stderr.len() > stderr_limit {
+                            return Ok(Outcome::LimitExceeded { stderr: true });
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => return Ok(Outcome::TimedOut),
                 }
             }
             return Ok(Outcome::Done {
@@ -200,7 +220,7 @@ fn run_capped(
 /// back as exit code 127/124 with a message on stderr.
 fn run_tolerant(program: &str, args: &[&str], timeout: Duration) -> (i32, Vec<u8>, Vec<u8>) {
     let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
-    match run_capped(program, &args, None, timeout, usize::MAX, usize::MAX) {
+    match run_capped(program, &args, None, timeout, 2 * 1024 * 1024, STDERR_LIMIT) {
         Ok(Outcome::Done {
             code,
             stdout,
@@ -211,7 +231,11 @@ fn run_tolerant(program: &str, args: &[&str], timeout: Duration) -> (i32, Vec<u8
             Vec::new(),
             format!("Command timed out: {program}").into_bytes(),
         ),
-        Ok(Outcome::LimitExceeded) => (124, Vec::new(), Vec::new()),
+        Ok(Outcome::LimitExceeded { .. }) => (
+            124,
+            Vec::new(),
+            b"Repository command output exceeded the size limit".to_vec(),
+        ),
         Err(_) => (
             127,
             Vec::new(),
@@ -258,107 +282,31 @@ fn diff_git(
     data: Option<&[u8]>,
     limit: usize,
 ) -> Result<Vec<u8>, String> {
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(worktree)
-        .args(args)
-        .stdin(if data.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => return Err(format!("Git diff failed: {error}")),
-    };
-    if let Some(data) = data {
-        let data = data.to_vec();
-        let mut sink = child.stdin.take().expect("piped stdin");
-        thread::spawn(move || {
-            let _ = sink.write_all(&data);
-        });
-    }
-    let (sender, receiver) = mpsc::channel::<Chunk>();
-    spawn_reader(child.stdout.take(), true, sender.clone());
-    spawn_reader(child.stderr.take(), false, sender.clone());
-    drop(sender);
-    let mut stdout: Vec<u8> = Vec::new();
-    let mut stderr: Vec<u8> = Vec::new();
-    let start = Instant::now();
-    loop {
-        loop {
-            match receiver.try_recv() {
-                Ok(Chunk::Out(bytes)) => {
-                    stdout.extend_from_slice(&bytes);
-                    if stdout.len() > limit {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err("Diff exceeds the 512 KB display limit".to_owned());
-                    }
-                }
-                Ok(Chunk::Err(bytes)) => {
-                    stderr.extend_from_slice(&bytes);
-                    if stderr.len() > STDERR_LIMIT {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err("Git diff error output exceeds 8 KB".to_owned());
-                    }
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => break,
-            }
+    let args: Vec<_> = [OsStr::new("-C"), worktree]
+        .into_iter()
+        .chain(args.iter().copied())
+        .collect();
+    match run_capped("git", &args, data, DIFF_TIMEOUT, limit, STDERR_LIMIT)
+        .map_err(|error| format!("Git diff failed: {error}"))?
+    {
+        Outcome::Done {
+            code: 0, stdout, ..
+        } => Ok(stdout),
+        Outcome::Done { stderr, .. } => {
+            let message: String = String::from_utf8_lossy(&stderr).chars().take(500).collect();
+            Err(if message.is_empty() {
+                "Git diff failed".to_owned()
+            } else {
+                message
+            })
         }
-        if let Some(code) = child.try_wait().map_err(|error| error.to_string())? {
-            // The process has exited, so both pipes are at EOF and the
-            // readers finish on their own. Drain until the channel
-            // disconnects: a deadline here could publish a partial
-            // snapshot on a loaded machine. The same caps apply, because
-            // the tail of a huge diff is still part of the output.
-            loop {
-                match receiver.recv() {
-                    Ok(Chunk::Out(bytes)) => {
-                        stdout.extend_from_slice(&bytes);
-                        if stdout.len() > limit {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return Err("Diff exceeds the 512 KB display limit".to_owned());
-                        }
-                    }
-                    Ok(Chunk::Err(bytes)) => {
-                        stderr.extend_from_slice(&bytes);
-                        if stderr.len() > STDERR_LIMIT {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return Err("Git diff error output exceeds 8 KB".to_owned());
-                        }
-                    }
-                    // std::sync::mpsc hands back Err only when every
-                    // sender is gone, which is the readers' EOF.
-                    Err(_) => break,
-                }
-            }
-            if code.code().unwrap_or(-1) != 0 {
-                let message = String::from_utf8_lossy(&stderr)
-                    .chars()
-                    .take(500)
-                    .collect::<String>();
-                return Err(if message.is_empty() {
-                    "Git diff failed".to_owned()
-                } else {
-                    message
-                });
-            }
-            return Ok(stdout);
+        Outcome::TimedOut => Err("Git diff timed out".to_owned()),
+        Outcome::LimitExceeded { stderr: false } => {
+            Err("Diff exceeds the 512 KB display limit".to_owned())
         }
-        if start.elapsed() >= DIFF_TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Git diff timed out".to_owned());
+        Outcome::LimitExceeded { stderr: true } => {
+            Err("Git diff error output exceeds 8 KB".to_owned())
         }
-        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -374,6 +322,74 @@ fn tmux_option(name: &str, option: &str) -> String {
     } else {
         String::new()
     }
+}
+
+/// Resolve the exact name without tmux suffix/prefix matching. An unknown
+/// lookup is not evidence of absence for archive.
+fn tmux_sessions() -> Result<Vec<(String, String)>, String> {
+    let unknown =
+        || "Tmux session ownership could not be verified; refresh before acting".to_owned();
+    let result = run_capped(
+        "tmux",
+        &[
+            OsStr::new("list-sessions"),
+            OsStr::new("-F"),
+            OsStr::new("#{session_id}\t#{session_name}"),
+        ],
+        None,
+        TMUX_TIMEOUT,
+        64 * 1024,
+        STDERR_LIMIT,
+    )
+    .map_err(|_| unknown())?;
+    let Outcome::Done {
+        code,
+        stdout,
+        stderr,
+    } = result
+    else {
+        return Err(unknown());
+    };
+    if code == 0 {
+        let mut sessions = Vec::new();
+        for line in std::str::from_utf8(&stdout).map_err(|_| unknown())?.lines() {
+            let (id, session_name) = line.split_once('\t').ok_or_else(unknown)?;
+            if !id.strip_prefix('$').is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            }) {
+                return Err(unknown());
+            }
+            sessions.push((id.to_owned(), session_name.to_owned()));
+        }
+        return Ok(sessions);
+    }
+    let stderr = String::from_utf8_lossy(&stderr);
+    if code == 1
+        && (stderr.starts_with("no server running on ")
+            || (stderr.starts_with("error connecting to ")
+                && stderr.trim_end().ends_with("(No such file or directory)")))
+    {
+        return Ok(Vec::new());
+    }
+    Err(unknown())
+}
+
+fn tmux_identity(name: &str) -> Result<Option<String>, String> {
+    Ok(tmux_sessions()?
+        .into_iter()
+        .find_map(|(id, current)| (current == name).then_some(id)))
+}
+
+fn archive_session_option(id: &str, option: &str) -> Result<String, String> {
+    let args = ["show-options", "-qv", "-t", id, option].map(OsStr::new);
+    if let Ok(Outcome::Done {
+        code: 0, stdout, ..
+    }) = run_capped("tmux", &args, None, TMUX_TIMEOUT, 16 * 1024, STDERR_LIMIT)
+        && let Ok(value) = String::from_utf8(stdout)
+    {
+        return Ok(value.trim_end_matches('\n').to_owned());
+    }
+    Err("Tmux session ownership could not be verified; refresh before acting".to_owned())
 }
 
 fn tmux_available() -> bool {
@@ -518,26 +534,102 @@ impl Service {
     /// changed.
     pub fn load_record(&self, operation_id: &str) -> Result<Option<Value>, String> {
         let path = wt::record_path(&self.root, operation_id)?;
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        let file = match open(
+            &path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(file) => fs::File::from(file),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(rustix::io::Errno::LOOP) => {
+                return Err("Worktree ownership record is unsafe".to_owned());
+            }
             Err(error) => {
                 return Err(format!(
                     "Worktree ownership record could not be read: {error}"
                 ));
             }
         };
-        if metadata.file_type().is_symlink() || metadata.uid() != getuid().as_raw() {
+        let metadata = file
+            .metadata()
+            .map_err(|error| format!("Worktree ownership record could not be read: {error}"))?;
+        if !metadata.is_file() || metadata.nlink() != 1 || metadata.uid() != getuid().as_raw() {
             return Err("Worktree ownership record is unsafe".to_owned());
         }
-        let text = fs::read_to_string(&path)
+        const RECORD_LIMIT: usize = 1024 * 1024;
+        let mut bytes = Vec::new();
+        file.take(RECORD_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)
             .map_err(|error| format!("Worktree ownership record could not be read: {error}"))?;
-        let record: Value = serde_json::from_str(&text)
+        if bytes.len() > RECORD_LIMIT {
+            return Err("Worktree ownership record exceeds the size limit".to_owned());
+        }
+        let record: Value = serde_json::from_slice(&bytes)
             .map_err(|error| format!("Worktree ownership record is invalid: {error}"))?;
         if !wt::record_matches_file(&record, operation_id) {
             return Err("Worktree ownership record changed".to_owned());
         }
         Ok(Some(record))
+    }
+
+    /// Verify both sides of Git's linked checkout registration. The base
+    /// repository's listing can outlive the checkout at the registered path.
+    fn linked_checkout(repository: &str, path: &str, branch: &str) -> Result<bool, String> {
+        let revision = |cwd, field| {
+            git(
+                &["-C", cwd, "rev-parse", "--path-format=absolute", field],
+                STATE_TIMEOUT,
+            )
+        };
+        let common = PathBuf::from(revision(repository, "--git-common-dir")?);
+        let Ok(common) = common.canonicalize() else {
+            return Ok(false);
+        };
+        let target = Path::new(path);
+        let Ok(admin) = revision(path, "--absolute-git-dir").and_then(|value| {
+            Path::new(&value)
+                .canonicalize()
+                .map_err(|error| error.to_string())
+        }) else {
+            return Ok(false);
+        };
+        if admin.parent() != Some(common.join("worktrees").as_path())
+            || revision(path, "--git-common-dir")
+                .ok()
+                .and_then(|dir| Path::new(&dir).canonicalize().ok())
+                .as_ref()
+                != Some(&common)
+            || revision(path, "--show-toplevel")
+                .ok()
+                .as_deref()
+                .map(Path::new)
+                != Some(target)
+            || git(&["-C", path, "symbolic-ref", "-q", "HEAD"], STATE_TIMEOUT)
+                .ok()
+                .as_deref()
+                != Some(&format!("refs/heads/{branch}"))
+        {
+            return Ok(false);
+        }
+        // Git's back pointer must name this checkout's .git file, not a
+        // different checkout that was pointed at the same admin directory.
+        let Ok(back_pointer) = open(
+            admin.join("gitdir"),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return Ok(false);
+        };
+        let back_pointer = fs::File::from(back_pointer);
+        if !back_pointer
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() <= 4096)
+        {
+            return Ok(false);
+        }
+        let mut text = String::new();
+        Ok(back_pointer.take(4097).read_to_string(&mut text).is_ok()
+            && Path::new(text.trim_end_matches('\n')) == target.join(".git"))
     }
 
     /// The deployed `worktree_state`: tmux activity, the deterministic
@@ -616,7 +708,11 @@ impl Service {
             .map(|metadata| metadata.file_type().is_symlink())
             .unwrap_or(true);
         let resolves = path.canonicalize().ok().as_deref() == Some(path);
-        if !owned || symlinked || !resolves {
+        if !owned
+            || symlinked
+            || !resolves
+            || !Self::linked_checkout(repository, path_text, branch)?
+        {
             return Ok(json!({
                 "exists": true,
                 "active": active,
@@ -645,6 +741,7 @@ impl Service {
             STATE_TIMEOUT,
         )?
         .is_empty();
+        let head = git(&["-C", path_text, "rev-parse", "HEAD"], STATE_TIMEOUT)?;
         let merged = run_tolerant(
             "git",
             &[
@@ -652,13 +749,12 @@ impl Service {
                 repository,
                 "merge-base",
                 "--is-ancestor",
-                branch,
+                &head,
                 base_ref,
             ],
             STATE_TIMEOUT,
         )
         .0 == 0;
-        let head = git(&["-C", path_text, "rev-parse", "HEAD"], STATE_TIMEOUT)?;
         Ok(json!({
             "exists": true,
             "active": active,
@@ -672,42 +768,52 @@ impl Service {
     /// The deployed `worktree_list`: readable records with their status,
     /// unreadable ones as placeholders, capped at the first 200 records.
     pub fn list(&self) -> Result<Vec<Value>, String> {
+        self.list_bounded(usize::MAX)
+    }
+
+    pub(crate) fn list_bounded(&self, mut budget: usize) -> Result<Vec<Value>, String> {
         let directory = self.root.join("records");
-        if !directory.exists() {
-            return Ok(Vec::new());
-        }
-        let mut entries: Vec<(String, PathBuf)> = Vec::new();
+        let mut entries = std::collections::BTreeSet::new();
         if let Ok(read) = fs::read_dir(&directory) {
             for entry in read.flatten() {
                 let path = entry.path();
                 if path.extension().and_then(OsStr::to_str) == Some("json")
-                    && let Some(stem) = path.file_stem().and_then(OsStr::to_str)
+                    && path.file_stem().and_then(OsStr::to_str).is_some()
                 {
-                    entries.push((stem.to_owned(), path));
+                    entries.insert(path);
+                    if entries.len() > 200 {
+                        entries.pop_last();
+                    }
                 }
             }
         }
-        entries.sort_by(|left, right| left.1.cmp(&right.1));
-        entries.truncate(200);
         let mut result = Vec::new();
-        for (operation_id, _) in entries {
-            if !wt::valid_operation_id(&operation_id) {
+        for path in entries {
+            let Some(operation_id) = path
+                .file_stem()
+                .and_then(OsStr::to_str)
+                .filter(|id| wt::valid_operation_id(id))
+            else {
                 continue;
-            }
-            match self.load_record(&operation_id) {
-                Ok(Some(record)) => match self.state(&record, true) {
+            };
+            let entry = match self.load_record(operation_id) {
+                Ok(Some(mut record)) => match self.state(&record, true) {
                     Ok(status) => {
-                        let mut entry = record;
-                        entry["status"] = status;
-                        result.push(entry);
+                        record["status"] = status;
+                        record
                     }
-                    Err(_) => result.push(unreadable_record(&operation_id)),
+                    Err(_) => unreadable_record(operation_id),
                 },
-                // The deployed helper would crash on a record that vanished
-                // mid-list; skipping it is the sane reading of the same race.
-                Ok(None) => {}
-                Err(_) => result.push(unreadable_record(&operation_id)),
+                Ok(None) => continue,
+                Err(_) => unreadable_record(operation_id),
+            };
+            if budget != usize::MAX {
+                let bytes = serde_json::to_vec(&entry).map_err(|error| error.to_string())?;
+                budget = budget
+                    .checked_sub(bytes.len() + 1)
+                    .ok_or("SSH worktree list exceeds the size limit")?;
             }
+            result.push(entry);
         }
         Ok(result)
     }
@@ -1342,7 +1448,22 @@ impl Service {
             return Err("Reviewed worktree HEAD changed before archive".to_owned());
         }
         let exists = status.get("exists").and_then(Value::as_bool) == Some(true);
-        let active = status.get("active").and_then(Value::as_bool) == Some(true);
+        let name = record
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| *name == format!("hq-{}", &wt::token(operation_id)[..12]))
+            .ok_or("Worktree ownership name changed")?;
+        // An unavailable tmux server is not evidence that this session is gone.
+        let mut active = false;
+        for (id, current) in tmux_sessions()? {
+            if current == name
+                || archive_session_option(&id, "@hq_worktree")? == operation_id
+                || archive_session_option(&id, "@hq_cwd")? == expected.to_string_lossy()
+            {
+                active = true;
+                break;
+            }
+        }
         if !exists && !active {
             record["state"] = json!("archived");
             self.save_record(&record)?;
@@ -1361,6 +1482,11 @@ impl Service {
             .get("path")
             .and_then(Value::as_str)
             .ok_or("Worktree ownership path changed".to_owned())?;
+        if self.state(&record, true)? != status {
+            return Err(
+                "Worktree state changed before archive; refresh and review again".to_owned(),
+            );
+        }
         git(
             &["-C", repository, "worktree", "remove", path_text],
             LONG_TIMEOUT,
@@ -1401,9 +1527,11 @@ impl Service {
             .unwrap_or_default()
             .to_owned();
         if status.get("owned").and_then(Value::as_bool) != Some(true)
-            || status.get("active").and_then(Value::as_bool) != Some(true)
-            || tmux_option(&record_name, "@hq_worktree") != operation_id
-            || tmux_option(&record_name, "@hq_cwd") != path_text
+            // Read explicit session options by id. Format expansion would
+            // let inherited global options masquerade as ownership markers.
+            || !tmux_identity(&record_name)?.is_some_and(|id| {
+                tmux_option(&id, "@hq_worktree") == operation_id && tmux_option(&id, "@hq_cwd") == path_text
+            })
         {
             return Err("Unit/worktree association is unavailable; refresh inventory".to_owned());
         }
@@ -1666,9 +1794,6 @@ impl Service {
             }
         }
         let patch = patch.ok_or("Hunk changed; refresh before acting".to_owned())?;
-        if self.diff_file(&record, file)?.revision != revision {
-            return Err("The diff changed; refresh before acting".to_owned());
-        }
         let (check, apply) = if action == "stage" {
             (["apply", "--cached", "--check"], ["apply", "--cached"])
         } else {
@@ -1681,6 +1806,10 @@ impl Service {
             Some(&patch),
             HUNK_APPLY_LIMIT,
         )?;
+        if self.diff_unit(payload)? != record || self.diff_file(&record, file)?.revision != revision
+        {
+            return Err("The diff changed; refresh before acting".to_owned());
+        }
         let apply: Vec<&OsStr> = apply.iter().map(OsStr::new).collect();
         diff_git(
             OsStr::new(path_text),
@@ -1689,6 +1818,33 @@ impl Service {
             HUNK_APPLY_LIMIT,
         )?;
         Ok(json!({"changed": true}))
+    }
+
+    /// Inspect only the exact changed file and revision shown in the drawer.
+    pub fn inspect(&self, payload: &Value) -> Result<Value, String> {
+        let record = self.diff_unit(payload)?;
+        let entries = self.diff_paths(&record)?;
+        let file = entries
+            .iter()
+            .find(|entry| !entry.untracked && payload["fileId"].as_str() == Some(&entry.id))
+            .ok_or("Changed file is unavailable; refresh the diff")?;
+        let path = std::str::from_utf8(&file.path).map_err(|_| "Artifact path is not UTF-8")?;
+        let reviewed = |record| -> Result<bool, String> {
+            let detail = self.diff_file(record, file)?;
+            Ok(!detail.binary
+                && !detail.large
+                && !detail.revision.is_empty()
+                && payload["revision"].as_str() == Some(&detail.revision))
+        };
+        if !reviewed(&record)? {
+            return Err("The diff changed; refresh before inspecting".to_owned());
+        }
+        let result =
+            self.artifact_read(&json!({"operationId": record["operationId"], "path": path}))?;
+        if self.diff_unit(payload)? != record || !reviewed(&record)? {
+            return Err("The diff changed; refresh before inspecting".to_owned());
+        }
+        Ok(result)
     }
 
     /// The deployed `artifact_read`: an O_NOFOLLOW walk of the owned

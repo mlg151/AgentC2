@@ -56,6 +56,10 @@
     "allow-chat-live-drain",
     "allow-cleanup-preview",
     "allow-cleanup-execute",
-    "allow-cleanup-state"
+    "allow-cleanup-state",
+    "allow-worktree-list",
+    "allow-worktree-files",
+    "allow-worktree-detail",
+    "allow-worktree-artifact"
   ]
 }

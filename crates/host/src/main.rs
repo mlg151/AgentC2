@@ -121,6 +121,20 @@ fn worktree_mode(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
     #[cfg(target_os = "linux")]
+    if let [mode, version, action] = args.as_slice()
+        && mode == agentc2_host::worktree_remote::MODE
+    {
+        use agentc2_host::worktree_remote::{HOST_DEADLINE, serve, write_response};
+        // Bound the read-only mode, including stdin, Git probes, and stdout.
+        std::thread::spawn(|| {
+            std::thread::sleep(HOST_DEADLINE);
+            std::process::exit(124);
+        });
+        let response = serve(text(version)?, text(action)?, io::stdin().lock());
+        write_response(&response, io::stdout().lock())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
     if args.first().and_then(|arg| arg.to_str()) == Some("worktree") {
         return worktree_mode(&args[1..]);
     }
