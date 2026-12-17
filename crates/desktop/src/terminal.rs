@@ -1335,6 +1335,14 @@ pub(super) struct Batch {
     activity: [usize; 5],
 }
 
+fn trace_pty_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("AGENTC2_PREVIEW_PTY_DIAGNOSTICS").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
 #[tauri::command]
 pub(super) async fn terminal_snapshot(preview: State<'_, Preview>) -> Result<Snapshot, String> {
     let mut state = preview.lock()?;
