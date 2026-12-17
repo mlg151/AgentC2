@@ -33,6 +33,7 @@ pub(super) struct Startup {
 
 struct Terminal {
     name: String,
+    attachment: Arc<()>,
     shared: Option<watch::Sender<TerminalObserver>>,
     input: Option<tokio::sync::mpsc::UnboundedSender<Input>>,
     history: Option<Arc<TerminalHistory>>,
@@ -150,17 +151,38 @@ impl Preview {
         Ok((selection, terminal.name.clone()))
     }
 
-    pub(super) fn paste_tool_path(&self, name: &str, path: &str) -> Result<(), String> {
+    pub(super) fn tool_attachment(&self) -> Result<Arc<()>, String> {
+        self.lock()?
+            .as_ref()
+            .map(|terminal| Arc::clone(&terminal.attachment))
+            .ok_or_else(|| "Terminal is detached".into())
+    }
+
+    pub(super) fn paste_tool_path(
+        &self,
+        name: &str,
+        attachment: &Arc<()>,
+        path: &str,
+        bracketed: bool,
+    ) -> Result<(), String> {
         let mut state = self.lock()?;
         let terminal = state
             .as_ref()
             .filter(|terminal| {
-                terminal.name == name && terminal.stream.as_ref().is_some_and(TerminalStream::ready)
+                terminal.name == name
+                    && Arc::ptr_eq(&terminal.attachment, attachment)
+                    && terminal.view.is_some()
+                    && terminal.stream.as_ref().is_some_and(TerminalStream::ready)
             })
             .ok_or("Terminal changed during image upload; no path was pasted")?;
         ensure_unshared(terminal.shared.is_some())?;
         let quoted = agentc2_core::launch::shlex_join_all(&[path.to_owned()]);
-        send_input(&mut state, Input::Write(quoted.into_bytes()))
+        let paste = if bracketed {
+            format!("\u{1b}[200~{quoted}\u{1b}[201~")
+        } else {
+            quoted
+        };
+        send_input(&mut state, Input::Write(paste.into_bytes()))
     }
 
     pub(super) fn forward_port(&self, destination: (&str, u16)) -> Result<Option<u16>, String> {
@@ -1103,6 +1125,7 @@ async fn reset_attachment(preview: &Preview, reconnect: bool) -> Result<(), Stri
         terminal.filter(|_| reconnect).map(|mut terminal| {
             terminal.view = None;
             terminal.stream = None;
+            terminal.attachment = Arc::new(());
             terminal
         })
     })
@@ -1202,6 +1225,7 @@ impl Terminal {
     fn new(name: String) -> Self {
         Self {
             name,
+            attachment: Arc::new(()),
             shared: None,
             input: None,
             history: None,

@@ -183,26 +183,47 @@ pub(crate) fn run_selected_helper(
 
 /// Stream the bounded PNG to the deployed storage helper over the selected route.
 pub(crate) fn upload_selected_image(ssh: Option<(String, u16)>, png: String) -> io::Result<Value> {
-    let local = ssh.is_none();
-    let (target, port) = ssh.unwrap_or_else(|| ("localhost".into(), 22));
-    run_helper_source(
-        &Route {
-            local,
-            target,
-            port,
-        },
-        &json!({"png":png}),
-        &image_upload_source(),
+    let invocation = image_invocation(ssh, png)?;
+    agentc2_host::chat_remote::run(
+        &invocation,
         Duration::from_secs(60),
+        "Image upload failed",
+        |_| {},
     )
+}
+
+fn image_invocation(
+    ssh: Option<(String, u16)>,
+    png: String,
+) -> io::Result<agentc2_host::chat_remote::Invocation> {
+    let target = ssh.as_ref().map(|(target, port)| (target.as_str(), *port));
+    if let Some((target, port)) = target
+        && !agentc2_core::terminal::valid_ssh_target(target, port)
+    {
+        return Err(io::Error::other("Invalid configured SSH target or port"));
+    }
+    let mut invocation = agentc2_host::chat_remote::private_stdin_invocation(
+        target,
+        &image_upload_source(),
+        png.into_bytes(),
+    )?;
+    if target.is_some() {
+        invocation.binary = agentc2_core::terminal::ssh_binary()
+            .to_string_lossy()
+            .into_owned();
+    }
+    Ok(invocation)
 }
 
 fn image_upload_source() -> String {
     let source = r#"
 import base64, io, json, sys
 try:
-    payload = json.loads(base64.b64decode(globals().get('AGENTC2_PAYLOAD_B64') or sys.argv[1], validate=True))
-    raw = base64.b64decode(payload['png'], validate=True)
+    limit = ((8 * 1024 * 1024 + 2) // 3) * 4
+    encoded = sys.stdin.buffer.read(limit + 1)
+    if len(encoded) > limit:
+        raise ValueError('Clipboard PNG is too large')
+    raw = base64.b64decode(encoded, validate=True)
     if len(raw) > 8 * 1024 * 1024 or len(raw) < 45:
         raise ValueError('Clipboard PNG is missing, invalid, or larger than 8 MB')
     width, height = int.from_bytes(raw[16:20], 'big'), int.from_bytes(raw[20:24], 'big')

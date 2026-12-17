@@ -2,14 +2,25 @@ use super::*;
 
 #[test]
 fn clipboard_helper_validates_and_writes_a_private_png_only_in_fixture_home() {
-    use agentc2_host::chat_remote::{local_invocation, run};
+    use agentc2_host::chat_remote::run;
     use std::{fs, os::unix::fs::PermissionsExt};
     let scratch = tempfile::tempdir().unwrap();
     let home = scratch.path();
-    let source = image_upload_source();
     let send = |png: &str| {
+        let local = image_invocation(None, png.into()).unwrap();
+        let ssh = image_invocation(
+            Some(("disposable@example.invalid".into(), 2222)),
+            png.into(),
+        )
+        .unwrap();
+        for invocation in [&local, &ssh] {
+            assert_eq!(invocation.stdin, png.as_bytes());
+            if png.len() > 20 {
+                assert!(!invocation.args.iter().any(|arg| arg.contains(png)));
+            }
+        }
         run(
-            &local_invocation(&json!({"png": png}), &source),
+            &local,
             Duration::from_secs(5),
             "fixture upload",
             |command| {

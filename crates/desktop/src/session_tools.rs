@@ -7,15 +7,18 @@ pub async fn terminal_paste_image(
     preview: tauri::State<'_, Preview>,
     name: String,
     png: String,
+    bracketed: bool,
 ) -> Result<(), String> {
     if png.len() > (8 * 1024 * 1024_usize).div_ceil(3) * 4 {
         return Err("Clipboard PNG exceeds 8 MB".into());
     }
-    let (_selection, selected) = preview.tool_scope(true).await?;
+    let (selection, selected) = preview.tool_scope(true).await?;
     if selected != name {
         return Err("Selected terminal changed; no image was uploaded".into());
     }
+    let attachment = preview.tool_attachment()?;
     let ssh = preview.selected_chat_host();
+    drop(selection); // Transfers must never keep the user attached to this unit.
     let result = tauri::async_runtime::spawn_blocking(move || {
         crate::cleanup::upload_selected_image(ssh, png)
     })
@@ -26,7 +29,11 @@ pub async fn terminal_paste_image(
         .as_str()
         .filter(|path| valid_upload_path(path))
         .ok_or("Invalid upload result; no path was pasted")?;
-    preview.paste_tool_path(&name, path)
+    let (_selection, selected) = preview.tool_scope(true).await?;
+    if selected != name {
+        return Err("Terminal changed during image upload; no path was pasted".into());
+    }
+    preview.paste_tool_path(&name, &attachment, path, bracketed)
 }
 
 fn valid_upload_path(path: &str) -> bool {

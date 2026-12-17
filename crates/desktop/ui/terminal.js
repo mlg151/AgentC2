@@ -130,9 +130,11 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   }
 
   let uploadingImage = false;
-  function pasteImage(event) {
+  async function pasteImage(event) {
     if (!event.isTrusted || signal.aborted || !acceptingInput || inputFailed) return;
-    const image = [...(event.clipboardData?.items || [])].find(item => item.type === 'image/png')?.getAsFile();
+    const clipboard = event.clipboardData;
+    const image = [...(clipboard?.files || [])].find(file => ['image/png', 'image/jpeg'].includes(file.type))
+      || [...(clipboard?.items || [])].find(item => ['image/png', 'image/jpeg'].includes(item.type))?.getAsFile();
     if (!image) return;
     event.preventDefault();
     event.stopImmediatePropagation();
@@ -140,20 +142,32 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
     if (image.size > 8 * 1024 * 1024) { setStatus('Clipboard PNG exceeds 8 MB.'); return; }
     uploadingImage = true;
     const name = frame.name;
-    const reader = new FileReader();
-    reader.onload = async () => {
-      try {
-        if (!signal.aborted && acceptingInput) {
-          await inputQueue;
-          if (signal.aborted || !acceptingInput) return;
-          await invoke('terminal_paste_image', { name, png: String(reader.result).split(',')[1] });
-          if (!signal.aborted) setStatus('Image path inserted. Review it before submitting.');
-        }
-      } catch (error) { if (!signal.aborted) setStatus(`Image paste stopped: ${error}`); }
-      finally { uploadingImage = false; }
-    };
-    reader.onerror = () => { uploadingImage = false; setStatus('Could not read clipboard image.'); };
-    reader.readAsDataURL(image);
+    try {
+      let png = image;
+      if (image.type === 'image/jpeg') {
+        const bitmap = await createImageBitmap(image);
+        try {
+          if (!bitmap.width || !bitmap.height || bitmap.width > 10_000 || bitmap.height > 10_000 || bitmap.width * bitmap.height > 24_000_000) throw new Error('Clipboard image dimensions are too large');
+          const canvas = document.createElement('canvas');
+          canvas.width = bitmap.width;
+          canvas.height = bitmap.height;
+          canvas.getContext('2d').drawImage(bitmap, 0, 0);
+          png = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+        } finally { bitmap.close(); }
+      }
+      if (!png || png.size > 8 * 1024 * 1024) throw new Error('Clipboard PNG is invalid or exceeds 8 MB');
+      const encoded = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).split(',')[1]);
+        reader.onerror = () => reject(new Error('Could not read clipboard image'));
+        reader.readAsDataURL(png);
+      });
+      await inputQueue;
+      if (signal.aborted || !acceptingInput) return;
+      await invoke('terminal_paste_image', { name, png: encoded, bracketed: term.modes.bracketedPasteMode });
+      if (!signal.aborted) setStatus('Image path inserted. Review it before submitting.');
+    } catch (error) { if (!signal.aborted) setStatus(`Image paste stopped: ${error}`); }
+    finally { uploadingImage = false; }
   }
   container.addEventListener('paste', pasteImage, true);
   term.onData(data => input(encoder.encode(data)));
