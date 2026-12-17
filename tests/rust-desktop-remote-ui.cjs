@@ -22,13 +22,15 @@ async function main() {
     });
     await page.addInitScript(() => {
       const origin = 'https://desktop-fixture.example.ts.net';
-      const status = { enabled: true, running: true, port: 43127, url: '', transport: 'https', error: '', devices: [{ id: 'fixture-phone', name: 'Fixture phone', createdAt: '2026-01-01T00:00:00Z', expiresAt: Date.now() + 45 * 86400000 }] };
+      const device = { id: 'fixture-phone', name: 'Fixture phone', createdAt: '2026-01-01T00:00:00Z', expiresAt: Date.now() + 45 * 86400000 };
+      const status = { enabled: true, running: true, port: 43127, url: '', transport: 'https', error: '', writeBlocked: null, devices: [device] };
       let tailscale = Promise.withResolvers();
       window.__test = {
         polls: 0,
         restartProbe: () => { tailscale = Promise.withResolvers(); },
         tailscale: (error = '') => tailscale.resolve({ state: 'Running', url: origin, error }),
-        recover: () => Object.assign(status, { running: true, error: '' }),
+        recover: () => Object.assign(status, { running: true, error: '', writeBlocked: null }),
+        conflict: () => Object.assign(status, { running: false, writeBlocked: 'Remote access settings changed on disk; restart required.' }),
       };
       window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
         switch (command) {
@@ -38,7 +40,7 @@ async function main() {
           case 'remote_revoke': status.devices = status.devices.filter((device) => device.id !== args.id); return structuredClone(status);
           case 'remote_save':
             if (window.__test.saveError) throw window.__test.saveError;
-            Object.assign(status, args.input, { running: false, error: 'Could not listen on 127.0.0.1:43129: Address already in use' });
+            Object.assign(status, args.input, { running: false, error: 'Could not listen on 127.0.0.1:43129: Address already in use', writeBlocked: 'Remote access cannot be changed until the listener owns its saved port. Quit any Electron desktop using this workspace.', devices: [device] });
             window.__test.saved = args.input;
             return structuredClone(status);
           case 'desktop_quit': window.__test.quit = true; return;
@@ -76,12 +78,14 @@ async function main() {
     await dialog.getByRole('button', { name: 'Apply remote access' }).click();
     await dialog.getByRole('alert').filter({ hasText: 'Address already in use' }).waitFor();
     assert.equal(await page.evaluate(() => window.__test.saved.port), 43129);
-    await page.screenshot({ path: path.join(output, 'remote-access-bind-error-fixture.png') });
-    await page.evaluate(() => { window.__test.saveError = 'Remote access cannot be changed until the listener owns its saved port. This desktop will retry.'; });
     const apply = dialog.getByRole('button', { name: 'Apply remote access' });
-    await apply.click();
     const deferred = dialog.getByRole('alert').filter({ hasText: 'listener owns its saved port' });
     await deferred.waitFor();
+    assert.ok(await apply.isDisabled());
+    assert.ok(await dialog.getByLabel('Local gateway port').isDisabled());
+    assert.ok(await dialog.getByRole('button', { name: 'Revoke' }).isDisabled());
+    assert.ok(await dialog.getByRole('button', { name: 'Quit AgentC2' }).isEnabled());
+    await page.screenshot({ path: path.join(output, 'remote-access-bind-error-fixture.png') });
     await page.evaluate(() => window.__test.recover());
     await dialog.getByRole('status').filter({ hasText: 'Gateway running' }).waitFor();
     await deferred.waitFor({ state: 'hidden' });
@@ -90,6 +94,9 @@ async function main() {
     await apply.click();
     await page.waitForFunction((before) => window.__test.polls >= before + 3, pollsBeforeError);
     await dialog.getByRole('alert').filter({ hasText: 'Invalid companion transport' }).waitFor();
+    await page.evaluate(() => window.__test.conflict());
+    await dialog.getByRole('alert').filter({ hasText: 'changed on disk' }).waitFor();
+    assert.ok(await apply.isDisabled());
     await dialog.getByRole('button', { name: 'Quit AgentC2' }).click();
     assert.equal(await page.evaluate(() => window.__test.quit), true);
     console.log(`PASS Rust Remote access with stub IPC: failed and delayed Tailscale probes, pairing, revocation, bind error, and Quit. Evidence: ${output}`);

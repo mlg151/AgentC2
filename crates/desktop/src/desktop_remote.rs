@@ -126,7 +126,7 @@ pub(super) fn remote_status<R: Runtime>(
     Ok(state
         .as_ref()
         .map_or(Value::Null, |remote| match &remote.control {
-            Ok(control) => control.status(),
+            Ok(control) => control.desktop_status(),
             Err(error) => json!({"unavailable": true, "error": error}),
         }))
 }

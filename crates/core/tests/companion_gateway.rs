@@ -1387,6 +1387,12 @@ async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
     })
     .await;
     let untouched = std::fs::read(&file).unwrap();
+    assert!(
+        control.desktop_status()["writeBlocked"]
+            .as_str()
+            .unwrap()
+            .contains("Quit any Electron desktop")
+    );
     assert!(control.pair().is_err());
     assert!(control.revoke(first_id).is_err());
     assert!(
@@ -1400,6 +1406,8 @@ async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
         status["running"] == true && status["error"] == ""
     })
     .await;
+    assert_eq!(control.desktop_status()["writeBlocked"], Value::Null);
+    assert!(control.status().get("writeBlocked").is_none());
     assert!(ws(old_addr, None, Some(first_cookie)).await.is_err());
     assert!(ws(old_addr, Some(ORIGIN), None).await.is_err());
     let mut first = ws(old_addr, Some(ORIGIN), Some(first_cookie))
@@ -1604,7 +1612,7 @@ async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
         .unwrap();
     assert!(TcpStream::connect(next_addr).await.is_err());
     assert!(
-        restarted.status()["error"]
+        restarted.desktop_status()["writeBlocked"]
             .as_str()
             .unwrap()
             .contains("changed on disk")

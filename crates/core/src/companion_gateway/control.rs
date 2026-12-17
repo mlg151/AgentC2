@@ -158,7 +158,7 @@ impl RemoteControl {
     fn can_write(&self, state: &mut Lifecycle) -> Result<(), String> {
         self.check_current(state)?;
         if state.claim_pending {
-            return Err("Remote access cannot be changed until the listener owns its saved port. Quit the other desktop or free the port; this desktop will retry.".to_owned());
+            return Err("Remote access cannot be changed until the listener owns its saved port. Quit any Electron desktop using this workspace. If another app holds the port, free it. This desktop will retry.".to_owned());
         }
         Ok(())
     }
@@ -195,6 +195,15 @@ impl RemoteControl {
         let mut state = self.lifecycle();
         let _ = self.check_current(&mut state);
         self.store.status(state.running)
+    }
+
+    /// Native settings only. The deployed phone status shape stays unchanged.
+    pub fn desktop_status(&self) -> Value {
+        let mut state = self.lifecycle();
+        let blocked = self.can_write(&mut state).err();
+        let mut status = self.store.status(state.running);
+        status["writeBlocked"] = json!(blocked);
+        status
     }
 
     pub(super) async fn ledger(&self) -> Arc<RequestLedger> {

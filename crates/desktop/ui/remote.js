@@ -8,7 +8,16 @@ export async function installRemoteAccess(invoke) {
   const platform = navigator.platform.startsWith('Win') ? 'win32' : navigator.platform.startsWith('Mac') ? 'darwin' : 'linux';
   const api = {
     platform,
-    remoteStatus: () => invoke('remote_status'),
+    remoteStatus: async () => {
+      try {
+        const status = await invoke('remote_status');
+        showWriteGate(status);
+        return status;
+      } catch (error) {
+        showWriteGate(null);
+        throw error;
+      }
+    },
     saveRemote: (input) => invoke('remote_save', { input }),
     pairRemote: () => invoke('remote_pair'),
     revokeRemote: (id) => invoke('remote_revoke', { id }),
@@ -37,10 +46,18 @@ export async function installRemoteAccess(invoke) {
   dialog.id = 'remote-access';
   dialog.setAttribute('aria-labelledby', 'remote-access-title');
   dialog.innerHTML = `<h2 id="remote-access-title">Remote access</h2>
-    <div id="remote-access-content"></div>
+    <p id="remote-write-blocked" class="form-error" role="alert" hidden></p>
+    <fieldset id="remote-access-content" aria-labelledby="remote-access-title" disabled></fieldset>
     <form method="dialog" class="inline-actions"><button type="submit">Close settings</button>
     <button type="button" id="remote-quit">Quit AgentC2</button></form>`;
   const content = dialog.querySelector('#remote-access-content');
+  const gate = dialog.querySelector('#remote-write-blocked');
+  const showWriteGate = (status) => {
+    content.disabled = status?.writeBlocked !== null;
+    gate.hidden = !content.disabled;
+    const message = content.disabled ? status?.writeBlocked || status?.error || 'Remote access settings are unavailable.' : '';
+    if (gate.textContent !== message) gate.textContent = message;
+  };
   const quit = dialog.querySelector('#remote-quit');
   quit.onclick = async () => {
     quit.disabled = true;
@@ -51,11 +68,12 @@ export async function installRemoteAccess(invoke) {
   document.body.append(dialog);
   button.onclick = () => {
     if (initial.unavailable) {
-      content.setAttribute('role', 'alert');
-      content.textContent = initial.error;
+      showWriteGate(initial);
       dialog.showModal();
       return;
     }
+    content.disabled = true;
+    gate.hidden = true;
     const root = createRoot(content);
     root.render(createElement(RemoteAccess, {
       api,

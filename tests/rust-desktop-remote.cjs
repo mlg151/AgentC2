@@ -171,9 +171,8 @@ async function main() {
     xdotool('windowsize', '--sync', window, '1000', '1040');
     await click(window, 'Remote access');
     await locate(window, 'Could not listen');
-    writeFileSync(path.join(evidence, 'native-remote-bind-conflict.png'), screen(window));
-    await click(window, 'Apply remote access');
     await locate(window, 'cannot be changed');
+    writeFileSync(path.join(evidence, 'native-remote-bind-conflict.png'), screen(window));
     assert.equal(readFileSync(state, 'utf8'), original);
     const overlap = spawnSync(binary, production, { env, encoding: 'utf8', timeout: 5000 });
     assert.equal(overlap.status, 1);
