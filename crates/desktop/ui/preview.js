@@ -243,7 +243,8 @@ function mountExercises(workspace) {
   const selected = () => records.find(row => row.id === select.value);
   function render() {
     const exercise = selected();
-    cancel.disabled = busy || !exercise || exercise.state === 'cancelled' || Boolean(exercise.promotion);
+    const promotion = exercise?.promotionAttempt || exercise?.promotion;
+    cancel.disabled = busy || !exercise || exercise.state === 'cancelled' || Boolean(promotion);
     discard.disabled = busy || !approval;
     for (const node of [select, panel.querySelector('[data-refresh]'), ...form.elements]) node.disabled = busy;
     comparison.replaceChildren();
@@ -257,7 +258,7 @@ function mountExercises(workspace) {
       title.textContent = `${item.provider} · ${item.state}${item.name ? ` · ${item.name}` : ''}`;
       const details = document.createElement('pre');
       details.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere';
-      details.textContent = [item.error, item.markedComplete ? 'Marked complete' : '', item.state === 'launching' ? 'Launch outcome unresolved: inspect; no launch will be resent.' : '', 'Cost and run time unavailable.', saved ? test ? `Verification: ${test.command}\n${test.timedOut ? 'Timed out' : `Exit ${test.exitCode}`} · ${test.durationMs} ms\n${test.output}` : 'No verification command was selected.' : '', ...(evidence?.warnings || []), ...(evidence?.untracked || []), evidence ? `${evidence.branch} · ${evidence.patchBytes} bytes${evidence.patchTruncated ? ' (preview truncated)' : ''}\n${evidence.patch}` : 'Inspect to view the tracked patch.'].filter(Boolean).join('\n\n');
+      details.textContent = [item.error, item.markedComplete ? 'Marked complete' : '', item.state === 'launching' ? 'Launch outcome unresolved: reconcile the recorded operation; no launch will be resent.' : '', 'Cost and run time unavailable.', saved ? test ? `Verification: ${test.command}\n${test.timedOut ? 'Timed out' : `Exit ${test.exitCode}`} · ${test.durationMs} ms\n${test.output}` : 'No verification command was selected.' : '', ...(evidence?.warnings || []), ...(evidence?.untracked || []), evidence ? `${evidence.branch} · ${evidence.patchBytes} bytes${evidence.patchTruncated ? ' (preview truncated)' : ''}\n${evidence.patch}` : 'Inspect to view the tracked patch.'].filter(Boolean).join('\n\n');
       card.append(title, details);
       const button = (label, action, extra) => {
         const node = document.createElement('button');
@@ -267,12 +268,14 @@ function mountExercises(workspace) {
         node.onclick = () => run(action, { id: exercise.id, contestantId: item.id, ...extra });
         card.append(node);
       };
-      if (item.state === 'queued' && !exercise.promotion && exercise.state !== 'cancelled') button('Launch contestant', 'launch');
-      if (['launching', 'launched'].includes(item.state)) button('Inspect changes', 'inspect');
+      if (item.state === 'queued' && !promotion && exercise.state !== 'cancelled') button('Launch contestant', 'launch');
+      if (item.state === 'launching') button('Reconcile launch', 'reconcile');
       if (item.state === 'launched') {
-        if (!item.markedComplete && !exercise.promotion) button('Mark complete', 'complete');
-        if (!exercise.promotion) button('Run verification', 'verify');
-        if (saved && exercise.state !== 'cancelled' && (!exercise.promotion || exercise.promotion.contestantId === item.id)) button(exercise.promotion ? 'Inspect promotion outcome' : 'Preview promotion', 'preview');
+        button('Inspect changes', 'inspect');
+        if (!item.markedComplete && !promotion) button('Mark complete', 'complete');
+        if (!promotion && !item.evidence?.checking) button('Run verification', 'verify');
+        if (item.evidence?.checking) details.textContent += '\n\nPrevious verification outcome is unresolved; the command will not be rerun.';
+        if (saved && exercise.state !== 'cancelled' && (!promotion || promotion.contestantId === item.id)) button(promotion ? 'Inspect promotion outcome' : 'Preview promotion', 'preview');
         if (approval?.contestantId === item.id) button('Promote reviewed result', 'promote', { reviewToken: approval.token });
         if (exercise.promotion?.applied && exercise.promotion.contestantId !== item.id && evidence?.active === false) button('Archive inactive loser', 'archive', { headCommit: evidence.headCommit });
       }

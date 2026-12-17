@@ -99,7 +99,7 @@ impl Fixture {
     /// service's reconciliation sees exactly what a launched agent shows.
     fn spawn_session(&mut self, name: &str, operation_id: &str, path: &str) {
         let exists = Command::new("tmux")
-            .args(["has-session", "-t", name])
+            .args(["has-session", "-t", &format!("={name}")])
             .status()
             .map(|status| status.success())
             .unwrap_or(false);
@@ -206,10 +206,15 @@ fn invalid_ref_fails_cleanly_and_launch_recovers() {
     // Confirm without the tmux identity refuses to mark launched.
     let confirm = json!({"operationId": format!("{:032x}", 3u32), "name": prepared["name"]});
     let error = fixture.service.confirm(&confirm).unwrap_err();
-    assert!(error.contains("different session"), "{error}");
-    // A real session carrying the identity lets confirm finish.
+    assert!(error.contains("could not be confirmed"), "{error}");
     let name = prepared["name"].as_str().unwrap().to_owned();
     let path = prepared["worktree"]["path"].as_str().unwrap().to_owned();
+    fixture.spawn_session(&format!("{name}-other"), &format!("{:032x}", 3u32), &path);
+    assert!(
+        fixture.service.confirm(&confirm).is_err(),
+        "prefix match is not ownership"
+    );
+    // A real session carrying the exact identity lets confirm finish.
     fixture.spawn_session(&name, &format!("{:032x}", 3u32), &path);
     let record = fixture.service.confirm(&confirm).unwrap();
     assert_eq!(record["state"], json!("launched"));

@@ -518,13 +518,15 @@ impl Service {
     /// changed.
     pub fn load_record(&self, operation_id: &str) -> Result<Option<Value>, String> {
         let path = wt::record_path(&self.root, operation_id)?;
-        // `Path.exists()` follows symlinks, so a broken symlink reads as
-        // missing exactly as in the deployed helper.
-        if fs::metadata(&path).is_err() {
-            return Ok(None);
-        }
-        let metadata = fs::symlink_metadata(&path)
-            .map_err(|error| format!("Worktree ownership record could not be read: {error}"))?;
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(format!(
+                    "Worktree ownership record could not be read: {error}"
+                ));
+            }
+        };
         if metadata.file_type().is_symlink() || metadata.uid() != getuid().as_raw() {
             return Err("Worktree ownership record is unsafe".to_owned());
         }
@@ -1254,11 +1256,22 @@ impl Service {
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or("Owned worktree is unavailable".to_owned())?;
-            if tmux_option(name, "@hq_worktree") != operation_id
-                || tmux_option(name, "@hq_cwd") != path_text
+            let (code, identity, _) = run_tolerant(
+                "tmux",
+                &[
+                    "display-message",
+                    "-p",
+                    "-t",
+                    name,
+                    "#{session_name}\n#{@hq_worktree}\n#{@hq_cwd}",
+                ],
+                TMUX_TIMEOUT,
+            );
+            if code != 0 || identity != format!("{name}\n{operation_id}\n{path_text}\n").as_bytes()
             {
                 return Err(
-                    "Tmux name belongs to a different session; inspect before retrying".to_owned(),
+                    "Exact managed tmux session could not be confirmed; no launch was replayed"
+                        .to_owned(),
                 );
             }
             record["state"] = json!("launched");

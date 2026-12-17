@@ -3,11 +3,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use agentc2_core::{
-    cleanup::CleanupService,
-    launch::{managed_name_from_launch_id, new_command_id},
-    worktree,
-};
+use agentc2_core::{cleanup::CleanupService, launch::new_command_id, worktree};
 use serde_json::{Value, json};
 
 use crate::{
@@ -17,7 +13,17 @@ use crate::{
 };
 
 #[derive(Default)]
-pub struct ExerciseReview(Mutex<Option<Promotion>>);
+pub struct ExerciseReview(Mutex<Option<Promotion>>, tokio::sync::Mutex<()>);
+
+fn promotion_attempt(record: &Value) -> &Value {
+    // Older Rust previews briefly stored uncertain attempts in the v1 success
+    // field. Read both; new attempts leave that field null until confirmed.
+    if record["promotionAttempt"].is_null() {
+        &record["promotion"]
+    } else {
+        &record["promotionAttempt"]
+    }
+}
 
 struct Promotion {
     token: String,
@@ -87,6 +93,18 @@ pub async fn exercise_tool(
     if !cfg!(target_os = "linux") {
         return Err("Joint Exercises require the Linux worktree service".into());
     }
+    // Serialize dispatch with reconciliation; an in-flight create may not have
+    // written its ownership record yet. Do not wait and then replay a request.
+    let _dispatch = if matches!(action.as_str(), "launch" | "reconcile") {
+        Some(
+            approval
+                .1
+                .try_lock()
+                .map_err(|_| "Exercise dispatch is in progress")?,
+        )
+    } else {
+        None
+    };
     let document = store
         .current_document()
         .map_err(|error| error.to_string())?;
@@ -162,7 +180,7 @@ pub async fn exercise_tool(
         .ok_or("Exercise is unavailable on the selected route")?;
     let mut record = old.clone();
     if action == "cancel" {
-        if !record["promotion"].is_null() {
+        if !promotion_attempt(&record).is_null() {
             return Err("Promoted or unresolved exercise cannot be cancelled".into());
         }
         record["state"] = json!("cancelled");
@@ -182,7 +200,7 @@ pub async fn exercise_tool(
     let inspect = |command, marked| json!({"action":"exercise_inspect","operationId":contestant_id,"baseCommit":old["baseCommit"],"testCommand":command,"markedComplete":marked});
     if action == "launch" {
         if record["state"] == "cancelled"
-            || !record["promotion"].is_null()
+            || !promotion_attempt(&record).is_null()
             || contestant["state"] != "queued"
         {
             return Err("Only an undispatched contestant can be launched".into());
@@ -199,6 +217,7 @@ pub async fn exercise_tool(
             contestant["provider"].as_str().unwrap_or_default(),
         )?;
         record["contestants"][row]["state"] = json!("launching");
+        record["contestants"][row]["dispatchAttempt"] = json!(true);
         save(old, &record)?;
         let title = format!(
             "{} · {}",
@@ -250,15 +269,31 @@ pub async fn exercise_tool(
         save(previous, &next)?;
         return Ok(next);
     }
-    if contestant["state"] == "launching" && action == "inspect" {
-        let evidence = remote(inspect("", false)).await?;
-        mark_launched(
-            &mut record,
-            row,
-            json!(managed_name_from_launch_id(contestant_id)?),
-        );
+    if contestant["state"] == "launching" && action == "reconcile" {
+        let operation = contestant_id.to_owned();
+        let repository = old["repository"].clone();
+        let base = old["baseCommit"].clone();
+        let provider = contestant["provider"].clone();
+        let status = tauri::async_runtime::spawn_blocking(move || {
+            crate::worktree_ops::exercise_launch_status(&operation, &repository, &base, &provider)
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        if let Some(name) = status {
+            mark_launched(&mut record, row, name);
+        } else {
+            // Provisioning durably creates the ownership record before any
+            // tmux launch. A subsequent explicit Launch still expects absent.
+            record["contestants"][row]["state"] = json!("queued");
+            record["contestants"][row]
+                .as_object_mut()
+                .expect("contestant object")
+                .remove("dispatchAttempt");
+            record["contestants"][row]["error"] =
+                json!("No prior dispatch was found. Launch explicitly to continue.");
+        }
         save(old, &record)?;
-        return Ok(evidence);
+        return Ok(record);
     }
     if contestant["state"] != "launched" {
         return Err("Contestant has not launched".into());
@@ -273,11 +308,17 @@ pub async fn exercise_tool(
         "inspect" | "verify" => {
             let verify = action == "verify";
             if verify {
-                if !old["promotion"].is_null() {
+                if !promotion_attempt(old).is_null() {
                     return Err(
                         "A promotion is already recorded; inspect without rerunning verification"
                             .into(),
                     );
+                }
+                if contestant["evidence"]["checking"].is_string() {
+                    return Err("Earlier verification outcome is unresolved. Inspect changes without rerunning it.".into());
+                }
+                if !marked && remote(inspect("", false)).await?["active"] == true {
+                    return Err("Mark this active contestant complete before verification".into());
                 }
                 record["contestants"][row]["evidence"] = json!({"checking":new_command_id()});
                 save(old, &record)?;
@@ -323,7 +364,7 @@ pub async fn exercise_tool(
                 return Err("Verification did not pass".into());
             }
             let mut request = json!({"action":"exercise_target_preview","operationId":contestant_id,"baseCommit":old["baseCommit"],"revision":revision,"target":old["repository"]});
-            let pending = &old["promotion"];
+            let pending = promotion_attempt(old);
             if !pending.is_null()
                 && (pending["contestantId"] != contestant_id || pending["revision"] != revision)
             {
@@ -369,7 +410,7 @@ pub async fn exercise_tool(
             let branch = observed["branch"]
                 .as_str()
                 .ok_or("Missing reviewed target branch")?;
-            record["promotion"] = json!({"contestantId":contestant_id,"revision":revision,"at":time(),"status":"unknown","branch":branch});
+            record["promotionAttempt"] = json!({"contestantId":contestant_id,"revision":revision,"at":time(),"status":"unknown","branch":branch});
             save(old, &record)?;
             request["action"] = json!("exercise_promote");
             request["expectedBranch"] = json!(branch);
@@ -420,6 +461,11 @@ fn mark_launched(record: &mut Value, row: usize, name: Value) {
 }
 
 fn record_promotion(record: &mut Value, observed: &Value) {
+    record["promotion"] = promotion_attempt(record).clone();
+    record
+        .as_object_mut()
+        .expect("exercise object")
+        .remove("promotionAttempt");
     record["promotion"]["applied"] = json!(true);
     record["promotion"]["status"] = json!("applied");
     record["promotion"]["target"] = observed["target"].clone();
@@ -429,6 +475,21 @@ fn record_promotion(record: &mut Value, observed: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncertain_promotion_is_not_a_v1_success() {
+        let pending = json!({"contestantId":"winner", "revision":"reviewed", "status":"unknown"});
+        let mut reopened: Value = serde_json::from_str(
+            &json!({"promotion":null, "promotionAttempt":pending}).to_string(),
+        )
+        .unwrap();
+        assert!(reopened["promotion"].is_null());
+        assert_eq!(promotion_attempt(&reopened), &pending);
+        record_promotion(&mut reopened, &json!({"target":"/repo", "applied":true}));
+        assert_eq!(reopened["promotion"]["contestantId"], "winner");
+        assert_eq!(reopened["promotion"]["applied"], true);
+        assert!(reopened.get("promotionAttempt").is_none());
+    }
 
     #[test]
     fn promotion_approval_binds_exact_branch_and_contestant() {

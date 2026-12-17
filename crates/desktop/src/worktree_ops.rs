@@ -138,6 +138,42 @@ pub fn confirm(operation_id: &str, name: &str) -> Result<Value, String> {
 }
 
 /// The deployed `worktree_list`: every record plus its live status.
+pub fn exercise_launch_status(
+    operation: &str,
+    repository: &Value,
+    base: &Value,
+    provider: &Value,
+) -> Result<Option<Value>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let service = service()?;
+        let Some(record) = service.load_record(operation)? else {
+            return Ok(None);
+        };
+        if &record["repository"] != repository
+            || &record["baseCommit"] != base
+            || &record["provider"] != provider
+            || service.state(&record, false)?["owned"] != true
+        {
+            return Err(
+                "Contestant ownership could not be verified; no launch was replayed".into(),
+            );
+        }
+        if record["state"] == "ready" {
+            let name = record["name"].as_str().ok_or("Invalid worktree name")?;
+            service.confirm(&json!({"operationId": operation, "name": name}))?; // Exact active tmux identity only.
+        } else if record["state"] != "launched" {
+            return Err("Contestant dispatch is unresolved; no launch was replayed".into());
+        }
+        Ok(Some(record["name"].clone()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (operation, repository, base, provider);
+        Err(UNSUPPORTED.to_owned())
+    }
+}
+
 pub fn list() -> Result<Value, String> {
     #[cfg(target_os = "linux")]
     {
