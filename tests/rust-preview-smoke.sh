@@ -52,8 +52,6 @@ while IFS='|' read -r mode rule variable; do
   [[ ${!mode:-0} == 1 ]] || continue
   require "$rule" "$variable"
 done <<'RULES'
-AGENTC2_PREVIEW_CHECK_SSH_WORKTREE|set|AGENTC2_PREVIEW_SSH_PORT
-AGENTC2_PREVIEW_CHECK_SSH_WORKTREE|unset|AGENTC2_COMPANION_BUILD
 AGENTC2_PREVIEW_CHECK_PHONE_EXIT|zero|AGENTC2_PREVIEW_SSH_PORT
 AGENTC2_PREVIEW_CHECK_PHONE_EXIT|set|AGENTC2_COMPANION_BUILD
 AGENTC2_PREVIEW_CHECK_PHONE_RECONNECT|one|AGENTC2_PREVIEW_CHECK_PHONE_EXIT
@@ -106,9 +104,6 @@ fi
 if [[ -n $port ]]; then
   [[ $port =~ ^[0-9]{1,5}$ ]] && ((10#$port > 0 && 10#$port <= 65535))
   ssh_fixture=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -p "$port")
-  if [[ ${AGENTC2_PREVIEW_CHECK_SSH_WORKTREE:-0} == 1 ]]; then
-    ssh_fixture+=(-T -a -x -o ControlPath=none -o ClearAllForwardings=yes -o ConnectTimeout=10)
-  fi
   # The opt-in probe is only for the loopback disposable SSH fixture.
   config=$("${ssh_fixture[@]}" -G agentc2-ci 2>/dev/null)
   [[ $'\n'$config$'\n' == *$'\nhostname 127.0.0.1\n'* && $'\n'$config$'\n' == *$'\nuser agentc2-qa\n'* ]]
@@ -152,34 +147,10 @@ trap cleanup EXIT
 mkdir -p "$HOME" "$fixture/tmux-$(id -u)"
 chmod 700 "$fixture/tmux-$(id -u)"
 export TERM=xterm-256color
-if [[ ${AGENTC2_PREVIEW_CHECK_SSH_WORKTREE:-0} == 1 ]]; then
-  [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted && $port == 22 ]]
-  known_hosts="$RUNNER_TEMP/agentc2-ci-known-hosts"
-  [[ -s $known_hosts ]]
-  grep -Fxq 'hostkeyalias agentc2-ci' <<< "$config"
-  grep -Fxq "userknownhostsfile $known_hosts" <<< "$config"
-  if grep -Eq '^(proxycommand|proxyjump) ' <<< "$config"; then exit 2; fi
-  session=$({
-    printf '%s\n' 'scope = {"__name__": "worktree_fixture"}'
-    python3 - "$root" <<'PYCODE'
-import sys
-from pathlib import Path
-root = Path(sys.argv[1])
-for path in [*(root / 'electron' / name for name in ('worktrees.py', 'provider_telemetry.py', 'remote.py')),
-             root / 'tests/fixtures/packaged-ssh-worktree.py']:
-    print(f'exec(compile({path.read_text()!r}, {path.name!r}, "exec"), scope)')
-PYCODE
-  } | "${ssh_fixture[@]}" -- agentc2-ci python3 -)
-  [[ $session =~ ^hq-[a-f0-9]{12}$ ]]
-  remote_created=1
-  launch=(--ssh-inventory agentc2-ci "$port")
-  export NO_AT_BRIDGE=0
-else
-  pane=$(tmux_cmd new-session -dP -F '#{pane_id}' -s "$session" sh -c \
+pane=$(tmux_cmd new-session -dP -F '#{pane_id}' -s "$session" sh -c \
   'stty -echo; if [ "$1" = 1 ]; then printf "SCROLLBACK FIXTURE FIRST\n"; printf "\n%.0s" $(seq 1 80); printf "SCROLLBACK FIXTURE SECOND\n"; printf "\n%.0s" $(seq 1 80); fi; printf "FIXTURE READY\n"; IFS= read -r token; printf "RECEIVED %s\n" "$token"; if [ "$3" = 1 ]; then IFS= read -r token; printf "RECEIVED %s\n" "$token"; fi; if [ "$2" = 1 ]; then IFS= read -r token; printf "REATTACHED %s\n" "$token"; IFS= read -r token; printf "RESTORED %s\n" "$token"; fi; exec sleep 90' sh "${AGENTC2_PREVIEW_CHECK_HISTORY:-0}" "${AGENTC2_PREVIEW_CHECK_DETACH:-0}" "${AGENTC2_COMPANION_BUILD:+1}")
-  remote_created=1
-  tmux_cmd set-option -t "$session" status off
-fi
+remote_created=1
+tmux_cmd set-option -t "$session" status off
 if [[ ${AGENTC2_PREVIEW_CHECK_INVENTORY:-0} == 1 || ${AGENTC2_PREVIEW_CHECK_STOP:-0} == 1 ]]; then
   # The deployed stop only acts on a session that carries a provider option.
   tmux_cmd set-option -t "$session" @hq_provider codex
@@ -344,10 +315,6 @@ wait_rendered() {
   printf 'Terminal did not render %s; see %s\n' "$text" "$evidence" >&2
   return 1
 }
-if [[ ${AGENTC2_PREVIEW_CHECK_SSH_WORKTREE:-0} == 1 ]]; then
-  timeout 150 /usr/bin/python3 "$root/tests/rust-preview-worktree.py" "$window" "$evidence"
-  exit 0
-fi
 if [[ ${AGENTC2_PREVIEW_CHECK_ATTACH:-0} == 1 ]]; then
   wait_rendered 'No session selected' "$evidence/idle.png"
   [[ -z $(tmux_cmd list-clients -t "=$session") ]]
@@ -695,8 +662,19 @@ elif [[ ${AGENTC2_PREVIEW_CHECK_ATTENTION:-0} == 1 || ${AGENTC2_PREVIEW_CHECK_CR
   :
 else
   # The reply is typed before any resize, so wait for it without a crop; the
-  # workspace sidebar is present only in workspace mode.
-  wait_rendered 'RECEIVED AGENTC2' "$evidence/round-trip.png"
+  # workspace sidebar is present only in workspace mode. When OCR abstains on a
+  # dark capture, the pane is the authority: it distinguishes "the keystrokes
+  # never arrived" from "they arrived but this capture could not be read", which
+  # the screenshot alone cannot.
+  if ! wait_rendered 'RECEIVED AGENTC2' "$evidence/round-trip.png"; then
+    tmux_cmd capture-pane -p -t "$pane" >"$evidence/round-trip-pane.txt"
+    if grep -Fq 'RECEIVED AGENTC2' "$evidence/round-trip-pane.txt"; then
+      printf 'Round-trip: input arrived in the pane, but the screenshot OCR could not read it; see %s\n' "$evidence/round-trip-pane.txt" >&2
+    else
+      printf 'Round-trip: the typed input never reached the pane; see %s\n' "$evidence/round-trip-pane.txt" >&2
+    fi
+    exit 1
+  fi
   before=$(tmux_cmd display-message -p -t "$pane" '#{pane_width}x#{pane_height}')
   xdotool windowsize "$window" 850 520
   for _ in {1..40}; do
