@@ -221,7 +221,7 @@ def oporder_managed_diff(relative, before, after):
     return "".join(difflib.unified_diff(extract(before).splitlines(True), extract(after).splitlines(True), fromfile=relative + " (managed section)", tofile=relative + " (managed section)"))[:12000]
 
 
-def oporder_plan(order):
+def oporder_plan(order, enrolled_only=False):
     root = oporder_root(order)
     state = oporder_state_dir(root)
     manifest_path = state / "manifest.json"
@@ -261,13 +261,15 @@ def oporder_plan(order):
             changes.append({"path": relative, "status": status, "diff": diff, "before": current, "after": updated})
         except (ValueError, TypeError, UnicodeError) as error:
             changes.append({"path": relative, "status": "conflict", "diff": "", "reason": str(error), "before": current, "after": current})
+    if enrolled_only and not manifest and any(item["status"] != "unchanged" for item in changes):
+        unsupported.append("OpOrder ownership is missing; explicitly review enrollment before syncing")
     revision = oporder_digest(oporder_json({"order": order, "manifest": manifest, "files": fingerprints}))
     return root, state, next_managed, sorted(existing), changes, unsupported, revision
 
 
 def oporder_preview(payload):
     order = payload.get("order") or {}
-    _, _, _, _, changes, unsupported, revision = oporder_plan(order)
+    _, _, _, _, changes, unsupported, revision = oporder_plan(order, payload.get("enrolledOnly") is True)
     return {"repository": order.get("repository"), "revision": revision, "ready": not unsupported and not any(item["status"] == "conflict" for item in changes),
             "unsupported": unsupported, "changes": [{key: value for key, value in item.items() if key not in ("before", "after")} for item in changes]}
 

@@ -597,6 +597,22 @@ pub(super) fn situation_room(
                         None => status.set("No confirmed urgent unit to inspect.".to_owned()),
                     }
                 }
+                "exercise" | "handoff" | "faultStop" => {
+                    let opened = Reflect::get(
+                        &js_sys::global(),
+                        &JsValue::from_str("_agentc2_open_session_tool"),
+                    )
+                    .ok()
+                    .and_then(|hook| hook.dyn_into::<js_sys::Function>().ok())
+                    .and_then(|hook| {
+                        hook.call1(&JsValue::NULL, &JsValue::from_str(command.id))
+                            .ok()
+                    })
+                    .and_then(|result| result.as_bool());
+                    if opened != Some(true) {
+                        status.set(format!("{} is unavailable for this preview", command.label));
+                    }
+                }
                 _ => status.set(format!("{} is unavailable for this preview", command.label)),
             }
         }

@@ -45,6 +45,19 @@ assert.deepEqual([...workflow.jobs['quality-gate'].needs].sort(), Object.keys(su
 assert.deepEqual(workflow.jobs.release.needs, ['quality-gate']);
 assert.equal(workflow.jobs.desktop.strategy['fail-fast'], false);
 assert.equal(workflow.jobs.desktop.strategy.matrix.include.length, 4);
+const android = workflow.jobs.android.steps;
+const deviceTests = android.find((step) => step.with?.script?.includes('connectedDebugAndroidTest'));
+const diagnostics = android.find((step) => step.with?.name === 'Android-connected-test-diagnostics');
+assert.match(deviceTests.with.script, /connectedDebugAndroidTest coverageReport verifyCoverage assembleDebug/);
+assert.equal(deviceTests['continue-on-error'], undefined);
+assert.equal(diagnostics.if, 'always()');
+assert.equal(diagnostics['continue-on-error'], true);
+assert.match(diagnostics.uses, /^actions\/upload-artifact@/);
+assert.ok(android.indexOf(diagnostics) > android.indexOf(deviceTests) && android.indexOf(diagnostics) < android.findIndex((step) => step.name === 'Load persistent release signing key'));
+assert.deepEqual(diagnostics.with.path.trim().split('\n'), [
+  'android/app/build/outputs/androidTest-results/connected/debug/**/TEST-*.xml',
+  ...['html', 'css', 'js'].map((extension) => `android/app/build/reports/androidTests/connected/debug/**/*.${extension}`),
+]);
 const inventory = require('./suites.json');
 assert.ok(inventory.suites.some((suite) => suite.id === 'chat-upgrade-python' && suite.file === 'tests/chat-upgrade.py' && suite.group === 'linux-python'), 'Seamless worker upgrades must remain a required suite');
 // The step precedes the command with a PATH export, so match the command itself
