@@ -440,7 +440,7 @@ pub async fn loop_tool(
         let attempted = state.clone();
         // Evaluate process and pane identity again within tmux's own command queue.
         let check = format!(
-            "#{{&&:#{{==:#{{pane_pid}},{}}},#{{==:#{{pane_dead}},0}}}}",
+            "#{{&&:#{{==:#{{pane_pid}},{}}},#{{&&:#{{==:#{{pane_dead}},0}},#{{pane_active}}}}}}",
             target.pane_pid
         );
         let dispatch = format!("send-keys -t {} C-c", target.pane);
@@ -469,7 +469,11 @@ pub async fn loop_tool(
     } else if &state != previous {
         save(previous, &state, false)?;
     }
-    Ok(state["fault"].clone())
+    let mut fault = state["fault"].clone();
+    if fault["status"] == "review" {
+        fault["interruptAvailable"] = json!(target.matches_fault(&fault));
+    }
+    Ok(fault)
 }
 
 #[cfg(test)]

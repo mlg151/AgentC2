@@ -183,13 +183,13 @@ function mountLoopBreaker(workspace) {
     busy = true;
     try {
       fault = await invoke('loop_tool', { action, faultId: fault?.id || null });
-      status.textContent = fault ? [fault.label, fault.detail, fault.status, fault.result].filter(Boolean).join(' · ') : 'No current confirmed fault.';
+      status.textContent = fault ? [fault.label, fault.detail, fault.status, fault.result, fault.interruptAvailable === false && 'Claude target changed; select the reviewed pane.'].filter(Boolean).join(' · ') : 'No current confirmed fault.';
     } catch (error) {
       fault = null;
       if (action !== 'poll' || panel.open) status.textContent = String(error);
     } finally {
       summary.textContent = fault ? `Loop Breaker · ${fault.status}` : 'Loop Breaker';
-      buttons.forEach(button => { button.disabled = button.dataset.action === 'interrupt' ? fault?.status !== 'review' : button.dataset.action === 'reset' && !fault; });
+      buttons.forEach(button => { button.disabled = button.dataset.action === 'interrupt' ? fault?.interruptAvailable !== true : button.dataset.action === 'reset' && !fault; });
       busy = false;
     }
   }
