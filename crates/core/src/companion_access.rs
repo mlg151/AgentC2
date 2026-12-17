@@ -110,6 +110,15 @@ impl AccessState {
         Ok(())
     }
 
+    /// Record a device paired during this run so it authorizes and counts
+    /// toward the limit like any stored device. A repeat identity is kept
+    /// once; the persisted set stays the source of truth across restarts.
+    pub(crate) fn add_device(&mut self, device: Device) {
+        if !self.devices.iter().any(|known| known.id == device.id) {
+            self.devices.push(device);
+        }
+    }
+
     pub(crate) fn devices(&self) -> &[Device] {
         &self.devices
     }
@@ -168,16 +177,6 @@ impl AccessState {
         require_origin: bool,
         now_ms: u64,
     ) -> Result<&Device, AccessError> {
-        self.authorize_with_extra(headers, require_origin, now_ms, None)
-    }
-
-    pub(crate) fn authorize_with_extra<'a>(
-        &'a self,
-        headers: &HeaderMap,
-        require_origin: bool,
-        now_ms: u64,
-        extra: Option<&'a Device>,
-    ) -> Result<&'a Device, AccessError> {
         self.check_origin(headers, require_origin)?;
         let mut matches = headers
             .get_all(header::COOKIE)
@@ -193,7 +192,6 @@ impl AccessState {
         let hash = hash(secret);
         self.devices
             .iter()
-            .chain(extra)
             .find(|device| {
                 device.expires_at > now_ms
                     && bool::from(device.secret_hash.as_bytes().ct_eq(hash.as_bytes()))

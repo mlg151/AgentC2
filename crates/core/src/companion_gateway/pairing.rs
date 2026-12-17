@@ -23,9 +23,6 @@ pub(super) struct Pairing {
     // claims its single invitation at startup and keeps devices in the
     // private revocation log.
     pub(super) directory: Option<PathBuf>,
-    // Each invitation still pairs one device, but the revocation store now
-    // keeps every enrolled preview device across restarts.
-    pub(super) device: Option<(Device, tokio::sync::watch::Sender<bool>)>,
     attempts: u8,
     reset_at: Instant,
 }
@@ -35,7 +32,6 @@ impl Pairing {
         Self {
             invitation,
             directory,
-            device: None,
             attempts: 0,
             reset_at: Instant::now(),
         }
@@ -83,6 +79,8 @@ pub(super) async fn pair(State(gateway): State<Arc<Gateway>>, request: Request) 
     }
     if gateway
         .access
+        .lock()
+        .unwrap()
         .check_origin(request.headers(), true)
         .is_err()
     {
@@ -136,7 +134,7 @@ fn complete(gateway: &Gateway, input: PairRequest) -> Response {
     }
     let mut pairing = gateway.pairing.as_ref().unwrap().lock().unwrap();
     let now = now_ms();
-    let invitation = pairing.current_invitation(&gateway.access);
+    let invitation = pairing.current_invitation(&gateway.access.lock().unwrap());
     if !invitation
         .as_ref()
         .is_some_and(|invite| invite.matches(&input.token, now))
@@ -146,8 +144,11 @@ fn complete(gateway: &Gateway, input: PairRequest) -> Response {
             "Pairing link expired or already used. Generate a new pairing link.",
         );
     }
+    // The limit counts the live device set — the stored configuration in
+    // production, this run's devices in the preview — so a device paired
+    // earlier in the run holds its place against later pairings.
     if gateway
-        .access
+        .live_access()
         .active_devices(now)
         .filter(|id| {
             gateway
@@ -187,7 +188,7 @@ fn complete(gateway: &Gateway, input: PairRequest) -> Response {
     };
     // The shared registry keeps one revocation signal per device, so a
     // later revocation reaches this pairing's connection and any new one.
-    let revoked = gateway.revocation.register(&device.id, false);
+    gateway.revocation.register(&device.id, false);
     match &gateway.production {
         // Production devices live in the deployed remote-access.json and
         // survive restarts and the next upgrade, exactly where the deployed
@@ -209,7 +210,7 @@ fn complete(gateway: &Gateway, input: PairRequest) -> Response {
         }
         None => {
             if let Some(log) = &gateway.revocation_log
-                && let Err(error) = log.store_device(&gateway.access, &device, now)
+                && let Err(error) = log.store_device(&gateway.access.lock().unwrap(), &device, now)
             {
                 return if error.kind() == std::io::ErrorKind::AlreadyExists {
                     http_error(
@@ -225,7 +226,12 @@ fn complete(gateway: &Gateway, input: PairRequest) -> Response {
             }
         }
     }
-    let cookie_name = gateway.access.cookie_name();
+    // The paired device joins the listener's live device set immediately: it
+    // authorizes and counts toward the limit for the rest of this run, the
+    // way the persisted set holds it across restarts. A second pairing never
+    // drops the first.
+    gateway.access.lock().unwrap().add_device(device);
+    let cookie_name = gateway.access.lock().unwrap().cookie_name();
     let secure = if cookie_name == "__Host-agenthq" {
         "; Secure"
     } else {
@@ -234,7 +240,6 @@ fn complete(gateway: &Gateway, input: PairRequest) -> Response {
     let cookie = format!(
         "{cookie_name}={secret}; Path=/; HttpOnly; SameSite=Strict; Max-Age={DEVICE_SECONDS}{secure}"
     );
-    pairing.device = Some((device, revoked));
     pairing.invitation = None;
     (
         [(header::SET_COOKIE, cookie)],

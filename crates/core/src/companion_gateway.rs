@@ -82,7 +82,9 @@ struct Connected<'a> {
 }
 
 struct Gateway {
-    access: AccessState,
+    /// The live device set: the startup snapshot plus every device paired
+    /// during this run, so a second pairing never drops the first.
+    access: Mutex<AccessState>,
     revocation: Arc<RevocationRegistry>,
     revocation_log: Option<RevocationLog>,
     /// The production remote-access store and control surface. `None` keeps
@@ -304,10 +306,14 @@ pub async fn serve(
     }
     let shutdown_receiver = stopped.clone();
     let (events_tx, _events_keepalive) = broadcast::channel::<(String, Value)>(64);
-    // The production registry is shared with the control surface so a
-    // revocation reaches authorization, open connections, and later pairings;
-    // the preview seeds its own from the private revocation log.
-    let revocation = Arc::new(RevocationRegistry::default());
+    // The production listener runs on the control surface's own registry, so
+    // a revocation issued anywhere — `remote:revoke`, a logout, the desktop —
+    // reaches authorization, open connections, and later pairings; the
+    // preview seeds its own from the private revocation log.
+    let revocation = match &control {
+        Some(control) => Arc::clone(control.revocation()),
+        None => Arc::new(RevocationRegistry::default()),
+    };
     for id in access.device_ids() {
         let revoked = match &control {
             Some(_) => false,
@@ -359,7 +365,7 @@ pub async fn serve(
         .fallback(static_asset)
         .layer(middleware::map_response(response_headers))
         .with_state(Arc::new(Gateway {
-            access,
+            access: Mutex::new(access),
             revocation,
             revocation_log,
             production: control,
@@ -418,6 +424,8 @@ async fn static_asset(
     }
     if gateway
         .access
+        .lock()
+        .unwrap()
         .check_origin(&headers, method != Method::GET)
         .is_err()
     {
@@ -443,18 +451,15 @@ impl Gateway {
         headers: &HeaderMap,
         require_origin: bool,
     ) -> Result<(String, String, u64, watch::Sender<bool>), AccessError> {
-        let pairing = self.pairing.as_ref().map(|pairing| pairing.lock().unwrap());
-        let extra = pairing.as_ref().and_then(|state| state.device.as_ref());
-        let device = self.access.authorize_with_extra(
-            headers,
-            require_origin,
-            now_ms(),
-            extra.map(|(device, _)| device),
-        )?;
-        let revocation = extra
-            .filter(|(extra, _)| std::ptr::eq(extra, device))
-            .map(|(_, sender)| sender.clone())
-            .or_else(|| self.revocation.sender(&device.id))
+        // Production authorizes against the live stored device set, so a
+        // device paired this run reconnects after a second phone pairs and a
+        // revoked device cannot reauthorize from the file; the preview's
+        // access state carries every device paired this run.
+        let live = self.live_access();
+        let device = live.authorize(headers, require_origin, now_ms())?;
+        let revocation = self
+            .revocation
+            .sender(&device.id)
             .ok_or(AccessError::NotPaired)?;
         if *revocation.borrow() {
             return Err(AccessError::NotPaired);
@@ -463,8 +468,18 @@ impl Gateway {
             device.id.clone(),
             device.name.clone(),
             device.expires_at,
-            revocation.clone(),
+            revocation,
         ))
+    }
+
+    /// The device set the listener admits against right now: the stored
+    /// configuration in production, the run's live access state in the
+    /// preview.
+    fn live_access(&self) -> AccessState {
+        match &self.production {
+            Some(control) => control.store().access(),
+            None => self.access.lock().unwrap().clone(),
+        }
     }
 }
 
@@ -511,7 +526,7 @@ async fn logout(State(gateway): State<Arc<Gateway>>, uri: Uri, headers: HeaderMa
                 }
             }
             (
-                [(header::SET_COOKIE, gateway.access.clear_cookie())],
+                [(header::SET_COOKIE, gateway.access.lock().unwrap().clear_cookie())],
                 Json(json!({"loggedOut": true})),
             )
                 .into_response()

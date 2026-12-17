@@ -1337,6 +1337,139 @@ async fn production_remote_methods_configure_pair_and_revoke() {
     assert!(!dir.path().join("companion-invitation.json").exists());
 }
 
+/// Review finding F2: the listener authorizes against one live device set.
+/// A device paired earlier in the run keeps reconnecting after a second
+/// phone pairs, a revocation disconnects the open socket and blocks the
+/// reconnect, and no path consults a stale startup snapshot.
+#[tokio::test]
+async fn production_pairing_keeps_every_device_live_and_revocation_disconnects() {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store_path = dir.path().join("remote-access.json");
+    let fixture: Value = from_slice(include_bytes!(
+        "../../../tests/fixtures/companion-access-v1.json"
+    ))
+    .unwrap();
+    std::fs::write(&store_path, to_vec(&fixture["saved"]).unwrap()).unwrap();
+    let store = Arc::new(RemoteAccessStore::open(&store_path).unwrap());
+    let access = store.access();
+    let cookie = fixture["cookie"].as_str().unwrap().into();
+    let (rebind_tx, _rebind_rx) = mpsc::unbounded_channel();
+    let control = Arc::new(RemoteControl::new(
+        store.clone(),
+        dir.path().to_path_buf(),
+        Arc::new(RevocationRegistry::default()),
+        rebind_tx,
+    ));
+    control.set_running(true);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut production_bootstrap = bootstrap();
+    production_bootstrap.capabilities = vec![
+        "remote:status".to_owned(),
+        "remote:save".to_owned(),
+        "remote:pair".to_owned(),
+        "remote:revoke".to_owned(),
+        "remote:tailscale".to_owned(),
+    ];
+    let task = tokio::spawn(serve(
+        listener,
+        access,
+        production_bootstrap,
+        None,
+        None,
+        None,
+        CompanionAssets::default(),
+        None,
+        None,
+        None,
+        Some(control),
+    ));
+    let server = Fixture {
+        addr,
+        cookie,
+        task,
+    };
+
+    // The stored fixture device connects.
+    let mut first = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
+    assert_eq!(message(&mut first).await["event"], "connected");
+
+    let set_cookie = |response: String| -> String {
+        response
+            .lines()
+            .find_map(|line| line.strip_prefix("set-cookie: "))
+            .unwrap()
+            .split_once(';')
+            .unwrap()
+            .0
+            .to_owned()
+    };
+
+    // Pair a second phone, connect it, then pair a third.
+    let link = rpc(&mut first, json!({"id": "pair-1", "method": "remote:pair", "args": []})).await;
+    let url = link["result"]["url"].as_str().unwrap().to_owned();
+    let token = url.split_once("#pair=").unwrap().1.to_owned();
+    let response = pair(&server, ORIGIN, "/api/v1/pair", &token).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let second_cookie = set_cookie(response);
+    let mut second = server
+        .ws(Some(ORIGIN), Some(&second_cookie))
+        .await
+        .unwrap();
+    assert_eq!(message(&mut second).await["event"], "connected");
+
+    let link = rpc(&mut first, json!({"id": "pair-2", "method": "remote:pair", "args": []})).await;
+    let url = link["result"]["url"].as_str().unwrap().to_owned();
+    let token = url.split_once("#pair=").unwrap().1.to_owned();
+    let response = pair(&server, ORIGIN, "/api/v1/pair", &token).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let _third_cookie = set_cookie(response);
+
+    // The stored device and the second phone both still connect after the
+    // third pairing — the old code kept only the latest pairing in memory,
+    // so the second phone would have been locked out.
+    let mut stored_again = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
+    assert_eq!(message(&mut stored_again).await["event"], "connected");
+    drop(stored_again);
+    let mut second_again = server
+        .ws(Some(ORIGIN), Some(&second_cookie))
+        .await
+        .unwrap();
+    assert_eq!(message(&mut second_again).await["event"], "connected");
+    drop(second_again);
+
+    // Revoking the second phone over the gateway disconnects its open socket
+    // and its stored credential, so a reconnect is refused.
+    let document: Value = from_slice(&std::fs::read(&store_path).unwrap()).unwrap();
+    let ids: Vec<String> = document["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|device| device["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids.len(), 3);
+    let revoked = rpc(
+        &mut first,
+        json!({"id": "revoke-1", "method": "remote:revoke", "args": [ids[1]]}),
+    )
+    .await;
+    assert_eq!(revoked["result"]["devices"].as_array().unwrap().len(), 2);
+    assert!(
+        matches!(
+            second.next().await.unwrap().unwrap(),
+            Message::Close(Some(frame)) if u16::from(frame.code) == 4001
+        ),
+        "the revoked phone's open socket must close"
+    );
+    let auth = format!("Cookie: {second_cookie}\r\nOrigin: {ORIGIN}\r\n");
+    assert!(server.http(&auth).await.starts_with("HTTP/1.1 401"));
+}
+
 #[cfg(unix)]
 async fn connect_ws(addr: SocketAddr, cookie: &str) -> Socket {
     let mut request = format!("ws://{addr}/api/v1/socket")
