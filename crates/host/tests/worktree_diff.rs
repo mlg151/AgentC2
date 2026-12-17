@@ -579,3 +579,46 @@ print(json.dumps({"ok": True, "state": result["worktree"]["state"]}))
             .contains("line 31 changed by review")
     );
 }
+
+#[test]
+fn glob_named_files_do_not_pull_another_files_hunks() {
+    // `--` ends option parsing but not pathspec interpretation: without the
+    // literal magic a star in the name also selects the plain file's diff,
+    // and parse_diff merges every hunk in the output into one file.
+    let mut fixture = Fixture::new(0x110);
+    std::fs::write(fixture.worktree.join("a*.md"), "star original\n").unwrap();
+    std::fs::write(fixture.worktree.join("ab.md"), "plain original\n").unwrap();
+    git(&fixture.worktree, &["add", "."]);
+    git(&fixture.worktree, &["commit", "-qm", "glob pair"]);
+    std::fs::write(fixture.worktree.join("a*.md"), "star changed\n").unwrap();
+    std::fs::write(fixture.worktree.join("ab.md"), "plain changed\n").unwrap();
+    let base = json!({
+        "operationId": fixture.operation_id,
+        "name": fixture.name,
+    });
+    let files = fixture.service.files(&base).unwrap();
+    let entries = files.as_array().unwrap();
+    let star = entries
+        .iter()
+        .find(|entry| entry["path"].as_str() == Some("a*.md"))
+        .expect("star entry");
+    let detail = fixture
+        .service
+        .detail(&json!({
+            "operationId": fixture.operation_id,
+            "name": fixture.name,
+            "fileId": star["id"],
+        }))
+        .unwrap();
+    let text: String = detail["unstaged"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hunk| hunk["text"].as_str().unwrap())
+        .collect();
+    assert!(text.contains("star changed"), "the named file's hunk is missing");
+    assert!(
+        !text.contains("plain changed"),
+        "the glob pathspec pulled the plain file's hunk into the review"
+    );
+}

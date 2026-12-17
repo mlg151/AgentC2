@@ -242,6 +242,16 @@ fn git(args: &[&str], timeout: Duration) -> Result<String, String> {
 
 /// The deployed `diff_git`: raw output with the diff caps, stdin patch data,
 /// and the diff helper's own error messages.
+/// The deployed pathspec is literal: `--` ends option parsing but Git still
+/// applies pathspec magic and globs, so a filename like `*:x` or `a?.md`
+/// would select another file's changes. The `:(literal)` magic makes the
+/// rest of the pathspec exact bytes.
+fn literal_path_arg(path: &[u8]) -> std::ffi::OsString {
+    let mut literal = b":(literal)".to_vec();
+    literal.extend_from_slice(path);
+    std::ffi::OsStr::from_bytes(&literal).to_os_string()
+}
+
 fn diff_git(
     worktree: &OsStr,
     args: &[&OsStr],
@@ -302,11 +312,31 @@ fn diff_git(
             }
         }
         if let Some(code) = child.try_wait().map_err(|error| error.to_string())? {
-            let drain_deadline = Instant::now() + Duration::from_millis(250);
-            while Instant::now() < drain_deadline {
-                match receiver.recv_timeout(Duration::from_millis(10)) {
-                    Ok(Chunk::Out(bytes)) => stdout.extend_from_slice(&bytes),
-                    Ok(Chunk::Err(bytes)) => stderr.extend_from_slice(&bytes),
+            // The process has exited, so both pipes are at EOF and the
+            // readers finish on their own. Drain until the channel
+            // disconnects: a deadline here could publish a partial
+            // snapshot on a loaded machine. The same caps apply, because
+            // the tail of a huge diff is still part of the output.
+            loop {
+                match receiver.recv() {
+                    Ok(Chunk::Out(bytes)) => {
+                        stdout.extend_from_slice(&bytes);
+                        if stdout.len() > limit {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err("Diff exceeds the 512 KB display limit".to_owned());
+                        }
+                    }
+                    Ok(Chunk::Err(bytes)) => {
+                        stderr.extend_from_slice(&bytes);
+                        if stderr.len() > STDERR_LIMIT {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err("Git diff error output exceeds 8 KB".to_owned());
+                        }
+                    }
+                    // std::sync::mpsc hands back Err only when every
+                    // sender is gone, which is the readers' EOF.
                     Err(_) => break,
                 }
             }
@@ -1443,7 +1473,8 @@ impl Service {
             OsStr::new("--unified=3"),
             OsStr::new("--"),
         ];
-        let file_arg = OsStr::from_bytes(&file.path);
+        let file_arg = literal_path_arg(&file.path);
+        let file_arg = file_arg.as_os_str();
         let outcome = (|| -> Result<(Vec<u8>, Vec<u8>), String> {
             let mut unstaged_output = Vec::new();
             let mut staged_output = Vec::new();
@@ -1572,6 +1603,7 @@ impl Service {
             .get("path")
             .and_then(Value::as_str)
             .ok_or("This unit has no owned worktree".to_owned())?;
+        let file_arg = literal_path_arg(&file.path);
         let args = vec![
             OsStr::new("diff"),
             OsStr::new("--no-ext-diff"),
@@ -1579,7 +1611,7 @@ impl Service {
             OsStr::new("--no-renames"),
             OsStr::new("--unified=3"),
             OsStr::new("--"),
-            OsStr::from_bytes(&file.path),
+            file_arg.as_os_str(),
         ];
         let source = diff_git(OsStr::new(path_text), &args, None, wt::DIFF_LIMIT)?;
         let lines = wt::split_lines_keep_ends(&source);
