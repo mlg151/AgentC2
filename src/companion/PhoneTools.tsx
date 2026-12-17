@@ -2,7 +2,7 @@ import { UpdateButton } from '../components/UpdateButton';
 import { CentcomDialog } from '../components/CentcomDialog';
 import { SpecopsDialog } from '../components/SpecopsDialog';
 import { PhoneHistory } from './PhoneHistory';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { SettingsDialog } from '../components/SettingsDialog';
 import { ExerciseDialog } from '../components/ExerciseDialog';
 import { FlashTraffic } from '../components/FlashTraffic';
@@ -32,6 +32,8 @@ export function PhoneTools({ client, state, inventory, selected, connected, onSe
   const [project, setProject] = useState('');
   const [notes, setNotes] = useState('');
   const [dirty, setDirty] = useState({ project: false, notes: false });
+  const latestDirty = useRef(dirty);
+  useEffect(() => { latestDirty.current = dirty; }, [dirty]);
   const metadata = state.metadata[selected?.key || ''];
   const readNotes = state.capabilities?.includes('metadata:read');
   const desktopOnly = state.capabilities?.includes('session-tools:desktop-only');
@@ -51,14 +53,14 @@ export function PhoneTools({ client, state, inventory, selected, connected, onSe
     if (!sessionTools || !connected || !readNotes || !selected) return;
     let active = true;
     const key = selected.key;
-    setLoadedNotesKey('');
     void client.request<{ project: string; notes: string }>('metadata:read', key).then((value) => {
       if (!active) return;
-      setProject(value.project); setNotes(value.notes);
-      setDirty({ project: false, notes: false }); setLoadedNotesKey(key);
+      if (!latestDirty.current.project) setProject(value.project);
+      if (!latestDirty.current.notes) setNotes(value.notes);
+      setLoadedNotesKey(key);
     }).catch((cause) => { if (active) setMessage(String(cause)); });
     return () => { active = false; };
-  }, [client, connected, readNotes, sessionTools, selected?.key]);
+  }, [client, connected, readNotes, sessionTools, selected?.key, state.metadata]);
   useEffect(() => {
     if (panel !== 'flash' || !connected) return;
     let active = true;

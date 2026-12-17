@@ -1251,8 +1251,42 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
             .get("error")
             .is_some()
     );
+    let peer_save = json!({"id":"peer-notes","method":"metadata:update","args":[key,{"notes":"other device revision"}]});
+    assert!(
+        send_request(&mut listener_socket, peer_save)
+            .await
+            .get("error")
+            .is_none()
+    );
+    let refreshed = message(&mut socket).await;
+    assert_eq!(refreshed["event"], "state:updated");
+    assert_eq!(
+        refreshed["value"]["capabilities"],
+        connected["value"]["capabilities"]
+    );
     drop(socket);
     drop(listener_socket);
+    let mut reconnect = format!("ws://{addr}/api/v1/socket")
+        .into_client_request()
+        .unwrap();
+    let headers = reconnect.headers_mut();
+    headers.insert("host", HOST.parse().unwrap());
+    headers.insert("origin", ORIGIN.parse().unwrap());
+    headers.insert("cookie", cookie.parse().unwrap());
+    let (mut reopened, _) = connect_async(reconnect).await.unwrap();
+    assert_eq!(
+        message(&mut reopened).await["value"]["capabilities"],
+        connected["value"]["capabilities"]
+    );
+    assert_eq!(
+        send_request(
+            &mut reopened,
+            json!({"id":"after-reconnect","method":"metadata:read","args":[key]})
+        )
+        .await["result"]["notes"],
+        "other device revision"
+    );
+    drop(reopened);
 
     // Stop the listener and release the gateway's store reference before the
     // restart check.
@@ -1265,7 +1299,7 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
     let entry = store.document().unwrap()["workspace"]["metadata"][key].clone();
     assert_eq!(entry["pinned"], json!(true));
     assert_eq!(entry["project"], json!("desktop project"));
-    assert_eq!(entry["notes"], "desktop revision");
+    assert_eq!(entry["notes"], "other device revision");
 }
 
 async fn send_request(socket: &mut Socket, value: Value) -> Value {
