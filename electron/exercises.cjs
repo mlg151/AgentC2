@@ -45,8 +45,9 @@ function createExercises({ store, getHost, runRemote, createSession, beginLaunch
   async function launch(id) {
     const record = find(id);
     if (flights.has(id)) throw new Error('Exercise launch is already in progress');
-    if (record.state === 'cancelled' || record.promotion) throw new Error('Exercise cannot be relaunched');
+    if (record.state === 'cancelled' || record.promotion || record.promotionAttempt) throw new Error('Exercise cannot be relaunched');
     const pending = record.contestants.filter((item) => ['queued', 'failed', 'launching'].includes(item.state));
+    if (pending.some((item) => item.dispatchAttempt)) throw new Error('Reconcile the saved Rust dispatch before continuing');
     record.launchPolicy = launchPolicy() || record.launchPolicy;
     flights.add(id);
     try {
@@ -68,7 +69,7 @@ function createExercises({ store, getHost, runRemote, createSession, beginLaunch
   }
   function cancel(id) {
     const record = find(id);
-    if (record.promotion) throw new Error('Promoted exercise cannot be cancelled');
+    if (record.promotion || record.promotionAttempt) throw new Error('Promoted or unresolved exercise cannot be cancelled');
     record.state = 'cancelled';
     return save(record);
   }
@@ -76,6 +77,7 @@ function createExercises({ store, getHost, runRemote, createSession, beginLaunch
     const record = find(id);
     const item = record.contestants.find((candidate) => candidate.id === contestantId && candidate.state === 'launched');
     if (!item) throw new Error('Contestant has not launched');
+    if (verify && item.evidence?.checking) throw new Error('Earlier verification is unresolved; do not rerun it');
     const result = await runRemote({ action: 'exercise_inspect', operationId: item.id, baseCommit: record.baseCommit, testCommand: verify ? record.testCommand : '', markedComplete: item.markedComplete }, record.hostId);
     if (verify) {
       if (!item.markedComplete && result.active) throw new Error('Mark the contestant complete before verification');
@@ -101,6 +103,7 @@ function createExercises({ store, getHost, runRemote, createSession, beginLaunch
   }
   async function promote(id, contestantId, revision) {
     const record = find(id);
+    if (record.promotionAttempt) throw new Error('Reconcile the saved Rust promotion without applying it again');
     if (record.promotion) {
       if (record.promotion.contestantId === contestantId && record.promotion.revision === revision) return record;
       throw new Error('This exercise already has a promoted result');

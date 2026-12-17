@@ -386,11 +386,14 @@ pub async fn run_host_command(route: Route<'_>, home: &Path, argv: &[&str]) -> i
 /// Run one tmux argv on the route, for commands the preview assembles itself
 /// (a launch), with the same transport rules as the rest of the terminal.
 pub async fn run_tmux(route: Route<'_>, home: &Path, args: &[&str]) -> io::Result<()> {
+    run_tmux_output(route, home, args).await.map(|_| ())
+}
+
+pub async fn run_tmux_output(route: Route<'_>, home: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
     let command = tmux_command(route, home, false, args)?;
     timeout(Duration::from_secs(30), read_tmux(&command, 256 * 1024))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux command timed out"))?
-        .map(|_| ())
 }
 
 async fn list(command: &CommandBuilder) -> io::Result<Vec<TmuxSession>> {

@@ -12,6 +12,80 @@ use agentc2_core::worktree as wt;
 use agentc2_host::worktree::Service;
 use serde_json::{Value, json};
 
+#[test]
+fn v1_generic_retry_cannot_launch_a_rust_exercise_worktree() {
+    let fixture = Fixture::new();
+    let mut payload = fixture.payload(10001);
+    let id = payload["operationId"].as_str().unwrap().to_owned();
+    let base = git(&fixture.repo, &["rev-parse", "HEAD"]);
+    payload["baseRef"] = json!(base);
+    payload["rustExerciseId"] = json!("1".repeat(32));
+    payload["expectedWorktreeRevision"] = json!("absent");
+    fixture.service.prepare(&payload).unwrap();
+    let path = fixture
+        .root
+        .path()
+        .join("owned/records")
+        .join(format!("{id}.json"));
+    let ready: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(ready["state"], "ready");
+    assert_eq!(ready["rustExerciseId"], payload["rustExerciseId"]);
+    assert!(ready["sitrepSource"].is_null());
+    let stripped = payload.as_object_mut().unwrap();
+    stripped.remove("rustExerciseId");
+    stripped.remove("expectedWorktreeRevision");
+    assert!(
+        fixture
+            .service
+            .prepare(&payload)
+            .unwrap_err()
+            .contains("Operation ID belongs")
+    );
+    if let Some(source) = std::env::var_os("AGENTC2_V1_ELECTRON_SOURCE") {
+        for phase in ["ready", "provisioning"] {
+            let mut snapshot = ready.clone();
+            snapshot["state"] = json!(phase);
+            let bytes = serde_json::to_vec(&snapshot).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let result = Command::new("python3").args(["-c", r#"
+import json, pathlib, sys
+source, root, payload_json = sys.argv[1:]
+source = pathlib.Path(source)
+# Evaluate the exact deployed helper modules (no entrypoint/SSH or real agent).
+scope = {'__name__': 'fixture'}
+for filename in ('worktrees.py', 'remote.py'):
+    script = source / filename
+    exec(compile(script.read_bytes(), str(script), 'exec'), scope)
+scope['WORKTREE_ROOT'] = pathlib.Path(root)
+def never_launch(*args, **kwargs):
+    raise AssertionError('Shipped helper attempted to launch a contestant')
+scope['create'] = never_launch
+payload = json.loads(payload_json)
+listed, = scope['worktree_list']()
+# Use for retry reuses these fields from the row. Keep the exact original
+# instructions/preset too so rejection cannot rely on changed dialog fields.
+for key in ('operationId', 'repository', 'baseRef', 'slug', 'title', 'provider', 'transport'):
+    payload[key] = listed[key]
+assert listed['status']['owned'] and not listed['status']['active']
+assert not listed.get('sitrepSource')
+for override in ({}, {'recoverSitrep': True}, {'transport': 'chat'}, {'baseRef': ''}, {'expectedWorktreeRevision': 'absent'}):
+    try:
+        scope['worktree_launch']({**payload, **override})
+    except ValueError as error:
+        assert str(error) in ('Operation ID belongs to another or archived task', 'Worktree appeared after admission; inspect and review again'), error
+    else:
+        raise AssertionError('Shipped helper accepted a Rust contestant retry')
+"#]).arg(&source).arg(fixture.root.path().join("owned")).arg(payload.to_string()).output().unwrap();
+            assert!(
+                result.status.success(),
+                "{phase}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+}
+
 struct TmuxGuard {
     name: String,
 }
@@ -99,7 +173,7 @@ impl Fixture {
     /// service's reconciliation sees exactly what a launched agent shows.
     fn spawn_session(&mut self, name: &str, operation_id: &str, path: &str) {
         let exists = Command::new("tmux")
-            .args(["has-session", "-t", name])
+            .args(["has-session", "-t", &format!("={name}")])
             .status()
             .map(|status| status.success())
             .unwrap_or(false);
@@ -386,10 +460,15 @@ fn invalid_ref_fails_cleanly_and_launch_recovers() {
     // Confirm without the tmux identity refuses to mark launched.
     let confirm = json!({"operationId": format!("{:032x}", 3u32), "name": prepared["name"]});
     let error = fixture.service.confirm(&confirm).unwrap_err();
-    assert!(error.contains("different session"), "{error}");
-    // A real session carrying the identity lets confirm finish.
+    assert!(error.contains("could not be confirmed"), "{error}");
     let name = prepared["name"].as_str().unwrap().to_owned();
     let path = prepared["worktree"]["path"].as_str().unwrap().to_owned();
+    fixture.spawn_session(&format!("{name}-other"), &format!("{:032x}", 3u32), &path);
+    assert!(
+        fixture.service.confirm(&confirm).is_err(),
+        "prefix match is not ownership"
+    );
+    // A real session carrying the exact identity lets confirm finish.
     fixture.spawn_session(&name, &format!("{:032x}", 3u32), &path);
     let record = fixture.service.confirm(&confirm).unwrap();
     assert_eq!(record["state"], json!("launched"));

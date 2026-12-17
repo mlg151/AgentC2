@@ -466,6 +466,19 @@ jobs:
           arch: x86_64
           working-directory: android
           script: ./gradlew --no-daemon testDebugUnitTest connectedDebugAndroidTest coverageReport verifyCoverage assembleDebug
+      - name: Upload Android connected-test diagnostics
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Android-connected-test-diagnostics
+          path: |
+            android/app/build/outputs/androidTest-results/connected/debug/**/TEST-*.xml
+            android/app/build/reports/androidTests/connected/debug/**/*.html
+            android/app/build/reports/androidTests/connected/debug/**/*.css
+            android/app/build/reports/androidTests/connected/debug/**/*.js
+          if-no-files-found: warn
+          retention-days: 14
       - name: Load persistent release signing key
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         env:

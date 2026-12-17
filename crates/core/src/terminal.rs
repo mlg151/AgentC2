@@ -13,8 +13,8 @@ pub(crate) use history::MAX_HISTORY_CHARS;
 pub use history::{RetainedHistory, TerminalHistory};
 pub use inventory::{
     TmuxSession, interrupt_session, kill_session, kill_session_by_id, list_sessions,
-    run_host_command, run_tmux, session_exists, session_id, session_option, session_option_checked,
-    session_presence, set_session_title,
+    run_host_command, run_tmux, run_tmux_output, session_exists, session_id, session_option,
+    session_option_checked, session_presence, set_session_title,
 };
 
 const TERM: &str = "xterm-256color";
@@ -228,16 +228,7 @@ fn tmux_command(
     let mut command = match route {
         Route::Local => local_tmux(home),
         Route::Ssh { target, port } => {
-            if port == 0
-                || target.len() > 255
-                || !target
-                    .as_bytes()
-                    .first()
-                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                || !target
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_.@:[]-".contains(&b))
-            {
+            if !valid_ssh_target(target, port) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "Invalid SSH target or port",
@@ -326,6 +317,20 @@ fn platform_ssh_binary(windows: bool, system_root: Option<&std::ffi::OsStr>) -> 
     return "ssh".into();
 }
 
+/// Validate a configured target before passing it as an OpenSSH argument.
+pub fn valid_ssh_target(target: &str, port: u16) -> bool {
+    port != 0
+        && target.len() <= 255
+        && target
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        && target
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.@:[]-".contains(&byte))
+}
+
+/// Resolve the system OpenSSH binary using the desktop's platform rules.
 pub fn ssh_binary() -> std::path::PathBuf {
     platform_ssh_binary(
         cfg!(target_os = "windows"),
