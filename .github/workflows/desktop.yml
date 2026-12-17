@@ -371,12 +371,17 @@ jobs:
         env:
           CARGO_HOME: ${{ runner.temp }}/rust/cargo
           RUSTUP_HOME: ${{ runner.temp }}/rust/rustup
-          # The desktop shell needs a webview to link; this job type-checks the
-          # host and shared crates, which is where platform regressions appear.
+          # The desktop shell cannot *link* without a webview, but `cargo check`
+          # never links, so it is the only place a non-Linux build break such as
+          # an unconditional import of a Linux-only module gets caught.
           CARGO_TARGET_DIR: ${{ runner.temp }}/rust/target
         run: |
           export PATH="$CARGO_HOME/bin:$PATH"
           cargo check --locked -p agentc2-core -p agentc2-ui -p agentc2-host
+          if [ "$RUNNER_OS" = Windows ]; then
+            npm run build:rust-preview
+            cargo check --locked -p agentc2-desktop --features preview
+          fi
           cargo clippy --locked -p agentc2-core -p agentc2-ui -p agentc2-host --all-targets -- -D warnings
       - name: Platform-independent Rust tests
         shell: bash
