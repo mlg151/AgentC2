@@ -69,6 +69,119 @@ window.agentc2Chat = {
   ...chatEntryPoints,
 };
 
+function mountFlashTraffic() {
+  const panel = document.createElement('details');
+  panel.innerHTML = '<summary>Flash Traffic</summary><button type="button">Refresh permission requests</button><p role="status"></p><ul></ul>';
+  const refresh = panel.querySelector('button');
+  const status = panel.querySelector('p');
+  const list = panel.querySelector('ul');
+  let busy = false;
+  async function show() {
+    if (busy) return;
+    list.replaceChildren();
+    try {
+      const rows = await invoke('flash_tool', { request: null });
+      status.textContent = rows.length ? 'Verified requests for the attached Claude terminal.' : 'No verified requests for the attached terminal.';
+      for (const row of rows) {
+        const item = document.createElement('li');
+        const action = document.createElement('pre');
+        action.style.whiteSpace = 'pre-wrap';
+        action.textContent = `${row.name} · ${row.tool} · ${row.state}\n${row.action}`;
+        item.append(action);
+        if (row.state === 'pending') for (const [decision, label] of [['allow', 'Approve once'], ['deny', 'Deny']]) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.textContent = label;
+          button.onclick = async () => {
+            if (busy) return;
+            busy = true;
+            list.replaceChildren();
+            try {
+              const result = await invoke('flash_tool', { request: { ...row, decision } });
+              status.textContent = `${result.decision}: ${result.state}. Refresh to view the hook outcome.`;
+            } catch (error) { status.textContent = `${error}. Refresh to inspect the request; no action was resent.`; }
+            finally { busy = false; }
+          };
+          item.append(button);
+        }
+        list.append(item);
+      }
+    } catch (error) { status.textContent = String(error); }
+  }
+  refresh.onclick = show;
+  panel.addEventListener('toggle', () => { if (panel.open) void show(); });
+  document.querySelector('main')?.append(panel);
+}
+
+function mountOpOrders(workspace) {
+  if (!workspace?.writable) return;
+  const panel = document.createElement('details');
+  panel.innerHTML = `<summary>Project OpOrders</summary>
+    <p>Select an enrolled order or enter a new order. Preview the exact changes before applying.</p>
+    <label>Saved order <select><option value="">New order</option></select></label>
+    <label>OpOrder JSON <textarea rows="12" cols="60" spellcheck="false"></textarea></label>
+    <button type="button" data-action="preview">Preview OpOrder</button>
+    <button type="button" data-action="apply" disabled>Apply reviewed OpOrder</button>
+    <button type="button" data-action="cancel">Cancel review</button>
+    <button type="button" data-action="pause" disabled>Pause sync</button>
+    <pre role="status" style="white-space:pre-wrap"></pre>`;
+  const select = panel.querySelector('select');
+  const editor = panel.querySelector('textarea');
+  const status = panel.querySelector('pre');
+  const buttons = [...panel.querySelectorAll('button')];
+  let orders = workspace.settings.opOrders || [];
+  let revision;
+  let busy = false;
+  const syncButtons = () => {
+    buttons.forEach(button => { button.disabled = busy || (button.dataset.action === 'apply' && !revision) || (button.dataset.action === 'pause' && !orders.some(order => order.id === select.value && order.enabled)); });
+    editor.disabled = select.disabled = busy;
+  };
+  const options = (selected) => {
+    select.replaceChildren(new Option('New order', ''), ...orders.map(order => new Option(`${order.id} · ${order.hostId}:${order.repository}${order.enabled ? '' : ' (paused)'}`, order.id)));
+    select.value = selected;
+    syncButtons();
+  };
+  const draft = () => ({ version: 1, id: '', hostId: workspace.settings.hosts.find(host => host.enabled)?.id || '', repository: '', instructions: '', overrides: {}, mcp: [] });
+  const selectOrder = () => {
+    editor.value = JSON.stringify(orders.find(order => order.id === select.value) || draft(), null, 2);
+    revision = undefined;
+    status.textContent = '';
+    syncButtons();
+  };
+  options('');
+  selectOrder();
+  select.addEventListener('change', selectOrder);
+  editor.addEventListener('input', () => { revision = undefined; status.textContent = 'Order edited; preview again.'; syncButtons(); });
+  buttons.forEach(button => button.addEventListener('click', async () => {
+    const action = button.dataset.action;
+    busy = true;
+    syncButtons();
+    try {
+      const input = action === 'preview' ? JSON.parse(editor.value) : action === 'apply' ? revision : action === 'pause' ? select.value : null;
+      revision = undefined;
+      const result = await invoke('oporder_tool', { action, input });
+      if (action === 'preview') {
+        if (result.ready) revision = result.revision;
+        status.textContent = [result.ready ? 'Ready for your approval.' : 'Cannot apply this preview.', ...(result.unsupported || []), ...result.changes.map(change => `${change.path} · ${change.status}\n${change.reason || change.diff || ''}`)].join('\n');
+      } else if (action === 'cancel') {
+        status.textContent = 'Review cancelled. No remote changes were made.';
+      } else {
+        const saved = await invoke('workspace_snapshot');
+        orders = saved.settings.opOrders || [];
+        options(action === 'pause' ? input : JSON.parse(editor.value).id);
+        selectOrder();
+        status.textContent = action === 'apply' ? 'Reviewed OpOrder applied.' : 'Sync paused; remote files were not changed.';
+      }
+    } catch (error) {
+      status.textContent = String(error);
+    } finally {
+      busy = false;
+      syncButtons();
+    }
+  }));
+  document.querySelector('main')?.append(panel);
+}
+
 Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invoke('attention_inbox')]).then(([, workspace, chat, inbox]) => {
   const snapshots = JSON.stringify([workspace, chat, inbox]);
   const mark = (text) => {
@@ -111,6 +224,8 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
       if (startup) startup.textContent = 'MOUNT-ERR: ' + error;
       return;
     }
+    mountFlashTraffic();
+    mountOpOrders(workspace);
     startup.remove();
     // The same shared-snapshot poll keeps the room synced with edits from
     // another device while the room itself is not mid-save.
@@ -166,6 +281,8 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     snapshots,
     liveChat,
     window.agentc2Worktree);
+  mountFlashTraffic();
+  mountOpOrders(workspace);
   startup.remove();
   void establishChatWorker();
   // The preview has no push channel without the tauri event plugin: poll the

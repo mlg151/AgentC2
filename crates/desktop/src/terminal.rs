@@ -22,6 +22,7 @@ pub(super) struct Preview {
     // Readers share; attach, detach, and reconnect take it exclusively so a
     // listing can never overlap a selection change.
     listing: tokio::sync::RwLock<()>,
+    pub(super) opening_forward: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -39,6 +40,7 @@ struct Terminal {
     view: Option<Subscription>,
     /// True only for a session this preview created, which it may then stop.
     managed: bool,
+    forwards: Vec<crate::dev_tunnel::Forward>,
 }
 
 impl Preview {
@@ -48,6 +50,7 @@ impl Preview {
             ssh: startup.ssh,
             home,
             listing: tokio::sync::RwLock::new(()),
+            opening_forward: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -123,6 +126,69 @@ impl Preview {
                 target,
                 port: *port,
             })
+    }
+
+    /// Keep a selected tool action bound to the attached terminal while it runs.
+    pub(super) async fn tool_scope(
+        &self,
+        mutation: bool,
+    ) -> Result<(tokio::sync::RwLockReadGuard<'_, ()>, String), String> {
+        let selection = self.listing.read().await;
+        let state = self.lock()?;
+        let terminal = state
+            .as_ref()
+            .filter(|terminal| {
+                terminal.view.is_some()
+                    && terminal.stream.as_ref().is_some_and(TerminalStream::ready)
+            })
+            .ok_or("Connect to the target terminal first")?;
+        if mutation {
+            // Shared previews do not expose the phone controller's lease to
+            // the desktop tool. Fail closed rather than racing a phone take.
+            ensure_unshared(terminal.shared.is_some())?;
+        }
+        Ok((selection, terminal.name.clone()))
+    }
+
+    pub(super) fn paste_tool_path(&self, name: &str, path: &str) -> Result<(), String> {
+        let mut state = self.lock()?;
+        let terminal = state
+            .as_ref()
+            .filter(|terminal| {
+                terminal.name == name && terminal.stream.as_ref().is_some_and(TerminalStream::ready)
+            })
+            .ok_or("Terminal changed during image upload; no path was pasted")?;
+        ensure_unshared(terminal.shared.is_some())?;
+        let quoted = agentc2_core::launch::shlex_join_all(&[path.to_owned()]);
+        send_input(&mut state, Input::Write(quoted.into_bytes()))
+    }
+
+    pub(super) fn forward_port(&self, destination: (&str, u16)) -> Result<Option<u16>, String> {
+        let mut state = self.lock()?;
+        let terminal = state.as_mut().ok_or("No terminal session selected")?;
+        terminal
+            .forwards
+            .retain_mut(crate::dev_tunnel::Forward::alive);
+        if let Some(forward) = terminal
+            .forwards
+            .iter()
+            .find(|forward| forward.destination == destination)
+        {
+            return Ok(Some(forward.port));
+        }
+        if terminal.forwards.len() >= 8 {
+            return Err("Too many development forwards; detach to close them".into());
+        }
+        Ok(None)
+    }
+
+    pub(super) fn keep_forward(&self, forward: crate::dev_tunnel::Forward) -> Result<(), String> {
+        self.lock()?
+            .as_mut()
+            .ok_or("No terminal session selected")?
+            .forwards
+            .push(forward);
+        Ok(())
     }
 
     fn take_detachable(&self) -> Result<Option<Terminal>, String> {
@@ -1095,6 +1161,7 @@ impl Terminal {
             stream: None,
             view: None,
             managed: false,
+            forwards: Vec::new(),
         }
     }
 

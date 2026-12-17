@@ -477,6 +477,44 @@ impl WorkspaceStore {
         })
     }
 
+    /// Recheck the committed settings before executing a reviewed external action.
+    pub fn current_document(&self) -> io::Result<Value> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Workspace store lock poisoned"))?;
+        let _commit_lock = self.acquire_commit_lock()?;
+        self.sync_external(&mut state)?;
+        Ok(state.document.clone())
+    }
+
+    /// Commit a reviewed settings transition only while its starting state is current.
+    pub fn save_reviewed_settings(&self, previous: &Value, settings: &Value) -> io::Result<()> {
+        validate_settings(settings)?;
+        self.commit(|document| {
+            if &document["settings"] != previous {
+                return Err(invalid_input("Workspace settings changed; preview again"));
+            }
+            document["settings"] = settings.clone();
+            Ok(())
+        })
+    }
+
+    /// Build the candidate before contacting the host. Enrollment itself is
+    /// committed separately, after the host observes every reviewed section.
+    pub fn settings_with_oporder(settings: &Value, order: Value) -> io::Result<Value> {
+        let id = order["id"]
+            .as_str()
+            .ok_or_else(|| invalid_input("Invalid OpOrder ID"))?;
+        let mut next = settings.clone();
+        let mut orders = next["opOrders"].as_array().cloned().unwrap_or_default();
+        orders.retain(|entry| entry["id"].as_str() != Some(id));
+        orders.push(order);
+        next["opOrders"] = Value::Array(orders);
+        validate_settings(&next)?;
+        Ok(next)
+    }
+
     /// Replace the `workspace` layout after the deployed `saveWorkspace`
     /// rules: deleted sessions leave tabs, metadata, selection, anchor,
     /// target, and callsigns; existing metadata entries win over a stale

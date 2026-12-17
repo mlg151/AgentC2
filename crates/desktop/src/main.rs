@@ -6,7 +6,10 @@ mod chat_snapshot;
 mod cleanup;
 #[cfg(target_os = "linux")]
 mod companion_health;
+mod dev_tunnel;
+mod oporders;
 mod session_ops;
+mod session_tools;
 mod terminal;
 mod workspace_source;
 mod worktree_ops;
@@ -115,6 +118,7 @@ fn with_terminal<R: tauri::Runtime>(
     #[cfg(target_os = "linux")]
     let builder = builder.manage(LocalSampler::default());
     builder
+        .manage(Arc::new(oporders::OpOrders::default()))
         .manage(preview)
         .manage(workspace)
         .manage(chat)
@@ -143,6 +147,10 @@ fn with_terminal<R: tauri::Runtime>(
             workspace_export_metadata,
             workspace_save_settings,
             workspace_save_layout,
+            oporders::oporder_tool,
+            session_tools::flash_tool,
+            session_tools::terminal_paste_image,
+            dev_tunnel::terminal_dev_url,
             chat_snapshot,
             chat_history,
             chat_rename_plan,
@@ -649,8 +657,17 @@ async fn workspace_save_settings(
     let store = Arc::clone(store);
     async_runtime::spawn_blocking(move || {
         let save = || {
+            let previous = store
+                .current_document()
+                .map_err(|error| error.to_string())?["settings"]
+                .clone();
+            if settings["opOrders"] != previous["opOrders"] {
+                return Err(
+                    "OpOrders must be edited through their review panel; reload settings".into(),
+                );
+            }
             store
-                .save_settings(&settings)
+                .save_reviewed_settings(&previous, &settings)
                 .map_err(|error| format!("Could not save settings: {error}"))
         };
         match service {
