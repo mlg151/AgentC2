@@ -436,6 +436,7 @@ jobs:
         run: .github/scripts/test-rust-nsis.ps1 target/debug/bundle
       - name: Mount/extract and test native PTYs from the DMG and ZIP packages
         if: runner.os == 'macOS'
+        timeout-minutes: 8
         shell: bash
         run: |
           command -v tmux >/dev/null || brew install tmux

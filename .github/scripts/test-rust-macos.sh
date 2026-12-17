@@ -24,19 +24,28 @@ mounted=0
 export TMUX_TMPDIR="$fixture" TERM=xterm-256color
 unset TMUX
 server=(tmux -S "$fixture/tmux-$(id -u)/default" -f /dev/null)
+bounded() {
+  # Stock macOS lacks GNU timeout. Node is already required by the package job.
+  node -e 'const [seconds, command, ...args] = process.argv.slice(1);
+    const run = require("node:child_process").spawnSync(command, args, {
+      stdio: "inherit", timeout: Number(seconds) * 1000, killSignal: "SIGKILL"
+    });
+    if (run.error || run.signal) console.error(`${command}: ${run.error?.code ?? run.signal}`);
+    process.exitCode = run.status ?? 1;' "$@"
+}
 cleanup() {
   local status=$? id
   if [[ -n $pid ]]; then
-    if ((status != 0)) && id=$("$fixture/window-probe" window-id "$pid"); then
+    if ((status != 0)) && id=$(bounded 10 "$fixture/window-probe" window-id "$pid"); then
       # Best-effort diagnostics only; the runtime assertions do not depend on
       # screen-recording permission.
-      screencapture -x -l "$id" "$evidence/$format-failure.png" 2>"$evidence/$format-capture.log" || true
+      bounded 10 screencapture -x -l "$id" "$evidence/$format-failure.png" 2>"$evidence/$format-capture.log" || true
     fi
-    kill "$pid" 2>/dev/null || true
+    kill -KILL "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
   fi
-  "${server[@]}" kill-server 2>/dev/null || true
-  if ((mounted)); then hdiutil detach "$mount" || return 1; fi
+  bounded 10 "${server[@]}" kill-server 2>/dev/null || true
+  if ((mounted)); then bounded 20 hdiutil detach "$mount" || return 1; fi
   if [[ $fixture == /tmp/agentc2-macos.* ]]; then rm -rf -- "$fixture"; fi
 }
 trap cleanup EXIT
@@ -48,10 +57,11 @@ chmod 700 "$fixture/tmux-$(id -u)"
 cp -p "${dmgs[0]}" "$dmg"
 ditto -c -k --keepParent "$bundle/macos/$product.app" "$zip"
 (cd "$retained" && shasum -a 256 "${dmg##*/}" "${zip##*/}" >SHA256SUMS.txt)
-hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg" >"$evidence/mount.log" 2>&1
+echo 'Mounting retained DMG'
+bounded 90 hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg" </dev/null >"$evidence/mount.log" 2>&1
 mounted=1
 ditto "$mount/$product.app" "$fixture/from-dmg/$product.app"
-hdiutil detach "$mount" >>"$evidence/mount.log" 2>&1
+bounded 30 hdiutil detach "$mount" >>"$evidence/mount.log" 2>&1
 mounted=0
 ditto -x -k "$zip" "$fixture/from-zip"
 
@@ -101,6 +111,7 @@ case "input":
     }
 case "resize":
     let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 5)
     var window: CFTypeRef?
     let lookup = AXUIElementCopyAttributeValue(app, kAXMainWindowAttribute as CFString, &window)
     guard lookup == .success, let window, CFGetTypeID(window) == AXUIElementGetTypeID() else {
@@ -113,7 +124,8 @@ default:
     fail("Unknown native window probe action: \(action)")
 }
 SWIFT
-"$fixture/window-probe" preflight
+echo 'Checking desktop input permissions'
+bounded 15 "$fixture/window-probe" preflight
 {
   if [[ $(tput -T xterm-256color smcup 2>/dev/null) == *$'\033[?1049h'* ]]; then echo 'smcup marker=yes'; else echo 'smcup marker=no'; fi
   if [[ $(tput -T xterm-256color smkx 2>/dev/null) == *$'\033[?1h\033='* ]]; then echo 'smkx marker=yes'; else echo 'smkx marker=no'; fi
@@ -167,7 +179,8 @@ for format in dmg zip; do
   client_pid=${BASH_REMATCH[1]} cols=${BASH_REMATCH[2]} rows=${BASH_REMATCH[3]}
   # 100x30 is the attachment seed, but may also be the initial fit on this
   # display. Require a change in this same client after resizing the window.
-  "$fixture/window-probe" resize "$pid"
+  echo "Resizing mapped $format window"
+  bounded 15 "$fixture/window-probe" resize "$pid"
   for _ in {1..60}; do
     after=$("${server[@]}" list-clients -t "=$session" -F "$client_format")
     if [[ $after =~ $dimensions ]] && (( BASH_REMATCH[1] == client_pid && BASH_REMATCH[2] < cols && BASH_REMATCH[3] < rows )); then break; fi
@@ -179,7 +192,8 @@ for format in dmg zip; do
   if [[ ! $after =~ $dimensions ]] || (( BASH_REMATCH[1] != client_pid || BASH_REMATCH[2] >= cols || BASH_REMATCH[3] >= rows )); then
     echo "$format native window resize did not shrink the same macOS tmux client" >&2; exit 1
   fi
-  "$fixture/window-probe" input "$pid"
+  echo "Typing into resized $format window"
+  bounded 15 "$fixture/window-probe" input "$pid"
   for _ in {1..60}; do
     "${server[@]}" capture-pane -p -t "$pane" >"$evidence/$format-pane.txt"
     if grep -Eq '^(RECEIVED MACPTY$|UNEXPECTED )' "$evidence/$format-pane.txt"; then break; fi
@@ -189,8 +203,8 @@ for format in dmg zip; do
     echo "$format native keyboard input did not reach the macOS tmux pane; see $evidence/$format-pane.txt" >&2; exit 1
   fi
   printf 'PASS %s preview mapped, typed into tmux, and resized the PTY on %s\n' "$format" "$(uname -m)"
-  kill "$pid"
-  wait "$pid" || true
+  kill -KILL "$pid"
+  wait "$pid" 2>/dev/null || true
   pid=''
   "${server[@]}" kill-session -t "=$session"
 done
