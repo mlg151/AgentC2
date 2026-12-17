@@ -201,7 +201,6 @@ fn observe(state: &mut Value, events: &[HookEvent], head: Option<&str>, policy: 
 struct InterruptTarget {
     generation: String,
     pane: String,
-    pane_pid: String,
     process: String,
     started: i64,
 }
@@ -269,11 +268,20 @@ async fn interrupt_target(
     Ok(InterruptTarget {
         generation: format!("{server}/{session_id}/{created}"),
         pane: (*pane).to_owned(),
-        pane_pid: (*pane_pid).to_owned(),
         process: pane_process(pane_pid)
             .ok_or("Claude pane process generation cannot be verified")?,
         started,
     })
+}
+
+// The rotating v1 backup can predate an accepted interrupt. Neither a
+// renderer action nor a saved autoInterrupt policy can authorize a resend.
+fn check_action(action: &str) -> Result<(), String> {
+    match action {
+        "review" | "poll" | "reset" => Ok(()),
+        "interrupt" => Err("Loop Breaker is observation-only; inspect the terminal and interrupt manually if needed".into()),
+        _ => Err("Unknown Loop Breaker action".into()),
+    }
 }
 
 #[tauri::command]
@@ -284,6 +292,7 @@ pub async fn loop_tool(
     action: String,
     fault_id: Option<String>,
 ) -> Result<Value, String> {
+    check_action(&action)?;
     let Some(WorkspaceHandle::Store(store)) = workspace.inner() else {
         return Err("Loop Breaker requires a writable workspace".into());
     };
@@ -360,17 +369,11 @@ pub async fn loop_tool(
     } else {
         json!({ "fault":null })
     };
-    let save = |old: &Value, state: &Value, bind_settings: bool| {
+    let save = |old: &Value, state: &Value| {
         store
-            .save_loop_unit(
-                &key,
-                old,
-                state.clone(),
-                bind_settings.then_some(&document["settings"]),
-            )
+            .save_loop_unit(&key, old, state.clone(), Some(&document["settings"]))
             .map_err(|error| error.to_string())
     };
-    let mut interrupt = false;
     match action.as_str() {
         "review" | "poll" => {
             recover_attempt(&mut state);
@@ -410,83 +413,32 @@ pub async fn loop_tool(
                     state["fault"]["generation"] = json!(target.generation);
                     state["fault"]["pane"] = json!(target.pane);
                     state["fault"]["paneProcess"] = json!(target.process);
-                    interrupt = action == "poll" && policy["autoInterrupt"] == true;
                 }
             }
         }
-        "reset" | "interrupt" => {
+        "reset" => {
             if fault_id.is_none() || state["fault"]["id"].as_str() != fault_id.as_deref() {
                 return Err("Fault changed; refresh before acting".into());
             }
-            if action == "reset" {
-                if matches!(
-                    state["fault"]["status"].as_str(),
-                    Some("pending" | "attempted")
-                ) {
-                    return Err("Read the interrupt outcome before resetting the fault".into());
-                }
-                state["fault"] = Value::Null;
-                clear_streak(&mut state);
-            } else {
-                if state["fault"]["status"] != "review" || !target.matches_fault(&state["fault"]) {
-                    return Err(
-                        "Fault already acted on or its Claude target changed; review the outcome"
-                            .into(),
-                    );
-                }
-                interrupt = true;
+            if matches!(
+                state["fault"]["status"].as_str(),
+                Some("pending" | "attempted" | "unknown")
+            ) {
+                return Err(
+                    "Inspect the terminal; an uncertain interrupt cannot be rearmed".into(),
+                );
             }
+            state["fault"] = Value::Null;
+            clear_streak(&mut state);
         }
-        _ => return Err("Unknown Loop Breaker action".into()),
+        _ => unreachable!("action validated before reading the terminal"),
     }
-    if interrupt {
-        if interrupt_target(&preview, &session_id, &name).await? != target
-            || option("@hq_preset_id")
-                .await
-                .map_err(|error| error.to_string())?
-                .as_deref()
-                != Some(&unit.preset_id)
-        {
-            return Err("Claude terminal or preset changed; no interrupt was sent".into());
-        }
-        state["fault"]["autoInterrupt"] = json!(action == "poll");
-        state["fault"]["status"] = json!("attempted");
-        save(previous, &state, true)?;
-        let attempted = state.clone();
-        // Evaluate process and pane identity again within tmux's own command queue.
-        let check = format!(
-            "#{{&&:#{{==:#{{pane_pid}},{}}},#{{&&:#{{==:#{{pane_dead}},0}},#{{pane_active}}}}}}",
-            target.pane_pid
-        );
-        let dispatch = format!("send-keys -t {} C-c", target.pane);
-        let receipt = terminal::run_tmux_output(
-            route,
-            home,
-            &[
-                "if-shell",
-                "-F",
-                "-t",
-                &target.pane,
-                &check,
-                &format!("{dispatch} ; display-message -p agentc2-interrupted"),
-                "display-message -p agentc2-pane-changed",
-            ],
-        )
-        .await;
-        let sent = receipt.is_ok_and(|output| output.starts_with(b"agentc2-interrupted"));
-        state["fault"]["status"] = json!(if sent { "interrupted" } else { "unknown" });
-        state["fault"]["result"] = json!(if sent {
-            "tmux accepted one scoped Ctrl+C"
-        } else {
-            "Interrupt outcome uncertain; inspect the terminal. No action was resent."
-        });
-        save(&attempted, &state, false)?;
-    } else if &state != previous {
-        save(previous, &state, false)?;
+    if &state != previous {
+        save(previous, &state)?;
     }
     let mut fault = state["fault"].clone();
     if fault["status"] == "review" {
-        fault["interruptAvailable"] = json!(target.matches_fault(&fault));
+        fault["targetVerified"] = json!(target.matches_fault(&fault));
     }
     Ok(fault)
 }
@@ -596,7 +548,6 @@ exec sleep 30
             InterruptTarget {
                 process: pane_process(&pane_pid).unwrap(),
                 pane: pane.clone(),
-                pane_pid,
                 started: 0,
                 generation: "fixture".into(),
             }
@@ -649,7 +600,6 @@ exec sleep 30
         let mut target = InterruptTarget {
             generation: "100/$0/123".into(),
             pane: "%0".into(),
-            pane_pid: "1000".into(),
             process: "1000/12".into(),
             started: 123,
         };
@@ -662,6 +612,41 @@ exec sleep 30
         target.pane = "%0".into();
         target.process = "1000/13".into(); // Same PID can be recycled.
         assert!(!target.matches_fault(&fault), "same pane, new process");
+    }
+
+    #[test]
+    fn lost_interrupt_ack_and_backup_recovery_do_not_authorize_dispatch() {
+        use agentc2_core::workspace_store::WorkspaceStore;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workspace.json");
+        let key = "local/tmux:plain-terminal";
+        std::fs::write(
+            &path,
+            include_bytes!("../../../tests/fixtures/workspace-v1.json"),
+        )
+        .unwrap();
+        let store = WorkspaceStore::open(&path).unwrap();
+        let review = json!({"fault":{"id":"fixture", "status":"review"}});
+        store
+            .save_loop_unit(key, &Value::Null, review.clone(), None)
+            .unwrap();
+        // Model the previous build crashing after delivery and before its receipt write.
+        let mut attempted = review.clone();
+        attempted["fault"]["status"] = json!("attempted");
+        store.save_loop_unit(key, &review, attempted, None).unwrap();
+        drop(store);
+        std::fs::write(&path, b"corrupt primary").unwrap();
+        let recovered = WorkspaceStore::open(&path)
+            .unwrap()
+            .current_document()
+            .unwrap();
+        assert_eq!(recovered["loopState"][key], review);
+        assert!(check_action("poll").is_ok()); // Poll only observes, even for a restored review.
+        assert!(
+            check_action("interrupt")
+                .unwrap_err()
+                .contains("observation-only")
+        );
     }
 
     #[test]
