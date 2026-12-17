@@ -4,17 +4,22 @@
 //! signature over `[method, args]`. A repeated id with the same signature
 //! replays the recorded outcome instead of running the mutation again, a
 //! concurrent duplicate shares the running flight, and a different signature
-//! under the same id is refused as a collision. An entry left unfinished by a
-//! crash reports the deployed "outcome is unknown" error, so a retry never
-//! blindly repeats an uncertain action. The ledger is bounded: expired entries
-//! are pruned and 1,000 unexpired entries refuse new ones, as deployed.
+//! under the same id is refused as a collision.
+//!
+//! The pending row is persisted before the mutation runs, so a crash or a
+//! cancelled request leaves the retry the deployed "outcome is unknown"
+//! refusal instead of a free re-run. A failed mutation is recorded the way
+//! the deployed gateway stores it — unfinished, with its error — and the
+//! error replays rather than the outcome. The ledger is bounded: expired
+//! entries are pruned and 1,000 unexpired entries refuse new ones, as
+//! deployed.
 //!
 //! The deployed ledger persists inside `remote-access.json`; the preview keeps
 //! it in memory for the listener's lifetime, and the production gateway hands
 //! it a persistence callback that writes the same entries into the deployed
 //! file.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, io, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -67,8 +72,12 @@ pub struct RequestLedger {
     entries: Mutex<HashMap<String, Entry>>,
     // One execution per key at a time: a concurrent duplicate waits for the
     // running flight, then replays its outcome from `entries`.
-    flights: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    persist: Option<Arc<dyn Fn(Vec<PersistedEntry>) + Send + Sync>>,
+    flights: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    // Durable transitions are serialized: each write snapshots under the
+    // entries lock and replaces the whole file, so a later write can never
+    // land behind an earlier snapshot and lose a committed transition.
+    persist_write: Mutex<()>,
+    persist: Option<Arc<dyn Fn(Vec<PersistedEntry>) -> io::Result<()> + Send + Sync>>,
 }
 
 impl RequestLedger {
@@ -76,7 +85,8 @@ impl RequestLedger {
     pub fn new() -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
-            flights: Mutex::new(HashMap::new()),
+            flights: std::sync::Mutex::new(HashMap::new()),
+            persist_write: Mutex::new(()),
             persist: None,
         }
     }
@@ -84,9 +94,9 @@ impl RequestLedger {
     /// The production ledger: every entry transition is handed to `persist`,
     /// which writes the deployed `requests` array so deduplication survives a
     /// restart and a crashed flight reports an unknown outcome.
-    // Wired by the production gateway; the preview keeps the in-memory ledger.
-    #[allow(dead_code)]
-    pub fn persistent(persist: impl Fn(Vec<PersistedEntry>) + Send + Sync + 'static) -> Self {
+    pub fn persistent(
+        persist: impl Fn(Vec<PersistedEntry>) -> io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
         Self {
             persist: Some(Arc::new(persist)),
             ..Self::new()
@@ -95,8 +105,8 @@ impl RequestLedger {
 
     /// Restore rows read from the deployed file. A row left unfinished by a
     /// crashed process stays unfinished, so its next retry gets the deployed
-    /// "outcome is unknown" refusal instead of a blind re-run.
-    #[allow(dead_code)]
+    /// "outcome is unknown" refusal instead of a blind re-run; a failure row
+    /// the deployed gateway froze replays its recorded error.
     pub async fn restore(&self, rows: Vec<PersistedEntry>) {
         let mut entries = self.entries.lock().await;
         for row in rows {
@@ -124,8 +134,11 @@ impl RequestLedger {
     }
 
     /// The deployed `once`: record, deduplicate, and at most run once. The
-    /// closure's `Ok` value is the reply recorded for replay; `Err` is the
-    /// error message recorded the same way.
+    /// pending row is persisted before the mutation runs, so a crash or a
+    /// cancelled request leaves the retry the deployed unknown-outcome
+    /// refusal instead of a free re-run. `run`'s `Ok` value is the reply
+    /// recorded for replay; `Err` is recorded the way the deployed gateway
+    /// stores failures — unfinished, with the error — and replayed identically.
     pub async fn once<F, Fut>(
         &self,
         device_id: &str,
@@ -140,8 +153,9 @@ impl RequestLedger {
         let key = format!("{device_id}/{}", request.id);
         let signature = signature(&request.method, &request.args);
         // The deployed order: a reuse check runs before anything is recorded.
-        // A pending row with a live flight is a concurrent duplicate sharing
-        // that flight; a pending row without one is a crashed flight.
+        // A live flight shares, a recorded error replays before the done
+        // flag — the deployed gateway stores failures unfinished — and a
+        // pending row without a flight is a crashed flight.
         {
             let entries = self.entries.lock().await;
             if let Some(entry) = entries
@@ -151,27 +165,33 @@ impl RequestLedger {
                 if entry.signature != signature {
                     return Err("Request ID was already used".to_owned());
                 }
-                if entry.done {
-                    return match &entry.error {
-                        Some(error) => Err(error.clone()),
-                        None => Ok(entry.result.clone()),
-                    };
-                }
-                if !self.flights.lock().await.contains_key(&key) {
-                    return Err(
-                        "Previous request outcome is unknown. Refresh sessions before trying again."
-                            .to_owned(),
-                    );
+                if !self.flights.lock().unwrap().contains_key(&key) {
+                    if let Some(error) = &entry.error {
+                        return Err(error.clone());
+                    }
+                    if !entry.done {
+                        return Err(
+                            "Previous request outcome is unknown. Refresh sessions before trying again."
+                                .to_owned(),
+                        );
+                    }
                 }
             }
         }
         // One execution per key: a concurrent duplicate waits here, then its
         // re-check replays the outcome the running flight recorded.
         let flight = {
-            let mut flights = self.flights.lock().await;
+            let mut flights = self.flights.lock().unwrap();
             Arc::clone(flights.entry(key.clone()).or_default())
         };
         let _guard = flight.lock().await;
+        // The flight entry leaves with this scope on every exit — done,
+        // error, or a cancelled request — so a dead flight never blocks a
+        // later retry.
+        let _cleanup = FlightCleanup {
+            flights: &self.flights,
+            key: key.clone(),
+        };
         if let Some(outcome) = self.check(&key, &signature, now).await? {
             return outcome;
         }
@@ -192,6 +212,11 @@ impl RequestLedger {
                 },
             );
         }
+        // The deployed order: the pending row reaches the file before the
+        // mutation runs. A failed write propagates like the deployed
+        // persist() throw — the row stays in place and the mutation never
+        // runs, so a retry is refused instead of free to repeat.
+        self.record().await.map_err(|error| error.to_string())?;
         let outcome = run().await;
         let recorded = match &outcome {
             Ok(result) => Entry {
@@ -201,27 +226,35 @@ impl RequestLedger {
                 result: result.clone(),
                 error: None,
             },
+            // The deployed gateway stores a failure unfinished with its
+            // error, and a retry replays the error rather than a result.
             Err(error) => Entry {
                 signature: signature.clone(),
                 at: now,
-                done: true,
+                done: false,
                 result: None,
                 error: Some(error.clone()),
             },
         };
         self.entries.lock().await.insert(key.clone(), recorded);
-        self.flights.lock().await.remove(&key);
-        // The deployed gateway persists on every transition; the write is a
-        // small full-snapshot rename, so it stays inline rather than racing
-        // a later transition behind a spawn.
-        if let Some(persist) = &self.persist {
-            persist(self.snapshot().await);
-        }
+        self.record().await.map_err(|error| error.to_string())?;
         outcome
     }
 
+    /// Hand the full snapshot to the persistence callback, serialized so a
+    /// later transition can never land behind an earlier snapshot.
+    async fn record(&self) -> io::Result<()> {
+        let Some(persist) = &self.persist else {
+            return Ok(());
+        };
+        let _write = self.persist_write.lock().await;
+        let rows = self.snapshot().await;
+        persist(rows)
+    }
+
     /// The deployed reuse checks, in order: signature collision, then the
-    /// recorded outcome. `None` means no reusable row exists yet.
+    /// recorded error, then the done flag. `None` means no reusable row
+    /// exists yet.
     async fn check(
         &self,
         key: &str,
@@ -238,6 +271,11 @@ impl RequestLedger {
         if entry.signature != signature {
             return Err("Request ID was already used".to_owned());
         }
+        // The deployed order: a recorded error replays before the done flag,
+        // because the deployed gateway stores a failure unfinished.
+        if let Some(error) = &entry.error {
+            return Ok(Some(Err(error.clone())));
+        }
         if !entry.done {
             // A crashed flight left the row unfinished; the deployed gateway
             // refuses the retry rather than replaying an uncertain outcome.
@@ -246,16 +284,29 @@ impl RequestLedger {
                     .to_owned(),
             );
         }
-        Ok(Some(match &entry.error {
-            Some(error) => Err(error.clone()),
-            None => Ok(entry.result.clone()),
-        }))
+        Ok(Some(Ok(entry.result.clone())))
     }
 }
 
-/// The deployed signature: `hash(JSON.stringify([method, args]))`. Rust
-/// serializes array order exactly and object keys deterministically, so a
-/// replayed request always produces the same signature here.
+/// Removes the flight entry on every exit path — done, error, or a
+/// cancelled request — so a dead flight never blocks a later retry.
+struct FlightCleanup<'a> {
+    flights: &'a std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    key: String,
+}
+
+impl Drop for FlightCleanup<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut flights) = self.flights.lock() {
+            flights.remove(&self.key);
+        }
+    }
+}
+
+/// The deployed signature: `hash(JSON.stringify([method, args]))`. The
+/// `preserve_order` feature keeps object keys in the wire's order, the way
+/// the deployed JSON parser does, so a replayed request — and a row the
+/// deployed gateway froze — always produces the same signature here.
 fn signature(method: &str, args: &[Value]) -> String {
     let canonical = json!([method, args]).to_string();
     format!("{:x}", Sha256::digest(canonical.as_bytes()))
@@ -379,6 +430,165 @@ mod tests {
                     .to_owned()
             )
         );
+    }
+
+    #[tokio::test]
+    async fn an_electron_failure_row_replays_its_error() {
+        // The deployed gateway stores a failed mutation unfinished with its
+        // error; the retry replays that error, not an unknown outcome.
+        let ledger = RequestLedger::new();
+        let request = request("req-fail", "stop", json!([]));
+        ledger
+            .restore(vec![PersistedEntry {
+                key: "device/req-fail".to_owned(),
+                signature: signature(&request.method, &request.args),
+                at: now_ms(),
+                done: false,
+                result: None,
+                error: Some("The session could not be stopped".to_owned()),
+            }])
+            .await;
+        assert_eq!(
+            ledger
+                .once("device", &request, || async { panic!("must not run") })
+                .await,
+            Err("The session could not be stopped".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_frozen_electron_row_matches_object_argument_key_order() {
+        // The deployed signature hashes JSON.stringify([method, args]), which
+        // keeps the wire's key order; the ledger must agree or a legitimate
+        // retry of an object-argument request collides as "already used".
+        let ledger = RequestLedger::new();
+        let request = request("req-order", "create", json!([{"zeta": 1, "alpha": 2}]));
+        let electron_signature =
+            format!("{:x}", Sha256::digest(br#"["create",[{"zeta":1,"alpha":2}]]"#));
+        ledger
+            .restore(vec![PersistedEntry {
+                key: "device/req-order".to_owned(),
+                signature: electron_signature,
+                at: now_ms(),
+                done: true,
+                result: Some(json!("created")),
+                error: None,
+            }])
+            .await;
+        assert_eq!(
+            ledger
+                .once("device", &request, || async { panic!("must not run") })
+                .await,
+            Ok(Some(json!("created")))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_crash_during_the_flight_leaves_the_restart_refused() {
+        // The "file" the persistence callback writes.
+        let rows: Arc<std::sync::Mutex<Vec<PersistedEntry>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ledger = Arc::new(RequestLedger::persistent({
+            let rows = Arc::clone(&rows);
+            move |entries| {
+                *rows.lock().unwrap() = entries;
+                Ok(())
+            }
+        }));
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // Start the flight; the mutation is dispatched and then the task is
+        // cancelled exactly where a crash would land.
+        let runs_in_flight = Arc::clone(&runs);
+        let mut flight = {
+            let ledger = Arc::clone(&ledger);
+            tokio::spawn(async move {
+                let request = request("req-crash", "stop", json!([]));
+                ledger
+                    .once("device", &request, move || {
+                        runs_in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        async {
+                            std::future::pending::<()>().await;
+                            Ok(None)
+                        }
+                    })
+                    .await
+            })
+        };
+        // Wait for the dispatch to land; the pending row reached the file
+        // before it, exactly where the deployed `once` persists it.
+        for _ in 0..500 {
+            if runs.load(std::sync::atomic::Ordering::SeqCst) == 1
+                && !rows.lock().unwrap().is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(rows.lock().unwrap().len(), 1);
+        flight.abort();
+        let _ = (&mut flight).await;
+
+        // A restart restores the unfinished row; the retry is refused instead
+        // of repeating the action.
+        let restarted = RequestLedger::new();
+        restarted.restore(rows.lock().unwrap().clone()).await;
+        let retry_request = request("req-crash", "stop", json!([]));
+        let retry = restarted
+            .once("device", &retry_request, || async {
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(None)
+            })
+            .await;
+        assert_eq!(
+            retry,
+            Err(
+                "Previous request outcome is unknown. Refresh sessions before trying again."
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            runs.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the mutation ran exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_pending_write_refuses_the_mutation() {
+        let ledger =
+            RequestLedger::persistent(|_entries| Err(io::Error::other("the disk is gone")));
+        let first_request = request("req-write", "stop", json!([]));
+        let retry_request = request("req-write", "stop", json!([]));
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        let outcome = ledger
+            .once("device", &first_request, || {
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(None) }
+            })
+            .await;
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert_eq!(
+            runs.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the mutation never ran"
+        );
+        // The pending row stays in place, so the retry is refused instead of
+        // free to repeat — exactly where the deployed persist() throw behaves.
+        let retry = ledger
+            .once("device", &retry_request, || async {
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(None)
+            })
+            .await;
+        assert_eq!(
+            retry,
+            Err(
+                "Previous request outcome is unknown. Refresh sessions before trying again."
+                    .to_owned()
+            )
+        );
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

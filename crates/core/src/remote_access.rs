@@ -219,18 +219,20 @@ impl RemoteAccessStore {
     }
 
     /// Persist the deduplication ledger into the deployed `requests` array.
-    pub fn save_ledger(&self, entries: &[PersistedEntry]) {
+    /// The rows commit only once the write succeeds, so a failed write leaves
+    /// the last committed rows in place instead of diverging, and the caller
+    /// learns about the failure instead of dropping it.
+    pub fn save_ledger(&self, entries: &[PersistedEntry]) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
-        state.document["requests"] = serde_json::to_value(entries).unwrap_or_else(|_| json!([]));
-        let _ = self.persist_inner(&state);
+        let mut document = state.document.clone();
+        document["requests"] = serde_json::to_value(entries).unwrap_or_else(|_| json!([]));
+        self.persist_document(&document)?;
+        state.document = document;
+        Ok(())
     }
 
     pub fn set_error(&self, error: &str) {
         self.state.lock().unwrap().error = error.to_owned();
-    }
-
-    fn persist_inner(&self, state: &State) -> io::Result<()> {
-        self.persist_document(&state.document)
     }
 
     fn persist_document(&self, document: &Value) -> io::Result<()> {
@@ -584,7 +586,7 @@ mod tests {
                 error: Some("unknown outcome".to_owned()),
             },
         ];
-        store.save_ledger(&entries);
+        store.save_ledger(&entries).unwrap();
         let reloaded = RemoteAccessStore::open(&path).unwrap();
         assert_eq!(reloaded.ledger_rows(), entries);
     }
