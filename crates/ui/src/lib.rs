@@ -924,14 +924,26 @@ pub fn mount_orchestration(
                 loop {
                     for (load, target) in [(&load_centcom, &centcom), (&load_specops, &specops)] {
                         let Ok(promise) = load.call0(&JsValue::UNDEFINED) else {
+                            notice.set(
+                                "The panel could not call the orchestration engines; reload the preview.".to_string(),
+                            );
                             continue;
                         };
-                        if let Ok(reply) = JsFuture::from(Promise::resolve(&promise)).await
-                            && let Ok(value) = serde_json::from_str::<serde_json::Value>(
+                        // Surface poll failures instead of silently keeping a
+                        // stale empty queue: an operator must never mistake an
+                        // unreachable engine for an empty one.
+                        match JsFuture::from(Promise::resolve(&promise)).await {
+                            Ok(reply) => match serde_json::from_str::<serde_json::Value>(
                                 &reply.as_string().unwrap_or_default(),
-                            )
-                        {
-                            target.set(value);
+                            ) {
+                                Ok(value) => target.set(value),
+                                Err(err) => {
+                                    notice.set(format!("Orchestration poll failed: {err}"));
+                                }
+                            },
+                            Err(err) => {
+                                notice.set(format!("Orchestration poll rejected: {err:?}"));
+                            }
                         }
                     }
                     situation_room::sleep_ms(3000).await;
