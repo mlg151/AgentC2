@@ -17,6 +17,9 @@ using System.Runtime.InteropServices;
 public static class PreviewWindow {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+    [StructLayout(LayoutKind.Sequential)] public struct Point { public int x, y; }
+    [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr window, ref Point point);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, UIntPtr extra);
 }
 '@
 
@@ -40,13 +43,37 @@ try {
 } finally { $binary.Dispose() }
 
 $session = "nsis-$PID"
+$fixture = Invoke-WSL mktemp /tmp/agentc2-nsis.XXXXXXXX
+if ($fixture -notmatch '^/tmp/agentc2-nsis\.[A-Za-z0-9]{8}$') { throw "Unexpected WSL fixture path: '$fixture'" }
 $app = $null
 try {
-  $paneId = Invoke-WSL tmux -f /dev/null new-session -dP -F '#{pane_id}' -s $session sh -c 'stty -echo; read -r token; case $token in AGENTC2) echo RECEIVED AGENTC2;; esac; exec sleep 120'
+  # Pass source on stdin, not through PowerShell -> wsl.exe -> tmux shell quoting.
+  $source = @'
+import termios, time
+fd = 0
+attrs = termios.tcgetattr(fd)
+attrs[3] &= ~termios.ECHO
+termios.tcsetattr(fd, termios.TCSANOW, attrs)
+print("FIXTURE READY", flush=True)
+token = input()
+print("RECEIVED AGENTC2" if token == "AGENTC2" else "UNEXPECTED " + repr(token), flush=True)
+time.sleep(120)
+'@
+  $source | wsl.exe --exec tee $fixture | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'Could not write the disposable WSL pane fixture' }
+  $paneId = Invoke-WSL tmux -f /dev/null new-session -dP -F '#{pane_id}' -s $session python3 $fixture
   if ($paneId -notmatch '^%[0-9]+$' -or (Invoke-WSL tmux display-message -p -t $paneId '#{session_name}') -ne $session) {
     throw "Unexpected WSL tmux pane '$paneId' for fixture '$session'"
   }
   Invoke-WSL tmux set-option -t "=${session}:" status off
+  $deadline = [DateTime]::UtcNow.AddSeconds(10)
+  do {
+    $pane = Invoke-WSL tmux capture-pane -p -t $paneId
+    if ($pane -ccontains 'FIXTURE READY') { break }
+    Start-Sleep -Milliseconds 200
+  } while ([DateTime]::UtcNow -lt $deadline)
+  $pane | Out-File (Join-Path $evidence 'tmux-before-input.txt')
+  if ($pane -cnotcontains 'FIXTURE READY') { throw "WSL fixture did not start in $paneId; see $evidence" }
   $app = Start-Process -FilePath $executable -ArgumentList '--local-session', $session -PassThru -RedirectStandardOutput (Join-Path $evidence 'native.log') -RedirectStandardError (Join-Path $evidence 'native-stderr.log')
 
   $deadline = [DateTime]::UtcNow.AddSeconds(40)
@@ -73,15 +100,27 @@ try {
 
   $null = (New-Object -ComObject WScript.Shell).AppActivate($app.Id)
   if ([PreviewWindow]::GetForegroundWindow() -ne $window) { throw 'Installed preview does not have keyboard focus; runner needs an interactive Windows desktop' }
-  [System.Windows.Forms.SendKeys]::SendWait('AGENTC2{ENTER}')
+  # The foreground HWND alone does not focus WebView2 / xterm. Click inside
+  # the terminal pane (right of the sidebar, clear of toolbar and controls).
+  $originalCursor = [System.Windows.Forms.Cursor]::Position
+  $point = New-Object 'PreviewWindow+Point'
+  $point.x = 480
+  $point.y = 280
+  if (![PreviewWindow]::ClientToScreen($window, [ref]$point)) { throw 'Could not locate the preview terminal pane' }
+  try {
+    [System.Windows.Forms.Cursor]::Position = [System.Drawing.Point]::new($point.x, $point.y)
+    [PreviewWindow]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    [PreviewWindow]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    [System.Windows.Forms.SendKeys]::SendWait('AGENTC2{ENTER}')
+  } finally { [System.Windows.Forms.Cursor]::Position = $originalCursor }
   $deadline = [DateTime]::UtcNow.AddSeconds(15)
   do {
     $pane = Invoke-WSL tmux capture-pane -p -t $paneId
-    if ($pane -contains 'RECEIVED AGENTC2') { break }
+    if ($pane -ccontains 'RECEIVED AGENTC2' -or ($pane -cmatch '^UNEXPECTED ')) { break }
     Start-Sleep -Milliseconds 200
   } while ([DateTime]::UtcNow -lt $deadline)
   $pane | Out-File (Join-Path $evidence 'tmux-pane.txt')
-  if ($pane -notcontains 'RECEIVED AGENTC2') { throw 'Native keyboard input did not round-trip through the installed preview to WSL tmux' }
+  if ($pane -cnotcontains 'RECEIVED AGENTC2') { throw 'Native keyboard input did not round-trip through the installed preview to WSL tmux; see tmux-pane.txt' }
 
   # SWP_NOMOVE | SWP_NOZORDER: resize the actual window, not the PTY directly.
   if (![PreviewWindow]::SetWindowPos($window, [IntPtr]::Zero, 0, 0, 720, 440, 0x0006)) { throw 'Native preview resize failed' }
@@ -97,4 +136,5 @@ try {
 } finally {
   if ($app -and !$app.HasExited) { Stop-Process -InputObject $app -Force }
   & wsl.exe --exec tmux kill-session -t "=$session" 2>$null
+  & wsl.exe --exec rm -- $fixture
 }

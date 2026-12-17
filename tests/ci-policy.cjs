@@ -17,6 +17,10 @@ const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-inventory-'));
 try {
   fs.mkdirSync(path.join(directory, 'tests'));
   fs.writeFileSync(path.join(directory, 'tests', 'forgotten.cjs'), '');
+  assert.throws(() => validate(directory, {
+    suites: [{ id: 'fixture', group: 'core', file: 'tests/forgotten.cjs' }],
+    nested: {}, optional: {}, requiredWorkflow: { 'tests/forgotten.cjs': 'linux-ssh' },
+  }), /Duplicate suite registration: tests\/forgotten\.cjs/);
   assert.throws(() => validate(directory, { suites: [], nested: {}, optional: {} }), /Unregistered test entrypoint/);
   const entry = '.github/scripts/test-fixture.sh';
   fs.mkdirSync(path.join(directory, '.github/scripts'), { recursive: true });

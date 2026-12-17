@@ -312,10 +312,17 @@ wait_rendered() {
       tesseract "$image" stdout --psm 6 >"$evidence/rendered.txt" 2>/dev/null
     fi
     if grep -Fq -- "$text" "$evidence/rendered.txt"; then return 0; fi
+    if [[ $text == 'FIXTURE READY' || $text == 'RECEIVED AGENTC2' ]]; then
+      # The native capture in CI showed the token but page OCR dropped it.
+      # Isolate the xterm area from toolbar/sidebar and magnify its small text.
+      convert "$image" -crop '520x130+296+128' +repage -colorspace Gray -negate -resize 200% png:- |
+        tesseract stdin stdout --psm 6 >"$evidence/rendered.txt" 2>/dev/null
+      if grep -Fq -- "$text" "$evidence/rendered.txt"; then return 0; fi
+    fi
     # Uniform-block segmentation drops some mixed layouts; page segmentation reads them.
-    if [[ -z $crop ]] && tesseract "$image" stdout --psm 3 2>/dev/null | grep -Fq -- "$text"; then
+    if [[ -z $crop ]]; then
       tesseract "$image" stdout --psm 3 >"$evidence/rendered.txt" 2>/dev/null
-      return 0
+      if grep -Fq -- "$text" "$evidence/rendered.txt"; then return 0; fi
     fi
     sleep 0.15
   done

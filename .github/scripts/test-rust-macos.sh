@@ -25,7 +25,16 @@ export TMUX_TMPDIR="$fixture" TERM=xterm-256color
 unset TMUX
 server=(tmux -S "$fixture/tmux-$(id -u)/default" -f /dev/null)
 cleanup() {
-  if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+  local status=$? id
+  if [[ -n $pid ]]; then
+    if ((status != 0)) && id=$("$fixture/window-probe" window-id "$pid"); then
+      # Best-effort diagnostics only; the runtime assertions do not depend on
+      # screen-recording permission.
+      screencapture -x -l "$id" "$evidence/$format-failure.png" 2>"$evidence/$format-capture.log" || true
+    fi
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
   "${server[@]}" kill-server 2>/dev/null || true
   if ((mounted)); then hdiutil detach "$mount" || return 1; fi
   if [[ $fixture == /tmp/agentc2-macos.* ]]; then rm -rf -- "$fixture"; fi
@@ -65,27 +74,31 @@ if action == "preflight" {
 }
 let pid = pid_t(CommandLine.arguments[2])!
 switch action {
-case "mapped":
+case "mapped", "window-id":
     let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
     for window in windows where window[kCGWindowOwnerPID as String] as? Int == Int(pid) {
         guard window[kCGWindowLayer as String] as? Int == 0,
               let bounds = window[kCGWindowBounds as String] as? [String: Double],
               (bounds["Width"] ?? 0) >= 320, (bounds["Height"] ?? 0) >= 200 else { continue }
+        if action == "window-id" {
+            if let id = window[kCGWindowNumber as String] as? Int { print(id); exit(0) }
+            continue
+        }
         print("Mapped native window: pid \(pid), bounds \(bounds)")
         exit(0)
     }
     exit(1)
 case "input":
     NSRunningApplication(processIdentifier: pid)?.activate(options: [])
-    func key(_ code: CGKeyCode, text: [UniChar] = []) {
+    let keys: [(CGKeyCode, String)] = [(46, "m"), (0, "a"), (8, "c"), (35, "p"), (17, "t"), (16, "y"), (36, "")]
+    for (code, text) in keys {
         for down in [true, false] {
             guard let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down) else { fail("Cannot create keyboard event") }
-            if !text.isEmpty { event.keyboardSetUnicodeString(stringLength: text.count, unicodeString: text) }
+            let unicode = Array(text.utf16)
+            if !unicode.isEmpty { event.keyboardSetUnicodeString(stringLength: unicode.count, unicodeString: unicode) }
             event.postToPid(pid)
         }
     }
-    for character in "macpty".utf16 { key(0, text: [character]) }
-    key(36) // Return
 case "resize":
     let app = AXUIElementCreateApplication(pid)
     var window: CFTypeRef?
@@ -114,9 +127,17 @@ for format in dmg zip; do
   fi
   session="macpty-$format"
   pane=$("${server[@]}" new-session -dP -F '#{pane_id}' -s "$session" sh -c \
-    'stty -echo; read -r token; case $token in macpty) echo RECEIVED MACPTY;; esac; exec sleep 120')
+    'stty -echo; echo FIXTURE READY; read -r token; case $token in macpty) echo RECEIVED MACPTY;; *) printf "UNEXPECTED <%s>\n" "$token";; esac; exec sleep 120')
   [[ $pane =~ ^%[0-9]+$ && $("${server[@]}" display-message -p -t "$pane" '#{session_name}') == "$session" ]]
   "${server[@]}" set-option -t "=$session:" status off
+  for _ in {1..20}; do
+    "${server[@]}" capture-pane -p -t "$pane" >"$evidence/$format-before-input.txt"
+    if grep -Fxq 'FIXTURE READY' "$evidence/$format-before-input.txt"; then break; fi
+    sleep 0.25
+  done
+  if ! grep -Fxq 'FIXTURE READY' "$evidence/$format-before-input.txt"; then
+    echo "$format tmux fixture did not start in $pane" >&2; exit 1
+  fi
   "$executable" --local-session "$session" >"$evidence/$format-native.log" 2>&1 &
   pid=$!
   mapped=0
@@ -129,34 +150,38 @@ for format in dmg zip; do
     echo "$format preview window did not map on $(uname -m) (pid $pid); see $evidence/$format-native.log and verify this runner has a WindowServer session" >&2
     exit 1
   fi
+  client_format='#{client_pid} #{client_width} #{client_height}'
+  dimensions='^([0-9]+) ([0-9]+) ([0-9]+)$'
   for _ in {1..60}; do
-    before=$("${server[@]}" list-clients -t "=$session" -F '#{client_width} #{client_height}')
-    # The attachment starts at 100x30 before the webview fits the terminal.
-    if [[ $before =~ ^[0-9]+\ [0-9]+$ && $before != '100 30' ]]; then break; fi
+    before=$("${server[@]}" list-clients -t "=$session" -F "$client_format")
+    if [[ $before =~ $dimensions ]]; then break; fi
     sleep 0.25
   done
-  if [[ ! $before =~ ^([0-9]+)\ ([0-9]+)$ || $before == '100 30' ]]; then
-    echo "$format preview did not attach and fit the macOS tmux client (dimensions: '$before')" >&2; exit 1
+  if [[ ! $before =~ $dimensions ]]; then
+    echo "$format preview did not attach one macOS tmux client (pid/width/height: '$before')" >&2; exit 1
   fi
-  cols=${BASH_REMATCH[1]} rows=${BASH_REMATCH[2]}
+  client_pid=${BASH_REMATCH[1]} cols=${BASH_REMATCH[2]} rows=${BASH_REMATCH[3]}
+  # 100x30 is the attachment seed, but may also be the initial fit on this
+  # display. Require a change in this same client after resizing the window.
+  "$fixture/window-probe" resize "$pid"
+  for _ in {1..60}; do
+    after=$("${server[@]}" list-clients -t "=$session" -F "$client_format")
+    if [[ $after =~ $dimensions ]] && (( BASH_REMATCH[1] == client_pid && BASH_REMATCH[2] < cols && BASH_REMATCH[3] < rows )); then break; fi
+    sleep 0.25
+  done
+  printf 'tmux client pid/width/height: %s -> %s\n' "$before" "$after" | tee "$evidence/$format-resize.txt"
+  if [[ ! $after =~ $dimensions ]] || (( BASH_REMATCH[1] != client_pid || BASH_REMATCH[2] >= cols || BASH_REMATCH[3] >= rows )); then
+    echo "$format native window resize did not shrink the same macOS tmux client" >&2; exit 1
+  fi
+  "$fixture/window-probe" mapped "$pid" >"$evidence/$format-window-after-resize.txt"
   "$fixture/window-probe" input "$pid"
   for _ in {1..60}; do
     "${server[@]}" capture-pane -p -t "$pane" >"$evidence/$format-pane.txt"
-    if grep -Fxq 'RECEIVED MACPTY' "$evidence/$format-pane.txt"; then break; fi
+    if grep -Eq '^(RECEIVED MACPTY$|UNEXPECTED )' "$evidence/$format-pane.txt"; then break; fi
     sleep 0.25
   done
   if ! grep -Fxq 'RECEIVED MACPTY' "$evidence/$format-pane.txt"; then
-    echo "$format native keyboard input did not reach the macOS tmux pane" >&2; exit 1
-  fi
-  "$fixture/window-probe" resize "$pid"
-  for _ in {1..60}; do
-    after=$("${server[@]}" list-clients -t "=$session" -F '#{client_width} #{client_height}')
-    if [[ $after =~ ^([0-9]+)\ ([0-9]+)$ ]] && (( BASH_REMATCH[1] < cols && BASH_REMATCH[2] < rows )); then break; fi
-    sleep 0.25
-  done
-  printf 'tmux client size: %s -> %s\n' "$before" "$after" | tee "$evidence/$format-resize.txt"
-  if [[ ! $after =~ ^([0-9]+)\ ([0-9]+)$ ]] || (( BASH_REMATCH[1] >= cols || BASH_REMATCH[2] >= rows )); then
-    echo "$format native window resize did not shrink the macOS tmux client" >&2; exit 1
+    echo "$format native keyboard input did not reach the macOS tmux pane; see $evidence/$format-pane.txt" >&2; exit 1
   fi
   printf 'PASS %s preview mapped, typed into tmux, and resized the PTY on %s\n' "$format" "$(uname -m)"
   kill "$pid"
