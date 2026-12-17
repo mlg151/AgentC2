@@ -6,6 +6,7 @@ mod chat_snapshot;
 mod cleanup;
 #[cfg(target_os = "linux")]
 mod companion_health;
+mod peer_guard;
 mod session_ops;
 mod terminal;
 mod workspace_source;
@@ -1342,6 +1343,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // shell keeps the attachment inside the Rust side.
     let initial_session = startup.name.clone();
     let preview = Preview::new(startup, home.clone());
+    // The peer-sync apply guard verifies ownership against the live
+    // attachment slot, so it needs the shared view now, before the preview
+    // moves into the builder below.
+    let guard_view = preview.guard_view();
     let phone_metadata: BTreeMap<String, serde_json::Value> = match workspace.as_ref() {
         Some(WorkspaceHandle::Snapshot(snapshot)) => metadata_summary(snapshot),
         Some(WorkspaceHandle::Store(store)) => metadata_summary(&store.snapshot()?),
@@ -1438,6 +1443,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         home: home.clone(),
         log,
     });
+    // Issue #105 review finding 3: install the peer-sync apply guard. A
+    // projection that would remove, disable, or retarget a host an active
+    // terminal or chat depends on — or any projection while cleanup or a
+    // launch is mutating the workspace — is deferred until ownership can be
+    // verified safe; an unverifiable owner defers the affected route change
+    // instead of assuming idle.
+    if let Some(sync) = peer_sync.as_ref() {
+        peer_guard::install(sync, cleanup_service.as_ref(), &chats, guard_view);
+    }
     let result = with_terminal(
         tauri::Builder::default(),
         preview,

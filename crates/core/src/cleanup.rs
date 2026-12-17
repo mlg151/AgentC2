@@ -1105,6 +1105,15 @@ impl CleanupService {
         self.lock().busy
     }
 
+    /// Whether any workspace mutation is in flight: history cleanup is
+    /// running, or a session launch is in flight. Synchronous, for the
+    /// desktop's peer-sync apply guard, which defers projections until both
+    /// settle (the deployed `saveSettings` refuses in the same window).
+    pub fn is_settling(&self) -> bool {
+        let inner = self.lock();
+        inner.busy || !inner.launches.is_empty()
+    }
+
     pub fn is_deleting(&self, key: &str) -> bool {
         self.lock().deleting.contains(key)
     }

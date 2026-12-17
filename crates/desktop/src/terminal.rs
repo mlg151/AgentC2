@@ -16,7 +16,7 @@ use tauri::State;
 use tokio::sync::watch;
 
 pub(super) struct Preview {
-    terminal: Mutex<Option<Terminal>>,
+    terminal: Arc<Mutex<Option<Terminal>>>,
     ssh: Option<(String, u16)>,
     pub(super) home: PathBuf,
     // Readers share; attach, detach, and reconnect take it exclusively so a
@@ -41,10 +41,49 @@ struct Terminal {
     managed: bool,
 }
 
+/// The synchronous views of the attachment state that the desktop's
+/// peer-sync apply guard verifies against (issue #105 review F3): the
+/// immutable startup route and the live attachment slot. Ownership is
+/// checked against the actual attachment on every projection, not a snapshot
+/// taken when the guard was installed.
+#[derive(Clone)]
+pub(super) struct GuardView {
+    route: Option<(String, u16)>,
+    slot: Arc<Mutex<Option<Terminal>>>,
+}
+
+impl GuardView {
+    /// The startup SSH route, if the preview starts on one; `None` for a
+    /// local route.
+    pub(super) fn route(&self) -> Option<&(String, u16)> {
+        self.route.as_ref()
+    }
+
+    /// Whether a terminal session is attached: `Some(true)`/`Some(false)`
+    /// when the live slot could be read, `None` when it is contended or
+    /// poisoned and the answer is unknown. Callers fail closed on `None`.
+    pub(super) fn attached(&self) -> Option<bool> {
+        match self.slot.try_lock() {
+            Ok(slot) => Some(slot.is_some()),
+            Err(_) => None,
+        }
+    }
+}
+
 impl Preview {
+    /// The guard views for the peer-sync apply guard: the slot is shared by
+    /// Arc, so the guard reads live attachment state without holding the
+    /// preview itself.
+    pub(super) fn guard_view(&self) -> GuardView {
+        GuardView {
+            route: self.ssh.clone(),
+            slot: Arc::clone(&self.terminal),
+        }
+    }
+
     pub(super) fn new(startup: Startup, home: PathBuf) -> Self {
         Self {
-            terminal: Mutex::new(startup.name.map(Terminal::new)),
+            terminal: Arc::new(Mutex::new(startup.name.map(Terminal::new))),
             ssh: startup.ssh,
             home,
             listing: tokio::sync::RwLock::new(()),

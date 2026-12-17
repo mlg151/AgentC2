@@ -10,7 +10,10 @@
 //! (merge, conflict, tombstones, projection) are covered separately by the
 //! `peer_state` unit tests.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use agentc2_core::{peer_sync::PeerSync, workspace_store::WorkspaceStore};
 use serde_json::{Value, json};
@@ -803,4 +806,97 @@ async fn reconnect_keeps_one_in_flight_dial_per_peer() {
     );
 
     sync.close();
+}
+
+/// Issue #105 review finding 3, service-level regression: a projection that
+/// would disable a host an active session depends on is deferred (surfaced as
+/// `deferredApply`, never installed), and installs once the guard releases.
+/// This is the defer-then-release/apply lifecycle the desktop's apply guard
+/// relies on; the guard's own ownership policy is unit-tested in the desktop
+/// crate's `peer_guard`.
+#[tokio::test]
+async fn a_guard_defers_a_protected_host_change_until_released() {
+    let a = Node::new();
+    let b = Node::new();
+    a.enable("alpha").await;
+    b.enable("beta").await;
+    pair(&a, &b).await;
+
+    // B shares a host that A's guard protects while it is held.
+    add_shared_host(&b, "guard-target");
+    assert!(
+        a.wait_for(
+            || hosts_of(&a.store.document().expect("document"))
+                .iter()
+                .any(|host| host["id"] == "guard-target"),
+            Duration::from_secs(10)
+        )
+        .await,
+        "the shared host never reached alpha"
+    );
+
+    // The guard defers every projection while the host is "in active use" —
+    // the same Err-defers/Ok-applies contract the desktop guard implements.
+    let protected = Arc::new(Mutex::new(true));
+    a.sync.set_apply_guard(Some(Arc::new({
+        let protected = Arc::clone(&protected);
+        move |_current: &Value, _projected: &Value| {
+            if *protected.lock().expect("guard state") {
+                Err("host 'guard-target' is used by an active session".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+    })));
+
+    // B disables the host: the projection reaches A but must not install.
+    let mut settings = b
+        .store
+        .document()
+        .expect("document")
+        .get("settings")
+        .cloned()
+        .expect("settings");
+    settings["hosts"]
+        .as_array_mut()
+        .expect("hosts")
+        .iter_mut()
+        .find(|host| host["id"] == "guard-target")
+        .expect("the shared host")["enabled"] = json!(false);
+    b.store.save_settings(&settings).expect("save settings");
+
+    assert!(
+        a.wait_for(
+            || a.sync.status()["deferredApply"].is_string(),
+            Duration::from_secs(10)
+        )
+        .await,
+        "the deferred projection never surfaced in the status"
+    );
+    let still_enabled = hosts_of(&a.store.document().expect("document"))
+        .into_iter()
+        .find(|host| host["id"] == "guard-target")
+        .expect("the host must not be projected out while deferred")["enabled"]
+        .as_bool()
+        .expect("enabled flag");
+    assert!(still_enabled, "a deferred projection must not install");
+
+    // Release the guard: the next reconcile tick installs the projection and
+    // clears the deferral.
+    *protected.lock().expect("guard state") = false;
+    assert!(
+        a.wait_for(
+            || a.sync.status()["deferredApply"].is_null(),
+            Duration::from_secs(10)
+        )
+        .await,
+        "the deferral never cleared after release"
+    );
+    let applied = hosts_of(&a.store.document().expect("document"))
+        .into_iter()
+        .find(|host| host["id"] == "guard-target")
+        .expect("the host")["enabled"]
+        .as_bool()
+        .expect("enabled flag");
+    assert!(!applied, "the released projection never installed");
 }
