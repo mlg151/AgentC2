@@ -576,6 +576,11 @@
       "group": "linux-python"
     },
     {
+      "id": "rust-centcom-specops",
+      "file": "tests/rust-centcom-specops.cjs",
+      "group": "linux-python"
+    },
+    {
       "id": "chat-ui.e2e",
       "file": "tests/chat-ui.e2e.cjs",
       "group": "linux-web"

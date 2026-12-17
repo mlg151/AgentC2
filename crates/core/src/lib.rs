@@ -1,14 +1,17 @@
 pub mod attention;
 pub mod attention_log;
+pub mod centcom;
 pub mod chat_protocol;
 pub mod cleanup;
 pub mod companion_access;
 pub mod companion_gateway;
 pub mod companion_wire;
+pub mod github;
 pub mod hook_events;
 pub mod launch;
 pub mod readiness;
 pub mod remote_access;
+pub mod specops;
 pub mod terminal;
 pub mod terminal_mirror;
 pub mod terminal_stream;
