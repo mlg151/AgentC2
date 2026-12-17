@@ -406,8 +406,10 @@ async fn claims_one_invitation_and_pairs_only_one_temporary_device() {
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     let (access, cookie) = access_fixture();
-    let link = access.issue_invitation(directory.path()).unwrap();
-    let invitation = access.claim_invitation(directory.path()).unwrap();
+    // The claim primitive: one file, one claim, and a directory is never
+    // claimed as an invitation.
+    access.issue_invitation(directory.path()).unwrap();
+    access.claim_invitation(directory.path()).unwrap();
     assert!(access.claim_invitation(directory.path()).is_err());
     let wrong_kind = directory.path().join("companion-invitation.json");
     std::fs::create_dir(&wrong_kind).unwrap();
@@ -417,6 +419,10 @@ async fn claims_one_invitation_and_pairs_only_one_temporary_device() {
     // Windows: std::fs::rename may move the directory, so do not assert it stays.
     #[cfg(unix)]
     assert!(wrong_kind.is_dir());
+    std::fs::remove_dir(&wrong_kind).unwrap();
+    // The endpoint reads the current invitation file on demand and retires it
+    // only with a valid token, so the pending link below survives until use.
+    let link = access.issue_invitation(directory.path()).unwrap();
     let token = link.url.split_once("#pair=").unwrap().1;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -429,9 +435,9 @@ async fn claims_one_invitation_and_pairs_only_one_temporary_device() {
         None,
         CompanionAssets::default(),
         None,
-        Some(invitation),
+        Some(directory.path().to_path_buf()),
         None,
-    None,
+        None,
     ));
     let server = Fixture { addr, cookie, task };
     let path = "/api/v1/pair";
@@ -462,6 +468,9 @@ async fn claims_one_invitation_and_pairs_only_one_temporary_device() {
     assert!(paired.starts_with("HTTP/1.1 200"));
     assert!(paired.ends_with(r#"{"paired":true}"#));
     assert!(rejected.starts_with("HTTP/1.1 401"));
+    // Valid consumption is what retired the file: the directory now holds no
+    // pending link, so a later run finds nothing to consume.
+    assert!(!directory.path().join("companion-invitation.json").exists());
     let set_cookie = paired
         .lines()
         .find_map(|line| line.strip_prefix("set-cookie: "))
@@ -540,7 +549,6 @@ async fn refuses_a_twenty_first_paired_device_like_the_deployed_gateway() {
     let access = AccessState::parse(&to_vec(&saved).unwrap()).unwrap();
     let link = access.issue_invitation(directory.path()).unwrap();
     let token = link.url.split_once("#pair=").unwrap().1.to_owned();
-    let invite = access.claim_invitation(directory.path()).unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mut fixture = Fixture {
@@ -555,7 +563,7 @@ async fn refuses_a_twenty_first_paired_device_like_the_deployed_gateway() {
             None,
             CompanionAssets::default(),
             None,
-            Some(invite),
+            Some(directory.path().to_path_buf()),
             None,
         None,
         )),
@@ -579,9 +587,9 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let launch = |invite| async {
+    let launch = |invitation_dir: Option<std::path::PathBuf>, log_dir: std::path::PathBuf| async move {
         let (access, cookie) = access_fixture();
-        let log = RevocationLog::open(directory.path()).unwrap();
+        let log = RevocationLog::open(&log_dir).unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(serve(
@@ -593,22 +601,24 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             None,
             CompanionAssets::default(),
             Some(log),
-            invite,
+            invitation_dir,
             None,
         None,
         ));
         Fixture { addr, cookie, task }
     };
+    // Issuing leaves the pending link on disk; only a valid token consumes it.
     let issue = || {
         let (access, _) = access_fixture();
         let link = access.issue_invitation(directory.path()).unwrap();
-        (
-            link.url.split_once("#pair=").unwrap().1.to_owned(),
-            access.claim_invitation(directory.path()).unwrap(),
-        )
+        link.url.split_once("#pair=").unwrap().1.to_owned()
     };
-    let (token, invite) = issue();
-    let mut first = launch(Some(invite)).await;
+    let token = issue();
+    let mut first = launch(
+        Some(directory.path().to_path_buf()),
+        directory.path().to_path_buf(),
+    )
+    .await;
     let path = "/api/v1/pair";
     let response = pair(&first, ORIGIN, path, &token).await;
     assert!(response.starts_with("HTTP/1.1 200"));
@@ -626,8 +636,12 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
     first.task.abort();
     assert!((&mut first.task).await.unwrap_err().is_cancelled());
 
-    let (token, invite) = issue();
-    let mut second = launch(Some(invite)).await;
+    let token = issue();
+    let mut second = launch(
+        Some(directory.path().to_path_buf()),
+        directory.path().to_path_buf(),
+    )
+    .await;
     assert!(second.http(&auth).await.starts_with("HTTP/1.1 200"));
     let second_pair = pair(&second, ORIGIN, path, &token).await;
     assert!(second_pair.starts_with("HTTP/1.1 200"));
@@ -660,7 +674,7 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
         assert_eq!(list[2]["revoked"], false);
     }
 
-    let mut third = launch(None).await;
+    let mut third = launch(None, directory.path().to_path_buf()).await;
     assert!(third.http(&auth).await.starts_with("HTTP/1.1 401"));
     let second_auth = format!("Cookie: {second_cookie}\r\nOrigin: {ORIGIN}\r\n");
     assert!(third.http(&second_auth).await.starts_with("HTTP/1.1 200"));
@@ -718,6 +732,66 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
         .kind(),
         std::io::ErrorKind::InvalidData
     );
+}
+
+#[tokio::test]
+async fn preview_invitation_survives_restart_until_valid_consumption() {
+    let directory = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    // The pending link is issued before the first run and stays on disk
+    // until a valid token consumes it: an unused invitation must survive an
+    // invalid attempt and a restart instead of being claimed away at
+    // startup, where an in-memory copy would vanish.
+    let (access, _) = access_fixture();
+    let link = access.issue_invitation(directory.path()).unwrap();
+    let token = link.url.split_once("#pair=").unwrap().1.to_owned();
+    let invitation_file = directory.path().join("companion-invitation.json");
+
+    let launch = |invitation_dir: std::path::PathBuf| async move {
+        let (access, cookie) = access_fixture();
+        let log = RevocationLog::open(&invitation_dir).unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(serve(
+            listener,
+            access,
+            bootstrap(),
+            None,
+            None,
+            None,
+            CompanionAssets::default(),
+            Some(log),
+            Some(invitation_dir),
+            None,
+            None,
+        ));
+        Fixture { addr, cookie, task }
+    };
+
+    let mut first = launch(directory.path().to_path_buf()).await;
+    assert!(
+        pair(&first, ORIGIN, "/api/v1/pair", &"x".repeat(43))
+            .await
+            .starts_with("HTTP/1.1 401")
+    );
+    assert!(invitation_file.exists(), "an invalid attempt keeps the link");
+    first.task.abort();
+    let _ = (&mut first.task).await;
+    assert!(invitation_file.exists(), "a restart keeps the unused link");
+
+    let mut second = launch(directory.path().to_path_buf()).await;
+    let response = pair(&second, ORIGIN, "/api/v1/pair", &token).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        !invitation_file.exists(),
+        "valid consumption is what retires the link"
+    );
+    second.task.abort();
+    let _ = (&mut second.task).await;
 }
 
 #[test]

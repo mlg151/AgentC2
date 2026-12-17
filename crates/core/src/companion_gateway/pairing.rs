@@ -16,21 +16,18 @@ use uuid::Uuid;
 const DEVICE_SECONDS: u64 = 90 * 86_400;
 
 pub(super) struct Pairing {
-    pub(super) invitation: Option<Invitation>,
-    // The production gateway keeps the deployed invitation directory, so a
-    // link issued by `remote:pair` can be claimed on demand and paired
-    // devices are persisted into the stored remote-access.json. The preview
-    // claims its single invitation at startup and keeps devices in the
-    // private revocation log.
-    pub(super) directory: Option<PathBuf>,
+    // The deployed invitation directory. The pair endpoint reads the current
+    // invitation file on demand and consumes it only on a valid token, so a
+    // pending link survives invalid attempts, replacement reads, and restarts
+    // until valid consumption, expiry, or explicit invalidation.
+    directory: PathBuf,
     attempts: u8,
     reset_at: Instant,
 }
 
 impl Pairing {
-    pub(super) fn new(invitation: Option<Invitation>, directory: Option<PathBuf>) -> Self {
+    pub(super) fn new(directory: PathBuf) -> Self {
         Self {
-            invitation,
             directory,
             attempts: 0,
             reset_at: Instant::now(),
@@ -51,19 +48,11 @@ impl Pairing {
         true
     }
 
-    /// The currently claimable invitation: the startup claim first, then the
-    /// production invitation file on demand, the way the deployed pair
-    /// endpoint consumes whatever `remote:pair` issued last.
-    fn current_invitation(
-        &mut self,
-        access: &crate::companion_access::AccessState,
-    ) -> Option<Invitation> {
-        if self.invitation.is_none()
-            && let Some(directory) = &self.directory
-        {
-            self.invitation = access.claim_invitation(directory).ok();
-        }
-        self.invitation.clone()
+    /// The currently claimable invitation: read from the directory on demand
+    /// without removing it, the way the deployed pair endpoint reads the
+    /// pending link. Only a valid token retires the file.
+    fn current_invitation(&self, access: &crate::companion_access::AccessState) -> Option<Invitation> {
+        access.read_invitation(&self.directory).ok()
     }
 }
 
@@ -132,7 +121,7 @@ fn complete(gateway: &Gateway, input: PairRequest) -> Response {
     if *gateway.stopped.borrow() {
         return http_error(StatusCode::SERVICE_UNAVAILABLE, "Remote access disabled");
     }
-    let mut pairing = gateway.pairing.as_ref().unwrap().lock().unwrap();
+    let pairing = gateway.pairing.as_ref().unwrap().lock().unwrap();
     let now = now_ms();
     let invitation = pairing.current_invitation(&gateway.access.lock().unwrap());
     if !invitation
@@ -160,6 +149,22 @@ fn complete(gateway: &Gateway, input: PairRequest) -> Response {
         >= 20
     {
         return http_error(StatusCode::CONFLICT, "Remove an old paired device first");
+    }
+    // A valid token is the only thing that retires the invitation file,
+    // exactly where the deployed pair endpoint consumes it. A file that
+    // vanished or was tampered with since the read — a concurrent claim, a
+    // replacement — reads as expired or already used.
+    if gateway
+        .access
+        .lock()
+        .unwrap()
+        .claim_invitation(&pairing.directory)
+        .is_err()
+    {
+        return http_error(
+            StatusCode::UNAUTHORIZED,
+            "Pairing link expired or already used. Generate a new pairing link.",
+        );
     }
     let Ok(secret) = new_token() else {
         return http_error(
@@ -240,7 +245,6 @@ fn complete(gateway: &Gateway, input: PairRequest) -> Response {
     let cookie = format!(
         "{cookie_name}={secret}; Path=/; HttpOnly; SameSite=Strict; Max-Age={DEVICE_SECONDS}{secure}"
     );
-    pairing.invitation = None;
     (
         [(header::SET_COOKIE, cookie)],
         Json(json!({"paired": true})),

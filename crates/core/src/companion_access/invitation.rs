@@ -59,8 +59,19 @@ impl AccessState {
         })
     }
 
+    /// Read the current invitation without removing it, so an invalid
+    /// attempt, a restart, or a replaced link all leave the pending file
+    /// intact. Only valid consumption, expiry, or explicit invalidation
+    /// retires it — the way the deployed pair endpoint behaves.
+    pub fn read_invitation(&self, directory: &Path) -> io::Result<Invitation> {
+        let (_, origin) = self.origin.as_ref().ok_or_else(bad_invitation)?;
+        check_directory(directory)?;
+        Self::validated_invitation(&directory.join(FILE), origin)
+    }
+
     /// Move an isolated v1 invitation out of circulation before reading it.
-    /// Restarting the preview requires a new invitation, even if unused.
+    /// This is the single-use consumption step: call it only once the
+    /// presented token has been validated against a read invitation.
     pub fn claim_invitation(&self, directory: &Path) -> io::Result<Invitation> {
         let (_, origin) = self.origin.as_ref().ok_or_else(bad_invitation)?;
         check_directory(directory)?;
@@ -69,6 +80,10 @@ impl AccessState {
         std::fs::rename(directory.join(FILE), &path)?;
         #[cfg(unix)]
         File::open(directory)?.sync_all()?;
+        Self::validated_invitation(&path, origin)
+    }
+
+    fn validated_invitation(path: &Path, origin: &str) -> io::Result<Invitation> {
         let metadata = path.symlink_metadata()?;
         if !metadata.is_file() || metadata.len() > 4096 {
             return Err(bad_invitation());
@@ -85,7 +100,7 @@ impl AccessState {
         let invitation: Invitation =
             serde_json::from_slice(&bytes).map_err(|_| bad_invitation())?;
         if bytes.len() > 4096
-            || invitation.origin != *origin
+            || invitation.origin != origin
             || invitation.secret_hash.len() != 64
             || !invitation
                 .secret_hash
@@ -109,13 +124,6 @@ pub struct Invitation {
 }
 
 impl Invitation {
-    pub(crate) fn belongs_to(&self, access: &AccessState) -> bool {
-        access
-            .origin
-            .as_ref()
-            .is_some_and(|(_, origin)| origin == &self.origin)
-    }
-
     pub(crate) fn matches(&self, token: &str, now_ms: u64) -> bool {
         self.expires_at > now_ms
             && valid_token(token)

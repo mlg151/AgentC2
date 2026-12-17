@@ -727,9 +727,6 @@ fn start_companion(
         // configuration methods; the phone gates them on this list.
         capabilities: vec![],
     };
-    let invitation = invitation_dir
-        .map(|dir| access.claim_invitation(dir))
-        .transpose()?;
     #[cfg(target_os = "linux")]
     let source = if share_health {
         agentc2_core::companion_gateway::ObservedTerminal {
@@ -753,7 +750,10 @@ fn start_companion(
         Some(chats),
         assets,
         revocations,
-        invitation,
+        // Nothing claims the invitation at startup: the pair endpoint reads
+        // the file on demand and consumes it only on a valid token, so a
+        // pending link survives restarts until used, expired, or replaced.
+        invitation_dir.map(|dir| dir.to_path_buf()),
         attention,
         // The preview is the opt-in companion: no production remote-access
         // control surface, so settings writes and device persistence refuse.

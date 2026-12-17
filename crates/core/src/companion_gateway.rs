@@ -21,6 +21,7 @@ pub use revocations::RevocationLog;
 use std::{
     io,
     net::Ipv4Addr,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -47,7 +48,7 @@ use uuid::Uuid;
 
 use crate::{
     attention_log::{AttentionLog, Item},
-    companion_access::{AccessError, AccessState, Invitation},
+    companion_access::{AccessError, AccessState},
     companion_wire::{MAX_MESSAGE_BYTES, Message, Request, SOCKET_PATH},
     terminal::MAX_HISTORY_CHARS,
     workspace_store::{MetadataField, WorkspaceStore},
@@ -268,7 +269,7 @@ pub async fn serve(
     chat: Option<Arc<Chats>>,
     assets: CompanionAssets,
     revocation_log: Option<RevocationLog>,
-    invitation: Option<Invitation>,
+    invitation_dir: Option<PathBuf>,
     attention: Option<Arc<AttentionLog>>,
     control: Option<Arc<RemoteControl>>,
 ) -> io::Result<()> {
@@ -276,15 +277,6 @@ pub async fn serve(
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Companion listener must bind to 127.0.0.1",
-        ));
-    }
-    if invitation
-        .as_ref()
-        .is_some_and(|invite| !invite.belongs_to(&access))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Invitation origin does not match companion access",
         ));
     }
     if let Some(log) = &revocation_log {
@@ -333,18 +325,14 @@ pub async fn serve(
         }
         None => RequestLedger::new(),
     };
-    let pairing = match (&control, invitation) {
-        (Some(control), invitation) => {
-            let mut pairing =
-                Pairing::new(invitation, Some(control.invitation_dir().to_path_buf()));
-            // A production invitation file survives restarts until used or
-            // expired; claim it now so a pending link still works.
-            if pairing.invitation.is_none() {
-                pairing.invitation = access.claim_invitation(control.invitation_dir()).ok();
-            }
-            Some(Mutex::new(pairing))
-        }
-        (None, Some(invitation)) => Some(Mutex::new(Pairing::new(Some(invitation), None))),
+    // The pair endpoint reads the invitation file on demand and consumes it
+    // only on a valid token, so a pending link survives restarts and invalid
+    // attempts until valid consumption, expiry, or explicit invalidation.
+    let pairing = match (&control, invitation_dir) {
+        (Some(control), _) => Some(Mutex::new(Pairing::new(
+            control.invitation_dir().to_path_buf(),
+        ))),
+        (None, Some(directory)) => Some(Mutex::new(Pairing::new(directory))),
         (None, None) => None,
     };
     // The phone seeds its inbox from the shared store the desktop commits to,

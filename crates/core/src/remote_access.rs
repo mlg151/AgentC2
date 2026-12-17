@@ -118,21 +118,26 @@ impl RemoteAccessStore {
             validate_url(&url, &transport)?;
         }
         let mut state = self.state.lock().unwrap();
-        state.document["enabled"] = json!(
+        // Build the next document on a clone and commit it only once the
+        // write succeeds, so a failed persist leaves the running gateway on
+        // the stored configuration instead of running memory ahead of disk.
+        let mut document = state.document.clone();
+        document["enabled"] = json!(
             input
                 .get("enabled")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
         );
-        state.document["port"] = json!(port);
-        state.document["url"] = json!(url);
-        state.document["transport"] = json!(transport);
-        let access = AccessState::parse(&serde_json::to_vec(&state.document).unwrap())
+        document["port"] = json!(port);
+        document["url"] = json!(url);
+        document["transport"] = json!(transport);
+        let access = AccessState::parse(&serde_json::to_vec(&document).unwrap())
             .map_err(|_| "Invalid remote access configuration".to_owned())?;
+        self.persist_document(&document)
+            .map_err(|error| error.to_string())?;
+        state.document = document;
         state.access = Some(access);
         state.error.clear();
-        self.persist_inner(&state)
-            .map_err(|error| error.to_string())?;
         Ok(self.status_inner(&state, false))
     }
 
@@ -140,10 +145,13 @@ impl RemoteAccessStore {
     /// survives restarts, and report the refreshed status.
     pub fn revoke(&self, id: &str) -> Result<Value, String> {
         let mut state = self.state.lock().unwrap();
-        let Some(rows) = state
-            .document
+        // Build the next document on a clone and commit it only once the
+        // write succeeds, so a failed persist cannot leave the revoked
+        // device accepted in memory.
+        let mut document = state.document.clone();
+        let Some(rows) = document
             .get_mut("devices")
-            .and_then(|value| value.as_array_mut())
+            .and_then(Value::as_array_mut)
         else {
             return Err("Device not found".to_owned());
         };
@@ -152,11 +160,12 @@ impl RemoteAccessStore {
         if rows.len() == before {
             return Err("Device not found".to_owned());
         }
-        let access = AccessState::parse(&serde_json::to_vec(&state.document).unwrap())
+        let access = AccessState::parse(&serde_json::to_vec(&document).unwrap())
             .map_err(|_| "Invalid remote access configuration".to_owned())?;
-        state.access = Some(access);
-        self.persist_inner(&state)
+        self.persist_document(&document)
             .map_err(|error| error.to_string())?;
+        state.document = document;
+        state.access = Some(access);
         Ok(self.status_inner(&state, false))
     }
 
@@ -164,10 +173,13 @@ impl RemoteAccessStore {
     /// first, exactly where the deployed pair handler prunes them.
     pub fn pair_device(&self, device: &Device, created_at: &str, now_ms: u64) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
-        let rows = state
-            .document
+        // Build the next document on a clone and commit it only once the
+        // write succeeds, so a failed persist cannot leave the paired
+        // device accepted in memory.
+        let mut document = state.document.clone();
+        let rows = document
             .get_mut("devices")
-            .and_then(|value| value.as_array_mut())
+            .and_then(Value::as_array_mut)
             .ok_or_else(|| io::Error::other("Remote access state has no device list"))?;
         rows.retain(|stored| {
             stored
@@ -182,10 +194,12 @@ impl RemoteAccessStore {
             "createdAt": created_at,
             "expiresAt": device.expires_at,
         }));
-        let access = AccessState::parse(&serde_json::to_vec(&state.document).unwrap())
+        let access = AccessState::parse(&serde_json::to_vec(&document).unwrap())
             .map_err(|_| io::Error::other("Invalid remote access configuration"))?;
+        self.persist_document(&document)?;
+        state.document = document;
         state.access = Some(access);
-        self.persist_inner(&state)
+        Ok(())
     }
 
     /// The ledger rows the deployed `requests` array holds, for restart
@@ -216,9 +230,13 @@ impl RemoteAccessStore {
     }
 
     fn persist_inner(&self, state: &State) -> io::Result<()> {
+        self.persist_document(&state.document)
+    }
+
+    fn persist_document(&self, document: &Value) -> io::Result<()> {
         let mut file =
             tempfile::NamedTempFile::new_in(self.path.parent().unwrap_or(Path::new(".")))?;
-        serde_json::to_writer_pretty(&mut file, &state.document)?;
+        serde_json::to_writer_pretty(&mut file, document)?;
         file.as_file().sync_all()?;
         #[cfg(unix)]
         {
