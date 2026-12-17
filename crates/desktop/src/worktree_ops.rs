@@ -60,8 +60,13 @@ pub(super) async fn request(
     payload: Value,
 ) -> Result<Value, String> {
     let (ssh, home) = preview.stop_target();
-    if ssh.is_some() && payload.get("hostId").is_some() {
-        return Err("Worktree request cannot override the configured SSH route".to_owned());
+    if ssh.is_some() && matches!(action, Action::Archive | Action::Hunk) {
+        return Err("SSH worktree review is read-only".to_owned());
+    }
+    if let Some(host) = payload.get("hostId")
+        && (ssh.is_some() || host.as_str() != Some("local"))
+    {
+        return Err("The selected host does not match the worktree route".to_owned());
     }
     if ssh.is_none() && matches!(action, Action::Hunk) {
         assert_hunk_owner(
@@ -244,6 +249,36 @@ pub fn artifact(payload: &Value) -> Result<Value, String> {
 #[cfg(all(test, target_os = "linux"))]
 mod ownership_proof {
     use super::*;
+
+    #[test]
+    fn ssh_desktop_refuses_writes_and_foreign_host_keys_before_connecting() {
+        let preview = crate::terminal::Preview::new(
+            crate::terminal::Startup {
+                name: None,
+                ssh: Some(("not-used.invalid".into(), 22)),
+            },
+            std::path::PathBuf::new(),
+        );
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for action in [Action::Archive, Action::Hunk] {
+            assert_eq!(
+                runtime
+                    .block_on(request(&preview, action, Value::Null))
+                    .unwrap_err(),
+                "SSH worktree review is read-only"
+            );
+        }
+        assert_eq!(
+            runtime
+                .block_on(request(
+                    &preview,
+                    Action::Files,
+                    json!({"hostId":"foreign"})
+                ))
+                .unwrap_err(),
+            "The selected host does not match the worktree route"
+        );
+    }
 
     /// The hunk mutation binds to the session carrying the record: a session
     /// without the marker, a session carrying another operation's record, and

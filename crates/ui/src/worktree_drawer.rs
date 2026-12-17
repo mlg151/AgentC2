@@ -29,7 +29,7 @@ pub struct WorktreeDrawer {
     diff_error: RwSignal<String>,
     /// The rendered scope snapshot: the session, operation, and file the
     /// currently displayed detail belongs to. Mutations bind to this.
-    diff_snapshot: RwSignal<Option<(String, String, String)>>,
+    diff_snapshot: RwSignal<Option<(Value, String)>>,
     /// The key of the last rendered scope; a change invalidates an open
     /// confirmation, whose hunk is no longer the one on screen.
     diff_scope_key: RwSignal<String>,
@@ -121,6 +121,17 @@ impl WorktreeDrawer {
         let diff_snapshot = self.diff_snapshot;
         let diff_scope_key = self.diff_scope_key;
         Effect::new(move |_| {
+            selection.track();
+            if open.get_untracked() {
+                diff_stale.set(true);
+                diff_files.set(Vec::new());
+                diff_detail.set(None);
+                diff_confirm.set(String::new());
+                diff_snapshot.set(None);
+                diff_generation.update(|generation| *generation += 1);
+            }
+        });
+        Effect::new(move |_| {
             if !open.get() {
                 return;
             }
@@ -137,7 +148,8 @@ impl WorktreeDrawer {
                     if diff_generation.get_untracked() != generation || !open.get_untracked() {
                         return;
                     }
-                    let (name, operation_id) = diff_target(selection, inventory);
+                    let (host, name, operation_id) =
+                        diff_target(selection, inventory, api.read_only);
                     if operation_id.is_empty() {
                         diff_stale.set(true);
                         diff_loading.set(false);
@@ -156,7 +168,10 @@ impl WorktreeDrawer {
                         sleep_ms(delay as u32).await;
                         continue;
                     }
-                    let scope = crate::worktree_ui::diff_scope(&name, &operation_id);
+                    let mut scope = crate::worktree_ui::diff_scope(&name, &operation_id);
+                    if let Some(host) = &host {
+                        scope["hostId"] = serde_json::json!(host);
+                    }
                     let mut successful = true;
                     match api.call(2, &scope).await {
                         Ok(value) => {
@@ -164,8 +179,17 @@ impl WorktreeDrawer {
                             // moved to another session: only the current
                             // target's data may publish, and the next
                             // iteration fetches the new target instead.
-                            let (fresh_name, fresh_operation) = diff_target(selection, inventory);
-                            if fresh_name != name || fresh_operation != operation_id {
+                            if diff_generation.get_untracked() != generation
+                                || !open.get_untracked()
+                            {
+                                return;
+                            }
+                            let (fresh_host, fresh_name, fresh_operation) =
+                                diff_target(selection, inventory, api.read_only);
+                            if fresh_host != host
+                                || fresh_name != name
+                                || fresh_operation != operation_id
+                            {
                                 delay = crate::worktree_ui::refresh_delay_ms(true, delay);
                                 sleep_ms(delay as u32).await;
                                 continue;
@@ -207,8 +231,17 @@ impl WorktreeDrawer {
                             // Discard a detail reply that resolved after the
                             // user moved again: the publish must match the
                             // target the files reply was fetched for.
-                            let (fresh_name, fresh_operation) = diff_target(selection, inventory);
-                            if fresh_name != name || fresh_operation != operation_id {
+                            if diff_generation.get_untracked() != generation
+                                || !open.get_untracked()
+                            {
+                                return;
+                            }
+                            let (fresh_host, fresh_name, fresh_operation) =
+                                diff_target(selection, inventory, api.read_only);
+                            if fresh_host != host
+                                || fresh_name != name
+                                || fresh_operation != operation_id
+                            {
                                 delay = crate::worktree_ui::refresh_delay_ms(true, delay);
                                 sleep_ms(delay as u32).await;
                                 continue;
@@ -238,7 +271,7 @@ impl WorktreeDrawer {
                                     .to_owned()
                             };
                             if successful {
-                                let scope_key = format!("{name}\u{0}{operation_id}\u{0}{file_id}");
+                                let scope_key = format!("{scope}\u{0}{file_id}");
                                 if diff_scope_key.get_untracked() != scope_key {
                                     // A scope change invalidates any open
                                     // confirmation: the hunk it refers to is
@@ -246,11 +279,7 @@ impl WorktreeDrawer {
                                     diff_confirm.set(String::new());
                                 }
                                 diff_scope_key.set(scope_key);
-                                diff_snapshot.set(Some((
-                                    name.clone(),
-                                    operation_id.clone(),
-                                    file_id.clone(),
-                                )));
+                                diff_snapshot.set(Some((scope.clone(), file_id.clone())));
                                 diff_error.set(String::new());
                             }
                             diff_files.set(listed);
@@ -261,6 +290,11 @@ impl WorktreeDrawer {
                             diff_loading.set(false);
                         }
                         Err(error) => {
+                            if diff_generation.get_untracked() != generation
+                                || !open.get_untracked()
+                            {
+                                return;
+                            }
                             successful = false;
                             diff_error.set(error);
                             diff_stale.set(true);
@@ -417,7 +451,8 @@ impl WorktreeDrawer {
                                                                             let text = hunk.get("text")
                                                                                 .and_then(|value| value.as_str())
                                                                                 .unwrap_or_default();
-                                                                            let actionable = crate::worktree_ui::hunk_actionable(hunk);
+                                                                            let actionable = !worktree_api.get_untracked().is_some_and(|api| api.read_only)
+                                                                                && crate::worktree_ui::hunk_actionable(hunk);
                                                                             let selected = hunk_id == selected_hunk;
                                                                             view! {
                                                                                 <article class:selected=selected>
@@ -516,17 +551,17 @@ impl WorktreeDrawer {
 fn diff_target(
     selection: RwSignal<crate::TerminalAction>,
     inventory: RwSignal<crate::workspace::Inventory>,
-) -> (String, String) {
+    ssh_read_only: bool,
+) -> (Option<String>, String, String) {
     let key = selection.with(|action| match action {
         crate::TerminalAction::Attach(key) => key.clone(),
         _ => String::new(),
     });
-    // The roster keys carry a `tmux:` prefix (or a `host/tmux:` workspace
-    // prefix); the launch and attach flows set the raw session name. Either
-    // names the same session.
-    let name = match key.find("tmux:") {
-        Some(index) => key[index + "tmux:".len()..].to_owned(),
-        None => key,
+    // An unqualified selection is the fixed preview route's live inventory.
+    // Workspace host aliases have no SSH binding in the preview; never
+    // resolve an arbitrary host-qualified key by its session-name suffix.
+    let Some((host, name)) = crate::worktree_ui::review_selection(&key, ssh_read_only) else {
+        return (None, String::new(), String::new());
     };
     let operation = match inventory.get_untracked() {
         crate::workspace::Inventory::Ready(sessions) => sessions
@@ -536,7 +571,7 @@ fn diff_target(
             .unwrap_or_default(),
         _ => String::new(),
     };
-    (name, operation)
+    (host.map(str::to_owned), name.to_owned(), operation)
 }
 
 /// The deployed hunk action: stage or revert one reviewed hunk with the
@@ -551,7 +586,7 @@ fn diff_target(
 #[allow(clippy::too_many_arguments)]
 fn diff_change(
     api: crate::WorktreeApi,
-    diff_snapshot: RwSignal<Option<(String, String, String)>>,
+    diff_snapshot: RwSignal<Option<(Value, String)>>,
     diff_detail: RwSignal<Option<Value>>,
     diff_busy: RwSignal<bool>,
     diff_stale: RwSignal<bool>,
@@ -562,7 +597,7 @@ fn diff_change(
     operation: &'static str,
 ) {
     diff_busy.set(true);
-    let Some((name, operation_id, file_id)) = diff_snapshot.get_untracked() else {
+    let Some((scope, file_id)) = diff_snapshot.get_untracked() else {
         // Nothing was rendered to bind to: refuse rather than guess a
         // target from the current selection.
         diff_busy.set(false);
@@ -577,7 +612,6 @@ fn diff_change(
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let scope = crate::worktree_ui::diff_scope(&name, &operation_id);
     let payload =
         crate::worktree_ui::hunk_payload(&scope, &file_id, &revision, &hunk_id, operation);
     spawn_local(async move {

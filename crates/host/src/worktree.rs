@@ -381,7 +381,7 @@ fn tmux_option(name: &str, option: &str) -> String {
 
 /// Resolve the exact name without tmux suffix/prefix matching. An unknown
 /// lookup is not evidence of absence for archive.
-fn tmux_identity(name: &str) -> Result<Option<String>, String> {
+fn tmux_sessions() -> Result<Vec<(String, String)>, String> {
     let unknown =
         || "Tmux session ownership could not be verified; refresh before acting".to_owned();
     let result = run_capped(
@@ -406,6 +406,7 @@ fn tmux_identity(name: &str) -> Result<Option<String>, String> {
         return Err(unknown());
     };
     if code == 0 {
+        let mut sessions = Vec::new();
         for line in std::str::from_utf8(&stdout).map_err(|_| unknown())?.lines() {
             let (id, session_name) = line.split_once('\t').ok_or_else(unknown)?;
             if !id.strip_prefix('$').is_some_and(|digits| {
@@ -413,11 +414,9 @@ fn tmux_identity(name: &str) -> Result<Option<String>, String> {
             }) {
                 return Err(unknown());
             }
-            if session_name == name {
-                return Ok(Some(id.to_owned()));
-            }
+            sessions.push((id.to_owned(), session_name.to_owned()));
         }
-        return Ok(None);
+        return Ok(sessions);
     }
     let stderr = String::from_utf8_lossy(&stderr);
     if code == 1
@@ -425,9 +424,27 @@ fn tmux_identity(name: &str) -> Result<Option<String>, String> {
             || (stderr.starts_with("error connecting to ")
                 && stderr.trim_end().ends_with("(No such file or directory)")))
     {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     Err(unknown())
+}
+
+fn tmux_identity(name: &str) -> Result<Option<String>, String> {
+    Ok(tmux_sessions()?
+        .into_iter()
+        .find_map(|(id, current)| (current == name).then_some(id)))
+}
+
+fn archive_session_option(id: &str, option: &str) -> Result<String, String> {
+    let args = ["show-options", "-qv", "-t", id, option].map(OsStr::new);
+    if let Ok(Outcome::Done {
+        code: 0, stdout, ..
+    }) = run_capped("tmux", &args, None, TMUX_TIMEOUT, 16 * 1024, STDERR_LIMIT)
+        && let Ok(value) = String::from_utf8(stdout)
+    {
+        return Ok(value.trim_end_matches('\n').to_owned());
+    }
+    Err("Tmux session ownership could not be verified; refresh before acting".to_owned())
 }
 
 fn tmux_available() -> bool {
@@ -610,6 +627,55 @@ impl Service {
         Ok(Some(record))
     }
 
+    /// Verify both sides of Git's linked checkout registration. The base
+    /// repository's listing can outlive the checkout at the registered path.
+    fn linked_checkout(repository: &str, path: &str, branch: &str) -> Result<bool, String> {
+        let revision = |cwd, field| {
+            git(
+                &["-C", cwd, "rev-parse", "--path-format=absolute", field],
+                STATE_TIMEOUT,
+            )
+        };
+        let common = PathBuf::from(revision(repository, "--git-common-dir")?);
+        let Ok(common) = common.canonicalize() else {
+            return Ok(false);
+        };
+        let target = Path::new(path);
+        let Ok(admin) = revision(path, "--absolute-git-dir").and_then(|value| {
+            Path::new(&value)
+                .canonicalize()
+                .map_err(|error| error.to_string())
+        }) else {
+            return Ok(false);
+        };
+        if admin.parent() != Some(common.join("worktrees").as_path())
+            || revision(path, "--git-common-dir")
+                .ok()
+                .and_then(|dir| Path::new(&dir).canonicalize().ok())
+                .as_ref()
+                != Some(&common)
+            || revision(path, "--show-toplevel")
+                .ok()
+                .as_deref()
+                .map(Path::new)
+                != Some(target)
+            || git(&["-C", path, "symbolic-ref", "-q", "HEAD"], STATE_TIMEOUT)
+                .ok()
+                .as_deref()
+                != Some(&format!("refs/heads/{branch}"))
+        {
+            return Ok(false);
+        }
+        // Git's back pointer must name this checkout's .git file, not a
+        // different checkout that was pointed at the same admin directory.
+        Ok(fs::read_to_string(admin.join("gitdir"))
+            .ok()
+            .as_deref()
+            .map(str::trim_end)
+            .map(Path::new)
+            == Some(target.join(".git").as_path()))
+    }
+
     /// The deployed `worktree_state`: tmux activity, the deterministic
     /// ownership derivation, the worktree list, and (when `detailed`) the
     /// dirty/merged/head facts.
@@ -686,7 +752,11 @@ impl Service {
             .map(|metadata| metadata.file_type().is_symlink())
             .unwrap_or(true);
         let resolves = path.canonicalize().ok().as_deref() == Some(path);
-        if !owned || symlinked || !resolves {
+        if !owned
+            || symlinked
+            || !resolves
+            || !Self::linked_checkout(repository, path_text, branch)?
+        {
             return Ok(json!({
                 "exists": true,
                 "active": active,
@@ -715,6 +785,7 @@ impl Service {
             STATE_TIMEOUT,
         )?
         .is_empty();
+        let head = git(&["-C", path_text, "rev-parse", "HEAD"], STATE_TIMEOUT)?;
         let merged = run_tolerant(
             "git",
             &[
@@ -722,13 +793,12 @@ impl Service {
                 repository,
                 "merge-base",
                 "--is-ancestor",
-                branch,
+                &head,
                 base_ref,
             ],
             STATE_TIMEOUT,
         )
         .0 == 0;
-        let head = git(&["-C", path_text, "rev-parse", "HEAD"], STATE_TIMEOUT)?;
         Ok(json!({
             "exists": true,
             "active": active,
@@ -1387,7 +1457,16 @@ impl Service {
             .filter(|name| *name == format!("hq-{}", &wt::token(operation_id)[..12]))
             .ok_or("Worktree ownership name changed")?;
         // An unavailable tmux server is not evidence that this session is gone.
-        let active = tmux_identity(name)?.is_some();
+        let mut active = false;
+        for (id, current) in tmux_sessions()? {
+            if current == name
+                || archive_session_option(&id, "@hq_worktree")? == operation_id
+                || archive_session_option(&id, "@hq_cwd")? == expected.to_string_lossy()
+            {
+                active = true;
+                break;
+            }
+        }
         if !exists && !active {
             record["state"] = json!("archived");
             self.save_record(&record)?;
@@ -1406,6 +1485,11 @@ impl Service {
             .get("path")
             .and_then(Value::as_str)
             .ok_or("Worktree ownership path changed".to_owned())?;
+        if self.state(&record, true)? != status {
+            return Err(
+                "Worktree state changed before archive; refresh and review again".to_owned(),
+            );
+        }
         git(
             &["-C", repository, "worktree", "remove", path_text],
             LONG_TIMEOUT,

@@ -168,6 +168,7 @@ async fn load_capability_reports(
 /// with the preview's error string, exactly like the create callback.
 #[derive(Clone)]
 pub(crate) struct WorktreeApi {
+    pub(crate) read_only: bool,
     list: Function,
     archive: Function,
     files: Function,
@@ -188,6 +189,10 @@ impl WorktreeApi {
         }
         let object = value.dyn_ref::<js_sys::Object>()?;
         Some(Self {
+            read_only: js_sys::Reflect::get(object, &JsValue::from_str("readOnly"))
+                .ok()
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false),
             list: function(object, "list")?,
             archive: function(object, "archive")?,
             files: function(object, "files")?,
@@ -635,7 +640,7 @@ pub fn mount_preview(
                             ), selection, status);
                         } />
                     <label class="checkbox-label">
-                        <input type="checkbox" aria-label="Isolate this task in a Git worktree"
+                        <input type="checkbox" aria-label={move || if worktree.get().is_some_and(|api| api.read_only) { "SSH worktrees (read-only)" } else { "Isolate this task in a Git worktree" }}
                             checked=move || create_isolate.get()
                             on:change=move |event| {
                                 let checked = event_target_checked(&event);
@@ -662,7 +667,7 @@ pub fn mount_preview(
                                     });
                                 }
                             } />
-                        "Isolate this task in a Git worktree"
+                        {move || if worktree.get().is_some_and(|api| api.read_only) { "SSH worktrees (read-only)" } else { "Isolate this task in a Git worktree" }}
                     </label>
                     {move || create_isolate.get().then(|| view! {
                         <input type="text" aria-label="Base ref" maxlength="200"
@@ -714,8 +719,9 @@ pub fn mount_preview(
                                 let owned = status_field("owned")
                                     .and_then(serde_json::Value::as_bool)
                                     .unwrap_or(false);
-                                let retry = worktree_ui::retry_action(&state, sitrep_source, owned);
-                                let archive = worktree_ui::archive_enabled(
+                                let writable = worktree.get().is_some_and(|api| !api.read_only);
+                                let retry = writable.then(|| worktree_ui::retry_action(&state, sitrep_source, owned)).flatten();
+                                let archive = writable && worktree_ui::archive_enabled(
                                     owned,
                                     status_field("exists")
                                         .and_then(serde_json::Value::as_bool)

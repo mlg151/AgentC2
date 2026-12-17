@@ -1323,6 +1323,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         home: home.clone(),
         log,
     });
+    let worktree_read_only = preview.selected_chat_host().is_some();
     let result = with_terminal(
         tauri::Builder::default(),
         preview,
@@ -1337,6 +1338,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut builder =
             WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("AgentC2 Rust Preview")
+                .initialization_script(format!(
+                    "window.__AGENTC2_WORKTREE_READ_ONLY = {worktree_read_only};"
+                ))
                 .on_navigation(bundled_navigation)
                 .on_new_window(|_, _| NewWindowResponse::Deny)
                 .on_download(|_, _| false);

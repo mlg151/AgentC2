@@ -106,17 +106,13 @@ fn invocation(
 }
 
 /// One bounded exchange; no install, fallback, or automatic retry. Mutating
-/// callers must present a freshly reviewed revision and refresh on failure.
+/// actions are refused before an SSH process starts.
 pub fn request(target: &str, port: u16, action: Action, payload: &Value) -> Result<Value, String> {
+    if action.mutates() {
+        return Err("SSH worktree review is read-only".to_owned());
+    }
     let invocation = invocation(target, port, action, payload)?;
-    let unavailable = |detail: &str| {
-        let advice = if action.mutates() {
-            "; outcome is unconfirmed. Inspect host state before any further action."
-        } else {
-            ""
-        };
-        format!("{UNAVAILABLE}: {detail}{advice}")
-    };
+    let unavailable = |detail: &str| format!("{UNAVAILABLE}: {detail}");
     let output = run_output(&invocation, Duration::from_secs(75), UNAVAILABLE, |_| {})
         .map_err(|error| unavailable(&error.to_string().chars().take(500).collect::<String>()))?;
     let response: Value =
@@ -125,11 +121,7 @@ pub fn request(target: &str, port: u16, action: Action, payload: &Value) -> Resu
         return Err(unavailable("helper build or protocol mismatch"));
     }
     if let Some(error) = response["error"].as_str() {
-        return Err(if action.mutates() {
-            format!("{error}. Refresh worktree state before acting again.")
-        } else {
-            error.to_owned()
-        });
+        return Err(error.to_owned());
     }
     response
         .get("result")
@@ -163,25 +155,7 @@ pub fn serve(version: &str, action: &str, input: impl std::io::Read) -> Value {
             "files" => service.files(&payload),
             "detail" => service.detail(&payload),
             "artifact" => service.artifact_read(&payload),
-            "archive" | "hunk" => {
-                if action == "archive"
-                    && !payload["expectedHeadCommit"]
-                        .as_str()
-                        .is_some_and(valid_commit)
-                {
-                    return Err(
-                        "A reviewed worktree HEAD is required before SSH archive".to_owned()
-                    );
-                }
-                let home = std::env::var_os("HOME").ok_or("Worktree storage is unavailable")?;
-                let _lock = crate::history_lock::acquire_local(std::path::Path::new(&home))
-                    .map_err(|error| error.to_string())?;
-                if action == "archive" {
-                    service.archive(&payload)
-                } else {
-                    service.hunk_action(&payload)
-                }
-            }
+            "archive" | "hunk" => Err("SSH worktree review is read-only".to_owned()),
             _ => Err("Unsupported SSH worktree action".to_owned()),
         }
     };
@@ -189,14 +163,6 @@ pub fn serve(version: &str, action: &str, input: impl std::io::Read) -> Value {
         Ok(result) => json!({"protocol": protocol(), "result": result}),
         Err(error) => json!({"protocol": protocol(), "error": error}),
     }
-}
-
-#[cfg(target_os = "linux")]
-fn valid_commit(commit: &str) -> bool {
-    matches!(commit.len(), 40 | 64)
-        && commit
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 #[cfg(test)]
