@@ -8,6 +8,7 @@ pub mod companion_wire;
 pub mod hook_events;
 pub mod launch;
 pub mod readiness;
+pub mod remote_access;
 pub mod terminal;
 pub mod terminal_mirror;
 pub mod terminal_stream;
