@@ -107,6 +107,7 @@ pub fn prepare_launch(
                 .cloned()
                 .unwrap_or(Value::Null),
             "recoverSitrep": worktree.get("recoverSitrep").cloned().unwrap_or(Value::Null),
+            "rustExerciseId": worktree.get("rustExerciseId").cloned().unwrap_or(Value::Null),
         });
         service()?.prepare(&payload)
     }
@@ -139,7 +140,58 @@ pub fn confirm(operation_id: &str, name: &str) -> Result<Value, String> {
     }
 }
 
-/// The deployed `worktree_list`: every record plus its live status.
+/// Reconcile a contestant without issuing another create.
+pub fn exercise_launch_status(
+    exercise: &str,
+    operation: &str,
+    repository: &Value,
+    base: &Value,
+    provider: &Value,
+) -> Result<Option<Value>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        reconcile_terminal_exercise(&service()?, exercise, operation, repository, base, provider)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (exercise, operation, repository, base, provider);
+        Err(UNSUPPORTED.to_owned())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reconcile_terminal_exercise(
+    service: &agentc2_host::worktree::Service,
+    exercise: &str,
+    operation: &str,
+    repository: &Value,
+    base: &Value,
+    provider: &Value,
+) -> Result<Option<Value>, String> {
+    let Some(record) = service.load_record(operation)? else {
+        return Ok(None);
+    };
+    if record["transport"] != "terminal" {
+        return Err("Structured chat dispatch is unresolved without a worker receipt; no launch was replayed".into());
+    }
+    if record["rustExerciseId"] != exercise
+        || &record["repository"] != repository
+        || &record["baseCommit"] != base
+        || &record["provider"] != provider
+        || service.state(&record, false)?["owned"] != true
+    {
+        return Err("Contestant ownership could not be verified; no launch was replayed".into());
+    }
+    if record["state"] == "ready" {
+        let name = record["name"].as_str().ok_or("Invalid worktree name")?;
+        service.confirm(&json!({"operationId": operation, "name": name}))?; // Exact active tmux identity only.
+    } else if record["state"] != "launched" {
+        return Err("Contestant dispatch is unresolved; no launch was replayed".into());
+    }
+    Ok(Some(record["name"].clone()))
+}
+
+/// Every deployed worktree record with its live status.
 pub fn list() -> Result<Value, String> {
     #[cfg(target_os = "linux")]
     {
@@ -219,6 +271,31 @@ pub fn artifact(payload: &Value) -> Result<Value, String> {
 #[cfg(all(test, target_os = "linux"))]
 mod ownership_proof {
     use super::*;
+
+    #[test]
+    fn ready_chat_record_stays_unresolved_without_worker_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let records = root.path().join("records");
+        std::fs::create_dir(&records).unwrap();
+        let id = "a".repeat(32);
+        let path = records.join(format!("{id}.json"));
+        let record = json!({"operationId":id,"transport":"chat","state":"ready","name":"hq-012345abcdef","repository":"/fixture","baseCommit":"base","provider":"codex"});
+        std::fs::write(&path, record.to_string()).unwrap();
+        for _ in 0..2 {
+            let reopened = agentc2_host::worktree::Service::open(root.path().to_path_buf());
+            let error = reconcile_terminal_exercise(
+                &reopened,
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                &id,
+                &record["repository"],
+                &record["baseCommit"],
+                &record["provider"],
+            )
+            .unwrap_err();
+            assert!(error.contains("without a worker receipt"));
+            assert_eq!(reopened.load_record(&id).unwrap(), Some(record.clone()));
+        }
+    }
 
     /// The hunk mutation binds to the session carrying the record: a session
     /// without the marker, a session carrying another operation's record, and

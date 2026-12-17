@@ -101,6 +101,7 @@ pub struct ProviderPlan {
     pub title: String,
     pub window: &'static str,
     pub launch: String,
+    pub install_hook: bool,
     pub roe_profile: String,
     pub preset_id: String,
     /// The starting instructions actually launched: the request's, else the
@@ -112,11 +113,22 @@ pub struct ProviderPlan {
 /// resolution order, transport selection, and the provider argv assembly.
 /// `login_shell` is the account shell the host resolved for a plain terminal
 /// launch; it is unused for provider launches.
-pub fn provider_plan(
+#[cfg(test)]
+fn provider_plan(
     request: &CreateRequest,
     presets: &[agentc2_core::launch::Preset],
     login_shell: &str,
     host_roe_default: Option<&str>,
+) -> Result<ProviderPlan, String> {
+    provider_plan_with_hook(request, presets, login_shell, host_roe_default, None)
+}
+
+pub(super) fn provider_plan_with_hook(
+    request: &CreateRequest,
+    presets: &[agentc2_core::launch::Preset],
+    login_shell: &str,
+    host_roe_default: Option<&str>,
+    hook_path: Option<&str>,
 ) -> Result<ProviderPlan, String> {
     use agentc2_core::launch::{self, Preset};
     let provider = request.provider.as_deref().unwrap_or("terminal");
@@ -231,6 +243,7 @@ pub fn provider_plan(
             title: launch::normalize_title(provider, request.title.as_deref().unwrap_or("")),
             window: "terminal",
             launch,
+            install_hook: false,
             roe_profile: profile,
             preset_id: String::new(),
             instructions: instructions.clone(),
@@ -255,6 +268,7 @@ pub fn provider_plan(
             title: launch::normalize_title(provider, request.title.as_deref().unwrap_or("")),
             window: "chat",
             launch: String::new(),
+            install_hook: false,
             roe_profile: profile,
             preset_id: preset.map(|preset| preset.id).unwrap_or_default(),
             instructions: instructions.clone(),
@@ -268,16 +282,19 @@ pub fn provider_plan(
         &instructions,
         &profile,
     )?;
-    // The deployed extra-argument placement: with a preset the hook arguments
-    // lead, otherwise they follow the provider binary. The preview installs no
-    // hook script, so only the Gated Claude ask rules can appear here.
+    // Only the local Claude terminal adapter installs the deployed hook.
+    let hook_path = hook_path.filter(|_| {
+        provider == "claude"
+            && request.agent_id.is_none()
+            && preset.as_ref().is_none_or(|preset| preset.attention_hooks)
+    });
     let extra = launch::hook_arguments(
         provider,
         preset.as_ref(),
         request.agent_id.as_deref(),
         &profile,
-        None,
-        None,
+        hook_path.map(|_| "deployed"),
+        hook_path,
     );
     let command = match preset {
         Some(_) => {
@@ -303,6 +320,7 @@ pub fn provider_plan(
             "terminal"
         },
         launch,
+        install_hook: hook_path.is_some(),
         // An attach keeps the original process's mode, which the inventory
         // reports as unknown, exactly as deployed.
         roe_profile: if request.agent_id.is_some() {
@@ -791,7 +809,7 @@ mod tests {
         };
         let mut launch = request(Some("codex"), Some("terminal"));
         launch.preset_id = Some("codex-full".into());
-        let plan = provider_plan(&launch, &[preset.clone()], "/bin/sh", None).unwrap();
+        let plan = provider_plan(&launch, std::slice::from_ref(&preset), "/bin/sh", None).unwrap();
         assert_eq!(plan.preset_id, "codex-full");
         assert!(plan.launch.contains("codex"));
         // A preset of another provider is unavailable, as deployed.
@@ -819,7 +837,13 @@ mod tests {
         let mut launch = request(Some("codex"), Some("terminal"));
         launch.preset_id = Some("gated-codex".into());
         launch.cwd = String::new();
-        let plan = provider_plan(&launch, &[preset.clone()], "/bin/sh", Some("gated")).unwrap();
+        let plan = provider_plan(
+            &launch,
+            std::slice::from_ref(&preset),
+            "/bin/sh",
+            Some("gated"),
+        )
+        .unwrap();
         assert_eq!(plan.cwd, "/work/preset");
         assert_eq!(plan.instructions, "preset instructions");
         assert_eq!(plan.roe_profile, "gated");

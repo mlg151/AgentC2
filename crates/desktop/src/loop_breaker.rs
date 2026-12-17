@@ -1,0 +1,691 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use agentc2_core::{
+    attention_log::parse_time_ms,
+    hook_events::{HookEvent, read_events},
+    terminal,
+};
+use serde_json::{Value, json};
+
+use crate::{WorkspaceHandle, terminal::Preview};
+
+pub(super) fn hook_path(home: &std::path::Path, name: &str) -> std::path::PathBuf {
+    home.join(agentc2_core::hook_events::HOOK_ROOT)
+        .join(name)
+        .join("hook.py")
+}
+
+pub(super) fn install_hook(home: &std::path::Path, name: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::{
+            fs,
+            io::Write,
+            os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        };
+        let unsafe_path =
+            || std::io::Error::other("Claude attention hook path is unsafe or changed");
+        if !super::session_ops::is_managed(name) {
+            return Err(unsafe_path());
+        }
+        let root = home.join(agentc2_core::hook_events::HOOK_ROOT);
+        let directory = root.join(name);
+        for path in [home.join(".cache"), root, directory.clone()] {
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            let meta = fs::symlink_metadata(&path)?;
+            if !meta.is_dir() || (path == directory && meta.mode() & 0o077 != 0) {
+                return Err(unsafe_path());
+            }
+        }
+        let path = hook_path(home, name);
+        let source = include_bytes!("../../../electron/session-hook.py");
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(source)?;
+                file.sync_all()
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(&path)?;
+                if !meta.is_file()
+                    || meta.len() != source.len() as u64
+                    || meta.mode() & 0o077 != 0
+                    || fs::read(path)? != source
+                {
+                    return Err(unsafe_path());
+                }
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (home, name);
+        Err(std::io::Error::other(
+            "Claude attention hook installation requires a local Linux host",
+        ))
+    }
+}
+
+fn clear_streak(state: &mut Value) {
+    state["signature"] = json!("");
+    state["failurePane"] = Value::Null;
+    state["failureProcess"] = Value::Null;
+    state["count"] = json!(0);
+    state["firstAt"] = json!(0);
+}
+
+fn recover_attempt(state: &mut Value) {
+    if matches!(
+        state["fault"]["status"].as_str(),
+        Some("pending" | "attempted")
+    ) {
+        state["fault"]["status"] = json!("unknown");
+        state["fault"]["result"] = json!(
+            "An earlier interrupt has no recorded result; inspect the terminal. No action was resent."
+        );
+    }
+}
+
+fn signature(value: &str) -> bool {
+    if let Some(category) = value.strip_prefix("api:") {
+        !category.is_empty()
+            && category.len() <= 40
+            && category
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'_')
+    } else {
+        value.len() == 32
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+}
+
+fn observe(state: &mut Value, events: &[HookEvent], head: Option<&str>, policy: &Value, now: i64) {
+    // An unreadable owned worktree is not stationary evidence.
+    if head.is_none() && state["headCommit"].is_string() {
+        return;
+    }
+    let cursor = state["cursor"].as_str().filter(|value| !value.is_empty());
+    let previous = cursor.and_then(|id| events.iter().position(|event| event.id == id));
+    let changed = head
+        .zip(state["headCommit"].as_str())
+        .is_some_and(|(head, old)| head != old);
+    if changed || (cursor.is_some() && previous.is_none()) {
+        clear_streak(state);
+        if let Some(last) = events.last() {
+            state["cursor"] = json!(last.id);
+        }
+        state["headCommit"] = json!(head);
+        return;
+    }
+    state["headCommit"] = json!(head);
+    let threshold = policy["threshold"].as_u64().unwrap_or(4).clamp(2, 20);
+    let minutes = policy["windowMinutes"].as_i64().unwrap_or(10).clamp(1, 120);
+    let window = minutes * 60_000;
+    let cooldown = policy["cooldownMinutes"]
+        .as_i64()
+        .unwrap_or(15)
+        .clamp(1, 1440)
+        * 60_000;
+    for event in &events[previous.map_or(0, |idx| idx + 1)..] {
+        if event.source.as_deref() != Some("claude")
+            || event.id.starts_with("api:")
+            || !signature(&event.id)
+            || state["cursor"].as_str() == Some(&event.id)
+        {
+            continue;
+        }
+        let Some(at) = parse_time_ms(&event.at).filter(|at| *at <= now + 60_000) else {
+            continue;
+        };
+        let failure = event
+            .failure_signature
+            .as_deref()
+            .filter(|value| signature(value));
+        match (event.kind.as_str(), failure) {
+            ("tool_failed" | "failed", Some(signature)) if at >= now - window => {
+                let first = state["firstAt"].as_i64().unwrap_or_default();
+                let same = state["signature"].as_str() == Some(signature)
+                    && state["failurePane"].as_str() == event.pane.as_deref()
+                    && state["failureProcess"].as_str() == event.pane_process.as_deref()
+                    && at >= first
+                    && at - first <= window;
+                let count = if same {
+                    state["count"].as_u64().unwrap_or_default().min(128) + 1
+                } else {
+                    1
+                };
+                state["count"] = json!(count);
+                state["signature"] = json!(signature);
+                state["failurePane"] = json!(event.pane);
+                state["failureProcess"] = json!(event.pane_process);
+                state["firstAt"] = json!(if same { first } else { at });
+                if state["fault"].is_null()
+                    && count >= threshold
+                    && at.saturating_sub(state["lastFaultAt"].as_i64().unwrap_or_default())
+                        >= cooldown
+                {
+                    state["lastFaultAt"] = json!(at);
+                    let label: String = event
+                        .failure_label
+                        .as_deref()
+                        .unwrap_or("Repeated confirmed failure")
+                        .chars()
+                        .take(100)
+                        .collect();
+                    state["fault"] = json!({"id":event.id,"at":event.at,"count":count,"label":label,"status":"review","detail":format!("{count} consecutive matching provider failures in {minutes} minutes"),"autoInterrupt":false});
+                }
+            }
+            ("working" | "completed" | "tool_ok" | "input" | "tool_failed" | "failed", _) => {
+                clear_streak(state)
+            }
+            _ if at < now - window => clear_streak(state),
+            _ => {}
+        }
+        state["cursor"] = json!(event.id);
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct InterruptTarget {
+    generation: String,
+    pane: String,
+    pane_pid: String,
+    process: String,
+    started: i64,
+}
+
+impl InterruptTarget {
+    fn matches_fault(&self, fault: &Value) -> bool {
+        fault["generation"] == self.generation
+            && fault["pane"] == self.pane
+            && fault["paneProcess"] == self.process
+    }
+
+    fn matches_event(&self, event: &HookEvent) -> bool {
+        event.pane.as_deref() == Some(&self.pane)
+            && event.pane_process.as_deref() == Some(&self.process)
+            && parse_time_ms(&event.at).is_some_and(|at| at >= self.started)
+    }
+}
+
+fn pane_process(pid: &str) -> Option<String> {
+    if pid.is_empty() || !pid.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, fields) = stat.rsplit_once(')')?;
+    let start = fields.split_ascii_whitespace().nth(19)?;
+    Some(format!("{pid}/{start}"))
+}
+
+async fn interrupt_target(
+    preview: &Preview,
+    session_id: &str,
+    name: &str,
+) -> Result<InterruptTarget, String> {
+    let output = terminal::run_tmux_output(
+        preview.route(),
+        &preview.home,
+        &[
+            "display-message",
+            "-p",
+            "-t",
+            session_id,
+            "#{session_name} #{session_created} #{pid} #{pane_id} #{pane_pid} #{pane_dead} #{q:@hq_provider}",
+        ],
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    let output = std::str::from_utf8(&output).map_err(|error| error.to_string())?;
+    let parts: Vec<_> = output.split_ascii_whitespace().collect();
+    let [current, created, server, pane, pane_pid, "0", "claude"] = parts.as_slice() else {
+        return Err("No verified live Claude pane".into());
+    };
+    if *current != name
+        || !pane_pid.bytes().all(|byte| byte.is_ascii_digit())
+        || !pane
+            .strip_prefix('%')
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return Err("Claude terminal target changed".into());
+    }
+    let started = created
+        .parse::<i64>()
+        .ok()
+        .and_then(|time| time.checked_mul(1000))
+        .ok_or("Invalid session start")?;
+    Ok(InterruptTarget {
+        generation: format!("{server}/{session_id}/{created}"),
+        pane: (*pane).to_owned(),
+        pane_pid: (*pane_pid).to_owned(),
+        process: pane_process(pane_pid)
+            .ok_or("Claude pane process generation cannot be verified")?,
+        started,
+    })
+}
+
+#[tauri::command]
+pub async fn loop_tool(
+    preview: tauri::State<'_, Preview>,
+    workspace: tauri::State<'_, Option<WorkspaceHandle>>,
+    flight: tauri::State<'_, tokio::sync::Mutex<()>>,
+    action: String,
+    fault_id: Option<String>,
+) -> Result<Value, String> {
+    let Some(WorkspaceHandle::Store(store)) = workspace.inner() else {
+        return Err("Loop Breaker requires a writable workspace".into());
+    };
+    let _flight = flight.lock().await;
+    if preview.selected_chat_host().is_some() {
+        return Err("Loop Breaker currently reads verified local Claude hooks only".into());
+    }
+    let (_selection, name) = preview.tool_scope(action != "review").await?;
+    let route = preview.route();
+    let home = &preview.home;
+    let session_id = terminal::session_presence(route, home, &name)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("Target session is unavailable")?;
+    let inventory = terminal::list_sessions(route, home)
+        .await
+        .map_err(|error| error.to_string())?;
+    let unit = inventory
+        .iter()
+        .find(|unit| {
+            unit.id == name
+                && unit.kind == "managed"
+                && unit.provider == "claude"
+                && unit.state == "live"
+        })
+        .ok_or("Loop Breaker is available for verified live Claude terminals only")?;
+    let option = |key| terminal::session_option_checked(route, home, &session_id, key);
+    if option("@hq_chat_session_id")
+        .await
+        .map_err(|error| error.to_string())?
+        .is_some()
+        || option("@hq_provider")
+            .await
+            .map_err(|error| error.to_string())?
+            .as_deref()
+            != Some("claude")
+        || option("@hq_preset_id")
+            .await
+            .map_err(|error| error.to_string())?
+            .as_deref()
+            != Some(&unit.preset_id)
+    {
+        return Err("Loop Breaker target or provider changed".into());
+    }
+    let target = interrupt_target(&preview, &session_id, &name).await?;
+    let document = store
+        .current_document()
+        .map_err(|error| error.to_string())?;
+    let host = document["settings"]["hosts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|host| host["enabled"] == true && host["kind"] == "local")
+        .and_then(|host| host["id"].as_str())
+        .ok_or("Enable a local host in the workspace")?;
+    let policy = document["settings"]["presets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| {
+            item["id"] == unit.preset_id
+                && item["provider"] == "claude"
+                && item["attentionHooks"] == true
+                && item["loopBreaker"]["enabled"] == true
+                && (item["hostId"].as_str().unwrap_or_default().is_empty()
+                    || item["hostId"] == host)
+        })
+        .map(|item| &item["loopBreaker"])
+        .ok_or("Enable Loop Breaker and attention hooks on this Claude preset")?;
+    let key = format!("{host}/tmux:{name}");
+    let previous = &document["loopState"][&key];
+    let mut state = if previous.is_object() {
+        previous.clone()
+    } else {
+        json!({ "fault":null })
+    };
+    let save = |old: &Value, state: &Value, bind_settings: bool| {
+        store
+            .save_loop_unit(
+                &key,
+                old,
+                state.clone(),
+                bind_settings.then_some(&document["settings"]),
+            )
+            .map_err(|error| error.to_string())
+    };
+    let mut interrupt = false;
+    match action.as_str() {
+        "review" | "poll" => {
+            recover_attempt(&mut state);
+            if !state["fault"].is_null()
+                && state["fault"]["status"] == "review"
+                && (state["fault"]["generation"] != target.generation
+                    || !state["fault"]["paneProcess"].is_string())
+            {
+                state["fault"]["status"] = json!("unknown");
+                state["fault"]["result"] = json!(
+                    "The original Claude terminal could not be verified. No interrupt was sent."
+                );
+            }
+            let mut head = None;
+            if !unit.worktree_operation.is_empty() {
+                head = terminal::run_host_command(
+                    route,
+                    home,
+                    &["git", "-C", &unit.cwd, "rev-parse", "HEAD"],
+                )
+                .await
+                .ok()
+                .map(|head| head.trim().to_owned());
+            }
+            if unit.worktree_operation.is_empty() || head.is_some() {
+                let events: Vec<_> = read_events(home, &name)
+                    .into_iter()
+                    .filter(|event| target.matches_event(event))
+                    .collect();
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64;
+                let new_fault = state["fault"].is_null();
+                observe(&mut state, &events, head.as_deref(), policy, now);
+                if new_fault && !state["fault"].is_null() {
+                    state["fault"]["generation"] = json!(target.generation);
+                    state["fault"]["pane"] = json!(target.pane);
+                    state["fault"]["paneProcess"] = json!(target.process);
+                    interrupt = action == "poll" && policy["autoInterrupt"] == true;
+                }
+            }
+        }
+        "reset" | "interrupt" => {
+            if fault_id.is_none() || state["fault"]["id"].as_str() != fault_id.as_deref() {
+                return Err("Fault changed; refresh before acting".into());
+            }
+            if action == "reset" {
+                if matches!(
+                    state["fault"]["status"].as_str(),
+                    Some("pending" | "attempted")
+                ) {
+                    return Err("Read the interrupt outcome before resetting the fault".into());
+                }
+                state["fault"] = Value::Null;
+                clear_streak(&mut state);
+            } else {
+                if state["fault"]["status"] != "review" || !target.matches_fault(&state["fault"]) {
+                    return Err(
+                        "Fault already acted on or its Claude target changed; review the outcome"
+                            .into(),
+                    );
+                }
+                interrupt = true;
+            }
+        }
+        _ => return Err("Unknown Loop Breaker action".into()),
+    }
+    if interrupt {
+        if interrupt_target(&preview, &session_id, &name).await? != target
+            || option("@hq_preset_id")
+                .await
+                .map_err(|error| error.to_string())?
+                .as_deref()
+                != Some(&unit.preset_id)
+        {
+            return Err("Claude terminal or preset changed; no interrupt was sent".into());
+        }
+        state["fault"]["autoInterrupt"] = json!(action == "poll");
+        state["fault"]["status"] = json!("attempted");
+        save(previous, &state, true)?;
+        let attempted = state.clone();
+        // Evaluate process and pane identity again within tmux's own command queue.
+        let check = format!(
+            "#{{&&:#{{==:#{{pane_pid}},{}}},#{{&&:#{{==:#{{pane_dead}},0}},#{{pane_active}}}}}}",
+            target.pane_pid
+        );
+        let dispatch = format!("send-keys -t {} C-c", target.pane);
+        let receipt = terminal::run_tmux_output(
+            route,
+            home,
+            &[
+                "if-shell",
+                "-F",
+                "-t",
+                &target.pane,
+                &check,
+                &format!("{dispatch} ; display-message -p agentc2-interrupted"),
+                "display-message -p agentc2-pane-changed",
+            ],
+        )
+        .await;
+        let sent = receipt.is_ok_and(|output| output.starts_with(b"agentc2-interrupted"));
+        state["fault"]["status"] = json!(if sent { "interrupted" } else { "unknown" });
+        state["fault"]["result"] = json!(if sent {
+            "tmux accepted one scoped Ctrl+C"
+        } else {
+            "Interrupt outcome uncertain; inspect the terminal. No action was resent."
+        });
+        save(&attempted, &state, false)?;
+    } else if &state != previous {
+        save(previous, &state, false)?;
+    }
+    let mut fault = state["fault"].clone();
+    if fault["status"] == "review" {
+        fault["interruptAvailable"] = json!(target.matches_fault(&fault));
+    }
+    Ok(fault)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deployed_hook_records_confirmed_failures_without_the_command() {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+        let home = tempfile::tempdir().unwrap();
+        let name = "hq-012345abcdef";
+        install_hook(home.path(), name).unwrap();
+        install_hook(home.path(), name).unwrap();
+        for _ in 0..2 {
+            let mut child = Command::new("python3")
+                .arg(hook_path(home.path(), name))
+                .args(["claude", "hook"])
+                .env("HOME", home.path())
+                .env("TMUX_PANE", "%17")
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(br#"{"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_input":{"command":"printf private-input"},"error":"Exit code 1\nprivate-output"}"#).unwrap();
+            assert!(child.wait().unwrap().success());
+        }
+        let mut state = json!({"fault":null});
+        let events = read_events(home.path(), name);
+        assert!(
+            events
+                .iter()
+                .all(|event| event.pane.as_deref() == Some("%17"))
+        );
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        observe(&mut state, &events, None, &json!({"threshold":2}), now);
+        assert_eq!(state["fault"]["status"], "review");
+        let log =
+            std::fs::read_to_string(hook_path(home.path(), name).with_file_name("events.jsonl"))
+                .unwrap();
+        assert!(!log.contains("private-input") && !log.contains("private-output"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tmux_respawn_before_first_poll_drops_prior_hook_evidence() {
+        use std::process::Command;
+        struct Socket(std::path::PathBuf);
+        impl Socket {
+            fn tmux(&self, args: &[&str]) -> String {
+                let out = Command::new("tmux")
+                    .arg("-S")
+                    .arg(&self.0)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8(out.stdout).unwrap().trim().to_owned()
+            }
+        }
+        impl Drop for Socket {
+            fn drop(&mut self) {
+                let _ = Command::new("tmux")
+                    .arg("-S")
+                    .arg(&self.0)
+                    .arg("kill-server")
+                    .output();
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let socket = Socket(home.path().join("socket"));
+        let name = "hq-012345abcdef";
+        install_hook(home.path(), name).unwrap();
+        let script = home.path().join("emit.sh");
+        std::fs::write(&script, format!(r#"for i in 1 2; do
+python3 '{}' claude hook <<'JSON'
+{{"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_input":{{"command":"printf fixture"}},"error":"Exit code 1"}}
+JSON
+done
+exec sleep 30
+"#, hook_path(home.path(), name).display())).unwrap();
+        let pane = socket.tmux(&[
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-dP",
+            "-F",
+            "#{pane_id}",
+            "-s",
+            name,
+            "/bin/sh",
+            script.to_str().unwrap(),
+        ]);
+        let target = || {
+            let pane_pid = socket.tmux(&["display-message", "-p", "-t", &pane, "#{pane_pid}"]);
+            InterruptTarget {
+                process: pane_process(&pane_pid).unwrap(),
+                pane: pane.clone(),
+                pane_pid,
+                started: 0,
+                generation: "fixture".into(),
+            }
+        };
+        let original = target();
+        let events = (0..100)
+            .find_map(|_| {
+                let events = read_events(home.path(), name);
+                if events.len() == 2 {
+                    return Some(events);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                None
+            })
+            .expect("hook should emit two failures from inside tmux");
+        assert!(events.iter().all(|event| original.matches_event(event)));
+        let mut legacy = events[0].clone();
+        legacy.pane_process = None;
+        assert!(
+            !original.matches_event(&legacy),
+            "legacy evidence is not interruptible"
+        );
+        socket.tmux(&["respawn-pane", "-k", "-t", &pane, "/bin/sleep", "30"]);
+        let replacement = target();
+        assert_ne!(replacement.process, original.process);
+        let scoped: Vec<_> = events
+            .into_iter()
+            .filter(|event| replacement.matches_event(event))
+            .collect();
+        let mut state = json!({"fault":null});
+        observe(
+            &mut state,
+            &scoped,
+            None,
+            &json!({"threshold":2,"autoInterrupt":true}),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64,
+        );
+        assert!(
+            state["fault"].is_null(),
+            "the old streak cannot create a review or auto-interrupt"
+        );
+    }
+
+    #[test]
+    fn split_pane_and_respawn_cannot_inherit_claude_approval() {
+        let fault = json!({"generation":"100/$0/123", "pane":"%0", "paneProcess":"1000/12"});
+        let mut target = InterruptTarget {
+            generation: "100/$0/123".into(),
+            pane: "%0".into(),
+            pane_pid: "1000".into(),
+            process: "1000/12".into(),
+            started: 123,
+        };
+        assert!(target.matches_fault(&fault));
+        target.pane = "%1".into();
+        assert!(
+            !target.matches_fault(&fault),
+            "same session, shell in another pane"
+        );
+        target.pane = "%0".into();
+        target.process = "1000/13".into(); // Same PID can be recycled.
+        assert!(!target.matches_fault(&fault), "same pane, new process");
+    }
+
+    #[test]
+    fn confirmed_streak_trips_and_an_uncertain_attempt_is_not_rearmed() {
+        let event = |id: u8, kind: &str| {
+            serde_json::from_value::<HookEvent>(json!({"id":format!("{id:032x}"), "source":"claude","kind":kind,"at":"2026-09-01T12:00:00Z","failureSignature":"api:rate_limit"})).unwrap()
+        };
+        let now = parse_time_ms("2026-09-01T12:00:00Z").unwrap();
+        let policy = json!({"threshold":2,"windowMinutes":10,"cooldownMinutes":15});
+        let mut state = json!({"fault":null});
+        let events = [
+            event(1, "failed"),
+            event(2, "tool_ok"),
+            event(3, "failed"),
+            event(4, "failed"),
+        ];
+        observe(&mut state, &events[..3], Some("a"), &policy, now);
+        assert!(state["fault"].is_null());
+        observe(&mut state, &events, Some("a"), &policy, now);
+        assert_eq!(state["fault"]["status"], "review");
+        state["fault"]["status"] = json!("attempted");
+        recover_attempt(&mut state);
+        observe(&mut state, &events, Some("b"), &policy, now);
+        assert_eq!(state["fault"]["status"], "unknown");
+        assert_eq!(state["count"], 0);
+    }
+}

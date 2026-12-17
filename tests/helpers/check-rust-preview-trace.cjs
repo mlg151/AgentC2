@@ -19,7 +19,8 @@ async function trace(diagnostics) {
   }
   const start = vm.runInNewContext(source + '\nstartTerminal', {
     Terminal, FitAddon: class { proposeDimensions() { return { cols: 70, rows: 20 }; } },
-    ResizeObserver: class { observe() {} disconnect() {} }, TextEncoder, AbortController,
+    ResizeObserver: class { observe() {} disconnect() {} }, TextEncoder, TextDecoder, AbortController,
+    document: { createElement: () => ({ setAttribute() {}, remove() {} }) },
     performance: { now: () => now },
     setTimeout: (callback, delay) => { assert.equal(delay, 1000); heartbeat = callback; },
     clearTimeout: () => { heartbeat = undefined; },
@@ -36,7 +37,8 @@ async function trace(diagnostics) {
       } },
     },
   });
-  const launch = id => start({}, status => stages.push(status), () => {}, () => {}, id);
+  const container = { before() {}, addEventListener() {}, removeEventListener() {} };
+  const launch = id => start(container, status => stages.push(status), () => {}, () => {}, id);
   const first = launch();
   await turn();
   assert.equal(writes.length, 1, stages.join('\n'));

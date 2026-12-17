@@ -61,7 +61,11 @@ export default function Companion() {
       client.on('connected', (value) => { client.setCapabilities((value as CompanionState).capabilities); setState(value as CompanionState); setGeneration((number) => number + 1); setError(''); refresh(); void client.request<HostHealth[]>('health').then(setHealth).catch(() => {}); }),
       client.on('inventory:updated', (value) => setInventory(value as Inventory)),
       client.on('health:updated', (value) => setHealth(value as HostHealth[])),
-      client.on('state:updated', (value) => setState(value as CompanionState)),
+      client.on('state:updated', (value) => {
+        const update = value as CompanionState;
+        if (update.capabilities) client.setCapabilities(update.capabilities);
+        setState((previous) => ({ ...update, capabilities: update.capabilities ?? previous?.capabilities }));
+      }),
       client.on('revoked', () => { setPaired(false); setError('This device was revoked. Pair again from desktop.'); }),
     ];
     return () => { off.forEach((dispose) => dispose()); };

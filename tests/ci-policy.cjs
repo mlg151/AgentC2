@@ -112,6 +112,19 @@ for (const [os, script] of [['Windows', 'test-rust-nsis.ps1'], ['macOS', 'test-r
 const linuxPackaged = workflow.jobs['linux-ssh'].steps.find((step) => step.run?.includes('./scripts/check-rust-packaged.sh --ci'));
 assert.ok(linuxPackaged && !linuxPackaged.if && !linuxPackaged['continue-on-error']);
 assert.equal(linuxPackaged.env.AGENTC2_PREVIEW_SSH_PORT, '22');
+const android = workflow.jobs.android.steps;
+const deviceTests = android.find((step) => step.with?.script?.includes('connectedDebugAndroidTest'));
+const diagnostics = android.find((step) => step.with?.name === 'Android-connected-test-diagnostics');
+assert.match(deviceTests.with.script, /connectedDebugAndroidTest coverageReport verifyCoverage assembleDebug/);
+assert.equal(deviceTests['continue-on-error'], undefined);
+assert.equal(diagnostics.if, 'always()');
+assert.equal(diagnostics['continue-on-error'], true);
+assert.match(diagnostics.uses, /^actions\/upload-artifact@/);
+assert.ok(android.indexOf(diagnostics) > android.indexOf(deviceTests) && android.indexOf(diagnostics) < android.findIndex((step) => step.name === 'Load persistent release signing key'));
+assert.deepEqual(diagnostics.with.path.trim().split('\n'), [
+  'android/app/build/outputs/androidTest-results/connected/debug/**/TEST-*.xml',
+  ...['html', 'css', 'js'].map((extension) => `android/app/build/reports/androidTests/connected/debug/**/*.${extension}`),
+]);
 const inventory = require('./suites.json');
 for (const [file, job] of Object.entries(inventory.requiredWorkflow)) {
   assert.ok(workflow.jobs['quality-gate'].needs.includes(job), `${file} must run in a required job`);

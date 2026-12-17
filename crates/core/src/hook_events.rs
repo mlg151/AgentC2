@@ -7,6 +7,7 @@
 
 use std::{
     collections::HashSet,
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -22,6 +23,10 @@ pub struct HookEvent {
     pub at: String,
     #[serde(default)]
     pub source: Option<String>,
+    #[serde(default)]
+    pub pane: Option<String>,
+    #[serde(rename = "paneProcess", default)]
+    pub pane_process: Option<String>,
     #[serde(default)]
     pub session: Option<String>,
     #[serde(default)]
@@ -43,9 +48,20 @@ pub fn read_events(home: &Path, session: &str) -> Vec<HookEvent> {
         return Vec::new();
     }
     let path: PathBuf = home.join(HOOK_ROOT).join(session).join("events.jsonl");
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    const MAX_LOG: u64 = 256 * 1024;
+    if !path
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_LOG)
+    {
         return Vec::new();
-    };
+    }
+    let mut text = String::new();
+    if !std::fs::File::open(&path)
+        .and_then(|file| file.take(MAX_LOG + 1).read_to_string(&mut text))
+        .is_ok_and(|size| size as u64 <= MAX_LOG)
+    {
+        return Vec::new();
+    }
     let lines: Vec<&str> = text.lines().collect();
     lines[lines.len().saturating_sub(MAX_EVENTS)..]
         .iter()
@@ -144,6 +160,8 @@ mod tests {
             kind: kind.into(),
             at: "2026-01-01T00:00:00Z".into(),
             source: Some("claude".into()),
+            pane: None,
+            pane_process: None,
             session: Some("s".into()),
             turn: Some("t".into()),
             request_id: None,

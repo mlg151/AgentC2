@@ -941,7 +941,7 @@ async fn authenticates_real_http_and_websocket_requests_and_preserves_v1_message
     let state: Value = serde_json::from_str(body).unwrap();
     assert_eq!(
         state,
-        json!({"settings":{"hosts":[]},"metadata":{},"attention":[],"capabilities":[]})
+        json!({"settings":{"hosts":[]},"metadata":{},"attention":[],"capabilities":["session-tools:desktop-only"]})
     );
     assert!(
         server
@@ -1226,8 +1226,91 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
         json!("desktop project")
     );
     assert_eq!(state["result"]["metadata"][key]["pinned"], json!(true));
+    assert!(state["result"]["metadata"][key].get("notes").is_none());
+    assert!(
+        state["result"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("metadata:read"))
+    );
+    assert!(
+        state["result"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("session-tools:desktop-only"))
+    );
+    let save = json!({"id":"write-notes","method":"metadata:update","args":[key,{"notes":"reviewed handoff"}]});
+    assert!(
+        send_request(&mut socket, save.clone())
+            .await
+            .get("error")
+            .is_none()
+    );
+    let event = message(&mut socket).await;
+    assert_eq!(event["event"], "state:updated");
+    assert_eq!(
+        event["value"]["capabilities"],
+        connected["value"]["capabilities"]
+    );
+    let peer_event = message(&mut listener_socket).await;
+    assert_eq!(peer_event, event);
+    assert!(event["value"]["metadata"][key].get("notes").is_none());
+    let read = json!({"id":"read-notes","method":"metadata:read","args":[key]});
+    assert_eq!(
+        send_request(&mut socket, read.clone()).await["result"],
+        json!({"notes":"reviewed handoff","project":"desktop project"})
+    );
+    store
+        .set_session_metadata(key, MetadataField::Notes, json!("desktop revision"))
+        .unwrap();
+    assert!(send_request(&mut socket, save).await.get("error").is_none());
+    assert_eq!(
+        send_request(&mut socket, read).await["result"]["notes"],
+        "desktop revision"
+    );
+    let invalid = json!({"id":"bad-notes","method":"metadata:update","args":[key,{"project":"would be partial","notes":42}]});
+    assert!(
+        send_request(&mut socket, invalid)
+            .await
+            .get("error")
+            .is_some()
+    );
+    let peer_save = json!({"id":"peer-notes","method":"metadata:update","args":[key,{"notes":"other device revision"}]});
+    assert!(
+        send_request(&mut listener_socket, peer_save)
+            .await
+            .get("error")
+            .is_none()
+    );
+    let refreshed = message(&mut socket).await;
+    assert_eq!(refreshed["event"], "state:updated");
+    assert_eq!(
+        refreshed["value"]["capabilities"],
+        connected["value"]["capabilities"]
+    );
     drop(socket);
     drop(listener_socket);
+    let mut reconnect = format!("ws://{addr}/api/v1/socket")
+        .into_client_request()
+        .unwrap();
+    let headers = reconnect.headers_mut();
+    headers.insert("host", HOST.parse().unwrap());
+    headers.insert("origin", ORIGIN.parse().unwrap());
+    headers.insert("cookie", cookie.parse().unwrap());
+    let (mut reopened, _) = connect_async(reconnect).await.unwrap();
+    assert_eq!(
+        message(&mut reopened).await["value"]["capabilities"],
+        connected["value"]["capabilities"]
+    );
+    assert_eq!(
+        send_request(
+            &mut reopened,
+            json!({"id":"after-reconnect","method":"metadata:read","args":[key]})
+        )
+        .await["result"]["notes"],
+        "other device revision"
+    );
+    drop(reopened);
 
     // Stop the listener and release the gateway's store reference before the
     // restart check.
@@ -1240,6 +1323,7 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
     let entry = store.document().unwrap()["workspace"]["metadata"][key].clone();
     assert_eq!(entry["pinned"], json!(true));
     assert_eq!(entry["project"], json!("desktop project"));
+    assert_eq!(entry["notes"], "other device revision");
 }
 
 async fn send_request(socket: &mut Socket, value: Value) -> Value {
@@ -1376,7 +1460,8 @@ async fn production_remote_methods_configure_pair_and_revoke() {
             "remote:save",
             "remote:pair",
             "remote:revoke",
-            "remote:tailscale"
+            "remote:tailscale",
+            "session-tools:desktop-only"
         ])
     );
 
