@@ -1,4 +1,4 @@
-use super::{Gateway, http_error, now_ms};
+use super::{Gateway, http_error, now_iso, now_ms};
 use crate::companion_access::{Device, Invitation, hash, new_token};
 use axum::{
     Json,
@@ -9,28 +9,32 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
-use tokio::{
-    sync::watch,
-    time::{Instant, timeout},
-};
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 
 const DEVICE_SECONDS: u64 = 90 * 86_400;
 
 pub(super) struct Pairing {
-    invitation: Option<Invitation>,
+    pub(super) invitation: Option<Invitation>,
+    // The production gateway keeps the deployed invitation directory, so a
+    // link issued by `remote:pair` can be claimed on demand and paired
+    // devices are persisted into the stored remote-access.json. The preview
+    // claims its single invitation at startup and keeps devices in the
+    // private revocation log.
+    pub(super) directory: Option<PathBuf>,
     // Each invitation still pairs one device, but the revocation store now
     // keeps every enrolled preview device across restarts.
-    pub(super) device: Option<(Device, watch::Sender<bool>)>,
+    pub(super) device: Option<(Device, tokio::sync::watch::Sender<bool>)>,
     attempts: u8,
     reset_at: Instant,
 }
 
 impl Pairing {
-    pub(super) fn new(invitation: Invitation) -> Self {
+    pub(super) fn new(invitation: Option<Invitation>, directory: Option<PathBuf>) -> Self {
         Self {
-            invitation: Some(invitation),
+            invitation,
+            directory,
             device: None,
             attempts: 0,
             reset_at: Instant::now(),
@@ -50,6 +54,21 @@ impl Pairing {
         self.attempts += 1;
         true
     }
+
+    /// The currently claimable invitation: the startup claim first, then the
+    /// production invitation file on demand, the way the deployed pair
+    /// endpoint consumes whatever `remote:pair` issued last.
+    fn current_invitation(
+        &mut self,
+        access: &crate::companion_access::AccessState,
+    ) -> Option<Invitation> {
+        if self.invitation.is_none()
+            && let Some(directory) = &self.directory
+        {
+            self.invitation = access.claim_invitation(directory).ok();
+        }
+        self.invitation.clone()
+    }
 }
 
 #[derive(Deserialize)]
@@ -59,7 +78,7 @@ struct PairRequest {
 }
 
 pub(super) async fn pair(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
-    if gateway.stopped.has_changed().is_err() {
+    if *gateway.stopped.borrow() {
         return http_error(StatusCode::SERVICE_UNAVAILABLE, "Remote access disabled");
     }
     if gateway
@@ -112,13 +131,13 @@ pub(super) async fn pair(State(gateway): State<Arc<Gateway>>, request: Request) 
 }
 
 fn complete(gateway: &Gateway, input: PairRequest) -> Response {
-    if gateway.stopped.has_changed().is_err() {
+    if *gateway.stopped.borrow() {
         return http_error(StatusCode::SERVICE_UNAVAILABLE, "Remote access disabled");
     }
     let mut pairing = gateway.pairing.as_ref().unwrap().lock().unwrap();
     let now = now_ms();
-    if !pairing
-        .invitation
+    let invitation = pairing.current_invitation(&gateway.access);
+    if !invitation
         .as_ref()
         .is_some_and(|invite| invite.matches(&input.token, now))
     {
@@ -130,7 +149,12 @@ fn complete(gateway: &Gateway, input: PairRequest) -> Response {
     if gateway
         .access
         .active_devices(now)
-        .filter(|id| !*gateway.revoked[*id].borrow())
+        .filter(|id| {
+            gateway
+                .revocation
+                .sender(id)
+                .is_none_or(|sender| !*sender.borrow())
+        })
         .count()
         >= 20
     {
@@ -161,20 +185,45 @@ fn complete(gateway: &Gateway, input: PairRequest) -> Response {
         expires_at: now.saturating_add(DEVICE_SECONDS * 1000),
         secret_hash: hash(&secret),
     };
-    if let Some(log) = &gateway.revocation_log
-        && let Err(error) = log.store_device(&gateway.access, &device, now)
-    {
-        return if error.kind() == std::io::ErrorKind::AlreadyExists {
-            http_error(
-                StatusCode::CONFLICT,
-                "A preview device with this identity already exists",
-            )
-        } else {
-            http_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Could not save the preview device",
-            )
-        };
+    // The shared registry keeps one revocation signal per device, so a
+    // later revocation reaches this pairing's connection and any new one.
+    let revoked = gateway.revocation.register(&device.id, false);
+    match &gateway.production {
+        // Production devices live in the deployed remote-access.json and
+        // survive restarts and the next upgrade, exactly where the deployed
+        // pair handler stores them.
+        Some(control) => {
+            if let Err(error) = control.store().pair_device(&device, &now_iso(), now) {
+                return if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    http_error(
+                        StatusCode::CONFLICT,
+                        "A paired device with this identity already exists",
+                    )
+                } else {
+                    http_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Could not save the paired device",
+                    )
+                };
+            }
+        }
+        None => {
+            if let Some(log) = &gateway.revocation_log
+                && let Err(error) = log.store_device(&gateway.access, &device, now)
+            {
+                return if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    http_error(
+                        StatusCode::CONFLICT,
+                        "A preview device with this identity already exists",
+                    )
+                } else {
+                    http_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Could not save the preview device",
+                    )
+                };
+            }
+        }
     }
     let cookie_name = gateway.access.cookie_name();
     let secure = if cookie_name == "__Host-agenthq" {
@@ -185,7 +234,7 @@ fn complete(gateway: &Gateway, input: PairRequest) -> Response {
     let cookie = format!(
         "{cookie_name}={secret}; Path=/; HttpOnly; SameSite=Strict; Max-Age={DEVICE_SECONDS}{secure}"
     );
-    pairing.device = Some((device, watch::Sender::new(false)));
+    pairing.device = Some((device, revoked));
     pairing.invitation = None;
     (
         [(header::SET_COOKIE, cookie)],

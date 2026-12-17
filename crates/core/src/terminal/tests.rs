@@ -515,9 +515,13 @@ fn check_phone_observer(
     }
 
     async fn call(socket: &mut Socket, method: &str, args: Value) -> Value {
+        // A unique id per call: the companion dedup ledger keys on
+        // {device}/{request id}, so reusing one id across different methods
+        // would be rejected as a signature collision.
+        let id = format!("req-{}", uuid::Uuid::new_v4());
         socket
             .send(Message::Text(
-                json!({"id":"req", "method":method, "args":args})
+                json!({"id":id, "method":method, "args":args})
                     .to_string()
                     .into(),
             ))
@@ -525,7 +529,7 @@ fn check_phone_observer(
             .unwrap();
         loop {
             let response = message(socket).await;
-            if response["id"] == "req" {
+            if response["id"] == id.as_str() {
                 return response;
             }
         }
@@ -590,6 +594,7 @@ fn check_phone_observer(
                 settings: json!({}),
                 metadata: json!({}),
                 attention: json!([]),
+                capabilities: vec![],
             };
             let gateway = tokio::spawn(serve(
                 listener,
@@ -598,6 +603,7 @@ fn check_phone_observer(
                 None,
                 Some(source),
                 Default::default(),
+                None,
                 None,
                 None,
             ));
@@ -838,10 +844,10 @@ fn check_phone_observer(
                 assert_eq!(event["value"]["id"], handle);
                 data.push_str(event["value"]["data"].as_str().unwrap());
             }
-            assert_eq!(
-                call(&mut phone, "terminal:close", json!([handle])).await,
-                json!({"id":"req"})
-            );
+            let closed = call(&mut phone, "terminal:close", json!([handle])).await;
+            assert!(closed.get("result").is_none(), "{closed}");
+            assert!(closed.get("error").is_none(), "{closed}");
+            assert!(closed["id"].is_string());
             let handle = call(
                 &mut phone,
                 "terminal:open",
@@ -878,10 +884,10 @@ fn check_phone_observer(
                 call(&mut phone, "terminal:state", json!([handle])).await["result"]["connection"],
                 "exited"
             );
-            assert_eq!(
-                call(&mut phone, "terminal:close", json!([handle])).await,
-                json!({"id":"req"})
-            );
+            let closed = call(&mut phone, "terminal:close", json!([handle])).await;
+            assert!(closed.get("result").is_none(), "{closed}");
+            assert!(closed.get("error").is_none(), "{closed}");
+            assert!(closed["id"].is_string());
             let inventory = call(&mut phone, "inventory", json!([])).await;
             assert_eq!(inventory["result"]["sessions"][0]["canAttach"], false);
             gateway.abort();

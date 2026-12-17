@@ -18,7 +18,7 @@ enum Transport {
     TailnetHttp,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Device {
     pub id: String,
@@ -40,6 +40,7 @@ struct Saved {
     _requests: Vec<IgnoredAny>,
 }
 
+#[derive(Clone)]
 pub struct AccessState {
     origin: Option<(Url, String)>,
     port: u16,

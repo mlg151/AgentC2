@@ -100,7 +100,7 @@ impl AccessState {
 
 const FILE: &str = "companion-invitation.json";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Invitation {
     origin: String,

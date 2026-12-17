@@ -123,7 +123,9 @@ impl RequestLedger {
         rows
     }
 
-    /// The deployed `once`: record, deduplicate, and at most run once.
+    /// The deployed `once`: record, deduplicate, and at most run once. The
+    /// closure's `Ok` value is the reply recorded for replay; `Err` is the
+    /// error message recorded the same way.
     pub async fn once<F, Fut>(
         &self,
         device_id: &str,
@@ -132,7 +134,7 @@ impl RequestLedger {
     ) -> Result<Option<Value>, String>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<(), String>>,
+        Fut: std::future::Future<Output = Result<Option<Value>, String>>,
     {
         let now = now_ms();
         let key = format!("{device_id}/{}", request.id);
@@ -192,11 +194,11 @@ impl RequestLedger {
         }
         let outcome = run().await;
         let recorded = match &outcome {
-            Ok(()) => Entry {
+            Ok(result) => Entry {
                 signature: signature.clone(),
                 at: now,
                 done: true,
-                result: None,
+                result: result.clone(),
                 error: None,
             },
             Err(error) => Entry {
@@ -215,7 +217,7 @@ impl RequestLedger {
         if let Some(persist) = &self.persist {
             persist(self.snapshot().await);
         }
-        outcome.map(|()| None)
+        outcome
     }
 
     /// The deployed reuse checks, in order: signature collision, then the
@@ -279,14 +281,14 @@ mod tests {
         let first = ledger
             .once("device", &request, || {
                 runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                async { Ok(()) }
+                async { Ok(None) }
             })
             .await;
         assert_eq!(first, Ok(None));
         let second = ledger
             .once("device", &request, || async {
                 runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(())
+                Ok(None)
             })
             .await;
         assert_eq!(second, Ok(None));
@@ -323,7 +325,7 @@ mod tests {
         let first = request("req-3", "stop", json!(["unit-a"]));
         let second = request("req-3", "stop", json!(["unit-b"]));
         assert_eq!(
-            ledger.once("device", &first, || async { Ok(()) }).await,
+            ledger.once("device", &first, || async { Ok(None) }).await,
             Ok(None)
         );
         assert_eq!(
@@ -339,12 +341,16 @@ mod tests {
         let ledger = RequestLedger::new();
         let request = request("req-4", "stop", json!([]));
         assert_eq!(
-            ledger.once("device-a", &request, || async { Ok(()) }).await,
+            ledger
+                .once("device-a", &request, || async { Ok(None) })
+                .await,
             Ok(None)
         );
         // Another device reuses the id freely; the keys never collide.
         assert_eq!(
-            ledger.once("device-b", &request, || async { Ok(()) }).await,
+            ledger
+                .once("device-b", &request, || async { Ok(None) })
+                .await,
             Ok(None)
         );
     }
@@ -389,7 +395,7 @@ mod tests {
         ledger.restore(vec![stale]).await;
         for index in 0..MAX_ENTRIES {
             let request = request(&format!("req-{index}"), "stop", json!([]));
-            let outcome = ledger.once("device", &request, || async { Ok(()) }).await;
+            let outcome = ledger.once("device", &request, || async { Ok(None) }).await;
             assert_eq!(outcome, Ok(None), "entry {index}");
         }
         // The pruned stale row freed nothing: 1,000 live entries refuse #1001.
@@ -416,7 +422,7 @@ mod tests {
                     .once("device", &request, || async {
                         signal.notify_one();
                         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                        Ok(())
+                        Ok(None)
                     })
                     .await
             })

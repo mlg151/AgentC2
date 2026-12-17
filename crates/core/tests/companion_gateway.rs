@@ -1,14 +1,19 @@
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 
 use agentc2_core::{
     companion_access::AccessState,
-    companion_gateway::{Bootstrap, CompanionAssets, RevocationLog, serve},
+    companion_gateway::{
+        Bootstrap, CompanionAssets, RemoteControl, RevocationLog, RevocationRegistry, serve,
+    },
+    remote_access::RemoteAccessStore,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, from_slice, json, to_vec};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::mpsc,
     task::JoinHandle,
 };
 use tokio_tungstenite::{
@@ -48,6 +53,7 @@ fn bootstrap() -> Bootstrap {
         settings: json!({"hosts": []}),
         metadata: json!({}),
         attention: json!([]),
+        capabilities: vec![],
     }
 }
 
@@ -67,6 +73,7 @@ impl Fixture {
             None,
             None,
             assets,
+            None,
             None,
             None,
         ));
@@ -420,6 +427,7 @@ async fn claims_one_invitation_and_pairs_only_one_temporary_device() {
         CompanionAssets::default(),
         None,
         Some(invitation),
+        None,
     ));
     let server = Fixture { addr, cookie, task };
     let path = "/api/v1/pair";
@@ -543,6 +551,7 @@ async fn refuses_a_twenty_first_paired_device_like_the_deployed_gateway() {
             CompanionAssets::default(),
             None,
             Some(invite),
+            None,
         )),
     };
     let response = pair(&fixture, ORIGIN, "/api/v1/pair", &token).await;
@@ -578,6 +587,7 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             CompanionAssets::default(),
             Some(log),
             invite,
+            None,
         ));
         Fixture { addr, cookie, task }
     };
@@ -667,6 +677,7 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             None,
             CompanionAssets::default(),
             Some(RevocationLog::open(directory.path()).unwrap()),
+            None,
             None
         )
         .await
@@ -687,6 +698,7 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
             None,
             CompanionAssets::default(),
             Some(RevocationLog::open(directory.path()).unwrap()),
+            None,
             None
         )
         .await
@@ -750,6 +762,7 @@ async fn persisted_logout_survives_restart_with_the_original_pairing_snapshot() 
             CompanionAssets::default(),
             Some(log),
             None,
+            None,
         ));
         Fixture { addr, cookie, task }
     };
@@ -799,7 +812,7 @@ async fn authenticates_real_http_and_websocket_requests_and_preserves_v1_message
     let state: Value = serde_json::from_str(body).unwrap();
     assert_eq!(
         state,
-        json!({"settings":{"hosts":[]},"metadata":{},"attention":[]})
+        json!({"settings":{"hosts":[]},"metadata":{},"attention":[],"capabilities":[]})
     );
     assert!(
         server
@@ -916,6 +929,7 @@ async fn bounds_the_authenticated_connection_count_and_disallows_wildcard_bind()
             CompanionAssets::default(),
             None,
             None,
+            None
         )
         .await
         .unwrap_err()
@@ -991,10 +1005,12 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
             settings: json!({"hosts": []}),
             metadata: json!({}),
             attention: json!([]),
+            capabilities: vec![],
         },
         Some(std::sync::Arc::clone(&store)),
         None,
         CompanionAssets::default(),
+        None,
         None,
         None,
     ));
@@ -1134,4 +1150,169 @@ async fn lifecycle_mutations_are_deduplicated_per_device_and_request_id() {
         );
     }
     socket.close(None).await.unwrap();
+}
+
+/// Send a request and wait for the reply carrying the same id, skipping the
+/// events a production gateway broadcasts alongside mutations.
+async fn rpc(socket: &mut Socket, request: Value) -> Value {
+    let id = request["id"].clone();
+    socket
+        .send(Message::Text(request.to_string().into()))
+        .await
+        .unwrap();
+    loop {
+        let response = message(socket).await;
+        if response["id"] == id {
+            return response;
+        }
+    }
+}
+
+#[tokio::test]
+async fn production_remote_methods_configure_pair_and_revoke() {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store_path = dir.path().join("remote-access.json");
+    let fixture: Value = from_slice(include_bytes!(
+        "../../../tests/fixtures/companion-access-v1.json"
+    ))
+    .unwrap();
+    // Seed the deployed store with the fixture device plus a second device to
+    // revoke over the gateway. The fixture cookie authorizes the first device.
+    let mut saved = fixture["saved"].clone();
+    saved["devices"].as_array_mut().unwrap().push(json!({
+        "id": "6e5a64bc-2222-4333-9444-555555555555",
+        "name": "Tablet",
+        "secretHash": "b".repeat(64),
+        "createdAt": "2026-01-01T00:00:00.000Z",
+        "expiresAt": 1901145600000i64,
+    }));
+    std::fs::write(&store_path, to_vec(&saved).unwrap()).unwrap();
+    let store = Arc::new(RemoteAccessStore::open(&store_path).unwrap());
+    let access = store.access();
+    let cookie = fixture["cookie"].as_str().unwrap().into();
+    let (rebind_tx, _rebind_rx) = mpsc::unbounded_channel();
+    let control = Arc::new(RemoteControl::new(
+        store.clone(),
+        dir.path().to_path_buf(),
+        Arc::new(RevocationRegistry::default()),
+        rebind_tx,
+    ));
+    // The desktop supervisor marks the listener running before it serves; the
+    // test plays that role so `remote:pair` has a live gateway to issue from.
+    control.set_running(true);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut production_bootstrap = bootstrap();
+    production_bootstrap.capabilities = vec![
+        "remote:status".to_owned(),
+        "remote:save".to_owned(),
+        "remote:pair".to_owned(),
+        "remote:revoke".to_owned(),
+        "remote:tailscale".to_owned(),
+    ];
+    let task = tokio::spawn(serve(
+        listener,
+        access,
+        production_bootstrap,
+        None,
+        None,
+        CompanionAssets::default(),
+        None,
+        None,
+        Some(control),
+    ));
+    let server = Fixture { addr, cookie, task };
+    let mut socket = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
+    let connected = message(&mut socket).await;
+    assert_eq!(connected["event"], "connected");
+    // The production bootstrap advertises the remote methods to the phone.
+    assert_eq!(
+        connected["value"]["capabilities"],
+        json!([
+            "remote:status",
+            "remote:save",
+            "remote:pair",
+            "remote:revoke",
+            "remote:tailscale"
+        ])
+    );
+
+    // remote:status reflects the saved configuration.
+    let status = rpc(
+        &mut socket,
+        json!({"id": "status-1", "method": "remote:status", "args": []}),
+    )
+    .await;
+    assert_eq!(status["result"]["enabled"], json!(true));
+    assert_eq!(
+        status["result"]["url"],
+        json!("https://fixture.qa.ts.net:8443")
+    );
+    assert_eq!(status["result"]["devices"].as_array().unwrap().len(), 2);
+
+    // remote:tailscale returns the deployed projection shape, never an error.
+    let tailscale = rpc(
+        &mut socket,
+        json!({"id": "ts-1", "method": "remote:tailscale", "args": []}),
+    )
+    .await;
+    assert!(tailscale["result"]["installed"].is_boolean());
+
+    // remote:pair issues a one-use invitation link and writes the file.
+    let paired = rpc(
+        &mut socket,
+        json!({"id": "pair-1", "method": "remote:pair", "args": []}),
+    )
+    .await;
+    let url = paired["result"]["url"].as_str().unwrap().to_owned();
+    assert!(url.starts_with("https://fixture.qa.ts.net:8443/companion.html#pair="));
+    assert!(dir.path().join("companion-invitation.json").exists());
+
+    // remote:revoke drops the second device from the stored file and reports
+    // the refreshed status.
+    let revoked = rpc(
+        &mut socket,
+        json!({"id": "revoke-1", "method": "remote:revoke", "args": ["6e5a64bc-2222-4333-9444-555555555555"]}),
+    )
+    .await;
+    assert_eq!(revoked["result"]["devices"].as_array().unwrap().len(), 1);
+    let reloaded = RemoteAccessStore::open(&store_path).unwrap();
+    assert_eq!(
+        reloaded.status(false)["devices"].as_array().unwrap().len(),
+        1
+    );
+
+    // The mutation is deduplicated: a retry with the same id replays the
+    // recorded status instead of running the revocation again.
+    let replay = rpc(
+        &mut socket,
+        json!({"id": "revoke-1", "method": "remote:revoke", "args": ["6e5a64bc-2222-4333-9444-555555555555"]}),
+    )
+    .await;
+    assert_eq!(replay["result"]["devices"].as_array().unwrap().len(), 1);
+
+    // remote:save applies the new configuration, persists it, and stops the
+    // listener so the supervisor restarts it with the saved settings.
+    let saved = rpc(
+        &mut socket,
+        json!({
+            "id": "save-1",
+            "method": "remote:save",
+            "args": [{"enabled": true, "port": 43127, "url": "https://other.qa.ts.net", "transport": "https"}],
+        }),
+    )
+    .await;
+    assert_eq!(saved["result"]["url"], json!("https://other.qa.ts.net"));
+    let reloaded = RemoteAccessStore::open(&store_path).unwrap();
+    assert_eq!(
+        reloaded.status(false)["url"],
+        json!("https://other.qa.ts.net")
+    );
+    // The applied settings invalidated the pending invitation.
+    assert!(!dir.path().join("companion-invitation.json").exists());
 }

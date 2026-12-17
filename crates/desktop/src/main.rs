@@ -598,6 +598,9 @@ fn start_companion(
         }),
         metadata: json!(metadata),
         attention: json!([]),
+        // The preview companion exposes no production remote-access
+        // configuration methods; the phone gates them on this list.
+        capabilities: vec![],
     };
     let invitation = invitation_dir
         .map(|dir| access.claim_invitation(dir))
@@ -622,6 +625,9 @@ fn start_companion(
         assets,
         revocations,
         invitation,
+        // The preview is the opt-in companion: no production remote-access
+        // control surface, so settings writes and device persistence refuse.
+        None,
     )))
 }
 
