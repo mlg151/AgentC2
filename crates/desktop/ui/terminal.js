@@ -88,7 +88,14 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   let acceptingInput = false;
   let inputFailed = false;
   let pendingInput = 0;
+  let inputEpoch = 0;
   let inputQueue = Promise.resolve();
+  function stopInput() {
+    acceptingInput = false;
+    term.options.disableStdin = true;
+    inputEpoch++;
+    pendingInput = 0;
+  }
   let resizing;
   let requestedSize;
 
@@ -101,15 +108,18 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
       return;
     }
     pendingInput += bytes.length;
+    const epoch = inputEpoch;
+    const { attachment } = frame;
     inputQueue = inputQueue.then(async () => {
-      for (let offset = 0; offset < bytes.length && acceptingInput && !inputFailed && !signal.aborted; offset += INPUT_CHUNK) {
-        await invoke('terminal_input', { bytes: Array.from(bytes.subarray(offset, offset + INPUT_CHUNK)) });
+      for (let offset = 0; offset < bytes.length && epoch === inputEpoch && acceptingInput && !inputFailed && !signal.aborted; offset += INPUT_CHUNK) {
+        await invoke('terminal_input', { attachment, bytes: Array.from(bytes.subarray(offset, offset + INPUT_CHUNK)) });
       }
     }).catch(error => {
+      if (epoch !== inputEpoch || signal.aborted) return;
       inputFailed = true;
       term.options.disableStdin = true;
       setStatus(`Input stopped: ${error}`);
-    }).finally(() => { pendingInput -= bytes.length; });
+    }).finally(() => { if (epoch === inputEpoch) pendingInput -= bytes.length; });
   }
 
   function resize() {
@@ -198,11 +208,12 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
           }
         }
         if (signal.aborted || gap) break;
+        if (batch.resnapshot) break; // Lost the display subscription, not the PTY.
         if (batch.disconnected) {
-          // The deployed client reconnects on its own: drop anything still
-          // in flight (never replayed) and re-attach once per outage.
-          pendingInput = 0;
-          inputQueue = Promise.resolve();
+          // Invalidate queued chunks before opening a replacement PTY. The
+          // native attachment check also fences any outstanding IPC write.
+          stopInput();
+          inputFailed = false;
           setStatus('Connection lost. Reconnecting terminal…');
           try {
             await invoke('terminal_reconnect');
@@ -223,8 +234,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
         if (!acceptingInput && performance.now() >= deadline) throw new Error('Timed out waiting for tmux');
         if (!batch.events.length) await delay(20);
       }
-      acceptingInput = false;
-      term.options.disableStdin = true;
+      stopInput();
       await inputQueue;
       if (signal.aborted) break;
       requestedSize = undefined;

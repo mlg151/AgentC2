@@ -1318,6 +1318,8 @@ pub(super) struct Batch {
     events: Vec<TerminalEvent>,
     ready: bool,
     disconnected: bool,
+    /// The receiver was dropped, but the PTY is still running.
+    resnapshot: bool,
     /// Output activity for the session sparkline: bytes per ten seconds,
     /// oldest first. A quiet session still reports five zero samples.
     activity: [usize; 5],
@@ -1368,6 +1370,7 @@ pub(super) async fn terminal_poll(preview: State<'_, Preview>) -> Result<Batch, 
         events: Vec::new(),
         ready: false,
         disconnected: false,
+        resnapshot: false,
         activity: terminal
             .shared
             .as_ref()
@@ -1377,7 +1380,8 @@ pub(super) async fn terminal_poll(preview: State<'_, Preview>) -> Result<Batch, 
     // so readiness comes from the observer both sides already hold.
     let ready = terminal.stream.as_ref().is_some_and(TerminalStream::ready);
     for _ in 0..16 {
-        match view.events().try_recv() {
+        let event = view.events().try_recv();
+        match event {
             Ok(Event::Output { sequence, bytes }) => batch.events.push(TerminalEvent::Output {
                 sequence,
                 bytes: bytes.to_vec(),
@@ -1390,7 +1394,12 @@ pub(super) async fn terminal_poll(preview: State<'_, Preview>) -> Result<Batch, 
                 break;
             }
             Ok(Event::Closed { .. }) | Err(TryRecvError::Disconnected) => {
-                batch.disconnected = true;
+                batch.disconnected = true; // Retain the legacy diagnostic flag.
+                batch.resnapshot = matches!(event, Err(TryRecvError::Disconnected))
+                    && terminal
+                        .stream
+                        .as_ref()
+                        .is_some_and(|stream| stream.observer().status().3.is_none());
                 terminal.view = None;
                 break;
             }
@@ -1403,12 +1412,26 @@ pub(super) async fn terminal_poll(preview: State<'_, Preview>) -> Result<Batch, 
 pub(super) async fn terminal_input(
     preview: State<'_, Preview>,
     bytes: Vec<u8>,
+    attachment: String,
 ) -> Result<(), String> {
     if bytes.len() > 16 * 1024 {
         return Err("Terminal input exceeds 16 KiB".into());
     }
-    let mut state = preview.lock()?;
-    send_input(&mut state, Input::Write(bytes)).map_err(|error| error.to_string())
+    send_attached_input(&mut *preview.lock()?, &attachment, bytes)
+}
+
+fn send_attached_input(
+    state: &mut Option<Terminal>,
+    attachment: &str,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
+    if state
+        .as_ref()
+        .is_none_or(|terminal| terminal.attachment.as_str() != attachment)
+    {
+        return Err("Terminal attachment changed; input was not sent".into());
+    }
+    send_input(state, Input::Write(bytes))
 }
 
 #[tauri::command]
@@ -1506,6 +1529,11 @@ mod tests {
         let replacement = state.as_ref().unwrap();
         assert_eq!(replacement.name, "same-name");
         assert_ne!(replacement.attachment, origin);
+        let mut state = state;
+        assert_eq!(
+            send_attached_input(&mut state, &origin, vec![b'x']).unwrap_err(),
+            "Terminal attachment changed; input was not sent"
+        );
         drop(state);
         assert!(preview.tool_attachment_for_upload(&origin).is_err());
         assert!(
