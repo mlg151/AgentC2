@@ -797,11 +797,7 @@ async fn connection_session(
                                 workspace,
                                 production.is_some(),
                             );
-                            json!({
-                                "settings": state.settings,
-                                "metadata": state.metadata,
-                                "attention": state.attention,
-                            })
+                            serde_json::to_value(state).expect("bootstrap JSON serializes")
                         } else {
                             value
                         };

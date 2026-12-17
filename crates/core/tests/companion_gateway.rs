@@ -1224,6 +1224,12 @@ async fn a_phone_pin_and_a_desktop_edit_share_one_store_and_survive_a_restart() 
     );
     let event = message(&mut socket).await;
     assert_eq!(event["event"], "state:updated");
+    assert_eq!(
+        event["value"]["capabilities"],
+        connected["value"]["capabilities"]
+    );
+    let peer_event = message(&mut listener_socket).await;
+    assert_eq!(peer_event, event);
     assert!(event["value"]["metadata"][key].get("notes").is_none());
     let read = json!({"id":"read-notes","method":"metadata:read","args":[key]});
     assert_eq!(

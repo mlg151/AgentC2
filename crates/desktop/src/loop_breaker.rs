@@ -78,6 +78,7 @@ pub(super) fn install_hook(home: &std::path::Path, name: &str) -> std::io::Resul
 
 fn clear_streak(state: &mut Value) {
     state["signature"] = json!("");
+    state["failurePane"] = Value::Null;
     state["count"] = json!(0);
     state["firstAt"] = json!(0);
 }
@@ -155,6 +156,7 @@ fn observe(state: &mut Value, events: &[HookEvent], head: Option<&str>, policy: 
             ("tool_failed" | "failed", Some(signature)) if at >= now - window => {
                 let first = state["firstAt"].as_i64().unwrap_or_default();
                 let same = state["signature"].as_str() == Some(signature)
+                    && state["failurePane"].as_str() == event.pane.as_deref()
                     && at >= first
                     && at - first <= window;
                 let count = if same {
@@ -164,6 +166,7 @@ fn observe(state: &mut Value, events: &[HookEvent], head: Option<&str>, policy: 
                 };
                 state["count"] = json!(count);
                 state["signature"] = json!(signature);
+                state["failurePane"] = json!(event.pane);
                 state["firstAt"] = json!(if same { first } else { at });
                 if state["fault"].is_null()
                     && count >= threshold
@@ -195,7 +198,16 @@ fn observe(state: &mut Value, events: &[HookEvent], head: Option<&str>, policy: 
 struct InterruptTarget {
     generation: String,
     pane: String,
+    pane_pid: String,
     started: i64,
+}
+
+impl InterruptTarget {
+    fn matches_fault(&self, fault: &Value) -> bool {
+        fault["generation"] == self.generation
+            && fault["pane"] == self.pane
+            && fault["panePid"] == self.pane_pid
+    }
 }
 
 async fn interrupt_target(
@@ -211,17 +223,18 @@ async fn interrupt_target(
             "-p",
             "-t",
             session_id,
-            "#{session_name} #{session_created} #{pid} #{pane_id} #{pane_dead} #{q:@hq_provider}",
+            "#{session_name} #{session_created} #{pid} #{pane_id} #{pane_pid} #{pane_dead} #{q:@hq_provider}",
         ],
     )
     .await
     .map_err(|error| error.to_string())?;
     let output = std::str::from_utf8(&output).map_err(|error| error.to_string())?;
     let parts: Vec<_> = output.split_ascii_whitespace().collect();
-    let [current, created, server, pane, "0", "claude"] = parts.as_slice() else {
+    let [current, created, server, pane, pane_pid, "0", "claude"] = parts.as_slice() else {
         return Err("No verified live Claude pane".into());
     };
     if *current != name
+        || !pane_pid.bytes().all(|byte| byte.is_ascii_digit())
         || !pane
             .strip_prefix('%')
             .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
@@ -236,6 +249,7 @@ async fn interrupt_target(
     Ok(InterruptTarget {
         generation: format!("{server}/{session_id}/{created}"),
         pane: (*pane).to_owned(),
+        pane_pid: (*pane_pid).to_owned(),
         started,
     })
 }
@@ -339,8 +353,9 @@ pub async fn loop_tool(
         "review" | "poll" => {
             recover_attempt(&mut state);
             if !state["fault"].is_null()
-                && state["fault"]["generation"] != target.generation
                 && state["fault"]["status"] == "review"
+                && (state["fault"]["generation"] != target.generation
+                    || !state["fault"]["pane"].is_string())
             {
                 state["fault"]["status"] = json!("unknown");
                 state["fault"]["result"] = json!(
@@ -371,7 +386,16 @@ pub async fn loop_tool(
                 observe(&mut state, &events, head.as_deref(), policy, now);
                 if new_fault && !state["fault"].is_null() {
                     state["fault"]["generation"] = json!(target.generation);
-                    interrupt = action == "poll" && policy["autoInterrupt"] == true;
+                    if state["failurePane"] == target.pane {
+                        state["fault"]["pane"] = json!(target.pane);
+                        state["fault"]["panePid"] = json!(target.pane_pid);
+                        interrupt = action == "poll" && policy["autoInterrupt"] == true;
+                    } else {
+                        state["fault"]["status"] = json!("unknown");
+                        state["fault"]["result"] = json!(
+                            "Hook evidence did not identify the active Claude pane. No interrupt was sent."
+                        );
+                    }
                 }
             }
         }
@@ -389,9 +413,7 @@ pub async fn loop_tool(
                 state["fault"] = Value::Null;
                 clear_streak(&mut state);
             } else {
-                if state["fault"]["status"] != "review"
-                    || state["fault"]["generation"] != target.generation
-                {
+                if state["fault"]["status"] != "review" || !target.matches_fault(&state["fault"]) {
                     return Err(
                         "Fault already acted on or its Claude target changed; review the outcome"
                             .into(),
@@ -416,9 +438,27 @@ pub async fn loop_tool(
         state["fault"]["status"] = json!("attempted");
         save(previous, &state, true)?;
         let attempted = state.clone();
-        let sent = terminal::run_tmux(route, home, &["send-keys", "-t", &target.pane, "C-c"])
-            .await
-            .is_ok();
+        // Evaluate process and pane identity again within tmux's own command queue.
+        let check = format!(
+            "#{{&&:#{{==:#{{pane_pid}},{}}},#{{==:#{{pane_dead}},0}}}}",
+            target.pane_pid
+        );
+        let dispatch = format!("send-keys -t {} C-c", target.pane);
+        let receipt = terminal::run_tmux_output(
+            route,
+            home,
+            &[
+                "if-shell",
+                "-F",
+                "-t",
+                &target.pane,
+                &check,
+                &format!("{dispatch} ; display-message -p agentc2-interrupted"),
+                "display-message -p agentc2-pane-changed",
+            ],
+        )
+        .await;
+        let sent = receipt.is_ok_and(|output| output.starts_with(b"agentc2-interrupted"));
         state["fault"]["status"] = json!(if sent { "interrupted" } else { "unknown" });
         state["fault"]["result"] = json!(if sent {
             "tmux accepted one scoped Ctrl+C"
@@ -452,6 +492,7 @@ mod tests {
                 .arg(hook_path(home.path(), name))
                 .args(["claude", "hook"])
                 .env("HOME", home.path())
+                .env("TMUX_PANE", "%17")
                 .stdin(Stdio::piped())
                 .spawn()
                 .unwrap();
@@ -460,6 +501,11 @@ mod tests {
         }
         let mut state = json!({"fault":null});
         let events = read_events(home.path(), name);
+        assert!(
+            events
+                .iter()
+                .all(|event| event.pane.as_deref() == Some("%17"))
+        );
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -470,6 +516,26 @@ mod tests {
             std::fs::read_to_string(hook_path(home.path(), name).with_file_name("events.jsonl"))
                 .unwrap();
         assert!(!log.contains("private-input") && !log.contains("private-output"));
+    }
+
+    #[test]
+    fn split_pane_and_respawn_cannot_inherit_claude_approval() {
+        let fault = json!({"generation":"100/$0/123", "pane":"%0", "panePid":"1000"});
+        let mut target = InterruptTarget {
+            generation: "100/$0/123".into(),
+            pane: "%0".into(),
+            pane_pid: "1000".into(),
+            started: 123,
+        };
+        assert!(target.matches_fault(&fault));
+        target.pane = "%1".into();
+        assert!(
+            !target.matches_fault(&fault),
+            "same session, shell in another pane"
+        );
+        target.pane = "%0".into();
+        target.pane_pid = "1001".into();
+        assert!(!target.matches_fault(&fault), "same pane, new process");
     }
 
     #[test]

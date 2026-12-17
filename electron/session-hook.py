@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -126,6 +127,9 @@ def main():
                  "kind": kind, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "source": provider,
                  "session": session_id if isinstance(session_id, str) and len(session_id) <= 100 else None,
                  "turn": turn_id if isinstance(turn_id, str) and len(turn_id) <= 100 else None}
+        pane = os.environ.get("TMUX_PANE", "")
+        if provider == "claude" and re.fullmatch(r"%[0-9]{1,12}", pane):
+            event["pane"] = pane
         if request_id:
             event["requestId"] = request_id
             event["tool"] = payload.get("tool_name")
