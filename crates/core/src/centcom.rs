@@ -1121,7 +1121,7 @@ pub struct CentcomEngine {
     operations: Vec<OperationSpec>,
     executor: Option<Arc<dyn DirectiveExecutor>>,
     automations: Option<Arc<dyn AutomationAdapter>>,
-    now: Box<dyn Fn() -> i64>,
+    now: Box<dyn Fn() -> i64 + Send + Sync>,
     disposed: bool,
 }
 
@@ -1237,7 +1237,7 @@ impl CentcomEngine {
         Ok(engine)
     }
 
-    pub fn with_clock(mut self, clock: impl Fn() -> i64 + 'static) -> Self {
+    pub fn with_clock(mut self, clock: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
         self.now = Box::new(clock);
         self
     }
