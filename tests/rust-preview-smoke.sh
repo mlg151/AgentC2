@@ -312,10 +312,15 @@ wait_rendered() {
       tesseract "$image" stdout --psm 6 >"$evidence/rendered.txt" 2>/dev/null
     fi
     if grep -Fq -- "$text" "$evidence/rendered.txt"; then return 0; fi
-    if [[ $text == 'FIXTURE READY' || $text == 'RECEIVED AGENTC2' ]]; then
-      # The native capture in CI showed the token but page OCR dropped it.
-      # Isolate the xterm area from toolbar/sidebar and magnify its small text.
-      convert "$image" -crop '520x130+296+128' +repage -colorspace Gray -negate -resize 200% png:- |
+    local region=''
+    case $text in
+      'FIXTURE READY'|'RECEIVED AGENTC2') region='520x130+296+128' ;;
+      'Connected to tmux') region='700x33+8+37' ;;
+    esac
+    if [[ -n $region ]]; then
+      # The native CI captures show these lines, but page OCR mixed them up
+      # with nearby controls. Magnify just the rendered terminal or status.
+      convert "$image" -crop "$region" +repage -colorspace Gray -negate -resize 200% png:- |
         tesseract stdin stdout --psm 6 >"$evidence/rendered.txt" 2>/dev/null
       if grep -Fq -- "$text" "$evidence/rendered.txt"; then return 0; fi
     fi

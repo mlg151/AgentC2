@@ -114,6 +114,10 @@ default:
 }
 SWIFT
 "$fixture/window-probe" preflight
+{
+  if [[ $(tput -T xterm-256color smcup 2>/dev/null) == *$'\033[?1049h'* ]]; then echo 'smcup marker=yes'; else echo 'smcup marker=no'; fi
+  if [[ $(tput -T xterm-256color smkx 2>/dev/null) == *$'\033[?1h\033='* ]]; then echo 'smkx marker=yes'; else echo 'smkx marker=no'; fi
+} >"$evidence/terminfo-markers.txt"
 
 for format in dmg zip; do
   app="$fixture/from-$format/$product.app"
@@ -138,7 +142,7 @@ for format in dmg zip; do
   if ! grep -Fxq 'FIXTURE READY' "$evidence/$format-before-input.txt"; then
     echo "$format tmux fixture did not start in $pane" >&2; exit 1
   fi
-  "$executable" --local-session "$session" >"$evidence/$format-native.log" 2>&1 &
+  AGENTC2_PREVIEW_PTY_DIAGNOSTICS=1 "$executable" --local-session "$session" >"$evidence/$format-native.log" 2>&1 &
   pid=$!
   mapped=0
   for _ in {1..60}; do
@@ -170,10 +174,11 @@ for format in dmg zip; do
     sleep 0.25
   done
   printf 'tmux client pid/width/height: %s -> %s\n' "$before" "$after" | tee "$evidence/$format-resize.txt"
+  "$fixture/window-probe" mapped "$pid" >"$evidence/$format-window-after-resize.txt"
+  "${server[@]}" list-clients -t "=$session" -F '#{client_written} #{client_discarded} #{client_flags}' >"$evidence/$format-client-output.txt"
   if [[ ! $after =~ $dimensions ]] || (( BASH_REMATCH[1] != client_pid || BASH_REMATCH[2] >= cols || BASH_REMATCH[3] >= rows )); then
     echo "$format native window resize did not shrink the same macOS tmux client" >&2; exit 1
   fi
-  "$fixture/window-probe" mapped "$pid" >"$evidence/$format-window-after-resize.txt"
   "$fixture/window-probe" input "$pid"
   for _ in {1..60}; do
     "${server[@]}" capture-pane -p -t "$pane" >"$evidence/$format-pane.txt"

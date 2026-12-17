@@ -20,6 +20,19 @@ public static class PreviewWindow {
     [StructLayout(LayoutKind.Sequential)] public struct Point { public int x, y; }
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr window, ref Point point);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, UIntPtr extra);
+    [StructLayout(LayoutKind.Sequential)] struct GUIThreadInfo {
+        public int size, flags;
+        public IntPtr active, focus, capture, menuOwner, moveSize, caret;
+        public int left, top, right, bottom;
+    }
+    [DllImport("user32.dll", SetLastError=true)] static extern bool GetGUIThreadInfo(uint thread, ref GUIThreadInfo info);
+    [DllImport("user32.dll")] static extern bool IsChild(IntPtr parent, IntPtr window);
+    public static string Focus(IntPtr window) {
+        var info = new GUIThreadInfo { size = Marshal.SizeOf(typeof(GUIThreadInfo)) };
+        if (!GetGUIThreadInfo(0, ref info)) return "focus lookup failed: " + Marshal.GetLastWin32Error();
+        return "foreground=" + (info.active == window) + " focused=" + (info.focus != IntPtr.Zero)
+            + " childFocused=" + IsChild(window, info.focus);
+    }
 }
 '@
 
@@ -74,7 +87,11 @@ time.sleep(120)
   } while ([DateTime]::UtcNow -lt $deadline)
   $pane | Out-File (Join-Path $evidence 'tmux-before-input.txt')
   if ($pane -cnotcontains 'FIXTURE READY') { throw "WSL fixture did not start in $paneId; see $evidence" }
-  $app = Start-Process -FilePath $executable -ArgumentList '--local-session', $session -PassThru -RedirectStandardOutput (Join-Path $evidence 'native.log') -RedirectStandardError (Join-Path $evidence 'native-stderr.log')
+  $savedDiagnostics = $env:AGENTC2_PREVIEW_PTY_DIAGNOSTICS
+  try {
+    $env:AGENTC2_PREVIEW_PTY_DIAGNOSTICS = '1'
+    $app = Start-Process -FilePath $executable -ArgumentList '--local-session', $session -PassThru -RedirectStandardOutput (Join-Path $evidence 'native.log') -RedirectStandardError (Join-Path $evidence 'native-stderr.log')
+  } finally { $env:AGENTC2_PREVIEW_PTY_DIAGNOSTICS = $savedDiagnostics }
 
   $deadline = [DateTime]::UtcNow.AddSeconds(40)
   do {
@@ -97,6 +114,7 @@ time.sleep(120)
   if ($before -eq '100 30' -or $before -notmatch '^([0-9]+) ([0-9]+)$') { throw "Installed preview did not attach and fit the WSL tmux client (dimensions: '$before')" }
   $columns = [int]$Matches[1]
   $rows = [int]$Matches[2]
+  "WSL tmux client before input: $before" | Tee-Object -FilePath (Join-Path $evidence 'input-focus.txt')
 
   $null = (New-Object -ComObject WScript.Shell).AppActivate($app.Id)
   if ([PreviewWindow]::GetForegroundWindow() -ne $window) { throw 'Installed preview does not have keyboard focus; runner needs an interactive Windows desktop' }
@@ -111,7 +129,9 @@ time.sleep(120)
     [System.Windows.Forms.Cursor]::Position = [System.Drawing.Point]::new($point.x, $point.y)
     [PreviewWindow]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
     [PreviewWindow]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    [PreviewWindow]::Focus($window) | Tee-Object -Append -FilePath (Join-Path $evidence 'input-focus.txt')
     [System.Windows.Forms.SendKeys]::SendWait('AGENTC2{ENTER}')
+    [PreviewWindow]::Focus($window) | Tee-Object -Append -FilePath (Join-Path $evidence 'input-focus.txt')
   } finally { [System.Windows.Forms.Cursor]::Position = $originalCursor }
   $deadline = [DateTime]::UtcNow.AddSeconds(15)
   do {

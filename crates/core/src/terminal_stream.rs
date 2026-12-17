@@ -302,16 +302,51 @@ impl TerminalStream {
         let size = dimensions(cols, rows);
         let output = Arc::new(Mutex::new(Output::new(size.cols, size.rows)));
         let stream = Arc::clone(&output);
+        let trace = std::env::var_os("AGENTC2_PREVIEW_PTY_DIAGNOSTICS").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
         thread::Builder::new()
             .name("agentc2-pty".into())
             .spawn(move || {
+                use std::io::Write as _;
                 let mut buffer = [0; CHUNK_BYTES];
+                let mut samples = 0;
+                let mut was_ready = false;
                 loop {
                     match reader.read(&mut buffer) {
-                        Ok(0) => break,
-                        Ok(count) => stream.lock().unwrap().feed(&buffer[..count]),
+                        Ok(0) => {
+                            if trace {
+                                let _ = writeln!(io::stderr().lock(), "preview PTY read: EOF");
+                            }
+                            break;
+                        }
+                        Ok(count) => {
+                            let mut output = stream.lock().unwrap();
+                            output.feed(&buffer[..count]);
+                            if trace {
+                                let ready = output.startup_tail.is_none();
+                                drop(output);
+                                if samples < 3 || ready != was_ready {
+                                    let _ = writeln!(
+                                        io::stderr().lock(),
+                                        "preview PTY read: count={count} ready={ready}"
+                                    );
+                                    samples += 1;
+                                    was_ready = ready;
+                                }
+                            }
+                        }
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
+                        Err(error) => {
+                            if trace {
+                                let _ = writeln!(
+                                    io::stderr().lock(),
+                                    "preview PTY read: kind={:?} os_code={:?}",
+                                    error.kind(),
+                                    error.raw_os_error()
+                                );
+                            }
+                            break;
+                        }
                     }
                 }
                 // PTY EOF can precede the child's wait status. Give it a short

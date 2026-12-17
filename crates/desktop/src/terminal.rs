@@ -1240,7 +1240,22 @@ pub(super) async fn terminal_input(
         return Err("Terminal input exceeds 16 KiB".into());
     }
     let mut state = preview.lock()?;
-    send_input(&mut state, Input::Write(bytes)).map_err(|error| error.to_string())
+    let count = bytes.len();
+    let result = send_input(&mut state, Input::Write(bytes));
+    drop(state);
+    static TRACE_INPUT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *TRACE_INPUT.get_or_init(|| {
+        std::env::var_os("AGENTC2_PREVIEW_PTY_DIAGNOSTICS").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    }) {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "preview PTY input: count={count} accepted={}",
+            result.is_ok()
+        );
+    }
+    result
 }
 
 #[tauri::command]
