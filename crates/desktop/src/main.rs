@@ -1676,6 +1676,23 @@ mod tests {
             test::get_ipc_response(window, request(cmd, local, body))
                 .map(|reply| reply.deserialize::<serde_json::Value>().unwrap())
         };
+        // A refusal must name its own reason: "is_err()" alone cannot tell a
+        // service refusal from an ACL denial.
+        let refused = |window: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+                       cmd: &str,
+                       body: serde_json::Value,
+                       expected: &str| {
+            let error = match test::get_ipc_response(window, request(cmd, local, body))
+                .expect_err(&format!("{cmd} must be refused"))
+            {
+                serde_json::Value::String(text) => text,
+                other => other.to_string(),
+            };
+            assert!(
+                error.contains(expected),
+                "{cmd} refused with {error:?}, expected {expected:?}"
+            );
+        };
 
         // Nothing listens until an explicit configure enables it.
         let status = call(&main, "peer_sync_status", json!({})).expect("status");
@@ -1683,7 +1700,7 @@ mod tests {
         assert_eq!(status["running"], json!(false));
         assert_eq!(status["address"], json!(""));
         // Pairing before enabling is refused by the service, not the panel.
-        assert!(call(&main, "peer_sync_pair", json!({})).is_err());
+        refused(&main, "peer_sync_pair", json!({}), "Enable desktop sync");
 
         // Enabling binds the private listener and reports its address.
         let configured = call(&main, "peer_sync_configure", json!({"config": {
@@ -1707,12 +1724,30 @@ mod tests {
         );
         assert_eq!(paired["code"].as_str().unwrap().len(), 64);
         // Revoking an unknown peer is reported rather than silently accepted.
-        assert!(call(&main, "peer_sync_revoke", json!({"id": "unknown"})).is_err());
+        refused(
+            &main,
+            "peer_sync_revoke",
+            json!({"id": "unknown"}),
+            "Unknown paired desktop",
+        );
         // A Pull for an unknown peer names the missing connection.
-        assert!(call(&main, "peer_sync_pull_tabs", json!({"id": "unknown"})).is_err());
+        refused(
+            &main,
+            "peer_sync_pull_tabs",
+            json!({"id": "unknown"}),
+            "Connect this desktop",
+        );
         sync.close();
 
-        // Every command is refused from another window and from a remote origin.
+        // With the service closed every command reports that the service is
+        // gone, so a later assertion proves the window/origin ACL rather than
+        // a downstream error. Status is read-only and still answers.
+        let closed = call(&main, "peer_sync_status", json!({})).expect("status still answers");
+
+        assert_eq!(closed["running"], json!(false));
+        // Every command is refused from another window and from a remote origin,
+        // and the refusal must be the ACL one — a service error would mean the
+        // command was reachable when it should not be.
         for cmd in [
             "peer_sync_status",
             "peer_sync_pair",
@@ -1723,17 +1758,41 @@ mod tests {
         ] {
             let body = if cmd == "peer_sync_connect" {
                 json!({"url": "ws://127.0.0.1:1/peer-sync", "code": "x"})
+            } else if cmd == "peer_sync_configure" {
+                json!({"config": {"enabled": false, "bindAddress": "127.0.0.1", "port": 0, "deviceName": "x"}})
+            } else if cmd == "peer_sync_revoke" || cmd == "peer_sync_pull_tabs" {
+                json!({"id": "unknown"})
             } else {
                 json!({})
             };
-            assert!(
-                test::get_ipc_response(&other, request(cmd, local, body.clone())).is_err(),
-                "{cmd} must be denied to other windows"
-            );
-            assert!(
-                test::get_ipc_response(&main, request(cmd, "https://example.org/", body)).is_err(),
-                "{cmd} must be denied to remote origins"
-            );
+            // The IPC error payload is a JSON value; compare its text.
+            let text = |value: serde_json::Value| match value {
+                serde_json::Value::String(text) => text,
+                other => other.to_string(),
+            };
+            for (label, error) in [
+                (
+                    "other window",
+                    text(
+                        test::get_ipc_response(&other, request(cmd, local, body.clone()))
+                            .unwrap_err(),
+                    ),
+                ),
+                (
+                    "remote origin",
+                    text(
+                        test::get_ipc_response(&main, request(cmd, "https://example.org/", body))
+                            .unwrap_err(),
+                    ),
+                ),
+            ] {
+                assert!(
+                    error.contains("not allowed")
+                        || error.contains("permission")
+                        || error.contains("capability"),
+                    "{cmd} from {label} was refused with {error:?}, which is not an ACL denial"
+                );
+            }
         }
     }
 
