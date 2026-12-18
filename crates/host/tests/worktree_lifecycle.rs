@@ -209,6 +209,30 @@ impl Fixture {
         });
     }
 
+    /// A live session that carries no AgentC2 ownership options, the way an
+    /// unrelated account's session or a CI fixture appears on the same server.
+    fn spawn_unrelated_session(&mut self, name: &str) {
+        let status = Command::new("tmux")
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                name,
+                "-x",
+                "80",
+                "-y",
+                "24",
+                "sleep",
+                "300",
+            ])
+            .status()
+            .expect("tmux spawn");
+        assert!(status.success(), "tmux new-session failed");
+        self.tmux.push(TmuxGuard {
+            name: name.to_owned(),
+        });
+    }
+
     fn record(&self, number: u32) -> Value {
         self.service
             .load_record(&format!("{number:032x}"))
@@ -766,6 +790,69 @@ fn archive_preserves_dirty_unmerged_and_unowned_files() {
     assert_eq!(archived["state"], json!("archived"));
     assert!(!path.exists());
     assert!(unrelated.exists());
+}
+
+#[test]
+fn archive_refuses_when_ownership_cannot_be_read() {
+    let fixture = Fixture::new();
+    let record = fixture.service.prepare(&fixture.payload(8)).unwrap()["worktree"].clone();
+    let path = PathBuf::from(record["path"].as_str().unwrap());
+    let archive = json!({"operationId": record["operationId"]});
+    std::fs::write(path.join("dirty.txt"), "work").unwrap();
+    // A session whose name matches but which has no AgentC2 options is still
+    // ownership evidence by name, so the refusal must mention the archive
+    // preconditions rather than silently archiving.
+    let name = record["name"].as_str().unwrap().to_owned();
+    let status = Command::new("tmux")
+        .args([
+            "new-session",
+            "-d",
+            "-s",
+            &name,
+            "-x",
+            "80",
+            "-y",
+            "24",
+            "sleep",
+            "300",
+        ])
+        .status()
+        .expect("tmux spawn");
+    assert!(status.success());
+    let _guard = TmuxGuard { name: name.clone() };
+    let error = fixture.service.archive(&archive).unwrap_err();
+    assert!(!error.is_empty(), "archive must refuse");
+    assert!(path.exists(), "a refused archive must keep the worktree");
+}
+
+#[test]
+fn archive_is_not_aborted_by_an_unrelated_session() {
+    let mut fixture = Fixture::new();
+    let record = fixture.service.prepare(&fixture.payload(7)).unwrap()["worktree"].clone();
+    let path = PathBuf::from(record["path"].as_str().unwrap());
+    let operation = record["operationId"].as_str().unwrap().to_owned();
+    let archive = json!({"operationId": record["operationId"]});
+    std::fs::write(path.join("dirty.txt"), "work").unwrap();
+
+    // An unrelated session (no AgentC2 options) must not abort the archive: the
+    // dirty-file refusal is what the operator needs to see.
+    fixture.spawn_unrelated_session("unrelated-account-session");
+    let error = fixture.service.archive(&archive).unwrap_err();
+    assert!(error.contains("clean"), "{error}");
+
+    // A session claiming this worktree must still count as active ownership,
+    // even under a name the record does not use. The "unreadable option"
+    // branch is not covered here: it cannot be produced deterministically
+    // without forging a failing tmux, and the helper that decides it is
+    // `archive_session_option_state`.
+    fixture.spawn_session("renamed-owner", &operation, path.to_string_lossy().as_ref());
+    std::fs::remove_file(path.join("dirty.txt")).unwrap();
+    let error = fixture.service.archive(&archive).unwrap_err();
+    assert!(
+        error.contains("inactive") && error.contains("clean") && error.contains("merged"),
+        "a session claiming this worktree must keep it active: {error}"
+    );
+    assert!(path.exists(), "a refused archive must keep the worktree");
 }
 
 #[test]

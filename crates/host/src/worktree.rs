@@ -380,16 +380,35 @@ fn tmux_identity(name: &str) -> Result<Option<String>, String> {
         .find_map(|(id, current)| (current == name).then_some(id)))
 }
 
+/// Read one AgentC2 ownership option, distinguishing "nothing is claimed" from
+/// "this could not be read". An empty value is `Ok(None)`; a failed or
+/// malformed read is `Err`, because a caller must not treat uncertainty as
+/// proof that a session belongs to somebody else.
+fn archive_session_option_state(id: &str, option: &str) -> Result<Option<String>, String> {
+    let value = archive_session_option(id, option)?;
+    Ok((!value.trim().is_empty()).then_some(value))
+}
+
 fn archive_session_option(id: &str, option: &str) -> Result<String, String> {
     let args = ["show-options", "-qv", "-t", id, option].map(OsStr::new);
-    if let Ok(Outcome::Done {
-        code: 0, stdout, ..
-    }) = run_capped("tmux", &args, None, TMUX_TIMEOUT, 16 * 1024, STDERR_LIMIT)
-        && let Ok(value) = String::from_utf8(stdout)
-    {
-        return Ok(value.trim_end_matches('\n').to_owned());
+    match run_capped("tmux", &args, None, TMUX_TIMEOUT, 16 * 1024, STDERR_LIMIT) {
+        Ok(Outcome::Done {
+            code: 0, stdout, ..
+        }) => String::from_utf8(stdout)
+            .map(|value| value.trim_end_matches('\n').to_owned())
+            .map_err(|_| {
+                "Tmux session ownership could not be verified; refresh before acting".to_owned()
+            }),
+        // The server can end between listing its sessions and reading one: every
+        // session is gone by then, so nothing can own this worktree.
+        // `tmux_sessions` treats the same message the same way.
+        Ok(Outcome::Done { stderr, .. })
+            if String::from_utf8_lossy(&stderr).starts_with("no server running on ") =>
+        {
+            Ok(String::new())
+        }
+        _ => Err("Tmux session ownership could not be verified; refresh before acting".to_owned()),
     }
-    Err("Tmux session ownership could not be verified; refresh before acting".to_owned())
 }
 
 fn tmux_available() -> bool {
@@ -1453,13 +1472,23 @@ impl Service {
             .and_then(Value::as_str)
             .filter(|name| *name == format!("hq-{}", &wt::token(operation_id)[..12]))
             .ok_or("Worktree ownership name changed")?;
-        // An unavailable tmux server is not evidence that this session is gone.
+        // An unavailable tmux server is not evidence that this session is gone,
+        // and the server also carries sessions that never had the AgentC2
+        // options: another account's, or a CI fixture's. Those report an EMPTY
+        // option, which means "no ownership claimed" and may be skipped. A read
+        // that FAILS is different — it says nothing either way, so uncertainty
+        // still refuses the archive rather than assuming the session is someone
+        // else's.
+        let cwd = expected.to_string_lossy();
         let mut active = false;
         for (id, current) in tmux_sessions()? {
-            if current == name
-                || archive_session_option(&id, "@hq_worktree")? == operation_id
-                || archive_session_option(&id, "@hq_cwd")? == expected.to_string_lossy()
-            {
+            if current == name {
+                active = true;
+                break;
+            }
+            let worktree = archive_session_option_state(&id, "@hq_worktree")?;
+            let session_cwd = archive_session_option_state(&id, "@hq_cwd")?;
+            if worktree.as_deref() == Some(operation_id) || session_cwd.as_deref() == Some(&*cwd) {
                 active = true;
                 break;
             }
