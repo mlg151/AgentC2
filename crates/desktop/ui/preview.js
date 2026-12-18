@@ -170,9 +170,8 @@ function mountLoopBreaker(workspace) {
   if (!workspace?.writable) return;
   const panel = document.createElement('details');
   panel.id = 'loop-breaker';
-  panel.innerHTML = `<summary>Loop Breaker</summary><p>Review verified failures in the attached, enabled Claude terminal.</p>
+  panel.innerHTML = `<summary>Loop Breaker</summary><p>Observation only. Inspect the attached Claude terminal before interrupting manually.</p>
     <button type="button" data-action="review">Review current fault</button>
-    <button type="button" data-action="interrupt" disabled>Interrupt this faulted session</button>
     <button type="button" data-action="reset" disabled>Reset this fault</button>
     <p role="status"></p>`;
   const status = panel.querySelector('[role=status]');
@@ -185,13 +184,13 @@ function mountLoopBreaker(workspace) {
     busy = true;
     try {
       fault = await invoke('loop_tool', { action, faultId: fault?.id || null });
-      status.textContent = fault ? [fault.label, fault.detail, fault.status, fault.result, fault.interruptAvailable === false && 'Claude target changed; select the reviewed pane.'].filter(Boolean).join(' · ') : 'No current confirmed fault.';
+      status.textContent = fault ? [fault.label, fault.detail, fault.status, fault.result, fault.targetVerified === false && 'Claude target changed; select the reviewed pane.'].filter(Boolean).join(' · ') : 'No current confirmed fault.';
     } catch (error) {
       fault = null;
       if (action !== 'poll' || panel.open) status.textContent = String(error);
     } finally {
       summary.textContent = fault ? `Loop Breaker · ${fault.status}` : 'Loop Breaker';
-      buttons.forEach(button => { button.disabled = button.dataset.action === 'interrupt' ? fault?.interruptAvailable !== true : button.dataset.action === 'reset' && !fault; });
+      panel.querySelector('[data-action=reset]').disabled = !fault || ['pending', 'attempted', 'unknown'].includes(fault.status);
       busy = false;
     }
   }
