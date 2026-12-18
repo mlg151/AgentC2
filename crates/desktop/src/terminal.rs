@@ -34,6 +34,7 @@ pub(super) struct Startup {
 struct Terminal {
     name: String,
     attachment: Arc<()>,
+    generation: u64,
     shared: Option<watch::Sender<TerminalObserver>>,
     input: Option<tokio::sync::mpsc::UnboundedSender<Input>>,
     history: Option<Arc<TerminalHistory>>,
@@ -1191,6 +1192,7 @@ async fn reset_attachment(preview: &Preview, reconnect: bool) -> Result<(), Stri
                 let mut state = preview.lock()?;
                 let terminal = state.as_mut().ok_or("No terminal session selected")?;
                 terminal.view = None;
+                terminal.generation += 1;
                 terminal.stream.replace(stream)
             };
             display.send_replace(observer);
@@ -1203,6 +1205,7 @@ async fn reset_attachment(preview: &Preview, reconnect: bool) -> Result<(), Stri
     let selection = tauri::async_runtime::spawn_blocking(move || {
         terminal.filter(|_| reconnect).map(|mut terminal| {
             terminal.view = None;
+            terminal.generation += 1;
             terminal.stream = None;
             terminal.attachment = Arc::new(());
             terminal
@@ -1305,6 +1308,9 @@ impl Terminal {
         Self {
             name,
             attachment: Arc::new(()),
+            // Bumped whenever the attachment this terminal describes changes, so
+            // an open started before the change cannot install afterwards.
+            generation: 1,
             shared: None,
             input: None,
             history: None,
@@ -1412,47 +1418,45 @@ pub(super) struct Batch {
 
 #[tauri::command]
 pub(super) async fn terminal_snapshot(preview: State<'_, Preview>) -> Result<Snapshot, String> {
-    // Open the stream without holding the slot. `Terminal::stream` lazily spawns
-    // tmux, and the poll and input handlers take the same mutex: holding it
-    // across that spawn parked the renderer's poll, so typed keys queued behind
-    // it and never reached the pane.
-    // Read what opening needs, then release. Opening must not happen under the
-    // guard, or polling and input wait behind it.
-    let needed = {
+    // Opening spawns tmux, and poll and input take the same slot, so it happens
+    // outside the guard. A generation stamp makes that safe: an opener reads the
+    // generation it works for and installs only if that same terminal is still
+    // selected at that generation. A reconnect that keeps the name bumps the
+    // generation, so a stale open loses instead of replacing the live stream.
+    let (name, generation) = {
         let state = preview.lock()?;
-        match state.as_ref() {
-            Some(terminal) if terminal.stream.is_none() => {
-                Some((terminal.name.clone(), terminal.shared.is_none()))
-            }
-            Some(_) => None,
-            None => return Ok(Snapshot::Disabled),
+        let Some(terminal) = state.as_ref() else {
+            return Ok(Snapshot::Disabled);
+        };
+        if terminal.stream.is_some() {
+            (String::new(), 0)
+        } else {
+            (terminal.name.clone(), terminal.generation)
         }
     };
-    let (opened, opened_for) = match needed {
-        Some((name, detachable)) => (
-            Some(
-                TerminalStream::open(preview.route(), &name, &preview.home, 100, 30)
-                    .map_err(|error| error.to_string())?,
-            ),
-            Some((name, detachable)),
-        ),
-        None => (None, None),
-    };
-    let mut state = preview.lock()?;
-    let Some(terminal) = state.as_mut() else {
-        return Ok(Snapshot::Disabled);
-    };
-    // The selection can change while the stream is open: only install it if the
-    // same terminal is still selected, and otherwise drop it.
-    if let Some(opened) = opened {
-        let still_selected = opened_for
-            .as_ref()
-            .is_some_and(|(name, _)| *name == terminal.name);
-        if !still_selected || terminal.stream.is_some() {
+    if !name.is_empty() {
+        let opened = match TerminalStream::open(preview.route(), &name, &preview.home, 100, 30) {
+            Ok(opened) => opened,
+            Err(error) => return Err(error.to_string()),
+        };
+        let mut state = preview.lock()?;
+        let Some(terminal) = state.as_mut() else {
+            drop(state);
+            drop(opened);
+            return Ok(Snapshot::Disabled);
+        };
+        if terminal.generation != generation || terminal.name != name || terminal.stream.is_some() {
+            // Drop the losing stream outside the guard; its Drop stops the client.
+            drop(state);
+            drop(opened);
             return Err("Selection changed while opening the terminal".to_owned());
         }
         terminal.stream = Some(opened);
     }
+    let mut state = preview.lock()?;
+    let Some(terminal) = state.as_mut() else {
+        return Ok(Snapshot::Disabled);
+    };
     terminal.view = None;
     let detachable = terminal.shared.is_none();
     match terminal.subscribe_snapshot() {
