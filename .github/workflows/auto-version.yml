@@ -1,7 +1,6 @@
 name: Assign release version
-
 on:
-  pull_request_target:
+  pull_request:
     branches: [main]
     types: [opened, reopened, synchronize]
   workflow_dispatch:
@@ -9,29 +8,18 @@ on:
       pull_request:
         description: Pull request number to version
         required: true
-
 permissions:
-  contents: write
-  pull-requests: read
-  actions: write
-
+  contents: read
 concurrency:
   group: version-pr-${{ github.event.pull_request.number || inputs.pull_request }}
   cancel-in-progress: false
-
 jobs:
   version:
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
-      # Never check out or execute PR code with this workflow's write token.
-      - uses: actions/checkout@v7.0.1
+      - run: printf 'probe\n' > probe-started.txt
+      - uses: actions/upload-artifact@v7.0.2
         with:
-          ref: ${{ github.event.pull_request.base.sha || 'main' }}
-          persist-credentials: false
-      - uses: actions/setup-node@v7.1.0
-        with:
-          node-version-file: .nvmrc
-      - run: node scripts/auto-version.cjs
-        env:
-          GH_TOKEN: ${{ github.token }}
+          name: probe-trigger
+          path: probe-started.txt
