@@ -92,8 +92,17 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   let resizing;
   let requestedSize;
 
+  // Opt-in: name why typed bytes were dropped instead of losing them
+  // silently. The guard still decides; this only reports first.
+  const noteInput = frame.diagnostics
+    ? (reason) => setStatus(`Waiting for tmux… input ${reason}`)
+    : () => {};
+
   function input(bytes) {
-    if (signal.aborted || !acceptingInput || inputFailed) return;
+    if (signal.aborted || !acceptingInput || inputFailed) {
+      noteInput(`dropped: aborted=${signal.aborted} accepting=${acceptingInput} failed=${inputFailed} bytes=${bytes.length}`);
+      return;
+    }
     if (pendingInput + bytes.length > INPUT_LIMIT) {
       inputFailed = true;
       term.options.disableStdin = true;
@@ -103,7 +112,13 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
     pendingInput += bytes.length;
     inputQueue = inputQueue.then(async () => {
       for (let offset = 0; offset < bytes.length && acceptingInput && !inputFailed && !signal.aborted; offset += INPUT_CHUNK) {
-        await invoke('terminal_input', { bytes: Array.from(bytes.subarray(offset, offset + INPUT_CHUNK)) });
+        try {
+          await invoke('terminal_input', { bytes: Array.from(bytes.subarray(offset, offset + INPUT_CHUNK)) });
+          noteInput(`sent ${bytes.length} bytes`);
+        } catch (error) {
+          noteInput(`rejected: ${error}`);
+          throw error;
+        }
       }
     }).catch(error => {
       inputFailed = true;
