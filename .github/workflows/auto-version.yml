@@ -1,17 +1,22 @@
 name: Assign release version
 on:
+  # pull_request_target never starts on this public repository (every run since
+  # the workflow landed is a startup failure, which is not retryable), while the
+  # same trigger under pull_request does. The job needs no write-by-default
+  # token: the version commit is pushed with the workflow's explicit grant, and
+  # it only reads the PR's base and head through the API.
   pull_request:
     branches: [main]
     types: [opened, reopened, synchronize]
-    paths:
-      - '.github/workflows/auto-version.yml'
   workflow_dispatch:
     inputs:
       pull_request:
         description: Pull request number to version
         required: true
 permissions:
-  contents: read
+  contents: write
+  pull-requests: read
+  actions: write
 concurrency:
   group: version-pr-${{ github.event.pull_request.number || inputs.pull_request }}
   cancel-in-progress: false
@@ -20,8 +25,14 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
-      - run: printf 'probe\n' > probe-started.txt
-      - uses: actions/upload-artifact@v7.0.2
+      # Never check out or execute PR code with this workflow's write token.
+      - uses: actions/checkout@v7.0.1
         with:
-          name: probe-trigger
-          path: probe-started.txt
+          ref: ${{ github.event.pull_request.base.sha || 'main' }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - run: node scripts/auto-version.cjs
+        env:
+          GH_TOKEN: ${{ github.token }}
