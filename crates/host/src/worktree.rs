@@ -380,6 +380,15 @@ fn tmux_identity(name: &str) -> Result<Option<String>, String> {
         .find_map(|(id, current)| (current == name).then_some(id)))
 }
 
+/// Read one AgentC2 ownership option, distinguishing "nothing is claimed" from
+/// "this could not be read". An empty value is `Ok(None)`; a failed or
+/// malformed read is `Err`, because a caller must not treat uncertainty as
+/// proof that a session belongs to somebody else.
+fn archive_session_option_state(id: &str, option: &str) -> Result<Option<String>, String> {
+    let value = archive_session_option(id, option)?;
+    Ok((!value.trim().is_empty()).then_some(value))
+}
+
 fn archive_session_option(id: &str, option: &str) -> Result<String, String> {
     let args = ["show-options", "-qv", "-t", id, option].map(OsStr::new);
     if let Ok(Outcome::Done {
@@ -1453,22 +1462,23 @@ impl Service {
             .and_then(Value::as_str)
             .filter(|name| *name == format!("hq-{}", &wt::token(operation_id)[..12]))
             .ok_or("Worktree ownership name changed")?;
-        // An unavailable tmux server is not evidence that this session is gone.
-        // The server this process talks to also carries sessions that never had
-        // the AgentC2 options (another account's, or a CI fixture's); an
-        // unreadable option on one of those says nothing about this worktree, so
-        // it must not abort the archive. Without this, the lifecycle suite fails
-        // on any machine where such a session exists.
+        // An unavailable tmux server is not evidence that this session is gone,
+        // and the server also carries sessions that never had the AgentC2
+        // options: another account's, or a CI fixture's. Those report an EMPTY
+        // option, which means "no ownership claimed" and may be skipped. A read
+        // that FAILS is different — it says nothing either way, so uncertainty
+        // still refuses the archive rather than assuming the session is someone
+        // else's.
+        let cwd = expected.to_string_lossy();
         let mut active = false;
         for (id, current) in tmux_sessions()? {
             if current == name {
                 active = true;
                 break;
             }
-            if archive_session_option(&id, "@hq_worktree").ok().as_deref() == Some(operation_id)
-                || archive_session_option(&id, "@hq_cwd").ok().as_deref()
-                    == Some(expected.to_string_lossy().as_ref())
-            {
+            let worktree = archive_session_option_state(&id, "@hq_worktree")?;
+            let session_cwd = archive_session_option_state(&id, "@hq_cwd")?;
+            if worktree.as_deref() == Some(operation_id) || session_cwd.as_deref() == Some(&*cwd) {
                 active = true;
                 break;
             }
