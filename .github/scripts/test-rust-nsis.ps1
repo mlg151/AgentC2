@@ -142,6 +142,14 @@ time.sleep(120)
       $graphics.Dispose(); $shot.Dispose()
     } catch { "Screenshot unavailable: $_" | Out-File (Join-Path $evidence 'attach-failed-error.txt') }
     "exited=$($app.HasExited) title=$($app.MainWindowTitle) raw=[$($rawBefore -join ';')]" | Out-File (Join-Path $evidence 'attach-failed-state.txt')
+    # The packaged Windows preview never reaches its terminal because tmux is
+    # handed no terminal by `wsl.exe --exec`; it then writes "open terminal
+    # failed: not a terminal" to the app log and exits. Record that verdict
+    # beside the screenshot so the next run does not need to infer it.
+    try {
+      $wslTty = & wsl.exe --exec sh -c 'if [ -t 0 ] || [ -t 1 ]; then echo tty; else echo no-tty; fi' 2>&1
+      "wsl stdio isatty: $wslTty" | Out-File -Append (Join-Path $evidence 'attach-failed-state.txt')
+    } catch { "wsl stdio probe failed: $_" | Out-File -Append (Join-Path $evidence 'attach-failed-state.txt') }
     throw "Installed preview did not attach a WSL tmux client (pid/width/height: '$rawBefore'); see $evidence/attach-failed.png"
   }
   $clientPid = [int]$before.Groups['client'].Value
