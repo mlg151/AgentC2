@@ -7,11 +7,19 @@ fail=0
 step() {
   local name=$1
   shift
-  if "$@" >/tmp/rust-port-gate.log 2>&1; then
+  # Per-invocation log: a shared path lets concurrent runs print each other's
+  # output under the wrong step name.
+  local log
+  log=$(mktemp "${TMPDIR:-/tmp}/rust-port-gate.XXXXXX.log")
+  if "$@" >"$log" 2>&1; then
     printf 'ok   %s\n' "$name"
   else
     printf 'FAIL %s\n' "$name"
-    tail -8 /tmp/rust-port-gate.log
+    # A --quiet cargo run prints the failing test, its panic and the assertion in
+    # one block longer than eight lines, so an eight-line tail cut the reason off
+    # and the gate reported a name with nothing to act on.
+    tail -40 "$log"
+    printf 'full log: %s\n' "$log" >&2
     fail=1
   fi
 }
