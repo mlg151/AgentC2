@@ -1523,6 +1523,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_ready_snapshot_carries_the_diagnostics_flag() {
+        // The renderer reads `frame.diagnostics` to decide whether to report a
+        // dropped keystroke. Omitting the field made every packaged log blank,
+        // so pin the contract: it is present, and false unless the operator
+        // opted in (the env is read once per process, so this test does not set it).
+        let ready = Snapshot::Ready {
+            detachable: false,
+            name: "preview".into(),
+            text: "FIXTURE READY\n".into(),
+            sequence: 1,
+            cols: 80,
+            rows: 24,
+            diagnostics: trace_pty_enabled(),
+        };
+        let wire = serde_json::to_value(&ready).unwrap();
+        assert_eq!(wire["status"], "ready");
+        assert_eq!(
+            wire["diagnostics"],
+            serde_json::Value::Bool(trace_pty_enabled()),
+            "the snapshot must expose the diagnostics flag to the renderer"
+        );
+    }
+
+    #[test]
     fn sitrep_and_exercise_use_the_verified_local_host_default() {
         use serde_json::json;
         let settings = json!({"hosts":[{"id":"default","kind":"ssh","target":"remote.test","port":22,"enabled":true}, {"id":"local-practice","kind":"local","enabled":true}], "roe":{"hostDefaults":{"default":"full","local-practice":"gated"}}});
