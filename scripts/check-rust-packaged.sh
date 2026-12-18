@@ -84,15 +84,8 @@ fi
 rm -f "$probe"
 # The DEB is only half the shipped story: prove the AppImage launches and
 # reaches the same idle screen, and retain its hash beside the DEB's.
-bundles=target/debug/bundle
-debs=("$bundles"/deb/*.deb)
-shopt -s nullglob
-appimages=("$bundles"/appimage/*.AppImage)
-shopt -u nullglob
-if ((${#debs[@]} == 0)); then
-  echo "deb: MISSING — build it with --bundles deb,appimage" >&2
-  exit 1
-fi
+# Keep the validated arrays above: in CI they point at the retained packages,
+# not a second, unverified build in target/debug/bundle.
 if ((${#appimages[@]} == 0)); then
   echo "appimage: MISSING — build it with --bundles deb,appimage" >&2
   fail=1

@@ -274,20 +274,20 @@ wait_window() {
 }
 
 # The gate hands this script either a DEB or an AppImage; both must be probed
-# because both ship. An AppImage is a squashfs image, so extract it the way its
-# own tooling does and present the same usr/bin layout a DEB gives; run the
-# DEB's binary either way so the checks below address one executable.
+# because both ship. An extracted AppImage must go through AppRun: launching
+# usr/bin directly bypasses the image's library and resource setup.
 case "$package" in
   *.AppImage)
     ( cd -- "$fixture" && "$package" --appimage-extract ) >"$evidence/appimage-extract.log" 2>&1
     mv "$fixture/squashfs-root" "$fixture/package"
+    executable="$fixture/package/AppRun"
     ;;
   *.deb)
     dpkg-deb -x "$package" "$fixture/package"
+    executable="$fixture/package/usr/bin/agentc2-rust-preview"
     ;;
   *) printf 'Unsupported Linux preview package: %s\n' "$package" >&2; exit 1 ;;
 esac
-executable="$fixture/package/usr/bin/agentc2-rust-preview"
 if [[ ! -x $executable ]]; then
   printf 'Packaged preview executable not found: %s (%s)\n' "$executable" "$package" >&2
   exit 1
@@ -559,7 +559,12 @@ JS
     import -window "$window" "$evidence/workspace-export-visible.png"
     read -r edit_x edit_y < <(preview_ocr "$evidence/workspace-export-visible.png" "" tsv |
       awk '$1 == 5 && $12 == "Edit" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
-    xdotool mousemove --window "$window" "$edit_x" "$edit_y" click 1 key Tab ctrl+a
+    xdotool mousemove --window "$window" "$edit_x" "$edit_y" click 1
+    # Wait for the details form to mount before moving focus into Project.
+    sleep 0.3
+    xdotool key Tab
+    sleep 0.1
+    xdotool key ctrl+a
     xdotool type --clearmodifiers 'Offline project'
     xdotool key Return
     wait_rendered 'Workspace copy exported.' "$evidence/workspace-project-export.png" '285x540+0+110'
@@ -778,11 +783,11 @@ else
   for _ in {1..40}; do
     after=$(tmux_cmd display-message -p -t "$pane" '#{pane_width}x#{pane_height}')
     # A terminal under the fixed-width sidebar can change height alone.
-    if [[ ${after%x*} -gt 0 && ${after%x*} -lt ${before%x*} ]]; then break; fi
+    if [[ ${after#*x} -gt 0 && ${after#*x} -lt ${before#*x} ]]; then break; fi
     sleep 0.1
   done
-  [[ $after != "$before" && ${after%x*} -gt 0 && ${after%x*} -lt ${before%x*} ]] || {
-    printf 'Terminal did not narrow with the window (%s → %s)\n' "$before" "$after" >&2
+  [[ $after != "$before" && ${after#*x} -gt 0 && ${after#*x} -lt ${before#*x} ]] || {
+    printf 'Terminal did not shrink with the window (%s → %s)\n' "$before" "$after" >&2
     exit 1
   }
   # The wide layout fits the reply on one line; OCR wraps it in the sidebar.
@@ -821,9 +826,17 @@ if [[ ${AGENTC2_PREVIEW_CHECK_CREATE:-0} == 1 ]]; then
     exit 1
   fi
   xdotool mousemove --window "$window" "$start_x" "$start_y" click 1
-  wait_rendered 'Connected to tmux' "$evidence/created.png"
-  created=$(preview_ocr "$evidence/created.png" |
-    grep -o 'hq-[0-9a-f]\{12\}' | head -1)
+  if ! wait_rendered 'Connected to tmux' "$evidence/created.png"; then
+    wait_for_diagnostic 'input connected hq-'
+  fi
+  # The renderer reports the exact attached name; OCR often turns hex `l` into
+  # a non-hex character and cannot prove which managed session was created.
+  created=$(grep -o 'input connected hq-[0-9a-f]\{12\}' "$evidence/native.log" |
+    tail -1 | grep -o 'hq-[0-9a-f]\{12\}' || true)
+  if [[ -z $created ]]; then
+    created=$(preview_ocr "$evidence/created.png" |
+      grep -o 'hq-[0-9a-f]\{12\}' | head -1 || true)
+  fi
   if [[ -z $created ]] || ! tmux_cmd has-session -t "=$created" 2>/dev/null; then
     printf 'Create did not start a managed tmux session; see %s\n' "$evidence" >&2
     exit 1

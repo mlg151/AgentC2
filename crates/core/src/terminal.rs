@@ -29,7 +29,10 @@ pub enum Route<'a> {
 pub struct Attachment {
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     master: Box<dyn MasterPty + Send>,
+    #[cfg(not(windows))]
     input: Box<dyn Write + Send>,
+    #[cfg(windows)]
+    input: Arc<Mutex<Box<dyn Write + Send>>>,
     // Local only: the exact session the client is bound to, so a resize can be
     // applied by the detached observer that actually owns the layout.
     pub(crate) local_session: Option<LocalSession>,
@@ -62,12 +65,23 @@ impl Attachment {
     }
 
     pub fn reader(&self) -> PtyResult<Box<dyn Read + Send>> {
-        Ok(self.master.try_clone_reader()?)
+        let reader = self.master.try_clone_reader()?;
+        #[cfg(windows)]
+        let reader: Box<dyn Read + Send> = Box::new(CursorReader {
+            reader,
+            input: Arc::clone(&self.input),
+            pending: b"\x1b[6n",
+        });
+        Ok(reader)
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.input.write_all(bytes)?;
-        self.input.flush()
+        #[cfg(windows)]
+        let mut input = self.input.lock().unwrap();
+        #[cfg(not(windows))]
+        let input = &mut self.input;
+        input.write_all(bytes)?;
+        input.flush()
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> PtyResult<()> {
@@ -146,6 +160,45 @@ impl Attachment {
     }
 }
 
+// portable-pty enables PSEUDOCONSOLE_INHERIT_CURSOR. Answer its initial
+// cursor-position query from the background reader, before tmux can start.
+// A fresh terminal starts at (1,1); don't let later application output write
+// to the PTY or relax TerminalStream's separate tmux-readiness check.
+#[cfg(any(windows, test))]
+struct CursorReader<R, W> {
+    reader: R,
+    input: Arc<Mutex<W>>,
+    pending: &'static [u8],
+}
+
+#[cfg(any(windows, test))]
+impl<R: Read, W: Write> Read for CursorReader<R, W> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let count = self.reader.read(bytes)?;
+        if count > 0 && !self.pending.is_empty() {
+            let len = count.min(self.pending.len());
+            if self.pending.starts_with(&bytes[..len]) {
+                self.pending = &self.pending[len..];
+                if self.pending.is_empty() {
+                    let mut input = self.input.lock().unwrap();
+                    input.write_all(b"\x1b[1;1R")?;
+                    input.flush()?;
+                    drop(input);
+                    if std::env::var_os("AGENTC2_PREVIEW_PTY_DIAGNOSTICS").as_deref()
+                        == Some(std::ffi::OsStr::new("1"))
+                    {
+                        let _ =
+                            writeln!(io::stderr().lock(), "preview PTY cursor bootstrap: replied");
+                    }
+                }
+            } else {
+                self.pending = &[];
+            }
+        }
+        Ok(count)
+    }
+}
+
 impl Drop for Attachment {
     fn drop(&mut self) {
         let mut child = self.child.lock().unwrap();
@@ -171,7 +224,10 @@ fn spawn(command: CommandBuilder, size: PtySize, verified_exit: bool) -> PtyResu
     Ok(Attachment {
         child: Arc::new(Mutex::new(child)),
         master: pair.master,
+        #[cfg(not(windows))]
         input,
+        #[cfg(windows)]
+        input: Arc::new(Mutex::new(input)),
         local_session: None,
         verified_exit,
     })

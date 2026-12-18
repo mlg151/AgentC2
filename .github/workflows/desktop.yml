@@ -282,6 +282,14 @@ jobs:
           export AGENTC2_PREVIEW_CHROMIUM="$(node -e "console.log(require('playwright-core').chromium.executablePath())")"
           AGENTC2_PREVIEW_EVIDENCE_DIR="$PWD/test-results/rust-preview/remote-ui" node tests/rust-desktop-remote-ui.cjs
           ./scripts/check-rust-packaged.sh --ci
+      - name: Retain the exact tested Linux packages and hashes
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Rust-Packages-linux-x64
+          path: ${{ runner.temp }}/rust-tested-packages/
+          if-no-files-found: error
+          retention-days: 14
       - run: node scripts/run-tests.cjs linux-web
       - run: xvfb-run -a node scripts/run-tests.cjs linux-chat
       - name: Terminal, workspace, SPECOPS, and companion regressions
@@ -579,7 +587,8 @@ jobs:
           java-version: '21'
       - uses: android-actions/setup-android@v3
         with:
-          packages: 'platform-tools emulator platforms;android-36 build-tools;36.0.0'
+          # The emulator runner installs the emulator and system image itself.
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
       - name: Enable emulator acceleration
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
