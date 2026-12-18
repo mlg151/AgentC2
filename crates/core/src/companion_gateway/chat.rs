@@ -187,6 +187,18 @@ fn refused(message: &str) -> io::Error {
 }
 
 /// The deployed handle-and-subscription registry, shared by every connection.
+/// What a synchronous caller (the desktop's peer-sync apply guard) needs to
+/// know about chat activity: `Idle` when no session record is live,
+/// `Active(host)` when the canonical route holds one or more session
+/// records, and `Busy` when the state lock is contended and the answer is
+/// unknown. Callers fail closed on `Busy`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ChatActivity {
+    Idle,
+    Active(String),
+    Busy,
+}
+
 pub struct Chats {
     backend: Arc<dyn ChatBackend>,
     interval: Duration,
@@ -229,6 +241,19 @@ impl Chats {
 
     fn arc(&self) -> Option<Arc<Chats>> {
         self.me.get().and_then(Weak::upgrade)
+    }
+
+    /// Synchronous view for the desktop's peer-sync guard: the canonical host
+    /// while any session record is live. `open` refuses every host but the
+    /// canonical one, so a live record always names it. `Busy` means the
+    /// state lock is contended and the answer is unknown; the guard fails
+    /// closed rather than assuming idle.
+    pub fn activity(&self) -> ChatActivity {
+        match self.state.try_lock() {
+            Ok(state) if state.sessions.is_empty() => ChatActivity::Idle,
+            Ok(_) => ChatActivity::Active(self.host_id.clone()),
+            Err(_) => ChatActivity::Busy,
+        }
     }
 
     /// Attach a connected client and hand back its push channel. The deployed

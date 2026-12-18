@@ -66,6 +66,12 @@ fn main() {
             "worktree_files",
             "worktree_detail",
             "worktree_artifact",
+            "peer_sync_configure",
+            "peer_sync_pair",
+            "peer_sync_connect",
+            "peer_sync_revoke",
+            "peer_sync_status",
+            "peer_sync_pull_tabs",
         ]),
     ))
     .expect("configure preview IPC");

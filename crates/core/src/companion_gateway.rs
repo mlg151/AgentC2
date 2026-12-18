@@ -9,7 +9,9 @@ mod observer;
 mod pairing;
 mod revocations;
 pub use assets::CompanionAssets;
-pub use chat::{CHAT_EVENTS, ChatBackend, Chats, HANDLED as CHAT_HANDLED, POLL_INTERVAL, Push};
+pub use chat::{
+    CHAT_EVENTS, ChatActivity, ChatBackend, Chats, HANDLED as CHAT_HANDLED, POLL_INTERVAL, Push,
+};
 pub use control::{RemoteControl, RevocationRegistry};
 pub use ledger::PersistedEntry;
 use ledger::RequestLedger;

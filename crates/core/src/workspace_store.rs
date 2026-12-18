@@ -480,6 +480,25 @@ impl WorkspaceStore {
         })
     }
 
+    /// Apply a projected peer-sync configuration atomically: settings,
+    /// workspace, deleted sessions, and attention are written together, and
+    /// cached units for deleted sessions are dropped, mirroring the deployed
+    /// peer-sync `apply` write (which bypasses saveWorkspace normalization).
+    /// Run `mutate` against the live document inside a single commit critical
+    /// section — the same staged, write-atomic path every save uses. Peer-sync
+    /// reconciliation uses this to capture local edits and project the merged
+    /// shared records in one atomic step, so a projection computed from an
+    /// earlier snapshot can never land between a local save and its own write,
+    /// and a concurrent local save can never be clobbered mid-reconcile. A
+    /// rejected mutation leaves the live document untouched, exactly like the
+    /// other save methods.
+    pub fn commit_transaction(
+        &self,
+        mutate: impl FnOnce(&mut Value) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.commit(mutate)
+    }
+
     /// Recheck the committed settings before executing a reviewed external action.
     pub fn current_document(&self) -> io::Result<Value> {
         let mut state = self
@@ -774,6 +793,22 @@ impl WorkspaceStore {
                     .and_then(Value::as_object_mut)
                 {
                     callsigns.retain(|key, _| !deleted.contains(key.as_str()));
+                    // The layout comes from a polled snapshot, which can be older
+                    // than a callsign a peer projected in the meantime. Keep the
+                    // live value for any session the snapshot does not mention, so
+                    // a layout save cannot republish a rollback as a local edit.
+                    let live = document
+                        .get("workspace")
+                        .and_then(|workspace| workspace.get("situation"))
+                        .and_then(|situation| situation.get("callsigns"))
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    for (key, value) in live {
+                        if !deleted.contains(key.as_str()) && !callsigns.contains_key(&key) {
+                            callsigns.insert(key, value);
+                        }
+                    }
                 }
             }
             let metadata = next
@@ -1168,6 +1203,15 @@ thread_local! {
 #[cfg(test)]
 fn save_fault() -> u8 {
     SAVE_FAULT.with(std::cell::Cell::get)
+}
+
+/// Set the per-thread save fault on the calling thread (1 = fail the save
+/// before the rename, an interrupted save). Test-build only; unit tests in
+/// other modules of this crate use it to prove a failed workspace write never
+/// leaves peer-sync state ahead of the document.
+#[cfg(test)]
+pub(crate) fn set_save_fault(value: u8) {
+    SAVE_FAULT.with(|cell| cell.set(value));
 }
 
 /// Temp file + fsync + rename, then a best-effort directory fsync so the
@@ -1781,7 +1825,7 @@ fn js_port(value: Option<&Value>) -> Option<u16> {
     Some(number as u16)
 }
 
-fn valid_session_pin(key: &str) -> bool {
+pub(crate) fn valid_session_pin(key: &str) -> bool {
     if !valid_text(key, 300) {
         return false;
     }
@@ -1974,7 +2018,7 @@ fn validate_document(document: &Value) -> io::Result<()> {
 /// beyond its envelope (id/host/repository ownership and the MCP server
 /// details) is preserved verbatim rather than re-validated: settings writes
 /// carry forward what a validated deployed file already holds.
-fn validate_settings(settings: &Value) -> io::Result<()> {
+pub(crate) fn validate_settings(settings: &Value) -> io::Result<()> {
     let object = settings
         .as_object()
         .ok_or_else(|| invalid_data("Invalid configuration"))?;
@@ -2437,7 +2481,7 @@ fn valid_header_name(name: &str) -> bool {
 /// The deployed `validateWorkspace` rules, checked against the raw document:
 /// limits and key shapes are strict, but the structure is preserved rather
 /// than reconstructed, so unknown fields survive.
-fn validate_workspace(workspace: &Value) -> io::Result<()> {
+pub(crate) fn validate_workspace(workspace: &Value) -> io::Result<()> {
     let object = workspace
         .as_object()
         .ok_or_else(|| invalid_data("Invalid workspace"))?;
@@ -3391,6 +3435,78 @@ const old = require(path.join(source, 'exercises.cjs')).createExercises({
         settings["opOrders"][0]["mcp"][0] = json!({ "name": "mcp-2", "transport": "stdio" });
         let error = store.save_settings(&settings).unwrap_err();
         assert!(error.to_string().contains("transport"));
+    }
+
+    #[test]
+    fn a_layout_save_keeps_a_callsign_a_peer_projected_in_the_meantime() {
+        let (_dir, store) = test_store();
+        let path = "primary/tmux:hq-012345abcdef";
+        // A peer projects a callsign for a session the open document did not
+        // carry yet, exactly as a shared-record merge would.
+        store
+            .commit_transaction(|document| {
+                document["workspace"]["situation"] = json!({"callsigns": {path: "42"}});
+                Ok(())
+            })
+            .unwrap();
+        // The layout save arrives from a snapshot taken before that projection.
+        let stale = json!({
+            "tabs": [path],
+            "selectedKey": path,
+            "splitKey": null,
+            "metadata": {},
+            "situation": {"callsigns": {}},
+        });
+        store.save_workspace(&stale).unwrap();
+        assert_eq!(
+            store.document().unwrap()["workspace"]["situation"]["callsigns"][&path],
+            json!("42"),
+            "a layout save must not revert a projected callsign"
+        );
+        // A callsign the layout does carry still wins, so the editor can rename.
+        let edited = json!({
+            "tabs": [path],
+            "selectedKey": path,
+            "splitKey": null,
+            "metadata": {},
+            "situation": {"callsigns": {path: "43"}},
+        });
+        store.save_workspace(&edited).unwrap();
+        assert_eq!(
+            store.document().unwrap()["workspace"]["situation"]["callsigns"][&path],
+            json!("43")
+        );
+    }
+
+    #[test]
+    fn a_settings_draft_edited_before_a_peer_update_is_refused() {
+        let (_dir, store) = test_store();
+        // The editor loads this state and the user starts editing it.
+        let edited_from = store.document().unwrap()["settings"].clone();
+        let mut draft = edited_from.clone();
+        draft["notifications"] = json!(true);
+        // Meanwhile a peer projection lands, so the document moves on.
+        let mut projected = edited_from.clone();
+        projected["notifications"] = json!(false);
+        projected["presets"][0]["name"] = json!("From the peer");
+        store.save_settings(&projected).unwrap();
+
+        // Saving the stale draft must be refused rather than overwriting the
+        // projection: the caller's baseline is no longer current.
+        let error = store
+            .save_reviewed_settings(&edited_from, &draft)
+            .expect_err("a stale draft must be refused");
+        assert!(error.to_string().contains("changed"), "unexpected: {error}");
+        assert_eq!(
+            store.document().unwrap()["settings"]["presets"][0]["name"],
+            json!("From the peer"),
+            "the peer projection must survive"
+        );
+        // With the current baseline the same edit is accepted.
+        let current = store.document().unwrap()["settings"].clone();
+        let mut fresh = current.clone();
+        fresh["notifications"] = json!(true);
+        store.save_reviewed_settings(&current, &fresh).unwrap();
     }
 
     #[test]
