@@ -56,9 +56,10 @@ use tauri::{
     Manager, Url, WebviewUrl, WebviewWindowBuilder, async_runtime, webview::NewWindowResponse,
 };
 use terminal::{
-    Preview, Startup, terminal_attach, terminal_create, terminal_detach, terminal_history,
-    terminal_input, terminal_interrupt, terminal_inventory, terminal_poll, terminal_previews,
-    terminal_reconnect, terminal_rename, terminal_resize, terminal_snapshot, terminal_stop,
+    Preview, Startup, terminal_attach, terminal_create, terminal_detach, terminal_diagnostic,
+    terminal_history, terminal_input, terminal_interrupt, terminal_inventory, terminal_poll,
+    terminal_previews, terminal_reconnect, terminal_rename, terminal_resize, terminal_snapshot,
+    terminal_stop,
 };
 use tokio::net::TcpListener;
 
@@ -140,6 +141,7 @@ fn with_terminal<R: tauri::Runtime>(
             terminal_snapshot,
             terminal_poll,
             terminal_input,
+            terminal_diagnostic,
             terminal_resize,
             terminal_inventory,
             terminal_attach,

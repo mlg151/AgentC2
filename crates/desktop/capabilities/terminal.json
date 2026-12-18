@@ -8,6 +8,7 @@
     "allow-terminal-snapshot",
     "allow-terminal-poll",
     "allow-terminal-input",
+    "allow-terminal-diagnostic",
     "allow-terminal-resize",
     "allow-workspace-snapshot",
     "allow-workspace-export-metadata",
