@@ -13,6 +13,7 @@ fn main() {
             "terminal_snapshot",
             "terminal_poll",
             "terminal_input",
+            "terminal_diagnostic",
             "terminal_resize",
             "workspace_snapshot",
             "workspace_export_metadata",
