@@ -184,13 +184,32 @@ impl Output {
         let sequence = self.mirror.feed(bytes);
         if let Some(tail) = &mut self.startup_tail {
             tail.extend_from_slice(bytes);
-            if STARTUP_MARKERS
+            let found = STARTUP_MARKERS
                 .iter()
-                .any(|marker| tail.windows(marker.len()).any(|window| window == *marker))
-            {
+                .position(|marker| tail.windows(marker.len()).any(|window| window == *marker));
+            if found.is_some() {
                 self.startup_tail = None;
             } else {
                 tail.drain(..tail.len().saturating_sub(STARTUP_TAIL));
+            }
+            // Opt-in: readiness waits for one of these terminal-mode markers. A
+            // packaged run that never becomes ready must say whether any marker
+            // arrived, so this reports the decision rather than the output.
+            if std::env::var_os("AGENTC2_PREVIEW_PTY_DIAGNOSTICS").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "preview PTY startup: {} marker={} tail={}",
+                    if found.is_some() {
+                        "reached"
+                    } else {
+                        "waiting"
+                    },
+                    found.map_or("-", |index| if index == 0 { "smcup" } else { "smkx" }),
+                    self.startup_tail.as_ref().map_or(0, Vec::len),
+                );
             }
         }
         self.publish(Event::Output {
