@@ -288,7 +288,18 @@ wait_window() {
   return 1
 }
 
-dpkg-deb -x "$package" "$fixture/package"
+# The gate hands this script either a DEB or an AppImage; both must be probed
+# because both ship. An AppImage is a squashfs image, so extract it the way its
+# own tooling does and present the same usr/bin layout a DEB gives.
+case "$package" in
+  *.AppImage)
+    ( cd "$fixture" && "$package" --appimage-extract >/dev/null 2>&1 )
+    mv "$fixture/squashfs-root" "$fixture/package"
+    ;;
+  *)
+    dpkg-deb -x "$package" "$fixture/package"
+    ;;
+esac
 if [[ ${AGENTC2_PREVIEW_CHECK_PHONE_HEALTH:-0} == 1 ]]; then
   if "$fixture/package/usr/bin/agentc2-rust-preview" --companion-local-health --companion ignored ignored --ssh-session invalid 22 fixture >"$evidence/health-rejected.log" 2>&1; then
     printf 'Phone health must reject SSH routes\n' >&2; exit 1
