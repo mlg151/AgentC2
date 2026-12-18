@@ -670,7 +670,7 @@ async fn workspace_save_settings(
     cleanup: tauri::State<'_, Option<Arc<agentc2_core::cleanup::CleanupService>>>,
     settings: Value,
     previous: Value,
-) -> Result<(), String> {
+) -> Result<Value, String> {
     let Some(WorkspaceHandle::Store(store)) = workspace.inner() else {
         return Err("Workspace settings are read-only in this preview".into());
     };
@@ -680,7 +680,11 @@ async fn workspace_save_settings(
     let service = cleanup.inner().as_ref().cloned();
     let store = Arc::clone(store);
     async_runtime::spawn_blocking(move || {
-        let save = || {
+        // The reply is the settings actually committed, so the editor can re-arm
+        // its baseline from the write rather than from whatever a reload sees:
+        // a peer update landing during the reload must not become the baseline
+        // for a draft the user is still holding.
+        let save = || -> Result<Value, String> {
             // Compare against the settings the user actually edited, not the
             // current document: a peer projection can land between load and
             // save, and committing the stale draft would propagate a rollback.
@@ -698,7 +702,8 @@ async fn workspace_save_settings(
             }
             store
                 .save_reviewed_settings(&current, &settings)
-                .map_err(|error| format!("Could not save settings: {error}"))
+                .map_err(|error| format!("Could not save settings: {error}"))?;
+            Ok(settings)
         };
         match service {
             Some(service) => service.with_settings_gate(save),
