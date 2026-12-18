@@ -313,10 +313,16 @@ wait_rendered() {
   local deadline=$((SECONDS + 30))
   while ((SECONDS < deadline)); do
     import -window "$window" "$image"
+    # CI installs tesseract 4.1, which reads small text on a full frame poorly:
+    # on the packaged Linux run it returned noise for a screen that plainly
+    # showed the fixture line. Crop to the region asked for, greyscale it and
+    # upscale before OCR; that is what makes 4.1 reliable here.
     if [[ -n $crop ]]; then
-      convert "$image" -crop "$crop" +repage png:- | tesseract stdin stdout --psm 6 >"$evidence/rendered.txt" 2>/dev/null
+      convert "$image" -crop "$crop" +repage -colorspace Gray -resize 200% png:- \
+        | tesseract stdin stdout --psm 6 >"$evidence/rendered.txt" 2>/dev/null
     else
-      tesseract "$image" stdout --psm 6 >"$evidence/rendered.txt" 2>/dev/null
+      convert "$image" -colorspace Gray -resize 200% png:- \
+        | tesseract stdin stdout --psm 6 >"$evidence/rendered.txt" 2>/dev/null
     fi
     if grep -Fq -- "$text" "$evidence/rendered.txt"; then return 0; fi
     # Uniform-block segmentation drops some mixed layouts; page segmentation reads them.
