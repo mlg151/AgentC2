@@ -793,6 +793,22 @@ impl WorkspaceStore {
                     .and_then(Value::as_object_mut)
                 {
                     callsigns.retain(|key, _| !deleted.contains(key.as_str()));
+                    // The layout comes from a polled snapshot, which can be older
+                    // than a callsign a peer projected in the meantime. Keep the
+                    // live value for any session the snapshot does not mention, so
+                    // a layout save cannot republish a rollback as a local edit.
+                    let live = document
+                        .get("workspace")
+                        .and_then(|workspace| workspace.get("situation"))
+                        .and_then(|situation| situation.get("callsigns"))
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    for (key, value) in live {
+                        if !deleted.contains(key.as_str()) && !callsigns.contains_key(&key) {
+                            callsigns.insert(key, value);
+                        }
+                    }
                 }
             }
             let metadata = next
@@ -3419,6 +3435,47 @@ const old = require(path.join(source, 'exercises.cjs')).createExercises({
         settings["opOrders"][0]["mcp"][0] = json!({ "name": "mcp-2", "transport": "stdio" });
         let error = store.save_settings(&settings).unwrap_err();
         assert!(error.to_string().contains("transport"));
+    }
+
+    #[test]
+    fn a_layout_save_keeps_a_callsign_a_peer_projected_in_the_meantime() {
+        let (_dir, store) = test_store();
+        let path = "primary/tmux:hq-012345abcdef";
+        // A peer projects a callsign for a session the open document did not
+        // carry yet, exactly as a shared-record merge would.
+        store
+            .commit_transaction(|document| {
+                document["workspace"]["situation"] = json!({"callsigns": {path: "42"}});
+                Ok(())
+            })
+            .unwrap();
+        // The layout save arrives from a snapshot taken before that projection.
+        let stale = json!({
+            "tabs": [path],
+            "selectedKey": path,
+            "splitKey": null,
+            "metadata": {},
+            "situation": {"callsigns": {}},
+        });
+        store.save_workspace(&stale).unwrap();
+        assert_eq!(
+            store.document().unwrap()["workspace"]["situation"]["callsigns"][&path],
+            json!("42"),
+            "a layout save must not revert a projected callsign"
+        );
+        // A callsign the layout does carry still wins, so the editor can rename.
+        let edited = json!({
+            "tabs": [path],
+            "selectedKey": path,
+            "splitKey": null,
+            "metadata": {},
+            "situation": {"callsigns": {path: "43"}},
+        });
+        store.save_workspace(&edited).unwrap();
+        assert_eq!(
+            store.document().unwrap()["workspace"]["situation"]["callsigns"][&path],
+            json!("43")
+        );
     }
 
     #[test]
