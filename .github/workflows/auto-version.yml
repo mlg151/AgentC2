@@ -10,6 +10,7 @@ on:
         description: Pull request number to version
         required: true
 
+# Probe: no extra permissions.
 permissions:
   contents: write
   pull-requests: read
