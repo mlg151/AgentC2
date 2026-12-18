@@ -658,7 +658,7 @@ JS
 elif [[ ${AGENTC2_PREVIEW_CHECK_ATTENTION:-0} != 1 && ${AGENTC2_PREVIEW_CHECK_CREATE:-0} != 1 ]]; then
   # Toolbar/form interactions can leave focus outside xterm even with the
   # native window focused. Click below the toolbar inside the terminal.
-  xdotool windowfocus --sync "$window" mousemove --window "$window" 480 280 click 1
+  xdotool windowactivate --sync "$window" && xdotool windowfocus --sync "$window" mousemove --window "$window" 480 280 click 1
   sleep 0.3
   xdotool type --delay 40 --clearmodifiers 'AGENTC2'
   xdotool key Return
