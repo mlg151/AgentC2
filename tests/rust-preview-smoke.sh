@@ -703,7 +703,11 @@ else
   # "they arrived but this capture could not be read", which a screenshot alone
   # cannot.
   if ! wait_rendered 'RECEIVED AGENTC2' "$evidence/round-trip.png"; then
-    tmux_cmd capture-pane -p -t "$pane" >"$evidence/round-trip-pane.txt"
+    # Same guard as the fixture check: `pane` is local-only, and on the SSH
+    # route an unset variable under `set -u` would abort before the diagnosis
+    # this block exists to print.
+    target=${pane:-$session}
+    tmux_cmd capture-pane -p -t "$target" >"$evidence/round-trip-pane.txt"
     if grep -Fq 'RECEIVED AGENTC2' "$evidence/round-trip-pane.txt"; then
       printf 'Round-trip: input arrived in the pane, but the screenshot OCR could not read it; see %s\n' "$evidence/round-trip-pane.txt" >&2
     else
