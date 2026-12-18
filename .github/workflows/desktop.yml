@@ -391,10 +391,6 @@ jobs:
       # unconditional import of a Linux-only module, say) gets caught before a
       # packaging job runs. It needs the generated frontend, exactly as a real
       # package does.
-      - uses: actions/setup-node@v7.1.0
-        if: runner.os == 'Windows'
-        with:
-          node-version-file: .nvmrc
       - name: Type-check the Windows desktop shell
         if: runner.os == 'Windows'
         shell: bash
