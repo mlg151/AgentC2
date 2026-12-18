@@ -1961,12 +1961,14 @@ impl Inner {
                 self.reconcile().await?;
             }
         }
-        // Publish only from the connection that is live now. A superseded
-        // connection can still deliver a late frame after its replacement
-        // registered; accepting it would overwrite the live view with older
-        // tabs, and Pull would then see a generation that is not current.
-        if self.is_live_generation(peer_id, generation)
-            && let Ok(mut views) = self.views.lock()
+        // Publish only from the connection that is live now, and decide that
+        // inside the views lock: `status()` takes views before outbound, so
+        // checking liveness first would invert that order. Holding views across
+        // the check makes the "is this the live connection?" answer and the
+        // write one atomic step, so a replacement registering mid-way cannot
+        // be mistaken for the publisher.
+        if let Ok(mut views) = self.views.lock()
+            && self.is_live_generation(peer_id, generation)
         {
             views.insert(
                 peer_id.to_owned(),
@@ -1979,6 +1981,7 @@ impl Inner {
         }
         Ok(())
     }
+
     /// Whether `generation` is the connection that is live for this peer right
     /// now. A superseded connection can still deliver a late frame, so both
     /// publishing a view and reading one must ask this question.
