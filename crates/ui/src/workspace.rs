@@ -441,12 +441,14 @@ enum Export {
 
 /// Status of the settings and layout saves: same shape as `Export`, kept
 /// separate so a metadata save and a settings save never block each other.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum SectionStatus {
     Ready,
     Saving,
     Saved,
-    Failed,
+    /// A save the store refused, carrying the reason so the operator can act on
+    /// it (a stale draft says to reload).
+    Failed(String),
 }
 
 enum MetadataEdit {
@@ -468,6 +470,11 @@ pub(super) fn workspace_panel(
     // metadata and situation so neither is lost.
     let settings_draft: RwSignal<Option<Value>> =
         RwSignal::new(workspace.with_untracked(|workspace| workspace.settings.clone()));
+    // The settings this draft was edited against. A peer update can land between
+    // load and save; sending the original lets the store reject a stale draft
+    // instead of committing it as a fresh local revision.
+    let settings_base: RwSignal<Option<Value>> =
+        RwSignal::new(workspace.with_untracked(|workspace| workspace.settings.clone()));
     let layout_selected: RwSignal<Option<String>> =
         RwSignal::new(workspace.with_untracked(|workspace| workspace.selected_key.clone()));
     let settings_status = RwSignal::new(SectionStatus::Ready);
@@ -487,21 +494,27 @@ pub(super) fn workspace_panel(
                         command: Function,
                         payload: Value,
                         reload: Function,
-                        workspace: RwSignal<Workspace>| {
+                        workspace: RwSignal<Workspace>,
+                        saved: Callback<Value>| {
         status.set(SectionStatus::Saving);
         let reply = serde_json::to_string(&payload)
             .ok()
             .and_then(|text| js_sys::JSON::parse(&text).ok())
             .map(|value| command.call1(&JsValue::UNDEFINED, &value));
         let Some(Ok(reply)) = reply else {
-            status.set(SectionStatus::Failed);
+            status.set(SectionStatus::Failed(String::new()));
             return;
         };
         spawn_local(async move {
-            if JsFuture::from(Promise::resolve(&reply)).await.is_err() {
-                status.set(SectionStatus::Failed);
-                return;
-            }
+            let committed = match JsFuture::from(Promise::resolve(&reply)).await {
+                Ok(value) => value,
+                Err(error) => {
+                    // A refusal carries its reason, including "reload before
+                    // saving"; dropping it leaves the operator with "Failed" only.
+                    status.set(SectionStatus::Failed(error.as_string().unwrap_or_default()));
+                    return;
+                }
+            };
             status.set(SectionStatus::Saved);
             if let Ok(reply) = reload.call0(&JsValue::UNDEFINED)
                 && let Ok(value) = JsFuture::from(Promise::resolve(&reply)).await
@@ -510,6 +523,15 @@ pub(super) fn workspace_panel(
             {
                 workspace.set(fresh);
             }
+            // Re-arm from the value the store committed. A peer update landing
+            // during the reload must not become the baseline for a draft the
+            // operator is still holding, or the next save would erase it.
+            if let Some(settings) = committed
+                .as_string()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            {
+                saved.run(settings);
+            }
             status.set(SectionStatus::Ready);
         });
     };
@@ -517,16 +539,19 @@ pub(super) fn workspace_panel(
     // js_sys::Function is Clone but not Copy, so clone before the captures.
     let reload_for_settings = reload_workspace.clone();
     let reload_for_layout = reload_workspace.clone();
+    let save_base = Callback::new(move |committed: Value| settings_base.set(Some(committed)));
     let save_settings = Callback::new(move |()| {
         let Some(draft) = settings_draft.get_untracked() else {
             return;
         };
+        let previous = settings_base.get_untracked();
         save_section(
             settings_status,
             save_settings_fn.clone(),
-            draft,
+            serde_json::json!({ "settings": draft, "previous": previous }),
             reload_for_settings.clone(),
             workspace,
+            save_base,
         );
     });
     let save_layout = Callback::new(move |()| {
@@ -563,6 +588,7 @@ pub(super) fn workspace_panel(
             payload,
             reload_for_layout.clone(),
             workspace,
+            Callback::new(|_| {}),
         );
     });
     // Draft mutations for the settings editor: every input writes straight
@@ -985,10 +1011,12 @@ pub(super) fn workspace_panel(
                     aria-label="Save the workspace layout"
                     on:click=move |_| save_layout.run(())>"Save layout"</button>
                 <p role="status">{move || match layout_status.get() {
-                    SectionStatus::Ready => "Select a tab, then save to commit the layout to the workspace file.",
-                    SectionStatus::Saving => "Saving the workspace layout…",
-                    SectionStatus::Saved => "Workspace layout saved.",
-                    SectionStatus::Failed => "Could not save the layout. The workspace is unchanged.",
+                    SectionStatus::Ready => "Select a tab, then save to commit the layout to the workspace file.".to_owned(),
+                    SectionStatus::Saving => "Saving the workspace layout…".to_owned(),
+                    SectionStatus::Saved => "Workspace layout saved.".to_owned(),
+                    SectionStatus::Failed(reason) if reason.is_empty() =>
+                        "Could not save the layout. The workspace is unchanged.".to_owned(),
+                    SectionStatus::Failed(reason) => reason,
                 }}</p>
             })}
             <h3>"Cached roster"</h3>
@@ -1017,10 +1045,12 @@ pub(super) fn workspace_panel(
                     <button type="submit" disabled=section_busy
                         aria-label="Save the workspace settings">"Save settings"</button>
                     <p role="status">{move || match settings_status.get() {
-                        SectionStatus::Ready => "Settings changes save to the workspace file.",
-                        SectionStatus::Saving => "Saving the workspace settings…",
-                        SectionStatus::Saved => "Workspace settings saved.",
-                        SectionStatus::Failed => "Could not save the settings. The workspace is unchanged.",
+                        SectionStatus::Ready => "Settings changes save to the workspace file.".to_owned(),
+                        SectionStatus::Saving => "Saving the workspace settings…".to_owned(),
+                        SectionStatus::Saved => "Workspace settings saved.".to_owned(),
+                        SectionStatus::Failed(reason) if reason.is_empty() =>
+                            "Could not save the settings. The workspace is unchanged.".to_owned(),
+                        SectionStatus::Failed(reason) => reason,
                     }}</p>
                 </form>
             })}
