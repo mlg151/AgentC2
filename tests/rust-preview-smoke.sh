@@ -292,9 +292,17 @@ fi
 if [[ -n ${AGENTC2_COMPANION_BUILD:-} && ${AGENTC2_PREVIEW_CHECK_PHONE_PAIR:-0} == 1 ]]; then
   (umask 077; "$executable" --issue-companion-invitation "$fixture/remote-access.json" "$fixture/invitation" >"$fixture/invitation/link.json")
 fi
-if [[ ${AGENTC2_PREVIEW_CHECK_CLOSE:-0} == 1 ]]; then
+# A window manager is required for every mode, not just the close check. Under
+# Xvfb with no WM, xdotool clicks and the app's own set_focus() are not honoured
+# the way a desktop honours them, so the WebView never receives keyboard input:
+# the round-trip step then reports that typed text never reached the pane while
+# the app correctly shows "Connected to tmux". Starting openbox unconditionally
+# makes the probe exercise input the way a user would.
+if command -v openbox >/dev/null; then
   openbox --sm-disable >"$evidence/openbox.log" 2>&1 &
   wm=$!
+  # Let the WM take the display before the window maps.
+  sleep 1
 fi
 # PTY and input diagnostics are opt-in and only report state. Without them a
 # packaged run says "Connected" and loses typed bytes with no reason recorded;
