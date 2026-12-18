@@ -397,16 +397,16 @@ fn unavailable_hosts_and_disabled_theaters_do_not_block_load_or_save() {
     // theater, and cached units for a session that is no longer live.
     let (dir, store) = open_fixture(DEPLOYED);
     let document = store.document().unwrap();
-    // The key set is what matters, not the object's iteration order: JSON
-    // object order follows the file under `preserve_order`.
-    let mut cached_keys = document["cachedUnits"]
+    // A JSON object's key order is not significant, and preserve_order makes
+    // iteration follow the file's order, so assert the key set order-independently.
+    let mut cached_unit_keys = document["cachedUnits"]
         .as_object()
         .unwrap()
         .keys()
         .cloned()
         .collect::<Vec<_>>();
-    cached_keys.sort();
-    assert_eq!(cached_keys, vec!["local", "paused", "primary"]);
+    cached_unit_keys.sort();
+    assert_eq!(cached_unit_keys, vec!["local", "paused", "primary"]);
     // The disabled theater stays in the document but never reaches the
     // projection, and nothing in the store contacts any host.
     let snapshot = store.snapshot().unwrap();
