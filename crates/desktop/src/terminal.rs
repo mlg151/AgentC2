@@ -1609,7 +1609,7 @@ mod native_input_tests {
     /// can observe both: input written through the real PTY reaches it, and an
     /// async wrapper ordering keeps the xterm callback pending.
     #[test]
-    fn native_input_reaches_the_pty_and_async_wrappers_stall_the_callback() {
+    fn native_input_reaches_the_pty_before_and_after_a_resize() {
         let pty = NativePtySystem::default()
             .openpty(PtySize {
                 rows: 24,
@@ -1652,30 +1652,24 @@ mod native_input_tests {
         writer.flush().unwrap();
         assert!(echoed("NATIVE_INPUT"), "typed input never reached the PTY");
 
-        let (callback, completed) = mpsc::channel();
-        let wrapper = |_payload: &[u8]| {
-            let callback = callback.clone();
-            std::thread::spawn(move || {
-                // An async wrapper parks the completion behind another task,
-                // exactly like `async data => { await feed(data); }`.
-                std::thread::sleep(Duration::from_millis(300));
-                let _ = callback.send(());
+        // Input must still reach the PTY after the stream has been resized: the
+        // renderer resizes before it enables typing, so a drop there would look
+        // exactly like "connected but keystrokes ignored". A sleeping thread
+        // proves nothing about that, which is why the earlier version of this
+        // test asserted the wrong thing.
+        pty.master
+            .resize(PtySize {
+                rows: 40,
+                cols: 120,
+                pixel_width: 0,
+                pixel_height: 0,
             })
-        };
-        wrapper(b"WRAPPED\n");
-        assert!(
-            completed.recv_timeout(Duration::from_millis(50)).is_err(),
-            "the harness cannot observe a parked write callback"
-        );
-        assert!(
-            completed.recv_timeout(Duration::from_secs(5)).is_ok(),
-            "write callback never completed"
-        );
-        writer.write_all(b"AFTER_CALLBACK\n").unwrap();
+            .unwrap();
+        writer.write_all(b"AFTER_RESIZE\n").unwrap();
         writer.flush().unwrap();
         assert!(
-            echoed("AFTER_CALLBACK"),
-            "output stopped after the parked write"
+            echoed("AFTER_RESIZE"),
+            "input stopped reaching the PTY after a resize"
         );
     }
 }
