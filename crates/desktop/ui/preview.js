@@ -205,7 +205,7 @@ function mountPeerSync(workspace) {
     <p>Share settings, notes, and session metadata with a paired desktop over the private network. Incoming changes that would remove, disable, or retarget the host an attached terminal or active chat depends on are deferred until that session is released; open tabs only change when you pull them.</p>
     <p data-role="deferred" hidden></p>
     <form data-role="config">
-      <label>Device name <input name="deviceName" maxlength="60"></label>
+      <label>Device name <input name="deviceName" maxlength="80"></label>
       <label>Bind address <input name="bindAddress" size="16" placeholder="127.0.0.1"></label>
       <label>Port <input name="port" type="number" min="0" max="65535" placeholder="0 for any free port"></label>
       <label><input type="checkbox" name="enabled"> Enable desktop sync</label>
@@ -231,6 +231,9 @@ function mountPeerSync(workspace) {
   const say = (text) => { notice.textContent = text; };
   const form = panel.querySelector('form');
   let current;
+  // The port the user configured, which differs from the bound port when 0 is
+  // used to ask the OS for a free one.
+  let configuredPort;
   async function refresh() {
     try {
       current = await invoke('peer_sync_status');
@@ -238,9 +241,10 @@ function mountPeerSync(workspace) {
       say(`Desktop sync unavailable: ${error}`);
       return;
     }
-    const waiting = (current.deferredApply || []).filter(Boolean);
-    deferred.hidden = waiting.length === 0;
-    deferred.textContent = waiting.length ? `Waiting for a session to be released: ${waiting.join(', ')}` : '';
+    // deferredApply is a single reason string or null (Option<String>), not a list.
+    const waiting = typeof current.deferredApply === 'string' ? current.deferredApply : '';
+    deferred.hidden = waiting === '';
+    deferred.textContent = waiting ? `Deferred until this session is released: ${waiting}` : '';
     status.textContent = current.running
       ? `Listening on ${current.address}`
       : current.enabled ? (current.error || 'Enabled, not yet listening') : 'Disabled';
@@ -251,7 +255,9 @@ function mountPeerSync(workspace) {
     if (!form.dataset.dirty) {
       form.deviceName.value = current.deviceName || '';
       form.bindAddress.value = current.bindAddress || '127.0.0.1';
-      form.port.value = current.port || 0;
+      // status.port is the port the listener bound, which is ephemeral for a
+      // saved 0. Keep showing the configured value instead of that.
+      form.port.value = configuredPort ?? current.port ?? 0;
       form.enabled.checked = current.enabled === true;
     }
     peers.replaceChildren(...(current.peers || []).map((peer) => {
@@ -287,13 +293,20 @@ function mountPeerSync(workspace) {
   form.onsubmit = async (event) => {
     event.preventDefault();
     const data = new FormData(form);
+    const port = Number(data.get('port'));
+    const save = form.querySelector('button[type=submit]');
+    if (save.disabled) return;
+    save.disabled = true;
     try {
       await invoke('peer_sync_configure', { config: {
         enabled: data.get('enabled') === 'on',
         deviceName: data.get('deviceName'), bindAddress: data.get('bindAddress'),
-        port: Number(data.get('port')),
+        port,
       } });
+      configuredPort = port;
+      delete form.dataset.dirty;
     } catch (error) { say(String(error)); }
+    finally { save.disabled = false; }
     void refresh();
   };
   const connectForm = panel.querySelector('form[data-role=connect]');
