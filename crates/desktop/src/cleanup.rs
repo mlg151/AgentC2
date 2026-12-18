@@ -53,6 +53,22 @@ fn route_for(document: &Value, host_id: &str) -> io::Result<Route> {
     })
 }
 
+/// The deployed chat bootstrap key: host ID plus the current connection,
+/// so changing an SSH endpoint cannot reuse a stale bootstrap decision.
+pub(crate) fn host_connection_key(store: &WorkspaceStore, host_id: &str) -> io::Result<String> {
+    let document = store
+        .document()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    let route = route_for(&document, host_id)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    let connection = if route.local {
+        "local".to_string()
+    } else {
+        format!("ssh/{}/{}", route.target, route.port)
+    };
+    Ok(format!("{host_id}/{connection}"))
+}
+
 fn enabled_hosts(document: &Value) -> Vec<(String, String)> {
     document
         .get("settings")
@@ -82,6 +98,32 @@ fn enabled_hosts(document: &Value) -> Vec<(String, String)> {
 /// transfer deadline, everything else the short probe), and the exchange
 /// itself is the deployed `python3 -` / `ssh … python3 -` call with the
 /// deployed `{ok, result|error}` envelope parsing.
+/// Resolve and run one deployed host payload for the orchestration adapter.
+/// `InvalidInput` means host/payload validation failed before the helper was
+/// spawned; other errors may have uncertain delivery and must not be retried.
+pub(crate) fn run_host_payload(
+    store: &WorkspaceStore,
+    payload: &Value,
+    host_id: &str,
+) -> io::Result<Value> {
+    let document = store
+        .document()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    let route = route_for(&document, host_id)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    let mut payload = payload.clone();
+    let action = payload
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let provider = payload
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    run_helper(&route, &mut payload, &action, provider.as_deref())
+}
+
 fn run_helper(
     route: &Route,
     payload: &mut Value,
