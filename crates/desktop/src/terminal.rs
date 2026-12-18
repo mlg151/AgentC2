@@ -1335,6 +1335,15 @@ impl Terminal {
     }
 }
 
+/// Diagnostics are opt-in and only report state; they never change behaviour.
+fn trace_pty_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("AGENTC2_PREVIEW_PTY_DIAGNOSTICS").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(super) enum Snapshot {
@@ -1353,6 +1362,10 @@ pub(super) enum Snapshot {
         sequence: u64,
         cols: u16,
         rows: u16,
+        /// Opt-in: the renderer's diagnostics read this to decide whether to
+        /// report why input was dropped. Always false unless the operator set
+        /// AGENTC2_PREVIEW_PTY_DIAGNOSTICS.
+        diagnostics: bool,
     },
 }
 
@@ -1391,6 +1404,7 @@ pub(super) async fn terminal_snapshot(preview: State<'_, Preview>) -> Result<Sna
                 sequence: frame.sequence,
                 cols: frame.cols,
                 rows: frame.rows,
+                diagnostics: trace_pty_enabled(),
             };
             terminal.view = Some(view);
             Ok(snapshot)

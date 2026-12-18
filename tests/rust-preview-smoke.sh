@@ -296,7 +296,10 @@ if [[ ${AGENTC2_PREVIEW_CHECK_CLOSE:-0} == 1 ]]; then
   openbox --sm-disable >"$evidence/openbox.log" 2>&1 &
   wm=$!
 fi
-"$executable" "${launch[@]}" >"$evidence/native.log" 2>&1 &
+# PTY and input diagnostics are opt-in and only report state. Without them a
+# packaged run says "Connected" and loses typed bytes with no reason recorded;
+# the packaging branch already runs with them on.
+AGENTC2_PREVIEW_PTY_DIAGNOSTICS=1 "$executable" "${launch[@]}" >"$evidence/native.log" 2>&1 &
 pid=$!
 window=$(wait_window)
 
