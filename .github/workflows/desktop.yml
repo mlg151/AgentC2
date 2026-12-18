@@ -739,6 +739,25 @@ jobs:
           pattern: AgentC2-*
           path: release-assets
           merge-multiple: true
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: Rust-*
+          path: rust-runtime-evidence
+      # A single matching artifact is extracted directly into this path.
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: Linux-SSH-QA
+          path: rust-runtime-evidence/Linux-SSH-QA
+      - name: Bundle tested native runtime evidence
+        run: |
+          for target in win-x64 linux-x64 mac-x64 mac-arm64; do
+            test -d "rust-runtime-evidence/Rust-Packages-$target"
+          done
+          for target in win-x64 mac-x64 mac-arm64; do
+            test -d "rust-runtime-evidence/Rust-Packaged-QA-$target"
+          done
+          test -d rust-runtime-evidence/Linux-SSH-QA
+          zip -qr release-assets/rust-runtime-evidence.zip rust-runtime-evidence
       - name: Publish checked packages
         env:
           GH_TOKEN: ${{ github.token }}

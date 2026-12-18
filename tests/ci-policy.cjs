@@ -45,6 +45,9 @@ const workflow = require('js-yaml').load(fs.readFileSync(path.join(__dirname, '.
 assert.equal(workflow.jobs['quality-gate'].if, 'always()');
 assert.deepEqual([...workflow.jobs['quality-gate'].needs].sort(), Object.keys(success).sort());
 assert.deepEqual(workflow.jobs.release.needs, ['quality-gate']);
+const qaDownload = workflow.jobs.release.steps.find((step) => step.with?.pattern === 'Linux-SSH-QA');
+assert.equal(qaDownload?.with?.path, 'rust-runtime-evidence/Linux-SSH-QA');
+assert.ok(workflow.jobs.release.steps.find((step) => step.name === 'Bundle tested native runtime evidence')?.run?.includes('test -d rust-runtime-evidence/Linux-SSH-QA'));
 assert.equal(workflow.jobs.desktop.strategy['fail-fast'], false);
 assert.equal(workflow.jobs.desktop.strategy.matrix.include.length, 4);
 const android = workflow.jobs.android.steps;
