@@ -567,14 +567,23 @@ JS
     sleep 0.3
     import -window "$window" "$evidence/workspace-project-form.png"
     read -r project_x project_y < <(preview_ocr "$evidence/workspace-project-form.png" "" tsv |
-      awk '$1 == 5 && $12 == "Fixture" { x=int($7 + $9 / 2); y=int($8 + $10 / 2) } END { if (y) print x, y }')
+      awk '$1 == 5 && $12 == "Project" { x=int($7 + $9 / 2); y=int($8 + $10 / 2) } END { if (y) print x, y }')
+    # WebKitGTK does not reliably focus the mounted input when it is clicked;
+    # the associated label provides the native focus path.
     xdotool mousemove --window "$window" "$project_x" "$project_y" click 1
     xdotool windowfocus --sync "$window"
     sleep 0.1
     xdotool key ctrl+a
     xdotool type --clearmodifiers 'Offline project'
     xdotool key Return
-    wait_rendered 'Workspace copy exported.' "$evidence/workspace-project-export.png" '285x540+0+110'
+    # The snapshot reloads the form after export, leaving the status below the
+    # current scroll position. Assert the exported file rather than that text.
+    for _ in {1..150}; do
+      if [[ -f $export_copy ]]; then break; fi
+      sleep 0.2
+    done
+    [[ -f $export_copy ]]
+    import -window "$window" "$evidence/workspace-project-export.png"
     node - "$workspace" "$export_copy" <<'JS'
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
