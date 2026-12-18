@@ -93,9 +93,13 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   let requestedSize;
 
   // Opt-in: name why typed bytes were dropped instead of losing them
-  // silently. The guard still decides; this only reports first.
+  // silently. This is purely observational: it must never alter the status the
+  // operator relies on, and must never throw into the input path, or a
+  // diagnostic could disable stdin after a write that actually succeeded.
   const noteInput = frame.diagnostics
-    ? (reason) => setStatus(`Waiting for tmux… input ${reason}`)
+    ? (reason) => {
+        try { console.debug(`preview input ${reason}`); } catch { /* ignore */ }
+      }
     : () => {};
 
   function input(bytes) {
@@ -114,11 +118,11 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
       for (let offset = 0; offset < bytes.length && acceptingInput && !inputFailed && !signal.aborted; offset += INPUT_CHUNK) {
         try {
           await invoke('terminal_input', { bytes: Array.from(bytes.subarray(offset, offset + INPUT_CHUNK)) });
-          noteInput(`sent ${bytes.length} bytes`);
         } catch (error) {
           noteInput(`rejected: ${error}`);
           throw error;
         }
+        noteInput(`sent ${bytes.length} bytes`);
       }
     }).catch(error => {
       inputFailed = true;
