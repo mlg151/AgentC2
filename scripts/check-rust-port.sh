@@ -11,7 +11,9 @@ step() {
     printf 'ok   %s\n' "$name"
   else
     printf 'FAIL %s\n' "$name"
-    tail -8 /tmp/rust-port-gate.log
+    # A --quiet cargo run prints the failing test, its panic and the assertion
+    # in one block; tail -8 cut that block off and left the gate unreportable.
+    tail -40 /tmp/rust-port-gate.log
     fail=1
   fi
 }
