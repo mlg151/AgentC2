@@ -401,6 +401,18 @@ fn archive_session_option(id: &str, option: &str) -> Result<String, String> {
     Err("Tmux session ownership could not be verified; refresh before acting".to_owned())
 }
 
+/// Whether the session still exists. A scan lists the server and then reads each
+/// session; a session that ends in between — another test's fixture, or a
+/// client exiting — cannot belong to this worktree, so its missing option is
+/// "not ours" rather than uncertainty. Anything else stays fatal.
+fn archive_session_vanished(id: &str) -> bool {
+    let args = ["has-session", "-t", id].map(OsStr::new);
+    matches!(
+        run_capped("tmux", &args, None, TMUX_TIMEOUT, 1024, STDERR_LIMIT),
+        Ok(Outcome::Done { code, .. }) if code != 0
+    )
+}
+
 fn tmux_available() -> bool {
     let (code, _, _) = run_tolerant("tmux", &["-V"], TMUX_TIMEOUT);
     code != 127
@@ -1476,8 +1488,19 @@ impl Service {
                 active = true;
                 break;
             }
-            let worktree = archive_session_option_state(&id, "@hq_worktree")?;
-            let session_cwd = archive_session_option_state(&id, "@hq_cwd")?;
+            let (worktree, session_cwd) = match (
+                archive_session_option_state(&id, "@hq_worktree"),
+                archive_session_option_state(&id, "@hq_cwd"),
+            ) {
+                (Ok(worktree), Ok(cwd_state)) => (worktree, cwd_state),
+                _ if archive_session_vanished(&id) => continue,
+                _ => {
+                    return Err(
+                        "Tmux session ownership could not be verified; refresh before acting"
+                            .to_owned(),
+                    );
+                }
+            };
             if worktree.as_deref() == Some(operation_id) || session_cwd.as_deref() == Some(&*cwd) {
                 active = true;
                 break;
