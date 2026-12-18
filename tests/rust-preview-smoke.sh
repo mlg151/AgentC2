@@ -701,7 +701,24 @@ elif [[ ${AGENTC2_PREVIEW_CHECK_ATTENTION:-0} != 1 && ${AGENTC2_PREVIEW_CHECK_CR
   if [[ -n $wm ]]; then
     xdotool windowactivate --sync "$window" || true
   fi
-  xdotool windowfocus --sync "$window" mousemove --window "$window" 480 280 click 1
+  # Click on the terminal text itself. The xterm canvas is only the strip that
+  # holds the pane's own lines: on the packaged layout it starts around x=300
+  # and occupies roughly y=150..175, so a click anywhere below it (the old
+  # fixed 480,280) lands in empty window space. That still focuses the window,
+  # which is why the failure looked like "keys were typed but never arrived"
+  # while the app reported a connected, focused terminal.
+  #
+  # Locate the fixture line through OCR and fall back to the middle of the
+  # canvas. Both the substitution and `read` can fail (OCR abstains, or the crop
+  # yields no match, making `read` hit EOF), so absorb the status: under
+  # `set -e` either one would abort before the fallback ran.
+  round_xy=$(preview_ocr "$evidence/connected.png" "" tsv 2>/dev/null |
+    awk '$1 == 5 && $12 == "READY" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }') || true
+  read -r round_x round_y <<<"${round_xy:-}" || true
+  round_x=${round_x:-400}
+  round_y=${round_y:-160}
+  printf 'Round-trip: clicking terminal text at %s,%s\n' "$round_x" "$round_y" >&2
+  xdotool mousemove --window "$window" "$round_x" "$round_y" click 1
   xdotool type --clearmodifiers 'AGENTC2'
   sleep 0.5
   xdotool key Return
