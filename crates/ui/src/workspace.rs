@@ -468,6 +468,11 @@ pub(super) fn workspace_panel(
     // metadata and situation so neither is lost.
     let settings_draft: RwSignal<Option<Value>> =
         RwSignal::new(workspace.with_untracked(|workspace| workspace.settings.clone()));
+    // The settings this draft was edited against. A peer update can land between
+    // load and save; sending the original lets the store reject a stale draft
+    // instead of committing it as a fresh local revision.
+    let settings_base: RwSignal<Option<Value>> =
+        RwSignal::new(workspace.with_untracked(|workspace| workspace.settings.clone()));
     let layout_selected: RwSignal<Option<String>> =
         RwSignal::new(workspace.with_untracked(|workspace| workspace.selected_key.clone()));
     let settings_status = RwSignal::new(SectionStatus::Ready);
@@ -521,10 +526,11 @@ pub(super) fn workspace_panel(
         let Some(draft) = settings_draft.get_untracked() else {
             return;
         };
+        let previous = settings_base.get_untracked();
         save_section(
             settings_status,
             save_settings_fn.clone(),
-            draft,
+            serde_json::json!({ "settings": draft, "previous": previous }),
             reload_for_settings.clone(),
             workspace,
         );

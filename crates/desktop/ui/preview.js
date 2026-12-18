@@ -670,7 +670,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     () => invoke('terminal_history').then(JSON.stringify),
     (key, field, value) => invoke('workspace_export_metadata', { key, edit: { [field]: value } }),
     () => invoke('workspace_snapshot').then(JSON.stringify),
-    (settings) => invoke('workspace_save_settings', { settings }),
+    (payload) => invoke('workspace_save_settings', payload),
     (layout) => invoke('workspace_save_layout', { layout }),
     () => invoke('local_host_resources').then(JSON.stringify),
     (session, signature) => invoke('attention_acknowledge', { session, signature }),

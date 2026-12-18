@@ -669,6 +669,7 @@ async fn workspace_save_settings(
     workspace: tauri::State<'_, Option<WorkspaceHandle>>,
     cleanup: tauri::State<'_, Option<Arc<agentc2_core::cleanup::CleanupService>>>,
     settings: Value,
+    previous: Value,
 ) -> Result<(), String> {
     let Some(WorkspaceHandle::Store(store)) = workspace.inner() else {
         return Err("Workspace settings are read-only in this preview".into());
@@ -680,17 +681,23 @@ async fn workspace_save_settings(
     let store = Arc::clone(store);
     async_runtime::spawn_blocking(move || {
         let save = || {
-            let previous = store
+            // Compare against the settings the user actually edited, not the
+            // current document: a peer projection can land between load and
+            // save, and committing the stale draft would propagate a rollback.
+            let current = store
                 .current_document()
                 .map_err(|error| error.to_string())?["settings"]
                 .clone();
-            if settings["opOrders"] != previous["opOrders"] {
+            if previous != current {
+                return Err("Settings changed on another desktop; reload before saving".into());
+            }
+            if settings["opOrders"] != current["opOrders"] {
                 return Err(
                     "OpOrders must be edited through their review panel; reload settings".into(),
                 );
             }
             store
-                .save_reviewed_settings(&previous, &settings)
+                .save_reviewed_settings(&current, &settings)
                 .map_err(|error| format!("Could not save settings: {error}"))
         };
         match service {

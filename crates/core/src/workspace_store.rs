@@ -3422,6 +3422,37 @@ const old = require(path.join(source, 'exercises.cjs')).createExercises({
     }
 
     #[test]
+    fn a_settings_draft_edited_before_a_peer_update_is_refused() {
+        let (_dir, store) = test_store();
+        // The editor loads this state and the user starts editing it.
+        let edited_from = store.document().unwrap()["settings"].clone();
+        let mut draft = edited_from.clone();
+        draft["notifications"] = json!(true);
+        // Meanwhile a peer projection lands, so the document moves on.
+        let mut projected = edited_from.clone();
+        projected["notifications"] = json!(false);
+        projected["presets"][0]["name"] = json!("From the peer");
+        store.save_settings(&projected).unwrap();
+
+        // Saving the stale draft must be refused rather than overwriting the
+        // projection: the caller's baseline is no longer current.
+        let error = store
+            .save_reviewed_settings(&edited_from, &draft)
+            .expect_err("a stale draft must be refused");
+        assert!(error.to_string().contains("changed"), "unexpected: {error}");
+        assert_eq!(
+            store.document().unwrap()["settings"]["presets"][0]["name"],
+            json!("From the peer"),
+            "the peer projection must survive"
+        );
+        // With the current baseline the same edit is accepted.
+        let current = store.document().unwrap()["settings"].clone();
+        let mut fresh = current.clone();
+        fresh["notifications"] = json!(true);
+        store.save_reviewed_settings(&current, &fresh).unwrap();
+    }
+
+    #[test]
     fn metadata_summary_projects_the_live_document() {
         let (_dir, store) = test_store();
         let key = "default/tmux:unit-000000000000";
