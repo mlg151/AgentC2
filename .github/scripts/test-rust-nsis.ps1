@@ -1,0 +1,208 @@
+param([Parameter(Mandatory)][string]$BundleDir)
+$ErrorActionPreference = 'Stop'
+
+function Invoke-WSL {
+  & wsl.exe --exec @args
+  if ($LASTEXITCODE -ne 0) { throw "wsl.exe failed ($LASTEXITCODE): $args" }
+}
+
+function Parse-ClientSize([string[]]$lines) {
+  if ($lines.Count -ne 1) { return }
+  $parsed = [regex]::Match($lines[0], '\A(?<client>[1-9][0-9]*) (?<cols>[1-9][0-9]*) (?<rows>[1-9][0-9]*)\z')
+  if ($parsed.Success) { return $parsed }
+}
+
+if ((Parse-ClientSize @()).Success -or (Parse-ClientSize @('123 80 24', '124 80 24')).Success -or
+    (Parse-ClientSize @('banner')).Success -or (Parse-ClientSize @('123 80 24')).Groups['cols'].Value -ne '80') {
+  throw 'WSL client size parser self-check failed'
+}
+
+$packages = @(Get-ChildItem -LiteralPath (Join-Path $BundleDir 'nsis') -Filter '*.exe' -File)
+if ($packages.Count -ne 1 -or $packages[0].Length -eq 0) { throw "Expected exactly one nonempty NSIS installer under $BundleDir/nsis" }
+if ((Invoke-WSL printenv WSL_DISTRO_NAME) -ne 'AgentC2-CI') { throw 'NSIS PTY probe requires the disposable AgentC2-CI WSL distro as default' }
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class PreviewWindow {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+    [StructLayout(LayoutKind.Sequential)] public struct Point { public int x, y; }
+    [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr window, ref Point point);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, UIntPtr extra);
+    [StructLayout(LayoutKind.Sequential)] struct GUIThreadInfo {
+        public int size, flags;
+        public IntPtr active, focus, capture, menuOwner, moveSize, caret;
+        public int left, top, right, bottom;
+    }
+    [DllImport("user32.dll", SetLastError=true)] static extern bool GetGUIThreadInfo(uint thread, ref GUIThreadInfo info);
+    [DllImport("user32.dll")] static extern bool IsChild(IntPtr parent, IntPtr window);
+    public static string Focus(IntPtr window) {
+        var info = new GUIThreadInfo { size = Marshal.SizeOf(typeof(GUIThreadInfo)) };
+        if (!GetGUIThreadInfo(0, ref info)) return "focus lookup failed: " + Marshal.GetLastWin32Error();
+        return "foreground=" + (info.active == window) + " focused=" + (info.focus != IntPtr.Zero)
+            + " childFocused=" + IsChild(window, info.focus);
+    }
+}
+'@
+
+$evidence = New-Item -ItemType Directory -Force 'test-results/rust-nsis'
+$retained = New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP 'rust-tested-packages')
+$installer = Join-Path $retained $packages[0].Name
+Copy-Item -LiteralPath $packages[0].FullName -Destination $installer
+$hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+"$hash  $($packages[0].Name)`n" | Set-Content (Join-Path $retained 'SHA256SUMS.txt') -Encoding utf8 -NoNewline
+$install = Join-Path $env:RUNNER_TEMP "rust-nsis-$PID"
+$setup = Start-Process -FilePath $installer -ArgumentList "/S /D=$install" -Wait -PassThru
+if ($setup.ExitCode -ne 0) { throw "NSIS installer exited $($setup.ExitCode): $($packages[0].FullName)" }
+$executable = Join-Path $install 'agentc2-rust-preview.exe'
+if (!(Test-Path -LiteralPath $executable -PathType Leaf)) { throw "NSIS did not install $executable" }
+# PE signature offset, then the COFF Machine field (IMAGE_FILE_MACHINE_AMD64).
+$binary = [IO.BinaryReader]::new([IO.File]::OpenRead($executable))
+try {
+  $binary.BaseStream.Position = 0x3c
+  $binary.BaseStream.Position = $binary.ReadUInt32()
+  if ($binary.ReadUInt32() -ne 0x4550 -or $binary.ReadUInt16() -ne 0x8664) { throw "Expected an x64 Windows executable: $executable" }
+} finally { $binary.Dispose() }
+
+$session = "nsis-$PID"
+$fixture = Invoke-WSL mktemp /tmp/agentc2-nsis.XXXXXXXX
+if ($fixture -notmatch '^/tmp/agentc2-nsis\.[A-Za-z0-9]{8}$') { throw "Unexpected WSL fixture path: '$fixture'" }
+$app = $null
+try {
+  # Pass source on stdin, not through PowerShell -> wsl.exe -> tmux shell quoting.
+  $source = @'
+import termios, time
+fd = 0
+attrs = termios.tcgetattr(fd)
+attrs[3] &= ~termios.ECHO
+termios.tcsetattr(fd, termios.TCSANOW, attrs)
+print("FIXTURE READY", flush=True)
+token = input()
+print("RECEIVED AGENTC2" if token == "AGENTC2" else "UNEXPECTED " + repr(token), flush=True)
+time.sleep(120)
+'@
+  $source | wsl.exe --exec tee $fixture | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'Could not write the disposable WSL pane fixture' }
+  $paneId = Invoke-WSL tmux -f /dev/null new-session -dP -F '#{pane_id}' -s $session python3 $fixture
+  if ($paneId -notmatch '^%[0-9]+$' -or (Invoke-WSL tmux display-message -p -t $paneId '#{session_name}') -ne $session) {
+    throw "Unexpected WSL tmux pane '$paneId' for fixture '$session'"
+  }
+  Invoke-WSL tmux set-option -t "=${session}:" status off
+  $deadline = [DateTime]::UtcNow.AddSeconds(10)
+  do {
+    $pane = Invoke-WSL tmux capture-pane -p -t $paneId
+    if ($pane -ccontains 'FIXTURE READY') { break }
+    Start-Sleep -Milliseconds 200
+  } while ([DateTime]::UtcNow -lt $deadline)
+  $pane | Out-File (Join-Path $evidence 'tmux-before-input.txt')
+  if ($pane -cnotcontains 'FIXTURE READY') { throw "WSL fixture did not start in $paneId; see $evidence" }
+  $savedDiagnostics = $env:AGENTC2_PREVIEW_PTY_DIAGNOSTICS
+  try {
+    $env:AGENTC2_PREVIEW_PTY_DIAGNOSTICS = '1'
+    $app = Start-Process -FilePath $executable -ArgumentList '--local-session', $session -PassThru -RedirectStandardOutput (Join-Path $evidence 'native.log') -RedirectStandardError (Join-Path $evidence 'native-stderr.log')
+  } finally { $env:AGENTC2_PREVIEW_PTY_DIAGNOSTICS = $savedDiagnostics }
+
+  $deadline = [DateTime]::UtcNow.AddSeconds(40)
+  do {
+    if ($app.HasExited) { throw "Installed preview exited $($app.ExitCode) before showing its window" }
+    $app.Refresh()
+    $window = $app.MainWindowHandle
+    if ($window -ne [IntPtr]::Zero -and $app.MainWindowTitle -eq 'AgentC2 Rust Preview') { break }
+    Start-Sleep -Milliseconds 200
+  } while ([DateTime]::UtcNow -lt $deadline)
+  if ($window -eq [IntPtr]::Zero -or $app.MainWindowTitle -ne 'AgentC2 Rust Preview') { throw "Installed preview window did not map (pid $($app.Id), title '$($app.MainWindowTitle)'; see $evidence)" }
+  "Mapped window: $($app.MainWindowTitle) (pid $($app.Id), HWND $window)"
+
+  # Wait for the real WSL attachment and initial xterm fit, not just a native frame.
+  $clientFormat = '#{client_pid} #{client_width} #{client_height}'
+  # Accept the attachment as soon as it exists. 100x30 is the seed size the
+  # window may legitimately fit to, so requiring a different size here would
+  # reject a healthy client; the resize assertion below proves the fit instead.
+  $deadline = [DateTime]::UtcNow.AddSeconds(30)
+  $rawBefore = @()
+  do {
+    $rawBefore = @(Invoke-WSL tmux list-clients -t "=$session" -F $clientFormat)
+    $before = Parse-ClientSize $rawBefore
+    if ($before) { break }
+    $before = $null
+    Start-Sleep -Milliseconds 200
+  } while ([DateTime]::UtcNow -lt $deadline)
+  if (!$before) {
+    # Record what the window actually showed before failing, so the next run
+    # says why instead of only "no client".
+    try {
+      Add-Type -AssemblyName System.Drawing
+      $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+      $shot = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+      $graphics = [System.Drawing.Graphics]::FromImage($shot)
+      $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+      $shot.Save((Join-Path $evidence 'attach-failed.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+      $graphics.Dispose(); $shot.Dispose()
+    } catch { "Screenshot unavailable: $_" | Out-File (Join-Path $evidence 'attach-failed-error.txt') }
+    "exited=$($app.HasExited) title=$($app.MainWindowTitle) raw=[$($rawBefore -join ';')]" | Out-File (Join-Path $evidence 'attach-failed-state.txt')
+    # Record whether this runner's WSL gives the packaged preview a terminal
+    # and which WSL-side tmux clients exist, beside the screenshot, so the next
+    # failure states what the preview could see instead of leaving it to
+    # inference. A PTY spawned by the app is a separate question from this
+    # probe's own stdio, so this is evidence, not a verdict.
+    try {
+      $wslTty = & wsl.exe --exec sh -c 'if [ -t 0 ] || [ -t 1 ]; then echo tty; else echo no-tty; fi' 2>&1
+      "wsl stdio isatty: $wslTty" | Out-File -Append (Join-Path $evidence 'attach-failed-state.txt')
+      $clients = & wsl.exe --exec tmux list-clients -F '#{client_pid} #{client_width} #{client_height}' 2>&1
+      "wsl tmux clients: $clients" | Out-File -Append (Join-Path $evidence 'attach-failed-state.txt')
+    } catch { "wsl stdio probe failed: $_" | Out-File -Append (Join-Path $evidence 'attach-failed-state.txt') }
+    throw "Installed preview did not attach a WSL tmux client (pid/width/height: '$rawBefore'); see $evidence/attach-failed.png"
+  }
+  $clientPid = [int]$before.Groups['client'].Value
+  $columns = [int]$before.Groups['cols'].Value
+  $rows = [int]$before.Groups['rows'].Value
+  "WSL tmux client before input: $($before.Value)" | Tee-Object -FilePath (Join-Path $evidence 'input-focus.txt')
+
+  $null = (New-Object -ComObject WScript.Shell).AppActivate($app.Id)
+  if ([PreviewWindow]::GetForegroundWindow() -ne $window) { throw 'Installed preview does not have keyboard focus; runner needs an interactive Windows desktop' }
+  # The foreground HWND alone does not focus WebView2 / xterm. Click inside
+  # the terminal pane (right of the sidebar, clear of toolbar and controls).
+  $originalCursor = [System.Windows.Forms.Cursor]::Position
+  $point = New-Object 'PreviewWindow+Point'
+  $point.x = 480
+  $point.y = 280
+  if (![PreviewWindow]::ClientToScreen($window, [ref]$point)) { throw 'Could not locate the preview terminal pane' }
+  try {
+    [System.Windows.Forms.Cursor]::Position = [System.Drawing.Point]::new($point.x, $point.y)
+    [PreviewWindow]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    [PreviewWindow]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    [PreviewWindow]::Focus($window) | Tee-Object -Append -FilePath (Join-Path $evidence 'input-focus.txt')
+    [System.Windows.Forms.SendKeys]::SendWait('AGENTC2{ENTER}')
+    [PreviewWindow]::Focus($window) | Tee-Object -Append -FilePath (Join-Path $evidence 'input-focus.txt')
+  } finally { [System.Windows.Forms.Cursor]::Position = $originalCursor }
+  $deadline = [DateTime]::UtcNow.AddSeconds(15)
+  do {
+    $pane = Invoke-WSL tmux capture-pane -p -t $paneId
+    if ($pane -ccontains 'RECEIVED AGENTC2' -or ($pane -cmatch '^UNEXPECTED ')) { break }
+    Start-Sleep -Milliseconds 200
+  } while ([DateTime]::UtcNow -lt $deadline)
+  $pane | Out-File (Join-Path $evidence 'tmux-pane.txt')
+  if ($pane -cnotcontains 'RECEIVED AGENTC2') { throw 'Native keyboard input did not round-trip through the installed preview to WSL tmux; see tmux-pane.txt' }
+
+  # SWP_NOMOVE | SWP_NOZORDER: resize the actual window, not the PTY directly.
+  if (![PreviewWindow]::SetWindowPos($window, [IntPtr]::Zero, 0, 0, 720, 440, 0x0006)) { throw 'Native preview resize failed' }
+  $deadline = [DateTime]::UtcNow.AddSeconds(15)
+  do {
+    $rawAfter = @(Invoke-WSL tmux list-clients -t "=$session" -F $clientFormat)
+    $after = Parse-ClientSize $rawAfter
+    # The preview fits a client it owns by releasing it and attaching its
+    # replacement at the new size, so the PID changes; one client remains.
+    if ($after -and [int]$after.Groups['client'].Value -ne $clientPid -and [int]$after.Groups['cols'].Value -lt $columns -and [int]$after.Groups['rows'].Value -lt $rows) { break }
+    $after = $null
+    Start-Sleep -Milliseconds 200
+  } while ([DateTime]::UtcNow -lt $deadline)
+  "WSL tmux client pid/width/height: '$($before.Value)' -> '$rawAfter'" | Tee-Object -FilePath (Join-Path $evidence 'resize.txt')
+  if (!$after) { throw 'Windows preview resize did not refit the WSL tmux client' }
+  'PASS installed NSIS preview mapped, native keyboard reached WSL tmux, and native resize changed PTY dimensions'
+} finally {
+  if ($app -and !$app.HasExited) { Stop-Process -InputObject $app -Force }
+  & wsl.exe --exec tmux kill-session -t "=$session" 2>$null
+  & wsl.exe --exec rm -- $fixture
+}

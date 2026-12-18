@@ -1,5 +1,6 @@
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
+import { WebLinksAddon } from '@xterm/addon-web-links';
 import '@xterm/xterm/css/xterm.css';
 import './preview.css';
 
@@ -8,11 +9,50 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const encoder = new TextEncoder();
 const INPUT_CHUNK = 16 * 1024;
 const INPUT_LIMIT = 4 * INPUT_CHUNK;
+// Same scope the deployed renderer forwards; a remote target is never tunnelled.
+const LOOPBACK = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):\d{1,5}(?=[/?#]|$)/i;
+
+// Clicking a link in terminal output must go through the managed tunnel, the
+// way the deployed pane does; a new webview is denied outright, so opening the
+// URL locally would point at the wrong machine's loopback port.
+export function tunnelLink(call, name, uri, setStatus) {
+  if (!LOOPBACK.test(uri)) return false;
+  call('terminal_dev_url', { name, url: uri }).then(
+    (mapped) => setStatus(`Tunnel ready: ${mapped}`),
+    (error) => setStatus(`Tunnel failed: ${error}`),
+  );
+  return true;
+}
+
+// While a startup stage is pending, report whether the event loop is still
+// running. A timer that keeps firing means the promise is wedged (a missing
+// xterm callback); a timer that stops means the renderer itself stopped.
+function heartbeat(stage, setStatus) {
+  let beats = 0;
+  const timer = setInterval(() => {
+    beats += 1;
+    setStatus(`Waiting for tmux… ${stage}; event loop alive (${beats} heartbeat${beats === 1 ? '' : 's'})`);
+  }, 1000);
+  return () => { clearInterval(timer); return beats; };
+}
+
+// A stalled IPC promise or xterm parser callback must not leave the view in
+// Waiting forever. Do not proceed to input or resize when a startup stage fails.
+async function awaitTerminalStartup(promise, deadline, stage) {
+  let timer;
+  try {
+    return await Promise.race([promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Timed out waiting for tmux (${stage})`)), Math.max(0, deadline - performance.now()));
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 async function snapshot(signal, setCanDetach) {
   const deadline = performance.now() + 10_000;
   do {
-    const frame = await invoke('terminal_snapshot');
+    const frame = await awaitTerminalStartup(invoke('terminal_snapshot'), deadline, 'snapshot response');
     if (signal.aborted) return;
     setCanDetach(frame.detachable === true, frame.detachable === true || frame.status === 'closed');
     if (frame.status === 'closed') throw new Error(`tmux connection closed (client exit ${frame.code})`);
@@ -34,63 +74,43 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
     return;
   }
 
+  // Mirror the deployed terminal: a loopback link goes through the managed
+  // tunnel so a forwarded port works from the app, and anything else is denied
+  // rather than opening a second webview. Detection is left to the addon so the
+  // shipped `linkHandler` keeps its click-through behavior.
+  const openTunnel = (uri) => tunnelLink(invoke, frame.name, uri, setStatus);
   const term = new Terminal({ disableStdin: true, theme: { background: '#101719', foreground: '#e3f1ee' } });
   const fit = new FitAddon();
   term.loadAddon(fit);
+  term.loadAddon(new WebLinksAddon((event, uri) => {
+    event.preventDefault();
+    openTunnel(uri);
+  }));
   container.hidden = false;
   term.open(container);
-  const tools = document.createElement('div');
-  tools.setAttribute('aria-label', 'Development URLs');
-  container.before(tools);
-  const detected = new Set();
-  const decoder = new TextDecoder();
-  let carry = '';
-  function feedUrls(data) {
-    const plain = (carry + (typeof data === 'string' ? data : decoder.decode(data, { stream: true }))).slice(-4096).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
-    carry = plain.slice(-2048);
-    for (const match of plain.matchAll(/https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):\d{1,5}(?:[/?#][^\s<>"'`\\\x00-\x1f]*)?(?=[\s<>"'`\\\x00-\x1f),;\]])/gi)) {
-      const url = match[0].replace(/[),.;!?]+$/, '');
-      if (detected.size >= 8 || detected.has(url)) continue;
-      let port;
-      try { port = new URL(url).port || (url.toLowerCase().startsWith('https') ? '443' : '80'); } catch { continue; }
-      if (port === '0') continue;
-      detected.add(url);
-      const button = document.createElement('button');
-      const field = document.createElement('input');
-      field.hidden = true;
-      field.readOnly = true;
-      field.setAttribute('aria-label', 'Local development URL');
-      field.onfocus = () => field.select();
-      button.type = 'button';
-      button.textContent = `Tunnel :${port}`;
-      button.onclick = async () => {
-        button.disabled = true;
-        field.hidden = true;
-        try {
-          field.value = await invoke('terminal_dev_url', { name: frame.name, url });
-          if (signal.aborted) return;
-          field.hidden = false;
-          field.focus();
-          button.textContent = `Tunnel :${port}`;
-          setStatus('Development URL ready. Open the selected link in your browser.');
-        } catch (error) {
-          if (!signal.aborted) setStatus(String(error));
-          button.textContent = `Retry :${port}`;
-        } finally { button.disabled = false; }
-      };
-      tools.append(button, field);
-    }
-  }
-  const write = data => {
-    feedUrls(data);
-    return new Promise(resolve => term.write(data, resolve));
-  };
+  const write = data => new Promise(resolve => term.write(data, resolve));
   let acceptingInput = false;
   let inputFailed = false;
   let pendingInput = 0;
   let inputQueue = Promise.resolve();
   let resizing;
   let requestedSize;
+  let fitFrame;
+  let fitPending = false;
+
+  // Opt-in: name why typed bytes were dropped instead of losing them
+  // silently. This is purely observational: it must never alter the status the
+  // operator relies on, and must never throw into the input path, or a
+  // diagnostic could disable stdin after a write that actually succeeded.
+  // WebKit console output does not reach the app log the packaged probe reads,
+  // so report through the diagnostic command, which writes to stderr. Still
+  // purely observational: the call is fire-and-forget and cannot throw into the
+  // input path, and the flag is decided by Rust as well as here.
+  const noteInput = frame.diagnostics
+    ? (reason) => {
+        try { void invoke('terminal_diagnostic', { message: `input ${reason}` }).catch(() => {}); } catch { /* ignore */ }
+      }
+    : () => {};
 
   // Opt-in: name why typed bytes were dropped instead of losing them
   // silently. This is purely observational: it must never alter the status the
@@ -122,11 +142,11 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
       for (let offset = 0; offset < bytes.length && acceptingInput && !inputFailed && !signal.aborted; offset += INPUT_CHUNK) {
         try {
           await invoke('terminal_input', { bytes: Array.from(bytes.subarray(offset, offset + INPUT_CHUNK)) });
+          noteInput(`sent ${bytes.length} bytes`);
         } catch (error) {
           noteInput(`rejected: ${error}`);
           throw error;
         }
-        noteInput(`sent ${bytes.length} bytes`);
       }
     }).catch(error => {
       inputFailed = true;
@@ -136,19 +156,40 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   }
 
   function resize() {
-    if (signal.aborted || !acceptingInput || resizing) return;
+    if (signal.aborted || !acceptingInput) return;
+    if (resizing) {
+      fitPending = true;
+      return;
+    }
+    // ResizeObserver wakes us when a hidden container becomes visible. Cell
+    // metrics can arrive a frame later without another container size change.
+    if (!container.clientWidth || !container.clientHeight) return;
     const size = fit.proposeDimensions();
-    if (!size) return;
+    if (!Number.isFinite(size?.cols) || !Number.isFinite(size?.rows)) {
+      if (fitFrame === undefined) {
+        fitFrame = requestAnimationFrame(() => {
+          fitFrame = undefined;
+          resize();
+        });
+      }
+      return;
+    }
     const cols = Math.max(20, Math.min(400, size.cols));
     const rows = Math.max(3, Math.min(150, size.rows));
     const key = `${cols}x${rows}`;
-    if (key === requestedSize || (term.cols === cols && term.rows === rows)) return;
+    // Poll events can arrive on either side of the invoke result. xterm's
+    // mirror dimensions alone cannot confirm a successful native resize.
+    if (key === requestedSize) return;
     requestedSize = key;
     resizing = invoke('terminal_resize', { cols, rows }).catch(error => {
+      requestedSize = undefined;
       if (!signal.aborted) setStatus(`Resize failed: ${error}`);
     }).finally(() => {
       resizing = undefined;
-      resize();
+      if (fitPending) {
+        fitPending = false;
+        resize();
+      }
     });
   }
 
@@ -193,30 +234,61 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
     finally { uploadingImage = false; }
   }
   container.addEventListener('paste', pasteImage, true);
-  term.onData(data => input(encoder.encode(data)));
+  term.onData(data => {
+    noteInput(`xterm emitted ${data.length} chars`);
+    input(encoder.encode(data));
+  });
   term.onBinary(data => input(Uint8Array.from(data, char => char.charCodeAt(0))));
   const observer = new ResizeObserver(() => { void resize(); });
   observer.observe(container);
   try {
     while (!signal.aborted) {
       setStatus('Waiting for tmux…');
+      const deadline = performance.now() + 20_000;
+      const startup = (promise, stage) => {
+        if (acceptingInput) return promise;
+        if (frame.diagnostics) setStatus(`Waiting for tmux… ${stage}`);
+        return awaitTerminalStartup(promise, deadline, stage);
+      };
       term.reset();
       term.resize(frame.cols, frame.rows);
-      await write(frame.text);
+      requestedSize = `${frame.cols}x${frame.rows}`;
+      await startup(write(frame.text), 'snapshot write');
       let sequence = frame.sequence;
-      const deadline = performance.now() + 20_000;
       while (!signal.aborted) {
-        const batch = await invoke('terminal_poll');
+        const batch = await startup(invoke('terminal_poll'), 'poll response');
+        if (frame.diagnostics && !acceptingInput) {
+          setStatus(`Waiting for tmux… poll resolved: ${batch.events.length} events, ready=${batch.ready}`);
+        }
         let gap = false;
         for (const event of batch.events) {
           if (signal.aborted) break;
           if (event.type === 'resize') {
+            if (frame.diagnostics && !acceptingInput) {
+              setStatus(`Waiting for tmux… resize event: ${event.cols}×${event.rows}`);
+            }
             term.resize(event.cols, event.rows);
             void resize();
           } else {
             if (event.sequence !== sequence + 1) { gap = true; break; }
             sequence = event.sequence;
-            await write(Uint8Array.from(event.bytes));
+            const bytes = Uint8Array.from(event.bytes);
+            const stage = `output write #${sequence}, ${bytes.length} bytes`;
+            // The first write is where macOS stalls: the callback never runs.
+            // A heartbeat separates a wedged parser from a stopped event loop.
+            const stopHeartbeat = frame.diagnostics && !acceptingInput ? heartbeat(stage, setStatus) : () => 0;
+            let beats;
+            try {
+              await startup(write(bytes), stage);
+            } finally {
+              beats = stopHeartbeat();
+            }
+            if (frame.diagnostics && !acceptingInput) {
+              setStatus(`Waiting for tmux… xterm callback #${sequence} after ${beats} heartbeat${beats === 1 ? '' : 's'}`);
+            }
+            if (frame.diagnostics && !acceptingInput) {
+              setStatus(`Waiting for tmux… xterm callback #${sequence}`);
+            }
           }
         }
         if (signal.aborted || gap) break;
@@ -255,14 +327,13 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
       term.options.disableStdin = true;
       await inputQueue;
       if (signal.aborted) break;
-      requestedSize = undefined;
       frame = await snapshot(signal, setSwitchable);
     }
   } finally {
     acceptingInput = false;
     term.options.disableStdin = true;
     observer.disconnect();
-    tools.remove();
+    if (fitFrame !== undefined) cancelAnimationFrame(fitFrame);
     container.removeEventListener('paste', pasteImage, true);
     // Do not let a write or resize for this view reach the next attachment.
     await Promise.all([inputQueue, resizing]);

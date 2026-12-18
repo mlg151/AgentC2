@@ -11,7 +11,7 @@ use std::{
     io::{self, Read},
 };
 
-use portable_pty::ExitStatus;
+use portable_pty::{ExitStatus, PtySize};
 use tokio::sync::watch;
 
 use crate::terminal::{Attachment, PtyResult, Route, dimensions};
@@ -84,6 +84,10 @@ struct Output {
     closed: watch::Sender<()>,
     // None once tmux has put its client TTY in raw mode, not merely opened it.
     startup_tail: Option<Vec<u8>>,
+    // The background reader drains a deliberately released PTY to EOF.
+    // Join it before reopening so a late exit cannot close the new client.
+    releasing: bool,
+    reader: Option<thread::JoinHandle<()>>,
 }
 
 impl Output {
@@ -96,6 +100,8 @@ impl Output {
             exit_verified: false,
             closed: watch::Sender::new(()),
             startup_tail: Some(Vec::new()),
+            releasing: false,
+            reader: None,
         }
     }
 
@@ -184,19 +190,46 @@ impl Output {
         let sequence = self.mirror.feed(bytes);
         if let Some(tail) = &mut self.startup_tail {
             tail.extend_from_slice(bytes);
-            if STARTUP_MARKERS
+            let found = STARTUP_MARKERS
                 .iter()
-                .any(|marker| tail.windows(marker.len()).any(|window| window == *marker))
-            {
+                .position(|marker| tail.windows(marker.len()).any(|window| window == *marker));
+            if found.is_some() {
                 self.startup_tail = None;
             } else {
                 tail.drain(..tail.len().saturating_sub(STARTUP_TAIL));
+            }
+            // Opt-in: readiness waits for one of these terminal-mode markers. A
+            // packaged run that never becomes ready must say whether any marker
+            // arrived, so this reports the decision rather than the output.
+            if std::env::var_os("AGENTC2_PREVIEW_PTY_DIAGNOSTICS").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "preview PTY startup: {} marker={} tail={}",
+                    if found.is_some() {
+                        "reached"
+                    } else {
+                        "waiting"
+                    },
+                    found.map_or("-", |index| if index == 0 { "smcup" } else { "smkx" }),
+                    self.startup_tail.as_ref().map_or(0, Vec::len),
+                );
             }
         }
         self.publish(Event::Output {
             sequence,
             bytes: Arc::from(bytes),
         });
+    }
+
+    /// Keep subscribers and closure notifications bound to this stream.
+    /// Only the new client's own raw-mode marker makes it writable again.
+    fn reopen(&mut self, cols: u16, rows: u16) {
+        self.mirror.reset(cols, rows);
+        self.startup_tail = Some(Vec::new());
+        self.releasing = false;
     }
 
     fn close(&mut self, code: i32) {
@@ -226,7 +259,7 @@ impl Output {
 }
 
 pub struct TerminalStream {
-    // `None` only inside the handoff to the writer thread; see `into_input`.
+    // `None` once the writer thread owns the attachment; see `start_input`.
     attachment: Option<Attachment>,
     // ponytail: one reader thread per attached PTY; share a runtime only if
     // native profiling shows that the supported tab count warrants it.
@@ -296,20 +329,42 @@ impl TerminalStream {
     }
 
     pub(crate) fn from_attachment(attachment: Attachment, cols: u16, rows: u16) -> PtyResult<Self> {
-        let mut reader = attachment.reader()?;
-        let exit_probe = attachment.exit_probe();
-        let verified_exit = attachment.verified_exit();
         let size = dimensions(cols, rows);
         let output = Arc::new(Mutex::new(Output::new(size.cols, size.rows)));
-        let stream = Arc::clone(&output);
-        thread::Builder::new()
+        Self::start_reader(&output, &attachment, attachment.reader()?, None)?;
+        Ok(Self {
+            attachment: Some(attachment),
+            output,
+        })
+    }
+
+    fn start_reader(
+        output: &Arc<Mutex<Output>>,
+        attachment: &Attachment,
+        mut reader: Box<dyn Read + Send>,
+        mut ready: Option<SyncSender<()>>,
+    ) -> io::Result<()> {
+        let verified_exit = attachment.verified_exit();
+        let exit_probe = attachment.exit_probe();
+        let stream = Arc::clone(output);
+        let handle = thread::Builder::new()
             .name("agentc2-pty".into())
             .spawn(move || {
                 let mut buffer = [0; CHUNK_BYTES];
                 loop {
                     match reader.read(&mut buffer) {
                         Ok(0) => break,
-                        Ok(count) => stream.lock().unwrap().feed(&buffer[..count]),
+                        Ok(count) => {
+                            let mut output = stream.lock().unwrap();
+                            if !output.releasing {
+                                output.feed(&buffer[..count]);
+                                if output.startup_tail.is_none()
+                                    && let Some(sender) = ready.take()
+                                {
+                                    let _ = sender.send(());
+                                }
+                            }
+                        }
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
@@ -326,22 +381,23 @@ impl TerminalStream {
                         _ => break None,
                     }
                 };
+                let mut output = stream.lock().unwrap();
+                if output.releasing {
+                    return;
+                }
                 // Only a local tmux attachment's confirmed client exit is
                 // pane-exit evidence; an SSH client's status, or an exit the
                 // probe could not confirm, is carried for display alone.
                 let verified = exited.is_some() && verified_exit;
                 let code = exited.unwrap_or(1);
-                let mut output = stream.lock().unwrap();
                 if verified {
                     output.close(code);
                 } else {
                     output.close_unverified(code);
                 }
             })?;
-        Ok(Self {
-            attachment: Some(attachment),
-            output,
-        })
+        output.lock().unwrap().reader = Some(handle);
+        Ok(())
     }
 
     /// Snapshot and subscription admission share the output lock: the first
@@ -372,23 +428,40 @@ impl TerminalStream {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "Terminal input moved"))
     }
 
+    /// Fit the terminal to `cols` x `rows`.
+    ///
+    /// A local tmux client that is attached and focused owns the session size:
+    /// it overrides anything set while it held the layout, and it only resizes
+    /// when its own pane is the one resized. So the client is released, the
+    /// session (which that client sizes) is resized while nobody holds it, and
+    /// the replacement client attaches at the new size. An SSH attachment keeps
+    /// the direct PTY resize: its layout belongs to the client on the far end,
+    /// which this process cannot release. A stream whose attachment moved to
+    /// the phone writer thread fits through `Input::Resize` instead.
+    pub fn resize(&mut self, cols: u16, rows: u16) -> PtyResult<()> {
+        let output = Arc::clone(&self.output);
+        let attachment = self.stream()?;
+        apply_resize(&output, attachment, dimensions(cols, rows))
+    }
+
     /// Move the attachment into a single writer thread so the phone companion can
-    /// type into it without touching the PTY. The thread owns the attachment, so
-    /// it also performs resizes; the desktop must stop writing through the stream.
-    /// The stream itself stays alive so its drop does not close the display;
-    /// it simply has no attachment left to write through.
+    /// type into it without touching the PTY. The thread owns the client, so it
+    /// also fits it; the desktop must stop writing through the stream. The
+    /// stream stays alive so its drop does not close the display; it simply has
+    /// no attachment left to write through.
     pub fn start_input(&mut self, mut commands: tokio::sync::mpsc::UnboundedReceiver<Input>) {
         let output = Arc::clone(&self.output);
         let Some(mut attachment) = self.attachment.take() else {
             return;
         };
+        // Only the background reader drains the PTY. A second blocking read
+        // here would steal output and prevent the next command from running.
         std::thread::spawn(move || {
+            // Writes happen only while the client is between fits: this thread
+            // is the one that runs a fit, so it cannot be mid-release here.
             while let Some(command) = commands.blocking_recv() {
                 match command {
                     Input::Write(bytes) => {
-                        // Same readiness rule as `TerminalStream::write`: never
-                        // queue input before tmux owns the terminal, or tmux
-                        // startup flushes it.
                         let ready = {
                             let output = output.lock().unwrap();
                             output.exit_code.is_none() && output.startup_tail.is_none()
@@ -398,7 +471,7 @@ impl TerminalStream {
                         }
                     }
                     Input::Resize(cols, rows) => {
-                        let _ = apply_resize(&output, &mut attachment, cols, rows);
+                        let _ = apply_resize(&output, &mut attachment, dimensions(cols, rows));
                     }
                     Input::Stop => break,
                 }
@@ -408,40 +481,105 @@ impl TerminalStream {
         });
     }
 
-    pub fn resize(&mut self, cols: u16, rows: u16) -> PtyResult<()> {
-        let output = Arc::clone(&self.output);
-        let attachment = self.stream()?;
-        apply_resize(&output, attachment, cols, rows)
-    }
-
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         self.stream()?.try_wait()
     }
 }
 
-/// Resize the mirror, publish it, then resize the client. Both the desktop and
-/// the phone's writer thread go through here so the two can never disagree.
+/// How long a replacement client may take to enter raw mode. tmux emits the
+/// startup marker as it attaches, so this bounds a wedged PTY, not a network.
+const REPLACEMENT_STARTUP: Duration = Duration::from_secs(5);
+
+/// Both the desktop and the phone writer serialize input behind a refit.
 fn apply_resize(
-    output: &Mutex<Output>,
+    output: &Arc<Mutex<Output>>,
     attachment: &mut Attachment,
-    cols: u16,
-    rows: u16,
+    size: PtySize,
 ) -> PtyResult<()> {
-    let size = dimensions(cols, rows);
     let mut guard = output.lock().unwrap();
     if guard.exit_code.is_some() {
         return Err(
             io::Error::new(io::ErrorKind::BrokenPipe, "Terminal output stream closed").into(),
         );
     }
-    guard.mirror.resize(size.cols, size.rows);
-    guard.publish(Event::Resize {
-        cols: size.cols,
-        rows: size.rows,
-    });
+    let previous = guard.mirror.dimensions();
+    if attachment.local_session.is_none() {
+        if previous != (size.cols, size.rows) {
+            guard.mirror.resize(size.cols, size.rows);
+            guard.publish(Event::Resize {
+                cols: size.cols,
+                rows: size.rows,
+            });
+        }
+        drop(guard);
+        return attachment.resize(size.cols, size.rows);
+    }
+    if previous == (size.cols, size.rows) && guard.startup_tail.is_none() {
+        return Ok(());
+    }
+    guard.releasing = true;
     drop(guard);
-    attachment.resize(size.cols, size.rows)?;
-    Ok(())
+    local_refit(output, attachment, size, previous)
+}
+
+/// The existing reader drains the released client, then the replacement
+/// supplies the next chunk on the same stream. Never hold the display lock
+/// while invoking tmux, joining the reader or waiting for startup.
+fn local_refit(
+    output: &Arc<Mutex<Output>>,
+    attachment: &mut Attachment,
+    size: PtySize,
+    previous: (u16, u16),
+) -> PtyResult<()> {
+    // Every failure below either restores a client or says the display is
+    // gone; nothing may leave a released client while still claiming ready.
+    if let Err(error) = attachment.detach_client() {
+        // Nothing was released (or tmux refused to), so the client is still
+        // ours and still holding its layout: hand control back untouched.
+        output.lock().unwrap().releasing = false;
+        return Err(error.into());
+    }
+    let fit = attachment.resize_session(size.cols, size.rows);
+    // A refused resize still gets a client back at the size it had.
+    let (cols, rows) = if fit.is_ok() {
+        (size.cols, size.rows)
+    } else {
+        previous
+    };
+    let reader = match attachment.reattach(cols, rows) {
+        Ok(reader) => reader,
+        Err(error) => {
+            // The session survives; the display does not have a client to show.
+            output.lock().unwrap().close_unverified(1);
+            return Err(error);
+        }
+    };
+    let previous_reader = output.lock().unwrap().reader.take();
+    if let Some(handle) = previous_reader {
+        let _ = handle.join();
+    }
+    {
+        let mut guard = output.lock().unwrap();
+        guard.reopen(cols, rows);
+        if previous != (cols, rows) {
+            guard.publish(Event::Resize { cols, rows });
+        }
+    }
+    let (ready, started) = sync_channel(1);
+    if let Err(error) = TerminalStream::start_reader(output, attachment, reader, Some(ready)) {
+        output.lock().unwrap().close_unverified(1);
+        return Err(error.into());
+    }
+    // tmux flushes input on entering raw mode. Hold subsequent writes until
+    // its marker arrives, even when the next command is already queued. A
+    // client that never paints is a dead display, not a slow one.
+    if started.recv_timeout(REPLACEMENT_STARTUP).is_err() {
+        let mut guard = output.lock().unwrap();
+        if guard.startup_tail.is_some() {
+            guard.close_unverified(1);
+        }
+    }
+    fit
 }
 
 impl Drop for TerminalStream {

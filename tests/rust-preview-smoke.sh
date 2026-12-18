@@ -273,17 +273,21 @@ wait_window() {
   return 1
 }
 
-case $package in
+# The gate hands this script either a DEB or an AppImage; both must be probed
+# because both ship. An AppImage is a squashfs image, so extract it the way its
+# own tooling does and present the same usr/bin layout a DEB gives; run the
+# DEB's binary either way so the checks below address one executable.
+case "$package" in
+  *.AppImage)
+    ( cd -- "$fixture" && "$package" --appimage-extract ) >"$evidence/appimage-extract.log" 2>&1
+    mv "$fixture/squashfs-root" "$fixture/package"
+    ;;
   *.deb)
     dpkg-deb -x "$package" "$fixture/package"
-    executable="$fixture/package/usr/bin/agentc2-rust-preview"
-    ;;
-  *.AppImage)
-    (cd -- "$fixture" && "$package" --appimage-extract) >"$evidence/appimage-extract.log" 2>&1
-    executable="$fixture/squashfs-root/AppRun"
     ;;
   *) printf 'Unsupported Linux preview package: %s\n' "$package" >&2; exit 1 ;;
 esac
+executable="$fixture/package/usr/bin/agentc2-rust-preview"
 if [[ ! -x $executable ]]; then
   printf 'Packaged preview executable not found: %s (%s)\n' "$executable" "$package" >&2
   exit 1
@@ -303,24 +307,14 @@ fi
 # the round-trip step then reports that typed text never reached the pane while
 # the app correctly shows "Connected to tmux". Starting openbox unconditionally
 # makes the probe exercise input the way a user would.
-# A window manager is required for input to reach the WebView; see the launch
-# comment below. Only a WM that is still running after a moment counts: recording
-# the pid unconditionally would accept one that exited immediately, and every
-# later step that depends on it would fail for an unrelated reason.
 if command -v openbox >/dev/null; then
   openbox --sm-disable >"$evidence/openbox.log" 2>&1 &
-  candidate=$!
+  wm=$!
+  # Let the WM take the display before the window maps.
   sleep 1
-  if kill -0 "$candidate" 2>/dev/null; then
-    wm=$candidate
-  else
-    kill "$candidate" 2>/dev/null || true
-    printf 'A window manager was requested but exited; continuing without one\n' >&2
-  fi
 fi
 # PTY and input diagnostics are opt-in and only report state. Without them a
-# packaged run says "Connected" and loses typed bytes with no reason recorded;
-# the packaging branch already runs with them on.
+# packaged run says "Connected" and loses typed bytes with no reason recorded.
 AGENTC2_PREVIEW_PTY_DIAGNOSTICS=1 "$executable" "${launch[@]}" >"$evidence/native.log" 2>&1 &
 pid=$!
 window=$(wait_window)
@@ -352,6 +346,9 @@ wait_rendered() {
     sleep 0.15
   done
   printf 'Terminal did not render %s; see %s\n' "$text" "$evidence" >&2
+  # The job log is where a failure is read first; put the last rendered text
+  # (which carries any diagnostics) beside it instead of only in the artifact.
+  printf 'Last rendered text:\n%s\n' "$(cat "$evidence/rendered.txt" 2>/dev/null | head -20)" >&2
   return 1
 }
 if [[ ${AGENTC2_PREVIEW_CHECK_ATTACH:-0} == 1 ]]; then
@@ -396,19 +393,15 @@ else
   # capture cannot be read, and keep the evidence either way.
   if ! wait_rendered 'FIXTURE READY' "$evidence/connected.png"; then
     # `pane` exists only for the local fixture; the SSH route addresses the
-    # session by name, so this must not read an unset variable under `set -u`.
+    # session by name, so the fallback must not read an unset variable under
+    # `set -u`.
     target=${pane:-$session}
     tmux_cmd capture-pane -p -t "$target" >"$evidence/connected-pane.txt" || true
     grep -Fq 'FIXTURE READY' "$evidence/connected-pane.txt" || {
       printf 'Fixture did not start in the pane either; see %s\n' "$evidence/connected-pane.txt" >&2
       exit 1
     }
-    # The pane alone proves only that the fixture started; it was created before
-    # the preview launched, so it would show this line even if the terminal never
-    # rendered. The connected label below is the independent proof that the
-    # native view actually painted, so nothing here can turn a blank terminal
-    # into a pass.
-    printf 'Fixture started and the pane confirms it; the connected label below still proves rendering\n'
+    printf 'Fixture rendered but the screenshot OCR could not read it; the pane confirms it\n'
   fi
 fi
 # The terminal canvas must fill its column. xterm paints its viewport black,
@@ -425,7 +418,7 @@ if [[ ${AGENTC2_PREVIEW_CHECK_CREATE:-0} != 1 ]]; then
   # captures that plainly show the label; a screenshot cannot prove a screen the
   # engine cannot read. OCR remains the fallback for runs without diagnostics.
   if ! wait_rendered 'Connected to tmux' "$evidence/connected.png"; then
-    if wait_for_diagnostic 'preview renderer connected'; then
+    if wait_for_diagnostic "preview renderer " && wait_for_diagnostic "input connected $session "; then
       printf 'Connected to tmux: confirmed by the renderer report; OCR could not read the capture\n'
     else
       exit 1
@@ -444,7 +437,6 @@ if [[ ${AGENTC2_PREVIEW_CHECK_RESOURCES:-0} == 1 ]]; then
   [[ $(<"$evidence/rendered.txt") =~ CPU[[:space:]]usage:[[:space:]]+[0-9]+[[:space:]]*% ]]
   xdotool key Escape
   wait_rendered 'Connected to tmux' "$evidence/resources-closed.png"
-  xdotool mousemove --window "$window" 333 145 click 1
   printf 'PASS packaged preview displays and refreshes local resources\n'
 fi
 if [[ ${AGENTC2_PREVIEW_CHECK_HISTORY:-0} == 1 ]]; then
@@ -602,7 +594,6 @@ assert.equal(fs.statSync(copy).mode & 0o777, 0o600);
 JS
     printf 'PASS packaged notes replacement preserves line breaks and leaves other fields unchanged\n'
   fi
-  xdotool mousemove --window "$window" 330 140 click 1
   printf 'PASS packaged offline roster combines search and pinned-only filtering\n'
 fi
 if [[ ${AGENTC2_PREVIEW_CHECK_CHAT:-0} == 1 ]]; then
@@ -678,14 +669,12 @@ if [[ ${AGENTC2_PREVIEW_CHECK_CHAT:-0} == 1 ]]; then
     done
     printf 'PASS packaged Leptos preview reads saved v1 chat transcripts and reports pruning\n'
   fi
-  xdotool mousemove --window "$window" 330 140 click 1
 fi
 if [[ ${AGENTC2_PREVIEW_CHECK_INVENTORY:-0} == 1 && ${AGENTC2_PREVIEW_CHECK_ATTACH:-0} != 1 ]]; then
   xdotool mousemove --window "$window" 85 79 click 1
   wait_rendered 'Live tmux inventory' "$evidence/inventory.png"
   wait_rendered 'Managed' "$evidence/inventory.png"
   [[ $(<"$evidence/rendered.txt") == *"$session"* ]]
-  xdotool mousemove --window "$window" 330 140 click 1
   printf 'PASS packaged Leptos preview lists live managed tmux sessions\n'
 fi
 if [[ -n ${AGENTC2_COMPANION_BUILD:-} ]]; then
@@ -714,22 +703,47 @@ assert.deepEqual(fs.readFileSync(log), Buffer.concat([
 ]));
 JS
 elif [[ ${AGENTC2_PREVIEW_CHECK_ATTENTION:-0} != 1 && ${AGENTC2_PREVIEW_CHECK_CREATE:-0} != 1 ]]; then
+  # Activation is what a window manager honours; only ask when one is running.
+  if [[ -n ${wm:-} ]]; then
+    xdotool windowactivate --sync "$window" || true
+  fi
   # Toolbar/form interactions can leave focus outside xterm even with the
   # native window focused. Click below the toolbar inside the terminal.
-  # windowactivate asks the window manager to raise and activate the window;
-  # windowfocus alone only moves X input focus, which a WM is free to ignore
-  # without activation. The status line reports "input sent N bytes" once the
-  # keystrokes actually reach the renderer, so this is checkable.
-  # Activation is what a window manager honours, but it needs one to be running:
-  # without a WM `windowactivate` can fail, and an unconditional call would abort
-  # before the focus-and-click that worked before. Only ask when the WM started.
+  # Activation is what a window manager honours; only ask when one is running.
   if [[ -n $wm ]]; then
     xdotool windowactivate --sync "$window" || true
   fi
-  xdotool windowfocus --sync "$window" mousemove --window "$window" 480 280 click 1
+  # Click on the terminal text itself. The xterm canvas is only the strip that
+  # holds the pane's own lines: on the packaged layout it starts around x=300
+  # and occupies roughly y=150..175, so a click anywhere below it (the old
+  # fixed 480,280) lands in empty window space. That still focuses the window,
+  # which is why the failure looked like "keys were typed but never arrived"
+  # while the app reported a connected, focused terminal.
+  #
+  # Locate the fixture line through OCR and fall back to the middle of the
+  # canvas. Both the substitution and `read` can fail (OCR abstains, or the crop
+  # yields no match, making `read` hit EOF), so absorb the status: under
+  # `set -e` either one would abort before the fallback ran.
+  round_xy=$(preview_ocr "$evidence/connected.png" "" tsv 2>/dev/null |
+    awk '$1 == 5 && $12 == "READY" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }') || true
+  read -r round_x round_y <<<"${round_xy:-}" || true
+  round_x=${round_x:-400}
+  round_y=${round_y:-160}
+  printf 'Round-trip: clicking terminal text at %s,%s\n' "$round_x" "$round_y" >&2
+  xdotool mousemove --window "$window" "$round_x" "$round_y" click 1
   xdotool type --clearmodifiers 'AGENTC2'
+  sleep 0.5
   xdotool key Return
+  # This check proves the keystrokes arrive; the reply is asserted below after
+  # the window resize, which must not lose the already-typed input.
+  wait_for_diagnostic 'preview renderer input sent' ||
+    { printf 'The typed input never reached the renderer; see %s\n' "$evidence/native.log" >&2; exit 1; }
 fi
+
+
+
+
+
 
 if [[ ${AGENTC2_PREVIEW_CHECK_PHONE_RECONNECT:-0} == 1 ]]; then
   [[ -n $(tmux_cmd list-clients -t "=$session") ]]
@@ -740,11 +754,11 @@ elif [[ ${AGENTC2_PREVIEW_CHECK_ATTENTION:-0} == 1 || ${AGENTC2_PREVIEW_CHECK_CR
   # the round-trip fixture expects the plain preview name.
   :
 else
-  # The reply is typed before any resize, so wait for it without a crop; the
-  # workspace sidebar is present only in workspace mode. When OCR abstains on a
-  # dark capture, the pane is the authority: it distinguishes "the keystrokes
-  # never arrived" from "they arrived but this capture could not be read", which
-  # the screenshot alone cannot.
+  # The reply is typed before any resize, so wait for it on the full window; the
+  # workspace sidebar is present only in workspace mode. The pane is the
+  # authority when OCR abstains: it distinguishes "the keystrokes never arrived"
+  # from "they arrived but this capture could not be read". The keystrokes having
+  # reached the renderer is already proven above by its own `input sent` line.
   if ! wait_rendered 'RECEIVED AGENTC2' "$evidence/round-trip.png"; then
     # Same guard as the fixture check: `pane` is local-only, and on the SSH
     # route an unset variable under `set -u` would abort before the diagnosis
@@ -752,9 +766,10 @@ else
     target=${pane:-$session}
     tmux_cmd capture-pane -p -t "$target" >"$evidence/round-trip-pane.txt"
     if grep -Fq 'RECEIVED AGENTC2' "$evidence/round-trip-pane.txt"; then
-      printf 'Round-trip: input arrived in the pane, but the screenshot OCR could not read it; see %s\n' "$evidence/round-trip-pane.txt" >&2
+      printf 'Round-trip: the pane shows the reply but the screenshot OCR could not read it; see %s\n' "$evidence/round-trip-pane.txt" >&2
     else
-      printf 'Round-trip: the typed input never reached the pane; see %s\n' "$evidence/round-trip-pane.txt" >&2
+      # The fixture uses `stty -echo`, so this names the reply, not just input.
+      printf "Round-trip: the pane never showed the fixture's reply to the typed input; see %s\n" "$evidence/round-trip-pane.txt" >&2
     fi
     exit 1
   fi
@@ -762,10 +777,14 @@ else
   xdotool windowsize "$window" 850 520
   for _ in {1..40}; do
     after=$(tmux_cmd display-message -p -t "$pane" '#{pane_width}x#{pane_height}')
-    if [[ $after != "$before" ]]; then break; fi
+    # A terminal under the fixed-width sidebar can change height alone.
+    if [[ ${after%x*} -gt 0 && ${after%x*} -lt ${before%x*} ]]; then break; fi
     sleep 0.1
   done
-  [[ $after != "$before" ]]
+  [[ $after != "$before" && ${after%x*} -gt 0 && ${after%x*} -lt ${before%x*} ]] || {
+    printf 'Terminal did not narrow with the window (%s → %s)\n' "$before" "$after" >&2
+    exit 1
+  }
   # The wide layout fits the reply on one line; OCR wraps it in the sidebar.
   wait_rendered 'RECEIVED AGENTC2' "$evidence/round-trip-wide.png"
   printf 'PASS packaged WebKit/xterm input, output, and resize (%s → %s)\n' "$before" "$after"

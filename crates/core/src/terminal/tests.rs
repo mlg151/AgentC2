@@ -340,12 +340,12 @@ fn local_pty_resizes_and_detaches_without_stopping_tmux() {
         String::from_utf8_lossy(&fixture.stderr)
     );
     let attach = || {
-        let mut command = attach_command(Route::Local, SESSION, home.path()).unwrap();
+        let mut command = tmux_command(Route::Local, home.path(), true, &[]).unwrap();
         // Isolate from real sessions without adding a socket override to the app API.
         command
             .get_argv_mut()
             .splice(1..1, ["-S".into(), server.0.as_os_str().into()]);
-        let attachment = spawn(command, dimensions(80, 24), true).unwrap();
+        let attachment = open_local(command, SESSION, dimensions(80, 24)).unwrap();
         TerminalStream::from_attachment(attachment, 80, 24).unwrap()
     };
     let wait_subscribe = |terminal: &TerminalStream| {
@@ -415,6 +415,8 @@ fn local_pty_resizes_and_detaches_without_stopping_tmux() {
             }
         }
     }
+    // The replacement client is the one tmux now writes to, so input sent
+    // through it must reach the session exactly as before the fit.
     terminal.write(b"size\r").unwrap();
     wait_output(late.events(), Vec::new(), "31 90", &mut sequence);
     drop(late);
@@ -429,6 +431,10 @@ fn local_pty_resizes_and_detaches_without_stopping_tmux() {
         .unwrap();
     assert!(capture.status.success());
     let expected = String::from_utf8(capture.stdout).unwrap();
+    assert!(
+        expected.contains("31 90"),
+        "tmux never recorded the echoed size"
+    );
     let late = wait_subscribe(&terminal);
     check_phone_observer(
         &mut terminal,
@@ -863,7 +869,12 @@ fn check_phone_observer(
                 .expect("the view must survive a release");
             terminal.write(b"size\r").unwrap();
             let mut data = String::new();
+            let echo_deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
             while !data.contains("31 90") {
+                assert!(
+                    std::time::Instant::now() < echo_deadline,
+                    "the replacement client never echoed the typed size: {data:?}"
+                );
                 let event = message(&mut phone).await;
                 if event["event"] != "terminal:data" {
                     continue;
@@ -924,4 +935,264 @@ fn check_phone_observer(
         .await
         .expect("phone observer timed out");
     });
+}
+
+#[cfg(unix)]
+#[test]
+fn local_resize_sizes_a_live_tmux_session_beyond_the_attached_client() {
+    use crate::terminal_stream::TerminalStream;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    if let Err(error) = Command::new("tmux").arg("-V").output() {
+        if error.kind() == io::ErrorKind::NotFound {
+            eprintln!("Skipping private resize test: tmux is absent");
+            return;
+        }
+        panic!("cannot run tmux: {error}");
+    }
+
+    struct Server(tempfile::TempDir);
+    impl Server {
+        fn command(&self) -> Command {
+            let mut command = Command::new("tmux");
+            command
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE")
+                .env("TMUX_TMPDIR", self.0.path())
+                .args(["-f", "/dev/null", "-L", "resize"]);
+            command
+        }
+
+        fn run(&self, args: &[&str]) -> String {
+            let result = self.command().args(args).output().unwrap();
+            assert!(
+                result.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            String::from_utf8(result.stdout).unwrap().trim().to_owned()
+        }
+
+        fn wait_for(&self, args: &[&str], expected: &str) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let line = self.run(args);
+                if line == expected {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "expected {expected:?}, got {line:?}"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.command().arg("kill-server").output();
+        }
+    }
+    let server = Server(tempfile::tempdir().unwrap());
+    server.run(&["new-session", "-d", "-s", "resize", "cat"]);
+    let mut tmux = tmux_command(Route::Local, server.0.path(), true, &[]).unwrap();
+    tmux.env("TMUX_TMPDIR", server.0.path());
+    tmux.args(["-f", "/dev/null", "-L", "resize"]);
+    // The attached client is a real tmux client on a real PTY; its raw-mode
+    // marker is what makes the stream ready.
+    let attachment = open_local(tmux, "resize", dimensions(100, 30)).unwrap();
+    let mut stream = TerminalStream::from_attachment(attachment, 100, 30).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !stream.ready() {
+        assert!(Instant::now() < deadline, "the client never became ready");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let clients = [
+        "list-clients",
+        "-t",
+        "=resize",
+        "-F",
+        "#{client_pid} #{client_width} #{client_height}",
+    ];
+    let pane = [
+        "display-message",
+        "-p",
+        "-t",
+        "=resize:",
+        "-F",
+        "#{pane_width} #{pane_height}",
+    ];
+    // tmux reserves the status line, so the client's 100x30 leaves a 100x29
+    // pane once it owns the layout.
+    server.wait_for(&pane, "100 29");
+    let first = server.run(&clients);
+    let (pid, _) = first.split_once(' ').unwrap();
+
+    // A fit larger than the window the attached client holds must reach the
+    // session: a bare `resize-pane` on a client-held layout cannot do that.
+    stream.resize(160, 48).unwrap();
+    server.wait_for(&pane, "160 48");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let line = server.run(&clients);
+        if let Some((next, size)) = line.split_once(' ')
+            && next != pid
+        {
+            assert_eq!(
+                size, "160 48",
+                "the replacement client takes the session size"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no replacement client attached after the release: {line:?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn local_resize_releases_the_client_sizes_the_session_and_reattaches() {
+    use crate::terminal_stream::{Event, TerminalStream};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    // The stub uses the actual client PTY. Its redraw identifies each new
+    // size so a stale snapshot cannot pass for the replacement's output.
+    let home = tempfile::tempdir().unwrap();
+    let stub = home.path().join("tmux 'stub");
+    std::fs::write(
+        &stub,
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$0.commands"
+case "$1" in
+  has-session) [ "$3" = "=fixture" ] ;;
+  attach-session)
+    stty raw -echo
+    printf 'RUST_PTY_READY %s\033[?1h\033=' "$(stty size)"
+    exec cat ;;
+  list-clients) [ -f "$0.clients" ] && cat "$0.clients"; exit 0 ;;
+  resize-window) [ ! -f "$0.refuse" ] ;;
+  *) exit 0 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let commands =
+        || std::fs::read_to_string(format!("{}.commands", stub.display())).unwrap_or_default();
+    let count = |needle: &str| commands().lines().filter(|line| *line == needle).count();
+    let mut tmux = CommandBuilder::new(&stub);
+    tmux.cwd(home.path());
+    assert!(open_local(tmux.clone(), "missing", dimensions(100, 30)).is_err());
+    assert_eq!(commands().trim(), "has-session -t =missing");
+    let attachment = open_local(tmux, "fixture", dimensions(100, 30)).unwrap();
+
+    let mut stream = TerminalStream::from_attachment(attachment, 100, 30).unwrap();
+    let startup = stream.subscribe().unwrap();
+    while !stream.ready() {
+        assert!(
+            matches!(
+                startup.events().recv_timeout(Duration::from_secs(2)),
+                Ok(Event::Output { .. })
+            ),
+            "no startup output: {}",
+            commands()
+        );
+    }
+
+    drop(startup);
+    let sub = stream.subscribe().unwrap();
+    // Nothing attached: the session is sized, and a replacement attaches.
+    stream.resize(81, 22).unwrap();
+    assert_eq!(count("list-clients -t =fixture -F #{client_name}"), 1);
+    assert_eq!(count("detach-client -s =fixture"), 0);
+    assert_eq!(count("resize-window -t =fixture -x 81 -y 22"), 1);
+    assert!(stream.ready());
+
+    let observer = stream.observer();
+    let closed = observer.closure_notifications();
+    let snapshot = observer.subscribe().unwrap().snapshot;
+    assert!(snapshot.text.contains("RUST_PTY_READY 22 81"));
+    assert_eq!((snapshot.cols, snapshot.rows), (81, 22));
+
+    // A failed window command leaves a writable display at the old size
+    // and does not suppress the next request for the same dimensions.
+    let refuse = format!("{}.refuse", stub.display());
+    std::fs::write(&refuse, "").unwrap();
+    assert!(stream.resize(64, 18).is_err());
+    assert_eq!(observer.status(), (81, 22, true, None));
+    std::fs::remove_file(refuse).unwrap();
+
+    // An attached client is released first, so it cannot override the size.
+    std::fs::write(format!("{}.clients", stub.display()), "client-0\n").unwrap();
+    stream.resize(64, 18).unwrap();
+    let lines: Vec<_> = commands().lines().map(str::to_owned).collect();
+    let detach = lines
+        .iter()
+        .position(|line| line == "detach-client -s =fixture")
+        .unwrap();
+    let size = lines
+        .iter()
+        .rposition(|line| line == "resize-window -t =fixture -x 64 -y 18")
+        .unwrap();
+    assert!(detach < size, "{lines:?}");
+    assert!(stream.ready());
+    stream.resize(64, 18).unwrap();
+    assert_eq!(count("resize-window -t =fixture -x 64 -y 18"), 2);
+    let mut sequence = sub.snapshot.sequence;
+    let sizes: Vec<_> = sub
+        .events()
+        .try_iter()
+        .filter_map(|event| match event {
+            Event::Resize { cols, rows } => Some((cols, rows)),
+            Event::Output { sequence: next, .. } => {
+                sequence += 1;
+                assert_eq!(next, sequence);
+                None
+            }
+            Event::Closed { .. } => panic!("a refit closed the stream"),
+        })
+        .collect();
+    assert_eq!(sizes, [(81, 22), (64, 18)]);
+    assert_eq!(sequence, observer.subscribe().unwrap().snapshot.sequence);
+
+    // The phone writer must accept a second command even when the client is
+    // idle, and forward each queued write to the current PTY in order.
+    use crate::terminal_stream::Input;
+    let (input, commands) = tokio::sync::mpsc::unbounded_channel();
+    stream.start_input(commands);
+    for (cols, rows, text) in [(88, 26, "first"), (96, 32, "second")] {
+        input.send(Input::Resize(cols, rows)).unwrap();
+        input.send(Input::Write(text.as_bytes().to_vec())).unwrap();
+        assert!(matches!(
+            sub.events().recv_timeout(Duration::from_secs(2)),
+            Ok(Event::Resize { cols: x, rows: y }) if (x, y) == (cols, rows)
+        ));
+        let mut data = Vec::new();
+        while !data.ends_with(text.as_bytes()) {
+            let Event::Output {
+                sequence: next,
+                bytes,
+            } = sub.events().recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!("expected replacement output")
+            };
+            sequence += 1;
+            assert_eq!(next, sequence);
+            data.extend_from_slice(&bytes);
+        }
+        assert!(String::from_utf8_lossy(&data).contains(&format!("RUST_PTY_READY {rows} {cols}")));
+        assert!(!closed.has_changed().unwrap());
+    }
+    input.send(Input::Stop).unwrap();
+    assert!(matches!(
+        sub.events().recv_timeout(Duration::from_secs(2)),
+        Ok(Event::Closed { .. })
+    ));
+    assert!(observer.status().3.is_some());
+    assert!(closed.has_changed().unwrap());
 }

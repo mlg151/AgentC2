@@ -679,17 +679,19 @@ mod tests {
         // spawns a descendant that inherits stdout and holds it open past the
         // helper's exit, then exits. A blocking join would wait for an EOF that
         // never arrives; the bounded drain must return instead of stranding.
-        let script = "import json,subprocess,sys,os; sys.stdout.write(json.dumps({'ok':True,'result':{}}) + '\\n'); sys.stdout.flush(); subprocess.Popen([sys.executable,'-c','import time; time.sleep(6)']); os._exit(0)";
+        let script = "import json,subprocess,sys,os; sys.stdout.write(json.dumps({'ok':True,'result':{}}) + '\\n'); sys.stdout.flush(); subprocess.Popen([sys.executable,'-c','import time; time.sleep(12)']); os._exit(0)";
         let invocation = Invocation {
             binary: "python3".into(),
             args: vec!["-c".into(), script.into()],
             stdin: Vec::new(),
         };
         let start = Instant::now();
-        let error = run(&invocation, Duration::from_secs(10), "descendant", |_| {}).unwrap_err();
+        // A Windows python3 start-up alone can take seconds, so the deadline
+        // must sit well clear of the fixture's own stall time.
+        let error = run(&invocation, Duration::from_secs(30), "descendant", |_| {}).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(
-            start.elapsed() < Duration::from_secs(8),
+            start.elapsed() < Duration::from_secs(20),
             "a descendant holding a pipe must not strand the exchange past the drain grace"
         );
     }
@@ -700,17 +702,19 @@ mod tests {
         // reading its stdin, but a descendant inherited the read end and holds
         // it open, so the stdin writer blocks mid-write forever. ONE deadline
         // must bound the post-exit cleanup instead of an unbounded join.
-        let script = "import subprocess,sys,os; subprocess.Popen([sys.executable,'-c','import time; time.sleep(6)'], stdin=sys.stdin); os._exit(0)";
+        let script = "import subprocess,sys,os; subprocess.Popen([sys.executable,'-c','import time; time.sleep(12)'], stdin=sys.stdin); os._exit(0)";
         let invocation = Invocation {
             binary: "python3".into(),
             args: vec!["-c".into(), script.into()],
             stdin: vec![b'x'; 200_000],
         };
         let start = Instant::now();
-        let error = run(&invocation, Duration::from_secs(10), "descendant", |_| {}).unwrap_err();
+        // A Windows python3 start-up alone can take seconds, so the deadline
+        // must sit well clear of the fixture's own stall time.
+        let error = run(&invocation, Duration::from_secs(30), "descendant", |_| {}).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(
-            start.elapsed() < Duration::from_secs(8),
+            start.elapsed() < Duration::from_secs(20),
             "a descendant holding stdin must not strand the exchange past the drain grace"
         );
     }

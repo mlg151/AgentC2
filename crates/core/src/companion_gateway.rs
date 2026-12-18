@@ -56,7 +56,7 @@ use crate::{
     companion_access::{AccessError, AccessState},
     companion_wire::{MAX_MESSAGE_BYTES, Message, Request, SOCKET_PATH},
     terminal::MAX_HISTORY_CHARS,
-    workspace_store::{MetadataField, WorkspaceStore},
+    workspace_store::{MetadataField, WorkspaceStore, js_port, js_truthy},
 };
 
 const STATE_PATH: &str = "/api/v1/state";
@@ -118,7 +118,7 @@ struct Gateway {
     /// runs at most once per (device, request id), and replays its recorded
     /// outcome on a retry. In memory for the preview; the production gateway
     /// persists it into the deployed file.
-    ledger: RequestLedger,
+    ledger: Arc<RequestLedger>,
     /// Attention ids acknowledged for this listener's lifetime that are not
     /// in the shared store — observer-raised alerts live and die with it.
     acknowledged: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -139,6 +139,7 @@ struct Gateway {
 /// per workspace and shares the broadcast sender with the gateway, so cleanup
 /// outcomes — including scheduled retention runs — reach every connected phone
 /// the way the deployed `state:updated` and `sessions:deleted` events do.
+#[derive(Clone)]
 pub struct CleanupGateway {
     pub service: Arc<CleanupService>,
     pub events: broadcast::Sender<(String, Value)>,
@@ -208,9 +209,8 @@ fn current_attention(list: &Arc<Mutex<Value>>) -> Value {
 /// The phone-safe bootstrap with live workspace metadata: when the gateway
 /// shares the writable store, the metadata the phone sees reflects the store
 /// rather than a startup copy, so desktop edits propagate to the phone. An
-/// unreadable store falls back to the startup copy. The production gateway
-/// additionally serves the store's live settings, the way the deployed
-/// bootstrap returns `store.data.settings`.
+/// unreadable store falls back to the startup copy. Production projects only
+/// the live host roster and cleanup policy fields the phone can actually use.
 fn live_bootstrap(
     bootstrap: &Bootstrap,
     attention: &Value,
@@ -223,20 +223,24 @@ fn live_bootstrap(
     capabilities.push("session-tools:desktop-only".into());
     let Some(workspace) = workspace else {
         return Bootstrap {
-            settings: bootstrap.settings.clone(),
+            settings: if production {
+                phone_settings(&bootstrap.settings)
+            } else {
+                bootstrap.settings.clone()
+            },
             metadata: bootstrap.metadata.clone(),
             attention: attention.clone(),
             capabilities,
         };
     };
     let settings = if production {
-        workspace
-            .document()
-            .ok()
-            .as_ref()
-            .and_then(|document| document.get("settings"))
-            .cloned()
-            .unwrap_or_else(|| bootstrap.settings.clone())
+        let document = workspace.document().ok();
+        phone_settings(
+            document
+                .as_ref()
+                .and_then(|doc| doc.get("settings"))
+                .unwrap_or(&bootstrap.settings),
+        )
     } else {
         bootstrap.settings.clone()
     };
@@ -250,6 +254,35 @@ fn live_bootstrap(
         attention: attention.clone(),
         capabilities,
     }
+}
+
+fn phone_settings(settings: &Value) -> Value {
+    let hosts = settings["hosts"].as_array().into_iter().flatten().map(|host| {
+        let local = host["kind"] == "local";
+        let target = if local { "localhost" } else { host["target"].as_str().unwrap_or_default().trim() };
+        let name = host["name"].as_str().unwrap_or_default().trim();
+        json!({
+            "id": host["id"].as_str(),
+            "name": if !name.is_empty() { name } else if local { "This computer" } else { target },
+            "kind": if local { "local" } else { "ssh" },
+            "target": target, "port": if local { Some(22) } else { js_port(host.get("port")) },
+            "enabled": js_truthy(&host["enabled"]), "autoForward": js_truthy(&host["autoForward"]),
+        })
+    }).collect::<Vec<_>>();
+    let cleanup = settings["cleanup"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|policy| {
+            json!({
+                "hostId": policy["hostId"].as_str(), "provider": policy["provider"].as_str(),
+                "days": policy["days"].as_u64(), "enabled": policy["enabled"].as_bool(),
+            })
+        })
+        .collect::<Vec<_>>();
+    // The production listener cannot launch presets or run OpOrders. Never
+    // send their local commands, arguments, instructions, or nested extras.
+    json!({ "hosts": hosts, "presets": [], "notifications": false, "cleanup": cleanup })
 }
 
 /// The phone's inventory view, with the live rows published to the shared
@@ -285,7 +318,7 @@ fn observed_inventory(
 #[allow(clippy::too_many_arguments)]
 pub async fn serve(
     listener: TcpListener,
-    mut access: AccessState,
+    access: AccessState,
     bootstrap: Bootstrap,
     workspace: Option<Arc<WorkspaceStore>>,
     terminal: Option<ObservedTerminal>,
@@ -296,6 +329,147 @@ pub async fn serve(
     cleanup: Option<CleanupGateway>,
     attention: Option<Arc<AttentionLog>>,
     control: Option<Arc<RemoteControl>>,
+) -> io::Result<()> {
+    let (stopped_tx, stopped) = watch::channel(false);
+    if let Some(control) = &control {
+        control.attach_stop(stopped_tx.clone());
+    }
+    serve_inner(
+        listener,
+        access,
+        bootstrap,
+        workspace,
+        terminal,
+        chat,
+        assets,
+        revocation_log,
+        invitation_dir,
+        cleanup,
+        attention,
+        control,
+        stopped,
+    )
+    .await
+}
+
+/// Keep exactly one loopback listener on the current saved configuration. A
+/// save stops the old generation before the next is served; transient errors
+/// are visible while the loop waits to retry or to apply newer settings.
+#[allow(clippy::too_many_arguments)]
+pub async fn supervise(
+    control: Arc<RemoteControl>,
+    mut rebind: tokio::sync::mpsc::UnboundedReceiver<()>,
+    mut quit: watch::Receiver<bool>,
+    load_assets: impl Fn() -> io::Result<CompanionAssets>,
+    bootstrap: Bootstrap,
+    workspace: Arc<WorkspaceStore>,
+    cleanup: Option<CleanupGateway>,
+    attention: Option<Arc<AttentionLog>>,
+) {
+    loop {
+        while rebind.try_recv().is_ok() {}
+        if *quit.borrow() || control.check_current(&mut control.lifecycle()).is_err() {
+            break;
+        }
+        let (access, stopped) = control.prepare();
+        if access.enabled() {
+            let serving = async {
+                let assets = load_assets().map_err(|error| {
+                    io::Error::other(format!(
+                        "Could not load companion assets: {error}. Repair the desktop installation."
+                    ))
+                })?;
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, access.port()))
+                    .await
+                    .map_err(|error| {
+                        io::Error::other(format!(
+                            "Could not listen on 127.0.0.1:{}: {error}. Quit Electron if it is using this workspace; otherwise free the port. This desktop will retry.",
+                            access.port()
+                        ))
+                    })?;
+                serve_inner(
+                    listener,
+                    access,
+                    bootstrap.clone(),
+                    Some(workspace.clone()),
+                    None,
+                    None,
+                    assets,
+                    None,
+                    None,
+                    cleanup.clone(),
+                    attention.clone(),
+                    Some(control.clone()),
+                    stopped.clone(),
+                )
+                .await
+            };
+            tokio::pin!(serving);
+            // Axum stops accepting first. Bound the drain so a stalled HTTP
+            // connection cannot prevent a rebind or hold up explicit Quit.
+            let mut stop_requested = stopped.clone();
+            let disk_monitor = async {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if control.check_current(&mut control.lifecycle()).is_err() {
+                        break;
+                    }
+                }
+            };
+            let result = tokio::select! {
+                result = &mut serving => result,
+                _ = disk_monitor => {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), &mut serving).await;
+                    break;
+                }
+                _ = quit.changed() => {
+                    control.stop();
+                    let _ = tokio::time::timeout(Duration::from_secs(1), &mut serving).await;
+                    break;
+                }
+                _ = async { let _ = stop_requested.wait_for(|stopped| *stopped).await; } => {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), &mut serving).await;
+                    continue;
+                }
+            };
+            if !*stopped.borrow() {
+                control.listener_error(
+                    &stopped,
+                    &match result {
+                        Ok(()) => "Companion listener stopped unexpectedly".to_owned(),
+                        Err(error) => error.to_string(),
+                    },
+                );
+            } else {
+                continue;
+            }
+        } else if control.status()["enabled"] == true {
+            control.listener_error(&stopped, "Set your Tailscale companion URL");
+        }
+        tokio::select! {
+            _ = quit.changed() => break,
+            _ = rebind.recv() => {},
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+        }
+    }
+    control.stop();
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_inner(
+    listener: TcpListener,
+    mut access: AccessState,
+    mut bootstrap: Bootstrap,
+    workspace: Option<Arc<WorkspaceStore>>,
+    terminal: Option<ObservedTerminal>,
+    chat: Option<Arc<Chats>>,
+    assets: CompanionAssets,
+    revocation_log: Option<RevocationLog>,
+    invitation_dir: Option<PathBuf>,
+    cleanup: Option<CleanupGateway>,
+    attention: Option<Arc<AttentionLog>>,
+    control: Option<Arc<RemoteControl>>,
+    stopped: watch::Receiver<bool>,
 ) -> io::Result<()> {
     if listener.local_addr()?.ip() != Ipv4Addr::LOCALHOST {
         return Err(io::Error::new(
@@ -313,24 +487,25 @@ pub async fn serve(
             })?;
         }
     }
-    // An explicit stop signal wakes established connections and completes the
-    // graceful shutdown, so the production supervisor can restart the
-    // listener with a saved configuration.
-    let (stopped_tx, stopped) = watch::channel(false);
-    if let Some(control) = &control {
-        control.attach_stop(stopped_tx.clone());
+    if control.is_some() {
+        bootstrap.capabilities = REMOTE_METHODS.map(str::to_owned).into();
     }
+    // Production never subscribes to preview terminal, chat, or cleanup
+    // backends (including the cleanup event stream).
+    let (terminal, chat, cleanup) = if control.is_some() {
+        (None, None, None)
+    } else {
+        (terminal, chat, cleanup)
+    };
     let shutdown_receiver = stopped.clone();
     // With a cleanup service, its shared fan-out also carries the pin and
     // state events, so every device sees one stream; otherwise this listener
     // keeps its own.
-    let events_tx = cleanup
-        .as_ref()
-        .map(|cleanup| cleanup.events.clone())
-        .unwrap_or_else(|| {
-            let (events_tx, _events_keepalive) = broadcast::channel::<(String, Value)>(64);
-            events_tx
-        });
+    let events_tx = match (&control, &cleanup) {
+        (Some(control), _) => control.events(),
+        (None, Some(cleanup)) => cleanup.events.clone(),
+        (None, None) => broadcast::channel(64).0,
+    };
     let cleanup_service = cleanup.map(|cleanup| cleanup.service);
     // The production listener runs on the control surface's own registry, so
     // a revocation issued anywhere — `remote:revoke`, a logout, the desktop —
@@ -351,13 +526,8 @@ pub async fn serve(
     // restores unfinished flights, so a restart never blindly repeats an
     // uncertain mutation; the preview keeps it in memory.
     let ledger = match &control {
-        Some(control) => {
-            let store = control.store().clone();
-            let ledger = RequestLedger::persistent(move |entries| store.save_ledger(&entries));
-            ledger.restore(control.store().ledger_rows()).await;
-            ledger
-        }
-        None => RequestLedger::new(),
+        Some(control) => control.ledger().await,
+        None => Arc::new(RequestLedger::new()),
     };
     // The pair endpoint reads the invitation file on demand and consumes it
     // only on a valid token, so a pending link survives restarts and invalid
@@ -373,12 +543,16 @@ pub async fn serve(
     // so both clients see one list and phone acknowledgements survive a
     // desktop restart. Without a store the startup copy stands in.
     let attention_seed = match &attention {
+        // Saved items carry an unqualified session name, not a host identity.
+        // Production has no observed terminal that can qualify it.
+        _ if control.is_some() => json!([]),
         Some(store) => seed_attention(
             &store.load()?.items,
             &attention_host_id(terminal.as_ref(), &bootstrap),
         ),
         None => bootstrap.attention.clone(),
     };
+    let running_control = control.clone();
     let router = Router::new()
         .route(STATE_PATH, get(http_state))
         .route("/api/v1/pair", post(pairing::pair).fallback(static_asset))
@@ -407,6 +581,12 @@ pub async fn serve(
             cleanup: cleanup_service,
         }));
     let mut shutdown = shutdown_receiver;
+    if *shutdown.borrow() {
+        return Ok(());
+    }
+    if let Some(control) = &running_control {
+        control.set_running(true);
+    }
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             loop {
@@ -478,6 +658,18 @@ impl Gateway {
         // device paired this run reconnects after a second phone pairs and a
         // revoked device cannot reauthorize from the file; the preview's
         // access state carries every device paired this run.
+        let mut lifecycle = self
+            .production
+            .as_ref()
+            .map(|control| (control, control.lifecycle()));
+        if let Some((control, state)) = lifecycle.as_mut()
+            && control.check_current(state).is_err()
+        {
+            return Err(AccessError::NotPaired);
+        }
+        if *self.stopped.borrow() {
+            return Err(AccessError::InvalidOrigin);
+        }
         let live = self.live_access();
         let device = live.authorize(headers, require_origin, now_ms())?;
         let revocation = self
@@ -511,17 +703,22 @@ async fn logout(State(gateway): State<Arc<Gateway>>, uri: Uri, headers: HeaderMa
         return http_error(StatusCode::SERVICE_UNAVAILABLE, "Remote access disabled");
     }
     match gateway.authorize(&headers, true) {
-        Ok((id, _, _, revocation)) if uri.query().is_none() => {
-            revocation.send_replace(true);
+        Ok((id, _, expires_at, revocation)) if uri.query().is_none() => {
             match &gateway.production {
                 // Production: the revocation is stored in remote-access.json,
                 // so it survives this restart and the device cannot
                 // reauthorize from the file.
                 Some(control) => {
                     let status_control = control.clone();
-                    let saved =
-                        tokio::task::spawn_blocking(move || status_control.revoke_device(&id))
-                            .await;
+                    let stopped = gateway.stopped.clone();
+                    let saved = tokio::task::spawn_blocking(move || {
+                        status_control.logout(&control::Peer {
+                            device_id: &id,
+                            expires_at,
+                            stopped: &stopped,
+                        })
+                    })
+                    .await;
                     if !matches!(saved, Ok(Ok(()))) {
                         return http_error(
                             StatusCode::SERVICE_UNAVAILABLE,
@@ -533,6 +730,7 @@ async fn logout(State(gateway): State<Arc<Gateway>>, uri: Uri, headers: HeaderMa
                         .send(("remote:updated".to_owned(), control.status()));
                 }
                 None => {
+                    revocation.send_replace(true);
                     if gateway.revocation_log.is_some() {
                         let gateway = gateway.clone();
                         let saved = tokio::task::spawn_blocking(move || {
@@ -787,6 +985,16 @@ async fn connection_session(
             push = events.recv() => {
                 match push {
                     Ok((event, value)) => {
+                        // Native revoke marks its target before publishing to
+                        // other phones, even if the wakeups race in select!.
+                        if *revocation.borrow() {
+                            close_revoked(&mut socket).await;
+                            break;
+                        }
+                        if *stopped.borrow() {
+                            close_disabled(&mut socket).await;
+                            break;
+                        }
                         // The deployed gateway re-broadcasts `state:updated`
                         // as the FULL shared state (settings/metadata/
                         // attention, main.cjs), so a cleanup or pin event
@@ -921,6 +1129,12 @@ async fn connection_session(
         if expired(&mut socket, expires_at).await {
             break;
         }
+        if production
+            .is_some_and(|control| control.check_current(&mut control.lifecycle()).is_err())
+        {
+            close_disabled(&mut socket).await;
+            break;
+        }
         let bytes = match &frame {
             Frame::Text(text) => text.as_bytes(),
             Frame::Binary(bytes) => bytes.as_ref(),
@@ -975,6 +1189,21 @@ async fn connection_session(
                 )
                 .await
             }
+            Ok(request) if request.method == "inventory" => {
+                send_json(
+                    &mut socket,
+                    Message::Reply {
+                        id: &request.id,
+                        result: Some(observed_inventory(
+                            terminal.filter(|_| production.is_none()),
+                            &current_attention(&attention_list),
+                            acknowledged,
+                            workspace,
+                        )),
+                    },
+                )
+                .await
+            }
             Ok(request)
                 if matches!(request.method.as_str(), "metadata:read" | "metadata:update") =>
             {
@@ -1020,6 +1249,50 @@ async fn connection_session(
                     }
                 }
             }
+            Ok(request) if production.is_some() => {
+                let control = production.unwrap();
+                let mut stop_wait = stopped.clone();
+                let peer = control::Peer {
+                    device_id: &device_id,
+                    expires_at,
+                    stopped: &stopped,
+                };
+                let outcome = remote_outcome(&request, control, &events_tx, &peer, ledger);
+                let outcome = if matches!(request.method.as_str(), "remote:save" | "remote:revoke")
+                {
+                    // A successful mutation may retire its own socket. Finish
+                    // recording the result before deciding whether to send it.
+                    outcome.await
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
+                        _ = stop_wait.changed() => { close_disabled(&mut socket).await; break; }
+                        _ = &mut deadline => { close_expired(&mut socket).await; break; }
+                        result = outcome => result,
+                    }
+                };
+                if *revocation.borrow() {
+                    close_revoked(&mut socket).await;
+                    break;
+                }
+                if *stopped.borrow() || control.check_current(&mut control.lifecycle()).is_err() {
+                    close_disabled(&mut socket).await;
+                    break;
+                }
+                if expired(&mut socket, expires_at).await {
+                    break;
+                }
+                // If an in-progress send is interrupted, drop the transport
+                // rather than trying to flush a close through a queued reply.
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => false,
+                    _ = stopped.changed() => false,
+                    _ = &mut deadline => false,
+                    sent = send_outcome(&mut socket, &request.id, outcome) => sent,
+                }
+            }
             Ok(request) if request.method == "session:pin" => {
                 handle_session_pin(
                     &mut socket,
@@ -1028,23 +1301,7 @@ async fn connection_session(
                     bootstrap,
                     &current_attention(&attention_list),
                     &events_tx,
-                    production,
                     cleanup,
-                )
-                .await
-            }
-            Ok(request) if request.method == "inventory" => {
-                send_json(
-                    &mut socket,
-                    Message::Reply {
-                        id: &request.id,
-                        result: Some(observed_inventory(
-                            terminal,
-                            &current_attention(&attention_list),
-                            acknowledged,
-                            workspace,
-                        )),
-                    },
                 )
                 .await
             }
@@ -1187,19 +1444,6 @@ async fn connection_session(
                     }
                     sent = handle_chat_request(&mut socket, &request, chats, &client_id) => sent,
                 }
-            }
-            Ok(request)
-                if production.is_some() && REMOTE_METHODS.contains(&request.method.as_str()) =>
-            {
-                handle_remote(
-                    &mut socket,
-                    &request,
-                    production.unwrap(),
-                    &events_tx,
-                    &device_id,
-                    ledger,
-                )
-                .await
             }
             Ok(request) if LIFECYCLE_METHODS.contains(&request.method.as_str()) => {
                 // The deployed `once` ledger: an uncertain mutation runs at
@@ -1687,7 +1931,6 @@ async fn handle_cleanup_request(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_session_pin(
     socket: &mut WebSocket,
     request: &Request,
@@ -1695,7 +1938,6 @@ async fn handle_session_pin(
     bootstrap: &Bootstrap,
     attention: &Value,
     events: &broadcast::Sender<(String, Value)>,
-    production: Option<&Arc<RemoteControl>>,
     cleanup: Option<&Arc<CleanupService>>,
 ) -> bool {
     let (Some(key), Some(pinned)) = (
@@ -1734,7 +1976,7 @@ async fn handle_session_pin(
                 "session:pinned".to_owned(),
                 json!({"key": key, "pinned": pinned}),
             ));
-            let state = live_bootstrap(bootstrap, attention, Some(workspace), production.is_some());
+            let state = live_bootstrap(bootstrap, attention, Some(workspace), false);
             let _ = events.send((
                 "state:updated".to_owned(),
                 json!({
@@ -1760,106 +2002,58 @@ async fn handle_session_pin(
 /// stored state; `remote:save` and `remote:revoke` are mutations recorded by
 /// the deployed `once` ledger, and every successful change is broadcast as
 /// `remote:updated` so the other paired devices refresh, as deployed.
-async fn handle_remote(
-    socket: &mut WebSocket,
+async fn remote_outcome(
     request: &Request,
-    control: &Arc<RemoteControl>,
+    control: &RemoteControl,
     events: &broadcast::Sender<(String, Value)>,
-    device_id: &str,
+    peer: &control::Peer<'_>,
     ledger: &RequestLedger,
-) -> bool {
+) -> Result<Option<Value>, String> {
+    if !REMOTE_METHODS.contains(&request.method.as_str()) {
+        return Err("Unsupported companion operation".into());
+    }
     match request.method.as_str() {
-        "remote:status" => {
-            send_json(
-                socket,
-                Message::Reply {
-                    id: &request.id,
-                    result: Some(control.status()),
-                },
-            )
-            .await
-        }
-        "remote:tailscale" => {
-            send_json(
-                socket,
-                Message::Reply {
-                    id: &request.id,
-                    result: Some(control.tailscale().await),
-                },
-            )
-            .await
-        }
-        "remote:pair" => match control.pair() {
-            // The invitation link is a one-use bearer secret; it is never
-            // written to the request ledger because reads are not recorded.
-            Ok(link) => {
-                send_json(
-                    socket,
-                    Message::Reply {
-                        id: &request.id,
-                        result: Some(json!(link)),
-                    },
-                )
-                .await
+        "remote:status" => return Ok(Some(control.status())),
+        "remote:tailscale" => return Ok(Some(control.tailscale().await)),
+        // Never put the one-use bearer secret into the request ledger.
+        "remote:pair" => return control.pair_for(peer).map(|link| Some(json!(link))),
+        _ => {}
+    }
+    let status = ledger
+        .once(peer.device_id, request, || async {
+            match request.method.as_str() {
+                "remote:save" => control.save_for(
+                    peer,
+                    request.args.first().ok_or("Invalid remote access input")?,
+                ),
+                "remote:revoke" => control.revoke_for(
+                    peer,
+                    request
+                        .args
+                        .first()
+                        .and_then(Value::as_str)
+                        .ok_or("Invalid device id")?,
+                ),
+                _ => unreachable!("only ledger-backed remote methods reach this branch"),
             }
-            Err(error) => send_json_error(socket, Some(&request.id), &error).await,
-        },
-        "remote:save" => {
-            let Some(input) = request.args.first() else {
-                return send_json_error(socket, Some(&request.id), "Invalid remote access input")
-                    .await;
-            };
-            let outcome = ledger
-                .once(device_id, request, || async {
-                    control.save(input).map(Some)
-                })
-                .await;
-            match outcome {
-                Ok(status) => {
-                    let _ = events.send((
-                        "remote:updated".to_owned(),
-                        status.clone().unwrap_or(Value::Null),
-                    ));
-                    send_json(
-                        socket,
-                        Message::Reply {
-                            id: &request.id,
-                            result: status,
-                        },
-                    )
-                    .await
-                }
-                Err(error) => send_json_error(socket, Some(&request.id), &error).await,
-            }
-        }
-        "remote:revoke" => {
-            let Some(id) = request.args.first().and_then(Value::as_str) else {
-                return send_json_error(socket, Some(&request.id), "Invalid device id").await;
-            };
-            let outcome = ledger
-                .once(device_id, request, || async {
-                    control.revoke(id).map(Some)
-                })
-                .await;
-            match outcome {
-                Ok(status) => {
-                    let _ = events.send((
-                        "remote:updated".to_owned(),
-                        status.clone().unwrap_or(Value::Null),
-                    ));
-                    send_json(
-                        socket,
-                        Message::Reply {
-                            id: &request.id,
-                            result: status,
-                        },
-                    )
-                    .await
-                }
-                Err(error) => send_json_error(socket, Some(&request.id), &error).await,
-            }
-        }
-        _ => unreachable!("the gateway routes only remote methods here"),
+            .map(Some)
+        })
+        .await?;
+    let _ = events.send((
+        "remote:updated".into(),
+        status.clone().unwrap_or(Value::Null),
+    ));
+    Ok(status)
+}
+
+async fn send_outcome(
+    socket: &mut WebSocket,
+    id: &str,
+    outcome: Result<Option<Value>, String>,
+) -> bool {
+    match outcome {
+        Ok(result) => send_json(socket, Message::Reply { id, result }).await,
+        Err(error) => send_json_error(socket, Some(id), &error).await,
     }
 }
 
@@ -1884,6 +2078,217 @@ async fn send(socket: &mut WebSocket, frame: Frame) -> bool {
 #[cfg(test)]
 mod method_tests {
     use super::{CHAT_METHODS, TERMINAL_METHODS, WORKTREE_METHODS};
+
+    #[tokio::test]
+    async fn production_cancels_a_pending_tailscale_reply_on_revocation_expiry_and_rebind() {
+        use super::*;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{
+            connect_async,
+            tungstenite::{Message as ClientFrame, client::IntoClientRequest},
+        };
+
+        for close_code in [4001, 4003, 4000] {
+            let fixture: Value = serde_json::from_slice(include_bytes!(
+                "../../../tests/fixtures/companion-access-v1.json"
+            ))
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("remote-access.json");
+            let mut saved = fixture["saved"].clone();
+            let device_id = saved["devices"][0]["id"].as_str().unwrap().to_owned();
+            if close_code == 4003 {
+                saved["devices"][0]["expiresAt"] = json!(now_ms() + 1500);
+            }
+            std::fs::write(&path, saved.to_string()).unwrap();
+            let store = Arc::new(crate::remote_access::RemoteAccessStore::open(&path).unwrap());
+            let mut control = RemoteControl::new(
+                store.clone(),
+                dir.path().into(),
+                Arc::default(),
+                tokio::sync::mpsc::unbounded_channel().0,
+            );
+            let entered = Arc::new(tokio::sync::Notify::new());
+            control.probe_started = Some(entered.clone());
+            let control = Arc::new(control);
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let bootstrap = Bootstrap {
+                settings: json!({}),
+                metadata: json!({}),
+                attention: json!([]),
+                capabilities: vec![],
+            };
+            let task = tokio::spawn(serve(
+                listener,
+                store.access(),
+                bootstrap,
+                None,
+                None,
+                None,
+                CompanionAssets::default(),
+                None,
+                None,
+                None,
+                None,
+                Some(control.clone()),
+            ));
+            let mut request = format!("ws://{addr}/api/v1/socket")
+                .into_client_request()
+                .unwrap();
+            request
+                .headers_mut()
+                .insert("host", "fixture.qa.ts.net:8443".parse().unwrap());
+            request
+                .headers_mut()
+                .insert("origin", "https://fixture.qa.ts.net:8443".parse().unwrap());
+            request.headers_mut().insert(
+                "cookie",
+                fixture["cookie"].as_str().unwrap().parse().unwrap(),
+            );
+            let (mut socket, _) = connect_async(request).await.unwrap();
+            assert!(
+                socket
+                    .next()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_text()
+                    .unwrap()
+                    .contains("connected")
+            );
+            socket
+                .send(ClientFrame::Text(
+                    r#"{"id":"probe","method":"remote:tailscale","args":[]}"#.into(),
+                ))
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(1), entered.notified())
+                .await
+                .unwrap();
+            match close_code {
+                4001 => {
+                    control.revoke(&device_id).unwrap();
+                }
+                4000 => {
+                    control
+                        .save(&json!({"enabled":true, "port":43219, "url":saved["url"]}))
+                        .unwrap();
+                }
+                _ => {}
+            }
+            let response = timeout(Duration::from_secs(3), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(response, ClientFrame::Close(Some(frame)) if u16::from(frame.code) == close_code)
+            );
+            task.abort();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn production_restores_a_claim_only_when_credential_write_is_known_to_have_failed() {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::Ordering;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpStream,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("remote-access.json");
+        let store = Arc::new(crate::remote_access::RemoteAccessStore::open(&path).unwrap());
+        store
+            .configure(
+                &json!({"enabled":true, "port":43127, "url":"https://fixture.qa.ts.net:8443"}),
+            )
+            .unwrap();
+        let control = Arc::new(RemoteControl::new(
+            store.clone(),
+            dir.path().into(),
+            Arc::default(),
+            tokio::sync::mpsc::unbounded_channel().0,
+        ));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bootstrap = Bootstrap {
+            settings: json!({}),
+            metadata: json!({}),
+            attention: json!([]),
+            capabilities: vec![],
+        };
+        let task = tokio::spawn(serve(
+            listener,
+            store.access(),
+            bootstrap,
+            None,
+            None,
+            None,
+            CompanionAssets::default(),
+            None,
+            None,
+            None,
+            None,
+            Some(control.clone()),
+        ));
+        let link = timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(link) = control.pair() {
+                    break link;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let token = link.url.split_once("#pair=").unwrap().1;
+        let body = json!({"token":token, "name":"Fixture"}).to_string();
+        let post = || async {
+            let mut socket = TcpStream::connect(addr).await.unwrap();
+            socket.write_all(format!("POST /api/v1/pair HTTP/1.1\r\nHost: fixture.qa.ts.net:8443\r\nOrigin: https://fixture.qa.ts.net:8443\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            let mut response = String::new();
+            timeout(Duration::from_secs(3), socket.read_to_string(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            response
+        };
+        let invitation = dir.path().join("companion-invitation.json");
+        let original = std::fs::read(&invitation).unwrap();
+        store.fail_write.store(1, Ordering::SeqCst);
+        let refused = post().await;
+        assert!(refused.starts_with("HTTP/1.1 503"));
+        assert!(!refused.contains("set-cookie:"));
+        assert_eq!(std::fs::read(&invitation).unwrap(), original);
+        assert_eq!(store.status(false)["devices"], json!([]));
+
+        // A visible but possibly not durable credential is not rolled back
+        // and the original token does not go back into circulation.
+        store.fail_write.store(2, Ordering::SeqCst);
+        let refused = post().await;
+        assert!(refused.starts_with("HTTP/1.1 503"));
+        assert!(!refused.contains("set-cookie:"));
+        assert!(!invitation.exists());
+        assert!(
+            control.status()["error"]
+                .as_str()
+                .unwrap()
+                .contains("durability is uncertain")
+        );
+        let reopened = crate::remote_access::RemoteAccessStore::open(&path).unwrap();
+        assert_eq!(
+            reopened.status(false)["devices"].as_array().unwrap().len(),
+            1
+        );
+        assert!(reopened.access().read_invitation(dir.path()).is_err());
+        task.abort();
+    }
 
     #[test]
     fn routed_terminal_methods_are_all_handled_by_the_observer() {

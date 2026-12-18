@@ -8,9 +8,11 @@
 //! file the next start reads.
 
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::Mutex,
+    time::SystemTime,
 };
 
 use serde_json::{Value, json};
@@ -21,16 +23,53 @@ use crate::companion_gateway::PersistedEntry;
 const DEFAULT_DOCUMENT: &str =
     r#"{"enabled":false,"port":43127,"url":"","transport":"https","devices":[],"requests":[]}"#;
 
-#[derive(Default)]
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const DISK_CONFLICT: &str = "Remote access settings changed on disk. Quit the other desktop and restart AgentC2; settings were not overwritten.";
+
+// ponytail: inode/timestamps/size detect deployed atomic replacements and
+// ordinary edits; this is not an interprocess lock or an atomic compare-and-swap.
+#[derive(PartialEq, Eq)]
+struct DiskVersion {
+    len: u64,
+    modified: SystemTime,
+    created: Option<SystemTime>,
+    #[cfg(unix)]
+    inode: (u64, u64),
+}
+
+impl DiskVersion {
+    fn new(metadata: fs::Metadata) -> io::Result<Self> {
+        if !metadata.is_file() || metadata.len() > MAX_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Expected a regular remote-access.json no larger than 64 MiB",
+            ));
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            len: metadata.len(),
+            modified: metadata.modified()?,
+            created: metadata.created().ok(),
+            #[cfg(unix)]
+            inode: (metadata.dev(), metadata.ino()),
+        })
+    }
+}
+
 struct State {
     document: Value,
-    access: Option<AccessState>,
+    access: AccessState,
     error: String,
+    disk: Option<DiskVersion>,
+    conflict: bool,
 }
 
 pub struct RemoteAccessStore {
     path: PathBuf,
     state: Mutex<State>,
+    #[cfg(test)]
+    pub(crate) fail_write: std::sync::atomic::AtomicU8,
 }
 
 impl RemoteAccessStore {
@@ -38,13 +77,27 @@ impl RemoteAccessStore {
     /// malformed device/requests array fails exactly where the deployed
     /// constructor fails, so a corrupt file is never silently reset.
     pub fn open(path: &Path) -> io::Result<Self> {
-        let document = match fs::read(path) {
-            Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                serde_json::from_str(DEFAULT_DOCUMENT).expect("valid default")
+        let disk = disk_version(path)?;
+        let document = if let Some(version) = &disk {
+            let file = fs::File::open(path)?;
+            if &DiskVersion::new(file.metadata()?)? != version {
+                return Err(io::Error::other(DISK_CONFLICT));
             }
-            Err(error) => return Err(error),
+            let mut bytes = Vec::new();
+            (&file).take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != version.len || &DiskVersion::new(file.metadata()?)? != version
+            {
+                return Err(io::Error::other(DISK_CONFLICT));
+            }
+            // Electron's UTF-16 slice can leave a lone surrogate in a
+            // display label. Repair it without dropping the credential.
+            serde_json::from_slice::<Value>(&bytes)
+                .or_else(|_| {
+                    serde_json::from_slice(&crate::workspace_store::repair_lone_surrogates(&bytes))
+                })
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?
+        } else {
+            serde_json::from_str(DEFAULT_DOCUMENT).expect("valid default")
         };
         // The deployed constructor refuses a malformed device or request list
         // rather than silently resetting it.
@@ -69,20 +122,19 @@ impl RemoteAccessStore {
             path: path.to_path_buf(),
             state: Mutex::new(State {
                 document,
-                access: Some(access),
+                access,
                 error: String::new(),
+                disk,
+                conflict: false,
             }),
+            #[cfg(test)]
+            fail_write: std::sync::atomic::AtomicU8::new(0),
         })
     }
 
     /// The current authorization state, refreshed from the stored document.
     pub fn access(&self) -> AccessState {
-        self.state
-            .lock()
-            .unwrap()
-            .access
-            .clone()
-            .expect("open validated the configuration")
+        self.state.lock().unwrap().access.clone()
     }
 
     /// The deployed `status()`: device credentials never leave the desktop.
@@ -95,6 +147,14 @@ impl RemoteAccessStore {
     /// and refresh the authorization state. The caller stops the running
     /// listener and restarts it with the new configuration.
     pub fn configure(&self, input: &Value) -> Result<Value, String> {
+        self.configure_with(input, || Ok(()))
+    }
+
+    pub(crate) fn configure_with(
+        &self,
+        input: &Value,
+        before_commit: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Value, String> {
         let url = input
             .get("url")
             .and_then(Value::as_str)
@@ -133,10 +193,12 @@ impl RemoteAccessStore {
         document["transport"] = json!(transport);
         let access = AccessState::parse(&serde_json::to_vec(&document).unwrap())
             .map_err(|_| "Invalid remote access configuration".to_owned())?;
-        self.persist_document(&document)
-            .map_err(|error| error.to_string())?;
+        self.persist_document(&mut state, &document, || {
+            before_commit().map_err(io::Error::other)
+        })
+        .map_err(|error| error.to_string())?;
         state.document = document;
-        state.access = Some(access);
+        state.access = access;
         state.error.clear();
         Ok(self.status_inner(&state, false))
     }
@@ -144,6 +206,14 @@ impl RemoteAccessStore {
     /// The deployed `revoke()`: drop the device from the stored file so it
     /// survives restarts, and report the refreshed status.
     pub fn revoke(&self, id: &str) -> Result<Value, String> {
+        self.revoke_with(id, || Ok(()))
+    }
+
+    pub(crate) fn revoke_with(
+        &self,
+        id: &str,
+        before_commit: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Value, String> {
         let mut state = self.state.lock().unwrap();
         // Build the next document on a clone and commit it only once the
         // write succeeds, so a failed persist cannot leave the revoked
@@ -159,10 +229,12 @@ impl RemoteAccessStore {
         }
         let access = AccessState::parse(&serde_json::to_vec(&document).unwrap())
             .map_err(|_| "Invalid remote access configuration".to_owned())?;
-        self.persist_document(&document)
-            .map_err(|error| error.to_string())?;
+        self.persist_document(&mut state, &document, || {
+            before_commit().map_err(io::Error::other)
+        })
+        .map_err(|error| error.to_string())?;
         state.document = document;
-        state.access = Some(access);
+        state.access = access;
         Ok(self.status_inner(&state, false))
     }
 
@@ -193,9 +265,9 @@ impl RemoteAccessStore {
         }));
         let access = AccessState::parse(&serde_json::to_vec(&document).unwrap())
             .map_err(|_| io::Error::other("Invalid remote access configuration"))?;
-        self.persist_document(&document)?;
+        self.persist_document(&mut state, &document, || Ok(()))?;
         state.document = document;
-        state.access = Some(access);
+        state.access = access;
         Ok(())
     }
 
@@ -223,18 +295,48 @@ impl RemoteAccessStore {
         let mut state = self.state.lock().unwrap();
         let mut document = state.document.clone();
         document["requests"] = serde_json::to_value(entries).unwrap_or_else(|_| json!([]));
-        self.persist_document(&document)?;
+        self.persist_document(&mut state, &document, || Ok(()))?;
         state.document = document;
         Ok(())
     }
 
     pub fn set_error(&self, error: &str) {
-        self.state.lock().unwrap().error = error.to_owned();
+        let mut state = self.state.lock().unwrap();
+        if !state.conflict {
+            state.error = error.to_owned();
+        }
     }
 
-    fn persist_document(&self, document: &Value) -> io::Result<()> {
-        let mut file =
-            tempfile::NamedTempFile::new_in(self.path.parent().unwrap_or(Path::new(".")))?;
+    pub(crate) fn ensure_current(&self) -> io::Result<()> {
+        self.verify_current(&mut self.state.lock().unwrap())
+    }
+
+    fn verify_current(&self, state: &mut State) -> io::Result<()> {
+        if state.conflict {
+            return Err(io::Error::other(state.error.clone()));
+        }
+        if !matches!(disk_version(&self.path), Ok(current) if current == state.disk) {
+            state.conflict = true;
+            state.error = DISK_CONFLICT.to_owned();
+            return Err(io::Error::other(DISK_CONFLICT));
+        }
+        Ok(())
+    }
+
+    fn persist_document(
+        &self,
+        state: &mut State,
+        document: &Value,
+        before_commit: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let directory = self
+            .path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        #[cfg(unix)]
+        let parent = fs::File::open(directory)?;
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
         serde_json::to_writer_pretty(&mut file, document)?;
         file.as_file().sync_all()?;
         #[cfg(unix)]
@@ -242,7 +344,38 @@ impl RemoteAccessStore {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(file.path(), fs::Permissions::from_mode(0o600))?;
         }
-        file.persist(&self.path).map_err(|error| error.error)?;
+        let version = DiskVersion::new(file.as_file().metadata()?)?;
+        self.verify_current(state)?;
+        before_commit()?;
+        self.verify_current(state)?;
+        #[cfg(test)]
+        if self.fail_write.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+            return Err(io::Error::other("Injected pre-rename write failure"));
+        }
+        let persisted = file.persist(&self.path).map_err(|error| error.error)?;
+        state.disk = Some(
+            persisted
+                .metadata()
+                .and_then(DiskVersion::new)
+                .unwrap_or(version),
+        );
+        // A visible rename is not necessarily durable. If syncing fails,
+        // never execute a pending ledger flight or continue from stale memory.
+        #[cfg(unix)]
+        let synced = parent.sync_all();
+        #[cfg(all(unix, test))]
+        let synced = if self.fail_write.load(std::sync::atomic::Ordering::SeqCst) == 2 {
+            Err(io::Error::other("Injected parent-directory sync failure"))
+        } else {
+            synced
+        };
+        #[cfg(unix)]
+        if let Err(error) = synced {
+            state.conflict = true;
+            state.error =
+                format!("Remote access write durability is uncertain; restart required: {error}");
+            return Err(io::Error::other(state.error.clone()));
+        }
         Ok(())
     }
 
@@ -276,11 +409,19 @@ impl RemoteAccessStore {
     }
 }
 
+fn disk_version(path: &Path) -> io::Result<Option<DiskVersion>> {
+    match path.symlink_metadata() {
+        Ok(metadata) => DiskVersion::new(metadata).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 fn invalid_config() -> &'static str {
     "Invalid remote access configuration"
 }
 
-/// The deployed device-row rules: a UUID id, a bounded control-free name, a
+/// The deployed device-row rules: a UUID id, a bounded name with no C0 controls, a
 /// future expiry, and a 64-character lowercase-hex secret hash.
 fn validate_device_row(device: &Value) -> io::Result<()> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid paired device record");
@@ -297,7 +438,9 @@ fn validate_device_row(device: &Value) -> io::Result<()> {
         .get("name")
         .and_then(Value::as_str)
         .ok_or_else(invalid)?;
-    if name.chars().any(char::is_control) || name.encode_utf16().count() > 80 {
+    // Electron strips only U+0000–001F. A legacy display label must never
+    // invalidate the associated credential or every other user's access.
+    if name.chars().any(|c| c <= '\u{1f}') || name.encode_utf16().count() > 80 {
         return Err(invalid());
     }
     let expires_at = device
@@ -409,6 +552,47 @@ mod tests {
         });
         fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
         assert!(RemoteAccessStore::open(&path).is_err());
+    }
+
+    #[test]
+    fn deployed_label_retains_its_credential_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("remote-access.json");
+        let fixture: Value = serde_json::from_slice(include_bytes!(
+            "../../../tests/fixtures/companion-access-v1.json"
+        ))
+        .unwrap();
+        let mut saved = fixture["saved"].clone();
+        let credential = saved["devices"][0].clone();
+        saved["devices"][0]["name"] = json!("LABEL");
+        // Electron can keep C1 controls and cut a UTF-16 label mid-pair. The
+        // valid pair and a literal backslash escape must survive repair too.
+        fs::write(
+            &path,
+            saved
+                .to_string()
+                .replace("LABEL", r"Legacy\u0085\ud83d\ude00\\ud800\ud800"),
+        )
+        .unwrap();
+        let store = RemoteAccessStore::open(&path).unwrap();
+        store.save_ledger(&[]).unwrap();
+        drop(store);
+        let reloaded = RemoteAccessStore::open(&path).unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("host", "fixture.qa.ts.net:8443".parse().unwrap());
+        headers.insert(
+            "cookie",
+            fixture["cookie"].as_str().unwrap().parse().unwrap(),
+        );
+        let access = reloaded.access();
+        let device = access.authorize(&headers, false, 1).unwrap();
+        assert_eq!(device.name, "Legacy\u{85}😀\\ud800�");
+        assert_eq!(device.id, credential["id"].as_str().unwrap());
+        assert_eq!(
+            device.secret_hash,
+            credential["secretHash"].as_str().unwrap()
+        );
+        assert_eq!(device.expires_at, credential["expiresAt"].as_u64().unwrap());
     }
 
     #[test]

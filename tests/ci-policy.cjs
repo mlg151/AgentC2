@@ -6,7 +6,9 @@ const { check } = require('../scripts/quality-gate.cjs');
 const { validate } = require('../scripts/run-tests.cjs');
 // `rust-platforms` was added to the gate: it type-checks the shared crates and
 // runs the platform-independent Rust suites on real Windows and macOS runners.
-const success = Object.fromEntries(['desktop', 'linux-ssh', 'linux-cleanup', 'coverage', 'rust-platforms', 'android', 'companion-coverage'].map((name) => [name, { result: 'success' }]));
+// `rust-packaged-native` was added too: it installs and drives the actual
+// Windows and macOS bundles, so a missing or failed matrix must fail closed.
+const success = Object.fromEntries(['desktop', 'linux-ssh', 'linux-cleanup', 'coverage', 'rust-platforms', 'rust-packaged-native', 'android', 'companion-coverage'].map((name) => [name, { result: 'success' }]));
 assert.doesNotThrow(() => check(success));
 for (const name of Object.keys(success)) {
   for (const result of ['failure', 'cancelled', 'skipped', 'pending', undefined]) assert.throws(() => check({ ...success, [name]: { result } }));
