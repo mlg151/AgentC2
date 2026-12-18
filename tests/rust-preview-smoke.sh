@@ -569,6 +569,7 @@ JS
     read -r project_x project_y < <(preview_ocr "$evidence/workspace-project-form.png" "" tsv |
       awk '$1 == 5 && $12 == "Fixture" { x=int($7 + $9 / 2); y=int($8 + $10 / 2) } END { if (y) print x, y }')
     xdotool mousemove --window "$window" "$project_x" "$project_y" click 1
+    xdotool windowfocus --sync "$window"
     sleep 0.1
     xdotool key ctrl+a
     xdotool type --clearmodifiers 'Offline project'
