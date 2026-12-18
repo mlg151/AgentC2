@@ -441,7 +441,7 @@ if [[ ${AGENTC2_PREVIEW_CHECK_CREATE:-0} != 1 ]]; then
   # captures that plainly show the label; a screenshot cannot prove a screen the
   # engine cannot read. OCR remains the fallback for runs without diagnostics.
   if ! wait_rendered 'Connected to tmux' "$evidence/connected.png"; then
-    if wait_for_diagnostic 'preview renderer connected'; then
+    if wait_for_diagnostic "preview renderer input connected $session "; then
       printf 'Connected to tmux: confirmed by the renderer report; OCR could not read the capture\n'
     else
       exit 1
@@ -460,7 +460,6 @@ if [[ ${AGENTC2_PREVIEW_CHECK_RESOURCES:-0} == 1 ]]; then
   [[ $(<"$evidence/rendered.txt") =~ CPU[[:space:]]usage:[[:space:]]+[0-9]+[[:space:]]*% ]]
   xdotool key Escape
   wait_rendered 'Connected to tmux' "$evidence/resources-closed.png"
-  xdotool mousemove --window "$window" 333 145 click 1
   printf 'PASS packaged preview displays and refreshes local resources\n'
 fi
 if [[ ${AGENTC2_PREVIEW_CHECK_HISTORY:-0} == 1 ]]; then
@@ -483,7 +482,6 @@ if [[ ${AGENTC2_PREVIEW_CHECK_HISTORY:-0} == 1 ]]; then
   xdotool key Escape
   wait_rendered 'Connected to tmux' "$evidence/history-closed.png"
   [[ $(<"$evidence/rendered.txt") != *'SCROLLBACK FIXTURE'* ]]
-  xdotool mousemove --window "$window" 333 145 click 1
   printf 'PASS packaged terminal history shows off-screen output without resizing or changing pane mode\n'
 fi
 if [[ ${AGENTC2_PREVIEW_CHECK_ATTENTION:-0} != 1 ]]; then
@@ -593,7 +591,6 @@ assert.equal(fs.statSync(copy).mode & 0o777, 0o600);
 JS
     printf 'PASS packaged notes replacement preserves line breaks and leaves other fields unchanged\n'
   fi
-  xdotool mousemove --window "$window" 330 140 click 1
   printf 'PASS packaged offline roster combines search and pinned-only filtering\n'
 fi
 if [[ ${AGENTC2_PREVIEW_CHECK_CHAT:-0} == 1 ]]; then
@@ -668,14 +665,12 @@ if [[ ${AGENTC2_PREVIEW_CHECK_CHAT:-0} == 1 ]]; then
     done
     printf 'PASS packaged Leptos preview reads saved v1 chat transcripts and reports pruning\n'
   fi
-  xdotool mousemove --window "$window" 330 140 click 1
 fi
 if [[ ${AGENTC2_PREVIEW_CHECK_INVENTORY:-0} == 1 && ${AGENTC2_PREVIEW_CHECK_ATTACH:-0} != 1 ]]; then
   xdotool mousemove --window "$window" 85 79 click 1
   wait_rendered 'Live tmux inventory' "$evidence/inventory.png"
   wait_rendered 'Managed' "$evidence/inventory.png"
   [[ $(<"$evidence/rendered.txt") == *"$session"* ]]
-  xdotool mousemove --window "$window" 330 140 click 1
   printf 'PASS packaged Leptos preview lists live managed tmux sessions\n'
 fi
 if [[ -n ${AGENTC2_COMPANION_BUILD:-} ]]; then
@@ -703,12 +698,15 @@ assert.deepEqual(fs.readFileSync(log), Buffer.concat([
   Buffer.from('agentc2-preview-revocations-v1\n'), createHash('sha256').update(id).digest()
 ]));
 JS
-else
+elif [[ ${AGENTC2_PREVIEW_CHECK_ATTENTION:-0} != 1 && ${AGENTC2_PREVIEW_CHECK_CREATE:-0} != 1 ]]; then
   # A window manager now runs, so focus alone can be overridden: activation is
-  # what a WM honours. The renderer reports "input sent N bytes" once the
-  # keystrokes reach it, so this is checkable rather than assumed.
+  # what a WM honours. Click a point well inside the terminal cell first: a
+  # header or toolbar can wrap and push xterm down, and the previous fixed
+  # y=140/145 clicks then landed on a button and blurred the cursor instead of
+  # typing. The reply is still what proves the keystrokes arrived.
   xdotool windowactivate --sync "$window"
-  xdotool windowfocus --sync "$window" type --clearmodifiers 'AGENTC2'
+  xdotool windowfocus --sync "$window" mousemove --window "$window" 480 280 click 1
+  xdotool type --clearmodifiers 'AGENTC2'
   xdotool key Return
 fi
 
@@ -721,11 +719,8 @@ elif [[ ${AGENTC2_PREVIEW_CHECK_ATTENTION:-0} == 1 || ${AGENTC2_PREVIEW_CHECK_CR
   # the round-trip fixture expects the plain preview name.
   :
 else
-  # The reply is typed before any resize, so wait for it without a crop; the
-  # workspace sidebar is present only in workspace mode. When OCR abstains, the
-  # pane is the authority: it distinguishes "the keystrokes never arrived" from
-  # "they arrived but this capture could not be read", which a screenshot alone
-  # cannot.
+  # The sidebar can change the terminal's position. Check the full window,
+  # then use the pane to distinguish missing input from unreadable output.
   if ! wait_rendered 'RECEIVED AGENTC2' "$evidence/round-trip.png"; then
     # Same guard as the fixture check: `pane` is local-only, and on the SSH
     # route an unset variable under `set -u` would abort before the diagnosis
@@ -743,10 +738,14 @@ else
   xdotool windowsize "$window" 850 520
   for _ in {1..40}; do
     after=$(tmux_cmd display-message -p -t "$pane" '#{pane_width}x#{pane_height}')
-    if [[ $after != "$before" ]]; then break; fi
+    # A terminal under the fixed-width sidebar can change height alone.
+    if [[ ${after%x*} -gt 0 && ${after%x*} -lt ${before%x*} ]]; then break; fi
     sleep 0.1
   done
-  [[ $after != "$before" ]]
+  [[ $after != "$before" && ${after%x*} -gt 0 && ${after%x*} -lt ${before%x*} ]] || {
+    printf 'Terminal did not narrow with the window (%s → %s)\n' "$before" "$after" >&2
+    exit 1
+  }
   # The wide layout fits the reply on one line; OCR wraps it in the sidebar.
   wait_rendered 'RECEIVED AGENTC2' "$evidence/round-trip-wide.png"
   printf 'PASS packaged WebKit/xterm input, output, and resize (%s → %s)\n' "$before" "$after"
