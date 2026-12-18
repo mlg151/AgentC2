@@ -92,8 +92,20 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   let resizing;
   let requestedSize;
 
+  // Opt-in and purely observational: reports why typed bytes were dropped
+  // without touching the status line or the failure path, so a diagnostic can
+  // never disable stdin after a write that succeeded.
+  const noteInput = frame.diagnostics
+    ? (reason) => {
+        try { console.debug(`preview input ${reason}`); } catch { /* ignore */ }
+      }
+    : () => {};
+
   function input(bytes) {
-    if (signal.aborted || !acceptingInput || inputFailed) return;
+    if (signal.aborted || !acceptingInput || inputFailed) {
+      noteInput(`dropped: aborted=${signal.aborted} accepting=${acceptingInput} failed=${inputFailed} bytes=${bytes.length}`);
+      return;
+    }
     if (pendingInput + bytes.length > INPUT_LIMIT) {
       inputFailed = true;
       term.options.disableStdin = true;

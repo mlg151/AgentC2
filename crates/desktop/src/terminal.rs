@@ -1336,6 +1336,15 @@ impl Terminal {
 }
 
 /// Diagnostics are opt-in and only report state; they never change behaviour.
+/// Opt-in stderr trace: reports the packaged startup stages so a run that never
+/// reaches input says where it stopped. Reports only; never changes behaviour.
+fn trace_pty(message: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    if trace_pty_enabled() {
+        let _ = writeln!(std::io::stderr().lock(), "preview PTY {message}");
+    }
+}
+
 fn trace_pty_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -1407,6 +1416,7 @@ pub(super) async fn terminal_snapshot(preview: State<'_, Preview>) -> Result<Sna
                 diagnostics: trace_pty_enabled(),
             };
             terminal.view = Some(view);
+            trace_pty(format_args!("snapshot: returning"));
             Ok(snapshot)
         }
         Err(SubscribeError::Snapshot(RedrawError::IncompleteOutput)) => {
@@ -1419,6 +1429,11 @@ pub(super) async fn terminal_snapshot(preview: State<'_, Preview>) -> Result<Sna
 
 #[tauri::command]
 pub(super) async fn terminal_poll(preview: State<'_, Preview>) -> Result<Batch, String> {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static TRACE_POLL: AtomicU8 = AtomicU8::new(0);
+    if trace_pty_enabled() && TRACE_POLL.fetch_or(1, Ordering::Relaxed) & 1 == 0 {
+        trace_pty(format_args!("poll: entered"));
+    }
     let mut state = preview.lock()?;
     let terminal = state.as_mut().ok_or("No preview session configured")?;
     let view = terminal
