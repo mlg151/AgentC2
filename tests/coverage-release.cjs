@@ -36,7 +36,26 @@ try {
   const sums = fs.readFileSync(path.join(directory, 'SHA256SUMS.txt'), 'utf8');
   const expected = fs.readdirSync(directory).filter((file) => file !== 'SHA256SUMS.txt').sort().map((file) => `${crypto.createHash('sha256').update(fs.readFileSync(path.join(directory, file))).digest('hex')}  ${file}`).join('\n') + '\n';
   assert.equal(sums, expected);
-  fs.writeFileSync(path.join(directory, required.find((file) => file.endsWith('.exe'))), 'corrupted');
+  const windowsAsset = required.find((file) => file.endsWith('.exe'));
+  const originalWindows = fs.readFileSync(path.join(directory, windowsAsset));
+  fs.writeFileSync(path.join(directory, windowsAsset), 'corrupted');
   assert.notEqual(run('prepare-release', [directory]).status, 0, 'Windows update manifest validation remains required without macOS');
+  fs.writeFileSync(path.join(directory, windowsAsset), originalWindows);
+  const macAssets = [
+    ...['x64', 'arm64'].flatMap((arch) => ['dmg', 'zip'].map((extension) => `AgentC2-${version}-mac-${arch}.${extension}`)),
+    ...['mac-x64', 'mac-arm64'].map((target) => `AgentC2-${version}-${target}-signing.txt`),
+  ];
+  for (const file of macAssets) fs.writeFileSync(path.join(directory, file), `fixture ${file}\n`);
+  for (const arch of ['x64', 'arm64']) {
+    const files = ['dmg', 'zip'].map((extension) => {
+      const url = `AgentC2-${version}-mac-${arch}.${extension}`;
+      const data = fs.readFileSync(path.join(directory, url));
+      return { url, sha512: crypto.createHash('sha512').update(data).digest('base64'), size: data.length };
+    });
+    fs.writeFileSync(path.join(directory, `latest-mac-${arch}.yml`), yaml.dump({ version, files }));
+  }
+  const macResult = run('prepare-release', [directory]);
+  assert.equal(macResult.status, 0, macResult.stderr);
+  assert.equal(yaml.load(fs.readFileSync(path.join(directory, 'latest-mac.yml'), 'utf8')).files.length, 4);
 } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 console.log('PASS version/tag agreement, missing release artifacts, and deterministic complete checksums');
