@@ -1324,14 +1324,38 @@ impl Terminal {
         Ok(self.history.as_ref().unwrap().clone())
     }
 
-    fn stream(&mut self, route: Route<'_>, home: &Path) -> Result<&TerminalStream, String> {
+    /// Create the stream if it does not exist yet. Callers do this outside the
+    /// slot guard: `TerminalStream::open` spawns tmux, and holding the slot
+    /// across it stalled polling and input.
+    fn ensure_stream(&mut self, route: Route<'_>, home: &Path) -> Result<(), String> {
         if self.stream.is_none() {
             self.stream = Some(
                 TerminalStream::open(route, &self.name, home, 100, 30)
                     .map_err(|error| error.to_string())?,
             );
         }
-        Ok(self.stream.as_ref().unwrap())
+        Ok(())
+    }
+
+    /// Create the stream if needed and borrow it. Callers that use this while
+    /// holding the slot keep that hold short; `terminal_snapshot` calls
+    /// `ensure_stream` outside the guard instead.
+    fn stream(&mut self, route: Route<'_>, home: &Path) -> Result<&TerminalStream, String> {
+        self.ensure_stream(route, home)?;
+        self.stream
+            .as_ref()
+            .ok_or_else(|| "Terminal is not attached".to_owned())
+    }
+
+    /// Subscribe to an existing stream. Never creates one: the caller has
+    /// already ensured it outside the guard.
+    fn subscribe_snapshot(&mut self) -> Result<Subscription, SubscribeError> {
+        match self.stream.as_mut() {
+            Some(stream) => stream.subscribe(),
+            // `ensure_stream` ran just before this under the same guard, so a
+            // missing stream means the selection changed underneath us.
+            None => Err(SubscribeError::Closed(-1)),
+        }
     }
 }
 
@@ -1388,13 +1412,50 @@ pub(super) struct Batch {
 
 #[tauri::command]
 pub(super) async fn terminal_snapshot(preview: State<'_, Preview>) -> Result<Snapshot, String> {
+    // Open the stream without holding the slot. `Terminal::stream` lazily spawns
+    // tmux, and the poll and input handlers take the same mutex: holding it
+    // across that spawn parked the renderer's poll, so typed keys queued behind
+    // it and never reached the pane.
+    // Read what opening needs, then release. Opening must not happen under the
+    // guard, or polling and input wait behind it.
+    let needed = {
+        let state = preview.lock()?;
+        match state.as_ref() {
+            Some(terminal) if terminal.stream.is_none() => {
+                Some((terminal.name.clone(), terminal.shared.is_none()))
+            }
+            Some(_) => None,
+            None => return Ok(Snapshot::Disabled),
+        }
+    };
+    let (opened, opened_for) = match needed {
+        Some((name, detachable)) => (
+            Some(
+                TerminalStream::open(preview.route(), &name, &preview.home, 100, 30)
+                    .map_err(|error| error.to_string())?,
+            ),
+            Some((name, detachable)),
+        ),
+        None => (None, None),
+    };
     let mut state = preview.lock()?;
     let Some(terminal) = state.as_mut() else {
         return Ok(Snapshot::Disabled);
     };
+    // The selection can change while the stream is open: only install it if the
+    // same terminal is still selected, and otherwise drop it.
+    if let Some(opened) = opened {
+        let still_selected = opened_for
+            .as_ref()
+            .is_some_and(|(name, _)| *name == terminal.name);
+        if !still_selected || terminal.stream.is_some() {
+            return Err("Selection changed while opening the terminal".to_owned());
+        }
+        terminal.stream = Some(opened);
+    }
     terminal.view = None;
     let detachable = terminal.shared.is_none();
-    match terminal.stream(preview.route(), &preview.home)?.subscribe() {
+    match terminal.subscribe_snapshot() {
         Ok(mut view) => {
             let frame = &mut view.snapshot;
             let snapshot = Snapshot::Ready {
