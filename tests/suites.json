@@ -861,6 +861,11 @@
       "id": "metadata-bridge",
       "file": "tests/metadata-bridge.cjs",
       "group": "linux-web"
+    },
+    {
+      "id": "rust-preview-startup",
+      "file": "tests/rust-preview-startup.cjs",
+      "group": "desktop"
     }
   ],
   "nested": {
