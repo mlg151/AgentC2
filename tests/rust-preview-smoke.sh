@@ -122,8 +122,10 @@ tmux_cmd() {
   fi
 }
 pid=''
+wm=''
 cleanup() {
   if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+  if [[ -n $wm ]]; then kill "$wm" 2>/dev/null || true; wait "$wm" 2>/dev/null || true; fi
   if [[ -z $port ]]; then
     tmux_cmd kill-server 2>/dev/null || true
   elif ((remote_created)); then
@@ -312,6 +314,17 @@ fi
 # PTY diagnostics are opt-in and only report state (no behaviour change); the
 # packaged run needs them to say why typed input is dropped rather than losing
 # the reason silently.
+# Under Xvfb with no window manager, xdotool clicks and the app's own
+# set_focus() are not honoured the way a desktop honours them, so the WebView
+# never receives keyboard input: the round-trip step then reports that typed
+# text never reached the pane while the app correctly shows "Connected to
+# tmux". Start openbox before the window maps so input is exercised the way a
+# user would exercise it.
+if command -v openbox >/dev/null; then
+  openbox --sm-disable >"$evidence/openbox.log" 2>&1 &
+  wm=$!
+  sleep 1
+fi
 AGENTC2_PREVIEW_PTY_DIAGNOSTICS=1 "$fixture/package/usr/bin/agentc2-rust-preview" "${launch[@]}" >"$evidence/native.log" 2>&1 &
 pid=$!
 window=$(wait_window)
