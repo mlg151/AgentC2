@@ -457,12 +457,11 @@ impl TerminalStream {
         // Only the background reader drains the PTY. A second blocking read
         // here would steal output and prevent the next command from running.
         std::thread::spawn(move || {
+            // Writes happen only while the client is between fits: this thread
+            // is the one that runs a fit, so it cannot be mid-release here.
             while let Some(command) = commands.blocking_recv() {
                 match command {
                     Input::Write(bytes) => {
-                        // Same readiness rule as `TerminalStream::write`: never
-                        // queue input before tmux owns the terminal, or tmux
-                        // startup flushes it.
                         let ready = {
                             let output = output.lock().unwrap();
                             output.exit_code.is_none() && output.startup_tail.is_none()
@@ -486,6 +485,10 @@ impl TerminalStream {
         self.stream()?.try_wait()
     }
 }
+
+/// How long a replacement client may take to enter raw mode. tmux emits the
+/// startup marker as it attaches, so this bounds a wedged PTY, not a network.
+const REPLACEMENT_STARTUP: Duration = Duration::from_secs(5);
 
 /// Both the desktop and the phone writer serialize input behind a refit.
 fn apply_resize(
@@ -528,12 +531,16 @@ fn local_refit(
     size: PtySize,
     previous: (u16, u16),
 ) -> PtyResult<()> {
+    // Every failure below either restores a client or says the display is
+    // gone; nothing may leave a released client while still claiming ready.
     if let Err(error) = attachment.detach_client() {
+        // Nothing was released (or tmux refused to), so the client is still
+        // ours and still holding its layout: hand control back untouched.
         output.lock().unwrap().releasing = false;
         return Err(error.into());
     }
     let fit = attachment.resize_session(size.cols, size.rows);
-    // A refused resize must still leave a working client for the next fit.
+    // A refused resize still gets a client back at the size it had.
     let (cols, rows) = if fit.is_ok() {
         (size.cols, size.rows)
     } else {
@@ -542,6 +549,7 @@ fn local_refit(
     let reader = match attachment.reattach(cols, rows) {
         Ok(reader) => reader,
         Err(error) => {
+            // The session survives; the display does not have a client to show.
             output.lock().unwrap().close_unverified(1);
             return Err(error);
         }
@@ -563,8 +571,14 @@ fn local_refit(
         return Err(error.into());
     }
     // tmux flushes input on entering raw mode. Hold subsequent writes until
-    // its marker arrives, even when the next command is already queued.
-    started.recv_timeout(Duration::from_secs(5))?;
+    // its marker arrives, even when the next command is already queued. A
+    // client that never paints is a dead display, not a slow one.
+    if started.recv_timeout(REPLACEMENT_STARTUP).is_err() {
+        let mut guard = output.lock().unwrap();
+        if guard.startup_tail.is_some() {
+            guard.close_unverified(1);
+        }
+    }
     fit
 }
 

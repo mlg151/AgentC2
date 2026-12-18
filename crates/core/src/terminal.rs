@@ -104,6 +104,11 @@ impl Attachment {
         let Some(local) = &self.local_session else {
             return Ok(());
         };
+        // `-s` releases this session's clients, including any a person has
+        // attached by hand. `detach-client` has no narrower target (its `-t` is
+        // a client, and this attachment does not track the client's tty), so
+        // the session scope is deliberate; it is the same release `tmux detach`
+        // performs and never touches another session.
         let list = ["list-clients", "-t", &local.target, "-F", "#{client_name}"];
         if local_output(&local.tmux, &list)?.trim().is_empty() {
             return Ok(());
