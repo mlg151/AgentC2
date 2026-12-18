@@ -871,6 +871,11 @@
       "id": "rust-port-gate",
       "file": "tests/rust-port-gate.cjs",
       "group": "core"
+    },
+    {
+      "id": "rust-preview-tunnel-links",
+      "file": "tests/rust-preview-tunnel-links.cjs",
+      "group": "core"
     }
   ],
   "nested": {

@@ -1,5 +1,6 @@
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
+import { WebLinksAddon } from '@xterm/addon-web-links';
 import '@xterm/xterm/css/xterm.css';
 import './preview.css';
 
@@ -8,6 +9,20 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const encoder = new TextEncoder();
 const INPUT_CHUNK = 16 * 1024;
 const INPUT_LIMIT = 4 * INPUT_CHUNK;
+// Same scope the deployed renderer forwards; a remote target is never tunnelled.
+const LOOPBACK = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):\d{1,5}(?=[/?#]|$)/i;
+
+// Clicking a link in terminal output must go through the managed tunnel, the
+// way the deployed pane does; a new webview is denied outright, so opening the
+// URL locally would point at the wrong machine's loopback port.
+export function tunnelLink(call, name, uri, setStatus) {
+  if (!LOOPBACK.test(uri)) return false;
+  call('terminal_dev_url', { name, url: uri }).then(
+    (mapped) => setStatus(`Tunnel ready: ${mapped}`),
+    (error) => setStatus(`Tunnel failed: ${error}`),
+  );
+  return true;
+}
 
 // While a startup stage is pending, report whether the event loop is still
 // running. A timer that keeps firing means the promise is wedged (a missing
@@ -59,9 +74,18 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
     return;
   }
 
+  // Mirror the deployed terminal: a loopback link goes through the managed
+  // tunnel so a forwarded port works from the app, and anything else is denied
+  // rather than opening a second webview. Detection is left to the addon so the
+  // shipped `linkHandler` keeps its click-through behavior.
+  const openTunnel = (uri) => tunnelLink(invoke, frame.name, uri, setStatus);
   const term = new Terminal({ disableStdin: true, theme: { background: '#101719', foreground: '#e3f1ee' } });
   const fit = new FitAddon();
   term.loadAddon(fit);
+  term.loadAddon(new WebLinksAddon((event, uri) => {
+    event.preventDefault();
+    openTunnel(uri);
+  }));
   container.hidden = false;
   term.open(container);
   const write = data => new Promise(resolve => term.write(data, resolve));
