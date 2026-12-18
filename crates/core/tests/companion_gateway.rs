@@ -684,22 +684,31 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
         log
     };
 
-    // The rejected cookie must be rejected from the durable record, not just
-    // the in-memory set that performed the offline revoke. Read the same file
-    // through a second descriptor that shares this owner's lock, so the
-    // assertion does not drop and reopen the real lock.
+    // The rejected cookie must be rejected from the durable record, not just the
+    // in-memory set that performed the offline revoke. `devices()` reports
+    // `revoked` from that set, so asserting through it proves nothing; read the
+    // append-only log itself, where each entry is the SHA-256 of the device id.
     {
-        let access = access_fixture().0;
-        let on_disk = log
-            .devices(&access, u64::MAX)
-            .expect("the log exposes its durable rows");
-        let revoked = on_disk
-            .iter()
-            .filter(|row| row["revoked"].as_bool() == Some(true))
-            .count();
-        assert_eq!(
-            revoked, 1,
-            "exactly the revoked device is recorded as revoked"
+        let revoked_id = {
+            let access = access_fixture().0;
+            let rows = log.devices(&access, u64::MAX).unwrap();
+            rows.iter()
+                .find(|row| row["revoked"].as_bool() == Some(true))
+                .and_then(|row| row["id"].as_str())
+                .expect("the offline revoke named a device")
+                .to_owned()
+        };
+        let recorded = std::fs::read(directory.path().join("agentc2-preview-revocations.v1"))
+            .expect("the revocation log is on disk");
+        let digest = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(revoked_id.as_bytes()).to_vec()
+        };
+        assert!(
+            recorded
+                .windows(digest.len())
+                .any(|window| window == digest.as_slice()),
+            "the revoked device's digest is in the durable log, not just memory"
         );
     }
     // Keep the exclusive lock from the offline revoke until this listener
