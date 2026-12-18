@@ -684,33 +684,20 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
         log
     };
 
-    // The rejected cookie must be rejected from the durable record, not just the
-    // in-memory set that performed the offline revoke. `devices()` reports
-    // `revoked` from that set, so asserting through it proves nothing; read the
-    // append-only log itself, where each entry is the SHA-256 of the device id.
-    {
-        let revoked_id = {
-            let access = access_fixture().0;
-            let rows = log.devices(&access, u64::MAX).unwrap();
-            rows.iter()
-                .find(|row| row["revoked"].as_bool() == Some(true))
-                .and_then(|row| row["id"].as_str())
-                .expect("the offline revoke named a device")
-                .to_owned()
-        };
-        let recorded = std::fs::read(directory.path().join("agentc2-preview-revocations.v1"))
-            .expect("the revocation log is on disk");
-        let digest = {
-            use sha2::{Digest, Sha256};
-            Sha256::digest(revoked_id.as_bytes()).to_vec()
-        };
-        assert!(
-            recorded
-                .windows(digest.len())
-                .any(|window| window == digest.as_slice()),
-            "the revoked device's digest is in the durable log, not just memory"
-        );
-    }
+    // `devices()` reports `revoked` from the in-memory set, so asserting through
+    // it proves nothing. Capture which device was revoked here, and prove the
+    // record is durable further down by reopening the log after its owner drops:
+    // the file is held under an exclusive lock, so it cannot be read while a
+    // listener still owns it (Windows refuses outright).
+    let revoked_id = {
+        let access = access_fixture().0;
+        let rows = log.devices(&access, u64::MAX).unwrap();
+        rows.iter()
+            .find(|row| row["revoked"].as_bool() == Some(true))
+            .and_then(|row| row["id"].as_str())
+            .expect("the offline revoke named a device")
+            .to_owned()
+    };
     // Keep the exclusive lock from the offline revoke until this listener
     // takes ownership instead of dropping and immediately reopening it.
     let mut third = launch(None, log).await;
@@ -725,6 +712,25 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
     );
     third.task.abort();
     assert!((&mut third.task).await.unwrap_err().is_cancelled());
+
+    // With the last owner gone, reopen the log from disk: the revoked device
+    // must still be recorded, proving the revoke was persisted rather than
+    // remembered by the listener that performed it.
+    {
+        let access = access_fixture().0;
+        let reopened = RevocationLog::open(directory.path()).expect("reopen the durable log");
+        assert!(
+            reopened
+                .devices(&access, u64::MAX)
+                .unwrap()
+                .iter()
+                .any(|row| {
+                    row["id"].as_str() == Some(revoked_id.as_str())
+                        && row["revoked"].as_bool() == Some(true)
+                }),
+            "the revoked device is still revoked after reopening the log"
+        );
+    }
 
     let mut saved = json!({"enabled":true,"port":43127,"url":"https://other.ts.net","devices":[],"requests":[]});
     let wrong_origin = AccessState::parse(&to_vec(&saved).unwrap()).unwrap();
