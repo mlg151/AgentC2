@@ -1335,6 +1335,12 @@ pub(super) struct Batch {
     activity: [usize; 5],
 }
 
+fn trace_pty(message: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    if trace_pty_enabled() {
+        let _ = writeln!(std::io::stderr().lock(), "preview PTY {message}");
+    }
+}
 fn trace_pty_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -1364,6 +1370,7 @@ pub(super) async fn terminal_snapshot(preview: State<'_, Preview>) -> Result<Sna
                 diagnostics: trace_pty_enabled(),
             };
             terminal.view = Some(view);
+            trace_pty(format_args!("snapshot: returning"));
             Ok(snapshot)
         }
         Err(SubscribeError::Snapshot(RedrawError::IncompleteOutput)) => {
@@ -1376,6 +1383,11 @@ pub(super) async fn terminal_snapshot(preview: State<'_, Preview>) -> Result<Sna
 
 #[tauri::command]
 pub(super) async fn terminal_poll(preview: State<'_, Preview>) -> Result<Batch, String> {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static TRACE_POLL: AtomicU8 = AtomicU8::new(0);
+    if trace_pty_enabled() && TRACE_POLL.fetch_or(1, Ordering::Relaxed) & 1 == 0 {
+        trace_pty(format_args!("poll: entered"));
+    }
     let mut state = preview.lock()?;
     let terminal = state.as_mut().ok_or("No preview session configured")?;
     let view = terminal
@@ -1414,6 +1426,17 @@ pub(super) async fn terminal_poll(preview: State<'_, Preview>) -> Result<Batch, 
                 terminal.view = None;
                 break;
             }
+        }
+    }
+    if trace_pty_enabled() {
+        let flag = if batch.ready { 4 } else { 2 };
+        if TRACE_POLL.fetch_or(flag, Ordering::Relaxed) & flag == 0 {
+            trace_pty(format_args!(
+                "poll: events={} ready={} disconnected={}",
+                batch.events.len(),
+                batch.ready,
+                batch.disconnected
+            ));
         }
     }
     Ok(batch)
