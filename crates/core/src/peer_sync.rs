@@ -142,6 +142,20 @@ impl Default for PeerSyncConfig {
     }
 }
 
+/// The deployed validator counts a name in UTF-16 code units
+/// (`peer.name.length` in `peer-sync.cjs`), not bytes. A trust file written by
+/// Electron with a 41-character non-ASCII name is legal there, so measuring in
+/// bytes would reject an existing pairing out of hand.
+fn name_units(name: &str) -> usize {
+    name.encode_utf16().count()
+}
+
+/// Names must be non-empty, within the deployed length, and carry no control
+/// characters.
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name_units(name) <= 80 && !name.bytes().any(|b| b < 0x20)
+}
+
 fn default_device_name() -> String {
     let trimmed: String = hostname().chars().take(80).collect();
     if trimmed.trim().is_empty() {
@@ -238,7 +252,7 @@ fn validate_config(input: &Value) -> Result<PeerSyncConfig, String> {
         .get("deviceName")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|name| !name.is_empty() && name.len() <= 80 && !name.bytes().any(|b| b < 0x20))
+        .filter(|name| valid_name(name))
         .ok_or_else(invalid_config)?;
     Ok(PeerSyncConfig {
         enabled,
@@ -256,7 +270,7 @@ fn validate_saved_config(config: &PeerSyncConfig) -> Result<(), String> {
         return Err(invalid_config());
     }
     let name = config.device_name.trim();
-    if name.is_empty() || name.len() > 80 || name.bytes().any(|b| b < 0x20) {
+    if !valid_name(name) {
         return Err(invalid_config());
     }
     Ok(())
@@ -482,7 +496,7 @@ impl SyncState {
         for (id, peer) in &saved.peers {
             if !is_hex(id, 32)
                 || !is_hex(&peer.secret, 64)
-                || peer.name.len() > 80
+                || !valid_name(&peer.name)
                 || (!peer.url.is_empty() && endpoint(&peer.url) != Ok(peer.url.clone()))
             {
                 return Err("Invalid saved desktop peer".to_owned());
@@ -1657,7 +1671,7 @@ impl Inner {
                 if !is_hex(&hello.id, 32)
                     || hello.id == id
                     || !is_hex(&hello.nonce, 64)
-                    || hello.name.len() > 80
+                    || !valid_name(&hello.name)
                     || peer_id.is_some_and(|expected| hello.id != expected)
                     || duplicate
                 {
@@ -1787,7 +1801,7 @@ impl Inner {
         if !is_hex(&request.id, 32)
             || request.id == hello.id
             || !is_hex(&request.nonce, 64)
-            || request.name.len() > 80
+            || !valid_name(&request.name)
             || request.name.trim().is_empty()
         {
             return;
@@ -2344,6 +2358,22 @@ async fn cancelled(mut rx: watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_are_measured_the_way_electron_measures_them() {
+        // 41 'é' is 41 UTF-16 units but 82 UTF-8 bytes. Electron's
+        // `peer.name.length` accepts it, so a saved trust file from the deployed
+        // desktop must still load here instead of failing as invalid.
+        let non_ascii = "é".repeat(41);
+        assert!(valid_name(&non_ascii), "an Electron-valid name must load");
+        assert_eq!(name_units(&non_ascii), 41);
+        assert_eq!(non_ascii.len(), 82);
+        // The deployed limit still applies in its own unit.
+        assert!(valid_name(&"é".repeat(80)));
+        assert!(!valid_name(&"é".repeat(81)));
+        assert!(!valid_name(""));
+        assert!(!valid_name("bad\nname"));
+    }
 
     /// Issue #105 review r2 (F4) regression: `snapshot()` must read the
     /// workspace before taking the peer state lock. The commit transaction
