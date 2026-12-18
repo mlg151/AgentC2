@@ -391,14 +391,24 @@ fn archive_session_option_state(id: &str, option: &str) -> Result<Option<String>
 
 fn archive_session_option(id: &str, option: &str) -> Result<String, String> {
     let args = ["show-options", "-qv", "-t", id, option].map(OsStr::new);
-    if let Ok(Outcome::Done {
-        code: 0, stdout, ..
-    }) = run_capped("tmux", &args, None, TMUX_TIMEOUT, 16 * 1024, STDERR_LIMIT)
-        && let Ok(value) = String::from_utf8(stdout)
-    {
-        return Ok(value.trim_end_matches('\n').to_owned());
+    match run_capped("tmux", &args, None, TMUX_TIMEOUT, 16 * 1024, STDERR_LIMIT) {
+        Ok(Outcome::Done {
+            code: 0, stdout, ..
+        }) => String::from_utf8(stdout)
+            .map(|value| value.trim_end_matches('\n').to_owned())
+            .map_err(|_| {
+                "Tmux session ownership could not be verified; refresh before acting".to_owned()
+            }),
+        // The server can end between listing its sessions and reading one: every
+        // session is gone by then, so nothing can own this worktree.
+        // `tmux_sessions` treats the same message the same way.
+        Ok(Outcome::Done { stderr, .. })
+            if String::from_utf8_lossy(&stderr).starts_with("no server running on ") =>
+        {
+            Ok(String::new())
+        }
+        _ => Err("Tmux session ownership could not be verified; refresh before acting".to_owned()),
     }
-    Err("Tmux session ownership could not be verified; refresh before acting".to_owned())
 }
 
 fn tmux_available() -> bool {
