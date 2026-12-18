@@ -1,8 +1,8 @@
 function check(needs) {
   // `rust-platforms` type-checks the shared crates and runs the platform-independent
-  // Rust suites on real Windows and macOS runners, so the port's platform gate
-  // fails the release if those regress. `rust-packaged-native` installs and
-  // drives the actual Windows and macOS bundles, so it must gate too.
+  // Rust suites on a real Windows runner, so the port's platform gate fails the
+  // release if those regress. `rust-packaged-native` installs and drives the actual
+  // Windows bundle, so it must gate too. macOS CI is deferred for issue #106.
   const required = ['desktop', 'linux-ssh', 'linux-cleanup', 'coverage', 'rust-platforms', 'rust-packaged-native', 'android', 'companion-coverage'];
   for (const name of required) {
     if (needs[name]?.result !== 'success') throw Error(`${name}: ${needs[name]?.result || 'missing'} (success required)`);

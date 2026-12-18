@@ -27,12 +27,6 @@ jobs:
           - runner: [self-hosted, Linux, X64, agentc2]
             platform: linux
             arch: x64
-          - runner: macos-15-intel
-            platform: mac
-            arch: x64
-          - runner: macos-15
-            platform: mac
-            arch: arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     env:
@@ -67,19 +61,19 @@ jobs:
       - name: Install pinned Python coverage (Windows)
         if: runner.os == 'Windows'
         run: python -m pip install -r tests/requirements.txt
-      - name: Install pinned Python coverage (Linux and macOS)
-        if: runner.os != 'Windows'
+      - name: Install pinned Python coverage (Linux)
+        if: runner.os == 'Linux'
         run: python3 -m pip install -r tests/requirements.txt
       - run: node scripts/coverage.cjs reset
       - run: npm run test:ci
       - name: Desktop regression checks
-        if: runner.os != 'Linux'
+        if: runner.os == 'Windows'
         run: npm run test:desktop
       - name: Desktop regression checks (Linux)
         if: runner.os == 'Linux'
         run: xvfb-run -a npm run test:desktop
       - name: Native updater download and verification
-        if: runner.os != 'Linux'
+        if: runner.os == 'Windows'
         run: node scripts/run-tests.cjs updater
       - name: Native updater download and verification (Linux)
         if: runner.os == 'Linux'
@@ -99,28 +93,21 @@ jobs:
         shell: bash
         env:
           # Only protected main pushes and release tags receive signing credentials.
-          CSC_LINK: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && (matrix.platform == 'win' && secrets.WIN_CSC_LINK || matrix.platform == 'mac' && secrets.MAC_CSC_LINK) || '' }}
-          CSC_KEY_PASSWORD: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && (matrix.platform == 'win' && secrets.WIN_CSC_KEY_PASSWORD || matrix.platform == 'mac' && secrets.MAC_CSC_KEY_PASSWORD) || '' }}
-          APPLE_ID: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && matrix.platform == 'mac' && secrets.APPLE_ID || '' }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && matrix.platform == 'mac' && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
-          APPLE_TEAM_ID: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && matrix.platform == 'mac' && secrets.APPLE_TEAM_ID || '' }}
+          CSC_LINK: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && matrix.platform == 'win' && secrets.WIN_CSC_LINK || '' }}
+          CSC_KEY_PASSWORD: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && matrix.platform == 'win' && secrets.WIN_CSC_KEY_PASSWORD || '' }}
           TARGET_PLATFORM: ${{ matrix.platform }}
           TARGET_ARCH: ${{ matrix.arch }}
         run: |
           node scripts/package-native.cjs --"$TARGET_PLATFORM" --"$TARGET_ARCH" --publish never
       - name: Packaged startup and native PTY smoke
-        if: runner.os != 'Linux'
+        if: runner.os == 'Windows'
         run: npm run test:package
       - name: Packaged startup and native PTY smoke (Linux)
         if: runner.os == 'Linux'
         run: xvfb-run -a npm run test:package
       - name: Export native coverage with suite evidence
-        # mac-arm64 coverage is not a required shard (the hosted runner is
-        # unreliable), so its export/upload must be skipped here.
-        if: matrix.arch != 'arm64'
         run: node scripts/coverage.cjs export desktop-${{ matrix.platform }}-${{ matrix.arch }}
       - name: Upload native coverage shard
-        if: matrix.arch != 'arm64'
         uses: actions/upload-artifact@v7.0.2
         with:
           name: Coverage-desktop-${{ matrix.platform }}-${{ matrix.arch }}
@@ -137,8 +124,6 @@ jobs:
             release/*.exe
             release/*.AppImage
             release/*.deb
-            release/*.dmg
-            release/*.zip
             release/*.blockmap
             release/latest*.yml
             release/*-signing.txt
@@ -362,12 +347,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # A real Windows and macOS runner is the only way to type-check the
-        # crates that link bundled SQLite; the Linux host cannot cross-check
-        # them. The hosted macos-15 (arm64) runner is unreliable and cancels,
-        # so use the macos-15-intel (x64) hosted runner that is actually
-        # available; both type-check the darwin and windows targets the same.
-        runner: [windows-2022, macos-15-intel]
+        # Windows is the remaining native platform gate. macOS CI and its
+        # packaged acceptance probes are deferred for issue #106.
+        runner: [windows-2022]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
@@ -444,14 +426,6 @@ jobs:
             platform: win
             arch: x64
             bundles: nsis
-          - runner: macos-15-intel
-            platform: mac
-            arch: x64
-            bundles: app,dmg
-          - runner: macos-15
-            platform: mac
-            arch: arm64
-            bundles: app,dmg
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 50
     env:
@@ -494,34 +468,6 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: .github/scripts/test-rust-nsis.ps1 target/debug/bundle
-      - name: Provision native tmux on Intel macOS
-        if: runner.os == 'macOS' && runner.arch == 'X64'
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          # Homebrew no longer bottles tmux's Intel dependency tree on this runner.
-          # Use the native conda-forge binary in a disposable prefix instead.
-          tool="$RUNNER_TEMP/micromamba"
-          prefix="$RUNNER_TEMP/preview-tmux"
-          curl --fail --silent --show-error --location --max-time 60 \
-            https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-0/micromamba-osx-64 -o "$tool"
-          printf '%s  %s\n' 8421462a1ef1df9f7acd114f9e2a24c1332ce4f4e29f44465b4acb44e2755172 "$tool" | shasum -a 256 -c -
-          chmod u+x "$tool"
-          mkdir -p "$RUNNER_TEMP/tmux-mamba"
-          HOME="$RUNNER_TEMP/tmux-mamba" MAMBA_ROOT_PREFIX="$RUNNER_TEMP/tmux-mamba" "$tool" create --yes --no-rc \
-            --override-channels -c https://conda.anaconda.org/conda-forge -p "$prefix" 'tmux=3.8_=hc40d260_2'
-          arch=$(lipo -archs "$prefix/bin/tmux")
-          echo "Native fixture tmux architecture: $arch"
-          test "$arch" = x86_64
-          "$prefix/bin/tmux" -V
-          printf '%s\n' "$prefix/bin" >>"$GITHUB_PATH"
-      - name: Mount/extract and test native PTYs from the DMG and ZIP packages
-        if: runner.os == 'macOS'
-        timeout-minutes: 8
-        shell: bash
-        run: |
-          if [[ "$RUNNER_ARCH" == ARM64 ]]; then command -v tmux >/dev/null || brew install tmux; fi
-          bash .github/scripts/test-rust-macos.sh target/debug/bundle
       - name: Retain the exact tested Rust packages and hashes
         if: always()
         uses: actions/upload-artifact@v7.0.2
@@ -750,12 +696,10 @@ jobs:
           path: rust-runtime-evidence/Linux-SSH-QA
       - name: Bundle tested native runtime evidence
         run: |
-          for target in win-x64 linux-x64 mac-x64 mac-arm64; do
+          for target in win-x64 linux-x64; do
             test -d "rust-runtime-evidence/Rust-Packages-$target"
           done
-          for target in win-x64 mac-x64 mac-arm64; do
-            test -d "rust-runtime-evidence/Rust-Packaged-QA-$target"
-          done
+          test -d rust-runtime-evidence/Rust-Packaged-QA-win-x64
           test -d rust-runtime-evidence/Linux-SSH-QA
           zip -qr release-assets/rust-runtime-evidence.zip rust-runtime-evidence
       - name: Publish checked packages

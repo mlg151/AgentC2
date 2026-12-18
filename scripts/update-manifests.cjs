@@ -5,7 +5,9 @@ const assert = require('node:assert/strict');
 const yaml = require('js-yaml');
 
 function prepareUpdateManifests(directory, version) {
-  const names = ['latest.yml', 'latest-linux.yml', 'latest-mac-x64.yml', 'latest-mac-arm64.yml'];
+  const macNames = ['latest-mac-x64.yml', 'latest-mac-arm64.yml'];
+  const hasMac = macNames.some((name) => fs.existsSync(path.join(directory, name)));
+  const names = ['latest.yml', 'latest-linux.yml', ...(hasMac ? macNames : [])];
   const manifests = names.map((name) => {
     const manifest = yaml.load(fs.readFileSync(path.join(directory, name), 'utf8'));
     assert.equal(manifest.version, version, `${name}: update version differs from release`);
@@ -18,10 +20,12 @@ function prepareUpdateManifests(directory, version) {
     }
     return manifest;
   });
-  for (const [index, arch] of [[2, 'x64'], [3, 'arm64']]) {
-    assert.ok(manifests[index].files.some((file) => file.url.endsWith(`-mac-${arch}.zip`)), `Missing ${arch} Mac update ZIP`);
+  if (hasMac) {
+    for (const [index, arch] of [[2, 'x64'], [3, 'arm64']]) {
+      assert.ok(manifests[index].files.some((file) => file.url.endsWith(`-mac-${arch}.zip`)), `Missing ${arch} Mac update ZIP`);
+    }
+    const mac = { ...manifests[2], files: [...manifests[2].files, ...manifests[3].files] };
+    fs.writeFileSync(path.join(directory, 'latest-mac.yml'), yaml.dump(mac));
   }
-  const mac = { ...manifests[2], files: [...manifests[2].files, ...manifests[3].files] };
-  fs.writeFileSync(path.join(directory, 'latest-mac.yml'), yaml.dump(mac));
 }
 module.exports = { prepareUpdateManifests };

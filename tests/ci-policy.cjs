@@ -5,9 +5,9 @@ const path = require('node:path');
 const { check } = require('../scripts/quality-gate.cjs');
 const { validate } = require('../scripts/run-tests.cjs');
 // `rust-platforms` was added to the gate: it type-checks the shared crates and
-// runs the platform-independent Rust suites on real Windows and macOS runners.
-// `rust-packaged-native` was added too: it installs and drives the actual
-// Windows and macOS bundles, so a missing or failed matrix must fail closed.
+// runs the platform-independent Rust suites on a real Windows runner.
+// `rust-packaged-native` installs and drives the actual Windows bundle, so a
+// missing or failed matrix must fail closed. macOS CI is deferred for issue #106.
 const success = Object.fromEntries(['desktop', 'linux-ssh', 'linux-cleanup', 'coverage', 'rust-platforms', 'rust-packaged-native', 'android', 'companion-coverage'].map((name) => [name, { result: 'success' }]));
 assert.doesNotThrow(() => check(success));
 for (const name of Object.keys(success)) {
@@ -49,7 +49,11 @@ const qaDownload = workflow.jobs.release.steps.find((step) => step.with?.pattern
 assert.equal(qaDownload?.with?.path, 'rust-runtime-evidence/Linux-SSH-QA');
 assert.ok(workflow.jobs.release.steps.find((step) => step.name === 'Bundle tested native runtime evidence')?.run?.includes('test -d rust-runtime-evidence/Linux-SSH-QA'));
 assert.equal(workflow.jobs.desktop.strategy['fail-fast'], false);
-assert.equal(workflow.jobs.desktop.strategy.matrix.include.length, 4);
+assert.deepEqual(workflow.jobs.desktop.strategy.matrix.include.map((entry) => entry.platform), ['win', 'linux']);
+assert.deepEqual(workflow.jobs['rust-platforms'].strategy.matrix.runner, ['windows-2022']);
+assert.deepEqual(workflow.jobs['rust-packaged-native'].strategy.matrix.include.map((entry) => entry.platform), ['win']);
+const liveSsh = require('js-yaml').load(fs.readFileSync(path.join(__dirname, '../.github/workflows/live-ssh.yml'), 'utf8'));
+assert.deepEqual(liveSsh.jobs.live.strategy.matrix.runner, ['windows-2022', 'ubuntu-22.04']);
 const android = workflow.jobs.android.steps;
 const deviceTests = android.find((step) => step.with?.script?.includes('connectedDebugAndroidTest'));
 const diagnostics = android.find((step) => step.with?.name === 'Android-connected-test-diagnostics');
@@ -80,5 +84,5 @@ for (const name of ['desktop', 'linux-ssh', 'linux-cleanup']) {
 }
 for (const name of ['desktop', 'linux-ssh', 'linux-cleanup', 'coverage']) assert.ok(workflow.jobs[name].steps.some((step) => step.uses === 'actions/setup-python@v7.1.0' && step.with['python-version'] === '3.11'), 'Native collectors must use an explicit compatible Python interpreter');
 assert.ok(workflow.jobs.desktop.steps.some((step) => step.env?.AGENTC2_COVERAGE === '0' && step.run === 'npm run build'), 'Published packages must retain the optimized production build');
-console.log('PASS all five native coverage shards feed the required complete coverage gate while release packages retain optimized builds');
+console.log('PASS all four native coverage shards feed the required complete coverage gate while release packages retain optimized builds');
 assert.match(workflow.jobs['companion-coverage'].steps.find((step) => step.name === 'Enforce coverage gate').env.RELEASE_BUILD, /refs\/heads\/main/, 'Main releases must compare changed coverage against the prior release tag');
