@@ -237,7 +237,14 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
         if (batch.ready && !acceptingInput) {
           acceptingInput = true;
           term.options.disableStdin = inputFailed;
-          if (!inputFailed) setStatus(issue ?? `Connected to tmux: ${frame.name}`);
+          if (!inputFailed) {
+            setStatus(issue ?? `Connected to tmux: ${frame.name}`);
+            // The probe reads this from stderr instead of OCR: the runner's
+            // tesseract returns noise for captures that plainly show the label,
+            // so a non-visual report is the only reliable proof that the native
+            // view connected.
+            noteInput(`connected ${frame.name} ${frame.sequence}`);
+          }
           term.focus();
           void resize();
         }
