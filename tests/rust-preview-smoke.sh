@@ -676,6 +676,10 @@ assert.deepEqual(fs.readFileSync(log), Buffer.concat([
 ]));
 JS
 else
+  # A window manager now runs, so focus alone can be overridden: activation is
+  # what a WM honours. The renderer reports "input sent N bytes" once the
+  # keystrokes reach it, so this is checkable rather than assumed.
+  xdotool windowactivate --sync "$window"
   xdotool windowfocus --sync "$window" type --clearmodifiers 'AGENTC2'
   xdotool key Return
 fi
