@@ -560,12 +560,14 @@ JS
     read -r edit_x edit_y < <(preview_ocr "$evidence/workspace-export-visible.png" "" tsv |
       awk '$1 == 5 && $12 == "Edit" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
     xdotool mousemove --window "$window" "$edit_x" "$edit_y" click 1
-    # Click the mounted input itself. Tab can remain on the summary/button in
-    # WebKitGTK, which leaves the prefilled value untouched.
+    # The expanded form needs another scroll: its input can otherwise be hidden
+    # under the lower panel. Click the mounted input itself, not Tab focus.
+    sleep 0.3
+    xdotool mousemove --window "$window" 150 400 click --repeat 6 5
     sleep 0.3
     import -window "$window" "$evidence/workspace-project-form.png"
     read -r project_x project_y < <(preview_ocr "$evidence/workspace-project-form.png" "" tsv |
-      awk '$1 == 5 && $12 == "Fixture" && $8 > 500 && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
+      awk '$1 == 5 && $12 == "Fixture" { x=int($7 + $9 / 2); y=int($8 + $10 / 2) } END { if (y) print x, y }')
     xdotool mousemove --window "$window" "$project_x" "$project_y" click 1
     sleep 0.1
     xdotool key ctrl+a
