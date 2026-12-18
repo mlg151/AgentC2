@@ -84,6 +84,9 @@ class GithubTests(unittest.TestCase):
                 self.request("close", **args)
             self.assertFalse(any(a[1:3] == ["issue", "close"] for a, _ in self.calls))
             self.changed = False
+            preflight = self.request("close_preflight", **args)
+            self.assertTrue(preflight["preflight"])
+            self.assertFalse(any(a[1:3] == ["issue", "close"] for a, _ in self.calls))
             self.assertEqual(self.request("close", **args)["state"], "CLOSED")
             self.assertIn("https://github.com/owner/repo/commit/" + "a" * 40, self.calls[-1][0][-1])
 

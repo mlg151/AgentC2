@@ -610,6 +610,32 @@ fn attention_args<'a>(args: &mut &'a [&'a str]) -> Result<Option<&'a Path>, &'st
     }
 }
 
+fn orchestration_args<'a>(
+    args: &mut &'a [&'a str],
+) -> Result<(bool, Option<&'a Path>), &'static str> {
+    let mut surface = false;
+    if args.first() == Some(&"--orchestration") {
+        surface = true;
+        *args = &args[1..];
+    }
+    let recovery = match *args {
+        ["--orchestration-recovery", directory, rest @ ..]
+            if !directory.is_empty() && !directory.starts_with("--") =>
+        {
+            *args = rest;
+            Some(Path::new(directory))
+        }
+        ["--orchestration-recovery", ..] => {
+            return Err("Usage: --orchestration-recovery SOURCE_DIRECTORY");
+        }
+        _ => None,
+    };
+    if recovery.is_some() && !surface {
+        return Err("--orchestration-recovery requires --orchestration");
+    }
+    Ok((surface, recovery))
+}
+
 fn companion_args<'a>(
     args: &mut &'a [&'a str],
 ) -> Result<Option<(&'a Path, &'a Path)>, &'static str> {
@@ -887,16 +913,26 @@ fn overwatch_dock<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result<(), Str
 }
 
 /// The orchestration engines (CENTCOM + SPECOPS) the preview serves. Opened
-/// from the deployed data directories so in-flight state carries across a
-/// restart or an upgrade from Electron; `None` when the directories cannot be
-/// opened, in which case the commands below report that clearly.
+/// from the isolated `.agentc2-preview` directory; deployed Electron state and
+/// in-flight sessions are not inherited. `None` when the preview directory
+/// cannot be opened, in which case the commands below report that clearly.
 type OrchestrationState = Option<Arc<orchestration::Orchestration>>;
+
+fn running_specops_ids(missions: &Value) -> Vec<String> {
+    missions
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|mission| mission["state"].as_str() == Some("running"))
+        .filter_map(|mission| mission["id"].as_str().map(str::to_string))
+        .collect()
+}
 
 fn orchestration_or_err(
     state: &OrchestrationState,
 ) -> Result<Arc<orchestration::Orchestration>, String> {
     state.as_ref().cloned().ok_or_else(|| {
-        "Orchestration state is unavailable; check the AgentC2 data directory".to_string()
+        "Orchestration state is unavailable; check the .agentc2-preview directory".to_string()
     })
 }
 
@@ -962,7 +998,9 @@ async fn specops_launch(
     input: Value,
 ) -> Result<Value, String> {
     let orchestration = orchestration_or_err(orchestration.inner())?;
-    orchestration.specops.lock().unwrap().launch(&input)
+    async_runtime::spawn_blocking(move || orchestration.specops.lock().unwrap().launch(&input))
+        .await
+        .map_err(|_| "SPECOPS launch task failed".to_string())?
 }
 
 #[tauri::command]
@@ -972,7 +1010,11 @@ async fn specops_control(
     action: String,
 ) -> Result<Value, String> {
     let orchestration = orchestration_or_err(orchestration.inner())?;
-    orchestration.specops.lock().unwrap().control(&id, &action)
+    async_runtime::spawn_blocking(move || {
+        orchestration.specops.lock().unwrap().control(&id, &action)
+    })
+    .await
+    .map_err(|_| "SPECOPS control task failed".to_string())?
 }
 
 #[tauri::command]
@@ -1119,10 +1161,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         session_args = &session_args[1..];
     }
     // `--orchestration` selects the issue #103 CENTCOM/SPECOPS control surface.
-    let orchestration_surface = session_args.first() == Some(&"--orchestration");
-    if orchestration_surface {
-        session_args = &session_args[1..];
-    }
+    let (orchestration_surface, orchestration_recovery) = orchestration_args(&mut session_args)?;
     let startup = parse_session(session_args)?;
     if share_health
         && (!cfg!(target_os = "linux")
@@ -1162,16 +1201,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // shell keeps the attachment inside the Rust side.
     let initial_session = startup.name.clone();
     let preview = Preview::new(startup, home.clone());
+    // Only the explicit writable discovery path can authorize live SPECOPS
+    // host access. Snapshots and no-workspace startup retain the preview host.
+    let orchestration_workspace = match workspace.as_ref() {
+        Some(WorkspaceHandle::Store(store)) => Some(Arc::clone(store)),
+        _ => None,
+    };
     // The orchestration engines (CENTCOM + SPECOPS) for issue #103. Only the
     // explicit `--orchestration` surface opens them, and even then only into an
-    // isolated preview directory — never the deployed Electron stores. Opening
-    // is best-effort: a missing or unwritable directory disables the
-    // orchestration commands with a clear error instead of bricking startup.
+    // isolated preview directory — it never writes deployed Electron stores. An
+    // explicit recovery snapshot is imported read-only; ordinary preview open
+    // failures remain best-effort, while a requested recovery failure is fatal.
     let orchestration: OrchestrationState = if orchestration_surface {
-        orchestration::Orchestration::open(&home).ok().map(Arc::new)
+        let opened = orchestration::Orchestration::open_with_workspace_and_recovery(
+            &home,
+            orchestration_workspace,
+            orchestration_recovery.as_deref(),
+        );
+        match opened {
+            Ok(value) => Some(Arc::new(value)),
+            Err(_) if orchestration_recovery.is_none() => None,
+            Err(error) => return Err(error.into()),
+        }
     } else {
         None
     };
+    // The deployed SPECOPS timer polls each running mission every two seconds.
+    // Keep helper calls off the async executor and await each mission so a slow
+    // host cannot accumulate an unbounded queue of ticks.
+    if let Some(orchestration) = orchestration.clone() {
+        async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let ids = {
+                    let engine = orchestration.specops.lock().unwrap();
+                    running_specops_ids(&engine.list())
+                };
+                for id in ids {
+                    let orchestration = Arc::clone(&orchestration);
+                    let _ = async_runtime::spawn_blocking(move || {
+                        let _ = orchestration.specops.lock().unwrap().tick(&id);
+                    })
+                    .await;
+                }
+            }
+        });
+    }
     let phone_metadata: BTreeMap<String, serde_json::Value> = match workspace.as_ref() {
         Some(WorkspaceHandle::Snapshot(snapshot)) => metadata_summary(snapshot),
         Some(WorkspaceHandle::Store(store)) => metadata_summary(&store.snapshot()?),
@@ -1305,6 +1382,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn specops_ticks_select_only_running_missions() {
+        let missions = json!([
+            {"id": "running-id", "state": "running"},
+            {"id": "halted-id", "state": "halted"},
+            {"id": "completed-id", "state": "completed"}
+        ]);
+        assert_eq!(
+            running_specops_ids(&missions),
+            vec!["running-id".to_string()]
+        );
+    }
+
+    #[test]
     fn accepts_only_an_explicit_local_or_ssh_session() {
         let default = parse_session(&[]).unwrap();
         assert!(default.name.is_none() && default.ssh.is_none());
@@ -1356,6 +1446,26 @@ mod tests {
                 "{port:?}"
             );
         }
+    }
+
+    #[test]
+    fn orchestration_recovery_requires_surface_and_source() {
+        let mut args = &[
+            "--orchestration",
+            "--orchestration-recovery",
+            "snapshot",
+            "--local-session",
+            "test",
+        ][..];
+        let (surface, recovery) = orchestration_args(&mut args).unwrap();
+        assert!(surface);
+        assert_eq!(recovery, Some(Path::new("snapshot")));
+        assert_eq!(args, &["--local-session", "test"][..]);
+
+        let mut without_surface = &["--orchestration-recovery", "snapshot"][..];
+        assert!(orchestration_args(&mut without_surface).is_err());
+        let mut missing_source = &["--orchestration", "--orchestration-recovery"][..];
+        assert!(orchestration_args(&mut missing_source).is_err());
     }
 
     #[test]

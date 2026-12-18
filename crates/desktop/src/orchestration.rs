@@ -1,23 +1,19 @@
 //! Desktop orchestration surface for issue #103: the CENTCOM and SPECOPS
-//! engines behind the preview's IPC. The preview is a validation tool, so it
-//! never opens or writes the deployed Electron stores (`AGENTC2_DATA_DIR` or
-//! `~/.agentc2`); it keeps its state in an explicitly separate preview
-//! directory so a sandbox can never clobber an in-flight operator store.
-//! Cross-host upgrade inheritance stays out of scope until real wiring and
-//! handoff are proven.
-//!
-//! The preview is a sandbox: it has no live SSH/tmux/GitHub host. The adapters
-//! below are deliberately honest — they record what an operator approved and
-//! surface a clear "no live host" outcome instead of pretending a directive
-//! ran or a GitHub mutation succeeded.
+//! engines behind the preview's IPC. Engine state stays in an explicitly
+//! separate preview directory so a sandbox can never clobber an in-flight
+//! operator store. Live SPECOPS host access is opt-in through an explicitly
+//! writable workspace; CENTCOM remains preview-only.
 
 use agentc2_core::centcom::{
     AutomationAdapter, CentcomEngine, DirectiveExecutor, DirectiveFailure, default_operations,
 };
 use agentc2_core::specops::{ChatPage, SessionLaunchError, SpecopsEngine, SpecopsHost};
+use agentc2_core::{chat_protocol, workspace_store::WorkspaceStore};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::io;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The preview CENTCOM executor. A directive the Watch Officer approves is
@@ -26,6 +22,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 struct PreviewExecutor;
 
 impl DirectiveExecutor for PreviewExecutor {
+    fn capture_evidence(
+        &self,
+        _operation: &str,
+        _input: &Value,
+        _preconditions: &Value,
+        authority: &Value,
+    ) -> Result<Value, String> {
+        Ok(json!({
+            "targets": [],
+            "authority": authority.clone(),
+            "requestEvidence": null,
+            "operationEvidence": null,
+            "admissionUnknowns": [],
+            "worktreeRecoveries": [],
+            "sandbox": true,
+        }))
+    }
+
     fn execute(
         &self,
         operation: &str,
@@ -119,8 +133,341 @@ impl SpecopsHost for PreviewHost {
     }
 }
 
+fn required_host_id(input: &Value) -> Result<&str, String> {
+    input
+        .get("hostId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "Choose a host".to_string())
+}
+
+/// Map the engine's internal launch input to the deployed remote create
+/// payload. Worktree launches deliberately flatten the owned worktree fields;
+/// the Python helper remains responsible for worktree safety and launch checks.
+fn session_launch_payload(input: &Value) -> Result<Value, String> {
+    let provider = input
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !agentc2_core::launch::PROVIDERS.contains(&provider) {
+        return Err("Invalid provider".into());
+    }
+    let launch_id = input
+        .get("launchId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let managed_name = agentc2_core::launch::managed_name_from_launch_id(launch_id)?;
+    let worktree = input.get("worktree").filter(|value| !value.is_null());
+    let action = if worktree.is_some() {
+        "worktree_launch"
+    } else {
+        "create"
+    };
+    if let Some(worktree) = worktree {
+        let object = worktree
+            .as_object()
+            .ok_or_else(|| "Invalid worktree launch".to_string())?;
+        for key in ["operationId", "repository", "baseRef", "slug"] {
+            if !object
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.is_empty())
+            {
+                return Err(format!("Invalid worktree {key}"));
+            }
+        }
+    }
+    let mut payload = json!({
+        "action": action,
+        "provider": provider,
+        "transport": "chat",
+        "model": input.get("model").cloned().unwrap_or(Value::Null),
+        "cwd": input.get("cwd").and_then(Value::as_str).unwrap_or(""),
+        "title": input.get("title").and_then(Value::as_str).unwrap_or(""),
+        "conversationId": Value::Null,
+        "agentId": Value::Null,
+        "preset": Value::Null,
+        "roeProfile": input.get("roeProfile").cloned().unwrap_or(Value::Null),
+        "hookSource": include_str!("../../../electron/session-hook.py"),
+        "instructions": "",
+        "sourceDigest": crate::chat_connect::worker_digest(),
+        "chatFiles": serde_json::to_value(crate::chat_connect::worker_bundle())
+            .map_err(|error| error.to_string())?,
+        "allowUpgrade": true,
+    });
+    if let Some(worktree) = worktree {
+        for key in ["operationId", "repository", "baseRef", "slug"] {
+            payload[key] = worktree.get(key).cloned().unwrap_or(Value::Null);
+        }
+    } else {
+        payload["managedName"] = json!(managed_name);
+    }
+    Ok(payload)
+}
+
+fn chat_payload(request: Value, offer_bundle: bool) -> Result<Value, String> {
+    agentc2_host::chat_remote::chat_payload(
+        &request,
+        crate::chat_connect::worker_digest(),
+        if offer_bundle {
+            Some(crate::chat_connect::worker_bundle())
+        } else {
+            None
+        },
+        true,
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn chat_page(value: &Value, session_id: &str, cursor: i64, limit: i64) -> Result<ChatPage, String> {
+    let invalid = || "Invalid chat history response".to_string();
+    let session = value.get("session").ok_or_else(invalid)?;
+    if session.get("id").and_then(Value::as_str) != Some(session_id) {
+        return Err(invalid());
+    }
+    let session_state = session
+        .get("state")
+        .and_then(Value::as_str)
+        .ok_or_else(invalid)?
+        .to_owned();
+    let events = value
+        .get("events")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?;
+    if events.len() > limit as usize {
+        return Err(invalid());
+    }
+    let mut previous = cursor;
+    for event in events {
+        if event.get("sessionId").and_then(Value::as_str) != Some(session_id) {
+            return Err(invalid());
+        }
+        let sequence = event
+            .get("sequence")
+            .and_then(Value::as_i64)
+            .ok_or_else(invalid)?;
+        if sequence <= previous {
+            return Err(invalid());
+        }
+        previous = sequence;
+    }
+    let truncated = value
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .ok_or_else(invalid)?;
+    Ok(ChatPage {
+        session_state,
+        events: events.clone(),
+        truncated,
+    })
+}
+
+fn session_launch_error(error: io::Error) -> SessionLaunchError {
+    SessionLaunchError {
+        message: error.to_string(),
+        before_mutation: error.kind() == io::ErrorKind::InvalidInput,
+    }
+}
+
+/// Live SPECOPS host access uses the deployed Python helpers, including their
+/// worker bootstrap/retirement guards. The set only avoids repeated bundle
+/// uploads; every helper error still removes the host from the set so the next
+/// read can bootstrap again rather than blind-retrying a mutation.
+struct LiveSpecopsHost {
+    store: Arc<WorkspaceStore>,
+    bootstrapped: Mutex<BTreeSet<String>>,
+}
+
+impl LiveSpecopsHost {
+    fn new(store: Arc<WorkspaceStore>) -> Self {
+        Self {
+            store,
+            bootstrapped: Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    fn remote(&self, payload: &Value, host_id: &str) -> io::Result<Value> {
+        crate::cleanup::run_host_payload(self.store.as_ref(), payload, host_id)
+    }
+
+    fn key(&self, host_id: &str) -> Result<String, String> {
+        crate::cleanup::host_connection_key(self.store.as_ref(), host_id)
+            .map_err(|error| error.to_string())
+    }
+
+    fn chat(&self, host_id: &str, request: Value) -> Result<Value, String> {
+        let key = self.key(host_id)?;
+        let offer_bundle = !self.bootstrapped.lock().unwrap().contains(&key);
+        let payload = chat_payload(request, offer_bundle)?;
+        match self.remote(&payload, host_id) {
+            Ok(value) => {
+                if offer_bundle {
+                    self.bootstrapped.lock().unwrap().insert(key);
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                self.bootstrapped.lock().unwrap().remove(&key);
+                Err(error.to_string())
+            }
+        }
+    }
+}
+
+impl SpecopsHost for LiveSpecopsHost {
+    fn run_remote(&self, payload: &Value, host_id: &str) -> Result<Value, String> {
+        self.remote(payload, host_id)
+            .map_err(|error| error.to_string())
+    }
+
+    fn create_session(&self, input: &Value) -> Result<Value, SessionLaunchError> {
+        let host_id = required_host_id(input).map_err(|message| SessionLaunchError {
+            message,
+            before_mutation: true,
+        })?;
+        let payload = session_launch_payload(input).map_err(|message| SessionLaunchError {
+            message,
+            before_mutation: true,
+        })?;
+        let key = self.key(host_id).map_err(|message| SessionLaunchError {
+            message,
+            before_mutation: true,
+        })?;
+        match self.remote(&payload, host_id) {
+            Ok(value) => {
+                self.bootstrapped.lock().unwrap().insert(key);
+                Ok(value)
+            }
+            Err(error) => {
+                self.bootstrapped.lock().unwrap().remove(&key);
+                Err(session_launch_error(error))
+            }
+        }
+    }
+
+    fn chat_capabilities(&self, host_id: &str) -> Result<Vec<Value>, String> {
+        let result = self.chat(
+            host_id,
+            json!({"protocolVersion": 1, "action": "capabilities"}),
+        )?;
+        if !chat_protocol::capabilities_response(&result) {
+            return Err("Invalid provider capability response".into());
+        }
+        Ok(result.as_array().unwrap().clone())
+    }
+
+    fn chat_read(
+        &self,
+        host_id: &str,
+        session_id: &str,
+        cursor: i64,
+        limit: i64,
+    ) -> Result<ChatPage, String> {
+        if cursor < 0
+            || limit <= 0
+            || limit > i64::from(chat_protocol::PAGE_LIMIT)
+            || !chat_protocol::session_id(session_id)
+        {
+            return Err("Invalid chat history request".into());
+        }
+        let result = self.chat(
+            host_id,
+            json!({
+                "protocolVersion": 1,
+                "action": "history",
+                "sessionId": session_id,
+                "after": cursor,
+                "limit": limit,
+            }),
+        )?;
+        chat_page(&result, session_id, cursor, limit)
+    }
+
+    fn chat_request(&self, host_id: &str, action: &str, args: &Value) -> Result<Value, String> {
+        if !matches!(action, "command" | "receipt") {
+            return Err("Unsupported SPECOPS chat request".into());
+        }
+        let mut request = args.clone();
+        if !request.is_object() {
+            return Err("Invalid chat request arguments".into());
+        }
+        request["protocolVersion"] = json!(1);
+        request["action"] = json!(action);
+        match action {
+            "command" => chat_protocol::validate_command(&request["command"])
+                .map_err(|error| error.to_string())?,
+            "receipt" => {
+                let command_id = request
+                    .get("commandId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Invalid chat command ID".to_string())?;
+                if !chat_protocol::command_id(command_id) {
+                    return Err("Invalid chat command ID".into());
+                }
+            }
+            _ => unreachable!(),
+        }
+        self.chat(host_id, request)
+    }
+}
+
+/// Copy recovery snapshots into a fresh preview store without writing the
+/// source. Existing preview state is never overwritten.
+fn import_recovery(base: &Path, source: &Path) -> Result<(), String> {
+    let mut imports = Vec::new();
+    for relative in [
+        "centcom/centcom.json",
+        "specops/runs.json",
+        "specops/specops.yaml",
+    ] {
+        let from = source.join(relative);
+        if !from.exists() {
+            continue;
+        }
+        let to = base.join(relative);
+        if to.exists() {
+            return Err(format!(
+                "Refusing to overwrite existing preview state: {}",
+                to.display()
+            ));
+        }
+        imports.push((
+            to,
+            std::fs::read(&from)
+                .map_err(|error| format!("Read recovery state {}: {error}", from.display()))?,
+        ));
+    }
+    if imports.is_empty() {
+        return Err(format!(
+            "No CENTCOM or SPECOPS recovery state found in {}",
+            source.display()
+        ));
+    }
+    for (to, bytes) in imports {
+        let parent = to
+            .parent()
+            .ok_or_else(|| "Invalid preview state path".to_string())?;
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("Create preview state directory: {error}"))?;
+        let temp = to.with_extension("tmp");
+        std::fs::write(&temp, bytes)
+            .map_err(|error| format!("Write recovered preview state: {error}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                .map_err(|error| format!("Preview directory permissions: {error}"))?;
+            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
+                .map_err(|error| format!("Preview state permissions: {error}"))?;
+        }
+        std::fs::rename(&temp, &to)
+            .map_err(|error| format!("Commit recovered preview state: {error}"))?;
+    }
+    Ok(())
+}
+
 /// The two orchestration engines the preview serves, opened from an isolated
-/// preview directory so they never touch a deployed operator store.
+/// preview directory so they never write a deployed operator store.
 pub struct Orchestration {
     pub centcom: Mutex<CentcomEngine>,
     pub specops: Mutex<SpecopsEngine>,
@@ -133,20 +480,47 @@ pub struct Orchestration {
 
 impl Orchestration {
     /// The preview's own data directory. The `--orchestration` surface is a
-    /// validation tool and must never open or write the deployed Electron
-    /// stores, so it keeps its state here — explicitly separate from
-    /// `AGENTC2_DATA_DIR` and `~/.agentc2` — reusing the engines' private-file
-    /// conventions (0700 directory, 0600 files, atomic rename).
+    /// validation tool and never writes the deployed Electron stores, so it
+    /// keeps its state here — explicitly separate from `AGENTC2_DATA_DIR` and
+    /// `~/.agentc2` — reusing the engines' private-file conventions (0700
+    /// directory, 0600 files, atomic rename). Recovery sources are read-only.
     pub fn preview_directory(home: &Path) -> std::path::PathBuf {
         home.join(".agentc2-preview")
     }
 
     pub fn open(home: &Path) -> Result<Self, String> {
+        Self::open_with_workspace(home, None)
+    }
+
+    /// Open the isolated engines, optionally with live SPECOPS host access.
+    /// The workspace is supplied only by the explicit writable-discovery path.
+    pub fn open_with_workspace(
+        home: &Path,
+        workspace: Option<Arc<WorkspaceStore>>,
+    ) -> Result<Self, String> {
+        Self::open_with_workspace_and_recovery(home, workspace, None)
+    }
+
+    /// Open the isolated engines, optionally importing a read-only recovery
+    /// snapshot from an explicit Electron/upgrade source directory.
+    pub fn open_with_workspace_and_recovery(
+        home: &Path,
+        workspace: Option<Arc<WorkspaceStore>>,
+        recovery: Option<&Path>,
+    ) -> Result<Self, String> {
         let base = Self::preview_directory(home);
+        std::fs::create_dir_all(&base).map_err(|error| format!("preview directory: {error}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))
+                .map_err(|error| format!("preview directory permissions: {error}"))?;
+        }
         use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
         let owner = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .mode(0o600)
@@ -160,13 +534,20 @@ impl Orchestration {
                     .to_string(),
             );
         }
+        if let Some(source) = recovery {
+            import_recovery(&base, source)?;
+        }
         let centcom = CentcomEngine::open_with(
             base.join("centcom"),
             default_operations(),
             Some(Box::new(PreviewExecutor)),
             Some(Box::new(PreviewAutomations)),
         )?;
-        let specops = SpecopsEngine::open(base.join("specops"), std::sync::Arc::new(PreviewHost))?;
+        let host: Arc<dyn SpecopsHost> = match workspace {
+            Some(store) => Arc::new(LiveSpecopsHost::new(store)),
+            None => Arc::new(PreviewHost),
+        };
+        let specops = SpecopsEngine::open(base.join("specops"), host)?;
         Ok(Self {
             centcom: Mutex::new(centcom),
             specops: Mutex::new(specops),
@@ -178,6 +559,117 @@ impl Orchestration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_payload_maps_create_and_worktree_launches() {
+        let input = json!({
+            "hostId": "local",
+            "provider": "codex",
+            "model": "fixture-model",
+            "launchId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "title": "Mission",
+            "cwd": "/tmp/repository",
+            "roeProfile": "gated",
+            "worktree": {
+                "operationId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "repository": "/tmp/repository",
+                "baseRef": "HEAD",
+                "slug": "specops-task"
+            }
+        });
+        let worktree = session_launch_payload(&input).unwrap();
+        assert_eq!(worktree["action"], json!("worktree_launch"));
+        assert_eq!(worktree["operationId"], input["worktree"]["operationId"]);
+        assert_eq!(worktree["repository"], input["worktree"]["repository"]);
+        assert!(worktree.get("managedName").is_none());
+        assert!(worktree["chatFiles"].is_object());
+        assert_eq!(
+            worktree["sourceDigest"],
+            json!(crate::chat_connect::worker_digest())
+        );
+
+        let mut ordinary = input.clone();
+        ordinary.as_object_mut().unwrap().remove("worktree");
+        let ordinary = session_launch_payload(&ordinary).unwrap();
+        assert_eq!(ordinary["action"], json!("create"));
+        assert_eq!(
+            ordinary["managedName"],
+            json!(
+                agentc2_core::launch::managed_name_from_launch_id(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                )
+                .unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn chat_payload_and_history_mapping_use_the_deployed_contract() {
+        let session_id = "chat-00000000000000000000000000000000";
+        let request = json!({
+            "protocolVersion": 1,
+            "action": "history",
+            "sessionId": session_id,
+            "after": 4,
+            "limit": 2
+        });
+        let with_bundle = chat_payload(request.clone(), true).unwrap();
+        assert_eq!(with_bundle["request"], request);
+        assert!(with_bundle["chatFiles"].is_object());
+        let without_bundle = chat_payload(request, false).unwrap();
+        assert!(without_bundle.get("chatFiles").is_none());
+
+        let page = json!({
+            "session": {"id": session_id, "state": "idle"},
+            "events": [{
+                "sessionId": session_id,
+                "sequence": 5,
+                "turnId": "turn-1",
+                "type": "message.completed",
+                "data": {"role": "assistant", "text": "done"}
+            }],
+            "truncated": false
+        });
+        let mapped = chat_page(&page, session_id, 4, 2).unwrap();
+        assert_eq!(mapped.session_state, "idle");
+        assert_eq!(mapped.events.len(), 1);
+        assert!(!mapped.truncated);
+        assert!(chat_page(&page, "chat-11111111111111111111111111111111", 4, 2).is_err());
+    }
+
+    #[test]
+    fn preview_and_launch_errors_remain_honest() {
+        let preview = PreviewHost;
+        let error = preview.create_session(&json!({})).unwrap_err();
+        assert!(error.before_mutation);
+        assert!(preview.run_remote(&json!({}), "local").is_err());
+        assert!(session_launch_payload(&json!({})).is_err());
+
+        let preflight =
+            session_launch_error(io::Error::new(io::ErrorKind::InvalidInput, "bad host"));
+        assert!(preflight.before_mutation);
+        let uncertain = session_launch_error(io::Error::other("helper failed"));
+        assert!(!uncertain.before_mutation);
+    }
+
+    #[test]
+    fn fresh_preview_store_creates_its_private_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let orchestration = Orchestration::open(home.path())
+            .expect("a fresh preview must create its own store directory");
+        let base = Orchestration::preview_directory(home.path());
+        assert!(base.join("owner.lock").exists());
+        assert!(!home.path().join(".agentc2").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&base).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        drop(orchestration);
+    }
 
     /// The preview store must open a seeded fixture and expose it through the
     /// same reads the IPC handlers serve, so a corrupt or rejected seed fails
@@ -197,7 +689,7 @@ mod tests {
         std::fs::create_dir_all(base.join("specops")).unwrap();
         std::fs::write(
             base.join("centcom").join("centcom.json"),
-            r#"{"version":1,"status":"idle","costUsd":0.0,"directives":[{"version":1,"id":"b7f3a9c2d1e4f6a8b0c2d4e6f8a0b2c4","kind":"agentc2.action","canonicalOperation":"unit.stop","reviewedScope":"{\"state\":\"idle\"}","operation":"unit.stop","params":{"operation":"unit.stop","input":{"key":"fixture-unit-01"}},"preconditions":{"state":"idle"},"binding":{"version":1,"evidenceHash":"dd224f3b786091fe1b3aee1eff6780672aaa53cea997447374f80fece3237efd"},"state":"pending","createdAt":0,"resolvedAt":null,"error":null},{"version":1,"id":"c8e4b0d3f2a5c7b9d1e3f5a7c9b1d3e5","kind":"agentc2.action","canonicalOperation":"unit.stop","reviewedScope":"{\"state\":\"idle\"}","operation":"unit.stop","params":{"operation":"unit.stop","input":{"key":"some-other-unit"}},"preconditions":{"state":"idle"},"binding":{"version":1,"evidenceHash":"dd224f3b786091fe1b3aee1eff6780672aaa53cea997447374f80fece3237efd"},"state":"pending","createdAt":0,"resolvedAt":null,"error":null}],"auditLog":[],"outcomes":[],"pendingAlerts":[]}"#,
+            r#"{"version":1,"status":"idle","costUsd":0.0,"directives":[{"version":1,"id":"b7f3a9c2d1e4f6a8b0c2d4e6f8a0b2c4","kind":"agentc2.action","canonicalOperation":"unit.stop","reviewedScope":"{\"state\":\"idle\"}","operation":"unit.stop","params":{"operation":"unit.stop","input":{"key":"fixture-unit-01"}},"preconditions":{"state":"idle"},"binding":{"version":1,"requestHash":"dd224f3b786091fe1b3aee1eff6780672aaa53cea997447374f80fece3237efd","evidence":{"targets":[],"authority":{"mode":"gated","commander":null},"requestEvidence":null,"operationEvidence":null,"admissionUnknowns":[],"worktreeRecoveries":[],"sandbox":true},"evidenceHash":"4355e4a7cd6bc4491b978fecd1d8473cd7e6f8c1c56d2aeb5abb8cd09547da28"},"state":"pending","createdAt":0,"resolvedAt":null,"error":null},{"version":1,"id":"c8e4b0d3f2a5c7b9d1e3f5a7c9b1d3e5","kind":"agentc2.action","canonicalOperation":"unit.stop","reviewedScope":"{\"state\":\"idle\"}","operation":"unit.stop","params":{"operation":"unit.stop","input":{"key":"some-other-unit"}},"preconditions":{"state":"idle"},"binding":{"version":1,"requestHash":"stale-binding","evidence":{"targets":[],"authority":{"mode":"gated","commander":null},"requestEvidence":null,"operationEvidence":null,"admissionUnknowns":[],"worktreeRecoveries":[],"sandbox":true},"evidenceHash":"4355e4a7cd6bc4491b978fecd1d8473cd7e6f8c1c56d2aeb5abb8cd09547da28"},"state":"pending","createdAt":0,"resolvedAt":null,"error":null}],"auditLog":[],"outcomes":[],"pendingAlerts":[]}"#,
         )
         .unwrap();
         std::fs::write(
@@ -287,7 +779,7 @@ mod tests {
         std::fs::create_dir_all(base.join("specops")).unwrap();
         std::fs::write(
             base.join("centcom").join("centcom.json"),
-            r#"{"version":1,"status":"idle","costUsd":0.0,"directives":[{"version":1,"id":"b7f3a9c2d1e4f6a8b0c2d4e6f8a0b2c4","kind":"agentc2.action","canonicalOperation":"unit.stop","reviewedScope":"{\"state\":\"idle\"}","operation":"unit.stop","params":{"operation":"unit.stop","input":{"key":"fixture-unit-01"}},"preconditions":{"state":"idle"},"binding":{"version":1,"evidenceHash":"dd224f3b786091fe1b3aee1eff6780672aaa53cea997447374f80fece3237efd"},"state":"pending","createdAt":0,"resolvedAt":null,"error":null}],"auditLog":[],"outcomes":[],"pendingAlerts":[]}"#,
+            r#"{"version":1,"status":"idle","costUsd":0.0,"directives":[{"version":1,"id":"b7f3a9c2d1e4f6a8b0c2d4e6f8a0b2c4","kind":"agentc2.action","canonicalOperation":"unit.stop","reviewedScope":"{\"state\":\"idle\"}","operation":"unit.stop","params":{"operation":"unit.stop","input":{"key":"fixture-unit-01"}},"preconditions":{"state":"idle"},"binding":{"version":1,"requestHash":"dd224f3b786091fe1b3aee1eff6780672aaa53cea997447374f80fece3237efd","evidence":{"targets":[],"authority":{"mode":"gated","commander":null},"requestEvidence":null,"operationEvidence":null,"admissionUnknowns":[],"worktreeRecoveries":[],"sandbox":true},"evidenceHash":"4355e4a7cd6bc4491b978fecd1d8473cd7e6f8c1c56d2aeb5abb8cd09547da28"},"state":"pending","createdAt":0,"resolvedAt":null,"error":null}],"auditLog":[],"outcomes":[],"pendingAlerts":[]}"#,
         )
         .unwrap();
         std::fs::write(base.join("specops").join("runs.json"), "[]").unwrap();
@@ -323,5 +815,58 @@ mod tests {
             "the single-owner lock file lives in the preview store"
         );
         std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn recovery_import_preserves_source_and_recovers_in_flight_state() {
+        let unique = format!(
+            "agentc2-recovery-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let home = std::env::temp_dir().join(format!("{unique}-home"));
+        let source = std::env::temp_dir().join(format!("{unique}-source"));
+        let source_centcom = source.join("centcom/centcom.json");
+        let source_runs = source.join("specops/runs.json");
+        std::fs::create_dir_all(source_centcom.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(source_runs.parent().unwrap()).unwrap();
+        std::fs::write(
+            &source_centcom,
+            r#"{"version":1,"status":"running","directives":[{"version":1,"id":"b7f3a9c2d1e4f6a8b0c2d4e6f8a0b2c4","state":"executing"}],"outcomes":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &source_runs,
+            r#"[{"version":1,"id":"a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6","state":"publishing","workflow":{},"visits":[],"source":{}}]"#,
+        )
+        .unwrap();
+        let before_centcom = std::fs::read(&source_centcom).unwrap();
+        let before_runs = std::fs::read(&source_runs).unwrap();
+
+        let orchestration =
+            Orchestration::open_with_workspace_and_recovery(&home, None, Some(&source))
+                .expect("recovery snapshot must import");
+        let state = orchestration.centcom.lock().unwrap().public_state();
+        assert_eq!(state["status"], json!("halted"));
+        assert_eq!(state["directives"][0]["state"], json!("uncertain"));
+        let base = Orchestration::preview_directory(&home);
+        let recovered: Value =
+            serde_json::from_slice(&std::fs::read(base.join("specops/runs.json")).unwrap())
+                .unwrap();
+        assert_eq!(recovered[0]["state"], json!("halted"));
+        assert_eq!(recovered[0]["publicationStarted"], json!(true));
+        drop(orchestration);
+
+        assert_eq!(std::fs::read(&source_centcom).unwrap(), before_centcom);
+        assert_eq!(std::fs::read(&source_runs).unwrap(), before_runs);
+        assert!(
+            Orchestration::open_with_workspace_and_recovery(&home, None, Some(&source)).is_err(),
+            "recovery must never overwrite an existing preview store"
+        );
+        std::fs::remove_dir_all(&home).ok();
+        std::fs::remove_dir_all(&source).ok();
     }
 }

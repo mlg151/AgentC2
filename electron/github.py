@@ -69,7 +69,7 @@ def github_request(payload):
                 gh("pr", "ready", pr_number, "--repo", repo, json_output=False)
             pr["isDraft"] = False
         return pr
-    if operation == "close":
+    if operation in ("close", "close_preflight"):
         issue_number = number(payload.get("number"))
         evidence = payload.get("evidence")
         repository = payload.get("repository")
@@ -90,6 +90,8 @@ def github_request(payload):
         issue = gh("issue", "view", issue_number, "--repo", repo, "--json", "number,state,updatedAt")
         if issue["state"] != "OPEN" or issue["updatedAt"] != payload.get("updatedAt"):
             raise ValueError("Issue changed; refresh its closure evidence")
+        if operation == "close_preflight":
+            return {"number": int(issue_number), "state": issue["state"], "commit": commit, "preflight": True}
         comment = "AgentC2 reviewed closure evidence: https://github.com/" + repo + "/commit/" + commit + "\n\n" + evidence["summary"]
         gh("issue", "close", issue_number, "--repo", repo, "--comment", comment, json_output=False)
         return {"number": int(issue_number), "state": "CLOSED", "commit": commit}

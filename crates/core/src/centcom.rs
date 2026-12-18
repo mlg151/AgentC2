@@ -42,6 +42,214 @@ pub const PERMANENT_OPERATIONS: [&str; 4] = [
 ];
 pub const PROVIDERS: [&str; 4] = ["codex", "claude", "antigravity", "opencode"];
 pub const AUTHORITIES: [&str; 2] = ["gated", "autonomous"];
+const PRECONDITION_KEYS: [&str; 7] = [
+    "sessionKey",
+    "state",
+    "processId",
+    "startedAt",
+    "turnId",
+    "revision",
+    "stage",
+];
+
+fn validate_preconditions(value: &Value) -> Result<(), String> {
+    let Some(object) = value.as_object() else {
+        return Err("Unknown or malformed approval precondition".into());
+    };
+    if object
+        .keys()
+        .any(|key| !PRECONDITION_KEYS.contains(&key.as_str()))
+    {
+        return Err("Unknown or malformed approval precondition".into());
+    }
+    for (key, value) in object {
+        if value
+            .as_str()
+            .map(|text| text.is_empty() || text.contains('\0') || js_len(text) > 1000)
+            .unwrap_or(true)
+        {
+            return Err(format!("Invalid approval precondition: {key}"));
+        }
+    }
+    Ok(())
+}
+
+fn mission_object<'a>(
+    value: &'a Value,
+    required: &[&str],
+    optional: &[&str],
+) -> Result<&'a serde_json::Map<String, Value>, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| "Malformed mission plan".to_string())?;
+    if required.iter().any(|key| !object.contains_key(*key))
+        || object
+            .keys()
+            .any(|key| !required.contains(&key.as_str()) && !optional.contains(&key.as_str()))
+    {
+        return Err("Malformed mission plan".into());
+    }
+    Ok(object)
+}
+
+fn mission_text(value: &Value, max: usize) -> Result<(), String> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| "Malformed mission plan".to_string())?;
+    if text.is_empty() || text.contains('\0') || js_len(text) > max {
+        return Err("Malformed mission plan".into());
+    }
+    Ok(())
+}
+
+fn mission_id(value: &Value) -> Result<(), String> {
+    mission_text(value, 80)?;
+    if !value
+        .as_str()
+        .unwrap()
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || character == '_' || character == '-')
+    {
+        return Err("Malformed mission plan".into());
+    }
+    Ok(())
+}
+
+fn mission_array<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    key: &str,
+    min: usize,
+    max: usize,
+) -> Result<&'a Vec<Value>, String> {
+    let values = object
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Malformed mission plan".to_string())?;
+    if values.len() < min || values.len() > max {
+        return Err("Malformed mission plan".into());
+    }
+    Ok(values)
+}
+
+fn mission_strings(
+    value: &Value,
+    min: usize,
+    max: usize,
+    text_max: usize,
+    id: bool,
+) -> Result<(), String> {
+    let values = value
+        .as_array()
+        .ok_or_else(|| "Malformed mission plan".to_string())?;
+    if values.len() < min || values.len() > max {
+        return Err("Malformed mission plan".into());
+    }
+    let mut seen = BTreeSet::new();
+    for value in values {
+        if id {
+            mission_id(value)?;
+        } else {
+            mission_text(value, text_max)?;
+        }
+        if !seen.insert(value.as_str().unwrap().to_string()) {
+            return Err("Malformed mission plan".into());
+        }
+    }
+    Ok(())
+}
+
+fn mission_choice(value: &Value, choices: &[&str]) -> Result<(), String> {
+    if !value
+        .as_str()
+        .map(|text| choices.contains(&text))
+        .unwrap_or(false)
+    {
+        return Err("Malformed mission plan".into());
+    }
+    Ok(())
+}
+
+fn validate_mission_plan(plan: &Value) -> Result<(), String> {
+    let object = mission_object(
+        plan,
+        &[
+            "title",
+            "links",
+            "owners",
+            "dependencies",
+            "acceptanceCriteria",
+            "blockers",
+            "nextActions",
+        ],
+        &[],
+    )?;
+    mission_text(&object["title"], 150)?;
+    for link in mission_array(object, "links", 1, 30)? {
+        let link = mission_object(
+            link,
+            &["key", "kind", "externalId"],
+            &["hostId", "repository", "revision"],
+        )?;
+        mission_id(&link["key"])?;
+        mission_choice(
+            &link["kind"],
+            &["mission", "issue", "pr", "job", "artifact"],
+        )?;
+        mission_text(&link["externalId"], 300)?;
+        if let Some(host) = link.get("hostId") {
+            mission_id(host)?;
+        }
+        if let Some(repository) = link.get("repository") {
+            mission_text(repository, 4096)?;
+        }
+        if let Some(revision) = link.get("revision") {
+            mission_text(revision, 200)?;
+        }
+    }
+    for owner in mission_array(object, "owners", 1, 20)? {
+        let owner = mission_object(owner, &["sessionKey", "linkKeys"], &[])?;
+        mission_text(&owner["sessionKey"], 300)?;
+        mission_strings(&owner["linkKeys"], 1, 30, 80, true)?;
+    }
+    for dependency in mission_array(object, "dependencies", 0, 30)? {
+        let dependency = mission_object(
+            dependency,
+            &["linkKey", "requires", "status", "evidenceOutcomeIds"],
+            &[],
+        )?;
+        mission_id(&dependency["linkKey"])?;
+        mission_strings(&dependency["requires"], 1, 30, 80, true)?;
+        mission_choice(
+            &dependency["status"],
+            &["unknown", "blocked", "claimed_satisfied"],
+        )?;
+        mission_strings(&dependency["evidenceOutcomeIds"], 0, 10, 100, false)?;
+    }
+    for criterion in mission_array(object, "acceptanceCriteria", 0, 30)? {
+        let criterion = mission_object(
+            criterion,
+            &["id", "text", "linkKeys", "status", "evidenceOutcomeIds"],
+            &[],
+        )?;
+        mission_id(&criterion["id"])?;
+        mission_text(&criterion["text"], 1000)?;
+        mission_strings(&criterion["linkKeys"], 1, 30, 80, true)?;
+        mission_choice(
+            &criterion["status"],
+            &["unverified", "blocked", "claimed_satisfied"],
+        )?;
+        mission_strings(&criterion["evidenceOutcomeIds"], 0, 10, 100, false)?;
+    }
+    for section in ["blockers", "nextActions"] {
+        for note in mission_array(object, section, 0, 30)? {
+            let note = mission_object(note, &["id", "text", "linkKeys"], &[])?;
+            mission_id(&note["id"])?;
+            mission_text(&note["text"], 1000)?;
+            mission_strings(&note["linkKeys"], 1, 30, 80, true)?;
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug)]
 pub struct Limits {
@@ -200,6 +408,36 @@ pub fn canonical_json(value: &Value) -> String {
 /// to render on the approval card.
 pub fn reviewed_scope_summary(scope: &Value) -> String {
     js_slice(&canonical_json(&redact(scope)), 160)
+}
+
+fn binding_summary(binding: &Value) -> Value {
+    let evidence = binding.get("evidence").cloned().unwrap_or(Value::Null);
+    if evidence.get("targets").and_then(Value::as_array).is_none() {
+        return Value::Null;
+    }
+    let targets = evidence["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|target| {
+            json!({
+                "identity": bounded(target.get("identity").unwrap_or(&Value::Null), 8000),
+                "controller": bounded(target.get("controller").unwrap_or(&Value::Null), 8000),
+                "revision": bounded(target.get("revision").unwrap_or(&Value::Null), 8000),
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "version": binding.get("version").cloned().unwrap_or(Value::Null),
+        "requestHash": binding.get("requestHash").cloned().unwrap_or(Value::Null),
+        "evidenceHash": binding.get("evidenceHash").cloned().unwrap_or(Value::Null),
+        "admissionUnknowns": bounded(evidence.get("admissionUnknowns").unwrap_or(&Value::Null), 8000),
+        "worktreeRecoveries": bounded(evidence.get("worktreeRecoveries").unwrap_or(&Value::Null), 8000),
+        "targets": targets,
+        "authority": bounded(evidence.get("authority").unwrap_or(&Value::Null), 8000),
+        "request": bounded(evidence.get("requestEvidence").unwrap_or(&Value::Null), 8000),
+        "operation": bounded(evidence.get("operationEvidence").unwrap_or(&Value::Null), 8000),
+    })
 }
 
 pub fn fingerprint(value: &Value) -> String {
@@ -547,7 +785,7 @@ pub fn parse_envelope(raw_text: &str) -> EnvelopeParse {
                             || items.iter().any(|item| {
                                 item.as_str()
                                     .map(|text| js_len(text) > 2000)
-                                    .unwrap_or(false)
+                                    .unwrap_or(true)
                             })
                     })
                     .unwrap_or(true);
@@ -780,6 +1018,16 @@ pub fn validate_config(input: &Value) -> Result<CentcomConfig, String> {
 /// Executable adapter for directive operations (synthetic providers in tests,
 /// live host services in the desktop layer).
 pub trait DirectiveExecutor: Send + Sync {
+    /// Capture the current target, controller, revision, and authorization
+    /// evidence used to bind a directive before review or dispatch.
+    fn capture_evidence(
+        &self,
+        operation: &str,
+        input: &Value,
+        preconditions: &Value,
+        authority: &Value,
+    ) -> Result<Value, String>;
+
     fn execute(
         &self,
         operation: &str,
@@ -959,49 +1207,56 @@ pub fn default_operations() -> Vec<OperationSpec> {
         OperationSpec {
             operation: "unit.create",
             classification: "action",
-            review_required: true,
+            review_required: false,
             available: true,
             unavailable_reason: None,
         },
         OperationSpec {
             operation: "unit.stop",
             classification: "action",
-            review_required: true,
+            review_required: false,
             available: true,
             unavailable_reason: None,
         },
         OperationSpec {
             operation: "unit.interrupt",
             classification: "action",
-            review_required: true,
+            review_required: false,
             available: true,
             unavailable_reason: None,
         },
         OperationSpec {
-            operation: "unit.message",
+            operation: "unit.send",
             classification: "action",
-            review_required: true,
+            review_required: false,
+            available: true,
+            unavailable_reason: None,
+        },
+        OperationSpec {
+            operation: "unit.steer",
+            classification: "action",
+            review_required: false,
             available: true,
             unavailable_reason: None,
         },
         OperationSpec {
             operation: "mission.update",
             classification: "action",
-            review_required: true,
+            review_required: false,
             available: true,
             unavailable_reason: None,
         },
         OperationSpec {
             operation: "specops.launch",
             classification: "action",
-            review_required: true,
+            review_required: false,
             available: true,
             unavailable_reason: None,
         },
         OperationSpec {
             operation: "specops.control",
             classification: "action",
-            review_required: true,
+            review_required: false,
             available: true,
             unavailable_reason: None,
         },
@@ -1015,28 +1270,28 @@ pub fn default_operations() -> Vec<OperationSpec> {
         OperationSpec {
             operation: "exercise.create",
             classification: "action",
-            review_required: true,
+            review_required: false,
             available: true,
             unavailable_reason: None,
         },
         OperationSpec {
             operation: "exercise.control",
             classification: "action",
-            review_required: true,
+            review_required: false,
             available: true,
             unavailable_reason: None,
         },
         OperationSpec {
             operation: "sitrep.handoff",
             classification: "action",
-            review_required: true,
+            review_required: false,
             available: true,
             unavailable_reason: None,
         },
         OperationSpec {
             operation: "flash.decide",
             classification: "action",
-            review_required: true,
+            review_required: false,
             available: true,
             unavailable_reason: None,
         },
@@ -1064,7 +1319,7 @@ pub fn default_operations() -> Vec<OperationSpec> {
         OperationSpec {
             operation: "unit.resume",
             classification: "action",
-            review_required: true,
+            review_required: false,
             available: false,
             unavailable_reason: Some(
                 "Unit resume is unsupported; use explicit create or control operations",
@@ -1080,7 +1335,7 @@ pub fn default_operations() -> Vec<OperationSpec> {
         OperationSpec {
             operation: "history.cleanup",
             classification: "action",
-            review_required: true,
+            review_required: false,
             available: false,
             unavailable_reason: Some("History cleanup is unsupported"),
         },
@@ -1760,10 +2015,40 @@ impl CentcomEngine {
         Ok(())
     }
 
-    /// Re-validate a staged directive's reviewed identity before any side
-    /// effect (deployed `bindings.assert`). Rejects approvals whose binding is
-    /// missing, unversioned, or no longer matches the exact reviewed request,
-    /// so a stale approval can never dispatch against changed parameters.
+    fn authorization_scope(&self) -> Value {
+        let mut scope = json!({
+            "mode": self.state["config"]["authority"].clone(),
+            "commander": self.state["session"]["chatSessionId"].clone(),
+        });
+        if let Some(objective) = self.state["config"]["objective"]
+            .as_str()
+            .filter(|objective| !objective.is_empty())
+        {
+            scope["objectiveHash"] = json!(fingerprint(&json!(objective)));
+        }
+        scope
+    }
+
+    fn capture_evidence(&self, record: &Value) -> Result<Value, String> {
+        let (operation, input) = Self::operation_request(record, "action")?;
+        let executor = self.executor.as_ref().ok_or_else(|| {
+            "No live target evidence is wired; fresh review is required".to_string()
+        })?;
+        let evidence = executor.capture_evidence(
+            &operation,
+            &input,
+            &record["preconditions"],
+            &self.authorization_scope(),
+        )?;
+        if !evidence.is_object() {
+            return Err("Target evidence must be an object".into());
+        }
+        Ok(evidence)
+    }
+
+    /// Re-validate the exact request and current target evidence before any
+    /// side effect (deployed `bindings.assert`). Both approval and autonomous
+    /// dispatch route through this check.
     fn assert_binding(&self, record: &Value) -> Result<(), String> {
         let binding = record
             .get("binding")
@@ -1775,13 +2060,27 @@ impl CentcomEngine {
         }
         let (operation, input) = Self::operation_request(record, "action")
             .map_err(|error| format!("Reviewed action parameters or binding changed: {error}"))?;
-        let expected = fingerprint(&json!({
+        let expected_request = fingerprint(&json!({
             "operation": operation,
             "input": input,
             "preconditions": record["preconditions"],
         }));
-        if binding.get("evidenceHash").and_then(Value::as_str) != Some(expected.as_str()) {
+        let expected_evidence = binding.get("evidence").cloned().unwrap_or(Value::Null);
+        let expected_evidence_hash = fingerprint(&expected_evidence);
+        if binding.get("requestHash").and_then(Value::as_str) != Some(expected_request.as_str())
+            || binding.get("evidenceHash").and_then(Value::as_str)
+                != Some(expected_evidence_hash.as_str())
+        {
             return Err("Reviewed action parameters or binding changed".into());
+        }
+        let current = self
+            .capture_evidence(record)
+            .map_err(|error| format!("Approval evidence changed: {error}"))?;
+        if fingerprint(&current) != expected_evidence_hash {
+            return Err(
+                "Approval evidence changed: target incarnation, control, revision, stage, or authorization scope requires fresh review"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -1920,13 +2219,14 @@ impl CentcomEngine {
     }
 
     fn run_directive(&self, record: &Value) -> Result<Value, DirectiveFailure> {
+        if let Some(error) = record["validationError"].as_str() {
+            return Err(DirectiveFailure::new(error));
+        }
+        self.assert_binding(record).map_err(DirectiveFailure::new)?;
         let executor = self
             .executor
             .as_ref()
             .ok_or_else(|| DirectiveFailure::new("No directive executor is wired"))?;
-        if let Some(error) = record["validationError"].as_str() {
-            return Err(DirectiveFailure::new(error));
-        }
         let (operation, input) =
             Self::operation_request(record, "action").map_err(DirectiveFailure::new)?;
         executor.execute(&operation, &input, &record["preconditions"])
@@ -1981,6 +2281,11 @@ impl CentcomEngine {
     /// binding summary; sets `validationError`/`validationCode` on failure.
     pub fn bind_directive(&mut self, record: &mut Value) {
         let classification = "action";
+        if let Err(error) = validate_preconditions(&record["preconditions"]) {
+            record["validationError"] = json!(error);
+            record["validationCode"] = json!("invalid_directive");
+            return;
+        }
         let request = match Self::operation_request(record, classification) {
             Ok(request) => request,
             Err(error) => {
@@ -2020,14 +2325,31 @@ impl CentcomEngine {
         record["canonicalOperation"] = json!(operation);
         record["reviewRequired"] =
             json!(entry.review_required || PERMANENT_OPERATIONS.contains(&operation.as_str()));
-        // Managed unit bindings and launch admission belong to the live
-        // evidence layer; the preview records the reviewed-scope binding so
-        // the approval card shows what was reviewed. `version` marks the
-        // reviewed identity so `assert_binding` can reject a stale or unbound
-        // approval before any dispatch.
+        let request_hash = fingerprint(&json!({
+            "operation": operation.clone(),
+            "input": input.clone(),
+            "preconditions": record["preconditions"].clone(),
+        }));
+        // A read-only engine can retain a directive for restart testing, but
+        // its null evidence can never authorize dispatch. Live executors must
+        // capture current target and authorization evidence at bind time.
+        let evidence = if self.executor.is_some() {
+            match self.capture_evidence(record) {
+                Ok(evidence) => evidence,
+                Err(error) => {
+                    record["validationError"] = json!(error);
+                    record["validationCode"] = json!("invalid_directive");
+                    return;
+                }
+            }
+        } else {
+            Value::Null
+        };
         record["binding"] = json!({
             "version": 1,
-            "evidenceHash": fingerprint(&json!({"operation": operation, "input": input, "preconditions": record["preconditions"]})),
+            "requestHash": request_hash,
+            "evidence": evidence.clone(),
+            "evidenceHash": fingerprint(&evidence),
             "operation": operation,
             "scope": record["preconditions"].clone(),
         });
@@ -2518,21 +2840,8 @@ impl CentcomEngine {
         {
             return Err("At most 100 coordination records can be retained".into());
         }
-        let plan_obj = plan
-            .as_object()
-            .ok_or_else(|| "Mission plan must be an object".to_string())?;
-        for section in [
-            "links",
-            "owners",
-            "dependencies",
-            "acceptanceCriteria",
-            "blockers",
-            "nextActions",
-        ] {
-            if !plan_obj.get(section).map(|v| v.is_array()).unwrap_or(false) {
-                return Err(format!("Mission plan section {section} must be an array"));
-            }
-        }
+        validate_mission_plan(&plan)?;
+        let plan_obj = plan.as_object().unwrap();
         let unique_by = |section: &str, key: &str| -> Result<(), String> {
             let mut seen = BTreeSet::new();
             for item in plan_obj[section].as_array().unwrap() {
@@ -2765,7 +3074,8 @@ impl CentcomEngine {
         entries.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
         let mut page_entries = Vec::new();
         let mut bytes = 0usize;
-        for entry in entries.into_iter().take(limit) {
+        let mut consumed = 0usize;
+        for entry in entries.iter().take(limit).cloned() {
             let mut item = entry;
             if json_bytes(&item) > 6000 {
                 item = json!({"id": item["id"].clone(), "partial": true, "reason": "Entry exceeds the result budget; inspect its source operation and revision."});
@@ -2776,11 +3086,12 @@ impl CentcomEngine {
             }
             bytes += size;
             page_entries.push(item);
+            consumed += 1;
         }
         Ok(json!({
             "entries": page_entries,
             "cursor": page_entries.last().and_then(|e| e["id"].as_str()).unwrap_or(after.as_str()),
-            "hasMore": false,
+            "hasMore": consumed < entries.len(),
             "capturedAt": self.now(),
             "consistency": "Live source snapshot; inspect a selected revision before making decisions.",
         }))
@@ -3141,7 +3452,19 @@ impl CentcomEngine {
             "costKnown": self.state["costKnown"].as_bool().unwrap_or(true),
             "paused": self.state["paused"].as_bool().unwrap_or(false),
             "autoTurnsLastHour": auto_turns,
-            "directives": self.state["directives"].as_array().cloned().unwrap_or_default(),
+            "directives": self
+                .state["directives"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|mut directive| {
+                    if let Some(binding) = directive.get("binding").cloned() {
+                        directive["binding"] = binding_summary(&binding);
+                    }
+                    directive
+                })
+                .collect::<Vec<_>>(),
             "automations": self.state["automations"].as_array().cloned().unwrap_or_default(),
             "auditLog": self.state["auditLog"].as_array().cloned().unwrap_or_default().into_iter().take(AUDIT_LIMIT).collect::<Vec<_>>(),
         })
@@ -3319,6 +3642,18 @@ mod tests {
                 assert_eq!(envelope.directives.len(), 1);
                 assert_eq!(envelope.diagnostics.len(), 1);
                 assert_eq!(envelope.diagnostics[0]["code"], json!("invalid_field"));
+            }
+            other => panic!("expected envelope, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn envelope_rejects_non_string_evidence() {
+        let text = "```agentc2-c2\n{\"version\":1,\"automations\":[{\"kind\":\"centcom_trigger\",\"id\":\"a1\",\"evidence\":[1],\"payload\":{}}]}\n```";
+        match parse_envelope(text) {
+            EnvelopeParse::Ok(envelope) => {
+                assert!(envelope.automations.is_empty());
+                assert_eq!(envelope.diagnostics[0]["code"], json!("invalid_request"));
             }
             other => panic!("expected envelope, got {other:?}"),
         }

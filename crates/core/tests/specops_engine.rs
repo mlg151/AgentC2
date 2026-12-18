@@ -26,6 +26,7 @@ struct FakeHost {
     launches: Mutex<Vec<Value>>,
     commands: Mutex<Vec<Value>>,
     receipt_fault: Mutex<Option<String>>,
+    receipt_override: Mutex<Option<Value>>,
 }
 
 impl FakeHost {
@@ -37,6 +38,7 @@ impl FakeHost {
             launches: Mutex::new(Vec::new()),
             commands: Mutex::new(Vec::new()),
             receipt_fault: Mutex::new(None),
+            receipt_override: Mutex::new(None),
         }
     }
 
@@ -48,6 +50,10 @@ impl FakeHost {
     /// Clear a receipt fault so later polls succeed again.
     fn clear_receipts(&self) {
         *self.receipt_fault.lock().unwrap() = None;
+    }
+
+    fn override_receipt(&self, response: Value) {
+        *self.receipt_override.lock().unwrap() = Some(response);
     }
 
     fn queue(&self, responses: Vec<Result<Value, String>>) {
@@ -162,6 +168,9 @@ impl SpecopsHost for FakeHost {
         if action == "receipt" {
             if let Some(fault) = self.receipt_fault.lock().unwrap().clone() {
                 return Err(fault);
+            }
+            if let Some(response) = self.receipt_override.lock().unwrap().clone() {
+                return Ok(response);
             }
             let command_id = args["commandId"].as_str().unwrap().to_string();
             return Ok(json!({"state": "completed", "result": {"turnId": command_id}}));
@@ -344,6 +353,7 @@ fn issue_to_pr_runs_plan_review_implement_review_and_publishes() {
         .find(|call| call["operation"] == json!("ready"))
         .unwrap();
     assert_eq!(ready_call["headCommit"], json!("b".repeat(40)));
+    assert_eq!(ready_call["expectedBranch"], json!("agentc2/specops"));
 }
 
 #[test]
@@ -425,6 +435,146 @@ fn restart_halts_uncertain_dispatch_and_repeated_ticks_are_safe() {
     // Repeated ticks on a halted mission are safe no-ops.
     engine.tick(&id).unwrap();
     engine.tick(&id).unwrap();
+}
+
+#[test]
+fn restart_keeps_publishing_uncertain_and_not_retryable() {
+    let dir = TempDir::new().unwrap();
+    let host = Arc::new(FakeHost::new(github_readiness(false)));
+    let mut engine = SpecopsEngine::open(dir.path(), host.clone()).unwrap();
+    let mission = engine.launch(&launch_input("issue-to-pr")).unwrap();
+    let id = mission["id"].as_str().unwrap().to_string();
+    write_runs(&dir, |runs| {
+        runs[0]["state"] = json!("publishing");
+        runs[0]["visits"][0]["completion"] = json!({"outcome": "completed"});
+    });
+    drop(engine);
+
+    let mut engine = SpecopsEngine::open(dir.path(), host.clone()).unwrap();
+    let run = run_at(&engine, &id);
+    assert_eq!(run["state"], json!("halted"), "{run:?}");
+    assert_eq!(run["publicationStarted"], json!(true), "{run:?}");
+    assert_eq!(run["canRetry"], json!(false), "{run:?}");
+    assert!(engine.control(&id, "retry").is_err());
+    assert!(engine.control(&id, "resume").is_err());
+}
+
+#[test]
+fn pre_dispatch_restart_can_be_retried_without_replaying_a_session() {
+    let dir = TempDir::new().unwrap();
+    let host = Arc::new(FakeHost::new(github_readiness(false)));
+    let id = {
+        let mut engine = SpecopsEngine::open(dir.path(), host.clone()).unwrap();
+        let mission = engine.launch(&launch_input("issue-to-pr")).unwrap();
+        write_runs(&dir, |runs| {
+            runs[0]["state"] = json!("advancing");
+            runs[0]["visits"] = json!([]);
+        });
+        host.launches.lock().unwrap().clear();
+        host.sessions.lock().unwrap().clear();
+        host.commands.lock().unwrap().clear();
+        mission["id"].as_str().unwrap().to_string()
+    };
+    let mut engine = SpecopsEngine::open(dir.path(), host.clone()).unwrap();
+    assert_eq!(run_at(&engine, &id)["state"], json!("halted"));
+    assert_eq!(run_at(&engine, &id)["canRetry"], json!(true));
+    engine.control(&id, "retry").unwrap();
+    assert_eq!(run_at(&engine, &id)["state"], json!("running"));
+    assert_eq!(host.launches.lock().unwrap().len(), 1);
+    assert_eq!(run_at(&engine, &id)["visits"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn later_stage_pre_dispatch_restart_retries_next_stage_not_completed_stage() {
+    let dir = TempDir::new().unwrap();
+    let host = Arc::new(FakeHost::new(github_readiness(false)));
+    let (id, next_stage) = {
+        let mut engine = SpecopsEngine::open(dir.path(), host.clone()).unwrap();
+        let mission = engine.launch(&launch_input("issue-to-pr")).unwrap();
+        let id = mission["id"].as_str().unwrap().to_string();
+        tick_stage(&host, &mut engine, &id, "PLAN.md artifact", Some(0.1));
+        let run = run_at(&engine, &id);
+        let next_stage = run["stage"].as_str().unwrap().to_string();
+        let second_session = last_visit(&engine, &id)["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        write_runs(&dir, |runs| {
+            runs[0]["state"] = json!("advancing");
+            runs[0]["stage"] = json!(next_stage.clone());
+            runs[0]["visits"].as_array_mut().unwrap().truncate(1);
+        });
+        // Simulate a crash before the second create: retain only the completed
+        // first stage and its original command/session.
+        host.launches.lock().unwrap().truncate(1);
+        host.sessions.lock().unwrap().remove(&second_session);
+        host.commands.lock().unwrap().truncate(1);
+        (id, next_stage)
+    };
+
+    let mut engine = SpecopsEngine::open(dir.path(), host.clone()).unwrap();
+    assert_eq!(run_at(&engine, &id)["state"], json!("halted"));
+    assert_eq!(run_at(&engine, &id)["canRetry"], json!(true));
+    assert_eq!(run_at(&engine, &id)["visits"].as_array().unwrap().len(), 1);
+    engine.control(&id, "retry").unwrap();
+    let run = run_at(&engine, &id);
+    assert_eq!(run["state"], json!("running"), "{run:?}");
+    assert_eq!(run["stage"], json!(next_stage), "{run:?}");
+    assert_eq!(run["visits"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        run["visits"].as_array().unwrap().last().unwrap()["stage"],
+        json!(next_stage)
+    );
+    assert_eq!(host.launches.lock().unwrap().len(), 2);
+    assert_eq!(
+        host.commands.lock().unwrap().len(),
+        1,
+        "retry must not resend the completed stage"
+    );
+}
+
+#[test]
+fn completed_receipt_without_turn_id_halts_instead_of_hanging() {
+    let dir = TempDir::new().unwrap();
+    let host = Arc::new(FakeHost::new(github_readiness(false)));
+    let mut engine = SpecopsEngine::open(dir.path(), host.clone()).unwrap();
+    let id = engine.launch(&launch_input("issue-to-pr")).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    engine.tick(&id).unwrap();
+    host.override_receipt(json!({"state": "completed", "result": {}}));
+    engine.tick(&id).unwrap();
+    let run = run_at(&engine, &id);
+    assert_eq!(run["state"], json!("halted"), "{run:?}");
+    assert!(run["error"].as_str().unwrap().contains("without a turn ID"));
+}
+
+#[test]
+fn malformed_receipt_states_halt_and_only_pending_states_wait() {
+    for (receipt, expected) in [
+        (json!({"state": "accepted"}), "running"),
+        (json!({"state": "dispatching"}), "running"),
+        (json!({"state": "bogus"}), "halted"),
+        (json!({}), "halted"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let host = Arc::new(FakeHost::new(github_readiness(false)));
+        let mut engine = SpecopsEngine::open(dir.path(), host.clone()).unwrap();
+        let id = engine.launch(&launch_input("issue-to-pr")).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        engine.tick(&id).unwrap();
+        host.override_receipt(receipt.clone());
+        engine.tick(&id).unwrap();
+        let run = run_at(&engine, &id);
+        assert_eq!(run["state"], json!(expected), "{receipt:?}: {run:?}");
+        assert_eq!(host.commands.lock().unwrap().len(), 1);
+        if expected == "halted" {
+            assert!(run["error"].as_str().unwrap().contains("receipt"));
+        }
+    }
 }
 
 #[test]
@@ -576,6 +726,57 @@ fn budget_halts_dispatch_and_unknown_cost_stops_routing() {
     assert_eq!(run["state"], json!("halted"), "{run:?}");
     assert!(run["error"].as_str().unwrap().contains("Budget"), "{run:?}");
     assert_eq!(run["costKnown"], json!(false));
+}
+
+#[test]
+fn malformed_ready_action_stays_retryable_before_publication() {
+    for actions in [
+        json!({"number": 0, "headCommit": "b".repeat(40)}),
+        json!({"number": 7, "headCommit": "B".repeat(40)}),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let host = Arc::new(FakeHost::new(github_readiness(false)));
+        let mut engine = SpecopsEngine::open(dir.path(), host.clone()).unwrap();
+        let mission = engine.launch(&launch_input("issue-to-pr")).unwrap();
+        let id = mission["id"].as_str().unwrap().to_string();
+        write_runs(&dir, |runs| {
+            runs[0]["state"] = json!("running");
+            runs[0]["stage"] = json!("code_review");
+            let send_id = runs[0]["visits"][0]["sendId"].clone();
+            let visit = &mut runs[0]["visits"][0];
+            visit["sent"] = json!(true);
+            visit["turnId"] = send_id;
+            visit["output"] = json!(format!(
+                "PR verified\n```agentc2-actions\n{}\n```\nAGENTC2_VERDICT: APPROVE",
+                serde_json::to_string(&actions).unwrap()
+            ));
+            visit["completion"] = json!({"outcome": "completed", "detail": "fixture"});
+        });
+        drop(engine);
+        let mut engine = SpecopsEngine::open(dir.path(), host.clone()).unwrap();
+        engine.tick(&id).unwrap();
+        let run = run_at(&engine, &id);
+        assert_eq!(run["state"], json!("halted"), "{run:?}");
+        assert!(
+            run["error"]
+                .as_str()
+                .unwrap()
+                .contains("Invalid reviewed PR action"),
+            "{run:?}"
+        );
+        assert!(
+            !run["publicationStarted"].as_bool().unwrap_or(false),
+            "{run:?}"
+        );
+        assert_eq!(run["canRetry"], json!(true), "{run:?}");
+        assert!(
+            host.remote_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|call| call["operation"] != json!("ready"))
+        );
+    }
 }
 
 #[test]
@@ -759,6 +960,59 @@ fn close_verified_requires_candidates_from_the_input_snapshot() {
 }
 
 #[test]
+fn later_closure_preflight_failure_prevents_every_close() {
+    let dir = TempDir::new().unwrap();
+    let mut readiness = github_readiness(true);
+    readiness[1] = Ok(json!([
+        {"number": 52, "updatedAt": "original", "title": "First", "state": "OPEN"},
+        {"number": 53, "updatedAt": "original", "title": "Second", "state": "OPEN"}
+    ]));
+    let host = Arc::new(FakeHost::new(readiness));
+    let mut engine = SpecopsEngine::open(dir.path(), host.clone()).unwrap();
+    let id = engine.launch(&launch_input("issue-triage")).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    tick_stage(&host, &mut engine, &id, "recon manifest", Some(0.1));
+
+    host.queue(vec![
+        Ok(json!({"number": 52, "state": "OPEN", "preflight": true})),
+        Err("second candidate changed".into()),
+    ]);
+    let closures = json!({"closures": [
+        {"number": 52, "updatedAt": "original", "evidence": {"commit": "c".repeat(40), "summary": "Reviewed first closure evidence"}},
+        {"number": 53, "updatedAt": "original", "evidence": {"commit": "d".repeat(40), "summary": "Reviewed second closure evidence"}}
+    ]});
+    let block = format!(
+        "```agentc2-actions\n{}\n```",
+        serde_json::to_string(&closures).unwrap()
+    );
+    tick_stage(
+        &host,
+        &mut engine,
+        &id,
+        &format!("Verified resolutions\n{block}\nAGENTC2_VERDICT: APPROVE"),
+        Some(0.1),
+    );
+
+    let run = run_at(&engine, &id);
+    assert_eq!(run["state"], json!("halted"), "{run:?}");
+    assert!(!run["publicationStarted"].as_bool().unwrap_or(false));
+    let calls = host.remote_calls.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call["operation"] == json!("close_preflight"))
+            .count(),
+        2
+    );
+    assert!(
+        calls.iter().all(|call| call["operation"] != json!("close")),
+        "no close may follow a failed whole-set preflight: {calls:?}"
+    );
+}
+
+#[test]
 fn close_verified_publishes_snapshot_candidates() {
     let dir = TempDir::new().unwrap();
     let host = Arc::new(FakeHost::new(github_readiness(true)));
@@ -768,12 +1022,15 @@ fn close_verified_publishes_snapshot_candidates() {
 
     tick_stage(&host, &mut engine, &id, "recon manifest", Some(0.1));
     // The auditor approves a candidate that matches the input snapshot.
-    host.queue(vec![Ok(json!({"number": 52, "state": "CLOSED"}))]);
+    host.queue(vec![
+        Ok(json!({"number": 52, "state": "OPEN", "preflight": true})),
+        Ok(json!({"number": 52, "state": "CLOSED"})),
+    ]);
     tick_stage(
         &host,
         &mut engine,
         &id,
-        "Verified resolution of #52\n```agentc2-actions\n{\"closures\": [{\"number\": 52, \"updatedAt\": \"original\", \"evidence\": \"sha\"}]}\n```\nAGENTC2_VERDICT: APPROVE",
+        "Verified resolution of #52\n```agentc2-actions\n{\"closures\": [{\"number\": 52, \"updatedAt\": \"original\", \"evidence\": {\"commit\": \"cccccccccccccccccccccccccccccccccccccccc\", \"summary\": \"Verified resolution with regression tests\"}}]}\n```\nAGENTC2_VERDICT: APPROVE",
         Some(0.1),
     );
     let run = run_at(&engine, &id);

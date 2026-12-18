@@ -225,6 +225,48 @@ fn close_requires_evidence_commit_on_the_default_branch_and_unchanged_issue() {
 }
 
 #[test]
+fn close_preflight_checks_every_guard_without_mutating() {
+    let dir = fixture_repo("https://github.com/owner/repo.git");
+    let head = repo_head(&dir);
+    let runner = BridgeRunner::new(vec![
+        (
+            "api repos/owner/repo".into(),
+            Ok(json!({"default_branch": "main"}).to_string()),
+        ),
+        (
+            format!("api repos/owner/repo/compare/{head}...main"),
+            Ok(json!({"status": "ahead"}).to_string()),
+        ),
+        (
+            "issue view 52 --repo owner/repo --json number,state,updatedAt".into(),
+            Ok(json!({"number": 52, "state": "OPEN", "updatedAt": "original"}).to_string()),
+        ),
+    ]);
+    let result = github_request(
+        &json!({
+            "repo": "owner/repo",
+            "operation": "close_preflight",
+            "number": 52,
+            "repository": dir.path().display().to_string(),
+            "updatedAt": "original",
+            "evidence": {"commit": head, "summary": "Reviewed regression evidence for preflight."},
+        }),
+        &runner,
+    )
+    .unwrap();
+    assert_eq!(result["preflight"], json!(true));
+    assert!(
+        !runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call.contains("issue close")),
+        "preflight must never close an issue"
+    );
+}
+
+#[test]
 fn repository_and_number_validation_precede_remote_calls() {
     let runner = BridgeRunner::new(vec![]);
     for repo in [

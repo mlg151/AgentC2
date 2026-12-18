@@ -12,6 +12,9 @@ struct FakeExecutor {
     calls: Mutex<Vec<(String, Value)>>,
     result: Mutex<Value>,
     failure: Mutex<Option<DirectiveFailure>>,
+    targets: Mutex<Value>,
+    captures: Mutex<usize>,
+    change_on_second_capture: Mutex<bool>,
 }
 
 impl FakeExecutor {
@@ -22,11 +25,40 @@ impl FakeExecutor {
                 json!({"state": "completed", "commandId": "cmd-1", "sessionId": "unit-1"}),
             ),
             failure: Mutex::new(None),
+            targets: Mutex::new(json!([{
+                "identity": {"key": "unit-1", "processId": "process-1", "startedAt": "1"},
+                "controller": null
+            }])),
+            captures: Mutex::new(0),
+            change_on_second_capture: Mutex::new(false),
         }
     }
 }
 
 impl DirectiveExecutor for FakeExecutor {
+    fn capture_evidence(
+        &self,
+        _operation: &str,
+        _input: &Value,
+        _preconditions: &Value,
+        authority: &Value,
+    ) -> Result<Value, String> {
+        let mut captures = self.captures.lock().unwrap();
+        *captures += 1;
+        if *self.change_on_second_capture.lock().unwrap() && *captures == 2 {
+            self.targets.lock().unwrap()[0]["identity"]["processId"] = json!("process-2");
+        }
+        drop(captures);
+        Ok(json!({
+            "targets": self.targets.lock().unwrap().clone(),
+            "authority": authority.clone(),
+            "requestEvidence": null,
+            "operationEvidence": null,
+            "admissionUnknowns": [],
+            "worktreeRecoveries": [],
+        }))
+    }
+
     fn execute(
         &self,
         operation: &str,
@@ -148,6 +180,17 @@ fn engine_with_exec(dir: &TempDir) -> (CentcomEngine, std::sync::Arc<FakeExecuto
 
 struct ExecutorRef(std::sync::Arc<FakeExecutor>);
 impl DirectiveExecutor for ExecutorRef {
+    fn capture_evidence(
+        &self,
+        operation: &str,
+        input: &Value,
+        preconditions: &Value,
+        authority: &Value,
+    ) -> Result<Value, String> {
+        self.0
+            .capture_evidence(operation, input, preconditions, authority)
+    }
+
     fn execute(
         &self,
         operation: &str,
@@ -236,7 +279,7 @@ fn staged_directives_carry_canonical_operation_and_redacted_reviewed_scope() {
     let mut request = directive("d1", "unit.create", json!({"title": "fixture"}));
     request["preconditions"] = json!({
         "state": "idle",
-        "token": "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789",
+        "sessionKey": "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789",
     });
     engine.submit_directive(&request, "turn-1", "commander");
     let state = engine.public_state();
@@ -256,6 +299,23 @@ fn staged_directives_carry_canonical_operation_and_redacted_reviewed_scope() {
     assert!(
         scope.chars().count() <= 160,
         "reviewed scope must stay bounded: {scope}"
+    );
+}
+
+#[test]
+fn unknown_preconditions_are_rejected_before_staging() {
+    let dir = TempDir::new().unwrap();
+    let (mut engine, executor) = engine_with_exec(&dir);
+    let mut request = directive("d1", "unit.create", json!({"title": "fixture"}));
+    request["preconditions"] = json!({"token": "not-an-allowed-precondition"});
+    let result = engine.submit_directive(&request, "turn-1", "commander");
+    assert_eq!(result["code"], json!("invalid_directive"));
+    assert!(executor.calls.lock().unwrap().is_empty());
+    assert!(
+        engine.public_state()["directives"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
 }
 
@@ -336,6 +396,60 @@ fn autonomous_authority_executes_clean_actions_but_permanent_changes_still_revie
         1,
         "permanent operations never auto-execute"
     );
+}
+
+#[test]
+fn approval_rechecks_current_target_evidence() {
+    let dir = TempDir::new().unwrap();
+    let executor = std::sync::Arc::new(FakeExecutor::new());
+    let mut engine = CentcomEngine::open_with(
+        dir.path(),
+        default_operations(),
+        Some(Box::new(ExecutorRef(executor.clone()))),
+        None,
+    )
+    .unwrap();
+    *executor.change_on_second_capture.lock().unwrap() = true;
+    let result = engine.submit_directive(
+        &directive("d1", "unit.stop", json!({"key": "unit-1"})),
+        "turn-1",
+        "commander",
+    );
+    assert_eq!(result["status"], json!("pending"));
+    let id = result["id"].as_str().unwrap().to_string();
+    let error = engine.decide_directive(&id, "approve").unwrap_err();
+    assert!(error.contains("Approval evidence changed"), "{error}");
+    assert!(executor.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn autonomous_dispatch_rechecks_current_target_evidence() {
+    let dir = TempDir::new().unwrap();
+    let executor = std::sync::Arc::new(FakeExecutor::new());
+    let mut engine = CentcomEngine::open_with(
+        dir.path(),
+        default_operations(),
+        Some(Box::new(ExecutorRef(executor.clone()))),
+        None,
+    )
+    .unwrap();
+    let mut config = json!(defaults("default"));
+    config["authority"] = json!("autonomous");
+    engine.configure(&config).unwrap();
+    *executor.change_on_second_capture.lock().unwrap() = true;
+    let result = engine.submit_directive(
+        &directive("a1", "unit.send", json!({"text": "hello"})),
+        "turn-1",
+        "commander",
+    );
+    assert_eq!(result["status"], json!("failed"));
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("Approval evidence changed")
+    );
+    assert!(executor.calls.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -642,12 +756,18 @@ fn coordination_plans_validate_links_cycles_and_citations() {
     let (mut engine, _executor) = engine_with_exec(&dir);
     let plan = json!({
         "title": "Restore fleet",
-        "links": [{"key": "link-1", "title": "Fleet"}, {"key": "link-2", "title": "Missions"}],
+        "links": [
+            {"key": "link-1", "kind": "mission", "externalId": "mission-1"},
+            {"key": "link-2", "kind": "issue", "externalId": "42"}
+        ],
         "owners": [{"sessionKey": "alpha/tmux:hq-1", "linkKeys": ["link-1"]}],
         "dependencies": [],
-        "acceptanceCriteria": [{"id": "ac-1", "linkKeys": ["link-1"], "status": "claimed_satisfied", "evidenceOutcomeIds": []}],
+        "acceptanceCriteria": [{
+            "id": "ac-1", "text": "Fleet restored", "linkKeys": ["link-1"],
+            "status": "claimed_satisfied", "evidenceOutcomeIds": []
+        }],
         "blockers": [],
-        "nextActions": [{"id": "na-1", "linkKeys": ["link-1"]}],
+        "nextActions": [{"id": "na-1", "text": "Inspect fleet", "linkKeys": ["link-1"]}],
     });
     // claimed_satisfied without citations is rejected.
     let error = engine
@@ -665,7 +785,7 @@ fn coordination_plans_validate_links_cycles_and_citations() {
 
     // A valid plan persists with a revision; stale revisions are rejected.
     let mut good = plan.clone();
-    good["acceptanceCriteria"][0]["status"] = json!("open");
+    good["acceptanceCriteria"][0]["status"] = json!("unverified");
     let summary = engine
         .update_coordination(&json!({"id": "m1", "expectedRevision": null, "plan": good.clone()}))
         .unwrap();
@@ -680,11 +800,37 @@ fn coordination_plans_validate_links_cycles_and_citations() {
         .unwrap();
     assert_eq!(updated["id"], json!("coordination:m1"));
 
+    let mut malformed = good.clone();
+    malformed["links"][0]["externalId"] = Value::Null;
+    let error = engine
+        .update_coordination(&json!({"id": "bad", "expectedRevision": null, "plan": malformed}))
+        .unwrap_err();
+    assert!(error.contains("Malformed mission plan"), "{error}");
+
+    engine
+        .update_coordination(&json!({"id": "m3", "expectedRevision": null, "plan": good}))
+        .unwrap();
+    let first_page = engine.read_coordination(&json!({"limit": 1})).unwrap();
+    assert_eq!(first_page["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(first_page["hasMore"], json!(true));
+    let second_page = engine
+        .read_coordination(&json!({"after": first_page["cursor"], "limit": 1}))
+        .unwrap();
+    assert_eq!(second_page["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(second_page["hasMore"], json!(false));
+
     // Cyclic dependencies are rejected.
     let cyclic = json!({
         "title": "Cycle",
-        "links": [{"key": "a"}, {"key": "b"}],
-        "owners": [], "dependencies": [{"linkKey": "a", "requires": ["b"]}, {"linkKey": "b", "requires": ["a"]}],
+        "links": [
+            {"key": "a", "kind": "mission", "externalId": "a"},
+            {"key": "b", "kind": "issue", "externalId": "b"}
+        ],
+        "owners": [{"sessionKey": "alpha/tmux:hq-1", "linkKeys": ["a"]}],
+        "dependencies": [
+            {"linkKey": "a", "requires": ["b"], "status": "unknown", "evidenceOutcomeIds": []},
+            {"linkKey": "b", "requires": ["a"], "status": "unknown", "evidenceOutcomeIds": []}
+        ],
         "acceptanceCriteria": [], "blockers": [], "nextActions": [],
     });
     let error = engine
@@ -693,7 +839,8 @@ fn coordination_plans_validate_links_cycles_and_citations() {
     assert!(error.contains("cycle"), "{error}");
 
     let page = engine.read_coordination(&json!({"limit": 10})).unwrap();
-    assert_eq!(page["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(page["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(page["hasMore"], json!(false));
 }
 
 #[test]

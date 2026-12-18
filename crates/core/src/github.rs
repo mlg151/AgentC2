@@ -198,6 +198,33 @@ pub fn github_request(payload: &Value, runner: &dyn GhRunner) -> Result<Value, G
         }
         "pr" | "ready" => {
             let pr_number = issue_number(payload.get("number").unwrap_or(&Value::Null))?;
+            let expected_branch = if operation == "ready" {
+                Some(
+                    payload
+                        .get("expectedBranch")
+                        .and_then(Value::as_str)
+                        .filter(|branch| !branch.is_empty() && !branch.contains('\0'))
+                        .ok_or_else(|| {
+                            GhError::new("A mission branch is required to mark a PR ready")
+                        })?,
+                )
+            } else {
+                None
+            };
+            if operation == "ready" {
+                let head_commit = payload
+                    .get("headCommit")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if head_commit.len() < 40
+                    || head_commit.len() > 64
+                    || !head_commit
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                {
+                    return Err(GhError::new("Invalid PR head commit"));
+                }
+            }
             let mut pr = gh_json(
                 runner,
                 &[
@@ -212,7 +239,6 @@ pub fn github_request(payload: &Value, runner: &dyn GhRunner) -> Result<Value, G
                     .get("headCommit")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let expected_branch = payload.get("expectedBranch").and_then(Value::as_str);
                 let head_matches = pr["headRefOid"].as_str() == Some(head_commit);
                 let state_open = pr["state"].as_str() == Some("OPEN");
                 let branch_matches = match expected_branch {
@@ -239,7 +265,7 @@ pub fn github_request(payload: &Value, runner: &dyn GhRunner) -> Result<Value, G
             }
             Ok(pr)
         }
-        "close" => {
+        "close" | "close_preflight" => {
             let issue_number_value = issue_number(payload.get("number").unwrap_or(&Value::Null))?;
             let evidence = payload.get("evidence").cloned().unwrap_or(Value::Null);
             let repository = payload
@@ -308,6 +334,11 @@ pub fn github_request(payload: &Value, runner: &dyn GhRunner) -> Result<Value, G
             if issue["state"].as_str() != Some("OPEN") || issue["updatedAt"].as_str() != updated_at
             {
                 return Err(GhError::new("Issue changed; refresh its closure evidence"));
+            }
+            if operation == "close_preflight" {
+                return Ok(
+                    json!({"number": issue_number_value.parse::<i64>().unwrap_or_default(), "state": issue["state"], "commit": commit, "preflight": true}),
+                );
             }
             let comment = format!(
                 "AgentC2 reviewed closure evidence: https://github.com/{repo}/commit/{commit}\n\n{}",
@@ -510,7 +541,7 @@ mod tests {
             ok(pr),
         )]);
         let error = github_request(
-            &json!({"repo": "owner/repo", "operation": "ready", "number": 7, "headCommit": "0".repeat(40)}),
+            &json!({"repo": "owner/repo", "operation": "ready", "number": 7, "headCommit": "0".repeat(40), "expectedBranch": "task"}),
             &runner,
         )
         .unwrap_err();
@@ -518,6 +549,27 @@ mod tests {
             error.message,
             "PR changed; refresh and review its current head"
         );
+
+        let runner = FakeRunner::new(vec![]);
+        let error = github_request(
+            &json!({"repo": "owner/repo", "operation": "ready", "number": 7, "headCommit": "aaaaaaaabbbbbbbbccccccccdddddddd11111111"}),
+            &runner,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.message,
+            "A mission branch is required to mark a PR ready"
+        );
+        assert!(runner.calls.lock().unwrap().is_empty());
+
+        let runner = FakeRunner::new(vec![]);
+        let error = github_request(
+            &json!({"repo": "owner/repo", "operation": "ready", "number": 7, "headCommit": "A".repeat(40), "expectedBranch": "task"}),
+            &runner,
+        )
+        .unwrap_err();
+        assert_eq!(error.message, "Invalid PR head commit");
+        assert!(runner.calls.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -486,8 +486,14 @@ impl SpecopsEngine {
                         .as_object()
                         .map(|object| {
                             let mut clone = object.clone();
+                            let publishing = clone["state"].as_str() == Some("publishing");
                             clone.insert("state".into(), json!("halted"));
                             clone.insert("error".into(), json!("Application restarted during dispatch. Inspect the recorded session before recovery."));
+                            if publishing {
+                                // A publishing state is uncertain even if an
+                                // older or damaged record omitted the flag.
+                                clone.insert("publicationStarted".into(), json!(true));
+                            }
                             Value::Object(clone)
                         })
                         .unwrap_or_else(|| run.clone());
@@ -567,6 +573,10 @@ impl SpecopsEngine {
                     let last = visits.last();
                     let publication_started = run["publicationStarted"].as_bool().unwrap_or(false);
                     let halted = run["state"].as_str() == Some("halted");
+                    let first_stage = run["workflow"]["stages"][0]["id"].as_str();
+                    let pre_dispatch_retry = visits.is_empty()
+                        && first_stage.is_some()
+                        && run["stage"].as_str() == first_stage;
                     clone.insert(
                         "canResume".into(),
                         json!(
@@ -585,10 +595,11 @@ impl SpecopsEngine {
                         "canRetry".into(),
                         json!(
                             halted
-                                && last
-                                    .map(|v| !v["completion"].is_null()
-                                        || v["launchBlocked"].as_bool().unwrap_or(false))
-                                    .unwrap_or(false)
+                                && (pre_dispatch_retry
+                                    || last
+                                        .map(|v| !v["completion"].is_null()
+                                            || v["launchBlocked"].as_bool().unwrap_or(false))
+                                        .unwrap_or(false))
                                 && !publication_started
                         ),
                     );
@@ -999,18 +1010,32 @@ impl SpecopsEngine {
         {
             return Ok(());
         }
-        let receipt_state = receipt["state"].as_str().unwrap_or_default();
-        if ["failed", "unknown"].contains(&receipt_state) {
-            let detail = receipt["error"].as_str().unwrap_or(receipt_state);
-            return self.halt(
-                index,
-                &format!("Stage command failed or is uncertain: {detail}"),
-            );
+        let receipt_state = receipt["state"]
+            .as_str()
+            .ok_or_else(|| "Stage command receipt is missing a valid state".to_string())?;
+        match receipt_state {
+            "accepted" | "dispatching" => return Ok(()),
+            "failed" | "unknown" => {
+                let detail = receipt["error"].as_str().unwrap_or(receipt_state);
+                return self.halt(
+                    index,
+                    &format!("Stage command failed or is uncertain: {detail}"),
+                );
+            }
+            "completed" => {}
+            _ => {
+                return Err(format!(
+                    "Stage command receipt has an invalid state: {receipt_state}"
+                ));
+            }
         }
-        if receipt_state != "completed" || receipt["result"]["turnId"].as_str().is_none() {
-            return Ok(());
-        }
-        let turn_id = receipt["result"]["turnId"].as_str().unwrap().to_string();
+        let turn_id = receipt["result"]["turnId"]
+            .as_str()
+            .filter(|turn_id| !turn_id.is_empty())
+            .ok_or_else(|| {
+                "Stage command completed without a turn ID; cannot verify completion".to_string()
+            })?
+            .to_string();
         self.runs[index]["visits"]
             .as_array_mut()
             .unwrap()
@@ -1260,13 +1285,37 @@ impl SpecopsEngine {
         if completion == "ready_pr" {
             let number = actions["number"]
                 .as_i64()
+                .filter(|number| *number > 0 && *number < 1_000_000_000)
                 .ok_or_else(|| "Invalid reviewed PR action".to_string())?;
             let head_commit = actions["headCommit"].as_str().unwrap_or_default();
             let head_valid = head_commit.len() >= 40
                 && head_commit.len() <= 64
-                && head_commit.chars().all(|c| c.is_ascii_hexdigit());
+                && head_commit
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
             if !head_valid {
                 return Err("Invalid reviewed PR action".into());
+            }
+            let worktree = self.runs[index]["worktree"].as_object().ok_or_else(|| {
+                "Mission worktree path and branch are required before publication".to_string()
+            })?;
+            let branch = worktree
+                .get("branch")
+                .and_then(Value::as_str)
+                .filter(|branch| !branch.is_empty() && !branch.contains('\0'))
+                .ok_or_else(|| {
+                    "Mission worktree path and branch are required before publication".to_string()
+                })?
+                .to_string();
+            if worktree
+                .get("path")
+                .and_then(Value::as_str)
+                .map(|path| path.is_empty() || path.contains('\0'))
+                .unwrap_or(true)
+            {
+                return Err(
+                    "Mission worktree path and branch are required before publication".into(),
+                );
             }
             // Mark publication only after the reviewed action validates (the
             // deployed order), so a manifest error never leaves
@@ -1274,9 +1323,6 @@ impl SpecopsEngine {
             self.runs[index]["state"] = json!("publishing");
             self.runs[index]["publicationStarted"] = json!(true);
             self.save()?;
-            let branch = self.runs[index]["worktree"]["branch"]
-                .as_str()
-                .map(str::to_string);
             let publication = self.host.run_remote(
                 &json!({"action": "github", "operation": "ready", "repo": repo, "number": number, "headCommit": head_commit, "expectedBranch": branch}),
                 &host_id,
@@ -1294,32 +1340,73 @@ impl SpecopsEngine {
                 Value::Array(issues) => issues.iter().collect(),
                 other => vec![other],
             };
-            // Preflight the ENTIRE closure set against the mission input
-            // snapshot before closing anything, so an invalid later candidate
-            // can never leave earlier issues already closed.
+            let repository = self.runs[index]["repository"].clone();
+            let mut requests = Vec::with_capacity(closures.len());
+            let mut seen = BTreeSet::new();
+            // Validate the complete manifest locally before doing any remote
+            // preflight or mutation. In particular, duplicate issues would
+            // otherwise close once and fail on the second close.
             for candidate in closures {
-                let number = candidate["number"].as_i64().unwrap_or_default();
-                let updated_at = candidate["updatedAt"].as_str().unwrap_or_default();
-                let matches = source_issues.iter().any(|issue| {
-                    issue["number"].as_i64() == Some(number)
-                        && issue["updatedAt"].as_str() == Some(updated_at)
-                });
-                if !matches {
+                if !candidate.is_object() {
+                    return Err("Invalid reviewed closure manifest".into());
+                }
+                let number = candidate["number"]
+                    .as_i64()
+                    .filter(|number| *number > 0 && *number < 1_000_000_000)
+                    .ok_or_else(|| "Invalid reviewed closure manifest".to_string())?;
+                if !seen.insert(number) {
+                    return Err("Duplicate closure candidate".into());
+                }
+                let updated_at = candidate["updatedAt"]
+                    .as_str()
+                    .filter(|updated_at| !updated_at.is_empty())
+                    .ok_or_else(|| "Invalid reviewed closure manifest".to_string())?;
+                let matches = source_issues
+                    .iter()
+                    .filter(|issue| {
+                        issue["number"].as_i64() == Some(number)
+                            && issue["updatedAt"].as_str() == Some(updated_at)
+                    })
+                    .count();
+                if matches != 1 {
                     return Err("Closure candidate differs from mission input".into());
                 }
+                let evidence = candidate["evidence"]
+                    .as_object()
+                    .ok_or_else(|| "Invalid reviewed closure manifest".to_string())?;
+                let commit = evidence["commit"].as_str().unwrap_or_default();
+                let commit_valid = commit.len() >= 40
+                    && commit.len() <= 64
+                    && commit.chars().all(|c| c.is_ascii_hexdigit())
+                    && commit
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+                let summary = evidence["summary"].as_str();
+                if !commit_valid
+                    || summary
+                        .map(|summary| summary.len() < 10 || summary.len() > 4000)
+                        .unwrap_or(true)
+                {
+                    return Err(
+                        "Closure requires a full commit SHA and a reviewed evidence summary".into(),
+                    );
+                }
+                requests.push(json!({"action": "github", "operation": "close", "repo": repo, "repository": repository, "number": number, "updatedAt": updated_at, "evidence": candidate["evidence"].clone()}));
+            }
+            // Every candidate must pass the read-only GitHub guards before the
+            // first mutation. The real close still repeats these checks to
+            // protect against changes between preflight and mutation.
+            for request in &requests {
+                let mut preflight = request.clone();
+                preflight["operation"] = json!("close_preflight");
+                self.host.run_remote(&preflight, &host_id)?;
             }
             self.runs[index]["state"] = json!("publishing");
             self.runs[index]["publicationStarted"] = json!(true);
             self.save()?;
             let mut published = Vec::new();
-            for candidate in closures {
-                let number = candidate["number"].as_i64().unwrap_or_default();
-                let updated_at = candidate["updatedAt"].as_str().unwrap_or_default();
-                let repository = self.runs[index]["repository"].clone();
-                let closed = self.host.run_remote(
-                    &json!({"action": "github", "operation": "close", "repo": repo, "repository": repository, "number": number, "updatedAt": updated_at, "evidence": candidate["evidence"].clone()}),
-                    &host_id,
-                )?;
+            for request in &requests {
+                let closed = self.host.run_remote(request, &host_id)?;
                 published.push(closed);
                 self.runs[index]["publication"] = Value::Array(published.clone());
                 self.save()?;
@@ -1357,6 +1444,25 @@ impl SpecopsEngine {
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
+            if visits.is_empty() {
+                // dispatch persists its visit before creating a session. An
+                // empty visit list therefore proves no provider side effect
+                // occurred, so an explicit retry can safely dispatch the first
+                // stage after a crash between the initial save and dispatch.
+                let first_stage = self.runs[index]["workflow"]["stages"][0]["id"].clone();
+                if self.runs[index]["stage"].as_str() != first_stage.as_str() {
+                    return Err(
+                        "Mission cannot perform this action. Inspect its recorded stage and artifacts."
+                            .into(),
+                    );
+                }
+                self.runs[index]["state"] = json!("advancing");
+                self.runs[index]["error"] = json!("");
+                self.save()?;
+                let index = self.find(id)?;
+                self.dispatch(index)?;
+                return Ok(self.runs[self.find(id)?].clone());
+            }
             let last = visits.last().cloned();
             let Some(last) = last else {
                 return Err(
@@ -1405,10 +1511,28 @@ impl SpecopsEngine {
                 .as_object_mut()
                 .unwrap()
                 .remove("pendingStage");
-            self.runs[index]["stage"] = json!(
-                pending_stage
-                    .unwrap_or_else(|| last["stage"].as_str().unwrap_or_default().to_string())
-            );
+            let retry_stage = if let Some(stage) = pending_stage {
+                stage
+            } else {
+                let current_stage = self.runs[index]["stage"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let last_stage = last["stage"].as_str().unwrap_or_default().to_string();
+                // A saved advancing run can have a completed prior visit but
+                // no visit for the next stage yet. Retry that next stage rather
+                // than replaying the completed stage. COMPLETE remains a
+                // publication-validation retry of the final reviewer.
+                if current_stage != "COMPLETE"
+                    && current_stage != last_stage
+                    && !last["completion"].is_null()
+                {
+                    current_stage
+                } else {
+                    last_stage
+                }
+            };
+            self.runs[index]["stage"] = json!(retry_stage);
             self.runs[index]["state"] = json!("advancing");
             self.runs[index]["error"] = json!("");
             self.runs[index]
