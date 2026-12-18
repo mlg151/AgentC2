@@ -673,11 +673,14 @@ JS
 elif [[ ${AGENTC2_PREVIEW_CHECK_ATTENTION:-0} != 1 && ${AGENTC2_PREVIEW_CHECK_CREATE:-0} != 1 ]]; then
   # Toolbar/form interactions can leave focus outside xterm even with the
   # native window focused. Click below the toolbar inside the terminal.
-  xdotool windowactivate --sync "$window" && xdotool windowfocus --sync "$window" mousemove --window "$window" 480 280 click 1
-  sleep 0.3
-  xdotool key A G E N T C 2
+  xdotool mousemove --window "$window" 480 280 click 1
+  xdotool type --clearmodifiers 'AGENTC2'
   xdotool key Return
-fi
+
+
+
+
+
 
 if [[ ${AGENTC2_PREVIEW_CHECK_PHONE_RECONNECT:-0} == 1 ]]; then
   [[ -n $(tmux_cmd list-clients -t "=$session") ]]
