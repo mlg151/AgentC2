@@ -505,6 +505,10 @@ pub struct Pairing {
 struct PeerView {
     tabs: Vec<String>,
     at: String,
+    /// The connection generation that delivered these tabs. A reconnect
+    /// registers its handler before the first frame arrives, so without this a
+    /// Pull could adopt the previous connection's snapshot.
+    generation: u64,
 }
 
 /// A connection failure with exponential backoff.
@@ -1022,20 +1026,19 @@ impl PeerSync {
             if !state.peers.contains_key(id) {
                 return Err("Connect this desktop before pulling its tabs".to_owned());
             }
-            // The last received tab list outlives a disconnect, so adopting it
-            // offline would replace the open tabs with a stale snapshot. Only a
-            // live connection may supply tabs; the panel disables the button for
-            // the same reason, but the decision belongs here.
-            if !inner
+        }
+        // Only the connection that is live now may supply tabs. The last
+        // received list outlives a disconnect, and a reconnect registers its
+        // handler before its first frame arrives, so requiring a view from the
+        // current generation refuses both a stale snapshot and a previous
+        // connection's tabs. The decision belongs here, not in the panel.
+        let tabs = {
+            let live = inner
                 .outbound
                 .lock()
                 .map_err(|_| "Outbound lock poisoned".to_owned())?
-                .contains_key(id)
-            {
-                return Err("Connect this desktop before pulling its tabs".to_owned());
-            }
-        }
-        let tabs = {
+                .get(id)
+                .map(|handle| handle.generation);
             let views = inner
                 .views
                 .lock()
@@ -1043,6 +1046,9 @@ impl PeerSync {
             let view = views
                 .get(id)
                 .ok_or_else(|| "Connect this desktop before pulling its tabs".to_owned())?;
+            if live != Some(view.generation) {
+                return Err("Connect this desktop before pulling its tabs".to_owned());
+            }
             view.tabs.clone()
         };
         // A narrow transactional pull: read-modify-write the live document
@@ -1871,7 +1877,12 @@ impl Inner {
     }
 
     /// Process one decrypted inbound frame from a peer.
-    async fn handle_inbound(&self, peer_id: &str, frame: &PeerFrame) -> Result<(), String> {
+    async fn handle_inbound(
+        &self,
+        peer_id: &str,
+        frame: &PeerFrame,
+        generation: u64,
+    ) -> Result<(), String> {
         // Recheck trust before accepting anything from the wire: a peer revoked
         // or disabled after the handshake must not keep feeding state in.
         {
@@ -1946,6 +1957,7 @@ impl Inner {
                 PeerView {
                     tabs: frame.tabs.clone(),
                     at: now_iso_millis(),
+                    generation,
                 },
             );
         }
@@ -2262,7 +2274,7 @@ async fn run_connection(
                         Ok(peer) => peer,
                         Err(_) => continue,
                     };
-                    if let Err(error) = inner.handle_inbound(&peer_id, &peer).await {
+                    if let Err(error) = inner.handle_inbound(&peer_id, &peer, generation).await {
                         eprintln!("peer-sync inbound failed: {error}");
                     }
                 }

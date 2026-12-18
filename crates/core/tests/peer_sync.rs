@@ -720,6 +720,77 @@ async fn pull_requires_a_live_connection_not_a_stale_snapshot() {
 }
 
 #[tokio::test]
+async fn a_reconnected_peer_must_send_a_fresh_view_before_its_tabs_can_be_pulled() {
+    let a = Node::new();
+    let b = Node::new();
+    a.enable("alpha").await;
+    b.enable("beta").await;
+    pair(&a, &b).await;
+    add_shared_host(&b, "pullhost");
+    let mut workspace = a
+        .store
+        .document()
+        .expect("document")
+        .get("workspace")
+        .cloned()
+        .expect("workspace");
+    workspace["tabs"] = json!(["pullhost/tmux:unit1"]);
+    a.store.save_workspace(&workspace).expect("save workspace");
+    add_shared_host(&a, "pull-trigger");
+    let a_id = a.id();
+    assert!(
+        b.wait_for(
+            || b.sync.status()["peers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|peer| {
+                    peer["id"] == a_id
+                        && peer["remoteTabs"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|tab| tab == "pullhost/tmux:unit1")
+                }),
+            Duration::from_secs(8),
+        )
+        .await,
+        "beta never saw alpha's remote tab"
+    );
+    let before = b.store.document().expect("document")["workspace"]["tabs"].clone();
+
+    // Drop the connection, then let the two reconnect. A reconnect registers its
+    // handler before the first frame, so the view from the old connection is
+    // still the only one beta has. Pulling it would adopt stale tabs.
+    a.sync.close();
+    assert!(
+        b.wait_for(
+            || b.sync.status()["peers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .all(|peer| peer["connected"] != true),
+            Duration::from_secs(8)
+        )
+        .await,
+        "beta still reported alpha as connected"
+    );
+    let error = b
+        .sync
+        .pull_tabs(&a_id)
+        .expect_err("pull without a live view must be refused");
+    assert!(
+        error.contains("Connect this desktop"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        b.store.document().expect("document")["workspace"]["tabs"],
+        before,
+        "a refused pull must leave the open tabs untouched"
+    );
+}
+
+#[tokio::test]
 async fn pull_leaves_an_unrelated_callsign_untouched() {
     let a = Node::new();
     let b = Node::new();
