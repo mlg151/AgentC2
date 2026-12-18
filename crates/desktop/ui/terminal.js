@@ -9,6 +9,18 @@ const encoder = new TextEncoder();
 const INPUT_CHUNK = 16 * 1024;
 const INPUT_LIMIT = 4 * INPUT_CHUNK;
 
+// While a startup stage is pending, report whether the event loop is still
+// running. A timer that keeps firing means the promise is wedged (a missing
+// xterm callback); a timer that stops means the renderer itself stopped.
+function heartbeat(stage, setStatus) {
+  let beats = 0;
+  const timer = setInterval(() => {
+    beats += 1;
+    setStatus(`Waiting for tmux… ${stage}; event loop alive (${beats} heartbeat${beats === 1 ? '' : 's'})`);
+  }, 1000);
+  return () => { clearInterval(timer); return beats; };
+}
+
 // A stalled IPC promise or xterm parser callback must not leave the view in
 // Waiting forever. Do not proceed to input or resize when a startup stage fails.
 async function awaitTerminalStartup(promise, deadline, stage) {
@@ -192,7 +204,18 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
             sequence = event.sequence;
             const bytes = Uint8Array.from(event.bytes);
             const stage = `output write #${sequence}, ${bytes.length} bytes`;
-            await startup(write(bytes), stage);
+            // The first write is where macOS stalls: the callback never runs.
+            // A heartbeat separates a wedged parser from a stopped event loop.
+            const stopHeartbeat = frame.diagnostics && !acceptingInput ? heartbeat(stage, setStatus) : () => 0;
+            let beats;
+            try {
+              await startup(write(bytes), stage);
+            } finally {
+              beats = stopHeartbeat();
+            }
+            if (frame.diagnostics && !acceptingInput) {
+              setStatus(`Waiting for tmux… xterm callback #${sequence} after ${beats} heartbeat${beats === 1 ? '' : 's'}`);
+            }
             if (frame.diagnostics && !acceptingInput) {
               setStatus(`Waiting for tmux… xterm callback #${sequence}`);
             }
