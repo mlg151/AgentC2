@@ -401,7 +401,11 @@ else
   # is outside this script's control. Accept the pane's own text when the
   # capture cannot be read, and keep the evidence either way.
   if ! wait_rendered 'FIXTURE READY' "$evidence/connected.png"; then
-    tmux_cmd capture-pane -p -t "$pane" >"$evidence/connected-pane.txt" || true
+    # `pane` exists only for the local fixture; the SSH route addresses the
+    # session by name, so the fallback must not read an unset variable under
+    # `set -u`.
+    target=${pane:-$session}
+    tmux_cmd capture-pane -p -t "$target" >"$evidence/connected-pane.txt" || true
     grep -Fq 'FIXTURE READY' "$evidence/connected-pane.txt" || {
       printf 'Fixture did not start in the pane either; see %s\n' "$evidence/connected-pane.txt" >&2
       exit 1
