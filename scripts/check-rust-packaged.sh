@@ -9,6 +9,37 @@ set -uo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 runs=${AGENTC2_PREVIEW_MATRIX_RUNS:-2}
+if [[ ! $runs =~ ^[1-9][0-9]*$ ]]; then
+  echo 'AGENTC2_PREVIEW_MATRIX_RUNS must be a positive integer' >&2; exit 1
+fi
+
+shopt -s nullglob
+bundles=${AGENTC2_PREVIEW_BUNDLE_DIR:-target/debug/bundle}
+evidence=${AGENTC2_PREVIEW_EVIDENCE_DIR:-"$PWD/test-results/rust-preview"}
+debs=("$bundles"/deb/*_amd64.deb)
+appimages=("$bundles"/appimage/*_amd64.AppImage)
+if ((${#debs[@]} != 1)) || [[ ! -s ${debs[0]:-} ]]; then
+  echo "Expected exactly one nonempty amd64 Debian package under $bundles/deb" >&2; exit 1
+fi
+if [[ ${1:-} == --ci ]]; then
+  if ((${#appimages[@]} != 1)) || [[ ! -s ${appimages[0]:-} || ! -x ${appimages[0]:-} ]]; then
+    echo "Expected exactly one executable amd64 AppImage under $bundles/appimage" >&2; exit 1
+  fi
+  if [[ ! -s ${AGENTC2_COMPANION_BUILD:-}/companion.html || ! -x ${AGENTC2_PREVIEW_CHROMIUM:-} ]]; then
+    echo 'Required phone probe needs AGENTC2_COMPANION_BUILD and AGENTC2_PREVIEW_CHROMIUM' >&2; exit 1
+  fi
+  if [[ ${AGENTC2_PREVIEW_SSH_PORT:-} != 22 ]]; then
+    echo 'Required Linux SSH probe needs AGENTC2_PREVIEW_SSH_PORT=22 and the disposable agentc2-ci fixture' >&2; exit 1
+  fi
+  retained="${RUNNER_TEMP:?Required Linux CI needs RUNNER_TEMP}/rust-tested-packages"
+  mkdir -p -- "$retained" || exit 1
+  cp -p -- "${debs[0]}" "${appimages[0]}" "$retained/" || exit 1
+  debs=("$retained/${debs[0]##*/}")
+  appimages=("$retained/${appimages[0]##*/}")
+  (cd -- "$retained" && sha256sum -- "${debs[0]##*/}" "${appimages[0]##*/}" >SHA256SUMS.txt) || exit 1
+fi
+mkdir -p -- "$evidence" || exit 1
+sha256sum -- "${debs[0]}" "${appimages[@]}" >"$evidence/package-sha256.txt" || exit 1
 modes=(
   ""
   "AGENTC2_PREVIEW_CHECK_INVENTORY=1 AGENTC2_PREVIEW_CHECK_ATTACH=1"
@@ -16,6 +47,7 @@ modes=(
   "AGENTC2_PREVIEW_CHECK_STOP=1"
   "AGENTC2_PREVIEW_CHECK_DETACH=1"
   "AGENTC2_PREVIEW_CHECK_HISTORY=1"
+  "AGENTC2_PREVIEW_CHECK_CLOSE=1"
   "AGENTC2_PREVIEW_CHECK_CREATE=1"
   "AGENTC2_PREVIEW_CHECK_RESOURCES=1"
   "AGENTC2_PREVIEW_CHECK_WORKSPACE=1"
@@ -53,34 +85,51 @@ rm -f "$probe"
 # The DEB is only half the shipped story: prove the AppImage launches and
 # reaches the same idle screen, and retain its hash beside the DEB's.
 bundles=target/debug/bundle
+debs=("$bundles"/deb/*.deb)
 shopt -s nullglob
 appimages=("$bundles"/appimage/*.AppImage)
 shopt -u nullglob
+if ((${#debs[@]} == 0)); then
+  echo "deb: MISSING — build it with --bundles deb,appimage" >&2
+  exit 1
+fi
 if ((${#appimages[@]} == 0)); then
   echo "appimage: MISSING — build it with --bundles deb,appimage" >&2
   fail=1
-else
-  for index in "${!appimages[@]}"; do
-    if timeout 300 npm exec --yes --package=node@22 -- xvfb-run -a dbus-run-session \
-      -- env -u AGENTC2_COMPANION_BUILD bash tests/rust-preview-smoke.sh "${appimages[index]}" \
-      >/tmp/rust-preview-appimage.log 2>&1; then
-      printf '%-62s PASS\n' "appimage $(basename "${appimages[index]}")"
-    else
-      echo "appimage: FAIL (see /tmp/rust-preview-appimage.log)" >&2
-      tail -20 /tmp/rust-preview-appimage.log >&2
-      fail=1
-    fi
-  done
-  mkdir -p test-results/rust-preview
-  sha256sum "${appimages[@]}" >>"test-results/rust-preview/package-sha256.txt"
 fi
-for mode in "${modes[@]}"; do
+# The production check uses the Debian resources, not the preview phone asset
+# override. This leg is required even when the legacy matrix skips its display probe.
+production_evidence=${AGENTC2_PREVIEW_EVIDENCE_DIR:-"$PWD/test-results/rust-preview"}/production
+mkdir -p -- "$production_evidence" || exit 1
+if ! AGENTC2_PREVIEW_EVIDENCE_DIR="$production_evidence" timeout 240 npm exec --yes --package=node@22 -- \
+  xvfb-run -a -s '-screen 0 1280x1200x24' dbus-run-session -- node tests/rust-desktop-remote.cjs \
+  --deb "${debs[0]}" >"$production_evidence/run.log" 2>&1; then
+  printf 'FAIL production companion Debian smoke (see %s)\n' "$production_evidence/run.log" >&2
+  exit 1
+fi
+printf 'PASS production companion Debian smoke (see %s)\n' "$production_evidence/run.log"
+
+probe() {
+  local label=$1 seconds=$2 package=$3; shift 3
+  local log="$evidence/$label.log" status
+  printf 'Packaged preview: %s (%s)\n' "$label" "$package"
+  AGENTC2_PREVIEW_EVIDENCE_DIR="$evidence/$label" timeout "$seconds" npm exec --yes --package=node@22 \
+    -- xvfb-run -a dbus-run-session -- env "$@" bash tests/rust-preview-smoke.sh "$package" >"$log" 2>&1
+  status=$?
+  if ((status != 0)); then
+    printf 'FAIL packaged preview: %s (exit %s; %s)\n' "$label" "$status" "$log" >&2
+    tail -30 "$log" >&2
+  fi
+  return "$status"
+}
+
+desktop=(-u AGENTC2_COMPANION_BUILD -u AGENTC2_PREVIEW_SSH_PORT)
+for i in "${!modes[@]}"; do
+  mode=${modes[i]}
   passed=0
-  for _ in $(seq "$runs"); do
+  for run in $(seq "$runs"); do
     # shellcheck disable=SC2086 # the mode is a list of VAR=value words
-    if timeout 900 npm exec --yes --package=node@22 -- xvfb-run -a dbus-run-session \
-      -- env -u AGENTC2_COMPANION_BUILD $mode bash tests/rust-preview-smoke.sh \
-      >/tmp/rust-preview-matrix.log 2>&1; then
+    if probe "deb-$i-$run" 900 "${debs[0]}" "${desktop[@]}" $mode; then
       passed=$((passed + 1))
     fi
   done
@@ -90,17 +139,19 @@ done
 
 if [[ -n ${AGENTC2_COMPANION_BUILD:-} ]]; then
   passed=0
-  for _ in $(seq "$runs"); do
-    if timeout 1800 npm exec --yes --package=node@22 -- xvfb-run -a dbus-run-session \
-      -- env AGENTC2_PREVIEW_CHECK_PHONE_PAIR=1 bash tests/rust-preview-smoke.sh \
-      >/tmp/rust-preview-matrix.log 2>&1; then
+  for run in $(seq "$runs"); do
+    if probe "phone-$run" 1800 "${debs[0]}" -u AGENTC2_PREVIEW_SSH_PORT AGENTC2_PREVIEW_CHECK_PHONE_PAIR=1; then
       passed=$((passed + 1))
     fi
   done
   printf '%-62s %s/%s\n' "phone" "$passed" "$runs"
   ((passed == runs)) || fail=1
 else
-  echo "phone: skipped (set AGENTC2_COMPANION_BUILD to include it)"
+  echo "phone: not requested locally (set AGENTC2_COMPANION_BUILD to include it)"
 fi
 
+if [[ ${1:-} == --ci ]]; then
+  probe appimage 900 "${appimages[0]}" "${desktop[@]}" || fail=1
+  probe deb-ssh 900 "${debs[0]}" -u AGENTC2_COMPANION_BUILD || fail=1
+fi
 exit $fail

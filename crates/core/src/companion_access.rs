@@ -3,7 +3,7 @@
 
 mod invitation;
 pub use invitation::{Invitation, InvitationLink};
-pub(crate) use invitation::{hash, new_token};
+pub(crate) use invitation::{PendingInvitation, hash, new_token};
 
 use http::{HeaderMap, header};
 use serde::{Deserialize, de::IgnoredAny};

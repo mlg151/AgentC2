@@ -52,6 +52,23 @@ header button { margin-top: 0.45rem; }
 .history-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.5rem; }
 .history-actions input { flex: 1; min-width: 10rem; }
 #terminal-history mark { background: #ffe16b; color: #101719; }
+
+#remote-access { box-sizing: border-box; width: min(43rem, calc(100vw - 2rem)); max-height: 88dvh; padding: 1.2rem; border: 1px solid #365752; border-radius: 0.45rem; background: #101719; color: inherit; }
+#remote-access::backdrop { background: rgb(0 0 0 / 65%); }
+#remote-access h2, #remote-access h3 { margin: 0; font-size: 1.1rem; }
+#remote-access .dialog-form { display: grid; gap: 0.7rem; }
+#remote-access-content { border: 0; padding: 0; margin: 0; min-width: 0; }
+#remote-access :is(button, input, select):disabled { opacity: 0.5; }
+#remote-access label, #remote-access .paired-device small { display: block; }
+#remote-access .form-grid, #remote-access .inline-actions, #remote-access .paired-device, #remote-access .pairing-card { display: flex; flex-wrap: wrap; align-items: center; gap: 0.7rem; }
+#remote-access .form-grid label:first-child, #remote-access .paired-device > div, #remote-access .pairing-card > div { flex: 1; min-width: 10rem; }
+#remote-access input:not([type=checkbox]), #remote-access select { display: block; width: 100%; box-sizing: border-box; }
+#remote-access input, #remote-access select, #remote-access button { padding: 0.35rem 0.55rem; border: 1px solid #365752; border-radius: 0.3rem; background: #0a1012; color: inherit; font: inherit; }
+#remote-access .button-primary { border-color: #35c9cc; justify-self: start; }
+#remote-access .form-error { color: #ffc3bb; }
+#remote-access form { margin-top: 1rem; justify-content: space-between; }
+#remote-access .pairing-card { padding: 0.7rem; border: 1px solid #365752; }
+#remote-access .pairing-card img { max-width: 100%; height: auto; }
 @media (max-width: 600px) {
   .preview-content.with-workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 35dvh) minmax(0, 1fr); }
 }

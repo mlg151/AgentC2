@@ -2,6 +2,8 @@ import init, { mount_preview, mount_situation_room, mount_overwatch } from './.g
 import { invoke, startTerminal } from './terminal.js';
 
 const startup = document.querySelector('#startup');
+const loadRemoteAccess = () => import('./remote.js').then(({ installRemoteAccess }) => installRemoteAccess(invoke))
+  .catch((error) => console.error('Could not open desktop Remote access controls:', error));
 
 // The desktop's ordinary chat entry point: establish or recover the persistent
 // worker on the app's selected host before any chat interaction. The host is
@@ -643,6 +645,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     mountPeerSync(workspace);
     mountExercises(workspace);
     startup.remove();
+    loadRemoteAccess();
     // The same shared-snapshot poll keeps the room synced with edits from
     // another device while the room itself is not mid-save.
     let lastWorkspaceJson = JSON.stringify(workspace);
@@ -704,6 +707,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
   mountPeerSync(workspace);
   mountExercises(workspace);
   startup.remove();
+  loadRemoteAccess();
   void establishChatWorker();
   // The preview has no push channel without the tauri event plugin: poll the
   // shared snapshot so edits from another device (a phone pin, another

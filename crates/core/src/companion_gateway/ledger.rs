@@ -568,6 +568,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_remote_mutations_recheck_the_peer_at_commit() {
+        use super::super::control::{Peer, RemoteControl};
+        use crate::remote_access::RemoteAccessStore;
+        use std::{future::Future, task::Context};
+        use tokio::sync::mpsc;
+
+        for method in ["remote:save", "remote:revoke"] {
+            for loss in ["revoked", "stopped", "expired"] {
+                let fixture: Value = serde_json::from_slice(include_bytes!(
+                    "../../../../tests/fixtures/companion-access-v1.json"
+                ))
+                .unwrap();
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("remote-access.json");
+                let mut saved = fixture["saved"].clone();
+                let caller = saved["devices"][0]["id"].as_str().unwrap().to_owned();
+                let target = "6e5a64bc-2222-4333-9444-555555555555";
+                let mut second = saved["devices"][0].clone();
+                second["id"] = json!(target);
+                second["secretHash"] = json!("b".repeat(64));
+                saved["devices"].as_array_mut().unwrap().push(second);
+                std::fs::write(&path, saved.to_string()).unwrap();
+                let store = Arc::new(RemoteAccessStore::open(&path).unwrap());
+                let control = RemoteControl::new(
+                    store.clone(),
+                    dir.path().to_owned(),
+                    Arc::default(),
+                    mpsc::unbounded_channel().0,
+                );
+                let (_, stopped) = control.prepare();
+                control.set_running(true);
+                control.revocation().register(&caller, false);
+                let ledger = control.ledger().await;
+                let request = request("queued", method, json!([target]));
+                let disable = json!({"enabled": false, "url": saved["url"], "port": saved["port"]});
+                let update = json!({"enabled": true, "url": saved["url"], "port": 43219});
+                let peer = Peer {
+                    device_id: &caller,
+                    expires_at: if loss == "expired" {
+                        now_ms() + 30
+                    } else {
+                        u64::MAX
+                    },
+                    stopped: &stopped,
+                };
+                // Poll exactly as far as the pending-row write. The handler
+                // must not decide authorization before this queued point.
+                let writing = ledger.persist_write.lock().await;
+                let mut queued = std::pin::pin!(ledger.once(&caller, &request, || async {
+                    if method == "remote:save" {
+                        control.save_for(&peer, &update)
+                    } else {
+                        control.revoke_for(&peer, target)
+                    }
+                    .map(Some)
+                }));
+                assert!(
+                    queued
+                        .as_mut()
+                        .poll(&mut Context::from_waker(std::task::Waker::noop()))
+                        .is_pending()
+                );
+                assert!(ledger.entries.lock().await.values().any(|row| !row.done));
+                match loss {
+                    "revoked" => {
+                        control.revoke(&caller).unwrap();
+                    }
+                    "stopped" => {
+                        control.save(&disable).unwrap();
+                        // A successor generation cannot reauthorize queued work.
+                        control.save(&saved).unwrap();
+                        control.prepare();
+                        control.set_running(true);
+                    }
+                    _ => {
+                        while now_ms() < peer.expires_at {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                    }
+                }
+                drop(writing);
+                let error = queued.await.unwrap_err();
+                assert!(error.contains(loss), "{method}/{loss}: {error}");
+                let reopened = RemoteAccessStore::open(&path).unwrap();
+                assert_eq!(reopened.status(false)["port"], saved["port"]);
+                assert!(
+                    reopened.status(false)["devices"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row["id"] == target)
+                );
+                let rows = reopened.ledger_rows();
+                assert_eq!(rows.len(), 1);
+                assert!(!rows[0].done);
+                assert_eq!(rows[0].error.as_deref(), Some(error.as_str()));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_failed_pending_write_refuses_the_mutation() {
         let ledger =
             RequestLedger::persistent(|_entries| Err(io::Error::other("the disk is gone")));

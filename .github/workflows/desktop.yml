@@ -206,12 +206,16 @@ jobs:
           # and pass, and builds the deb and AppImage so the packaged checks have
           # something to run against. The release job publishes Electron only.
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libfuse2 xvfb x11-utils xdotool xclip imagemagick tesseract-ocr dbus-x11
+          # The union of both sides: the gate builds the AppImage (extract-and-run,
+          # so hosted runners need no FUSE) and the package that links the
+          # appindicator, and the packaged checks need openbox for a real WM.
+          sudo apt-get install -y --no-install-recommends pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libfuse2 xvfb x11-utils xdotool xclip imagemagick tesseract-ocr dbus-x11 openbox
           export PATH="$CARGO_HOME/bin:$PATH"
           npm run build:rust-preview
-          # The packages the checks extract. Debug profile keeps the build
-          # short; the preview is never shipped from here. The AppImage bundler
-          # extracts itself, so hosted runners need not expose FUSE.
+          # The deb and AppImage the packaged checks extract. Debug profile
+          # keeps the build short; the preview is never shipped from here. The
+          # AppImage bundler extracts itself, so hosted runners need not expose
+          # FUSE.
           (cd crates/desktop && APPIMAGE_EXTRACT_AND_RUN=1 npx tauri build --debug --features preview --bundles deb,appimage -- --locked)
           # Run the same script a developer runs, so the two cannot drift. It
           # covers formatting, the workspace and UI tests, both clippy passes,
@@ -261,6 +265,7 @@ jobs:
       - name: Packaged preview checks
         env:
           AGENTC2_PREVIEW_MATRIX_RUNS: '2'
+          AGENTC2_PREVIEW_SSH_PORT: '22'
           # WebKitGTK on the headless self-hosted runner never maps a viewable
           # window unless it composites without a GPU; force software rendering.
           # `check-rust-packaged.sh` re-exports these only if already set.
@@ -275,7 +280,8 @@ jobs:
           npx playwright-core install chromium
           export AGENTC2_COMPANION_BUILD="$PWD/test-results/rust-companion-ui"
           export AGENTC2_PREVIEW_CHROMIUM="$(node -e "console.log(require('playwright-core').chromium.executablePath())")"
-          ./scripts/check-rust-packaged.sh
+          AGENTC2_PREVIEW_EVIDENCE_DIR="$PWD/test-results/rust-preview/remote-ui" node tests/rust-desktop-remote-ui.cjs
+          ./scripts/check-rust-packaged.sh --ci
       - run: node scripts/run-tests.cjs linux-web
       - run: xvfb-run -a node scripts/run-tests.cjs linux-chat
       - name: Terminal, workspace, SPECOPS, and companion regressions
