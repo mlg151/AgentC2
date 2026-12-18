@@ -178,19 +178,24 @@ for format in dmg zip; do
   fi
   client_pid=${BASH_REMATCH[1]} cols=${BASH_REMATCH[2]} rows=${BASH_REMATCH[3]}
   # 100x30 is the attachment seed, but may also be the initial fit on this
-  # display. Require a change in this same client after resizing the window.
+  # display. What is required is that the window resize reaches the session.
   echo "Resizing mapped $format window"
   bounded 15 "$fixture/window-probe" resize "$pid"
+  # A client bound to the pane owns the session size, and tmux will not resize
+  # it from under it, so a preview fit releases the client and attaches its
+  # replacement at the new size. The replacement has a different PID: what has
+  # to hold is that exactly one client is attached and the session (hence the
+  # tmux pane the typing below reaches) got smaller.
   for _ in {1..60}; do
     after=$("${server[@]}" list-clients -t "=$session" -F "$client_format")
-    if [[ $after =~ $dimensions ]] && (( BASH_REMATCH[1] == client_pid && BASH_REMATCH[2] < cols && BASH_REMATCH[3] < rows )); then break; fi
+    if [[ $after =~ $dimensions ]] && (( BASH_REMATCH[1] != client_pid && (BASH_REMATCH[2] < cols || BASH_REMATCH[3] < rows) )); then break; fi
     sleep 0.25
   done
   printf 'tmux client pid/width/height: %s -> %s\n' "$before" "$after" | tee "$evidence/$format-resize.txt"
   "$fixture/window-probe" mapped "$pid" >"$evidence/$format-window-after-resize.txt"
   "${server[@]}" list-clients -t "=$session" -F '#{client_written} #{client_discarded} #{client_flags}' >"$evidence/$format-client-output.txt"
-  if [[ ! $after =~ $dimensions ]] || (( BASH_REMATCH[1] != client_pid || BASH_REMATCH[2] >= cols || BASH_REMATCH[3] >= rows )); then
-    echo "$format native window resize did not shrink the same macOS tmux client" >&2; exit 1
+  if [[ ! $after =~ $dimensions ]] || (( BASH_REMATCH[1] == client_pid || (BASH_REMATCH[2] >= cols && BASH_REMATCH[3] >= rows) )); then
+    echo "$format native window resize did not refit the macOS tmux client" >&2; exit 1
   fi
   echo "Typing into resized $format window"
   bounded 15 "$fixture/window-probe" input "$pid"

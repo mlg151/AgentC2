@@ -95,6 +95,8 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   let inputQueue = Promise.resolve();
   let resizing;
   let requestedSize;
+  let fitFrame;
+  let fitPending = false;
 
   // Opt-in: name why typed bytes were dropped instead of losing them
   // silently. This is purely observational: it must never alter the status the
@@ -140,19 +142,40 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   }
 
   function resize() {
-    if (signal.aborted || !acceptingInput || resizing) return;
+    if (signal.aborted || !acceptingInput) return;
+    if (resizing) {
+      fitPending = true;
+      return;
+    }
+    // ResizeObserver wakes us when a hidden container becomes visible. Cell
+    // metrics can arrive a frame later without another container size change.
+    if (!container.clientWidth || !container.clientHeight) return;
     const size = fit.proposeDimensions();
-    if (!size) return;
+    if (!Number.isFinite(size?.cols) || !Number.isFinite(size?.rows)) {
+      if (fitFrame === undefined) {
+        fitFrame = requestAnimationFrame(() => {
+          fitFrame = undefined;
+          resize();
+        });
+      }
+      return;
+    }
     const cols = Math.max(20, Math.min(400, size.cols));
     const rows = Math.max(3, Math.min(150, size.rows));
     const key = `${cols}x${rows}`;
-    if (key === requestedSize || (term.cols === cols && term.rows === rows)) return;
+    // Poll events can arrive on either side of the invoke result. xterm's
+    // mirror dimensions alone cannot confirm a successful native resize.
+    if (key === requestedSize) return;
     requestedSize = key;
     resizing = invoke('terminal_resize', { cols, rows }).catch(error => {
+      requestedSize = undefined;
       if (!signal.aborted) setStatus(`Resize failed: ${error}`);
     }).finally(() => {
       resizing = undefined;
-      resize();
+      if (fitPending) {
+        fitPending = false;
+        resize();
+      }
     });
   }
 
@@ -215,6 +238,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
       };
       term.reset();
       term.resize(frame.cols, frame.rows);
+      requestedSize = `${frame.cols}x${frame.rows}`;
       await startup(write(frame.text), 'snapshot write');
       let sequence = frame.sequence;
       while (!signal.aborted) {
@@ -289,13 +313,13 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
       term.options.disableStdin = true;
       await inputQueue;
       if (signal.aborted) break;
-      requestedSize = undefined;
       frame = await snapshot(signal, setSwitchable);
     }
   } finally {
     acceptingInput = false;
     term.options.disableStdin = true;
     observer.disconnect();
+    if (fitFrame !== undefined) cancelAnimationFrame(fitFrame);
     container.removeEventListener('paste', pasteImage, true);
     // Do not let a write or resize for this view reach the next attachment.
     await Promise.all([inputQueue, resizing]);

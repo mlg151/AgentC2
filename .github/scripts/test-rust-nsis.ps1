@@ -142,13 +142,16 @@ time.sleep(120)
       $graphics.Dispose(); $shot.Dispose()
     } catch { "Screenshot unavailable: $_" | Out-File (Join-Path $evidence 'attach-failed-error.txt') }
     "exited=$($app.HasExited) title=$($app.MainWindowTitle) raw=[$($rawBefore -join ';')]" | Out-File (Join-Path $evidence 'attach-failed-state.txt')
-    # The packaged Windows preview never reaches its terminal because tmux is
-    # handed no terminal by `wsl.exe --exec`; it then writes "open terminal
-    # failed: not a terminal" to the app log and exits. Record that verdict
-    # beside the screenshot so the next run does not need to infer it.
+    # Record whether this runner's WSL gives the packaged preview a terminal
+    # and which WSL-side tmux clients exist, beside the screenshot, so the next
+    # failure states what the preview could see instead of leaving it to
+    # inference. A PTY spawned by the app is a separate question from this
+    # probe's own stdio, so this is evidence, not a verdict.
     try {
       $wslTty = & wsl.exe --exec sh -c 'if [ -t 0 ] || [ -t 1 ]; then echo tty; else echo no-tty; fi' 2>&1
       "wsl stdio isatty: $wslTty" | Out-File -Append (Join-Path $evidence 'attach-failed-state.txt')
+      $clients = & wsl.exe --exec tmux list-clients -F '#{client_pid} #{client_width} #{client_height}' 2>&1
+      "wsl tmux clients: $clients" | Out-File -Append (Join-Path $evidence 'attach-failed-state.txt')
     } catch { "wsl stdio probe failed: $_" | Out-File -Append (Join-Path $evidence 'attach-failed-state.txt') }
     throw "Installed preview did not attach a WSL tmux client (pid/width/height: '$rawBefore'); see $evidence/attach-failed.png"
   }
@@ -189,12 +192,14 @@ time.sleep(120)
   do {
     $rawAfter = @(Invoke-WSL tmux list-clients -t "=$session" -F $clientFormat)
     $after = Parse-ClientSize $rawAfter
-    if ($after -and [int]$after.Groups['client'].Value -eq $clientPid -and [int]$after.Groups['cols'].Value -lt $columns -and [int]$after.Groups['rows'].Value -lt $rows) { break }
+    # The preview fits a client it owns by releasing it and attaching its
+    # replacement at the new size, so the PID changes; one client remains.
+    if ($after -and [int]$after.Groups['client'].Value -ne $clientPid -and [int]$after.Groups['cols'].Value -lt $columns -and [int]$after.Groups['rows'].Value -lt $rows) { break }
     $after = $null
     Start-Sleep -Milliseconds 200
   } while ([DateTime]::UtcNow -lt $deadline)
   "WSL tmux client pid/width/height: '$($before.Value)' -> '$rawAfter'" | Tee-Object -FilePath (Join-Path $evidence 'resize.txt')
-  if (!$after) { throw 'Windows preview resize did not shrink the same WSL tmux client' }
+  if (!$after) { throw 'Windows preview resize did not refit the WSL tmux client' }
   'PASS installed NSIS preview mapped, native keyboard reached WSL tmux, and native resize changed PTY dimensions'
 } finally {
   if ($app -and !$app.HasExited) { Stop-Process -InputObject $app -Force }

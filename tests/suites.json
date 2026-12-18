@@ -873,6 +873,11 @@
       "group": "core"
     },
     {
+      "id": "rust-preview-resize",
+      "file": "tests/rust-preview-resize.cjs",
+      "group": "core"
+    },
+    {
       "id": "rust-preview-tunnel-links",
       "file": "tests/rust-preview-tunnel-links.cjs",
       "group": "core"
