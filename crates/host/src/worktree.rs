@@ -407,7 +407,22 @@ fn archive_session_option(id: &str, option: &str) -> Result<String, String> {
         {
             Ok(String::new())
         }
-        _ => Err("Tmux session ownership could not be verified; refresh before acting".to_owned()),
+        // Say which failure this was. The packaged runs have reported this
+        // message without distinguishing a timeout, an unreachable server or a
+        // rejected target, and the three need different fixes.
+        Ok(Outcome::Done { code, stderr, .. }) => Err(format!(
+            "Tmux session ownership could not be verified; refresh before acting (show-options exited {code}: {})",
+            String::from_utf8_lossy(&stderr).trim()
+        )),
+        Ok(Outcome::TimedOut) => Err(format!(
+            "Tmux session ownership could not be verified; refresh before acting (show-options timed out after {TMUX_TIMEOUT:?})"
+        )),
+        Ok(Outcome::LimitExceeded { stderr, .. }) => Err(format!(
+            "Tmux session ownership could not be verified; refresh before acting (show-options exceeded a limit; stderr={stderr})"
+        )),
+        Err(error) => Err(format!(
+            "Tmux session ownership could not be verified; refresh before acting (spawn failed: {error})"
+        )),
     }
 }
 
