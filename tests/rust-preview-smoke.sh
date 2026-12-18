@@ -658,6 +658,11 @@ JS
 elif [[ ${AGENTC2_PREVIEW_CHECK_ATTENTION:-0} != 1 && ${AGENTC2_PREVIEW_CHECK_CREATE:-0} != 1 ]]; then
   # Toolbar/form interactions can leave focus outside xterm even with the
   # native window focused. Click below the toolbar inside the terminal.
+  # windowactivate asks the window manager to raise and activate the window;
+  # windowfocus alone only moves X input focus, which a WM is free to ignore
+  # without activation. The status line reports "input sent N bytes" once the
+  # keystrokes actually reach the renderer, so this is checkable.
+  xdotool windowactivate --sync "$window"
   xdotool windowfocus --sync "$window" mousemove --window "$window" 480 280 click 1
   xdotool type --clearmodifiers 'AGENTC2'
   xdotool key Return
