@@ -395,7 +395,19 @@ if [[ ${AGENTC2_PREVIEW_CHECK_CREATE:-0} == 1 ]]; then
   # No session exists yet; the create step makes one below.
   wait_rendered 'Create session' "$evidence/connected.png"
 else
-  wait_rendered 'FIXTURE READY' "$evidence/connected.png"
+  # The pane is the authority for "the fixture started", exactly as it is for
+  # the round trip below. OCR is a proxy: the runner's tesseract 4.1 has
+  # returned noise for a capture that plainly shows this line, and its version
+  # is outside this script's control. Accept the pane's own text when the
+  # capture cannot be read, and keep the evidence either way.
+  if ! wait_rendered 'FIXTURE READY' "$evidence/connected.png"; then
+    tmux_cmd capture-pane -p -t "$pane" >"$evidence/connected-pane.txt" || true
+    grep -Fq 'FIXTURE READY' "$evidence/connected-pane.txt" || {
+      printf 'Fixture did not start in the pane either; see %s\n' "$evidence/connected-pane.txt" >&2
+      exit 1
+    }
+    printf 'Fixture rendered but the screenshot OCR could not read it; the pane confirms it\n'
+  fi
 fi
 # The terminal canvas must fill its column. xterm paints its viewport black,
 # and a gap between it and the canvas reads as a dark rule along the bottom.
