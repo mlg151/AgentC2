@@ -1454,11 +1454,20 @@ impl Service {
             .filter(|name| *name == format!("hq-{}", &wt::token(operation_id)[..12]))
             .ok_or("Worktree ownership name changed")?;
         // An unavailable tmux server is not evidence that this session is gone.
+        // The server this process talks to may also carry unrelated sessions
+        // (another account's, or a CI fixture's) that never had the AgentC2
+        // options; an unreadable option on one of those says nothing about this
+        // worktree, so it must not abort the archive.
         let mut active = false;
         for (id, current) in tmux_sessions()? {
-            if current == name
-                || archive_session_option(&id, "@hq_worktree")? == operation_id
-                || archive_session_option(&id, "@hq_cwd")? == expected.to_string_lossy()
+            if current == name {
+                active = true;
+                break;
+            }
+            let worktree = archive_session_option(&id, "@hq_worktree").ok();
+            let cwd = archive_session_option(&id, "@hq_cwd").ok();
+            if worktree.as_deref() == Some(operation_id)
+                || cwd.as_deref() == Some(expected.to_string_lossy().as_ref())
             {
                 active = true;
                 break;
