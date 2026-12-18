@@ -708,6 +708,10 @@ elif [[ ${AGENTC2_PREVIEW_CHECK_ATTENTION:-0} != 1 && ${AGENTC2_PREVIEW_CHECK_CR
   xdotool windowfocus --sync "$window" mousemove --window "$window" 480 280 click 1
   xdotool type --clearmodifiers 'AGENTC2'
   xdotool key Return
+  # This check proves the keystrokes arrive; the reply is asserted below after
+  # the window resize, which must not lose the already-typed input.
+  wait_for_diagnostic 'preview renderer input sent' ||
+    { printf 'The typed input never reached the renderer; see %s\n' "$evidence/native.log" >&2; exit 1; }
 fi
 
 if [[ ${AGENTC2_PREVIEW_CHECK_PHONE_RECONNECT:-0} == 1 ]]; then
@@ -728,9 +732,10 @@ else
     target=${pane:-$session}
     tmux_cmd capture-pane -p -t "$target" >"$evidence/round-trip-pane.txt"
     if grep -Fq 'RECEIVED AGENTC2' "$evidence/round-trip-pane.txt"; then
-      printf 'Round-trip: input arrived in the pane, but the screenshot OCR could not read it; see %s\n' "$evidence/round-trip-pane.txt" >&2
+      printf 'Round-trip: the pane shows the reply but the screenshot OCR could not read it; see %s\n' "$evidence/round-trip-pane.txt" >&2
     else
-      printf 'Round-trip: the typed input never reached the pane; see %s\n' "$evidence/round-trip-pane.txt" >&2
+      # The fixture uses `stty -echo`, so this names the reply, not just input.
+      printf "Round-trip: the pane never showed the fixture's reply to the typed input; see %s\n" "$evidence/round-trip-pane.txt" >&2
     fi
     exit 1
   fi
