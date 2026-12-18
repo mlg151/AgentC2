@@ -1388,7 +1388,18 @@ pub(super) async fn terminal_poll(preview: State<'_, Preview>) -> Result<Batch, 
     if trace_pty_enabled() && TRACE_POLL.fetch_or(1, Ordering::Relaxed) & 1 == 0 {
         trace_pty(format_args!("poll: entered"));
     }
-    let mut state = preview.lock()?;
+    // The preview lock is the first thing this call waits on. A packaged run
+    // whose poll never returns must say whether it is stuck here (another
+    // holder) or later in the stream, so record acquisition on both sides.
+    let mut state = match preview.lock() {
+        Ok(state) => {
+            if trace_pty_enabled() && TRACE_POLL.fetch_or(8, Ordering::Relaxed) & 8 == 0 {
+                trace_pty(format_args!("poll: preview locked"));
+            }
+            state
+        }
+        Err(error) => return Err(error),
+    };
     let terminal = state.as_mut().ok_or("No preview session configured")?;
     let view = terminal
         .view
