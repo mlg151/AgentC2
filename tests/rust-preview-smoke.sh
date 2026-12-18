@@ -126,8 +126,13 @@ tmux_cmd() {
 pid=''
 wm=''
 cleanup() {
-  if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
-  if [[ -n $wm ]]; then kill "$wm" 2>/dev/null || true; wait "$wm" 2>/dev/null || true; fi
+  # Signal both before waiting on either: waiting on the app first means a
+  # preview that ignores SIGTERM holds cleanup up and leaves the window manager
+  # running for the rest of the job.
+  if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; fi
+  if [[ -n $wm ]]; then kill "$wm" 2>/dev/null || true; fi
+  if [[ -n $pid ]]; then wait "$pid" 2>/dev/null || true; fi
+  if [[ -n $wm ]]; then wait "$wm" 2>/dev/null || true; fi
   if [[ -z $port ]]; then
     tmux_cmd kill-server 2>/dev/null || true
   elif ((remote_created)); then
@@ -298,11 +303,20 @@ fi
 # the round-trip step then reports that typed text never reached the pane while
 # the app correctly shows "Connected to tmux". Starting openbox unconditionally
 # makes the probe exercise input the way a user would.
+# A window manager is required for input to reach the WebView; see the launch
+# comment below. Only a WM that is still running after a moment counts: recording
+# the pid unconditionally would accept one that exited immediately, and every
+# later step that depends on it would fail for an unrelated reason.
 if command -v openbox >/dev/null; then
   openbox --sm-disable >"$evidence/openbox.log" 2>&1 &
-  wm=$!
-  # Let the WM take the display before the window maps.
+  candidate=$!
   sleep 1
+  if kill -0 "$candidate" 2>/dev/null; then
+    wm=$candidate
+  else
+    kill "$candidate" 2>/dev/null || true
+    printf 'A window manager was requested but exited; continuing without one\n' >&2
+  fi
 fi
 # PTY and input diagnostics are opt-in and only report state. Without them a
 # packaged run says "Connected" and loses typed bytes with no reason recorded;
@@ -682,7 +696,12 @@ elif [[ ${AGENTC2_PREVIEW_CHECK_ATTENTION:-0} != 1 && ${AGENTC2_PREVIEW_CHECK_CR
   # windowfocus alone only moves X input focus, which a WM is free to ignore
   # without activation. The status line reports "input sent N bytes" once the
   # keystrokes actually reach the renderer, so this is checkable.
-  xdotool windowactivate --sync "$window"
+  # Activation is what a window manager honours, but it needs one to be running:
+  # without a WM `windowactivate` can fail, and an unconditional call would abort
+  # before the focus-and-click that worked before. Only ask when the WM started.
+  if [[ -n $wm ]]; then
+    xdotool windowactivate --sync "$window" || true
+  fi
   xdotool windowfocus --sync "$window" mousemove --window "$window" 480 280 click 1
   xdotool type --clearmodifiers 'AGENTC2'
   xdotool key Return
