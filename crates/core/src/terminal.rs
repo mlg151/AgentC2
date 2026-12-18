@@ -70,7 +70,8 @@ impl Attachment {
         let reader: Box<dyn Read + Send> = Box::new(CursorReader {
             reader,
             input: Arc::clone(&self.input),
-            pending: b"\x1b[6n",
+            bootstrap: Vec::new(),
+            checking: true,
         });
         Ok(reader)
     }
@@ -162,40 +163,59 @@ impl Attachment {
 
 // portable-pty enables PSEUDOCONSOLE_INHERIT_CURSOR. Answer its initial
 // cursor-position query from the background reader, before tmux can start.
-// A fresh terminal starts at (1,1); don't let later application output write
-// to the PTY or relax TerminalStream's separate tmux-readiness check.
+// Consume that bootstrap query too: xterm would otherwise answer it a second
+// time after tmux enters raw mode, and the duplicate report becomes keystrokes.
+#[cfg(any(windows, test))]
+const CURSOR_QUERY: &[u8] = b"\x1b[6n";
+
 #[cfg(any(windows, test))]
 struct CursorReader<R, W> {
     reader: R,
     input: Arc<Mutex<W>>,
-    pending: &'static [u8],
+    bootstrap: Vec<u8>,
+    checking: bool,
 }
 
 #[cfg(any(windows, test))]
 impl<R: Read, W: Write> Read for CursorReader<R, W> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let count = self.reader.read(bytes)?;
-        if count > 0 && !self.pending.is_empty() {
-            let len = count.min(self.pending.len());
-            if self.pending.starts_with(&bytes[..len]) {
-                self.pending = &self.pending[len..];
-                if self.pending.is_empty() {
-                    let mut input = self.input.lock().unwrap();
-                    input.write_all(b"\x1b[1;1R")?;
-                    input.flush()?;
-                    drop(input);
-                    if std::env::var_os("AGENTC2_PREVIEW_PTY_DIAGNOSTICS").as_deref()
-                        == Some(std::ffi::OsStr::new("1"))
-                    {
-                        let _ =
-                            writeln!(io::stderr().lock(), "preview PTY cursor bootstrap: replied");
-                    }
-                }
-            } else {
-                self.pending = &[];
-            }
+        if bytes.is_empty() {
+            return Ok(0);
         }
-        Ok(count)
+        while self.checking {
+            let mut chunk = [0; 1024];
+            let count = self.reader.read(&mut chunk)?;
+            if count == 0 {
+                self.checking = false;
+                break;
+            }
+            self.bootstrap.extend_from_slice(&chunk[..count]);
+            if self.bootstrap.len() < CURSOR_QUERY.len()
+                && CURSOR_QUERY.starts_with(&self.bootstrap)
+            {
+                continue;
+            }
+            if self.bootstrap.starts_with(CURSOR_QUERY) {
+                let mut input = self.input.lock().unwrap();
+                input.write_all(b"\x1b[1;1R")?;
+                input.flush()?;
+                drop(input);
+                self.bootstrap.drain(..CURSOR_QUERY.len());
+                if std::env::var_os("AGENTC2_PREVIEW_PTY_DIAGNOSTICS").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+                {
+                    let _ = writeln!(io::stderr().lock(), "preview PTY cursor bootstrap: replied");
+                }
+            }
+            self.checking = false;
+        }
+        if !self.bootstrap.is_empty() {
+            let count = bytes.len().min(self.bootstrap.len());
+            bytes[..count].copy_from_slice(&self.bootstrap[..count]);
+            self.bootstrap.drain(..count);
+            return Ok(count);
+        }
+        self.reader.read(bytes)
     }
 }
 

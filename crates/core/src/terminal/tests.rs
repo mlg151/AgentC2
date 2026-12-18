@@ -1,29 +1,31 @@
 use super::*;
 
 #[test]
-fn conpty_answers_only_the_initial_exact_cursor_query() {
-    for (bytes, expected) in [
-        (&b"\x1b[6n\x1b[6n"[..], &b"\x1b[1;1R"[..]),
-        (&b"banner\x1b[6n"[..], &b""[..]),
-        (&b"\x1b[6x\x1b[6n"[..], &b""[..]),
-        (&b"\x1b[6"[..], &b""[..]),
+fn conpty_consumes_only_the_initial_exact_cursor_query() {
+    for (bytes, observed, expected) in [
+        (&b"\x1b[6n\x1b[6n"[..], &b"\x1b[6n"[..], &b"\x1b[1;1R"[..]),
+        (&b"banner\x1b[6n"[..], &b"banner\x1b[6n"[..], &b""[..]),
+        (&b"\x1b[6x\x1b[6n"[..], &b"\x1b[6x\x1b[6n"[..], &b""[..]),
+        (&b"\x1b[6"[..], &b"\x1b[6"[..], &b""[..]),
+        (&b"\x1b[6nAGENTC2"[..], &b"AGENTC2"[..], &b"\x1b[1;1R"[..]),
     ] {
         let input = Arc::new(Mutex::new(Vec::new()));
         let mut reader = CursorReader {
             reader: bytes,
             input: Arc::clone(&input),
-            pending: b"\x1b[6n",
+            bootstrap: Vec::new(),
+            checking: true,
         };
-        let mut observed = Vec::new();
+        let mut seen = Vec::new();
         let mut chunk = [0; 2];
         loop {
             let count = reader.read(&mut chunk).unwrap();
             if count == 0 {
                 break;
             }
-            observed.extend_from_slice(&chunk[..count]);
+            seen.extend_from_slice(&chunk[..count]);
         }
-        assert_eq!(observed, bytes);
+        assert_eq!(seen, observed);
         assert_eq!(*input.lock().unwrap(), expected);
     }
 }
