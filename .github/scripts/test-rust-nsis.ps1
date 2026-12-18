@@ -117,15 +117,33 @@ time.sleep(120)
 
   # Wait for the real WSL attachment and initial xterm fit, not just a native frame.
   $clientFormat = '#{client_pid} #{client_width} #{client_height}'
+  # Accept the attachment as soon as it exists. 100x30 is the seed size the
+  # window may legitimately fit to, so requiring a different size here would
+  # reject a healthy client; the resize assertion below proves the fit instead.
   $deadline = [DateTime]::UtcNow.AddSeconds(30)
+  $rawBefore = @()
   do {
     $rawBefore = @(Invoke-WSL tmux list-clients -t "=$session" -F $clientFormat)
     $before = Parse-ClientSize $rawBefore
-    if ($before -and ($before.Groups['cols'].Value -ne '100' -or $before.Groups['rows'].Value -ne '30')) { break }
+    if ($before) { break }
     $before = $null
     Start-Sleep -Milliseconds 200
   } while ([DateTime]::UtcNow -lt $deadline)
-  if (!$before) { throw "Installed preview did not attach and fit one WSL tmux client (pid/width/height: '$rawBefore')" }
+  if (!$before) {
+    # Record what the window actually showed before failing, so the next run
+    # says why instead of only "no client".
+    try {
+      Add-Type -AssemblyName System.Drawing
+      $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+      $shot = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+      $graphics = [System.Drawing.Graphics]::FromImage($shot)
+      $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+      $shot.Save((Join-Path $evidence 'attach-failed.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+      $graphics.Dispose(); $shot.Dispose()
+    } catch { "Screenshot unavailable: $_" | Out-File (Join-Path $evidence 'attach-failed-error.txt') }
+    "exited=$($app.HasExited) title=$($app.MainWindowTitle) raw=[$($rawBefore -join ';')]" | Out-File (Join-Path $evidence 'attach-failed-state.txt')
+    throw "Installed preview did not attach a WSL tmux client (pid/width/height: '$rawBefore'); see $evidence/attach-failed.png"
+  }
   $clientPid = [int]$before.Groups['client'].Value
   $columns = [int]$before.Groups['cols'].Value
   $rows = [int]$before.Groups['rows'].Value
