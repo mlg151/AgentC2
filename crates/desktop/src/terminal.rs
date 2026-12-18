@@ -1477,6 +1477,30 @@ pub(super) async fn terminal_poll(preview: State<'_, Preview>) -> Result<Batch, 
     Ok(batch)
 }
 
+/// A renderer diagnostic is one short line; anything longer is a bug in the
+/// caller, not something to write into the log.
+fn valid_diagnostic(message: &str) -> bool {
+    message.len() <= 200 && !message.contains('\n')
+}
+
+/// Opt-in renderer trace. WebKit console output does not reach the redirected
+/// app log on Linux, so a packaged run could not say why typed input never
+/// arrived. This channel puts the renderer's report in stderr, where the probe
+/// already reads the Rust traces. Off unless the diagnostics flag is set, and
+/// bounded so a chatty renderer cannot flood the log.
+#[tauri::command]
+pub(super) async fn terminal_diagnostic(message: String) -> Result<(), String> {
+    if !trace_pty_enabled() {
+        return Ok(());
+    }
+    if !valid_diagnostic(&message) {
+        return Err("Diagnostic message exceeds 200 bytes".into());
+    }
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr().lock(), "preview renderer {message}");
+    Ok(())
+}
+
 #[tauri::command]
 pub(super) async fn terminal_input(
     preview: State<'_, Preview>,
@@ -1535,6 +1559,14 @@ fn send_input(state: &mut Option<Terminal>, command: Input) -> Result<(), String
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn renderer_diagnostics_are_bounded_to_one_short_line() {
+        assert!(valid_diagnostic("input sent 7 bytes"));
+        assert!(valid_diagnostic(&"a".repeat(200)));
+        assert!(!valid_diagnostic(&"a".repeat(201)));
+        assert!(!valid_diagnostic("input sent\nspoofed line"));
+    }
+
     use super::*;
 
     #[test]

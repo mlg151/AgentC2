@@ -92,12 +92,17 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   let resizing;
   let requestedSize;
 
-  // Opt-in and purely observational: reports why typed bytes were dropped
-  // without touching the status line or the failure path, so a diagnostic can
-  // never disable stdin after a write that succeeded.
+  // Opt-in: name why typed bytes were dropped instead of losing them
+  // silently. This is purely observational: it must never alter the status the
+  // operator relies on, and must never throw into the input path, or a
+  // diagnostic could disable stdin after a write that actually succeeded.
+  // WebKit console output does not reach the app log the packaged probe reads,
+  // so report through the diagnostic command, which writes to stderr. Still
+  // purely observational: the call is fire-and-forget and cannot throw into the
+  // input path, and the flag is decided by Rust as well as here.
   const noteInput = frame.diagnostics
     ? (reason) => {
-        try { console.debug(`preview input ${reason}`); } catch { /* ignore */ }
+        try { void invoke('terminal_diagnostic', { message: `input ${reason}` }).catch(() => {}); } catch { /* ignore */ }
       }
     : () => {};
 
