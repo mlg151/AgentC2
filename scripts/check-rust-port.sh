@@ -7,14 +7,39 @@ fail=0
 step() {
   local name=$1
   shift
-  if "$@" >/tmp/rust-port-gate.log 2>&1; then
+  # Per-invocation log, including repeated runs of the same step: a shared path
+  # lets concurrent invocations print each other's output under the wrong name.
+  local log
+  if ! log=$(mktemp "${TMPDIR:-/tmp}/rust-port-gate.XXXXXX.log"); then
+    # Without a log there is nowhere to report from; failing closed is the only
+    # safe answer, since a silent pass would hide whatever this step would say.
+    printf 'FAIL %s (could not allocate a log)\n' "$name"
+    fail=1
+    return
+  fi
+  if "$@" >"$log" 2>&1; then
     printf 'ok   %s\n' "$name"
+    rm -f "$log"
   else
     printf 'FAIL %s\n' "$name"
-    tail -8 /tmp/rust-port-gate.log
+    # A --quiet cargo run prints the failing test, its panic and the assertion in
+    # one block longer than eight lines, so an eight-line tail cut the reason off
+    # and the gate reported a name with nothing to act on.
+    tail -40 "$log"
+    printf 'full log: %s\n' "$log" >&2
+    # Keep the failed log so the printed path is usable, and prune old ones at
+    # the end of the run so repeated invocations do not accumulate.
+    prune_logs=1
     fail=1
   fi
 }
+prune_logs=0
+finish() {
+  if ((prune_logs)); then
+    find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'rust-port-gate.*.log' -mmin +120 -delete 2>/dev/null || true
+  fi
+}
+trap finish EXIT
 step formatting cargo fmt --all --check
 step workspace-tests cargo test --locked --workspace --quiet
 # The UI crate is `#![cfg(target_arch = "wasm32")]`, so `--workspace` runs none of
