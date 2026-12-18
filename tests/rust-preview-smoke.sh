@@ -375,7 +375,12 @@ else
       printf 'Fixture did not start in the pane either; see %s\n' "$evidence/connected-pane.txt" >&2
       exit 1
     }
-    printf 'Fixture rendered but the screenshot OCR could not read it; the pane confirms it\n'
+    # The pane alone proves only that the fixture started; it was created before
+    # the preview launched, so it would show this line even if the terminal never
+    # rendered. The connected label below is the independent proof that the
+    # native view actually painted, so nothing here can turn a blank terminal
+    # into a pass.
+    printf 'Fixture started and the pane confirms it; the connected label below still proves rendering\n'
   fi
 fi
 # The terminal canvas must fill its column. xterm paints its viewport black,
