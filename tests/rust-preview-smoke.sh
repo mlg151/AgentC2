@@ -676,6 +676,7 @@ elif [[ ${AGENTC2_PREVIEW_CHECK_ATTENTION:-0} != 1 && ${AGENTC2_PREVIEW_CHECK_CR
   xdotool mousemove --window "$window" 480 280 click 1
   xdotool type --clearmodifiers 'AGENTC2'
   xdotool key Return
+fi
 
 
 
