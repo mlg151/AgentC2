@@ -126,8 +126,13 @@ tmux_cmd() {
 pid=''
 wm=''
 cleanup() {
-  if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
-  if [[ -n $wm ]]; then kill "$wm" 2>/dev/null || true; wait "$wm" 2>/dev/null || true; fi
+  # Signal both before waiting on either: waiting on the app first means a
+  # preview that ignores SIGTERM holds cleanup up and leaves the window manager
+  # running for the rest of the job.
+  if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; fi
+  if [[ -n $wm ]]; then kill "$wm" 2>/dev/null || true; fi
+  if [[ -n $pid ]]; then wait "$pid" 2>/dev/null || true; fi
+  if [[ -n $wm ]]; then wait "$wm" 2>/dev/null || true; fi
   if [[ -z $port ]]; then
     tmux_cmd kill-server 2>/dev/null || true
   elif ((remote_created)); then

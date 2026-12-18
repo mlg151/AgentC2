@@ -112,6 +112,20 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
       }
     : () => {};
 
+  // Opt-in: name why typed bytes were dropped instead of losing them
+  // silently. This is purely observational: it must never alter the status the
+  // operator relies on, and must never throw into the input path, or a
+  // diagnostic could disable stdin after a write that actually succeeded.
+  // WebKit console output does not reach the app log the packaged probe reads,
+  // so report through the diagnostic command, which writes to stderr. Still
+  // purely observational: the call is fire-and-forget and cannot throw into the
+  // input path, and the flag is decided by Rust as well as here.
+  const noteInput = frame.diagnostics
+    ? (reason) => {
+        try { void invoke('terminal_diagnostic', { message: `input ${reason}` }).catch(() => {}); } catch { /* ignore */ }
+      }
+    : () => {};
+
   function input(bytes) {
     if (signal.aborted || !acceptingInput || inputFailed) {
       noteInput(`dropped: aborted=${signal.aborted} accepting=${acceptingInput} failed=${inputFailed} bytes=${bytes.length}`);

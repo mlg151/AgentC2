@@ -34,6 +34,7 @@ pub(super) struct Startup {
 struct Terminal {
     name: String,
     attachment: Arc<()>,
+    generation: u64,
     shared: Option<watch::Sender<TerminalObserver>>,
     input: Option<tokio::sync::mpsc::UnboundedSender<Input>>,
     history: Option<Arc<TerminalHistory>>,
@@ -1191,6 +1192,7 @@ async fn reset_attachment(preview: &Preview, reconnect: bool) -> Result<(), Stri
                 let mut state = preview.lock()?;
                 let terminal = state.as_mut().ok_or("No terminal session selected")?;
                 terminal.view = None;
+                terminal.generation += 1;
                 terminal.stream.replace(stream)
             };
             display.send_replace(observer);
@@ -1203,6 +1205,7 @@ async fn reset_attachment(preview: &Preview, reconnect: bool) -> Result<(), Stri
     let selection = tauri::async_runtime::spawn_blocking(move || {
         terminal.filter(|_| reconnect).map(|mut terminal| {
             terminal.view = None;
+            terminal.generation += 1;
             terminal.stream = None;
             terminal.attachment = Arc::new(());
             terminal
@@ -1305,6 +1308,9 @@ impl Terminal {
         Self {
             name,
             attachment: Arc::new(()),
+            // Bumped whenever the attachment this terminal describes changes, so
+            // an open started before the change cannot install afterwards.
+            generation: 1,
             shared: None,
             input: None,
             history: None,
@@ -1324,14 +1330,47 @@ impl Terminal {
         Ok(self.history.as_ref().unwrap().clone())
     }
 
-    fn stream(&mut self, route: Route<'_>, home: &Path) -> Result<&TerminalStream, String> {
+    /// Create the stream if it does not exist yet. Callers do this outside the
+    /// slot guard: `TerminalStream::open` spawns tmux, and holding the slot
+    /// across it stalled polling and input.
+    fn ensure_stream(&mut self, route: Route<'_>, home: &Path) -> Result<(), String> {
         if self.stream.is_none() {
             self.stream = Some(
                 TerminalStream::open(route, &self.name, home, 100, 30)
                     .map_err(|error| error.to_string())?,
             );
         }
-        Ok(self.stream.as_ref().unwrap())
+        Ok(())
+    }
+
+    /// Whether a stream opened for `name` at `generation` may be installed. It
+    /// may only land on the same terminal it was opened for, still at the same
+    /// generation, and only if nothing has claimed the slot meanwhile — that is
+    /// what keeps two concurrent openers to one client and keeps a reconnect
+    /// that kept the name from installing a stale stream.
+    fn may_install(&self, name: &str, generation: u64) -> bool {
+        self.name == name && self.generation == generation && self.stream.is_none()
+    }
+
+    /// Create the stream if needed and borrow it. Callers that use this while
+    /// holding the slot keep that hold short; `terminal_snapshot` calls
+    /// `ensure_stream` outside the guard instead.
+    fn stream(&mut self, route: Route<'_>, home: &Path) -> Result<&TerminalStream, String> {
+        self.ensure_stream(route, home)?;
+        self.stream
+            .as_ref()
+            .ok_or_else(|| "Terminal is not attached".to_owned())
+    }
+
+    /// Subscribe to an existing stream. Never creates one: the caller has
+    /// already ensured it outside the guard.
+    fn subscribe_snapshot(&mut self) -> Result<Subscription, SubscribeError> {
+        match self.stream.as_mut() {
+            Some(stream) => stream.subscribe(),
+            // `ensure_stream` ran just before this under the same guard, so a
+            // missing stream means the selection changed underneath us.
+            None => Err(SubscribeError::Closed(-1)),
+        }
     }
 }
 
@@ -1398,13 +1437,48 @@ pub(super) struct Batch {
 
 #[tauri::command]
 pub(super) async fn terminal_snapshot(preview: State<'_, Preview>) -> Result<Snapshot, String> {
+    // Opening spawns tmux, and poll and input take the same slot, so it happens
+    // outside the guard. A generation stamp makes that safe: an opener reads the
+    // generation it works for and installs only if that same terminal is still
+    // selected at that generation. A reconnect that keeps the name bumps the
+    // generation, so a stale open loses instead of replacing the live stream.
+    let (name, generation) = {
+        let state = preview.lock()?;
+        let Some(terminal) = state.as_ref() else {
+            return Ok(Snapshot::Disabled);
+        };
+        if terminal.stream.is_some() {
+            (String::new(), 0)
+        } else {
+            (terminal.name.clone(), terminal.generation)
+        }
+    };
+    if !name.is_empty() {
+        let opened = match TerminalStream::open(preview.route(), &name, &preview.home, 100, 30) {
+            Ok(opened) => opened,
+            Err(error) => return Err(error.to_string()),
+        };
+        let mut state = preview.lock()?;
+        let Some(terminal) = state.as_mut() else {
+            drop(state);
+            drop(opened);
+            return Ok(Snapshot::Disabled);
+        };
+        if !terminal.may_install(name.as_str(), generation) {
+            // Drop the losing stream outside the guard; its Drop stops the client.
+            drop(state);
+            drop(opened);
+            return Err("Selection changed while opening the terminal".to_owned());
+        }
+        terminal.stream = Some(opened);
+    }
     let mut state = preview.lock()?;
     let Some(terminal) = state.as_mut() else {
         return Ok(Snapshot::Disabled);
     };
     terminal.view = None;
     let detachable = terminal.shared.is_none();
-    match terminal.stream(preview.route(), &preview.home)?.subscribe() {
+    match terminal.subscribe_snapshot() {
         Ok(mut view) => {
             let frame = &mut view.snapshot;
             let snapshot = Snapshot::Ready {
