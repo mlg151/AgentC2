@@ -11,6 +11,7 @@ mod dev_tunnel;
 mod exercises;
 mod loop_breaker;
 mod oporders;
+mod peer_guard;
 mod session_ops;
 mod session_tools;
 mod sitrep;
@@ -50,6 +51,7 @@ use agentc2_core::{
         Bootstrap, CleanupGateway, CompanionAssets, RevocationLog, serve, supervise,
     },
     hook_events,
+    peer_sync::PeerSync,
     workspace_snapshot::{
         WorkspaceSnapshot, export_notes_from_bytes, export_pin_from_bytes,
         export_project_from_bytes, read_workspace,
@@ -124,6 +126,7 @@ fn with_terminal<R: tauri::Runtime>(
     pin_export: WorkspaceExport,
     chats: Option<Arc<agentc2_core::companion_gateway::Chats>>,
     cleanup: Option<Arc<agentc2_core::cleanup::CleanupService>>,
+    peer_sync: Option<Arc<PeerSync>>,
 ) -> tauri::Builder<R> {
     #[cfg(target_os = "linux")]
     let builder = builder.manage(LocalSampler::default());
@@ -139,6 +142,7 @@ fn with_terminal<R: tauri::Runtime>(
         .manage(pin_export)
         .manage(chats.map(chat_bridge::ChatBridge::new))
         .manage(cleanup)
+        .manage(peer_sync)
         .invoke_handler(tauri::generate_handler![
             terminal_snapshot,
             terminal_poll,
@@ -202,6 +206,12 @@ fn with_terminal<R: tauri::Runtime>(
             remote_revoke,
             remote_tailscale,
             desktop_quit,
+            peer_sync_configure,
+            peer_sync_pair,
+            peer_sync_connect,
+            peer_sync_revoke,
+            peer_sync_status,
+            peer_sync_pull_tabs
         ])
 }
 
@@ -413,6 +423,61 @@ async fn attention_acknowledge(
         .map_err(|_| "Could not save that acknowledgement".into())
 }
 
+/// Peer-sync desktop IPC (issue #105 finding 1). The Tauri builder owns the
+/// reconciliation service; these commands are the narrow surface the renderer
+/// drives it through. Sync only binds its listener once `configure` enables
+/// it, so a preview that never configures stays offline.
+fn peer_sync<'a>(state: tauri::State<'a, Option<Arc<PeerSync>>>) -> Result<Arc<PeerSync>, String> {
+    state
+        .inner()
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| "Peer sync is not available for this workspace".to_owned())
+}
+
+#[tauri::command]
+async fn peer_sync_configure(
+    state: tauri::State<'_, Option<Arc<PeerSync>>>,
+    config: Value,
+) -> Result<Value, String> {
+    peer_sync(state)?.configure(&config).await
+}
+
+#[tauri::command]
+fn peer_sync_pair(state: tauri::State<'_, Option<Arc<PeerSync>>>) -> Result<Value, String> {
+    peer_sync(state)?.pair()
+}
+
+#[tauri::command]
+async fn peer_sync_connect(
+    state: tauri::State<'_, Option<Arc<PeerSync>>>,
+    url: String,
+    code: String,
+) -> Result<Value, String> {
+    peer_sync(state)?.connect(&url, &code).await
+}
+
+#[tauri::command]
+fn peer_sync_revoke(
+    state: tauri::State<'_, Option<Arc<PeerSync>>>,
+    id: String,
+) -> Result<Value, String> {
+    peer_sync(state)?.revoke(&id)
+}
+
+#[tauri::command]
+fn peer_sync_status(state: tauri::State<'_, Option<Arc<PeerSync>>>) -> Result<Value, String> {
+    Ok(peer_sync(state)?.status())
+}
+
+#[tauri::command]
+fn peer_sync_pull_tabs(
+    state: tauri::State<'_, Option<Arc<PeerSync>>>,
+    id: String,
+) -> Result<Value, String> {
+    peer_sync(state)?.pull_tabs(&id)
+}
+
 #[cfg(target_os = "linux")]
 #[tauri::command]
 async fn local_host_resources(
@@ -617,7 +682,8 @@ async fn workspace_save_settings(
     workspace: tauri::State<'_, Option<WorkspaceHandle>>,
     cleanup: tauri::State<'_, Option<Arc<agentc2_core::cleanup::CleanupService>>>,
     settings: Value,
-) -> Result<(), String> {
+    previous: Value,
+) -> Result<Value, String> {
     let Some(WorkspaceHandle::Store(store)) = workspace.inner() else {
         return Err("Workspace settings are read-only in this preview".into());
     };
@@ -627,19 +693,30 @@ async fn workspace_save_settings(
     let service = cleanup.inner().as_ref().cloned();
     let store = Arc::clone(store);
     async_runtime::spawn_blocking(move || {
-        let save = || {
-            let previous = store
+        // The reply is the settings actually committed, so the editor can re-arm
+        // its baseline from the write rather than from whatever a reload sees:
+        // a peer update landing during the reload must not become the baseline
+        // for a draft the user is still holding.
+        let save = || -> Result<Value, String> {
+            // Compare against the settings the user actually edited, not the
+            // current document: a peer projection can land between load and
+            // save, and committing the stale draft would propagate a rollback.
+            let current = store
                 .current_document()
                 .map_err(|error| error.to_string())?["settings"]
                 .clone();
-            if settings["opOrders"] != previous["opOrders"] {
+            if previous != current {
+                return Err("Settings changed on another desktop; reload before saving".into());
+            }
+            if settings["opOrders"] != current["opOrders"] {
                 return Err(
                     "OpOrders must be edited through their review panel; reload settings".into(),
                 );
             }
             store
-                .save_reviewed_settings(&previous, &settings)
-                .map_err(|error| format!("Could not save settings: {error}"))
+                .save_reviewed_settings(&current, &settings)
+                .map_err(|error| format!("Could not save settings: {error}"))?;
+            Ok(settings)
         };
         match service {
             Some(service) => service.with_settings_gate(save),
@@ -1277,6 +1354,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // shell keeps the attachment inside the Rust side.
     let initial_session = startup.name.clone();
     let preview = Preview::new(startup, home.clone());
+    // The peer-sync apply guard verifies ownership against the live
+    // attachment slot, so it needs the shared view now, before the preview
+    // moves into the builder below.
+    let guard_view = preview.guard_view();
     let phone_metadata: BTreeMap<String, serde_json::Value> = match workspace.as_ref() {
         Some(WorkspaceHandle::Snapshot(snapshot)) => metadata_summary(snapshot),
         Some(WorkspaceHandle::Store(store)) => metadata_summary(&store.snapshot()?),
@@ -1288,6 +1369,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(WorkspaceHandle::Store(store)) => Some(Arc::clone(store)),
         _ => None,
     };
+    // Peer-sync (issue #105 finding 1): the reconciliation service is owned by
+    // the Tauri builder and shares the desktop's writable store. It keeps its
+    // trust state beside the workspace file; opening it does not bind a
+    // listener, so a preview that never configures stays offline.
+    let peer_sync = companion_workspace.as_ref().and_then(|store| {
+        let directory = store.path().parent()?;
+        match PeerSync::open(directory, Arc::clone(store)) {
+            Ok(sync) => Some(Arc::new(sync)),
+            Err(error) => {
+                eprintln!("peer-sync is unavailable: {error}");
+                None
+            }
+        }
+    });
     // Saved-session cleanup and retention: one service over the writable
     // store, shared by the desktop IPC surface and the phone companion. Its
     // event sink and the gateway fan out on the same channel, so cleanup
@@ -1373,6 +1468,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         home: home.clone(),
         log,
     });
+    // Issue #105 review finding 3: install the peer-sync apply guard. A
+    // projection that would remove, disable, or retarget a host an active
+    // terminal or chat depends on — or any projection while cleanup or a
+    // launch is mutating the workspace — is deferred until ownership can be
+    // verified safe; an unverifiable owner defers the affected route change
+    // instead of assuming idle.
+    if let Some(sync) = peer_sync.as_ref() {
+        // Fence cleanup/launch admission over the guarded commit: the
+        // admission check runs inside the store transaction right before a
+        // projection installs, over the cleanup runtime's own settling state
+        // (the busy condition `with_settings_gate` checks, plus in-flight
+        // launches). Peer-sync holds no cleanup handle, so the transaction
+        // cannot be wrapped in `with_settings_gate` directly; the in-
+        // transaction check below the store lock gives the same admission
+        // point, and the gate's lock is never held across the action anyway.
+        let admission_cleanup = cleanup_service.clone();
+        sync.set_commit_admission(Some(Arc::new(move || {
+            peer_guard::settling_admission(admission_cleanup.as_ref())
+        })));
+        peer_guard::install(sync, cleanup_service.as_ref(), &chats, guard_view);
+    }
     let worktree_read_only = preview.selected_chat_host().is_some();
     let app = with_terminal(
         tauri::Builder::default().manage(production.as_ref().map(|(remote, _)| remote.clone())),
@@ -1383,6 +1499,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(Mutex::new(export)),
         bridge_chats,
         cleanup_service.clone(),
+        peer_sync,
     )
     .on_window_event(|window, event| {
         if let tauri::WindowEvent::CloseRequested { api, .. } = event
@@ -1642,6 +1759,182 @@ mod tests {
 
     #[cfg(feature = "preview-test")]
     #[test]
+    fn peer_sync_ipc_reaches_the_service_and_stays_on_the_main_window() {
+        use tauri::{
+            ipc::{CallbackFn, InvokeBody},
+            test,
+            webview::InvokeRequest,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let workspace_file = directory.path().join("workspace.json");
+        std::fs::write(
+            &workspace_file,
+            include_bytes!("../../../tests/fixtures/workspace-v1.json"),
+        )
+        .unwrap();
+        let store = Arc::new(WorkspaceStore::open(&workspace_file).unwrap());
+        let sync = Arc::new(PeerSync::open(directory.path(), Arc::clone(&store)).unwrap());
+        let app = with_terminal(
+            test::mock_builder(),
+            Preview::new(Startup::default(), ".".into()),
+            Some(WorkspaceHandle::Store(store)),
+            None,
+            None,
+            Arc::new(Mutex::new(None)),
+            None,
+            None,
+            Some(Arc::clone(&sync)),
+        )
+        .build(tauri::generate_context!())
+        .unwrap();
+        let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let other = WebviewWindowBuilder::new(&app, "other", Default::default())
+            .build()
+            .unwrap();
+        let local = if cfg!(windows) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        };
+        let request = |cmd: &str, url: &str, body: serde_json::Value| InvokeRequest {
+            cmd: cmd.into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: url.parse().unwrap(),
+            body: InvokeBody::Json(body),
+            headers: Default::default(),
+            invoke_key: test::INVOKE_KEY.into(),
+        };
+        let call = |window: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+                    cmd: &str,
+                    body: serde_json::Value| {
+            test::get_ipc_response(window, request(cmd, local, body))
+                .map(|reply| reply.deserialize::<serde_json::Value>().unwrap())
+        };
+        // A refusal must name its own reason: "is_err()" alone cannot tell a
+        // service refusal from an ACL denial.
+        let refused = |window: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+                       cmd: &str,
+                       body: serde_json::Value,
+                       expected: &str| {
+            let error = match test::get_ipc_response(window, request(cmd, local, body))
+                .expect_err(&format!("{cmd} must be refused"))
+            {
+                serde_json::Value::String(text) => text,
+                other => other.to_string(),
+            };
+            assert!(
+                error.contains(expected),
+                "{cmd} refused with {error:?}, expected {expected:?}"
+            );
+        };
+
+        // Nothing listens until an explicit configure enables it.
+        let status = call(&main, "peer_sync_status", json!({})).expect("status");
+        assert_eq!(status["enabled"], json!(false));
+        assert_eq!(status["running"], json!(false));
+        assert_eq!(status["address"], json!(""));
+        // Pairing before enabling is refused by the service, not the panel.
+        refused(&main, "peer_sync_pair", json!({}), "Enable desktop sync");
+
+        // Enabling binds the private listener and reports its address.
+        let configured = call(&main, "peer_sync_configure", json!({"config": {
+            "enabled": true, "bindAddress": "127.0.0.1", "port": 0, "deviceName": "review station"
+        }}))
+        .expect("configure");
+        assert_eq!(configured["enabled"], json!(true));
+        assert_eq!(configured["running"], json!(true));
+        assert!(
+            configured["address"]
+                .as_str()
+                .unwrap()
+                .starts_with("ws://127.0.0.1:")
+        );
+        let paired = call(&main, "peer_sync_pair", json!({})).expect("pair");
+        assert!(
+            paired["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("ws://127.0.0.1:")
+        );
+        assert_eq!(paired["code"].as_str().unwrap().len(), 64);
+        // Revoking an unknown peer is reported rather than silently accepted.
+        refused(
+            &main,
+            "peer_sync_revoke",
+            json!({"id": "unknown"}),
+            "Unknown paired desktop",
+        );
+        // A Pull for an unknown peer names the missing connection.
+        refused(
+            &main,
+            "peer_sync_pull_tabs",
+            json!({"id": "unknown"}),
+            "Connect this desktop",
+        );
+        sync.close();
+
+        // With the service closed every command reports that the service is
+        // gone, so a later assertion proves the window/origin ACL rather than
+        // a downstream error. Status is read-only and still answers.
+        let closed = call(&main, "peer_sync_status", json!({})).expect("status still answers");
+
+        assert_eq!(closed["running"], json!(false));
+        // Every command is refused from another window and from a remote origin,
+        // and the refusal must be the ACL one — a service error would mean the
+        // command was reachable when it should not be.
+        for cmd in [
+            "peer_sync_status",
+            "peer_sync_pair",
+            "peer_sync_configure",
+            "peer_sync_connect",
+            "peer_sync_revoke",
+            "peer_sync_pull_tabs",
+        ] {
+            let body = if cmd == "peer_sync_connect" {
+                json!({"url": "ws://127.0.0.1:1/peer-sync", "code": "x"})
+            } else if cmd == "peer_sync_configure" {
+                json!({"config": {"enabled": false, "bindAddress": "127.0.0.1", "port": 0, "deviceName": "x"}})
+            } else if cmd == "peer_sync_revoke" || cmd == "peer_sync_pull_tabs" {
+                json!({"id": "unknown"})
+            } else {
+                json!({})
+            };
+            // The IPC error payload is a JSON value; compare its text.
+            let text = |value: serde_json::Value| match value {
+                serde_json::Value::String(text) => text,
+                other => other.to_string(),
+            };
+            for (label, error) in [
+                (
+                    "other window",
+                    text(
+                        test::get_ipc_response(&other, request(cmd, local, body.clone()))
+                            .unwrap_err(),
+                    ),
+                ),
+                (
+                    "remote origin",
+                    text(
+                        test::get_ipc_response(&main, request(cmd, "https://example.org/", body))
+                            .unwrap_err(),
+                    ),
+                ),
+            ] {
+                assert!(
+                    error.contains("not allowed")
+                        || error.contains("permission")
+                        || error.contains("capability"),
+                    "{cmd} from {label} was refused with {error:?}, which is not an ACL denial"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "preview-test")]
+    #[test]
     fn ipc_is_only_granted_to_the_local_main_window() {
         use tauri::{
             ipc::{CallbackFn, InvokeBody},
@@ -1686,6 +1979,7 @@ mod tests {
                 workspace_bytes.to_vec(),
                 pin_path.clone(),
             )))),
+            None,
             None,
             None,
         )
@@ -2069,6 +2363,7 @@ mod tests {
             Arc::new(Mutex::new(None)),
             None,
             cleanup,
+            None,
         )
         .build(tauri::generate_context!())
         .unwrap();
@@ -2143,14 +2438,15 @@ mod tests {
         // Settings and layout saves are the production write paths: they go
         // through the same validated, atomic store the phone pins use.
         let original: serde_json::Value = serde_json::from_slice(workspace_bytes).unwrap();
-        let mut settings = store.document().unwrap()["settings"].clone();
+        let baseline = store.document().unwrap()["settings"].clone();
+        let mut settings = baseline.clone();
         settings["notifications"] = json!(true);
         settings["hosts"][0]["name"] = json!("Renamed by the UI");
         test::get_ipc_response(
             &main,
             request(
                 "workspace_save_settings",
-                InvokeBody::Json(json!({"settings": settings})),
+                InvokeBody::Json(json!({"settings": settings, "previous": baseline})),
             ),
         )
         .unwrap();
@@ -2177,7 +2473,10 @@ mod tests {
                 &main,
                 request(
                     "workspace_save_settings",
-                    InvokeBody::Json(json!({"settings": invalid})),
+                    InvokeBody::Json(json!({
+                        "settings": invalid,
+                        "previous": store.document().unwrap()["settings"],
+                    })),
                 ),
             )
             .is_err()

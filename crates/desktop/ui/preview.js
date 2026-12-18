@@ -199,6 +199,146 @@ function mountLoopBreaker(workspace) {
   appendSessionTool(panel);
 }
 
+function mountPeerSync(workspace) {
+  if (!workspace?.writable) return;
+  const panel = document.createElement('details');
+  panel.id = 'peer-sync';
+  panel.innerHTML = `<summary>Desktop Sync</summary>
+    <p>Share settings, notes, and session metadata with a paired desktop over the private network. Incoming changes that would remove, disable, or retarget the host an attached terminal or active chat depends on are deferred until that session is released; open tabs only change when you pull them.</p>
+    <p data-role="deferred" hidden></p>
+    <form data-role="config">
+      <label>Device name <input name="deviceName" maxlength="80"></label>
+      <label>Bind address <input name="bindAddress" size="16" placeholder="127.0.0.1"></label>
+      <label>Port <input name="port" type="number" min="0" max="65535" placeholder="0 for any free port"></label>
+      <label><input type="checkbox" name="enabled"> Enable desktop sync</label>
+      <button type="submit">Save</button>
+    </form>
+    <p role="status"></p>
+    <p data-role="pairing" hidden></p>
+    <p data-role="notice" role="note"></p>
+    <button type="button" data-action="pair" disabled>Pair a desktop</button>
+    <form data-role="connect">
+      <label>Peer URL <input name="url" type="url" size="32" placeholder="ws://100.64.0.2:43128/peer-sync"></label>
+      <label>Pairing code <input name="code" type="password" autocomplete="off" maxlength="64" size="20"></label>
+      <button type="submit">Connect</button>
+    </form>
+    <ul data-role="peers"></ul>`;
+  const status = panel.querySelector('[role=status]');
+  const pairing = panel.querySelector('[data-role=pairing]');
+  const notice = panel.querySelector('[data-role=notice]');
+  const deferred = panel.querySelector('[data-role=deferred]');
+  const peers = panel.querySelector('[data-role=peers]');
+  // One-shot feedback (an error, a pulled tab list) must survive the poll that
+  // runs every few seconds, so it lives outside the polled status line.
+  const say = (text) => { notice.textContent = text; };
+  const form = panel.querySelector('form');
+  let current;
+  // The port the user configured, which differs from the bound port when 0 is
+  // used to ask the OS for a free one.
+  let configuredPort;
+  async function refresh() {
+    try {
+      current = await invoke('peer_sync_status');
+    } catch (error) {
+      say(`Desktop sync unavailable: ${error}`);
+      return;
+    }
+    // deferredApply is a single reason string or null (Option<String>), not a list.
+    const waiting = typeof current.deferredApply === 'string' ? current.deferredApply : '';
+    deferred.hidden = waiting === '';
+    deferred.textContent = waiting ? `Deferred until this session is released: ${waiting}` : '';
+    status.textContent = current.running
+      ? `Listening on ${current.address}`
+      : current.enabled ? (current.error || 'Enabled, not yet listening') : 'Disabled';
+    panel.querySelector('[data-action=pair]').disabled = !current.running;
+    // Status reports the saved configuration plus the port the listener bound,
+    // so preserve the bound port while the user is mid-edit rather than
+    // overwriting their draft on every poll.
+    if (!form.dataset.dirty) {
+      form.deviceName.value = current.deviceName || '';
+      form.bindAddress.value = current.bindAddress || '127.0.0.1';
+      // status.port is the port the listener bound, which is ephemeral for a
+      // saved 0. Keep showing the configured value instead of that.
+      form.port.value = configuredPort ?? current.port ?? 0;
+      form.enabled.checked = current.enabled === true;
+    }
+    peers.replaceChildren(...(current.peers || []).map((peer) => {
+      const row = document.createElement('li');
+      row.textContent = `${peer.name || peer.id} · ${peer.connected ? 'connected' : 'offline'}${peer.error ? ` · ${peer.error}` : ''} `;
+      const pull = document.createElement('button');
+      pull.type = 'button';
+      pull.textContent = 'Pull tabs';
+      // The last received list survives a disconnect; pulling it would replace
+      // the open tabs with a stale snapshot, so only a connected peer may.
+      pull.disabled = !peer.connected;
+      pull.title = peer.connected ? 'Replace open tabs with this peer\'s remote sessions' : 'Connect this desktop before pulling its tabs';
+      pull.onclick = async () => {
+        pull.disabled = true;
+        try { await invoke('peer_sync_pull_tabs', { id: peer.id }); say(`Pulled tabs from ${peer.name || peer.id}`); }
+        catch (error) { say(String(error)); }
+        finally { pull.disabled = false; void refresh(); }
+      };
+      const revoke = document.createElement('button');
+      revoke.type = 'button';
+      revoke.textContent = 'Revoke';
+      revoke.onclick = async () => {
+        revoke.disabled = true;
+        try { await invoke('peer_sync_revoke', { id: peer.id }); }
+        catch (error) { say(String(error)); }
+        finally { revoke.disabled = false; void refresh(); }
+      };
+      row.append(pull, revoke);
+      return row;
+    }));
+  }
+  form.oninput = () => { form.dataset.dirty = '1'; };
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const data = new FormData(form);
+    const port = Number(data.get('port'));
+    const save = form.querySelector('button[type=submit]');
+    if (save.disabled) return;
+    save.disabled = true;
+    try {
+      await invoke('peer_sync_configure', { config: {
+        enabled: data.get('enabled') === 'on',
+        deviceName: data.get('deviceName'), bindAddress: data.get('bindAddress'),
+        port,
+      } });
+      configuredPort = port;
+      delete form.dataset.dirty;
+    } catch (error) { say(String(error)); }
+    finally { save.disabled = false; }
+    void refresh();
+  };
+  const connectForm = panel.querySelector('form[data-role=connect]');
+  connectForm.onsubmit = async (event) => {
+    event.preventDefault();
+    const data = new FormData(connectForm);
+    const url = String(data.get('url') || '').trim();
+    const code = String(data.get('code') || '').trim();
+    if (!url || !code) { say('Enter the peer URL and its pairing code.'); return; }
+    try {
+      await invoke('peer_sync_connect', { url, code });
+      connectForm.reset();
+      say('Paired. The two desktops will exchange shared records.');
+    } catch (error) { say(String(error)); }
+    void refresh();
+  };
+  panel.querySelector('[data-action=pair]').onclick = async () => {
+    try {
+      const code = await invoke('peer_sync_pair');
+      pairing.hidden = false;
+      pairing.textContent = `Pairing code ${code.code} (valid until ${new Date(code.expiresAt).toLocaleTimeString()}). On the other desktop, enter ${code.url} with this code and choose Connect.`;
+      // A single-use code should not linger in the panel after it expires.
+      setTimeout(() => { pairing.hidden = true; pairing.textContent = ''; }, Math.max(0, code.expiresAt - Date.now()));
+    } catch (error) { say(String(error)); }
+  };
+  setInterval(() => { if (document.visibilityState === 'visible') void refresh(); }, 3000);
+  void refresh();
+  appendSessionTool(panel);
+}
+
 function mountExercises(workspace) {
   if (!workspace?.writable) return;
   const panel = document.createElement('details');
@@ -502,6 +642,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     mountSitRep(workspace);
     mountLoopBreaker(workspace);
     mountOpOrders(workspace);
+    mountPeerSync(workspace);
     mountExercises(workspace);
     startup.remove();
     loadRemoteAccess();
@@ -545,7 +686,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     () => invoke('terminal_history').then(JSON.stringify),
     (key, field, value) => invoke('workspace_export_metadata', { key, edit: { [field]: value } }),
     () => invoke('workspace_snapshot').then(JSON.stringify),
-    (settings) => invoke('workspace_save_settings', { settings }),
+    (payload) => invoke('workspace_save_settings', payload),
     (layout) => invoke('workspace_save_layout', { layout }),
     () => invoke('local_host_resources').then(JSON.stringify),
     (session, signature) => invoke('attention_acknowledge', { session, signature }),
@@ -563,6 +704,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
   mountSitRep(workspace);
   mountLoopBreaker(workspace);
   mountOpOrders(workspace);
+  mountPeerSync(workspace);
   mountExercises(workspace);
   startup.remove();
   loadRemoteAccess();

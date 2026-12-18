@@ -379,6 +379,16 @@ jobs:
           export PATH="$CARGO_HOME/bin:$PATH"
           cargo check --locked -p agentc2-core -p agentc2-ui -p agentc2-host
           cargo clippy --locked -p agentc2-core -p agentc2-ui -p agentc2-host --all-targets -- -D warnings
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - name: Install the lockfile's production dependencies
+        # The mixed-fleet peer-sync test drives the deployed Electron peer
+        # sync under plain Node, which requires the lockfile's ws dependency;
+        # production deps only, so the suite stays fast. Scripts stay off:
+        # the postinstall rebuilds electron-builder app deps and the builder
+        # itself is a dev dependency, which --omit=dev excludes.
+        run: npm ci --omit=dev --ignore-scripts
       - name: Platform-independent Rust tests
         shell: bash
         env:

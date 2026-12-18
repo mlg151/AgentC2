@@ -66,6 +66,12 @@
     "allow-worktree-list",
     "allow-worktree-files",
     "allow-worktree-detail",
-    "allow-worktree-artifact"
+    "allow-worktree-artifact",
+    "allow-peer-sync-configure",
+    "allow-peer-sync-pair",
+    "allow-peer-sync-connect",
+    "allow-peer-sync-revoke",
+    "allow-peer-sync-status",
+    "allow-peer-sync-pull-tabs"
   ]
 }
