@@ -1622,6 +1622,123 @@ mod tests {
 
     #[cfg(feature = "preview-test")]
     #[test]
+    fn peer_sync_ipc_reaches_the_service_and_stays_on_the_main_window() {
+        use tauri::{
+            ipc::{CallbackFn, InvokeBody},
+            test,
+            webview::InvokeRequest,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let workspace_file = directory.path().join("workspace.json");
+        std::fs::write(
+            &workspace_file,
+            include_bytes!("../../../tests/fixtures/workspace-v1.json"),
+        )
+        .unwrap();
+        let store = Arc::new(WorkspaceStore::open(&workspace_file).unwrap());
+        let sync = Arc::new(PeerSync::open(directory.path(), Arc::clone(&store)).unwrap());
+        let app = with_terminal(
+            test::mock_builder(),
+            Preview::new(Startup::default(), ".".into()),
+            Some(WorkspaceHandle::Store(store)),
+            None,
+            None,
+            Arc::new(Mutex::new(None)),
+            None,
+            None,
+            Some(Arc::clone(&sync)),
+        )
+        .build(tauri::generate_context!())
+        .unwrap();
+        let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let other = WebviewWindowBuilder::new(&app, "other", Default::default())
+            .build()
+            .unwrap();
+        let local = if cfg!(windows) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        };
+        let request = |cmd: &str, url: &str, body: serde_json::Value| InvokeRequest {
+            cmd: cmd.into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: url.parse().unwrap(),
+            body: InvokeBody::Json(body),
+            headers: Default::default(),
+            invoke_key: test::INVOKE_KEY.into(),
+        };
+        let call = |window: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+                    cmd: &str,
+                    body: serde_json::Value| {
+            test::get_ipc_response(window, request(cmd, local, body))
+                .map(|reply| reply.deserialize::<serde_json::Value>().unwrap())
+        };
+
+        // Nothing listens until an explicit configure enables it.
+        let status = call(&main, "peer_sync_status", json!({})).expect("status");
+        assert_eq!(status["enabled"], json!(false));
+        assert_eq!(status["running"], json!(false));
+        assert_eq!(status["address"], json!(""));
+        // Pairing before enabling is refused by the service, not the panel.
+        assert!(call(&main, "peer_sync_pair", json!({})).is_err());
+
+        // Enabling binds the private listener and reports its address.
+        let configured = call(&main, "peer_sync_configure", json!({"config": {
+            "enabled": true, "bindAddress": "127.0.0.1", "port": 0, "deviceName": "review station"
+        }}))
+        .expect("configure");
+        assert_eq!(configured["enabled"], json!(true));
+        assert_eq!(configured["running"], json!(true));
+        assert!(
+            configured["address"]
+                .as_str()
+                .unwrap()
+                .starts_with("ws://127.0.0.1:")
+        );
+        let paired = call(&main, "peer_sync_pair", json!({})).expect("pair");
+        assert!(
+            paired["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("ws://127.0.0.1:")
+        );
+        assert_eq!(paired["code"].as_str().unwrap().len(), 64);
+        // Revoking an unknown peer is reported rather than silently accepted.
+        assert!(call(&main, "peer_sync_revoke", json!({"id": "unknown"})).is_err());
+        // A Pull for an unknown peer names the missing connection.
+        assert!(call(&main, "peer_sync_pull_tabs", json!({"id": "unknown"})).is_err());
+        sync.close();
+
+        // Every command is refused from another window and from a remote origin.
+        for cmd in [
+            "peer_sync_status",
+            "peer_sync_pair",
+            "peer_sync_configure",
+            "peer_sync_connect",
+            "peer_sync_revoke",
+            "peer_sync_pull_tabs",
+        ] {
+            let body = if cmd == "peer_sync_connect" {
+                json!({"url": "ws://127.0.0.1:1/peer-sync", "code": "x"})
+            } else {
+                json!({})
+            };
+            assert!(
+                test::get_ipc_response(&other, request(cmd, local, body.clone())).is_err(),
+                "{cmd} must be denied to other windows"
+            );
+            assert!(
+                test::get_ipc_response(&main, request(cmd, "https://example.org/", body)).is_err(),
+                "{cmd} must be denied to remote origins"
+            );
+        }
+    }
+
+    #[cfg(feature = "preview-test")]
+    #[test]
     fn ipc_is_only_granted_to_the_local_main_window() {
         use tauri::{
             ipc::{CallbackFn, InvokeBody},
@@ -2095,14 +2212,15 @@ mod tests {
         // Settings and layout saves are the production write paths: they go
         // through the same validated, atomic store the phone pins use.
         let original: serde_json::Value = serde_json::from_slice(workspace_bytes).unwrap();
-        let mut settings = store.document().unwrap()["settings"].clone();
+        let baseline = store.document().unwrap()["settings"].clone();
+        let mut settings = baseline.clone();
         settings["notifications"] = json!(true);
         settings["hosts"][0]["name"] = json!("Renamed by the UI");
         test::get_ipc_response(
             &main,
             request(
                 "workspace_save_settings",
-                InvokeBody::Json(json!({"settings": settings})),
+                InvokeBody::Json(json!({"settings": settings, "previous": baseline})),
             ),
         )
         .unwrap();
@@ -2129,7 +2247,10 @@ mod tests {
                 &main,
                 request(
                     "workspace_save_settings",
-                    InvokeBody::Json(json!({"settings": invalid})),
+                    InvokeBody::Json(json!({
+                        "settings": invalid,
+                        "previous": store.document().unwrap()["settings"],
+                    })),
                 ),
             )
             .is_err()
