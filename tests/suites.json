@@ -861,6 +861,11 @@
       "id": "metadata-bridge",
       "file": "tests/metadata-bridge.cjs",
       "group": "linux-web"
+    },
+    {
+      "id": "rust-port-gate",
+      "file": "tests/rust-port-gate.cjs",
+      "group": "core"
     }
   ],
   "nested": {
