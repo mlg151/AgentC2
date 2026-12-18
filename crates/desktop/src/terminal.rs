@@ -1343,6 +1343,15 @@ impl Terminal {
         Ok(())
     }
 
+    /// Whether a stream opened for `name` at `generation` may be installed. It
+    /// may only land on the same terminal it was opened for, still at the same
+    /// generation, and only if nothing has claimed the slot meanwhile — that is
+    /// what keeps two concurrent openers to one client and keeps a reconnect
+    /// that kept the name from installing a stale stream.
+    fn may_install(&self, name: &str, generation: u64) -> bool {
+        self.name == name && self.generation == generation && self.stream.is_none()
+    }
+
     /// Create the stream if needed and borrow it. Callers that use this while
     /// holding the slot keep that hold short; `terminal_snapshot` calls
     /// `ensure_stream` outside the guard instead.
@@ -1445,7 +1454,7 @@ pub(super) async fn terminal_snapshot(preview: State<'_, Preview>) -> Result<Sna
             drop(opened);
             return Ok(Snapshot::Disabled);
         };
-        if terminal.generation != generation || terminal.name != name || terminal.stream.is_some() {
+        if !terminal.may_install(name.as_str(), generation) {
             // Drop the losing stream outside the guard; its Drop stops the client.
             drop(state);
             drop(opened);
@@ -1618,6 +1627,31 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_stream_installs_only_for_the_same_terminal_and_generation() {
+        let mut terminal = Terminal::new("preview".into());
+        let generation = terminal.generation;
+        assert!(
+            terminal.may_install("preview", generation),
+            "the same terminal at the same generation may install"
+        );
+
+        // A reconnect that kept the name bumps the generation, so the open from
+        // before it must lose.
+        terminal.generation += 1;
+        assert!(
+            !terminal.may_install("preview", generation),
+            "a stale open must not install after a reconnect"
+        );
+
+        // A different selection never installs.
+        let fresh = Terminal::new("preview".into());
+        assert!(
+            !fresh.may_install("other", fresh.generation),
+            "an open for another name must not install"
+        );
+    }
 
     #[test]
     fn the_ready_snapshot_carries_the_diagnostics_flag() {
