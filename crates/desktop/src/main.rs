@@ -2128,6 +2128,7 @@ mod tests {
         );
         for cmd in [
             "terminal_snapshot",
+            "terminal_diagnostic",
             "workspace_snapshot",
             "workspace_export_metadata",
             "terminal_inventory",
