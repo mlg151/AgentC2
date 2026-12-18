@@ -1046,13 +1046,7 @@ impl PeerSync {
         // handler before its first frame arrives, so requiring a view from the
         // current generation refuses both a stale snapshot and a previous
         // connection's tabs. The decision belongs here, not in the panel.
-        let tabs = {
-            let live = inner
-                .outbound
-                .lock()
-                .map_err(|_| "Outbound lock poisoned".to_owned())?
-                .get(id)
-                .map(|handle| handle.generation);
+        let (tabs, generation) = {
             let views = inner
                 .views
                 .lock()
@@ -1060,11 +1054,13 @@ impl PeerSync {
             let view = views
                 .get(id)
                 .ok_or_else(|| "Connect this desktop before pulling its tabs".to_owned())?;
-            if live != Some(view.generation) {
-                return Err("Connect this desktop before pulling its tabs".to_owned());
-            }
-            view.tabs.clone()
+            (view.tabs.clone(), view.generation)
         };
+        // Re-check after releasing the views lock: a replacement connection can
+        // register between the two, and only its view may supply tabs.
+        if !inner.is_live_generation(id, generation) {
+            return Err("Connect this desktop before pulling its tabs".to_owned());
+        }
         // A narrow transactional pull: read-modify-write the live document
         // under the store's commit lock and touch only the tab and selection
         // fields. The old shape read the whole layout up front and saved it
@@ -1965,7 +1961,13 @@ impl Inner {
                 self.reconcile().await?;
             }
         }
-        if let Ok(mut views) = self.views.lock() {
+        // Publish only from the connection that is live now. A superseded
+        // connection can still deliver a late frame after its replacement
+        // registered; accepting it would overwrite the live view with older
+        // tabs, and Pull would then see a generation that is not current.
+        if self.is_live_generation(peer_id, generation)
+            && let Ok(mut views) = self.views.lock()
+        {
             views.insert(
                 peer_id.to_owned(),
                 PeerView {
@@ -1976,6 +1978,19 @@ impl Inner {
             );
         }
         Ok(())
+    }
+    /// Whether `generation` is the connection that is live for this peer right
+    /// now. A superseded connection can still deliver a late frame, so both
+    /// publishing a view and reading one must ask this question.
+    fn is_live_generation(&self, peer_id: &str, generation: u64) -> bool {
+        self.outbound
+            .lock()
+            .map(|outbound| {
+                outbound
+                    .get(peer_id)
+                    .is_some_and(|handle| handle.generation == generation)
+            })
+            .unwrap_or(false)
     }
 }
 
