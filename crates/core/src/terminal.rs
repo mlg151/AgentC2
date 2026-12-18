@@ -12,8 +12,9 @@ mod inventory;
 pub(crate) use history::MAX_HISTORY_CHARS;
 pub use history::{RetainedHistory, TerminalHistory};
 pub use inventory::{
-    TmuxSession, interrupt_session, kill_session, list_sessions, run_host_command, run_tmux,
-    session_exists, session_id, session_option, set_session_title,
+    TmuxSession, interrupt_session, kill_session, kill_session_by_id, list_sessions,
+    run_host_command, run_tmux, run_tmux_output, session_exists, session_id, session_option,
+    session_option_checked, session_presence, set_session_title,
 };
 
 const TERM: &str = "xterm-256color";
@@ -155,6 +156,43 @@ async fn read_tmux(command: &CommandBuilder, limit: u64) -> io::Result<Vec<u8>> 
     Ok(bytes)
 }
 
+/// Like `read_tmux`, but keeps stderr and the exit status so a caller can
+/// tell a clean "no server running" proof of absence from a failed
+/// connection or a tmux error. The launch reconciliation uses this: an
+/// unknown state must never read as absence.
+pub(crate) async fn read_tmux_output(
+    command: &CommandBuilder,
+    limit: u64,
+) -> io::Result<(bool, Vec<u8>, Vec<u8>)> {
+    use std::process::Stdio;
+    use tokio::process::Command;
+
+    let (program, args) = command.get_argv().split_first().unwrap();
+    let mut process = Command::new(program);
+    process
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env_remove("TMUX")
+        .env("TERM", TERM);
+    if let Some(path) = command.get_env("PATH") {
+        process.env("PATH", path);
+    }
+    if let Some(home) = command.get_cwd() {
+        process.current_dir(home);
+    }
+    let output = process.output().await?;
+    if output.stdout.len() as u64 > limit || output.stderr.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "tmux output exceeds size limit",
+        ));
+    }
+    Ok((output.status.success(), output.stdout, output.stderr))
+}
+
 fn attach_command(route: Route<'_>, name: &str, home: &Path) -> io::Result<CommandBuilder> {
     validate_name(name)?;
     // Exact targeting avoids falling through to another session on a stale name.
@@ -190,16 +228,7 @@ fn tmux_command(
     let mut command = match route {
         Route::Local => local_tmux(home),
         Route::Ssh { target, port } => {
-            if port == 0
-                || target.len() > 255
-                || !target
-                    .as_bytes()
-                    .first()
-                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                || !target
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_.@:[]-".contains(&b))
-            {
+            if !valid_ssh_target(target, port) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "Invalid SSH target or port",
@@ -288,7 +317,21 @@ fn platform_ssh_binary(windows: bool, system_root: Option<&std::ffi::OsStr>) -> 
     return "ssh".into();
 }
 
-fn ssh_binary() -> std::path::PathBuf {
+/// Validate a configured target before passing it as an OpenSSH argument.
+pub fn valid_ssh_target(target: &str, port: u16) -> bool {
+    port != 0
+        && target.len() <= 255
+        && target
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        && target
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.@:[]-".contains(&byte))
+}
+
+/// Resolve the system OpenSSH binary using the desktop's platform rules.
+pub fn ssh_binary() -> std::path::PathBuf {
     platform_ssh_binary(
         cfg!(target_os = "windows"),
         std::env::var_os("SystemRoot").as_deref(),

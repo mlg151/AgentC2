@@ -59,7 +59,13 @@ class Exercises(unittest.TestCase):
         preview = scope["exercise_target"](self.request(0, revision=result["revision"], target=str(self.repo)))
         self.assertTrue(preview["ready"])
         self.assertEqual((self.repo / "file.txt").read_text(), "base\n")
-        applied = scope["exercise_target"](self.request(0, revision=result["revision"], target=str(self.repo)), True)
+        approved = self.request(0, revision=result["revision"], target=str(self.repo), expectedBranch=preview["branch"])
+        self.git(self.repo, "switch", "-qc", "other-at-same-commit")
+        with self.assertRaisesRegex(ValueError, "Target branch differs"):
+            scope["exercise_target"](approved, True)
+        self.assertEqual(self.git(self.repo, "status", "--porcelain"), "")
+        self.git(self.repo, "switch", "-q", preview["branch"])
+        applied = scope["exercise_target"](approved, True)
         self.assertTrue(applied["applied"])
         self.assertEqual((self.repo / "file.txt").read_text(), "winner\n")
         retry = scope["exercise_target"](self.request(0, revision=result["revision"], target=str(self.repo)), True)
@@ -148,6 +154,10 @@ class Exercises(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Verification changed the contestant"):
             scope["exercise_inspect"](self.request(0, testCommand="printf changed > file.txt"))
         self.assertEqual((Path(self.records[0]["path"]) / "file.txt").read_text(), "changed")
+        rejected = scope["exercise_inspect"](self.request(0, reportVerificationRejection=True, testCommand="printf updated > file.txt"))
+        self.assertEqual(rejected, {"verificationRejected": "Verification changed the contestant; inspect again before comparing"})
+        fresh = scope["exercise_inspect"](self.request(0, reportVerificationRejection=True, testCommand="printf verified"))
+        self.assertEqual(fresh["test"]["output"], "verified")
         self.assertEqual((self.repo / "file.txt").read_text(), "base\n")
 
     def test_promotion_empty_or_foreign_target_and_apply_failures(self):

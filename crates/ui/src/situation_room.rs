@@ -45,6 +45,8 @@ pub(super) struct Bridge {
     pub create_session: Function,
     pub undock_overwatch: Function,
     pub history: Function,
+    /// The worktree RPC surface, when the build publishes one.
+    pub worktree: Option<crate::WorktreeApi>,
 }
 
 /// All mutable room state. Signals so every panel re-renders from one place.
@@ -298,6 +300,18 @@ pub(super) fn situation_room(
         now,
         previews,
     } = room;
+
+    // The deployed worktree diff drawer: Alt+D toggles it for the attached
+    // session. The drawer module owns the refresh loop, binds every mutation
+    // to the rendered snapshot, and discards superseded replies.
+    let drawer = crate::worktree_drawer::WorktreeDrawer::new(
+        RwSignal::new(bridge.worktree.clone()),
+        selection,
+        inventory,
+    );
+    // The keyboard handler moves its captures; the view keeps its own handle
+    // to the same drawer.
+    let drawer_view = drawer.clone();
 
     // The one-second clock the mission timer and preview ages read.
     Effect::new(move |_| {
@@ -557,6 +571,7 @@ pub(super) fn situation_room(
                 "search" => quick_open.set(true),
                 "help" => help_open.update(|open| *open = !*open),
                 "overwatch" => overwatch_open.update(|open| *open = !*open),
+                "diff" => drawer.toggle_request.update(|count| *count += 1),
                 "cycleNext" => cycle_target(1),
                 "cyclePrevious" => cycle_target(-1),
                 "focusAnchor" => focus_pane(Pane::Anchor),
@@ -580,6 +595,22 @@ pub(super) fn situation_room(
                             open_unit(key, pane);
                         }
                         None => status.set("No confirmed urgent unit to inspect.".to_owned()),
+                    }
+                }
+                "exercise" | "handoff" | "faultStop" => {
+                    let opened = Reflect::get(
+                        &js_sys::global(),
+                        &JsValue::from_str("_agentc2_open_session_tool"),
+                    )
+                    .ok()
+                    .and_then(|hook| hook.dyn_into::<js_sys::Function>().ok())
+                    .and_then(|hook| {
+                        hook.call1(&JsValue::NULL, &JsValue::from_str(command.id))
+                            .ok()
+                    })
+                    .and_then(|result| result.as_bool());
+                    if opened != Some(true) {
+                        status.set(format!("{} is unavailable for this preview", command.label));
                     }
                 }
                 _ => status.set(format!("{} is unavailable for this preview", command.label)),
@@ -1336,6 +1367,7 @@ pub(super) fn situation_room(
                             </div>
                         }
                     })}
+                    {drawer_view.view()}
                 </section>
             </div>
             <p class="command-status" role="status" hidden=move || !mode.get().armed()>

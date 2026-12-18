@@ -9,12 +9,13 @@ const { createExercises } = require('../electron/exercises.cjs');
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-exercise-store-'));
   try {
     const store = new Store(directory);
-    const launched = [];
+    const launched = [], remote = [];
     let failClaude = true;
     const dependencies = {
       store,
       getHost: () => ({ id: 'default' }),
       runRemote: async (payload) => {
+        remote.push(payload);
         if (payload.action === 'exercise_base') return { repository: '/fixture/repo', baseCommit: 'a'.repeat(40) };
         if (payload.action === 'exercise_inspect') return { revision: 'b'.repeat(64), active: true, patchBytes: 42, warnings: [], test: { command: 'true', exitCode: 0, timedOut: false } };
         if (payload.action === 'exercise_target_preview') return { ready: true, revision: payload.revision, target: '/fixture/repo' };
@@ -51,6 +52,32 @@ const { createExercises } = require('../electron/exercises.cjs');
     assert.equal((await service.cancel(cancelled.id)).state, 'cancelled');
     await assert.rejects(service.launch(cancelled.id), /cannot be relaunched/);
     assert.equal(new Store(directory).data.exercises.find((item) => item.id === cancelled.id).state, 'cancelled');
-    console.log('PASS durable partial Joint Exercise launch, same-base retry, explicit verification, and idempotent promotion');
+    // Older mixed preview workspaces may still contain Rust's in-flight markers.
+    const mixed = structuredClone(resumed);
+    mixed.promotion = null;
+    mixed.promotionAttempt = { status: 'unknown' };
+    const [checking, dispatching] = mixed.contestants;
+    checking.evidence = { checking: 'lost-verification' };
+    dispatching.state = 'launching';
+    dispatching.dispatchAttempt = 'lost-dispatch';
+    const writer = new Store(directory);
+    const reload = () => {
+      writer.save('exercises', [mixed]);
+      return createExercises({ ...dependencies, store: new Store(directory) });
+    };
+    const launchCount = launched.length, remoteCount = remote.length;
+    let reader = reload();
+    await assert.rejects(reader.launch(mixed.id), /cannot be relaunched/);
+    assert.throws(() => reader.cancel(mixed.id), /unresolved exercise cannot be cancelled/);
+    await assert.rejects(reader.promote(mixed.id, checking.id, inspected.revision), /without applying it again/);
+    delete mixed.promotionAttempt;
+    reader = reload();
+    await assert.rejects(reader.launch(mixed.id), /Reconcile the saved Rust dispatch/);
+    await assert.rejects(reader.inspect(mixed.id, checking.id, true), /Earlier verification is unresolved/);
+    assert.equal(launched.length, launchCount);
+    assert.equal(remote.length, remoteCount, 'refusals must not contact the host');
+    await reader.inspect(mixed.id, checking.id);
+    assert.equal(remote.at(-1).testCommand, '', 'read-only inspection remains available');
+    console.log('PASS durable Joint Exercise retries, explicit verification, idempotent promotion, and fail-closed mixed previews');
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

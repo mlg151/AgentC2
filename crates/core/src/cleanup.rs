@@ -247,14 +247,14 @@ fn connection_key(route: &HostRoute) -> String {
     json!([route.target, route.port]).to_string()
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
 /// RFC 3339 UTC with milliseconds, the shape the deployed writers persist.
-fn iso_utc(millis: u64) -> String {
+pub(crate) fn iso_utc(millis: u64) -> String {
     let seconds = millis / 1000;
     let remainder = millis % 1000;
     let (days, second_of_day) = (
@@ -1105,6 +1105,29 @@ impl CleanupService {
         self.lock().busy
     }
 
+    /// Whether any workspace mutation is in flight: history cleanup is
+    /// running, or a session launch is in flight. Synchronous, for the
+    /// desktop's peer-sync apply guard, which defers projections until both
+    /// settle (the deployed `saveSettings` refuses in the same window).
+    pub fn is_settling(&self) -> bool {
+        let inner = self.lock();
+        inner.busy || !inner.launches.is_empty()
+    }
+
+    /// Nonblocking settling check for callers that already hold another lock
+    /// and must not wait on this one — e.g. the peer-sync commit transaction,
+    /// which holds the workspace lock while consulting it. `None` means the
+    /// runtime lock is contended (cleanup execution holds it while resolving
+    /// routes through the workspace store), so the caller must fail closed
+    /// rather than block and risk a lock-order inversion (issue #105 review
+    /// r2 F4).
+    pub fn try_is_settling(&self) -> Option<bool> {
+        match self.inner.try_lock() {
+            Ok(inner) => Some(inner.busy || !inner.launches.is_empty()),
+            Err(_) => None,
+        }
+    }
+
     pub fn is_deleting(&self, key: &str) -> bool {
         self.lock().deleting.contains(key)
     }
@@ -1130,5 +1153,48 @@ impl CleanupService {
             .get("cleanupState")
             .cloned()
             .unwrap_or_else(|| json!({"lastRuns": {}, "results": []})))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #105 review r2 (F4) regression: the nonblocking settling check
+    /// must not wait on a contended runtime lock. Cleanup execution holds
+    /// this lock while it resolves routes through the workspace store, and
+    /// the peer-sync commit admission consults it under the workspace lock —
+    /// blocking here would invert the lock order. A contended lock reads as
+    /// `None` (unverifiable), which the callers fail closed on.
+    #[test]
+    fn try_is_settling_is_nonblocking_while_the_runtime_lock_is_held() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(WorkspaceStore::open(&dir.path().join("w.json")).expect("open store"));
+        let resolve_host: HostResolver = Arc::new(|_: &str| Err(io::Error::other("stub")));
+        let inventory: InventorySource = Arc::new(|| {
+            Box::pin(async {
+                Ok(InventorySnapshot {
+                    hosts: Vec::new(),
+                    sessions: Vec::new(),
+                })
+            })
+        });
+        let run_remote: RemoteRunner = Arc::new(|_, _| Box::pin(async { Ok(Value::Null) }));
+        let service = CleanupService::new(store, resolve_host, inventory, run_remote);
+
+        // Hold the runtime lock the way cleanup execution does while it
+        // resolves routes — the window the commit admission must not block on.
+        let held = service.inner.lock().expect("runtime lock");
+        assert_eq!(
+            service.try_is_settling(),
+            None,
+            "a contended runtime lock must read as unverifiable, not block"
+        );
+        drop(held);
+        assert_eq!(
+            service.try_is_settling(),
+            Some(false),
+            "an idle runtime must read as not settling"
+        );
     }
 }

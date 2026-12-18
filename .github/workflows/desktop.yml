@@ -218,6 +218,32 @@ jobs:
           # the cross-platform type checks; `rust-workspace.cjs` below covers the
           # workspace and desktop IPC tests a second time from the suite runner.
           ./scripts/check-rust-port.sh
+      - name: Verify SSH worktree review fails closed
+        timeout-minutes: 5
+        env:
+          CARGO_HOME: ${{ runner.temp }}/rust/cargo
+          RUSTUP_HOME: ${{ runner.temp }}/rust/rustup
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          AGENTC2_WORKTREE_SSH_CI: '1'
+        run: |
+          set -euo pipefail
+          export PATH="$CARGO_HOME/bin:$PATH"
+          test "$GITHUB_ACTIONS" = true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(getent passwd agentc2-qa | cut -d: -f6)" = /home/agentc2-qa
+          test "$(id -gn agentc2-qa)" = agentc2-qa
+          test -s "$RUNNER_TEMP/agentc2-ci-known-hosts"
+          cargo build --locked -p agentc2-host --bin agentc2-host
+          helper=/usr/local/bin/agentc2-host
+          test "$(realpath -m "$helper")" = "$helper"
+          test ! -e "$helper"
+          test ! -L "$helper"
+          sudo install -o root -g agentc2-qa -m 0750 target/debug/agentc2-host "$helper"
+          mkdir -p test-results
+          cargo test --locked -p agentc2-host --test worktree_lifecycle -- --ignored --exact live_ssh_worktree_fixture --nocapture \
+            2>&1 | tee test-results/rust-worktree-ssh.log
+      # The positive AGENTC2_PREVIEW_CHECK_SSH_WORKTREE lane stays parked
+      # until the helper has a Git subprocess isolation policy.
       - name: Linux python suites including the Rust contract suite
         env:
           CARGO_HOME: ${{ runner.temp }}/rust/cargo
@@ -351,6 +377,16 @@ jobs:
           export PATH="$CARGO_HOME/bin:$PATH"
           cargo check --locked -p agentc2-core -p agentc2-ui -p agentc2-host
           cargo clippy --locked -p agentc2-core -p agentc2-ui -p agentc2-host --all-targets -- -D warnings
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - name: Install the lockfile's production dependencies
+        # The mixed-fleet peer-sync test drives the deployed Electron peer
+        # sync under plain Node, which requires the lockfile's ws dependency;
+        # production deps only, so the suite stays fast. Scripts stay off:
+        # the postinstall rebuilds electron-builder app deps and the builder
+        # itself is a dev dependency, which --omit=dev excludes.
+        run: npm ci --omit=dev --ignore-scripts
       - name: Platform-independent Rust tests
         shell: bash
         env:
@@ -430,6 +466,19 @@ jobs:
           arch: x86_64
           working-directory: android
           script: ./gradlew --no-daemon testDebugUnitTest connectedDebugAndroidTest coverageReport verifyCoverage assembleDebug
+      - name: Upload Android connected-test diagnostics
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Android-connected-test-diagnostics
+          path: |
+            android/app/build/outputs/androidTest-results/connected/debug/**/TEST-*.xml
+            android/app/build/reports/androidTests/connected/debug/**/*.html
+            android/app/build/reports/androidTests/connected/debug/**/*.css
+            android/app/build/reports/androidTests/connected/debug/**/*.js
+          if-no-files-found: warn
+          retention-days: 14
       - name: Load persistent release signing key
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         env:

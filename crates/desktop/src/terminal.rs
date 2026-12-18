@@ -16,12 +16,13 @@ use tauri::State;
 use tokio::sync::watch;
 
 pub(super) struct Preview {
-    terminal: Mutex<Option<Terminal>>,
+    terminal: Arc<Mutex<Option<Terminal>>>,
     ssh: Option<(String, u16)>,
-    home: PathBuf,
+    pub(super) home: PathBuf,
     // Readers share; attach, detach, and reconnect take it exclusively so a
     // listing can never overlap a selection change.
     listing: tokio::sync::RwLock<()>,
+    pub(super) opening_forward: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -32,6 +33,7 @@ pub(super) struct Startup {
 
 struct Terminal {
     name: String,
+    attachment: Arc<()>,
     shared: Option<watch::Sender<TerminalObserver>>,
     input: Option<tokio::sync::mpsc::UnboundedSender<Input>>,
     history: Option<Arc<TerminalHistory>>,
@@ -39,15 +41,56 @@ struct Terminal {
     view: Option<Subscription>,
     /// True only for a session this preview created, which it may then stop.
     managed: bool,
+    forwards: Vec<crate::dev_tunnel::Forward>,
+}
+
+/// The synchronous views of the attachment state that the desktop's
+/// peer-sync apply guard verifies against (issue #105 review F3): the
+/// immutable startup route and the live attachment slot. Ownership is
+/// checked against the actual attachment on every projection, not a snapshot
+/// taken when the guard was installed.
+#[derive(Clone)]
+pub(super) struct GuardView {
+    route: Option<(String, u16)>,
+    slot: Arc<Mutex<Option<Terminal>>>,
+}
+
+impl GuardView {
+    /// The startup SSH route, if the preview starts on one; `None` for a
+    /// local route.
+    pub(super) fn route(&self) -> Option<&(String, u16)> {
+        self.route.as_ref()
+    }
+
+    /// Whether a terminal session is attached: `Some(true)`/`Some(false)`
+    /// when the live slot could be read, `None` when it is contended or
+    /// poisoned and the answer is unknown. Callers fail closed on `None`.
+    pub(super) fn attached(&self) -> Option<bool> {
+        match self.slot.try_lock() {
+            Ok(slot) => Some(slot.is_some()),
+            Err(_) => None,
+        }
+    }
 }
 
 impl Preview {
+    /// The guard views for the peer-sync apply guard: the slot is shared by
+    /// Arc, so the guard reads live attachment state without holding the
+    /// preview itself.
+    pub(super) fn guard_view(&self) -> GuardView {
+        GuardView {
+            route: self.ssh.clone(),
+            slot: Arc::clone(&self.terminal),
+        }
+    }
+
     pub(super) fn new(startup: Startup, home: PathBuf) -> Self {
         Self {
-            terminal: Mutex::new(startup.name.map(Terminal::new)),
+            terminal: Arc::new(Mutex::new(startup.name.map(Terminal::new))),
             ssh: startup.ssh,
             home,
             listing: tokio::sync::RwLock::new(()),
+            opening_forward: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -83,6 +126,8 @@ impl Preview {
             stop: None,
             rename: None,
             workspace_host_id: None,
+            worktree_operation: None,
+            worktree: None,
             controller: std::sync::Mutex::new(None),
         })
     }
@@ -114,13 +159,97 @@ impl Preview {
             })
     }
 
-    fn route(&self) -> Route<'_> {
+    pub(super) fn route(&self) -> Route<'_> {
         self.ssh
             .as_ref()
             .map_or(Route::Local, |(target, port)| Route::Ssh {
                 target,
                 port: *port,
             })
+    }
+
+    /// Keep a selected tool action bound to the attached terminal while it runs.
+    pub(super) async fn tool_scope(
+        &self,
+        mutation: bool,
+    ) -> Result<(tokio::sync::RwLockReadGuard<'_, ()>, String), String> {
+        let selection = self.listing.read().await;
+        let state = self.lock()?;
+        let terminal = state
+            .as_ref()
+            .filter(|terminal| {
+                terminal.view.is_some()
+                    && terminal.stream.as_ref().is_some_and(TerminalStream::ready)
+            })
+            .ok_or("Connect to the target terminal first")?;
+        if mutation {
+            // Shared previews do not expose the phone controller's lease to
+            // the desktop tool. Fail closed rather than racing a phone take.
+            ensure_unshared(terminal.shared.is_some())?;
+        }
+        Ok((selection, terminal.name.clone()))
+    }
+
+    pub(super) fn tool_attachment(&self) -> Result<Arc<()>, String> {
+        self.lock()?
+            .as_ref()
+            .map(|terminal| Arc::clone(&terminal.attachment))
+            .ok_or_else(|| "Terminal is detached".into())
+    }
+
+    pub(super) fn paste_tool_path(
+        &self,
+        name: &str,
+        attachment: &Arc<()>,
+        path: &str,
+        bracketed: bool,
+    ) -> Result<(), String> {
+        let mut state = self.lock()?;
+        let terminal = state
+            .as_ref()
+            .filter(|terminal| {
+                terminal.name == name
+                    && Arc::ptr_eq(&terminal.attachment, attachment)
+                    && terminal.view.is_some()
+                    && terminal.stream.as_ref().is_some_and(TerminalStream::ready)
+            })
+            .ok_or("Terminal changed during image upload; no path was pasted")?;
+        ensure_unshared(terminal.shared.is_some())?;
+        let quoted = agentc2_core::launch::shlex_join_all(&[path.to_owned()]);
+        let paste = if bracketed {
+            format!("\u{1b}[200~{quoted}\u{1b}[201~")
+        } else {
+            quoted
+        };
+        send_input(&mut state, Input::Write(paste.into_bytes()))
+    }
+
+    pub(super) fn forward_port(&self, destination: (&str, u16)) -> Result<Option<u16>, String> {
+        let mut state = self.lock()?;
+        let terminal = state.as_mut().ok_or("No terminal session selected")?;
+        terminal
+            .forwards
+            .retain_mut(crate::dev_tunnel::Forward::alive);
+        if let Some(forward) = terminal
+            .forwards
+            .iter()
+            .find(|forward| forward.destination == destination)
+        {
+            return Ok(Some(forward.port));
+        }
+        if terminal.forwards.len() >= 8 {
+            return Err("Too many development forwards; detach to close them".into());
+        }
+        Ok(None)
+    }
+
+    pub(super) fn keep_forward(&self, forward: crate::dev_tunnel::Forward) -> Result<(), String> {
+        self.lock()?
+            .as_mut()
+            .ok_or("No terminal session selected")?
+            .forwards
+            .push(forward);
+        Ok(())
     }
 
     fn take_detachable(&self) -> Result<Option<Terminal>, String> {
@@ -173,6 +302,68 @@ fn workspace_presets(
         .unwrap_or_default()
 }
 
+/// The deployed fingerprint covers the full preset object from settings,
+/// so the worktree request carries the same raw JSON the deployed create
+/// fingerprints, matched by id and provider exactly like the dialog does.
+fn workspace_preset_raw(
+    workspace: &Option<crate::WorkspaceHandle>,
+    preset_id: &str,
+    provider: &str,
+) -> Option<serde_json::Value> {
+    let settings = match workspace {
+        Some(crate::WorkspaceHandle::Snapshot(snapshot)) => Some(snapshot.settings.clone()),
+        Some(crate::WorkspaceHandle::Store(store)) => {
+            store.snapshot().map(|snapshot| snapshot.settings).ok()
+        }
+        None => None,
+    };
+    settings
+        .as_ref()
+        .and_then(|settings| settings.get("presets"))
+        .and_then(serde_json::Value::as_array)?
+        .iter()
+        .find(|preset| {
+            preset.get("id").and_then(serde_json::Value::as_str) == Some(preset_id)
+                && preset.get("provider").and_then(serde_json::Value::as_str) == Some(provider)
+        })
+        .cloned()
+}
+
+/// Isolated tools use the local host service; do not borrow an SSH preset.
+pub(super) fn validate_local_preset(
+    workspace: &Option<crate::WorkspaceHandle>,
+    preset_id: Option<&str>,
+    provider: &str,
+) -> Result<(), String> {
+    if let Some(preset_id) = preset_id {
+        let preset = workspace_preset_raw(workspace, preset_id, provider)
+            .ok_or("Launch preset is unavailable")?;
+        if let Some(host_id) = preset["hostId"].as_str().filter(|id| !id.is_empty()) {
+            let settings = match workspace {
+                Some(crate::WorkspaceHandle::Snapshot(snapshot)) => snapshot.settings.clone(),
+                Some(crate::WorkspaceHandle::Store(store)) => {
+                    store
+                        .snapshot()
+                        .map_err(|error| error.to_string())?
+                        .settings
+                }
+                None => return Err("Launch preset is unavailable".into()),
+            };
+            if !settings["hosts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|host| {
+                    host["id"] == host_id && host["kind"] == "local" && host["enabled"] == true
+                })
+            {
+                return Err("Launch preset belongs to a different host".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Create and attach a managed session: the plain login shell by default, or
 /// a configured provider preset with the deployed launch rules (ROE profile,
 /// resume path, starting instructions). The preview names it and owns the
@@ -198,28 +389,43 @@ pub(super) async fn terminal_create(
     transport: Option<String>,
     roe_profile: Option<String>,
     launch_id: Option<String>,
+    worktree: Option<serde_json::Value>,
 ) -> Result<CreateOutcome, String> {
     // The deployed createSession coordinates with history cleanup in both
     // directions: a launch cannot start while a cleanup batch is running,
     // and the guard releases on every exit path, including an early error.
-    let _launch_guard = match cleanup.inner() {
-        Some(service) => {
-            let host_id = match workspace.inner() {
-                Some(crate::WorkspaceHandle::Store(store)) => {
-                    crate::first_configured_host_id(Some(store))
-                }
-                _ => None,
-            }
-            .unwrap_or_else(|| "default".to_owned());
-            Some(service.begin_launch(&host_id)?)
+    let settings = match workspace.inner() {
+        Some(crate::WorkspaceHandle::Snapshot(snapshot)) => snapshot.settings.clone(),
+        Some(crate::WorkspaceHandle::Store(store)) => {
+            store
+                .snapshot()
+                .map_err(|error| error.to_string())?
+                .settings
         }
-        None => None,
+        None => serde_json::Value::Null,
     };
+    let (host_id, host_roe) = launch_host(&settings, preview.route())?;
+    let _launch_guard = cleanup
+        .inner()
+        .as_ref()
+        .map(|service| service.begin_launch(host_id.unwrap_or("default")))
+        .transpose()?;
     let shared = preview
         .lock()?
         .as_ref()
         .is_some_and(|terminal| terminal.shared.is_some());
     ensure_unshared(shared)?;
+    // The deployed createSession holds the host's history lock for the
+    // whole action. The worktree provision, the session create, and the
+    // confirmation are one serialized unit on the execution host, so a
+    // concurrent launch, archive, or cleanup can never interleave with
+    // them: two callers can never both receive `ready`, and archive can
+    // never remove a directory between prepare and create.
+    // Remote provisioning is not admitted without durable create reconciliation.
+    if worktree.is_some() {
+        super::worktree_ops::require_local(preview.route())?;
+    }
+    let _history_lock = super::session_ops::acquire_history_lock(&preview.route(), &preview.home)?;
     let request = super::session_ops::CreateRequest {
         provider,
         preset_id,
@@ -233,6 +439,7 @@ pub(super) async fn terminal_create(
         transport,
         roe_profile,
         launch_id: launch_id.clone(),
+        worktree,
     };
     // One operation identity through retry: the dialog's launch ID fixes the
     // managed name, so a retry reconciles the same session instead of minting
@@ -244,16 +451,86 @@ pub(super) async fn terminal_create(
     // A plain terminal launch runs the account's login shell, resolved on the
     // host; provider launches never need it.
     let shell = super::session_ops::login_shell(preview.route(), &preview.home).await;
-    let plan = super::session_ops::provider_plan(
+    let hook_path = (cfg!(target_os = "linux") && preview.selected_chat_host().is_none())
+        .then(|| super::loop_breaker::hook_path(&preview.home, &name));
+    let plan = super::session_ops::provider_plan_with_hook(
         &request,
         &workspace_presets(workspace.inner()),
         &shell,
-        workspace_roe_default(workspace.inner()).as_deref(),
+        host_roe,
+        hook_path.as_deref().and_then(std::path::Path::to_str),
     )?;
     // The deployed create resolves an empty working directory to the host's
     // home and refuses a directory that does not exist; never fall back to
     // home for a path the user supplied.
     let mut plan = plan;
+    // Isolated launch: provision or reconcile the owned worktree before the
+    // session exists. The record fixes the session cwd, and `launched` means
+    // an active session already carries it, so no second agent is created.
+    // A retry re-runs prepare, which only reads state; an uncertain mutation
+    // is never replayed.
+    let worktree_operation = match request.worktree.as_ref() {
+        None => None,
+        Some(worktree) => {
+            let operation_id = worktree
+                .get("operationId")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("Invalid isolated task".to_owned())?;
+            // The managed name is derived from the launch ID; a different
+            // operation identity would name a session the record cannot
+            // reconcile.
+            if launch_id.as_deref() != Some(operation_id) {
+                return Err("Invalid isolated task".into());
+            }
+            Some(operation_id.to_owned())
+        }
+    };
+    if let Some(operation_id) = &worktree_operation {
+        let worktree = request
+            .worktree
+            .as_ref()
+            .expect("operation id came from the worktree object");
+        let preset = (!plan.preset_id.is_empty())
+            .then(|| workspace_preset_raw(workspace.inner(), &plan.preset_id, &plan.provider))
+            .flatten();
+        // The deployed payload fingerprints the raw title sliced to 100
+        // UTF-16 units and the raw instructions sliced to 20000, not the
+        // normalized session title, so a retry of the same dialog input
+        // reconciles the same record instead of failing the digest.
+        let raw_title =
+            agentc2_core::launch::slice_utf16_units(request.title.as_deref().unwrap_or(""), 100);
+        let raw_instructions = agentc2_core::launch::slice_utf16_units(
+            request.instructions.as_deref().unwrap_or(""),
+            20000,
+        );
+        let prepared = super::worktree_ops::prepare_launch(
+            operation_id,
+            worktree,
+            &plan.provider,
+            &raw_title,
+            preset.as_ref(),
+            &raw_instructions,
+            if plan.window == "chat" {
+                "chat"
+            } else {
+                "terminal"
+            },
+        )?;
+        if prepared.get("launched") == Some(&serde_json::Value::Bool(true)) {
+            // The managed session already exists and is active: attach to it
+            // instead of creating a second agent.
+            let attached = attach_session(&preview, &name, true).await.is_ok();
+            return Ok(CreateOutcome {
+                name,
+                attached,
+                error: None,
+            });
+        }
+        plan.cwd = prepared["worktree"]["path"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+    }
     if plan.cwd.is_empty() {
         plan.cwd = preview.home.to_string_lossy().into_owned();
     }
@@ -280,10 +557,37 @@ pub(super) async fn terminal_create(
             &preview.home,
             &name,
             &plan,
-            host,
+            host.clone(),
             request.conversation_id.as_deref(),
+            worktree_operation.as_deref(),
         )
         .await?;
+        if let Some(operation_id) = &worktree_operation {
+            // A stamped placeholder can exist before the worker command was
+            // delivered. For structured chat the durable receipt decides
+            // whether the create is real: only a settled receipt confirms
+            // the launch, an unknown receipt stays resolvable by retry, and
+            // a failed receipt surfaces the error. The command is never
+            // replayed.
+            let receipt = crate::chat_connect::create_receipt_state(
+                host.clone(),
+                &agentc2_core::launch::chat_command_id(&name),
+            )
+            .await?;
+            match receipt.as_deref() {
+                Some("accepted") | Some("dispatching") | Some("completed") => {}
+                Some("failed") => {
+                    return Err(
+                        "The structured chat create failed; inspect the session before retrying"
+                            .into(),
+                    );
+                }
+                _ => {
+                    return Err("The structured chat create is unresolved; the placeholder stays ready until the worker's journal settles it. Retry to resolve it — the command is never replayed.".into());
+                }
+            }
+            super::worktree_ops::confirm(operation_id, &name)?;
+        }
         // A created session is reported even when the attach fails: the user
         // must never retry a launch that already exists on the host.
         let attached = attach_session(&preview, &name, true).await.is_ok();
@@ -293,6 +597,15 @@ pub(super) async fn terminal_create(
             error: None,
         });
     }
+    if plan.install_hook
+        && agentc2_core::terminal::session_presence(preview.route(), &preview.home, &name)
+            .await
+            .map_err(|error| error.to_string())?
+            .is_none()
+    {
+        super::loop_breaker::install_hook(&preview.home, &name)
+            .map_err(|error| format!("Could not install the Claude attention hook: {error}"))?;
+    }
     let launch = super::session_ops::ProviderLaunch {
         provider: &plan.provider,
         cwd: &plan.cwd,
@@ -301,8 +614,12 @@ pub(super) async fn terminal_create(
         launch: &plan.launch,
         roe_profile: &plan.roe_profile,
         preset_id: &plan.preset_id,
+        worktree: worktree_operation.as_deref(),
     };
     super::session_ops::create_provider(preview.route(), &preview.home, &name, &launch).await?;
+    if let Some(operation_id) = &worktree_operation {
+        super::worktree_ops::confirm(operation_id, &name)?;
+    }
     // Attach through the same path as an existing session, so control and the
     // phone work. Do not pre-seed the attachment: the attach validates against
     // the live inventory. This preview created the session, so the attachment
@@ -331,22 +648,35 @@ pub struct CreateOutcome {
     pub error: Option<String>,
 }
 
-/// The host's saved ROE default for the preview's single host, exactly as the
-/// deployed `resolveRoeProfile` reads `settings.roe.hostDefaults[hostId]`.
-fn workspace_roe_default(workspace: &Option<crate::WorkspaceHandle>) -> Option<String> {
-    let settings = match workspace {
-        Some(crate::WorkspaceHandle::Snapshot(snapshot)) => Some(snapshot.settings.clone()),
-        Some(crate::WorkspaceHandle::Store(store)) => {
-            store.snapshot().map(|snapshot| snapshot.settings).ok()
-        }
-        None => None,
+/// Only the host matching the actual execution route supplies the launch default.
+pub(super) fn launch_host<'s>(
+    settings: &'s serde_json::Value,
+    route: Route<'_>,
+) -> Result<(Option<&'s str>, Option<&'s str>), String> {
+    let mut matches =
+        settings["hosts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|host| match route {
+                Route::Local => host["kind"] == "local",
+                Route::Ssh { target, port } => {
+                    host["kind"] != "local"
+                        && host["target"] == target
+                        && host["port"].as_u64().unwrap_or(22) == u64::from(port)
+                }
+            });
+    let Some(host) = matches.next() else {
+        return Ok((None, None));
     };
-    settings?
-        .get("roe")?
-        .get("hostDefaults")?
-        .get("default")?
+    if matches.next().is_some() || host["enabled"] != true {
+        return Err("Launch host is disabled or ambiguous".into());
+    }
+    let id = host["id"]
         .as_str()
-        .map(str::to_owned)
+        .filter(|id| !id.is_empty())
+        .ok_or("Invalid launch host")?;
+    Ok((Some(id), settings["roe"]["hostDefaults"][id].as_str()))
 }
 
 /// The deployed working-directory check: the directory must exist on the host
@@ -421,7 +751,7 @@ fn forget_stopped_session(workspace: &Option<crate::WorkspaceHandle>, name: &str
         let referenced = document
             .get(field)
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|key| references(key));
+            .is_some_and(&references);
         if referenced {
             document[field] = serde_json::Value::Null;
         }
@@ -652,13 +982,23 @@ pub(super) async fn terminal_rename(
 #[tauri::command]
 pub(super) async fn terminal_inventory(
     preview: State<'_, Preview>,
+    workspace: State<'_, Option<crate::WorkspaceHandle>>,
+    oporders: State<'_, Arc<crate::oporders::OpOrders>>,
 ) -> Result<Vec<TmuxSession>, String> {
     let _listing = preview
         .listing
         .try_read()
         .map_err(|_| "Session refresh already running")?;
-    let sessions = preview.inventory().await?;
-    Ok(with_activity(&preview, sessions))
+    let sessions = preview.inventory().await;
+    if cfg!(target_os = "linux")
+        && matches!(preview.route(), Route::Local)
+        && let Some(crate::WorkspaceHandle::Store(store)) = workspace.inner()
+    {
+        oporders
+            .inner()
+            .observe_local(Arc::clone(store), sessions.is_ok());
+    }
+    Ok(with_activity(&preview, sessions?))
 }
 
 #[tauri::command]
@@ -666,21 +1006,37 @@ pub(super) async fn terminal_attach(
     preview: State<'_, Preview>,
     id: String,
 ) -> Result<Vec<TmuxSession>, String> {
-    // The room selects by the workspace key (`host/session`): on the local
-    // route only a `local/` prefix may attach, so a same-named session on
-    // another host can never receive this route's keystrokes. On the SSH
-    // route the inventory is already that host's, so a prefix is stripped
-    // after validation.
-    let id = match id.split_once('/') {
-        Some((host, suffix)) if host == "local" || preview.ssh.is_some() => suffix.to_owned(),
-        Some((host, _)) => {
-            return Err(format!(
-                "This session belongs to host \"{host}\"; the preview route is local and cannot reach it"
-            ));
-        }
-        None => id,
-    };
-    attach_session(&preview, &id, false).await
+    attach_session(
+        &preview,
+        attachment_name(&id, preview.ssh.is_some())?,
+        false,
+    )
+    .await
+}
+
+fn attachment_name(id: &str, ssh: bool) -> Result<&str, String> {
+    // The preview does not yet bind saved workspace host IDs to SSH routes.
+    // Require a selection from the live inventory on SSH, even for a saved
+    // `local/` anchor whose suffix happens to match a remote session name.
+    match id.split_once('/') {
+        Some(("local", name)) if !ssh => Ok(name),
+        Some(_) => Err("The selected workspace host is not bound to this preview route".into()),
+        None => Ok(id),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn refuse_same_named_anchors_from_unbound_hosts() {
+    let name = "hq-123456789abc";
+    assert_eq!(attachment_name(name, true).unwrap(), name);
+    assert_eq!(
+        attachment_name(&format!("local/{name}"), false).unwrap(),
+        name
+    );
+    assert!(attachment_name(&format!("local/{name}"), true).is_err());
+    assert!(attachment_name(&format!("other-host/{name}"), true).is_err());
+    assert!(attachment_name(&format!("other-host/{name}"), false).is_err());
 }
 
 /// Attach to a live session. `managed` marks an attachment this preview
@@ -720,7 +1076,7 @@ async fn attach_session(
         .as_ref()
         .is_some_and(|terminal| terminal.name == id && terminal.stream.is_some());
     if already_attached {
-        return Ok(with_activity(&preview, sessions));
+        return Ok(with_activity(preview, sessions));
     }
     // A session this preview created keeps its managed flag across a detach
     // and re-attach: the flag authorizes stop, and dropping it on re-attach
@@ -752,7 +1108,7 @@ async fn attach_session(
     // The samples come from the observer this attach created, because output
     // that arrived before the shared handle was published still belongs here.
     let activity = observer.activity();
-    Ok(with_activity_samples(sessions, &preview, activity))
+    Ok(with_activity_samples(sessions, preview, activity))
 }
 
 /// Stamp the attached row with activity samples; every other row has none.
@@ -848,6 +1204,7 @@ async fn reset_attachment(preview: &Preview, reconnect: bool) -> Result<(), Stri
         terminal.filter(|_| reconnect).map(|mut terminal| {
             terminal.view = None;
             terminal.stream = None;
+            terminal.attachment = Arc::new(());
             terminal
         })
     })
@@ -947,12 +1304,14 @@ impl Terminal {
     fn new(name: String) -> Self {
         Self {
             name,
+            attachment: Arc::new(()),
             shared: None,
             input: None,
             history: None,
             stream: None,
             view: None,
             managed: false,
+            forwards: Vec::new(),
         }
     }
 
@@ -1148,6 +1507,37 @@ fn send_input(state: &mut Option<Terminal>, command: Input) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sitrep_and_exercise_use_the_verified_local_host_default() {
+        use serde_json::json;
+        let settings = json!({"hosts":[{"id":"default","kind":"ssh","target":"remote.test","port":22,"enabled":true}, {"id":"local-practice","kind":"local","enabled":true}], "roe":{"hostDefaults":{"default":"full","local-practice":"gated"}}});
+        let (host, profile) = launch_host(&settings, Route::Local).unwrap();
+        assert_eq!(host, Some("local-practice"));
+        for (slug, provider) in [("sitrep-fixture", "claude"), ("exercise-1", "codex")] {
+            let id = "9".repeat(32);
+            let mut worktree = json!({"operationId":id,"repository":"/fixture","baseRef":"HEAD","slug":slug,"expectedWorktreeRevision":"absent"});
+            if slug == "sitrep-fixture" {
+                worktree["sitrep"] = json!({"source":{"name":"hq-123456789abc"}});
+            }
+            let request = super::super::session_ops::CreateRequest {
+                provider: Some(provider.into()),
+                worktree: Some(worktree),
+                launch_id: Some(id),
+                ..Default::default()
+            };
+            let plan = super::super::session_ops::provider_plan_with_hook(
+                &request,
+                &[],
+                "/bin/sh",
+                profile,
+                None,
+            )
+            .unwrap();
+            assert_eq!(plan.roe_profile, "gated", "{slug}");
+            assert!(!plan.launch.contains("--dangerously"), "{slug}");
+        }
+    }
 
     #[test]
     fn shared_terminal_cannot_be_detached() {

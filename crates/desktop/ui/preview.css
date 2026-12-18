@@ -4,6 +4,15 @@ body { margin: 0; }
 /* Header, the optional create form, then the content; the form row collapses
    when hidden so the content keeps the remaining space. */
 main { box-sizing: border-box; height: 100dvh; display: grid; grid-template-rows: auto auto minmax(0, 1fr); gap: 0.75rem; padding: 1rem; }
+main:not(.situation-room):has(> .session-tool-shelf) { grid-template-rows: auto auto minmax(0, 1fr) auto; }
+main:has(> .session-tool-shelf) > .preview-content { grid-row: 3; }
+main.situation-room:has(> .session-tool-shelf) { grid-template-rows: 3.5rem minmax(0, 1fr) auto auto auto; }
+main.situation-room.fullscreen:has(> .session-tool-shelf) { grid-template-rows: minmax(0, 1fr) auto auto auto; }
+.session-tool-shelf { grid-row: -2; max-height: 52dvh; overflow: auto; padding: 0.5rem; border: 1px solid #365752; border-radius: 0.4rem; }
+.session-tool-shelf summary { cursor: pointer; padding: 0.25rem; }
+.session-tool-shelf label { display: block; margin: 0.25rem 0; }
+.session-tool-shelf button { margin: 0.25rem 0.25rem 0 0; }
+.session-tool-shelf pre { overflow-wrap: anywhere; }
 h1 { margin: 0; font-size: 1.15rem; }
 p { margin: 0.25rem 0 0; color: #a9c8c2; }
 .preview-content { min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
@@ -221,3 +230,16 @@ main.situation-room.fullscreen .room-body { grid-template-columns: minmax(0, 1fr
 }
 .orchestration-empty,
 .orchestration-row { color: #7d8fa2; margin: 4px 0; }
+/* Issue 101: isolated-worktree launch input and the live diff drawer. */
+.worktree-records { display: flex; flex-direction: column; gap: 0.4rem; flex-basis: 100%; }
+.worktree-row { display: flex; align-items: center; gap: 0.5rem; border: 1px solid #365752; border-radius: 0.3rem; padding: 0.3rem 0.4rem; }
+.worktree-row span { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+.worktree-row code { font-size: 0.8rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.worktree-row small { color: #7fa39c; font-size: 0.75rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.diff-drawer { border-top: 1px solid #365752; padding: 0.5rem; display: flex; flex-direction: column; gap: 0.5rem; }
+.diff-header { display: flex; align-items: center; gap: 0.5rem; }
+.diff-header em { color: #7fa39c; font-size: 0.8rem; }
+.diff-files { display: flex; gap: 0.4rem; flex-wrap: wrap; }
+.diff-content { display: flex; flex-direction: column; gap: 0.4rem; min-width: 0; }
+.diff-content pre { overflow-x: auto; margin: 0; }
+.diff-hunk-actions { display: flex; gap: 0.4rem; }

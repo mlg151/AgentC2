@@ -39,7 +39,52 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   term.loadAddon(fit);
   container.hidden = false;
   term.open(container);
-  const write = data => new Promise(resolve => term.write(data, resolve));
+  const tools = document.createElement('div');
+  tools.setAttribute('aria-label', 'Development URLs');
+  container.before(tools);
+  const detected = new Set();
+  const decoder = new TextDecoder();
+  let carry = '';
+  function feedUrls(data) {
+    const plain = (carry + (typeof data === 'string' ? data : decoder.decode(data, { stream: true }))).slice(-4096).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+    carry = plain.slice(-2048);
+    for (const match of plain.matchAll(/https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):\d{1,5}(?:[/?#][^\s<>"'`\\\x00-\x1f]*)?(?=[\s<>"'`\\\x00-\x1f),;\]])/gi)) {
+      const url = match[0].replace(/[),.;!?]+$/, '');
+      if (detected.size >= 8 || detected.has(url)) continue;
+      let port;
+      try { port = new URL(url).port || (url.toLowerCase().startsWith('https') ? '443' : '80'); } catch { continue; }
+      if (port === '0') continue;
+      detected.add(url);
+      const button = document.createElement('button');
+      const field = document.createElement('input');
+      field.hidden = true;
+      field.readOnly = true;
+      field.setAttribute('aria-label', 'Local development URL');
+      field.onfocus = () => field.select();
+      button.type = 'button';
+      button.textContent = `Tunnel :${port}`;
+      button.onclick = async () => {
+        button.disabled = true;
+        field.hidden = true;
+        try {
+          field.value = await invoke('terminal_dev_url', { name: frame.name, url });
+          if (signal.aborted) return;
+          field.hidden = false;
+          field.focus();
+          button.textContent = `Tunnel :${port}`;
+          setStatus('Development URL ready. Open the selected link in your browser.');
+        } catch (error) {
+          if (!signal.aborted) setStatus(String(error));
+          button.textContent = `Retry :${port}`;
+        } finally { button.disabled = false; }
+      };
+      tools.append(button, field);
+    }
+  }
+  const write = data => {
+    feedUrls(data);
+    return new Promise(resolve => term.write(data, resolve));
+  };
   let acceptingInput = false;
   let inputFailed = false;
   let pendingInput = 0;
@@ -84,6 +129,47 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
     });
   }
 
+  let uploadingImage = false;
+  async function pasteImage(event) {
+    if (!event.isTrusted || signal.aborted || !acceptingInput || inputFailed) return;
+    const clipboard = event.clipboardData;
+    const image = [...(clipboard?.files || [])].find(file => ['image/png', 'image/jpeg'].includes(file.type))
+      || [...(clipboard?.items || [])].find(item => ['image/png', 'image/jpeg'].includes(item.type))?.getAsFile();
+    if (!image) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (uploadingImage) return;
+    if (image.size > 8 * 1024 * 1024) { setStatus('Clipboard PNG exceeds 8 MB.'); return; }
+    uploadingImage = true;
+    const name = frame.name;
+    try {
+      let png = image;
+      if (image.type === 'image/jpeg') {
+        const bitmap = await createImageBitmap(image);
+        try {
+          if (!bitmap.width || !bitmap.height || bitmap.width > 10_000 || bitmap.height > 10_000 || bitmap.width * bitmap.height > 24_000_000) throw new Error('Clipboard image dimensions are too large');
+          const canvas = document.createElement('canvas');
+          canvas.width = bitmap.width;
+          canvas.height = bitmap.height;
+          canvas.getContext('2d').drawImage(bitmap, 0, 0);
+          png = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+        } finally { bitmap.close(); }
+      }
+      if (!png || png.size > 8 * 1024 * 1024) throw new Error('Clipboard PNG is invalid or exceeds 8 MB');
+      const encoded = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).split(',')[1]);
+        reader.onerror = () => reject(new Error('Could not read clipboard image'));
+        reader.readAsDataURL(png);
+      });
+      await inputQueue;
+      if (signal.aborted || !acceptingInput) return;
+      await invoke('terminal_paste_image', { name, png: encoded, bracketed: term.modes.bracketedPasteMode });
+      if (!signal.aborted) setStatus('Image path inserted. Review it before submitting.');
+    } catch (error) { if (!signal.aborted) setStatus(`Image paste stopped: ${error}`); }
+    finally { uploadingImage = false; }
+  }
+  container.addEventListener('paste', pasteImage, true);
   term.onData(data => input(encoder.encode(data)));
   term.onBinary(data => input(Uint8Array.from(data, char => char.charCodeAt(0))));
   const observer = new ResizeObserver(() => { void resize(); });
@@ -146,6 +232,8 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
     acceptingInput = false;
     term.options.disableStdin = true;
     observer.disconnect();
+    tools.remove();
+    container.removeEventListener('paste', pasteImage, true);
     // Do not let a write or resize for this view reach the next attachment.
     await Promise.all([inputQueue, resizing]);
     term.dispose();

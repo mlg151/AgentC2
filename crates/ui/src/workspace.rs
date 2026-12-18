@@ -34,6 +34,10 @@ pub(super) struct Session {
     /// reports samples.
     #[serde(default)]
     activity: Vec<usize>,
+    /// The isolated worktree operation this session carries (`@hq_worktree`);
+    /// empty for a plain launch.
+    #[serde(default)]
+    worktree_operation: String,
 }
 
 impl Session {
@@ -55,6 +59,10 @@ impl Session {
 
     pub(super) fn provider(&self) -> &str {
         &self.provider
+    }
+
+    pub(super) fn worktree_operation(&self) -> &str {
+        &self.worktree_operation
     }
 
     pub(super) fn kind(&self) -> &str {
@@ -433,12 +441,14 @@ enum Export {
 
 /// Status of the settings and layout saves: same shape as `Export`, kept
 /// separate so a metadata save and a settings save never block each other.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum SectionStatus {
     Ready,
     Saving,
     Saved,
-    Failed,
+    /// A save the store refused, carrying the reason so the operator can act on
+    /// it (a stale draft says to reload).
+    Failed(String),
 }
 
 enum MetadataEdit {
@@ -460,6 +470,11 @@ pub(super) fn workspace_panel(
     // metadata and situation so neither is lost.
     let settings_draft: RwSignal<Option<Value>> =
         RwSignal::new(workspace.with_untracked(|workspace| workspace.settings.clone()));
+    // The settings this draft was edited against. A peer update can land between
+    // load and save; sending the original lets the store reject a stale draft
+    // instead of committing it as a fresh local revision.
+    let settings_base: RwSignal<Option<Value>> =
+        RwSignal::new(workspace.with_untracked(|workspace| workspace.settings.clone()));
     let layout_selected: RwSignal<Option<String>> =
         RwSignal::new(workspace.with_untracked(|workspace| workspace.selected_key.clone()));
     let settings_status = RwSignal::new(SectionStatus::Ready);
@@ -479,21 +494,27 @@ pub(super) fn workspace_panel(
                         command: Function,
                         payload: Value,
                         reload: Function,
-                        workspace: RwSignal<Workspace>| {
+                        workspace: RwSignal<Workspace>,
+                        saved: Callback<Value>| {
         status.set(SectionStatus::Saving);
         let reply = serde_json::to_string(&payload)
             .ok()
             .and_then(|text| js_sys::JSON::parse(&text).ok())
             .map(|value| command.call1(&JsValue::UNDEFINED, &value));
         let Some(Ok(reply)) = reply else {
-            status.set(SectionStatus::Failed);
+            status.set(SectionStatus::Failed(String::new()));
             return;
         };
         spawn_local(async move {
-            if JsFuture::from(Promise::resolve(&reply)).await.is_err() {
-                status.set(SectionStatus::Failed);
-                return;
-            }
+            let committed = match JsFuture::from(Promise::resolve(&reply)).await {
+                Ok(value) => value,
+                Err(error) => {
+                    // A refusal carries its reason, including "reload before
+                    // saving"; dropping it leaves the operator with "Failed" only.
+                    status.set(SectionStatus::Failed(error.as_string().unwrap_or_default()));
+                    return;
+                }
+            };
             status.set(SectionStatus::Saved);
             if let Ok(reply) = reload.call0(&JsValue::UNDEFINED)
                 && let Ok(value) = JsFuture::from(Promise::resolve(&reply)).await
@@ -502,6 +523,15 @@ pub(super) fn workspace_panel(
             {
                 workspace.set(fresh);
             }
+            // Re-arm from the value the store committed. A peer update landing
+            // during the reload must not become the baseline for a draft the
+            // operator is still holding, or the next save would erase it.
+            if let Some(settings) = committed
+                .as_string()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            {
+                saved.run(settings);
+            }
             status.set(SectionStatus::Ready);
         });
     };
@@ -509,16 +539,19 @@ pub(super) fn workspace_panel(
     // js_sys::Function is Clone but not Copy, so clone before the captures.
     let reload_for_settings = reload_workspace.clone();
     let reload_for_layout = reload_workspace.clone();
+    let save_base = Callback::new(move |committed: Value| settings_base.set(Some(committed)));
     let save_settings = Callback::new(move |()| {
         let Some(draft) = settings_draft.get_untracked() else {
             return;
         };
+        let previous = settings_base.get_untracked();
         save_section(
             settings_status,
             save_settings_fn.clone(),
-            draft,
+            serde_json::json!({ "settings": draft, "previous": previous }),
             reload_for_settings.clone(),
             workspace,
+            save_base,
         );
     });
     let save_layout = Callback::new(move |()| {
@@ -555,20 +588,36 @@ pub(super) fn workspace_panel(
             payload,
             reload_for_layout.clone(),
             workspace,
+            Callback::new(|_| {}),
         );
     });
     // Draft mutations for the settings editor: every input writes straight
     // into the draft, so "Save settings" sends exactly what is on screen.
     let edit_setting = move |array_key: &str, index: usize, field: &str, new_value: Value| {
         settings_draft.update(|draft| {
-            if let Some(value) = draft
+            if let Some(item) = draft
                 .as_mut()
                 .and_then(|draft| draft.get_mut(array_key))
                 .and_then(Value::as_array_mut)
                 .and_then(|items| items.get_mut(index))
-                .and_then(|item| item.get_mut(field))
+                .and_then(Value::as_object_mut)
             {
-                *value = new_value;
+                item.insert(field.to_owned(), new_value);
+            }
+        });
+    };
+    let edit_loop = move |index: usize, field: &str, enabled: bool| {
+        settings_draft.update(|draft| {
+            if let Some(preset) = draft
+                .as_mut()
+                .and_then(|draft| draft["presets"].as_array_mut())
+                .and_then(|presets| presets.get_mut(index))
+                .filter(|preset| preset["provider"] == "claude")
+            {
+                if !preset["loopBreaker"].is_object() {
+                    preset["loopBreaker"] = json!({});
+                }
+                preset["loopBreaker"][field] = json!(enabled);
             }
         });
     };
@@ -616,6 +665,9 @@ pub(super) fn workspace_panel(
                     "name": "New preset",
                     "provider": "codex",
                     "command": "codex",
+                    "args": "",
+                    "cwd": "",
+                    "instructions": "",
                 }));
             }
         });
@@ -731,6 +783,12 @@ pub(super) fn workspace_panel(
                         }
                         matches += 1;
                         let project_input = project.to_owned();
+                        let notes_input = if writable {
+                            workspace.metadata_raw.as_ref().and_then(|map| map.get(&unit.key))
+                                .and_then(|entry| entry.get("notes")).and_then(Value::as_str).unwrap_or_default().to_owned()
+                        } else {
+                            String::new()
+                        };
                         let project = (!project.is_empty()).then(|| format!(" · {project}"));
                         Some(view! {
                             <li><strong>{title.clone()}</strong><small>{unit.provider.clone()}{project}{pinned.then_some(" · Pinned")}</small>
@@ -760,15 +818,15 @@ pub(super) fn workspace_panel(
                                             </form>
                                         </details>
                                         <details>
-                                            <summary>"Replace notes"</summary>
-                                            <p>{if writable { "Saved notes aren’t shown here. Saving replaces the stored notes. Leave blank to clear them." } else { "Saved notes aren’t shown. This replaces them only in the new copy. Leave blank to clear them." }}</p>
+                                            <summary>{if writable { "Notes & handoff" } else { "Replace notes" }}</summary>
+                                            <p>{if writable { "Leave blank to clear the saved notes." } else { "This replaces notes only in the new copy. Leave blank to clear them." }}</p>
                                             <form on:submit=move |event| {
                                                 event.prevent_default();
                                                 if let Some(notes) = notes.get_untracked() {
                                                     save.run((notes_key.clone(), MetadataEdit::Notes(notes.value())));
                                                 }
                                             }>
-                                                <label>"Replacement notes"<textarea maxlength="20000" rows="3" node_ref=notes disabled=busy /></label>
+                                                <label>{if writable { "Handoff notes" } else { "Replacement notes" }}<textarea maxlength="20000" rows="3" prop:value=notes_input node_ref=notes disabled=busy /></label>
                                                 <button type="submit" disabled=busy>{if writable { "Save notes" } else { "Export notes copy" }}</button>
                                             </form>
                                         </details>
@@ -894,11 +952,27 @@ pub(super) fn workspace_panel(
                                 on:input=move |event| {
                                     edit_setting("presets", index, "name", json!(event_target_value(&event)));
                                 } /></label>
+                        <label>"Provider "
+                            <select prop:value=preset["provider"].as_str().unwrap_or_default().to_owned()
+                                on:change=move |event| edit_setting("presets", index, "provider", json!(event_target_value(&event)))>
+                                <option value="codex">"Codex"</option>
+                                <option value="claude">"Claude"</option>
+                                <option value="antigravity">"Antigravity"</option>
+                                <option value="opencode">"OpenCode"</option>
+                            </select></label>
                         <label for=command_for>"Command "
                             <input id=command_input type="text" maxlength="200" prop:value=command
                                 on:input=move |event| {
                                     edit_setting("presets", index, "command", json!(event_target_value(&event)));
                                 } /></label>
+                        {(preset["provider"] == "claude").then(|| view! {
+                            <label><input type="checkbox" prop:checked=preset["attentionHooks"] == true
+                                on:change=move |event| edit_setting("presets", index, "attentionHooks", json!(event_target_checked(&event))) />"Claude attention hooks"</label>
+                            <label><input type="checkbox" prop:checked=preset["loopBreaker"]["enabled"] == true
+                                on:change=move |event| edit_loop(index, "enabled", event_target_checked(&event)) />"Detect repeated confirmed failures"</label>
+                            <label><input type="checkbox" prop:checked=preset["loopBreaker"]["autoInterrupt"] == true
+                                on:change=move |event| edit_loop(index, "autoInterrupt", event_target_checked(&event)) />"Electron: automatically interrupt the attached faulted Claude terminal (Rust observes only; it never sends the interrupt)"</label>
+                        })}
                         <button type="button" on:click=move |_| remove_setting("presets", index)>"Remove preset"</button>
                     </li>
                 }
@@ -937,10 +1011,12 @@ pub(super) fn workspace_panel(
                     aria-label="Save the workspace layout"
                     on:click=move |_| save_layout.run(())>"Save layout"</button>
                 <p role="status">{move || match layout_status.get() {
-                    SectionStatus::Ready => "Select a tab, then save to commit the layout to the workspace file.",
-                    SectionStatus::Saving => "Saving the workspace layout…",
-                    SectionStatus::Saved => "Workspace layout saved.",
-                    SectionStatus::Failed => "Could not save the layout. The workspace is unchanged.",
+                    SectionStatus::Ready => "Select a tab, then save to commit the layout to the workspace file.".to_owned(),
+                    SectionStatus::Saving => "Saving the workspace layout…".to_owned(),
+                    SectionStatus::Saved => "Workspace layout saved.".to_owned(),
+                    SectionStatus::Failed(reason) if reason.is_empty() =>
+                        "Could not save the layout. The workspace is unchanged.".to_owned(),
+                    SectionStatus::Failed(reason) => reason,
                 }}</p>
             })}
             <h3>"Cached roster"</h3>
@@ -969,10 +1045,12 @@ pub(super) fn workspace_panel(
                     <button type="submit" disabled=section_busy
                         aria-label="Save the workspace settings">"Save settings"</button>
                     <p role="status">{move || match settings_status.get() {
-                        SectionStatus::Ready => "Settings changes save to the workspace file.",
-                        SectionStatus::Saving => "Saving the workspace settings…",
-                        SectionStatus::Saved => "Workspace settings saved.",
-                        SectionStatus::Failed => "Could not save the settings. The workspace is unchanged.",
+                        SectionStatus::Ready => "Settings changes save to the workspace file.".to_owned(),
+                        SectionStatus::Saving => "Saving the workspace settings…".to_owned(),
+                        SectionStatus::Saved => "Workspace settings saved.".to_owned(),
+                        SectionStatus::Failed(reason) if reason.is_empty() =>
+                            "Could not save the settings. The workspace is unchanged.".to_owned(),
+                        SectionStatus::Failed(reason) => reason,
                     }}</p>
                 </form>
             })}
