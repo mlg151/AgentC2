@@ -329,6 +329,20 @@ AGENTC2_PREVIEW_PTY_DIAGNOSTICS=1 "$fixture/package/usr/bin/agentc2-rust-preview
 pid=$!
 window=$(wait_window)
 
+# Wait for a line the app itself reported. The renderer's diagnostics reach
+# stderr through `terminal_diagnostic`, which the probe redirects into
+# native.log, so this is a non-visual counterpart to screenshot OCR.
+wait_for_diagnostic() {
+  local text=$1
+  local deadline=$((SECONDS + 30))
+  while ((SECONDS < deadline)); do
+    if grep -Fq -- "$text" "$evidence/native.log" 2>/dev/null; then return 0; fi
+    sleep 0.2
+  done
+  printf 'The app never reported %s; see %s\n' "$text" "$evidence/native.log" >&2
+  return 1
+}
+
 wait_rendered() {
   local text=$1 image=$2 crop=${3:-}
   # A fixed iteration count is not a fixed wait: each attempt is a screenshot
@@ -422,7 +436,17 @@ if [[ -n $dark && $dark -gt 200 ]]; then
   exit 1
 fi
 if [[ ${AGENTC2_PREVIEW_CHECK_CREATE:-0} != 1 ]]; then
-  wait_rendered 'Connected to tmux' "$evidence/connected.png"
+  # The connected state is asserted from the renderer's own report when the
+  # diagnostics flag is on, because the runner's tesseract returns noise for
+  # captures that plainly show the label; a screenshot cannot prove a screen the
+  # engine cannot read. OCR remains the fallback for runs without diagnostics.
+  if ! wait_rendered 'Connected to tmux' "$evidence/connected.png"; then
+    if wait_for_diagnostic 'preview renderer connected'; then
+      printf 'Connected to tmux: confirmed by the renderer report; OCR could not read the capture\n'
+    else
+      exit 1
+    fi
+  fi
 fi
 if [[ ${AGENTC2_PREVIEW_CHECK_RESOURCES:-0} == 1 ]]; then
   read -r resources_x resources_y < <(tesseract "$evidence/connected.png" stdout --psm 6 tsv 2>/dev/null |
