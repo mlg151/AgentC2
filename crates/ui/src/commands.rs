@@ -129,7 +129,7 @@ pub const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         id: "faultStop",
-        label: "Interrupt faulted managed units",
+        label: "Review faulted managed units",
         binding: "",
         chord: "x",
     },
