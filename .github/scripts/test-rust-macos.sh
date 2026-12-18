@@ -179,7 +179,26 @@ for format in dmg zip; do
   client_pid=${BASH_REMATCH[1]} cols=${BASH_REMATCH[2]} rows=${BASH_REMATCH[3]}
   # 100x30 is the attachment seed, but may also be the initial fit on this
   # display. What is required is that the window resize reaches the session.
-  echo "Resizing mapped $format window"
+  # Let the app's own first fit land before measuring, so the resize below
+  # cannot be satisfied by the automatic fit that runs at startup.
+  settle=''
+  for _ in {1..40}; do
+    next=$("${server[@]}" list-clients -t "=$session" -F "$client_format")
+    if [[ $next == "$before" ]]; then
+      if [[ -z $settle ]]; then settle=1; else break; fi
+    else
+      settle=''
+      before=$next
+      if [[ $before =~ $dimensions ]]; then
+        client_pid=${BASH_REMATCH[1]} cols=${BASH_REMATCH[2]} rows=${BASH_REMATCH[3]}
+      fi
+    fi
+    sleep 0.25
+  done
+  if [[ -z $settle ]]; then
+    echo "$format preview never settled on a client size; see $evidence/$format-resize.txt" >&2; exit 1
+  fi
+  echo "Resizing mapped $format window (settled at $before)"
   bounded 15 "$fixture/window-probe" resize "$pid"
   # A client bound to the pane owns the session size, and tmux will not resize
   # it from under it, so a preview fit releases the client and attaches its
