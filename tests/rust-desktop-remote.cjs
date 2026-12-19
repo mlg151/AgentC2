@@ -695,6 +695,10 @@ for label, role, action in json.loads(sys.argv[2]):
         await get('/api/v1/state', { Cookie: cookie }) === 200);
       assert.equal(await get('/api/v1/state'), 401);
       assert.equal((await health()).bootId, worker.bootId);
+      if (process.env.AGENTC2_PREVIEW_REQUIRE_UPDATES === '1') {
+        nativeControls(window, [['Updates', 'PUSH_BUTTON', 'click'], ['Close', 'PUSH_BUTTON', 'click']]);
+        console.log('PASS installed Rust AppImage exposes the native signed update dialog');
+      }
       shortcut(window, 'ctrl+q');
       await until('updated Rust AppImage exits on request', async () => await offline() && !mappedWindow());
       updaterDesktopPid = undefined;

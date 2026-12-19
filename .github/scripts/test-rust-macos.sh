@@ -109,7 +109,7 @@ const directory = path.join(fixture, 'deployed-profile');
 const installed = path.join(fixture, 'Applications', 'AgentC2.app');
 const current = path.join(installed, 'Contents', 'MacOS', 'AgentC2');
 const paneIdentity = () => execFileSync('tmux', ['display-message', '-pt', '=mac-migration:', '#{session_id}/#{pane_id}/#{pane_pid}'], { encoding: 'utf8' }).trim();
-const env = { ...process.env, AGENTC2_DATA_DIR: directory, AGENT_HQ_DATA_DIR: '' };
+const env = { ...process.env, AGENTC2_DATA_DIR: directory, AGENT_HQ_DATA_DIR: '', AGENTC2_PREVIEW_PTY_DIAGNOSTICS: '1' };
 for (const host of workspace.settings.hosts) host.enabled = host.id === 'local';
 const markerKey = 'local/tmux:mac-migration';
 const marker = { pinned: true, project: 'Native upgrade fixture', notes: 'Keep this paired workspace' };
@@ -151,9 +151,12 @@ async function main() {
     const exited = once(desktop, 'exit');
     try {
       const deadline = Date.now() + 20000;
-      while (await status(cookie) !== 200) {
+      let pairedStatus;
+      while ((pairedStatus = await status(cookie)) !== 200) {
         assert.equal(desktop.exitCode, null, `${phase} exited during startup`);
-        assert.ok(Date.now() < deadline, `${phase} did not accept the deployed pairing`);
+        if (Date.now() >= deadline) {
+          assert.fail(`${phase} did not accept the deployed pairing (paired HTTP status ${pairedStatus}, unpaired status ${await status()}, invitation directory ${fs.existsSync(path.join(directory, 'companion-invitations'))})`);
+        }
         await delay(200);
       }
       assert.equal(await status(), 401, `${phase} must enforce pairing`);

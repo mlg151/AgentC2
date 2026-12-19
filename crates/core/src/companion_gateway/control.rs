@@ -203,6 +203,10 @@ impl RemoteControl {
         if !*stopped.borrow() {
             state.claim_pending = self.store.access().enabled();
             Self::stop_listener(&mut state);
+            if std::env::var_os("AGENTC2_PREVIEW_PTY_DIAGNOSTICS").as_deref() == Some("1".as_ref())
+            {
+                eprintln!("desktop companion listener: {error}");
+            }
             self.store.set_error(error);
         }
     }

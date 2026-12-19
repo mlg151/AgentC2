@@ -65,6 +65,8 @@ The rehearsal uses `dpkg` and `update-alternatives` in a private filesystem. It 
 
 Build the AppImage with its own candidate configuration on Debian 12 or another supported baseline with WebKitGTK 4.1. This configuration points the launcher at the binary inside the AppImage. Build the frontend with `umask 022` so the packaged assets are readable by the user who runs the AppImage. Set `AGENTC2_LEGACY_APPIMAGE` to the verified v0.4.19 AppImage and use the same display, accessibility, and Chromium prerequisites as for the Debian rehearsal.
 
+Build the Linux packaging image with `docker build -f scripts/rust-linux.Dockerfile -t agentc2-rust-linux scripts`. Use a writable archive of the candidate commit and run `npm ci --ignore-scripts` inside the image. `scripts/setup-rust-preview.sh` installs the Rust WASM target and the matching `wasm-bindgen` CLI if building the frontend there. The image runs AppImage packaging tools in extraction mode so the container needs no FUSE device. Use the native Windows and macOS runners for their respective installers and smoke checks.
+
 ```bash
 umask 022
 npm run build:rust-preview

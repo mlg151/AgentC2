@@ -1,7 +1,7 @@
 export async function installUpdates(invoke) {
   const call = action => invoke('desktop_update', { action });
   const initial = await call('state');
-  const toolbar = document.querySelector('[data-terminal-controls]');
+  const toolbar = document.querySelector('main > header');
   if (!initial || !toolbar) return;
 
   const button = document.createElement('button');
