@@ -12,21 +12,33 @@ if [[ ${2:-} == --candidate ]]; then
   identifier=com.agentc2.desktop
   candidate_version=$(node -p 'require("./package.json").version')
 fi
-dmgs=("$bundle"/dmg/*.dmg)
-if ((${#dmgs[@]} != 1)) || [[ ! -s ${dmgs[0]:-} ]]; then
-  echo "Expected exactly one nonempty DMG under $bundle/dmg" >&2; exit 1
-fi
-if [[ ! -d "$bundle/macos/$product.app" ]]; then
-  echo "Missing app bundle for ZIP: $bundle/macos/$product.app" >&2; exit 1
-fi
-
 mkdir -p test-results/rust-macos
 evidence="$PWD/test-results/rust-macos"
 retained="${RUNNER_TEMP:?}/rust-tested-packages"
+mkdir -p "$retained"
+zip="$retained/$product.zip"
+if [[ ${3:-} == --retained ]]; then
+  dmgs=("$retained"/*.dmg)
+  if ((${#dmgs[@]} != 1)) || [[ ! -s ${dmgs[0]:-} || ! -s $zip ]]; then
+    echo "Expected one retained DMG and $product.zip" >&2; exit 1
+  fi
+  dmg=${dmgs[0]}
+  (cd "$retained" && shasum -a 256 -c SHA256SUMS.txt)
+else
+  dmgs=("$bundle"/dmg/*.dmg)
+  if ((${#dmgs[@]} != 1)) || [[ ! -s ${dmgs[0]:-} ]]; then
+    echo "Expected exactly one nonempty DMG under $bundle/dmg" >&2; exit 1
+  fi
+  if [[ ! -d "$bundle/macos/$product.app" ]]; then
+    echo "Missing app bundle for ZIP: $bundle/macos/$product.app" >&2; exit 1
+  fi
+  dmg="$retained/${dmgs[0]##*/}"
+  cp -p "${dmgs[0]}" "$dmg"
+  ditto -c -k --keepParent "$bundle/macos/$product.app" "$zip"
+  (cd "$retained" && shasum -a 256 "${dmg##*/}" "${zip##*/}" >SHA256SUMS.txt)
+fi
 fixture=$(mktemp -d /tmp/agentc2-macos.XXXXXX)
 mount="$fixture/mounted"
-zip="$retained/$product.zip"
-dmg="$retained/${dmgs[0]##*/}"
 pid=''
 mounted=0
 # A private tmux server for the fixture and the real packaged attachment.
@@ -65,11 +77,8 @@ trap cleanup EXIT
 
 # Tauri delivers the .app separately; produce the zip with macOS's bundle-aware
 # archiver, then launch from each unpacked format, never from target/debug.
-mkdir -p "$retained" "$mount" "$fixture/from-dmg" "$fixture/from-zip" "$fixture/tmux-$(id -u)"
+mkdir -p "$mount" "$fixture/from-dmg" "$fixture/from-zip" "$fixture/tmux-$(id -u)"
 chmod 700 "$fixture/tmux-$(id -u)"
-cp -p "${dmgs[0]}" "$dmg"
-ditto -c -k --keepParent "$bundle/macos/$product.app" "$zip"
-(cd "$retained" && shasum -a 256 "${dmg##*/}" "${zip##*/}" >SHA256SUMS.txt)
 echo 'Mounting retained DMG'
 bounded 90 hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg" </dev/null >"$evidence/mount.log" 2>&1
 mounted=1
@@ -124,18 +133,21 @@ case "input":
         info[kCGWindowOwnerPID as String] as? Int == Int(pid)
             && info[kCGWindowLayer as String] as? Int == 0
     })?[kCGWindowBounds as String] as? [String: Double],
-          let x = bounds["X"], let y = bounds["Y"], let width = bounds["Width"] else {
+          let x = bounds["X"], let y = bounds["Y"], let width = bounds["Width"], let height = bounds["Height"] else {
         fail("Cannot find the packaged app window for terminal focus")
     }
     // Focus inside the terminal after the resize has replaced the tmux client.
-    let terminal = CGPoint(x: x + width / 2, y: y + 165)
+    let terminal = CGPoint(x: x + width * 0.75, y: y + height * 0.65)
+    let originalCursor = CGEvent(source: nil)?.location
+    CGWarpMouseCursorPosition(terminal)
     for type in [CGEventType.leftMouseDown, .leftMouseUp] {
         guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: terminal, mouseButton: .left) else {
             fail("Cannot create a terminal focus event")
         }
-        event.postToPid(pid)
+        event.post(tap: .cghidEventTap)
     }
     RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.15))
+    if let originalCursor { CGWarpMouseCursorPosition(originalCursor) }
     let keys: [(CGKeyCode, String)] = [(46, "m"), (0, "a"), (8, "c"), (35, "p"), (17, "t"), (16, "y"), (36, "")]
     for (code, text) in keys {
         for down in [true, false] {

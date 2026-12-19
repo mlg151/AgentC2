@@ -11,6 +11,10 @@ on:
         description: Rehearse the Rust NSIS, DMG and ZIP candidates on native runners
         type: boolean
         default: false
+      macos_package_run:
+        description: Optional Actions run ID with retained macOS packages to rehearse
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -506,6 +510,9 @@ jobs:
             arch: arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 50
+    permissions:
+      actions: read
+      contents: read
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
@@ -528,7 +535,9 @@ jobs:
             fi
           fi
       - run: npm ci --ignore-scripts
+        if: inputs.macos_package_run == ''
       - name: Build DMG with the pinned Rust toolchain
+        if: inputs.macos_package_run == ''
         run: |
           export CARGO_HOME="$RUNNER_TEMP/rust/cargo" RUSTUP_HOME="$RUNNER_TEMP/rust/rustup"
           ./scripts/setup-rust-preview.sh
@@ -536,8 +545,27 @@ jobs:
           npm run build:rust-preview
           cd crates/desktop
           npx tauri build --debug --features preview --config tauri.native-candidate.conf.json --bundles app,dmg -- --locked
+      - name: Download the retained candidate DMG and ZIP
+        if: inputs.macos_package_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_RUN: ${{ inputs.macos_package_run }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          [[ $PACKAGE_RUN =~ ^[0-9]+$ ]]
+          source=$(gh run view "$PACKAGE_RUN" --repo "$GITHUB_REPOSITORY" --json event,headBranch --jq '[.event,.headBranch] | join(":")')
+          [[ "$source" == "workflow_dispatch:$GITHUB_REF_NAME" ]]
+          gh run download "$PACKAGE_RUN" --repo "$GITHUB_REPOSITORY" --name "Rust-Mac-Candidate-$TARGET_ARCH" --dir "$RUNNER_TEMP/rust-tested-packages"
+          printf '%s\n' "https://github.com/$GITHUB_REPOSITORY/actions/runs/$PACKAGE_RUN" > "$RUNNER_TEMP/rust-tested-packages/SOURCE_RUN.txt"
       - name: Run the installed DMG and ZIP terminal checks
-        run: bash .github/scripts/test-rust-macos.sh target/debug/bundle --candidate
+        env:
+          PACKAGE_RUN: ${{ inputs.macos_package_run }}
+        run: |
+          if [[ -n $PACKAGE_RUN ]]; then
+            bash .github/scripts/test-rust-macos.sh target/debug/bundle --candidate --retained
+          else
+            bash .github/scripts/test-rust-macos.sh target/debug/bundle --candidate
+          fi
       - name: Retain the tested archives and hashes
         if: always()
         uses: actions/upload-artifact@v7.0.2
