@@ -17,6 +17,7 @@ mod session_ops;
 mod session_tools;
 mod sitrep;
 mod terminal;
+mod updates;
 mod workspace_source;
 mod worktree_ops;
 
@@ -136,6 +137,7 @@ fn with_terminal<R: tauri::Runtime>(
         .manage(Arc::new(oporders::OpOrders::default()))
         .manage(sitrep::SitRep::default())
         .manage(exercises::ExerciseReview::default())
+        .manage(updates::DesktopUpdates::default())
         .manage(tokio::sync::Mutex::new(()))
         .manage(preview)
         .manage(workspace)
@@ -212,6 +214,7 @@ fn with_terminal<R: tauri::Runtime>(
             remote_revoke,
             remote_tailscale,
             desktop_quit,
+            updates::desktop_update,
             centcom_state,
             centcom_outcomes,
             centcom_coordination,
@@ -1843,7 +1846,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let worktree_read_only = preview.selected_chat_host().is_some();
     let app = with_terminal(
-        tauri::Builder::default().manage(production.as_ref().map(|(remote, _)| remote.clone())),
+        updates::configure(tauri::Builder::default(), context.config())
+            .manage(production.as_ref().map(|(remote, _)| remote.clone())),
         preview,
         workspace,
         chat,

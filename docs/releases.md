@@ -80,6 +80,14 @@ To exercise the Rust installers with the production app identifier and version, 
 
 Before publishing v0.5.0, retain the package and updater evidence for Linux DEB and AppImage, Windows NSIS, both macOS architectures, and the supported PWA and Android clients. The rehearsal needs a populated v0.4.19 installation, active sessions, worker receipts, workspace and peer state, and existing device pairings. Keep a compatible Electron rollback installer available until the Rust rollout is accepted. Publish through the existing verified release flow after the remaining parity and runtime checks pass.
 
+### Signed Rust updates
+
+Build the installed Rust application with `--features signed-updater`. On the native packaging runner, add a final Tauri config override that sets `bundle.createUpdaterArtifacts` to `true` and `plugins.updater.pubkey` to the release public key. Supply `TAURI_SIGNING_PRIVATE_KEY` and its password through the protected signing environment. The public key is embedded in each installed package, and Tauri signs the package together with its version. Keep the signing key available across releases so existing installations can verify the next one. Use the packaged application for upgrade checks. A source binary may lack the installer metadata that selects the correct download.
+
+Stage the AppImage, DEB, NSIS, and both macOS `.app.tar.gz` archives with their matching `.sig` files. Keep both DMGs, both ZIPs, the Android APK, and the platform signing reports in the same release directory. Run `node scripts/prepare-release.cjs release-assets --rust` to generate `latest.json`, the legacy Electron YAML feeds, and `SHA256SUMS.txt`. The Rust feed uses the installer-specific targets. The legacy macOS feed continues to use the ZIPs.
+
+In the Rust desktop, **Updates** checks the repository’s latest published release. **Download update** verifies the signed package and its announced version, and **Restart and install** applies the package. Windows publisher signing and macOS Developer ID signing and notarization are separate from the Tauri update signature. [Tauri updater documentation](https://v2.tauri.app/plugin/updater/)
+
 ## What the update button checks
 
 Packaged apps check both their embedded Git revision against `main` and the published release feed. If `main` is newer but the installable release is still being built, the toolbar shows **New main detected** and the dialog explains that publication is pending. A published newer release offers **Download update**, followed by **Restart and install**. Missing Git metadata or a failed main check never proves that the installed code is current.

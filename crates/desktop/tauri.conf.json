@@ -10,6 +10,9 @@
       "csp": "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src data:; connect-src 'self' ipc://localhost http://ipc.localhost; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     }
   },
+  "plugins": {
+    "updater": { "pubkey": "", "requireSignedVersion": true }
+  },
   "bundle": {
     "active": true,
     "targets": ["deb", "appimage", "nsis", "dmg"],

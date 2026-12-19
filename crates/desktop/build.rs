@@ -8,6 +8,7 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/preview.css");
     println!("cargo:rerun-if-changed=ui/terminal.js");
     println!("cargo:rerun-if-changed=ui/remote.js");
+    println!("cargo:rerun-if-changed=ui/updates.js");
     println!("cargo:rerun-if-changed=companion-dist");
     #[cfg(feature = "preview")]
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
@@ -74,6 +75,7 @@ fn main() {
             "remote_revoke",
             "remote_tailscale",
             "desktop_quit",
+            "desktop_update",
             "centcom_state",
             "centcom_outcomes",
             "centcom_coordination",

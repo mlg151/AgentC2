@@ -66,6 +66,7 @@
     "allow-remote-revoke",
     "allow-remote-tailscale",
     "allow-desktop-quit",
+    "allow-desktop-update",
     "allow-worktree-list",
     "allow-worktree-files",
     "allow-worktree-detail",

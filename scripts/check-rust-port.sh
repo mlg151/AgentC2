@@ -46,7 +46,7 @@ step workspace-tests cargo test --locked --workspace --quiet
 # its tests natively. Its pure-logic integration tests do run on the host, and
 # nothing else executes them.
 step ui-tests cargo test --locked -p agentc2-ui --quiet
-step desktop-ipc cargo test --locked -p agentc2-desktop --features preview-test --quiet
+step desktop-ipc cargo test --locked -p agentc2-desktop --features preview-test,signed-updater --quiet
 step workspace-clippy cargo clippy --locked --workspace --all-targets --quiet -- -D warnings
 step wasm-clippy cargo clippy --locked -p agentc2-ui --target wasm32-unknown-unknown --quiet -- -D warnings
 step suite-inventory npm exec --yes --package=node@22 -- npm run test:inventory

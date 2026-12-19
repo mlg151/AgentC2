@@ -46,7 +46,7 @@ async function checkRedraw(label, fixture, continuation, split = 0) {
 // The desktop preview only takes a read-only path, so prove it against the
 // frozen deployed database before adding the heavier webview checks.
 function checkDesktop() {
-  const run = spawnSync('cargo', ['test', '--locked', '-p', 'agentc2-desktop', '--features', 'preview-test'], { encoding: 'utf8', timeout: 900_000, maxBuffer: 32_000_000 });
+  const run = spawnSync('cargo', ['test', '--locked', '-p', 'agentc2-desktop', '--features', 'preview-test,signed-updater'], { encoding: 'utf8', timeout: 900_000, maxBuffer: 32_000_000 });
   if (run.error) throw run.error;
   if (run.status !== 0) throw new Error(`Desktop preview tests failed: ${run.status ?? run.signal}\n${run.stdout}\n${run.stderr}`);
   const passed = `${run.stdout}${run.stderr}`.split('\n').filter((line) => /^test result: ok\. \d+ passed/.test(line));
