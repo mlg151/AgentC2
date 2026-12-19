@@ -80,7 +80,13 @@ The rehearsal points an extracted copy of the published Electron application at 
 
 To exercise the Rust installers across all supported desktop platforms, enable `macos_candidate` when dispatching **Desktop CI and releases** on the candidate branch. Alongside the Linux job, it installs the Windows NSIS package on Windows and opens the DMG and ZIP packages on Intel and Apple Silicon, using disposable tmux sessions. The jobs retain the exact archives, hashes, and probe logs. A macOS runner needs a desktop session with Accessibility and keyboard-event access for the keyboard and resize checks to pass.
 
-Before publishing v0.5.0, retain the package and updater evidence for Linux DEB and AppImage, Windows NSIS, both macOS architectures, and the supported PWA and Android clients. The rehearsal needs a populated v0.4.19 installation, active sessions, worker receipts, workspace and peer state, and existing device pairings. Keep a compatible Electron rollback installer available until the Rust rollout is accepted. Publish through the existing verified release flow after the remaining parity and runtime checks pass.
+For versions starting at 0.5.0, the Quality gate requires fresh Docker-built Linux packages, the installed Windows NSIS upgrade, and the native DMG and ZIP checks on both Mac architectures. A targeted architecture run or a run using retained packages can establish diagnostic evidence while the full gate runs separately.
+
+Before publishing v0.5.0, retain the package and updater evidence for Linux DEB and AppImage, Windows NSIS, both macOS architectures, and the supported PWA and Android clients. Use the populated v0.4.19 fixtures and check upgrades from the current stable release. Verify active sessions, worker receipts, workspace and peer state, and existing device pairings. Keep a compatible Electron rollback installer available until the Rust rollout is accepted.
+
+To roll back an installed package, quit the Rust desktop and restore the verified Electron package for the same platform. Keep the existing app data directory and the worker and tmux sessions running. Use the same paired phone to confirm that it reconnects to Electron. An uncertain worker receipt still needs inspection on the original worker before any new command is sent.
+
+Windows publisher signing and macOS Developer ID signing and notarization are deferred for the 0.5.0 rehearsals. Test installers may prompt for operating-system approval. The production Rust update feed needs a persistent updater verification key and packages signed by its matching private key.
 
 ### Signed Rust updates
 

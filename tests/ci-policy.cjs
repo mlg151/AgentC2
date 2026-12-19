@@ -4,16 +4,21 @@ const os = require('node:os');
 const path = require('node:path');
 const { check } = require('../scripts/quality-gate.cjs');
 const { validate } = require('../scripts/run-tests.cjs');
-// `rust-platforms` was added to the gate: it type-checks the shared crates and
-// runs the platform-independent Rust suites on a real Windows runner.
-// `rust-packaged-native` installs and drives the actual Windows bundle, so a
-// missing or failed matrix must fail closed. macOS CI is deferred for issue #106.
-const success = Object.fromEntries(['desktop', 'linux-ssh', 'linux-cleanup', 'coverage', 'rust-platforms', 'rust-packaged-native', 'android', 'companion-coverage'].map((name) => [name, { result: 'success' }]));
+const success = Object.fromEntries(['release-plan', 'desktop', 'linux-ssh', 'linux-cleanup', 'coverage', 'rust-platforms', 'rust-packaged-native', 'android', 'companion-coverage'].map((name) => [name, { result: 'success' }]));
 assert.doesNotThrow(() => check(success));
 for (const name of Object.keys(success)) {
   for (const result of ['failure', 'cancelled', 'skipped', 'pending', undefined]) assert.throws(() => check({ ...success, [name]: { result } }));
   const missing = { ...success }; delete missing[name]; assert.throws(() => check(missing));
 }
+const linux = 'rust-linux-candidate';
+const mac = 'rust-macos-candidate';
+const rustSuccess = { ...success, [linux]: { result: 'success' }, [mac]: { result: 'success' } };
+assert.doesNotThrow(() => check(rustSuccess, { rust: true }));
+assert.doesNotThrow(() => check({ ...success, [linux]: { result: 'skipped' }, [mac]: { result: 'skipped' } }));
+assert.throws(() => check(success, { rust: true }), /rust-linux-candidate: missing/);
+assert.throws(() => check({ ...rustSuccess, [mac]: { result: 'skipped' } }, { rust: true }), /rust-macos-candidate: skipped/);
+assert.throws(() => check(rustSuccess, { rust: true, partial: true }), /every desktop target/);
+assert.throws(() => check({ ...rustSuccess, [linux]: { result: 'failure' } }), /rust-linux-candidate: failure/);
 validate();
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-inventory-'));
 try {
@@ -43,7 +48,7 @@ assert.match(missingWsl.stderr, /WSL prerequisite fixture unavailable/);
 console.log('PASS unavailable WSL prerequisites fail even with CI=true');
 const workflow = require('js-yaml').load(fs.readFileSync(path.join(__dirname, '../.github/workflows/desktop.yml'), 'utf8'));
 assert.equal(workflow.jobs['quality-gate'].if, 'always()');
-assert.deepEqual([...workflow.jobs['quality-gate'].needs].sort(), Object.keys(success).sort());
+assert.deepEqual([...workflow.jobs['quality-gate'].needs].sort(), Object.keys(rustSuccess).sort());
 assert.deepEqual(workflow.jobs.release.needs, ['quality-gate']);
 const qaDownload = workflow.jobs.release.steps.find((step) => step.with?.pattern === 'Linux-SSH-QA');
 assert.equal(qaDownload?.with?.path, 'rust-runtime-evidence/Linux-SSH-QA');
