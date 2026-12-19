@@ -199,7 +199,7 @@ for format in dmg zip; do
   fi
   session="macpty-$format"
   pane=$("${server[@]}" new-session -dP -F '#{pane_id}' -s "$session" sh -c \
-    'stty -echo; echo FIXTURE READY; read -r token; case $token in macpty) echo RECEIVED MACPTY;; *) printf "UNEXPECTED <%s>\n" "$token";; esac; exec sleep 120')
+    'stty -echo; echo FIXTURE READY; read -r token; case $token in macpty) echo RECEIVED MACPTY;; *) printf "UNEXPECTED INPUT BYTES:"; printf %s "$token" | od -An -v -tx1;; esac; exec sleep 120')
   [[ $pane =~ ^%[0-9]+$ && $("${server[@]}" display-message -p -t "$pane" '#{session_name}') == "$session" ]]
   "${server[@]}" set-option -t "=$session:" status off
   for _ in {1..20}; do
