@@ -259,4 +259,58 @@ mod tests {
         ));
         assert!(updater.restore_update(manifest("0.0.0")).unwrap().is_none());
     }
+
+    #[cfg(all(feature = "preview-test", target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "requires a Docker-built signed AppImage and the published legacy AppImage"]
+    fn installs_the_verified_appimage_into_a_disposable_copy() {
+        use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+        use tauri::test;
+
+        let candidate = PathBuf::from(std::env::var_os("AGENTC2_SIGNED_APPIMAGE").unwrap());
+        let directory = candidate.parent().unwrap();
+        let signature = fs::read_to_string(candidate.with_extension("AppImage.sig")).unwrap();
+        let key = fs::read_to_string(directory.join("REHEARSAL_UPDATER_KEY.pub")).unwrap();
+        let previous = PathBuf::from(std::env::var_os("AGENTC2_LEGACY_APPIMAGE").unwrap());
+        let version = std::env::var("AGENTC2_CANDIDATE_VERSION").unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let installed = work.path().join("AgentC2.AppImage");
+        fs::copy(&previous, &installed).unwrap();
+        let original = fs::read(&installed).unwrap();
+        let permissions = fs::metadata(&installed).unwrap().permissions().mode();
+
+        let mut context = tauri::generate_context!();
+        context.config_mut().identifier = "com.agentc2.desktop".into();
+        context.config_mut().plugins.0.get_mut("updater").unwrap()["pubkey"] = key.trim().into();
+        context.package_info_mut().version = "0.4.19".parse().unwrap();
+        let app = configure(test::mock_builder(), context.config())
+            .build(context)
+            .unwrap();
+        let updater = app
+            .updater_builder()
+            .target("linux-x86_64-appimage")
+            .executable_path(&installed)
+            .endpoints(vec![ENDPOINT.parse().unwrap()])
+            .unwrap()
+            .build()
+            .unwrap();
+        let signed = updater.restore_update(serde_json::json!({
+            "version": version,
+            "platforms": {
+                "linux-x86_64-appimage": {
+                    "url": format!("https://github.com/mlg151/AgentC2/releases/download/v{version}/AgentC2.AppImage"),
+                    "signature": signature.trim(),
+                }
+            },
+        })).unwrap().unwrap();
+        assert!(signed.install(&original).is_err());
+        assert!(fs::read(&installed).unwrap() == original);
+        let update = fs::read(candidate).unwrap();
+        signed.install(&update).unwrap();
+        assert!(fs::read(&installed).unwrap() == update);
+        assert_eq!(
+            fs::metadata(&installed).unwrap().permissions().mode(),
+            permissions
+        );
+    }
 }

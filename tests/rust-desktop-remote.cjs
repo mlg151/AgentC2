@@ -332,12 +332,13 @@ for label, role, action in json.loads(sys.argv[2]):
       nativeControls(window, [
         ['Session cleanup', 'PUSH_BUTTON', 'click'],
         ['Preview selected history', 'PUSH_BUTTON', 'click'],
+        ['Confirm permanent history deletion', 'CHECK_BOX', 'visible'],
       ]);
     } else {
       await click(window, 'Session cleanup');
       await click(window, 'Preview selected history');
+      await locate(window, 'Eligible for deletion');
     }
-    await locate(window, 'Eligible for deletion');
   };
   let port;
   const request = (resource, headers = {}, body) => new Promise((resolve, reject) => {

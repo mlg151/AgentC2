@@ -90,6 +90,8 @@ Stage the AppImage, DEB, NSIS, and both macOS `.app.tar.gz` archives with their 
 
 In the Rust desktop, **Updates** checks the repository’s latest published release. **Download update** verifies the signed package and its announced version, and **Restart and install** applies the package. Windows publisher signing and macOS Developer ID signing and notarization are separate from the Tauri update signature. [Tauri updater documentation](https://v2.tauri.app/plugin/updater/)
 
+For the AppImage installation rehearsal, run `cargo test --locked -p agentc2-desktop --features preview-test,signed-updater installs_the_verified_appimage_into_a_disposable_copy -- --ignored`. Set `AGENTC2_SIGNED_APPIMAGE` to the signed candidate, `AGENTC2_LEGACY_APPIMAGE` to the verified v0.4.19 AppImage, and `AGENTC2_CANDIDATE_VERSION` to the announced version. Keep the candidate’s `.sig` and its test public key `REHEARSAL_UPDATER_KEY.pub` beside the candidate file. The test uses the updater to replace a disposable copy of the old package.
+
 ## What the update button checks
 
 Packaged apps check both their embedded Git revision against `main` and the published release feed. If `main` is newer but the installable release is still being built, the toolbar shows **New main detected** and the dialog explains that publication is pending. A published newer release offers **Download update**, followed by **Restart and install**. Missing Git metadata or a failed main check never proves that the installed code is current.
