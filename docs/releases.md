@@ -39,6 +39,28 @@ The cutover is tracked in [the Rust parity issue](https://github.com/mlg151/Agen
 
 The Debian preview check starts a deployed v1 worker with a synthetic active provider and an uncertain receipt before it starts Rust. It verifies that the same worker and provider survive the desktop lifecycle, that history and receipts remain readable, and that the deployed worker can still write a title after Rust exits. The check also keeps the original phone credential usable after restart. To rehearse compatibility with the published Electron build, verify the v0.4.19 Debian package against its release checksums and set `AGENTC2_LEGACY_DEB` to its absolute path when running `tests/rust-desktop-remote.cjs --deb <rust-package>` under Xvfb and a disposable D-Bus session. The probe extracts both packages and launches Electron, then Rust, then Electron again against one disposable workspace. It checks that the original pairing, live tmux pane, worker, provider process, unknown receipt, and cleanup tombstone survive. This exercises the packaged applications and shared state. The installed updater transition still needs a rehearsal.
 
+### Debian candidate and installed rollback rehearsal
+
+The Debian candidate uses the deployed `agentc2` package name, application identifier and launcher, with the version from `package.json`. A normal launch opens the deployed `agentc2` profile or its legacy directory and supervises its saved Remote access settings. Quit the installed Electron desktop before switching packages. Leave managed sessions and the worker running during the handoff.
+
+Build the candidate with the pinned Rust toolchain and Node 22. Use a separate target directory so the preview matrix can still find its own package.
+
+```bash
+npm run build:rust-preview
+export CARGO_TARGET_DIR="$PWD/target/rust-debian-candidate"
+(cd crates/desktop && npx tauri build --debug --features preview --config tauri.debian-candidate.conf.json -- --locked)
+```
+
+On Debian or Ubuntu x64, run the installed path with `bubblewrap`, `python3-gi`, `gir1.2-atspi-2.0`, and the native smoke prerequisites. Set `AGENTC2_LEGACY_DEB` to the verified v0.4.19 package and `AGENTC2_PREVIEW_CHROMIUM` to an installed Chromium executable.
+
+```bash
+version=$(node -p 'require("./package.json").version')
+xvfb-run -a -s '-screen 0 1280x1200x24' dbus-run-session -- node tests/rust-desktop-remote.cjs \
+  --debian-upgrade "$CARGO_TARGET_DIR/debug/bundle/deb/agentc2_${version}_amd64.deb"
+```
+
+The rehearsal uses `dpkg` and `update-alternatives` in a private filesystem. It verifies that the installer waits for the legacy desktop, that the candidate starts with no arguments from the installed launcher target, and that downgrading restores the same Electron launcher and data. The app runs with the test host's runtime dependencies. In-app update delivery and the other installer formats have their own acceptance checks.
+
 Before publishing v0.5.0, retain the package and updater evidence for Linux DEB and AppImage, Windows NSIS, both macOS architectures, and the supported PWA and Android clients. The rehearsal needs a populated v0.4.19 installation, active sessions, worker receipts, workspace and peer state, and existing device pairings. Keep a compatible Electron rollback installer available until the Rust rollout is accepted. Publish through the existing verified release flow after the remaining parity and runtime checks pass.
 
 ## What the update button checks

@@ -156,6 +156,7 @@ async function main() {
     try { await open.click({ timeout: 5000 }); }
     catch (error) { throw new Error(`Fixture shell did not mount: ${await page.locator('body').innerText()}`, { cause: error }); }
     const dialog = page.getByRole('dialog', { name: 'Remote access' });
+    await dialog.getByText(/Control sessions from your phone through your private Tailscale network/).waitFor();
     await dialog.getByText('Fixture phone').waitFor();
     await dialog.getByText(/Gateway running.*Checking Tailscale/).waitFor();
     await page.waitForFunction(() => window.__test.polls >= 3);

@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+
+if [ "$1" = configure ]; then
+    update-alternatives --install /usr/bin/agentc2 agentc2 /usr/bin/agentc2-rust 100
+fi

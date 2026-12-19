@@ -2,6 +2,7 @@ import init, { mount_preview, mount_situation_room, mount_overwatch, mount_orche
 import { invoke, startTerminal } from './terminal.js';
 
 const startup = document.querySelector('#startup');
+if (typeof window.__AGENTC2_DESKTOP_TITLE === 'string') document.title = window.__AGENTC2_DESKTOP_TITLE;
 const loadRemoteAccess = () => import('./remote.js').then(({ installRemoteAccess }) => installRemoteAccess(invoke))
   .catch((error) => console.error('Could not open desktop Remote access controls:', error));
 

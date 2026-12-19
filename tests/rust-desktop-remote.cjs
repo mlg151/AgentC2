@@ -1,5 +1,6 @@
 // Run under disposable Xvfb + dbus with a 1280x1200x24 screen.
-// Pass --deb PACKAGE for bundled assets, or BINARY PWA_BUILD for a source check.
+// Pass --deb PACKAGE for bundled assets, --debian-upgrade PACKAGE for an
+// installed candidate, or BINARY PWA_BUILD for a source check.
 // AGENTC2_LEGACY_DEB optionally supplies a verified v0.4.19 Debian package for rollback rehearsal.
 const assert = require('node:assert/strict');
 const { createHash, randomUUID } = require('node:crypto');
@@ -14,6 +15,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const WebSocket = require('ws');
 const { cookie, saved } = require('./fixtures/companion-access-v1.json');
 const { companionProxy } = require('./fixtures/companion-proxy.cjs');
+const { debianInstall } = require('./fixtures/debian-install.cjs');
 
 const prefix = path.join(realpathSync(os.tmpdir()), 'agentc2-production-');
 const run = (name, ...args) => execFileSync(name, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 }).trim();
@@ -30,31 +32,47 @@ async function until(label, check) {
 
 async function main() {
   const [binaryArg, assetsArg, ...rest] = process.argv.slice(2);
-  assert.ok(binaryArg && assetsArg && !rest.length && process.env.DISPLAY, 'Use --deb PACKAGE or BINARY PWA_BUILD and a disposable Xvfb display.');
-  const packaged = binaryArg === '--deb';
+  assert.ok(binaryArg && assetsArg && !rest.length && process.env.DISPLAY, 'Use --deb PACKAGE, --debian-upgrade PACKAGE, or BINARY PWA_BUILD and a disposable Xvfb display.');
+  const installed = binaryArg === '--debian-upgrade';
+  const packaged = installed || binaryArg === '--deb';
   const packagePath = realpathSync(assetsArg);
-  const legacyDeb = process.env.AGENTC2_LEGACY_DEB;
+  const legacyDeb = process.env.AGENTC2_LEGACY_DEB && realpathSync(process.env.AGENTC2_LEGACY_DEB);
+  const candidateVersion = installed ? require('../package.json').version : null;
+  if (installed) {
+    assert.ok(legacyDeb, 'The installed upgrade requires AGENTC2_LEGACY_DEB.');
+    assert.equal(run('dpkg-deb', '--field', packagePath, 'Package'), 'agentc2');
+    assert.equal(run('dpkg-deb', '--field', packagePath, 'Version'), candidateVersion);
+    run('dpkg', '--compare-versions', candidateVersion, 'gt', '0.4.19');
+    run('/usr/bin/python3', '-c', "import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi");
+  }
   if (legacyDeb) {
     assert.ok(packaged, 'The rollback rehearsal needs both Debian packages.');
     assert.equal(run('dpkg-deb', '--field', legacyDeb, 'Package'), 'agentc2');
     assert.equal(run('dpkg-deb', '--field', legacyDeb, 'Version'), '0.4.19');
   }
   // Missing executables are setup failures, not an unresponsive window.
-  for (const tool of ['openbox', 'xprop', 'xwininfo', 'xdotool', 'import', 'convert', 'tesseract', 'tmux', 'git', 'python3', ...(packaged ? ['dpkg-deb'] : [])]) {
+  for (const tool of ['openbox', 'xprop', 'xwininfo', 'xdotool', 'import', 'convert', 'tesseract', 'tmux', 'git', 'python3', ...(packaged ? ['dpkg-deb'] : []), ...(installed ? ['bwrap'] : [])]) {
     const probe = spawnSync(tool, ['--version'], { stdio: 'ignore', timeout: 3000 });
     if (probe.error) throw new Error(`Cannot run Debian production smoke prerequisite: ${tool}`, { cause: probe.error });
   }
   const fixture = mkdtempSync(prefix);
   const extracted = path.join(fixture, 'package');
-  const binary = packaged ? path.join(extracted, 'usr/bin/agentc2-rust-preview') : realpathSync(binaryArg);
-  const directory = path.join(fixture, 'deployment');
+  const binary = packaged ? path.join(extracted, 'usr', 'bin', installed ? 'agentc2-rust' : 'agentc2-rust-preview') : realpathSync(binaryArg);
+  const desktopConfig = path.join(fixture, 'config');
+  const directory = installed ? path.join(desktopConfig, 'agentc2') : path.join(fixture, 'deployment');
+  const previewWorkspace = path.join(desktopConfig, 'AgentC2', 'workspace.json');
+  const previewMarker = '{"fixture":"Separate preview workspace"}\n';
   const home = path.join(fixture, 'home');
   const state = path.join(directory, 'remote-access.json');
   const workerSocket = path.join(home, '.cache', 'agentc2', 'chat-v1', 'worker.sock');
   const workerRoot = path.dirname(workerSocket);
   const evidence = path.resolve(process.env.AGENTC2_PREVIEW_EVIDENCE_DIR || 'test-results/rust-production-remote');
   mkdirSync(evidence, { recursive: true });
-  mkdirSync(directory, { mode: 0o700 });
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  if (installed) {
+    mkdirSync(path.dirname(previewWorkspace), { mode: 0o700 });
+    writeFileSync(previewWorkspace, previewMarker, { mode: 0o600 });
+  }
   mkdirSync(home, { mode: 0o700 });
   const bin = path.join(fixture, 'bin');
   mkdirSync(bin);
@@ -63,9 +81,11 @@ async function main() {
   const presetInstructions = 'fixture-private-initial-instructions';
   writeFileSync(presetCommand, '#!/bin/sh\nprintf "PRESET READY %s\\n" "$1"\nwhile IFS= read -r line; do printf "%s\\n" "$line"; done\n', { mode: 0o700 });
   writeFileSync(path.join(bin, 'tailscale'), '#!/bin/sh\nprintf \'%s\\n\' \'{"BackendState":"Running","Self":{"DNSName":"fixture.qa.ts.net."}}\'\n', { mode: 0o700 });
-  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: home, AGENTC2_DATA_DIR: directory,
-    XDG_CONFIG_HOME: path.join(fixture, 'config'), XDG_DATA_HOME: path.join(fixture, 'data'), XDG_CACHE_HOME: path.join(fixture, 'cache'),
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: home,
+    AGENTC2_DATA_DIR: installed ? undefined : directory, AGENT_HQ_DATA_DIR: undefined,
+    XDG_CONFIG_HOME: desktopConfig, XDG_DATA_HOME: path.join(fixture, 'data'), XDG_CACHE_HOME: path.join(fixture, 'cache'),
     AGENTC2_COMPANION_BUILD: packaged ? undefined : packagePath,
+    NO_AT_BRIDGE: installed ? '0' : process.env.NO_AT_BRIDGE,
     TMUX: undefined, TMUX_TMPDIR: fixture, WEBKIT_DISABLE_DMABUF_RENDERER: '1',
     WEBKIT_DISABLE_COMPOSITING_MODE: '1', LIBGL_ALWAYS_SOFTWARE: '1' };
   const manager = spawn('openbox', [], { stdio: 'ignore' });
@@ -169,10 +189,11 @@ async function main() {
   const chatCommandFor = (name) => run('python3', '-c',
     'import sys, uuid; print(uuid.uuid5(uuid.NAMESPACE_URL, "agentc2-managed:" + sys.argv[1]))', name);
   const production = ['--discover-workspace', '--workspace-writable', '--production-companion'];
+  const windowTitle = installed ? 'AgentC2' : 'AgentC2 Rust Preview';
   const start = (...flags) => {
     desktop = spawn(binary, flags, { env, stdio: ['ignore', 'ignore', 'inherit'] });
     return until('desktop window', () => {
-      const window = run('xwininfo', '-root', '-tree').match(/^\s*(0x[0-9a-f]+) "AgentC2 Rust Preview":/m)?.[1];
+      const window = run('xwininfo', '-root', '-tree').match(new RegExp(`^\\s*(0x[0-9a-f]+) "${windowTitle}":`, 'm'))?.[1];
       return window && visible(window) && window;
     });
   };
@@ -210,6 +231,43 @@ async function main() {
     shortcut(window, 'Escape');
     await until('Remote access dialog dismissed', () => !findText(window, 'Connection method').length);
   };
+  const confirmNativeCleanup = () => execFileSync('/usr/bin/python3', ['-c', `
+import sys, time, gi
+gi.require_version('Atspi', '2.0')
+from gi.repository import Atspi, GLib
+
+def tree(node):
+    yield node
+    for index in range(node.get_child_count()):
+        child = node.get_child_at_index(index)
+        if child is not None:
+            yield from tree(child)
+
+def control(name, role, state=Atspi.StateType.SENSITIVE):
+    until = time.monotonic() + 5
+    while time.monotonic() < until:
+        try:
+            desktop = Atspi.get_desktop(0)
+            for index in range(desktop.get_child_count()):
+                app = desktop.get_child_at_index(index)
+                if app is None or app.get_process_id() != int(sys.argv[1]):
+                    continue
+                for node in tree(app):
+                    if node.get_role() == role and node.get_name() == name:
+                        states = node.get_state_set()
+                        if states.contains(Atspi.StateType.SHOWING) and states.contains(state):
+                            return node
+        except GLib.Error:
+            pass
+        time.sleep(0.1)
+    raise AssertionError(f'Expected native cleanup control: {name}')
+
+confirm = control('Confirm permanent history deletion', Atspi.Role.CHECK_BOX)
+assert confirm.get_action_iface().do_action(0), 'Confirm history deletion'
+control('Confirm permanent history deletion', Atspi.Role.CHECK_BOX, Atspi.StateType.CHECKED)
+delete = control('Delete selected histories', Atspi.Role.PUSH_BUTTON)
+assert delete.get_action_iface().do_action(0), 'Delete selected histories'
+`, String(desktop.pid)], { encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'] });
   let port;
   const request = (resource, headers = {}, body) => new Promise((resolve, reject) => {
     const req = http.request({ host: '127.0.0.1', port, path: resource, method: body ? 'POST' : 'GET', headers: { Host: new URL(saved.url).host, ...headers } }, (response) => {
@@ -344,7 +402,10 @@ async function main() {
         await page.getByRole('button', { name: 'Clean up this history', exact: true }).click();
         const dialog = page.getByRole('dialog', { name: 'Session cleanup' });
         await dialog.getByRole('button', { name: 'Preview selected history' }).click();
-        await dialog.getByText('Eligible for deletion', { exact: false }).waitFor();
+        const review = dialog.getByRole('region', { name: 'Cleanup preview' });
+        const failure = dialog.getByRole('alert');
+        await review.or(failure).first().waitFor();
+        assert.match(await dialog.innerText(), /Eligible for deletion/);
         await page.screenshot({ path: path.join(evidence, 'production-phone-cleanup.png') });
         await dialog.getByRole('button', { name: 'Close session cleanup' }).click();
         await dialog.waitFor({ state: 'hidden' });
@@ -417,9 +478,18 @@ async function main() {
     reservation.listen(bindPort, '127.0.0.1', () => { reservation.off('error', reject); resolve(); });
   });
   const freePort = () => new Promise((resolve) => reservation.close(resolve));
+  let installation;
+  const installCandidate = () => {
+    assert.equal(installation.install(packagePath, candidateVersion, '/usr/bin/agentc2-rust'), binary);
+    assert.equal(existsSync(path.join(extracted, 'opt/AgentC2/agentc2')), false);
+    const launcher = readFileSync(path.join(extracted, 'usr/share/applications/agentc2.desktop'), 'utf8');
+    assert.match(launcher, /^Name=AgentC2$/m);
+    assert.match(launcher, /^Exec=agentc2$/m);
+    assert.match(launcher, /^StartupWMClass=agentc2-rust$/m);
+  };
   const legacyRead = async (phase) => {
     if (!legacyDeb) return;
-    const binary = path.join(fixture, 'electron', 'opt', 'AgentC2', 'agentc2');
+    const binary = path.join(installed ? extracted : path.join(fixture, 'electron'), 'opt', 'AgentC2', 'agentc2');
     legacyDesktop = spawn(binary, ['--no-sandbox', '--disable-gpu'], { env, stdio: ['ignore', 'ignore', 'inherit'] });
     try {
       await until(`v0.4.19 gateway ${phase}`, async () =>
@@ -434,8 +504,13 @@ async function main() {
     }
   };
   try {
-    if (packaged) run('dpkg-deb', '-x', packagePath, extracted);
-    if (legacyDeb) run('dpkg-deb', '-x', legacyDeb, path.join(fixture, 'electron'));
+    if (installed) {
+      installation = debianInstall(extracted);
+      installation.install(legacyDeb, '0.4.19', '/opt/AgentC2/agentc2');
+    } else {
+      if (packaged) run('dpkg-deb', '-x', packagePath, extracted);
+      if (legacyDeb) run('dpkg-deb', '-x', legacyDeb, path.join(fixture, 'electron'));
+    }
     await reserve(0);
     port = reservation.address().port;
     await freePort();
@@ -529,6 +604,12 @@ async function main() {
     assert.equal((await health()).canRetire, false);
     const dispatchLog = path.join(workerRoot, 'dispatched.txt');
 
+    if (installed) {
+      await legacyRead('before installing Rust');
+      assert.equal((await health()).bootId, worker.bootId);
+      installation.assertUpgradeWaitsForDesktop(packagePath);
+      installCandidate();
+    }
     for (const [flags, expected] of [
       [['--production-companion'], 'requires --discover-workspace --workspace-writable'],
       [['--discover-workspace', '--production-companion'], 'requires --discover-workspace --workspace-writable'],
@@ -539,7 +620,9 @@ async function main() {
       assert.ok(denied.stderr.includes(expected), denied.stderr);
     }
     const original = readFileSync(state, 'utf8');
-    for (const flags of [[], ['--discover-workspace'], production.slice(0, 2)]) {
+    const previews = [['--discover-workspace'], production.slice(0, 2)];
+    if (!installed) previews.unshift([]);
+    for (const flags of previews) {
       const window = await start(...flags);
       await delay(700);
       assert.ok(await offline(), 'preview without production opt-in must not load an enabled gateway');
@@ -550,13 +633,14 @@ async function main() {
       assert.equal(desktop.exitCode, 0);
     }
 
-    if (legacyDeb) {
+    if (legacyDeb && !installed) {
       await legacyRead('before Rust');
       assert.equal((await health()).bootId, worker.bootId);
     }
     const beforeRustAccess = readFileSync(state, 'utf8');
     await reserve(port);
-    let window = await start(...production);
+    let window = await start(...(installed ? [] : production));
+    if (installed) assert.match(run('xprop', '-id', window, 'WM_CLASS'), /"agentc2-rust"/);
     xdotool('windowsize', '--sync', window, '1000', '1040');
     await click(window, 'Remote access');
     await locate(window, 'Could not listen');
@@ -975,12 +1059,24 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     await click(window, 'Session cleanup');
     await click(window, 'Preview selected history');
     await locate(window, 'Eligible for deletion');
-    await click(window, 'Permanently delete');
-    await click(window, 'Delete selected histories');
-    await until('selected history removed and tombstoned', () => {
-      const saved = JSON.parse(readFileSync(workspacePath, 'utf8'));
-      return !existsSync(transcript) && saved.deletedSessions.includes(historyKey);
-    });
+    try {
+      if (installed) confirmNativeCleanup();
+      else {
+        await click(window, 'Permanently delete');
+        await click(window, 'Delete selected histories');
+      }
+      await until('selected history removed and tombstoned', () => {
+        const saved = JSON.parse(readFileSync(workspacePath, 'utf8'));
+        return !existsSync(transcript) && saved.deletedSessions.includes(historyKey);
+      });
+    } catch (error) {
+      writeFileSync(path.join(evidence, 'native-cleanup-failure.png'), screen(window));
+      await withPhone(async (_connected, rpc) => {
+        const state = await rpc('cleanup:state', []);
+        console.error('Native cleanup result:', state.results.filter((item) => item.key === historyKey));
+      });
+      throw error;
+    }
     assert.equal(existsSync(unrelated), true);
     await locate(window, 'Cleanup results');
     writeFileSync(path.join(evidence, 'native-cleanup-results.png'), screen(window));
@@ -1006,13 +1102,19 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     await survivors();
 
     if (legacyDeb) {
+      if (installed) {
+        installation.install(legacyDeb, '0.4.19', '/opt/AgentC2/agentc2');
+        assert.equal(existsSync(binary), false);
+      }
       await legacyRead('after Rust');
       const rolledBack = JSON.parse(readFileSync(workspacePath, 'utf8'));
       assert.ok(rolledBack.deletedSessions.includes(historyKey));
       assert.ok(rolledBack.deletedSessions.includes(phoneHistoryKey));
       assert.equal(existsSync(transcript), false);
+      if (installed) assert.equal(readFileSync(previewWorkspace, 'utf8'), previewMarker);
       await survivors();
-      console.log('PASS published Electron 0.4.19 → Rust → Electron 0.4.19 with the same phone credential, live processes, and cleanup tombstone');
+      console.log(`PASS ${installed ? 'installed' : 'extracted'} Electron 0.4.19 → Rust → Electron 0.4.19 with the same phone credential, live processes, and cleanup tombstone`);
+      if (installed) installCandidate();
     }
     window = await start(...production, '--local-session', terminalName);
     xdotool('windowsize', '--sync', window, '1000', '1040');

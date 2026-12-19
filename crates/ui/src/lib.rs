@@ -334,6 +334,10 @@ pub fn mount_preview(
     live_chat: JsValue,
     worktree_api: JsValue,
 ) -> Result<(), JsValue> {
+    let desktop_title = leptos::web_sys::window()
+        .and_then(|window| window.document())
+        .map(|document| document.title())
+        .unwrap_or_else(|| "AgentC2 Rust Preview".into());
     // The live chat surface is optional: a build without it stays on the
     // offline reader, exactly as a host without a worker does.
     let live = LiveChat::from_js(&live_chat);
@@ -470,7 +474,7 @@ pub fn mount_preview(
         view! {
             <main>
                 <header data-terminal-controls="">
-                    <h1>"AgentC2 Rust Preview"</h1>
+                    <h1>{desktop_title}</h1>
                     <p role="status" id="status">{status}</p>
                     <button type="button"
                         disabled=move || inventory.with(|state| matches!(state, Inventory::Loading))

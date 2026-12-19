@@ -1,0 +1,20 @@
+{
+  "productName": "agentc2",
+  "mainBinaryName": "agentc2-rust",
+  "version": "../../package.json",
+  "identifier": "com.agentc2.desktop",
+  "bundle": {
+    "targets": ["deb"],
+    "category": "DeveloperTool",
+    "shortDescription": "Manage remote agent sessions over SSH",
+    "linux": {
+      "deb": {
+        "depends": ["openssh-client", "python3 (>= 3.10)", "tmux"],
+        "desktopTemplate": "debian/agentc2.desktop",
+        "preInstallScript": "debian/preinst",
+        "postInstallScript": "debian/postinst",
+        "postRemoveScript": "debian/postrm"
+      }
+    }
+  }
+}

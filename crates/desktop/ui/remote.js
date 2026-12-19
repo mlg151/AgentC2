@@ -87,7 +87,6 @@ export async function installRemoteAccess(invoke) {
     const root = createRoot(content);
     root.render(createElement(RemoteAccess, {
       api,
-      introduction: 'Pair a phone through your private Tailscale network. Terminal and chat control are not yet available in this mode.',
       backgroundHint: `Closing this window ${platform === 'darwin' ? 'hides it in the Dock' : 'minimizes it'} while remote access is enabled. Quit AgentC2 stops the gateway, not your sessions.`,
     }));
     dialog.addEventListener('close', () => root.unmount(), { once: true });

@@ -1450,7 +1450,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         return Ok(());
     }
-    let mut session_args = args.as_slice();
+    let context = tauri::generate_context!();
+    let installed_desktop = context.config().identifier == "com.agentc2.desktop";
+    let desktop_title = if installed_desktop {
+        "AgentC2"
+    } else {
+        "AgentC2 Rust Preview"
+    };
+    let mut session_args = if installed_desktop && args.is_empty() {
+        &[
+            "--discover-workspace",
+            "--workspace-writable",
+            "--production-companion",
+        ][..]
+    } else {
+        args.as_slice()
+    };
     let chat = chat_args(&mut session_args)?;
     let workspace = workspace_args(&mut session_args)?;
     let production_companion = session_args.first() == Some(&"--production-companion");
@@ -1546,10 +1561,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
     } else {
         let workspace = match workspace {
-            Some(WorkspaceSource::DiscoverWritable) => Some(WorkspaceHandle::Store(Arc::new(
-                WorkspaceStore::open(&workspace_source::discovered_writable_workspace_path()?)?,
-            ))),
-            Some(source) => Some(source.load().map(WorkspaceHandle::Snapshot)?),
+            Some(WorkspaceSource::DiscoverWritable) => {
+                Some(WorkspaceHandle::Store(Arc::new(WorkspaceStore::open(
+                    &workspace_source::discovered_writable_workspace_path(installed_desktop)?,
+                )?)))
+            }
+            Some(source) => Some(
+                source
+                    .load(installed_desktop)
+                    .map(WorkspaceHandle::Snapshot)?,
+            ),
             None => None,
         };
         (workspace, None)
@@ -1866,7 +1887,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let mut builder =
             WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                .title("AgentC2 Rust Preview")
+                .title(desktop_title)
+                .initialization_script(format!(
+                    "window.__AGENTC2_DESKTOP_TITLE = '{desktop_title}';"
+                ))
                 .initialization_script(format!(
                     "window.__AGENTC2_WORKTREE_READ_ONLY = {worktree_read_only};"
                 ))
@@ -1893,7 +1917,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         builder.build()?;
         Ok(())
     })
-    .build(tauri::generate_context!())?;
+    .build(context)?;
     let (quit, quit_rx) = tokio::sync::watch::channel(false);
     let supervisor = match (production, companion_workspace) {
         (

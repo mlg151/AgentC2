@@ -3203,11 +3203,27 @@ pub(crate) fn retain_cached_units_for_settings(
     }
 }
 
-/// Resolve the deployed workspace file the same way the Electron main process
-/// and the `--discover-workspace` mode do: an explicit `AGENTC2_DATA_DIR`,
-/// then `AGENT_HQ_DATA_DIR`, then the platform configuration roots in the
-/// packaged and legacy application names.
+const PREVIEW_WORKSPACE_DIRECTORIES: [&str; 4] = ["AgentC2", "agentc2", "agent-hq", "Agent HQ"];
+const DEPLOYED_WORKSPACE_DIRECTORIES: [&str; 3] = ["agentc2", "agent-hq", "Agent HQ"];
+
+/// Resolve the workspace for the preview, including its historical directory.
 pub fn discover(app_data: Option<&Path>, overrides: [Option<OsString>; 2]) -> io::Result<PathBuf> {
+    discover_in(app_data, overrides, &PREVIEW_WORKSPACE_DIRECTORIES)
+}
+
+/// Resolve the existing workspace in the installed Electron app's order.
+pub fn discover_deployed(
+    app_data: Option<&Path>,
+    overrides: [Option<OsString>; 2],
+) -> io::Result<PathBuf> {
+    discover_in(app_data, overrides, &DEPLOYED_WORKSPACE_DIRECTORIES)
+}
+
+fn discover_in(
+    app_data: Option<&Path>,
+    overrides: [Option<OsString>; 2],
+    names: &[&str],
+) -> io::Result<PathBuf> {
     const FILE: &str = "workspace.json";
     if let Some(directory) = overrides
         .into_iter()
@@ -3218,8 +3234,7 @@ pub fn discover(app_data: Option<&Path>, overrides: [Option<OsString>; 2]) -> io
         return Ok(PathBuf::from(directory).join(FILE));
     }
     if let Some(base) = app_data {
-        // Packaged name first; also accept the source checkout's app.getName().
-        for name in ["AgentC2", "agentc2", "agent-hq", "Agent HQ"] {
+        for name in names {
             let path = base.join(name).join(FILE);
             match path.symlink_metadata() {
                 Ok(_) => return Ok(path),
@@ -3244,6 +3259,29 @@ pub fn discover_writable(
     app_data: Option<&Path>,
     overrides: [Option<OsString>; 2],
 ) -> io::Result<PathBuf> {
+    discover_writable_in(app_data, overrides, &PREVIEW_WORKSPACE_DIRECTORIES)
+}
+
+/// The installed Electron app uses the package name for its user-data root
+/// and falls back to the two legacy product directories. Keep that order
+/// even when a previous Rust preview created a separate `AgentC2` directory.
+pub fn discover_deployed_writable(
+    app_data: Option<&Path>,
+    overrides: [Option<OsString>; 2],
+) -> io::Result<PathBuf> {
+    match discover_deployed(app_data, overrides.clone()) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            discover_writable_in(app_data, overrides, &DEPLOYED_WORKSPACE_DIRECTORIES)
+        }
+        existing => existing,
+    }
+}
+
+fn discover_writable_in(
+    app_data: Option<&Path>,
+    overrides: [Option<OsString>; 2],
+    names: &[&str],
+) -> io::Result<PathBuf> {
     const FILE: &str = "workspace.json";
     const BACKUP: &str = "workspace.json.bak";
     if let Some(directory) = overrides
@@ -3261,8 +3299,7 @@ pub fn discover_writable(
             "No deployed workspace found; use --workspace-snapshot to select a copy",
         ));
     };
-    // Packaged name first; also accept the source checkout's app.getName().
-    for name in ["AgentC2", "agentc2", "agent-hq", "Agent HQ"] {
+    for name in names {
         let directory = base.join(name);
         for file in [directory.join(FILE), directory.join(BACKUP)] {
             match file.symlink_metadata() {
@@ -3274,7 +3311,7 @@ pub fn discover_writable(
     }
     // True first launch: the primary directory, where the store creates the
     // deployed default shape.
-    Ok(base.join("AgentC2").join(FILE))
+    Ok(base.join(names[0]).join(FILE))
 }
 
 #[cfg(test)]
@@ -3722,6 +3759,33 @@ const old = require(path.join(source, 'exercises.cjs')).createExercises({
         assert_eq!(
             discover_writable(Some(base), [Some(override_dir.clone().into()), None]).unwrap(),
             override_dir.join("workspace.json")
+        );
+    }
+
+    #[test]
+    fn installed_discovery_keeps_the_workspace_electron_would_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let primary = base.join("agentc2/workspace.json");
+        let legacy = base.join("agent-hq/workspace.json");
+        std::fs::create_dir(primary.parent().unwrap()).unwrap();
+        std::fs::write(primary.with_file_name(BACKUP_FILE), b"{}").unwrap();
+        assert_eq!(
+            discover_deployed_writable(Some(base), [None, None]).unwrap(),
+            primary
+        );
+
+        std::fs::create_dir(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, b"{}").unwrap();
+        assert_eq!(
+            discover_deployed_writable(Some(base), [None, None]).unwrap(),
+            legacy
+        );
+
+        std::fs::write(&primary, b"{}").unwrap();
+        assert_eq!(
+            discover_deployed_writable(Some(base), [None, None]).unwrap(),
+            primary
         );
     }
 
