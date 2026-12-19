@@ -61,6 +61,23 @@ xvfb-run -a -s '-screen 0 1280x1200x24' dbus-run-session -- node tests/rust-desk
 
 The rehearsal uses `dpkg` and `update-alternatives` in a private filesystem. It verifies that the installer waits for the legacy desktop, that the candidate starts with no arguments from the installed launcher target, and that downgrading restores the same Electron launcher and data. The app runs with the test host's runtime dependencies. In-app update delivery and the other installer formats have their own acceptance checks.
 
+### AppImage updater rehearsal
+
+Build the AppImage with its own candidate configuration on Debian 12 or another supported baseline with WebKitGTK 4.1. This configuration points the launcher at the binary inside the AppImage. Build the frontend with `umask 022` so the packaged assets are readable by the user who runs the AppImage. Set `AGENTC2_LEGACY_APPIMAGE` to the verified v0.4.19 AppImage and use the same display, accessibility, and Chromium prerequisites as for the Debian rehearsal.
+
+```bash
+umask 022
+npm run build:rust-preview
+(cd crates/desktop && npx tauri build --features preview --config tauri.appimage-candidate.conf.json -- --locked)
+version=$(node -p 'require("./package.json").version')
+xvfb-run -a -s '-screen 0 1280x1200x24' dbus-run-session -- node tests/rust-desktop-remote.cjs \
+  --appimage-upgrade "target/release/bundle/appimage/agentc2_${version}_amd64.AppImage"
+```
+
+The rehearsal points an extracted copy of the published Electron application at a loopback release feed and drives its Updates dialog. Electron downloads the candidate, checks its SHA-512 digest, replaces the disposable installed AppImage, and restarts into Rust. The test checks the restarted pairing and worker, exercises the candidate's desktop and phone, and restores the published AppImage to verify rollback.
+
+To exercise the Rust macOS preview archives on Intel and Apple Silicon, enable `macos_candidate` when dispatching **Desktop CI and releases** on the candidate branch. Keep the per-architecture archives, hashes, and probe logs from that run. A runner needs a desktop session with Accessibility and keyboard-event access for the keyboard and resize checks to pass.
+
 Before publishing v0.5.0, retain the package and updater evidence for Linux DEB and AppImage, Windows NSIS, both macOS architectures, and the supported PWA and Android clients. The rehearsal needs a populated v0.4.19 installation, active sessions, worker receipts, workspace and peer state, and existing device pairings. Keep a compatible Electron rollback installer available until the Rust rollout is accepted. Publish through the existing verified release flow after the remaining parity and runtime checks pass.
 
 ## What the update button checks

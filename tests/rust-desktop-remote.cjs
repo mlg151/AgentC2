@@ -1,12 +1,12 @@
 // Run under disposable Xvfb + dbus with a 1280x1200x24 screen.
-// Pass --deb PACKAGE for bundled assets, --debian-upgrade PACKAGE for an
-// installed candidate, or BINARY PWA_BUILD for a source check.
-// AGENTC2_LEGACY_DEB optionally supplies a verified v0.4.19 Debian package for rollback rehearsal.
+// Pass --deb PACKAGE, --debian-upgrade PACKAGE, --appimage-upgrade PACKAGE,
+// or BINARY PWA_BUILD. Supply the verified v0.4.19 artifact via
+// AGENTC2_LEGACY_DEB or AGENTC2_LEGACY_APPIMAGE for the matching upgrade.
 const assert = require('node:assert/strict');
 const { createHash, randomUUID } = require('node:crypto');
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const { on } = require('node:events');
-const { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } = require('node:fs');
+const { chmodSync, copyFileSync, createReadStream, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } = require('node:fs');
 const http = require('node:http');
 const net = require('node:net');
 const os = require('node:os');
@@ -32,32 +32,42 @@ async function until(label, check) {
 
 async function main() {
   const [binaryArg, assetsArg, ...rest] = process.argv.slice(2);
-  assert.ok(binaryArg && assetsArg && !rest.length && process.env.DISPLAY, 'Use --deb PACKAGE, --debian-upgrade PACKAGE, or BINARY PWA_BUILD and a disposable Xvfb display.');
-  const installed = binaryArg === '--debian-upgrade';
-  const packaged = installed || binaryArg === '--deb';
+  assert.ok(binaryArg && assetsArg && !rest.length && process.env.DISPLAY,
+    'Use --deb PACKAGE, --debian-upgrade PACKAGE, --appimage-upgrade PACKAGE, or BINARY PWA_BUILD and a disposable Xvfb display.');
+  const debianUpgrade = binaryArg === '--debian-upgrade';
+  const appImageUpgrade = binaryArg === '--appimage-upgrade';
+  const installed = debianUpgrade || appImageUpgrade;
+  const debian = debianUpgrade || binaryArg === '--deb';
+  const packaged = debian || appImageUpgrade;
   const packagePath = realpathSync(assetsArg);
-  const legacyDeb = process.env.AGENTC2_LEGACY_DEB && realpathSync(process.env.AGENTC2_LEGACY_DEB);
-  const candidateVersion = installed ? require('../package.json').version : null;
-  if (installed) {
-    assert.ok(legacyDeb, 'The installed upgrade requires AGENTC2_LEGACY_DEB.');
+  const legacyEnv = appImageUpgrade ? 'AGENTC2_LEGACY_APPIMAGE' : 'AGENTC2_LEGACY_DEB';
+  const legacyPackage = process.env[legacyEnv] && realpathSync(process.env[legacyEnv]);
+  if (installed) assert.ok(legacyPackage, `The installed upgrade requires ${legacyEnv}.`);
+  const candidateVersion = debianUpgrade ? require('../package.json').version : null;
+  if (debianUpgrade) {
     assert.equal(run('dpkg-deb', '--field', packagePath, 'Package'), 'agentc2');
     assert.equal(run('dpkg-deb', '--field', packagePath, 'Version'), candidateVersion);
     run('dpkg', '--compare-versions', candidateVersion, 'gt', '0.4.19');
+  }
+  if (installed) {
     run('/usr/bin/python3', '-c', "import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi");
   }
-  if (legacyDeb) {
-    assert.ok(packaged, 'The rollback rehearsal needs both Debian packages.');
-    assert.equal(run('dpkg-deb', '--field', legacyDeb, 'Package'), 'agentc2');
-    assert.equal(run('dpkg-deb', '--field', legacyDeb, 'Version'), '0.4.19');
+  if (legacyPackage && !appImageUpgrade) {
+    assert.ok(debian, 'The rollback rehearsal needs both Debian packages.');
+    assert.equal(run('dpkg-deb', '--field', legacyPackage, 'Package'), 'agentc2');
+    assert.equal(run('dpkg-deb', '--field', legacyPackage, 'Version'), '0.4.19');
   }
   // Missing executables are setup failures, not an unresponsive window.
-  for (const tool of ['openbox', 'xprop', 'xwininfo', 'xdotool', 'import', 'convert', 'tesseract', 'tmux', 'git', 'python3', ...(packaged ? ['dpkg-deb'] : []), ...(installed ? ['bwrap'] : [])]) {
+  for (const tool of ['openbox', 'xprop', 'xwininfo', 'xdotool', 'import', 'convert', 'tesseract', 'tmux', 'git', 'python3', ...(debian ? ['dpkg-deb'] : []), ...(debianUpgrade ? ['bwrap'] : [])]) {
     const probe = spawnSync(tool, ['--version'], { stdio: 'ignore', timeout: 3000 });
-    if (probe.error) throw new Error(`Cannot run Debian production smoke prerequisite: ${tool}`, { cause: probe.error });
+    if (probe.error) throw new Error(`Cannot run Linux production smoke prerequisite: ${tool}`, { cause: probe.error });
   }
   const fixture = mkdtempSync(prefix);
   const extracted = path.join(fixture, 'package');
-  const binary = packaged ? path.join(extracted, 'usr', 'bin', installed ? 'agentc2-rust' : 'agentc2-rust-preview') : realpathSync(binaryArg);
+  let binary;
+  if (appImageUpgrade) binary = path.join(fixture, 'AgentC2.AppImage');
+  else if (debian) binary = path.join(extracted, 'usr', 'bin', debianUpgrade ? 'agentc2-rust' : 'agentc2-rust-preview');
+  else binary = realpathSync(binaryArg);
   const desktopConfig = path.join(fixture, 'config');
   const directory = installed ? path.join(desktopConfig, 'agentc2') : path.join(fixture, 'deployment');
   const previewWorkspace = path.join(desktopConfig, 'AgentC2', 'workspace.json');
@@ -85,6 +95,7 @@ async function main() {
     AGENTC2_DATA_DIR: installed ? undefined : directory, AGENT_HQ_DATA_DIR: undefined,
     XDG_CONFIG_HOME: desktopConfig, XDG_DATA_HOME: path.join(fixture, 'data'), XDG_CACHE_HOME: path.join(fixture, 'cache'),
     AGENTC2_COMPANION_BUILD: packaged ? undefined : packagePath,
+    APPIMAGE_EXTRACT_AND_RUN: appImageUpgrade ? '1' : undefined,
     NO_AT_BRIDGE: installed ? '0' : process.env.NO_AT_BRIDGE,
     TMUX: undefined, TMUX_TMPDIR: fixture, WEBKIT_DISABLE_DMABUF_RENDERER: '1',
     WEBKIT_DISABLE_COMPOSITING_MODE: '1', LIBGL_ALWAYS_SOFTWARE: '1' };
@@ -92,6 +103,7 @@ async function main() {
   let desktop;
   let legacy;
   let legacyDesktop;
+  let updaterDesktopPid;
   let providerPid;
   let phoneProviderPid;
   let worker;
@@ -219,15 +231,28 @@ async function main() {
     'import sys, uuid; print(uuid.uuid5(uuid.NAMESPACE_URL, "agentc2-managed:" + sys.argv[1]))', name);
   const production = ['--discover-workspace', '--workspace-writable', '--production-companion'];
   const windowTitle = installed ? 'AgentC2' : 'AgentC2 Rust Preview';
+  const launch = (file, args, launchEnv = env) => spawn(file, args,
+    { env: launchEnv, detached: appImageUpgrade, stdio: ['ignore', 'ignore', 'inherit'] });
+  const stop = (child) => {
+    if (child?.pid && child.exitCode === null && child.signalCode === null) {
+      try {
+        if (appImageUpgrade) process.kill(-child.pid, 'SIGTERM');
+        else child.kill();
+      } catch (error) {
+        if (error.code !== 'ESRCH') throw error;
+      }
+    }
+  };
   const start = (...flags) => {
-    desktop = spawn(binary, flags, { env, stdio: ['ignore', 'ignore', 'inherit'] });
-    return until('desktop window', () => {
-      const window = run('xwininfo', '-root', '-tree').match(new RegExp(`^\\s*(0x[0-9a-f]+) "${windowTitle}":`, 'm'))?.[1];
-      return window && visible(window) && window;
-    });
+    desktop = launch(binary, flags);
+    return until('desktop window', mappedWindow);
   };
   const exists = () => desktop.exitCode === null && desktop.signalCode === null;
   const visible = (window) => run('xwininfo', '-id', window, '-stats').includes('Map State: IsViewable');
+  const mappedWindow = () => {
+    const window = run('xwininfo', '-root', '-tree').match(new RegExp(`^\\s*(0x[0-9a-f]+) "${windowTitle}":`, 'm'))?.[1];
+    return window && visible(window) && window;
+  };
   const shortcut = (window, keys) => {
     xdotool('windowactivate', '--sync', window);
     xdotool('key', '--clearmodifiers', keys);
@@ -260,8 +285,8 @@ async function main() {
     shortcut(window, 'Escape');
     await until('Remote access dialog dismissed', () => !findText(window, 'Connection method').length);
   };
-  const confirmNativeCleanup = () => execFileSync('/usr/bin/python3', ['-c', `
-import sys, time, gi
+  const nativeControls = (window, controls) => execFileSync('/usr/bin/python3', ['-c', `
+import sys, time, json, gi
 gi.require_version('Atspi', '2.0')
 from gi.repository import Atspi, GLib
 
@@ -272,7 +297,7 @@ def tree(node):
         if child is not None:
             yield from tree(child)
 
-def control(name, role, state=Atspi.StateType.SENSITIVE):
+def control(name, role, state):
     until = time.monotonic() + 5
     while time.monotonic() < until:
         try:
@@ -289,14 +314,31 @@ def control(name, role, state=Atspi.StateType.SENSITIVE):
         except GLib.Error:
             pass
         time.sleep(0.1)
-    raise AssertionError(f'Expected native cleanup control: {name}')
+    raise AssertionError(f'Expected native control: {name}')
 
-confirm = control('Confirm permanent history deletion', Atspi.Role.CHECK_BOX)
-assert confirm.get_action_iface().do_action(0), 'Confirm history deletion'
-control('Confirm permanent history deletion', Atspi.Role.CHECK_BOX, Atspi.StateType.CHECKED)
-delete = control('Delete selected histories', Atspi.Role.PUSH_BUTTON)
-assert delete.get_action_iface().do_action(0), 'Delete selected histories'
-`, String(desktop.pid)], { encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'] });
+for label, role, action in json.loads(sys.argv[2]):
+    state = Atspi.StateType.CHECKED if action == 'checked' else Atspi.StateType.SENSITIVE
+    node = control(label, getattr(Atspi.Role, role), state)
+    if action == 'click':
+        assert node.get_action_iface().do_action(0), label
+`, xdotool('getwindowpid', window), JSON.stringify(controls)], { encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'] });
+  const confirmNativeCleanup = (window) => nativeControls(window, [
+    ['Confirm permanent history deletion', 'CHECK_BOX', 'click'],
+    ['Confirm permanent history deletion', 'CHECK_BOX', 'checked'],
+    ['Delete selected histories', 'PUSH_BUTTON', 'click'],
+  ]);
+  const reviewCleanup = async (window) => {
+    if (appImageUpgrade) {
+      nativeControls(window, [
+        ['Session cleanup', 'PUSH_BUTTON', 'click'],
+        ['Preview selected history', 'PUSH_BUTTON', 'click'],
+      ]);
+    } else {
+      await click(window, 'Session cleanup');
+      await click(window, 'Preview selected history');
+    }
+    await locate(window, 'Eligible for deletion');
+  };
   let port;
   const request = (resource, headers = {}, body) => new Promise((resolve, reject) => {
     const req = http.request({ host: '127.0.0.1', port, path: resource, method: body ? 'POST' : 'GET', headers: { Host: new URL(saved.url).host, ...headers } }, (response) => {
@@ -550,7 +592,15 @@ assert delete.get_action_iface().do_action(0), 'Delete selected histories'
   });
   const freePort = () => new Promise((resolve) => reservation.close(resolve));
   let installation;
+  const switchAppImage = (source) => {
+    copyFileSync(source, binary);
+    chmodSync(binary, 0o700);
+  };
   const installCandidate = () => {
+    if (appImageUpgrade) {
+      switchAppImage(packagePath);
+      return;
+    }
     assert.equal(installation.install(packagePath, candidateVersion, '/usr/bin/agentc2-rust'), binary);
     assert.equal(existsSync(path.join(extracted, 'opt/AgentC2/agentc2')), false);
     const launcher = readFileSync(path.join(extracted, 'usr/share/applications/agentc2.desktop'), 'utf8');
@@ -559,28 +609,117 @@ assert delete.get_action_iface().do_action(0), 'Delete selected histories'
     assert.match(launcher, /^StartupWMClass=agentc2-rust$/m);
   };
   const legacyRead = async (phase) => {
-    if (!legacyDeb) return;
-    const binary = path.join(installed ? extracted : path.join(fixture, 'electron'), 'opt', 'AgentC2', 'agentc2');
-    legacyDesktop = spawn(binary, ['--no-sandbox', '--disable-gpu'], { env, stdio: ['ignore', 'ignore', 'inherit'] });
+    if (!legacyPackage) return;
+    const legacyBinary = appImageUpgrade ? binary
+      : path.join(debianUpgrade ? extracted : path.join(fixture, 'electron'), 'opt', 'AgentC2', 'agentc2');
+    legacyDesktop = launch(legacyBinary, ['--no-sandbox', '--disable-gpu']);
     try {
       await until(`v0.4.19 gateway ${phase}`, async () =>
         await get('/api/v1/state', { Cookie: cookie }) === 200);
       assert.equal(await get('/api/v1/state'), 401);
       assert.equal(await get('/companion.html'), 200);
     } finally {
-      if (legacyDesktop.exitCode === null && legacyDesktop.signalCode === null) legacyDesktop.kill();
+      stop(legacyDesktop);
       await until(`v0.4.19 desktop exits ${phase}`, () =>
         legacyDesktop.exitCode !== null || legacyDesktop.signalCode !== null);
       await until(`v0.4.19 listener closes ${phase}`, offline);
     }
   };
+  const appImageChecksum = async (file) => {
+    const hash = createHash('sha512');
+    for await (const chunk of createReadStream(file)) hash.update(chunk);
+    return hash.digest('base64');
+  };
+  const updateAppImage = async () => {
+    const unpacked = path.join(fixture, 'legacy-appimage');
+    mkdirSync(unpacked);
+    execFileSync(legacyPackage, ['--appimage-extract'], { cwd: unpacked, stdio: 'ignore', timeout: 60000 });
+    const app = path.join(unpacked, 'squashfs-root');
+    const version = require('../package.json').version;
+    const asset = `AgentC2-${version}-linux-x86_64.AppImage`;
+    const sha512 = await appImageChecksum(packagePath);
+    const size = statSync(packagePath).size;
+    let finishedDownloads = 0;
+    const feed = http.createServer((request, response) => {
+      const pathname = (request.url || '').split('?')[0];
+      if (pathname === '/latest-linux.yml') {
+        response.end(JSON.stringify({ version, path: asset, sha512, files: [{ url: asset, size, sha512 }] }));
+      } else if (pathname === `/${asset}` && !request.headers.range) {
+        response.writeHead(200, { 'Content-Length': size });
+        response.once('finish', () => { finishedDownloads++; });
+        const download = createReadStream(packagePath);
+        download.once('error', (error) => response.destroy(error));
+        response.once('close', () => download.destroy());
+        download.pipe(response);
+      } else {
+        response.writeHead(request.headers.range ? 416 : 404).end();
+      }
+    });
+    await new Promise((resolve, reject) => {
+      feed.once('error', reject);
+      feed.listen(0, '127.0.0.1', resolve);
+    });
+    let oldWindow;
+    try {
+      writeFileSync(path.join(app, 'resources', 'app-update.yml'), JSON.stringify({
+        provider: 'generic', url: `http://127.0.0.1:${feed.address().port}`,
+        useMultipleRangeRequest: false, updaterCacheDirName: 'agentc2-appimage-rehearsal',
+      }));
+      legacyDesktop = launch(path.join(app, 'agentc2'), ['--no-sandbox', '--disable-gpu'],
+        { ...env, APPIMAGE: binary });
+      await until('published Electron AppImage serves the existing pairing', async () =>
+        await get('/api/v1/state', { Cookie: cookie }) === 200);
+      oldWindow = await until('published Electron AppImage window', mappedWindow);
+      xdotool('windowsize', '--sync', oldWindow, '1000', '1040');
+      xdotool('windowactivate', '--sync', oldWindow);
+      await click(oldWindow, 'Update available');
+      await locate(oldWindow, 'Application updates');
+      await locate(oldWindow, 'Installed version: 0.4.19');
+      // The deployed dialog focuses Close and wraps Shift+Tab to its primary action.
+      shortcut(oldWindow, 'shift+Tab');
+      shortcut(oldWindow, 'Return');
+      await until('the legacy updater downloads the candidate', () => finishedDownloads > 0);
+      assert.equal(await appImageChecksum(binary), await appImageChecksum(legacyPackage));
+      await locate(oldWindow, 'Your update is ready.');
+      shortcut(oldWindow, 'shift+Tab');
+      shortcut(oldWindow, 'Return');
+      await until('Electron exits during AppImage restart', () => legacyDesktop.exitCode !== null);
+      assert.equal(legacyDesktop.exitCode, 0);
+      const window = await until('Rust AppImage window after the updater restart', () => {
+        const candidate = mappedWindow();
+        return candidate && /"agentc2-rust"/.test(run('xprop', '-id', candidate, 'WM_CLASS')) && candidate;
+      });
+      updaterDesktopPid = Number(xdotool('getwindowpid', window));
+      assert.equal(await appImageChecksum(binary), sha512);
+      await until('Rust AppImage serves the existing pairing after the updater restart', async () =>
+        await get('/api/v1/state', { Cookie: cookie }) === 200);
+      assert.equal(await get('/api/v1/state'), 401);
+      assert.equal((await health()).bootId, worker.bootId);
+      xdotool('windowsize', '--sync', window, '1000', '1040');
+      await click(window, 'Remote access');
+      await click(window, 'Quit AgentC2', true);
+      await until('updated Rust AppImage exits on request', async () => await offline() && !mappedWindow());
+      updaterDesktopPid = undefined;
+      console.log('PASS published Electron AppImage downloads and verifies Rust, replaces the installed image, and restarts with the existing pairing and worker');
+    } catch (error) {
+      try {
+        if (oldWindow && visible(oldWindow)) writeFileSync(path.join(evidence, 'appimage-update-failure.png'), screen(oldWindow));
+      } catch { /* The window may have closed during the update. */ }
+      throw error;
+    } finally {
+      feed.closeAllConnections();
+      await new Promise((resolve) => feed.close(resolve));
+    }
+  };
   try {
-    if (installed) {
+    if (appImageUpgrade) {
+      switchAppImage(legacyPackage);
+    } else if (debianUpgrade) {
       installation = debianInstall(extracted);
-      installation.install(legacyDeb, '0.4.19', '/opt/AgentC2/agentc2');
+      installation.install(legacyPackage, '0.4.19', '/opt/AgentC2/agentc2');
     } else {
-      if (packaged) run('dpkg-deb', '-x', packagePath, extracted);
-      if (legacyDeb) run('dpkg-deb', '-x', legacyDeb, path.join(fixture, 'electron'));
+      if (debian) run('dpkg-deb', '-x', packagePath, extracted);
+      if (legacyPackage) run('dpkg-deb', '-x', legacyPackage, path.join(fixture, 'electron'));
     }
     await reserve(0);
     port = reservation.address().port;
@@ -675,7 +814,9 @@ assert delete.get_action_iface().do_action(0), 'Delete selected histories'
     assert.equal((await health()).canRetire, false);
     const dispatchLog = path.join(workerRoot, 'dispatched.txt');
 
-    if (installed) {
+    if (appImageUpgrade) {
+      await updateAppImage();
+    } else if (debianUpgrade) {
       await legacyRead('before installing Rust');
       assert.equal((await health()).bootId, worker.bootId);
       installation.assertUpgradeWaitsForDesktop(packagePath);
@@ -686,25 +827,28 @@ assert delete.get_action_iface().do_action(0), 'Delete selected histories'
       [['--discover-workspace', '--production-companion'], 'requires --discover-workspace --workspace-writable'],
       [[...production, '--companion', 'unused.json', 'unused-assets', '--local-session', 'untouched'], 'cannot be used with preview --companion'],
     ]) {
-      const denied = spawnSync(binary, flags, { env, encoding: 'utf8', timeout: 5000 });
+      const denied = spawnSync(binary, flags, { env, encoding: 'utf8', timeout: appImageUpgrade ? 15000 : 5000 });
       assert.equal(denied.status, 1);
       assert.ok(denied.stderr.includes(expected), denied.stderr);
     }
     const original = readFileSync(state, 'utf8');
+    const invitations = path.join(directory, 'companion-invitations');
+    const invitationFiles = () => existsSync(invitations) ? readdirSync(invitations).sort() : null;
+    const originalInvitations = invitationFiles();
     const previews = [['--discover-workspace'], production.slice(0, 2)];
     if (!installed) previews.unshift([]);
     for (const flags of previews) {
       const window = await start(...flags);
       await delay(700);
       assert.ok(await offline(), 'preview without production opt-in must not load an enabled gateway');
-      assert.equal(existsSync(path.join(directory, 'companion-invitations')), false);
+      assert.deepEqual(invitationFiles(), originalInvitations);
       assert.equal(readFileSync(state, 'utf8'), original);
       shortcut(window, 'alt+F4');
       await until('desktop without companion opt-in exits on close', () => !exists());
       assert.equal(desktop.exitCode, 0);
     }
 
-    if (legacyDeb && !installed) {
+    if (legacyPackage && !installed) {
       await legacyRead('before Rust');
       assert.equal((await health()).bootId, worker.bootId);
     }
@@ -717,7 +861,7 @@ assert delete.get_action_iface().do_action(0), 'Delete selected histories'
     await locate(window, 'Could not listen');
     writeFileSync(path.join(evidence, 'native-remote-bind-conflict.png'), screen(window));
     assert.equal(readFileSync(state, 'utf8'), beforeRustAccess);
-    const overlap = spawnSync(binary, production, { env, encoding: 'utf8', timeout: 5000 });
+    const overlap = spawnSync(binary, production, { env, encoding: 'utf8', timeout: appImageUpgrade ? 15000 : 5000 });
     assert.equal(overlap.status, 1);
     assert.match(overlap.stderr, /another process already owns this workspace file/i);
     await freePort();
@@ -1188,18 +1332,14 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     await until('device revoked from the native panel', async () => await get('/api/v1/state', { Cookie: newCookie }) === 401);
     assert.equal(await get('/api/v1/state', { Cookie: cookie }), 200);
     await closeDialog(window);
-    await click(window, 'Session cleanup');
-    await click(window, 'Preview selected history');
-    await locate(window, 'Eligible for deletion');
+    await reviewCleanup(window);
     writeFileSync(path.join(evidence, 'native-cleanup-review.png'), screen(window));
     shortcut(window, 'Escape');
     await until('cleanup review closes', () => !findText(window, 'Preview selected history').length);
     assert.equal(readFileSync(transcript, 'utf8'), history);
-    await click(window, 'Session cleanup');
-    await click(window, 'Preview selected history');
-    await locate(window, 'Eligible for deletion');
+    await reviewCleanup(window);
     try {
-      if (installed) confirmNativeCleanup();
+      if (installed) confirmNativeCleanup(window);
       else {
         await click(window, 'Permanently delete');
         await click(window, 'Delete selected histories');
@@ -1240,9 +1380,11 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     assert.equal(JSON.parse(readFileSync(state)).enabled, true);
     await survivors();
 
-    if (legacyDeb) {
-      if (installed) {
-        installation.install(legacyDeb, '0.4.19', '/opt/AgentC2/agentc2');
+    if (legacyPackage) {
+      if (appImageUpgrade) {
+        switchAppImage(legacyPackage);
+      } else if (debianUpgrade) {
+        installation.install(legacyPackage, '0.4.19', '/opt/AgentC2/agentc2');
         assert.equal(existsSync(binary), false);
       }
       await legacyRead('after Rust');
@@ -1252,7 +1394,8 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
       assert.equal(existsSync(transcript), false);
       if (installed) assert.equal(readFileSync(previewWorkspace, 'utf8'), previewMarker);
       await survivors();
-      console.log(`PASS ${installed ? 'installed' : 'extracted'} Electron 0.4.19 → Rust → Electron 0.4.19 with the same phone credential, live processes, and cleanup tombstone`);
+      const format = appImageUpgrade ? 'AppImage' : debianUpgrade ? 'installed DEB' : 'extracted DEB';
+      console.log(`PASS ${format} Electron 0.4.19 → Rust → Electron 0.4.19 with the same phone credential, live processes, and cleanup tombstone`);
       if (installed) installCandidate();
     }
     window = await start(...production, '--local-session', terminalName);
@@ -1297,12 +1440,21 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     assert.deepEqual(await receipt(uncertain.commandId), originalReceipt);
     assert.equal(readFileSync(dispatchLog, 'utf8'), `${uncertain.commandId}\n`);
     await stopSshWorker();
-    console.log(`PASS ${packaged ? 'Debian package' : 'source binary'}: opt-in, overlap, bind recovery, native pair/revoke, background/restore, Quit, restart, disable, disposable cleanup, and v1 worker, history, and receipt continuity. Evidence: ${evidence}`);
+    const runtime = appImageUpgrade ? 'AppImage' : debian ? 'Debian package' : 'source binary';
+    console.log(`PASS ${runtime}: opt-in, overlap, bind recovery, native pair/revoke, background/restore, Quit, restart, disable, disposable cleanup, and v1 worker, history, and receipt continuity. Evidence: ${evidence}`);
   } finally {
     if (reservation.listening) await freePort();
     for (const child of flashProbes) await closeFlash(child).catch((error) => console.error(error));
-    if (desktop && exists()) desktop.kill();
-    if (legacyDesktop?.exitCode === null && legacyDesktop.signalCode === null) legacyDesktop.kill();
+    stop(desktop);
+    stop(legacyDesktop);
+    if (updaterDesktopPid) {
+      try {
+        const environment = readFileSync(`/proc/${updaterDesktopPid}/environ`, 'utf8').split('\0');
+        if (environment.includes(`HOME=${home}`) && environment.includes(`APPIMAGE=${binary}`)) {
+          process.kill(updaterDesktopPid, 'SIGTERM');
+        }
+      } catch { /* The AppImage launched by the updater already exited. */ }
+    }
     manager.kill();
     try { tmux('kill-server'); } catch { /* No fixture server left. */ }
     if (sshTerminalId) {
