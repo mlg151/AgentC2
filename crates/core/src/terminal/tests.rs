@@ -31,6 +31,53 @@ fn conpty_consumes_only_the_initial_exact_cursor_query() {
 }
 
 #[test]
+fn tmux_client_queries_are_answered_by_their_own_pty_across_split_output() {
+    struct Chunked<'a> {
+        source: &'a [u8],
+        width: usize,
+    }
+
+    impl Read for Chunked<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = buffer.len().min(self.width);
+            self.source.read(&mut buffer[..count])
+        }
+    }
+
+    let startup = b"\x1b[?1049h\x1b[c\x1b[>c\x1b]10;?\x1b\\\x1b]11;?\x07FIXTURE READY\r\n";
+    let passthrough = b"\x1bPtopic\x1b[c\x1b\\\x1b[6n\x1b]0;title\x07\x1b[";
+    let source = [startup.as_slice(), passthrough].concat();
+    let displayed = [b"\x1b[?1049hFIXTURE READY\r\n".as_slice(), passthrough].concat();
+    let reported =
+        b"\x1b[?1;2c\x1b[>0;276;0c\x1b]10;rgb:e3e3/f1f1/eeee\x1b\\\x1b]11;rgb:1010/1717/1919\x1b\\";
+    for width in [1, 2, 5, source.len()] {
+        let input = Arc::new(Mutex::new(Vec::new()));
+        let mut reader = replies::ReplyReader::new(
+            Chunked {
+                source: &source,
+                width,
+            },
+            Arc::clone(&input),
+        );
+        let mut actual = Vec::new();
+        reader.read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, displayed);
+        assert_eq!(*input.lock().unwrap(), reported);
+    }
+}
+
+#[test]
+fn tmux_probe_does_not_stall_display_behind_a_busy_writer() {
+    let input = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer = input.lock().unwrap();
+    let mut reader = replies::ReplyReader::new(b"\x1b[cvisible".as_slice(), Arc::clone(&input));
+    let mut display = Vec::new();
+    reader.read_to_end(&mut display).unwrap();
+    assert_eq!(display, b"visible");
+    assert!(writer.is_empty());
+}
+
+#[test]
 fn input_handle_replacement_routes_through_clones() {
     use crate::terminal_stream::{Input, InputHandle};
     use tokio::sync::mpsc;

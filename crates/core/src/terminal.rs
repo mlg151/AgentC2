@@ -9,6 +9,7 @@ use portable_pty::{Child, CommandBuilder, ExitStatus, MasterPty, PtySize, native
 
 mod history;
 mod inventory;
+mod replies;
 pub(crate) use history::MAX_HISTORY_CHARS;
 pub use history::{RetainedHistory, TerminalHistory};
 pub(crate) use inventory::{LiveTmuxSession, TmuxIdentity, list_live_terminals};
@@ -30,9 +31,6 @@ pub enum Route<'a> {
 pub struct Attachment {
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     master: Box<dyn MasterPty + Send>,
-    #[cfg(not(windows))]
-    input: Box<dyn Write + Send>,
-    #[cfg(windows)]
     input: Arc<Mutex<Box<dyn Write + Send>>>,
     // Local only: the exact session the client is bound to, so a resize can be
     // applied by the detached observer that actually owns the layout.
@@ -105,14 +103,17 @@ impl Attachment {
             bootstrap: Vec::new(),
             checking: true,
         });
-        Ok(reader)
+        Ok(Box::new(replies::ReplyReader::new(
+            reader,
+            Arc::clone(&self.input),
+        )))
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        #[cfg(windows)]
-        let mut input = self.input.lock().unwrap();
-        #[cfg(not(windows))]
-        let input = &mut self.input;
+        let mut input = self
+            .input
+            .lock()
+            .map_err(|_| io::Error::other("Terminal input lock poisoned"))?;
         input.write_all(bytes)?;
         input.flush()
     }
@@ -311,9 +312,6 @@ fn spawn(command: CommandBuilder, size: PtySize, verified_exit: bool) -> PtyResu
     Ok(Attachment {
         child: Arc::new(Mutex::new(child)),
         master: pair.master,
-        #[cfg(not(windows))]
-        input,
-        #[cfg(windows)]
         input: Arc::new(Mutex::new(input)),
         local_session: None,
         verified_exit,
