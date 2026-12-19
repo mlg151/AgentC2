@@ -54,6 +54,10 @@ impl TmuxIdentity {
         &self.target
     }
 
+    pub(crate) fn generation(&self) -> String {
+        format!("{}/{}/{}", self.server, self.target, self.created)
+    }
+
     pub(crate) fn guard(&self, args: &[&str]) -> [String; 6] {
         let args = args
             .iter()

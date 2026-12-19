@@ -145,6 +145,7 @@ pub(super) struct HostTerminals {
     pub route: ConfiguredRoute,
     pub rows: Option<Vec<Value>>,
     pub chat_worktrees: HashMap<String, (String, String)>,
+    pub loop_generations: HashMap<String, String>,
 }
 
 impl Terminals {
@@ -544,6 +545,7 @@ impl Terminals {
         let rows: Vec<_> = stream::iter(routes.iter().cloned().map(|route| async move {
             let _probe = self.probes.acquire().await.ok();
             let mut chat_worktrees = HashMap::new();
+            let mut loop_generations = HashMap::new();
             let sessions = list_live_terminals(route.route(), &self.home)
                 .await
                 .ok()
@@ -565,6 +567,15 @@ impl Terminals {
                                 }
                                 None
                             } else {
+                                if cfg!(target_os = "linux")
+                                    && route.ssh.is_none()
+                                    && session.row.kind == "managed"
+                                    && session.row.provider == "claude"
+                                    && session.row.state == "live"
+                                {
+                                    let key = format!("{}/tmux:{}", route.id, session.row.id);
+                                    loop_generations.insert(key, session.identity.generation());
+                                }
                                 Some(self.row(&route, session))
                             }
                         })
@@ -574,6 +585,7 @@ impl Terminals {
                 route,
                 rows: sessions,
                 chat_worktrees,
+                loop_generations,
             }
         }))
         .buffered(8)

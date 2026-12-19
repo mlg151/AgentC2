@@ -791,12 +791,52 @@ fn project_phone_inventory(inventory: &mut Value, live: &std::collections::HashS
     }
 }
 
+fn phone_loop_fault(key: &str, generation: &str, fault: &Value) -> Option<Value> {
+    use crate::{attention_log::parse_time_ms, workspace_snapshot::valid_text};
+    let status = fault["status"].as_str()?;
+    let id = fault["id"]
+        .as_str()
+        .filter(|id| crate::worktree::valid_operation_id(id))?;
+    let at = fault["at"]
+        .as_str()
+        .filter(|at| parse_time_ms(at).is_some())?;
+    let count = fault["count"]
+        .as_u64()
+        .filter(|count| (2..=129).contains(count))?;
+    let label = fault["label"]
+        .as_str()
+        .filter(|label| valid_text(label, 200))?;
+    let detail = fault["detail"]
+        .as_str()
+        .filter(|detail| valid_text(detail, 300))?;
+    if fault["generation"] != generation
+        || !matches!(
+            status,
+            "pending" | "review" | "attempted" | "interrupted" | "failed" | "unknown"
+        )
+    {
+        return None;
+    }
+    let mut projected = json!({
+        "sessionKey":key, "id":id, "at":at, "label":label, "count":count, "status":status,
+        "detail":detail, "autoInterrupt":fault["autoInterrupt"] == true
+    });
+    if let Some(result) = fault["result"]
+        .as_str()
+        .filter(|result| valid_text(result, 600))
+    {
+        projected["result"] = json!(result);
+    }
+    Some(projected)
+}
+
 fn apply_terminal_roster(
     inventory: &mut Value,
     workspace: &WorkspaceStore,
     roster: Vec<HostTerminals>,
 ) -> std::collections::HashSet<String> {
     let mut live = std::collections::HashSet::new();
+    let mut faults = Vec::new();
     let Ok(document) = workspace.document() else {
         return live;
     };
@@ -865,10 +905,19 @@ fn apply_terminal_roster(
                     .filter(|(chat, _)| row["chatSessionId"] == chat.as_str());
                 row["worktreeOperation"] = json!(marker.map(|(_, operation)| operation));
             }
-            live.extend(rows.iter().filter_map(row_key).map(str::to_owned));
+            for key in rows.iter().filter_map(row_key) {
+                live.insert(key.to_owned());
+                if let Some(generation) = host.loop_generations.get(key)
+                    && let Some(fault) =
+                        phone_loop_fault(key, generation, &document["loopState"][key]["fault"])
+                {
+                    faults.push(fault);
+                }
+            }
             sessions.extend(rows);
         }
     }
+    inventory["faults"] = Value::Array(faults);
     live
 }
 
@@ -3602,6 +3651,70 @@ mod inventory_tests {
             1,
             "the structured-chat row replaces the same-key terminal row"
         );
+    }
+
+    #[test]
+    fn phone_loop_fault_tracks_the_live_generation_and_keeps_pane_evidence_private() {
+        let key = "local/tmux:hq-abcdefabcdef";
+        let fault = serde_json::json!({
+            "id":"a".repeat(32), "at":"2026-12-19T20:00:00Z", "count":4,
+            "label":"Rate limit", "detail":"4 consecutive matching provider failures",
+            "status":"attempted", "autoInterrupt":true, "result":"Awaiting confirmation",
+            "generation":"91/$1/1797710400", "pane":"%1", "paneProcess":"300/40",
+        });
+        let value = super::phone_loop_fault(key, "91/$1/1797710400", &fault).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "sessionKey":key, "id":"a".repeat(32), "at":"2026-12-19T20:00:00Z", "count":4,
+                "label":"Rate limit", "detail":"4 consecutive matching provider failures",
+                "status":"attempted", "autoInterrupt":true, "result":"Awaiting confirmation",
+            })
+        );
+        assert!(super::phone_loop_fault(key, "92/$1/1797710400", &fault).is_none());
+        let mut corrupt = fault;
+        corrupt["status"] = serde_json::json!("unrecognized");
+        assert!(super::phone_loop_fault(key, "91/$1/1797710400", &corrupt).is_none());
+    }
+
+    #[test]
+    fn production_roster_shows_saved_fault_only_for_its_original_local_terminal() {
+        use super::{HostTerminals, WorkspaceStore, routes::ConfiguredRoute};
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = WorkspaceStore::open(&home.path().join("workspace.json")).unwrap();
+        let key = "local/tmux:hq-abcdefabcdef";
+        workspace
+            .commit_transaction(|document| {
+                document["settings"]["hosts"] = json!([{
+                    "id":"local", "name":"Fixture", "kind":"local", "enabled":true,
+                    "target":"localhost", "port":22
+                }]);
+                document["loopState"][key] = json!({"fault":{
+                    "id":"a".repeat(32), "at":"2026-12-19T20:00:00Z", "count":4,
+                    "label":"Rate limit", "detail":"4 consecutive matching provider failures",
+                    "status":"interrupted", "generation":"91/$1/1797710400",
+                }});
+                Ok(())
+            })
+            .unwrap();
+        let roster = |generation: &str| HostTerminals {
+            route: ConfiguredRoute {
+                id: "local".into(),
+                ssh: None,
+            },
+            rows: Some(vec![
+                json!({"key":key,"hostId":"local","id":"hq-abcdefabcdef","title":"Claude fixture","kind":"managed","provider":"claude","state":"live","transport":"terminal"}),
+            ]),
+            chat_worktrees: Default::default(),
+            loop_generations: [(key.to_owned(), generation.to_owned())].into(),
+        };
+        let mut inventory = json!({"hosts":[],"sessions":[],"faults":[]});
+        super::apply_terminal_roster(&mut inventory, &workspace, vec![roster("91/$1/1797710400")]);
+        assert_eq!(inventory["faults"][0]["sessionKey"], key);
+        assert_eq!(inventory["faults"][0]["status"], "interrupted");
+        super::apply_terminal_roster(&mut inventory, &workspace, vec![roster("91/$2/1797710401")]);
+        assert_eq!(inventory["faults"], json!([]));
     }
 
     #[test]
