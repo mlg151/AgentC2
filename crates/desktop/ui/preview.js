@@ -705,6 +705,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     close: (handle) => invoke('chat_live_close', { handle }).then(JSON.stringify),
     receipt: (handle, commandId) => invoke('chat_live_receipt', { handle, commandId }).then(JSON.stringify),
     prune: (handle) => invoke('chat_live_prune', { handle }).then(JSON.stringify),
+    rename: (handle, title) => invoke('chat_live_rename', { handle, title }).then(JSON.stringify),
     drain: () => invoke('chat_live_drain').then(JSON.stringify),
   };
   mount_preview(startTerminal, () => invoke('terminal_inventory').then(JSON.stringify),

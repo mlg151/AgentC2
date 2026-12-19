@@ -33,6 +33,14 @@ A superseded main build does not publish. Existing tags are immutable: publicati
 
 The first automatic release is **v0.4.2**. Future ordinary PRs advance to `0.4.3`, `0.4.4`, and so on. To choose a minor or major release, set that higher version in the PR; the automation preserves it.
 
+## Rust v0.5.0 cutover
+
+The cutover is tracked in [the Rust parity issue](https://github.com/mlg151/AgentC2/issues/93) and [the release issue](https://github.com/mlg151/AgentC2/issues/107). The v0.4 release workflow still delivers Electron packages. The Rust preview uses a separate application identifier and must be started with explicit flags to open a writable deployed workspace.
+
+The Debian preview check starts a deployed v1 worker with a synthetic active provider and an uncertain receipt before it starts Rust. It verifies that the same worker and provider survive the desktop lifecycle, that history and receipts remain readable, and that the deployed worker can still write a title after Rust exits. The check also keeps the original phone credential usable after restart. This provides Linux compatibility evidence for the worker and workspace paths. An installed updater transition and rollback with both release packages still need a rehearsal.
+
+Before publishing v0.5.0, retain the package and updater evidence for Linux DEB and AppImage, Windows NSIS, both macOS architectures, and the supported PWA and Android clients. The rehearsal needs a populated v0.4.19 installation, active sessions, worker receipts, workspace and peer state, and existing device pairings. Keep a compatible Electron rollback installer available until the Rust rollout is accepted. Publish through the existing verified release flow after the remaining parity and runtime checks pass.
+
 ## What the update button checks
 
 Packaged apps check both their embedded Git revision against `main` and the published release feed. If `main` is newer but the installable release is still being built, the toolbar shows **New main detected** and the dialog explains that publication is pending. A published newer release offers **Download update**, followed by **Restart and install**. Missing Git metadata or a failed main check never proves that the installed code is current.

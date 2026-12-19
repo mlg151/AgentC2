@@ -54,6 +54,7 @@
     "allow-chat-live-close",
     "allow-chat-live-receipt",
     "allow-chat-live-prune",
+    "allow-chat-live-rename",
     "allow-chat-live-drain",
     "allow-cleanup-preview",
     "allow-cleanup-execute",

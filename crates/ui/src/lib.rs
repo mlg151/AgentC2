@@ -368,6 +368,7 @@ pub fn mount_preview(
         let status = RwSignal::new(String::from("Loading terminal preview…"));
         let terminal = NodeRef::<html::Div>::new();
         let inventory = RwSignal::new(Inventory::Idle);
+        let show_chat = RwSignal::new(chat.is_some());
         let can_attach = RwSignal::new(false);
         let can_detach = RwSignal::new(false);
         let can_reconnect = RwSignal::new(false);
@@ -424,8 +425,11 @@ pub fn mount_preview(
             ));
         };
 
-        let show_sidebar =
-            move || has_snapshot || inventory.with(|state| !matches!(state, Inventory::Idle));
+        let show_sidebar = move || {
+            has_snapshot
+                || show_chat.get()
+                || inventory.with(|state| !matches!(state, Inventory::Idle))
+        };
         Effect::new(move |_| {
             let Some(container) = terminal.get() else {
                 return;
@@ -472,6 +476,10 @@ pub fn mount_preview(
                         disabled=move || inventory.with(|state| matches!(state, Inventory::Loading))
                         on:click=move |_| refresh_inventory(inventory, &load_inventory)
                     >"List tmux sessions"</button>
+                    {live.is_some().then(|| view! {
+                        <button type="button" aria-controls="live-chat" aria-expanded=move || show_chat.get().to_string()
+                            on:click=move |_| show_chat.update(|shown| *shown = !*shown)>"Live chat"</button>
+                    })}
                     <button type="button" on:click=move |_| drawer.toggle()>
                         "Review worktree diff"
                     </button>
@@ -925,7 +933,10 @@ pub fn mount_preview(
                                 );
                             }))
                         })}
-                        {chat.map(|chat| chat_panel(chat, load_history, load_chat_listing, plan_chat_rename, live.clone()))}
+                        {live.map(|rpc| view! {
+                            <div id="live-chat" hidden=move || !show_chat.get()>{chat::live_panel(rpc)}</div>
+                        })}
+                        {chat.map(|chat| chat_panel(chat, load_history, load_chat_listing, plan_chat_rename))}
                     </aside>
                     <div id="terminal" aria-label="tmux terminal" hidden=true node_ref=terminal></div>
                 </div>

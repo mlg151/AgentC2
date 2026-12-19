@@ -1,6 +1,7 @@
 // Run under disposable Xvfb + dbus with a 1280x1200x24 screen.
 // Pass --deb PACKAGE for bundled assets, or BINARY PWA_BUILD for a source check.
 const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } = require('node:fs');
 const http = require('node:http');
@@ -55,18 +56,35 @@ async function main() {
     WEBKIT_DISABLE_COMPOSITING_MODE: '1', LIBGL_ALWAYS_SOFTWARE: '1' };
   const manager = spawn('openbox', [], { stdio: 'ignore' });
   let desktop;
+  let legacy;
+  let providerPid;
   let worker;
-  const health = () => new Promise((resolve, reject) => {
-    const connection = net.connect(workerSocket);
-    connection.setTimeout(1000, () => connection.destroy(new Error('Worker health timed out')));
-    connection.once('connect', () => connection.write('{"protocolVersion":1,"action":"health"}\n'));
+  const workerRequest = (action, fields = {}) => new Promise((resolve, reject) => {
+    const connection = net.connect(workerSocket).setEncoding('utf8');
+    let received = '';
+    connection.setTimeout(3000, () => connection.destroy(new Error('Worker reply timed out')));
+    connection.once('connect', () => connection.write(JSON.stringify({ protocolVersion: 1, action, ...fields }) + '\n'));
     connection.once('error', reject);
-    connection.once('data', (response) => {
+    connection.once('end', () => reject(new Error('Incomplete worker reply')));
+    connection.on('data', (chunk) => {
+      received += chunk;
+      const end = received.indexOf('\n');
+      if (end < 0) return;
       connection.destroy();
-      try { const message = JSON.parse(response); assert.equal(message.ok, true); resolve(message.result); }
-      catch (error) { reject(error); }
+      try {
+        const message = JSON.parse(received.slice(0, end));
+        assert.equal(message.ok, true, message.error);
+        resolve(message.result);
+      } catch (error) { reject(error); }
     });
   });
+  const health = () => workerRequest('health');
+  const submit = (operation, payload, sessionId) => {
+    const command = { protocolVersion: 1, commandId: randomUUID(), operation, payload };
+    if (sessionId) command.sessionId = sessionId;
+    return workerRequest('command', { command });
+  };
+  const receipt = (commandId) => workerRequest('receipt', { commandId });
   const xdotool = (...args) => run('xdotool', ...args);
   const tmux = (...args) => execFileSync('tmux', ['-f', '/dev/null', ...args], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
   const production = ['--discover-workspace', '--workspace-writable', '--production-companion'];
@@ -163,6 +181,29 @@ async function main() {
     workspace.workspace.tabs.push(historyKey);
     workspace.workspace.selectedKey = historyKey;
     writeFileSync(workspacePath, JSON.stringify(workspace), { mode: 0o600 });
+    // Start the deployed v1 worker fixture before launching Rust with the
+    // shared workspace. The fixture adapter owns a synthetic live provider.
+    legacy = spawn('python3', [path.join(__dirname, 'chat-upgrade.py'), '--serve-legacy', workerRoot],
+      { env, stdio: ['ignore', 'ignore', 'inherit'] });
+    worker = await until('deployed v1 worker', health);
+    assert.equal(worker.pid, legacy.pid);
+    const managedName = 'hq-012345abcdef';
+    const creating = await submit('create', { provider: 'codex', cwd: home, title: 'Deployed worker fixture', roeProfile: 'gated', managedName });
+    const created = await until('fixture provider is live', async () => {
+      const current = await receipt(creating.commandId);
+      return current.state === 'completed' && current;
+    });
+    providerPid = created.result.pid;
+    const sessionId = created.sessionId;
+    const uncertain = await submit('send', { text: 'uncertain' }, sessionId);
+    const originalReceipt = await until('deployed uncertain receipt', async () => {
+      const current = await receipt(uncertain.commandId);
+      return current.state === 'unknown' && current;
+    });
+    const transcriptBefore = await workerRequest('history', { sessionId });
+    assert.equal((await health()).canRetire, false);
+    const dispatchLog = path.join(workerRoot, 'dispatched.txt');
+
     for (const [flags, expected] of [
       [['--production-companion'], 'requires --discover-workspace --workspace-writable'],
       [['--discover-workspace', '--production-companion'], 'requires --discover-workspace --workspace-writable'],
@@ -203,10 +244,13 @@ async function main() {
     assert.equal(await get('/', { 'tailscale-funnel-request': 'true' }), 403);
     assert.equal(await get('/companion.html'), 200);
     assert.equal(await get('/index.html'), 404);
-    worker = await until('detached v1 worker', health);
     const survivors = async () => {
       assert.equal((await health()).bootId, worker.bootId);
       assert.equal(tmux('display-message', '-p', '-t', '=untouched', '#{session_id}:#{pane_pid}'), pane);
+      process.kill(providerPid, 0);
+      assert.deepEqual(await workerRequest('history', { sessionId }), transcriptBefore);
+      assert.deepEqual(await receipt(uncertain.commandId), originalReceipt);
+      assert.equal(readFileSync(dispatchLog, 'utf8'), `${uncertain.commandId}\n`);
     };
     await click(window, 'Pair a device');
     const [linkX, linkY] = await locate(window, 'Pairing link');
@@ -291,7 +335,13 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     await until('restarted desktop quits', () => !exists());
     assert.equal(desktop.exitCode, 0);
     await survivors();
-    console.log(`PASS ${packaged ? 'Debian package' : 'source binary'}: opt-in, overlap, bind recovery, native pair/revoke, background/restore, Quit, restart, disable, disposable cleanup, and unchanged v1 worker/tmux. Evidence: ${evidence}`);
+    const titleAfterQuit = 'Renamed by the deployed worker';
+    const renamed = await workerRequest('rename', { sessionId, managedName, title: titleAfterQuit });
+    assert.equal(renamed.title, titleAfterQuit);
+    assert.equal((await workerRequest('history', { sessionId })).session.title, titleAfterQuit);
+    assert.deepEqual(await receipt(uncertain.commandId), originalReceipt);
+    assert.equal(readFileSync(dispatchLog, 'utf8'), `${uncertain.commandId}\n`);
+    console.log(`PASS ${packaged ? 'Debian package' : 'source binary'}: opt-in, overlap, bind recovery, native pair/revoke, background/restore, Quit, restart, disable, disposable cleanup, and v1 worker, history, and receipt continuity. Evidence: ${evidence}`);
   } finally {
     if (reservation.listening) await freePort();
     if (desktop && exists()) desktop.kill();
@@ -301,6 +351,14 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
       const { pid } = await health();
       if (readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').includes(workerRoot)) process.kill(pid, 'SIGTERM');
     } catch { /* No fixture worker left. */ }
+    if (legacy?.exitCode === null && legacy.signalCode === null) legacy.kill();
+    if (providerPid) {
+      try {
+        // The test launched this Python child with its fixture HOME.
+        const environment = readFileSync(`/proc/${providerPid}/environ`, 'utf8').split('\0');
+        if (environment.includes(`HOME=${home}`)) process.kill(providerPid, 'SIGTERM');
+      } catch { /* The fixture worker already cleaned up its provider. */ }
+    }
     const resolved = realpathSync(fixture);
     if (resolved === fixture && resolved.startsWith(prefix)) rmSync(resolved, { recursive: true, force: true });
   }

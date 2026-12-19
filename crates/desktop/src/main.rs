@@ -22,8 +22,8 @@ mod worktree_ops;
 
 use chat_bridge::{
     chat_live_capabilities, chat_live_close, chat_live_drain, chat_live_history, chat_live_list,
-    chat_live_open, chat_live_prune, chat_live_ready, chat_live_receipt, chat_live_submit,
-    chat_live_take,
+    chat_live_open, chat_live_prune, chat_live_ready, chat_live_receipt, chat_live_rename,
+    chat_live_submit, chat_live_take,
 };
 use chat_connect::{
     ChatHost, chat_worker_capabilities, chat_worker_connect, chat_worker_receipt,
@@ -193,6 +193,7 @@ fn with_terminal<R: tauri::Runtime>(
             chat_live_close,
             chat_live_receipt,
             chat_live_prune,
+            chat_live_rename,
             chat_live_drain,
             attention_inbox,
             attention_acknowledge,

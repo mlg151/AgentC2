@@ -551,6 +551,44 @@ impl ChatBackend for WorkerChatBackend {
         })
     }
 
+    fn rename(
+        &self,
+        session_id: &str,
+        managed_name: &str,
+        title: &str,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Value>> + Send + '_>> {
+        let (session_id, managed_name, title) = (
+            session_id.to_owned(),
+            managed_name.to_owned(),
+            title.to_owned(),
+        );
+        Box::pin(async move {
+            match &self.host {
+                #[cfg(target_os = "linux")]
+                ChatHost::Local => {
+                    self.local_call(Read::Rename {
+                        session_id: &session_id,
+                        managed_name: &managed_name,
+                        title: &title,
+                    })
+                    .await
+                }
+                #[cfg(not(target_os = "linux"))]
+                ChatHost::Local => Err(local_unavailable()),
+                ChatHost::Ssh { .. } => {
+                    self.exchange(json!({
+                        "protocolVersion": 1,
+                        "action": "rename",
+                        "sessionId": session_id,
+                        "managedName": managed_name,
+                        "title": title,
+                    }))
+                    .await
+                }
+            }
+        })
+    }
+
     fn command(
         &self,
         command: &Value,

@@ -271,6 +271,28 @@ impl ChatBackend for FakeWorker {
         })
     }
 
+    fn rename(
+        &self,
+        session_id: &str,
+        managed_name: &str,
+        title: &str,
+    ) -> Pin<Box<dyn std::future::Future<Output = std::io::Result<Value>> + Send + '_>> {
+        let (session_id, managed_name, title) = (
+            session_id.to_owned(),
+            managed_name.to_owned(),
+            title.to_owned(),
+        );
+        Box::pin(async move {
+            let mut journal = self.journal.lock().unwrap();
+            if journal.session["id"] != session_id || journal.session["managedName"] != managed_name
+            {
+                return Err(std::io::Error::other("Managed session changed"));
+            }
+            journal.session["title"] = json!(title);
+            Ok(json!({ "title": title }))
+        })
+    }
+
     fn command(
         &self,
         command: &Value,
@@ -1269,4 +1291,38 @@ async fn connect_fixture(fixture: &Fixture, cookie: &str) -> Client {
     let connected = next_value(&mut socket).await;
     assert_eq!(connected["event"], "connected");
     Client { socket, next: 0 }
+}
+
+#[tokio::test]
+async fn a_live_rename_uses_the_managed_worker_identity_and_current_controller() {
+    let worker = FakeWorker::new(1);
+    let chats = Chats::new(
+        worker.clone(),
+        std::time::Duration::from_secs(60),
+        "fixture".into(),
+    );
+    let (desktop, _) = tokio::sync::mpsc::unbounded_channel();
+    let (phone, _) = tokio::sync::mpsc::unbounded_channel();
+    chats.register_client("desktop", "Desktop", desktop).await;
+    chats.register_client("phone", "Phone", phone).await;
+    let first = chats.open("desktop", SESSION, "fixture").await.unwrap();
+    let second = chats.open("phone", SESSION, "fixture").await.unwrap();
+
+    assert!(chats.rename("phone", &first, "Wrong handle").await.is_err());
+    assert!(chats.rename("phone", &second, "Observer").await.is_err());
+    assert!(chats.rename("desktop", &first, "Invalid\n").await.is_err());
+    assert_eq!(
+        worker.journal.lock().unwrap().session["title"],
+        "Loopback chat"
+    );
+
+    let previous = worker.journal.lock().unwrap().session.clone();
+    let renamed = chats
+        .rename("desktop", &first, " Reviewed chat ")
+        .await
+        .unwrap();
+    assert_eq!(renamed["title"], "Reviewed chat");
+    let mut after = worker.journal.lock().unwrap().session.clone();
+    after["title"] = previous["title"].clone();
+    assert_eq!(after, previous);
 }

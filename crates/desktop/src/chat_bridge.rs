@@ -200,6 +200,16 @@ pub async fn chat_live_prune(
     call(bridge, bridge.chats.prune(DESKTOP_CLIENT, &handle)).await
 }
 
+#[tauri::command]
+pub async fn chat_live_rename(
+    state: tauri::State<'_, Option<ChatBridge>>,
+    handle: String,
+    title: String,
+) -> Result<Value, String> {
+    let bridge = bridge(state)?;
+    call(bridge, bridge.chats.rename(DESKTOP_CLIENT, &handle, &title)).await
+}
+
 /// The pushed `chat:state`/`chat:events` for this client, drained without
 /// waiting: the preview polls this while a live session is open, exactly the
 /// rhythm the deployed client hears pushes at. An empty list means "nothing

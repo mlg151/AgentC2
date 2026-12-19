@@ -87,6 +87,13 @@ pub trait ChatBackend: Send + Sync + 'static {
         &self,
         command_id: &str,
     ) -> Pin<Box<dyn Future<Output = io::Result<Value>> + Send + '_>>;
+    /// Change a managed conversation title through the deployed journal action.
+    fn rename(
+        &self,
+        session_id: &str,
+        managed_name: &str,
+        title: &str,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Value>> + Send + '_>>;
     /// Transcript removal for a stopped session; the worker owns the guards.
     fn prune(
         &self,
@@ -781,6 +788,58 @@ impl Chats {
             "payload": {},
         });
         self.submit(client_id, &handle_id, &command).await
+    }
+
+    pub async fn rename(&self, client_id: &str, handle_id: &str, title: &str) -> io::Result<Value> {
+        if title.trim().is_empty()
+            || title.encode_utf16().count() > 100
+            || title.chars().any(char::is_control)
+        {
+            return Err(invalid(
+                "Use a session title of 1–100 characters without control characters",
+            ));
+        }
+        let title = title.trim();
+        let queue = {
+            let state = self.state.lock().await;
+            let handle = self.get(&state, client_id, handle_id)?;
+            state
+                .sessions
+                .get(&handle.key)
+                .map(|record| Arc::clone(&record.queue))
+                .ok_or_else(|| refused("Chat view is disconnected"))?
+        };
+        let _queue = queue.lock().await;
+        let (session_id, managed_name) = {
+            let state = self.state.lock().await;
+            let handle = self.get(&state, client_id, handle_id)?;
+            let record = state
+                .sessions
+                .get(&handle.key)
+                .ok_or_else(|| refused("Chat view is disconnected"))?;
+            if record.owner.as_deref() != Some(client_id)
+                || record.connection != Connection::Connected
+            {
+                return Err(refused(
+                    "Take control of the connected chat before renaming it",
+                ));
+            }
+            let managed_name = record.session["managedName"]
+                .as_str()
+                .filter(|name| prefixed_hex(name, "hq-", 12))
+                .ok_or_else(|| refused("Only managed chats can be renamed"))?;
+            (record.session_id.clone(), managed_name.to_owned())
+        };
+        let result = self
+            .backend
+            .rename(&session_id, &managed_name, title)
+            .await?;
+        if result["title"] != title {
+            return Err(refused(
+                "The new title was not confirmed. Refresh the chat before retrying.",
+            ));
+        }
+        Ok(result)
     }
 
     /// The deployed `receipt(client, id, commandId)`: resolve one durable

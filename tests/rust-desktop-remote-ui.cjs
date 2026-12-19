@@ -27,6 +27,7 @@ async function main() {
       const status = { enabled: true, running: true, port: 43127, url: '', transport: 'https', error: '', writeBlocked: null, devices: [device] };
       const settings = { hosts: [{ id: 'local', name: 'Fixture host', enabled: true }], cleanup: [] };
       const history = { key: 'local/claude:fixture-history', id: 'fixture-history', kind: 'conversation', provider: 'claude', title: 'Fixture conversation' };
+      const chat = { id: 'chat-00000000000000000000000000000001', provider: 'codex', title: 'Fixture live chat', state: 'idle', managedName: 'hq-000000000001' };
       let tailscale = Promise.withResolvers();
       let held;
       window.__test = {
@@ -78,6 +79,16 @@ async function main() {
             window.__test.cleanupSaved = args;
             Object.assign(settings, args.settings);
             return structuredClone(settings);
+          case 'chat_live_capabilities': return [{ provider: 'codex', status: 'supported' }];
+          case 'chat_live_list': return [chat];
+          case 'chat_live_open': return { handle: 'fixture-live-handle' };
+          case 'chat_live_ready': return { session: chat, state: { canControl: true }, events: [] };
+          case 'chat_live_rename':
+            window.__test.chatRename = args;
+            chat.title = args.title;
+            return { title: chat.title };
+          case 'chat_live_drain': return [];
+          case 'chat_live_close': return { closed: true };
           case 'terminal_snapshot': return { status: 'disabled' };
           case 'terminal_inventory': return [];
           default: return null;
@@ -128,6 +139,19 @@ async function main() {
     assert.deepEqual(saved.previous.hosts, saved.settings.hosts);
     await cleanup.getByRole('button', { name: 'Close', exact: true }).click();
     await cleanup.waitFor({ state: 'hidden' });
+    await page.getByRole('button', { name: 'Live chat', exact: true }).click();
+    await page.getByRole('button', { name: 'Load live sessions' }).click();
+    await page.getByRole('button', { name: 'Fixture live chat' }).click();
+    const chat = page.getByRole('region', { name: 'Structured agent chat' });
+    await chat.getByRole('heading', { name: 'Live chat: Fixture live chat' }).waitFor();
+    page.once('dialog', prompt => prompt.accept('Renamed fixture chat'));
+    await chat.getByRole('button', { name: 'Rename chat' }).click();
+    await chat.getByRole('heading', { name: 'Live chat: Renamed fixture chat' }).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.__test.chatRename), {
+      handle: 'fixture-live-handle', title: 'Renamed fixture chat',
+    });
+    await chat.screenshot({ path: path.join(output, 'live-chat-renamed.png') });
+    await chat.getByRole('button', { name: 'Close', exact: true }).click();
     const open = page.getByRole('button', { name: 'Remote access', exact: true });
     try { await open.click({ timeout: 5000 }); }
     catch (error) { throw new Error(`Fixture shell did not mount: ${await page.locator('body').innerText()}`, { cause: error }); }
@@ -184,7 +208,7 @@ async function main() {
     assert.equal(await dialog.getByRole('alert').filter({ hasText: 'changed on disk' }).count(), 1);
     await dialog.getByRole('button', { name: 'Quit AgentC2' }).click();
     assert.equal(await page.evaluate(() => window.__test.quit), true);
-    console.log(`PASS Rust Remote access with stub IPC: failed and delayed Tailscale probes, pairing, revocation, bind error, and Quit, plus cleanup review and retention. Evidence: ${output}`);
+    console.log(`PASS Rust Remote access with stub IPC: failed and delayed Tailscale probes, pairing, revocation, bind error, and Quit, plus cleanup review, retention, and live chat rename. Evidence: ${output}`);
   } finally {
     await browser.close();
   }
