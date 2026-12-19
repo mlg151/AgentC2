@@ -527,7 +527,7 @@ jobs:
           cd crates/desktop
           npx tauri build --debug --features preview --bundles app,dmg -- --locked
       - name: Run the installed DMG and ZIP terminal checks
-        run: .github/scripts/test-rust-macos.sh target/debug/bundle
+        run: bash .github/scripts/test-rust-macos.sh target/debug/bundle
       - name: Retain the tested archives and hashes
         if: always()
         uses: actions/upload-artifact@v7.0.2

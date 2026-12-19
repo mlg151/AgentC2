@@ -182,7 +182,7 @@ export default function Companion() {
     if (!managedOnly) return true;
     return isManaged(session);
   });
-  const selected = selectedKey ? known[selectedKey] : null;
+  const selected = selectedKey ? sessions.find((session) => session.key === selectedKey) ?? known[selectedKey] : null;
   // Hoisted out of the selected view so the null-state path runs on every
   // render (the pre-pair page has no state yet), not only where state exists.
   const selectedNotes = state && selected ? state.metadata[selected.key]?.notes : undefined;
@@ -197,7 +197,6 @@ export default function Companion() {
     {error ? <p role="alert" className="phone-error">{error}<button aria-label="Dismiss error" onClick={() => setError('')}>×</button></p> : null}
     <nav className="phone-nav" aria-label="Companion navigation"><button className={!inbox ? 'active' : ''} onClick={() => { setInbox(false); setSelectedKey(null); }}><TerminalSquare size={17} />Sessions</button><button className={inbox ? 'active' : ''} onClick={() => setInbox(true)}><Bell size={17} />Attention <b>{unread.length}</b></button><button disabled={!connected} onClick={() => { setCreateError(''); setDialog(null); }}><Plus size={17} />New</button></nav>
     {state ? <PhoneTools client={client} state={state} inventory={inventory} selected={selected || null} connected={connected} onSettings={(settings) => setState((current) => ({ ...current!, settings }))} onSelect={(session) => {
-      if (session) setKnown((current) => ({ ...current, [session.key]: session }));
       setInbox(false);
       setSelectedKey(session?.key || null);
     }} onRefresh={refresh} /> : null}
