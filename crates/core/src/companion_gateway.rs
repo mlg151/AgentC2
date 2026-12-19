@@ -786,6 +786,9 @@ fn project_phone_inventory(inventory: &mut Value, live: &std::collections::HashS
                     projected.insert(field.to_owned(), value.clone());
                 }
             }
+            if row["loopBreaker"] == true {
+                projected.insert("loopBreaker".into(), Value::Bool(true));
+            }
             if row["transport"] == "chat" {
                 for field in ["canResume", "providerSessionId", "roeProfile"] {
                     projected.insert(field.to_owned(), row[field].clone());
@@ -878,6 +881,22 @@ fn apply_terminal_roster(
         let name = settings["name"].as_str().unwrap_or(host_id);
         for row in &mut rows {
             row["hostName"] = json!(name);
+            let preset = row.as_object_mut().and_then(|row| row.remove("presetId"));
+            if row_key(row).is_some_and(|key| host.loop_generations.contains_key(key))
+                && preset
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .is_some_and(|preset| {
+                        crate::loop_breaker::configured_policy(
+                            &document["settings"],
+                            preset,
+                            host_id,
+                        )
+                        .is_some()
+                    })
+            {
+                row["loopBreaker"] = Value::Bool(true);
+            }
         }
         if workspace
             .merge_cached_units_if(
@@ -1144,11 +1163,9 @@ async fn serve_inner(
         bootstrap
             .capabilities
             .extend(terminals::LIFECYCLE_RPCS.map(str::to_owned));
-        if cfg!(target_os = "linux") {
-            bootstrap
-                .capabilities
-                .extend(terminals::LOOP_RPCS.map(str::to_owned));
-        }
+        bootstrap
+            .capabilities
+            .extend(terminals::LOOP_RPCS.map(str::to_owned));
         bootstrap.capabilities.push("create".into());
         bootstrap.capabilities.push("flash:list".into());
         bootstrap
@@ -2161,8 +2178,7 @@ async fn connection_session(
             Ok(request)
                 if live_terminals.is_some()
                     && (terminals::LIFECYCLE_RPCS.contains(&request.method.as_str())
-                        || (cfg!(target_os = "linux")
-                            && terminals::LOOP_RPCS.contains(&request.method.as_str()))) =>
+                        || terminals::LOOP_RPCS.contains(&request.method.as_str())) =>
             {
                 let authority = DeviceAuthority {
                     device_id: device_id.clone(),

@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const { phoneComponent } = require('./fixtures/phone-component.cjs');
 (async () => {
   const calls = [], listeners = new Map(), opened = [], copied = [];
-  let links, selection = true, uploadFailure, clipboardFailure, confirmLoop = false;
+  let links, selection = true, uploadFailure, clipboardFailure, loopResult, confirmLoop = false;
   class Terminal {
     cols = 100; rows = 30; options = {};
     loadAddon() {} open() {} resize(cols, rows) { this.cols = cols; this.rows = rows; } write() {} dispose() {}
@@ -19,6 +19,7 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
     if (name === 'terminal:take') return { ...state, canControl: true };
     if (name === 'image:upload') { if (uploadFailure) throw uploadFailure; return uploadPath; }
     if (name === 'tunnel:open') return 'https://desktop.ts.net:8443/handoff/once';
+    if (name === 'loop:review') return loopResult;
   } };
   const props = { client, session: { id: 'hq-111111111111', key: 'host/tmux:hq-111111111111', title: 'Phone fixture', hostId: 'host', hostName: 'Host', provider: 'codex', canAttach: true }, connected: true, onResume() {}, onRefresh() {} };
   const view = phoneComponent('PhoneTerminal.tsx', props, { element: { clientWidth: 390, clientHeight: 400 }, globals: { ResizeObserver }, window: { open: (...args) => opened.push(args), confirm: () => confirmLoop }, modules: {
@@ -76,6 +77,24 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   assert.equal(reset().props.disabled, true);
   interrupt().props.onClick(); await view.flush();
   assert.equal(calls.filter(([name]) => name === 'loop:interrupt').length, 1);
+  const review = { ...props, capabilities: [...loop.capabilities, 'loop:review'], session: { ...props.session, provider: 'claude', loopBreaker: true } };
+  view.render({ ...review, session: { ...review.session, loopBreaker: false } });
+  assert.doesNotMatch(view.text(view.tree), /Review current fault/);
+  view.render(review);
+  const reviewButton = () => view.button('Review current fault');
+  assert.equal(reviewButton().props.disabled, true);
+  await reviewButton().props.onClick();
+  assert.ok(!calls.some(([name]) => name === 'loop:review'));
+  listeners.get('terminal:state')(state); view.render();
+  assert.equal(reviewButton().props.disabled, false);
+  reviewButton().props.onClick(); await view.flush();
+  assert.deepEqual(calls.at(-1), ['loop:review', props.session.id, props.session.hostId]);
+  assert.match(view.text(view.tree), /No current confirmed fault/);
+  loopResult = fault;
+  view.render({ ...review, fault });
+  reviewButton().props.onClick(); await view.flush();
+  assert.match(view.text(view.tree), /Repeated failure/);
+  assert.doesNotMatch(view.text(view.tree), /No current confirmed fault/);
   view.close(); assert.ok(calls.some(([name]) => name === 'touchDisposed'));
   console.log('PASS phone terminal image receipts, clipboard, development previews, and scoped Loop Breaker approvals');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

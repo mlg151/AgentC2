@@ -36,6 +36,7 @@ export interface Session {
   outputTail?: string;
   presetName?: string;
   presetId?: string;
+  loopBreaker?: boolean;
   providerSessionId?: string | null;
   headCommit?: string | null;
   branch?: string | null;

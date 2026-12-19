@@ -53,7 +53,7 @@ pub(super) const RPCS: [&str; 9] = [
     "terminal:close",
 ];
 pub(super) const LIFECYCLE_RPCS: [&str; 4] = ["stop", "interrupt", "flash:decide", "image:upload"];
-pub(super) const LOOP_RPCS: [&str; 2] = ["loop:interrupt", "loop:reset"];
+pub(super) const LOOP_RPCS: [&str; 3] = ["loop:review", "loop:interrupt", "loop:reset"];
 const VIEWS_PER_SOCKET: usize = 4;
 
 /// A live, shared attachment. Its writer owns the actual PTY. Dropping the
@@ -69,6 +69,10 @@ pub struct LiveTerminal {
 }
 
 impl LiveTerminal {
+    pub fn generation(&self) -> String {
+        self.identity.generation()
+    }
+
     pub fn observer(&self) -> TerminalObserver {
         self.source.display.borrow().clone()
     }
@@ -573,8 +577,7 @@ impl Terminals {
                                 }
                                 None
                             } else {
-                                if cfg!(target_os = "linux")
-                                    && route.ssh.is_none()
+                                if (cfg!(target_os = "linux") || route.ssh.is_some())
                                     && session.row.kind == "managed"
                                     && session.row.provider == "claude"
                                     && session.row.state == "live"
@@ -623,6 +626,7 @@ impl Terminals {
             "exitCode": row.exit_code, "canAttach": row.state == "live", "outputActivity": activity,
             "canStop": row.kind == "managed" && row.state == "live",
             "canInterrupt": row.kind == "managed" && row.state == "live",
+            "presetId": row.preset_id,
         })
     }
 }
@@ -682,6 +686,7 @@ impl TerminalViews {
                 self.find(host, name)
             }
             ("flash:decide", _) => return Err("Invalid Flash Traffic decision"),
+            ("loop:review", [Value::String(name), Value::String(host)]) => self.find(host, name),
             (method, [Value::String(name), Value::String(host), Value::String(_)])
                 if LOOP_RPCS.contains(&method) =>
             {

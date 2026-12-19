@@ -5,8 +5,9 @@ use std::{
 
 use crate::{
     attention_log::parse_time_ms,
-    hook_events::{HookEvent, read_events},
-    terminal,
+    companion_gateway::ConfiguredRoute,
+    hook_events::{HookEvent, decode_events, read_events},
+    terminal::{self, Route},
     workspace_store::WorkspaceStore,
 };
 use serde_json::{Value, json};
@@ -226,18 +227,67 @@ fn pane_process(pid: &str) -> Option<String> {
         return None;
     }
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    process_generation(pid, &stat)
+}
+
+fn process_generation(pid: &str, stat: &str) -> Option<String> {
+    if stat.split_once(' ')?.0 != pid {
+        return None;
+    }
     let (_, fields) = stat.rsplit_once(')')?;
     let start = fields.split_ascii_whitespace().nth(19)?;
+    start.parse::<u64>().ok()?;
     Some(format!("{pid}/{start}"))
 }
 
+async fn loop_events(route: Route<'_>, home: &Path, name: &str) -> Result<Vec<HookEvent>, String> {
+    if matches!(route, Route::Local) {
+        return Ok(read_events(home, name));
+    }
+    const READ_LOG: &str = r#"
+import json, os, stat, sys
+from pathlib import Path
+root = Path.home()
+directories = [root / '.cache', root / '.cache' / 'agent-hq']
+directories.append(directories[-1] / sys.argv[1])
+try:
+    for path in directories:
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise ValueError('Invalid Claude hook directory')
+    path = directories[-1] / 'events.jsonl'
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as log:
+        info = os.fstat(log.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise ValueError('Invalid Claude hook log')
+        data = log.read(256 * 1024 + 1)
+    if len(data) > 256 * 1024:
+        raise ValueError('Claude hook log exceeds its expected size')
+except FileNotFoundError:
+    sys.exit(0)
+keys = ('id', 'kind', 'at', 'source', 'pane', 'paneProcess', 'failureSignature', 'failureLabel')
+for line in data.splitlines()[-128:]:
+    try:
+        event = json.loads(line)
+    except (UnicodeError, ValueError):
+        continue
+    if isinstance(event, dict):
+        print(json.dumps({key: event[key][:100] for key in keys if isinstance(event.get(key), str)}, ensure_ascii=False))
+"#;
+    let output = terminal::run_host_command(route, home, &["python3", "-Es", "-c", READ_LOG, name])
+        .await
+        .map_err(|_| "Could not read the Claude hook log from the selected host")?;
+    Ok(decode_events(&output))
+}
+
 async fn interrupt_target(
+    route: Route<'_>,
     home: &Path,
     session_id: &str,
     name: &str,
 ) -> Result<InterruptTarget, String> {
     let output = terminal::run_tmux_output(
-        terminal::Route::Local,
+        route,
         home,
         &[
             "display-message",
@@ -255,6 +305,7 @@ async fn interrupt_target(
         return Err("No verified live Claude pane".into());
     };
     if *current != name
+        || pane_pid.parse::<u32>().is_err()
         || !pane_pid.bytes().all(|byte| byte.is_ascii_digit())
         || !pane
             .strip_prefix('%')
@@ -267,11 +318,20 @@ async fn interrupt_target(
         .ok()
         .and_then(|time| time.checked_mul(1000))
         .ok_or("Invalid session start")?;
+    let process = match route {
+        Route::Local => pane_process(pane_pid),
+        Route::Ssh { .. } => {
+            let path = format!("/proc/{pane_pid}/stat");
+            terminal::run_host_command(route, home, &["cat", "--", &path])
+                .await
+                .ok()
+                .and_then(|stat| process_generation(pane_pid, &stat))
+        }
+    };
     Ok(InterruptTarget {
         generation: format!("{server}/{session_id}/{created}"),
         pane: (*pane).to_owned(),
-        process: pane_process(pane_pid)
-            .ok_or("Claude pane process generation cannot be verified")?,
+        process: process.ok_or("Claude pane process generation cannot be verified")?,
         started,
     })
 }
@@ -353,8 +413,29 @@ fn reset_fault(
 pub struct Scope<'a> {
     pub home: &'a Path,
     pub name: &'a str,
+    pub route: Route<'a>,
     pub host_id: Option<&'a str>,
     pub generation: Option<&'a str>,
+}
+
+pub(crate) fn configured_policy<'a>(
+    settings: &'a Value,
+    preset: &str,
+    host: &str,
+) -> Option<&'a Value> {
+    settings["presets"]
+        .as_array()?
+        .iter()
+        .find(|item| {
+            !preset.is_empty()
+                && item["id"] == preset
+                && item["provider"] == "claude"
+                && item["attentionHooks"] == true
+                && item["loopBreaker"]["enabled"] == true
+                && (item["hostId"].as_str().unwrap_or_default().is_empty()
+                    || item["hostId"] == host)
+        })
+        .map(|item| &item["loopBreaker"])
 }
 
 pub async fn act(
@@ -365,18 +446,46 @@ pub async fn act(
     authorize: impl Fn() -> Result<(), String> + Send + Sync,
 ) -> Result<Value, String> {
     check_action(action)?;
-    if !cfg!(target_os = "linux") {
-        return Err("Loop Breaker requires a local Linux host".into());
+    if matches!(scope.route, Route::Local) && !cfg!(target_os = "linux") {
+        return Err("Loop Breaker requires a Linux session host".into());
     }
     let _flight = store.loop_action_lock.lock().await;
     authorize()?;
     let Scope {
         home,
         name,
+        route,
         host_id,
         generation,
     } = scope;
-    let route = terminal::Route::Local;
+    if !crate::chat_protocol::prefixed_hex(name, "hq-", 12) {
+        return Err("Loop Breaker requires a managed Claude session".into());
+    }
+    let document = store
+        .current_document()
+        .map_err(|error| error.to_string())?;
+    let host = ConfiguredRoute::enabled(
+        document["settings"]["hosts"]
+            .as_array()
+            .map_or(&[], Vec::as_slice),
+    )
+    .into_iter()
+    .find(|configured| {
+        host_id.is_none_or(|expected| configured.id == expected)
+            && match (route, configured.route()) {
+                (Route::Local, Route::Local) => true,
+                (
+                    Route::Ssh { target, port },
+                    Route::Ssh {
+                        target: actual,
+                        port: actual_port,
+                    },
+                ) => target == actual && port == actual_port,
+                _ => false,
+            }
+    })
+    .ok_or("The selected Claude session host is no longer configured")?
+    .id;
     let inventory = terminal::list_live_terminals(route, home)
         .await
         .map_err(|error| error.to_string())?;
@@ -402,35 +511,11 @@ pub async fn act(
     {
         return Err("Loop Breaker target or provider changed".into());
     }
-    let target = interrupt_target(home, session_id, name).await?;
+    let target = interrupt_target(route, home, session_id, name).await?;
     if target.generation != session.identity.generation() {
         return Err("Claude terminal changed; refresh before acting".into());
     }
-    let document = store
-        .current_document()
-        .map_err(|error| error.to_string())?;
-    let host = crate::companion_gateway::ConfiguredRoute::enabled(
-        document["settings"]["hosts"]
-            .as_array()
-            .map_or(&[], Vec::as_slice),
-    )
-    .into_iter()
-    .find(|route| route.ssh.is_none() && host_id.is_none_or(|expected| route.id == expected))
-    .ok_or("Enable a local host in the workspace")?
-    .id;
-    let policy = document["settings"]["presets"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|item| {
-            item["id"] == unit.preset_id
-                && item["provider"] == "claude"
-                && item["attentionHooks"] == true
-                && item["loopBreaker"]["enabled"] == true
-                && (item["hostId"].as_str().unwrap_or_default().is_empty()
-                    || item["hostId"] == host)
-        })
-        .map(|item| &item["loopBreaker"])
+    let policy = configured_policy(&document["settings"], &unit.preset_id, &host)
         .ok_or("Enable Loop Breaker and attention hooks on this Claude preset")?;
     let key = format!("{host}/tmux:{name}");
     let previous = document["loopState"][&key].clone();
@@ -471,7 +556,8 @@ pub async fn act(
                 .map(|head| head.trim().to_owned());
             }
             if unit.worktree_operation.is_empty() || head.is_some() {
-                let events: Vec<_> = read_events(home, name)
+                let events: Vec<_> = loop_events(route, home, name)
+                    .await?
                     .into_iter()
                     .filter(|event| target.matches_event(event))
                     .collect();
@@ -497,7 +583,7 @@ pub async fn act(
         _ => unreachable!("action validated before reading the terminal"),
     }
     if dispatch {
-        let still_current = interrupt_target(home, session_id, name).await?;
+        let still_current = interrupt_target(route, home, session_id, name).await?;
         if still_current != target {
             return Err("Claude terminal changed; refresh before interrupting".into());
         }

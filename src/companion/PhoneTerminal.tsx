@@ -14,6 +14,7 @@ const keys = [['Enter', '\r'], ['Esc', '\x1b'], ['Tab', '\t'], ['↑', '\x1b[A']
 export function PhoneTerminal({ client, session, fault, connected, onResume, onRefresh, capabilities }: { client: CompanionClient; session: Session; fault?: FaultRecord; connected: boolean; onResume: () => void; onRefresh: () => void; capabilities?: string[] }) {
   const imageSupported = capabilities === undefined || capabilities.includes('image:upload');
   const tunnelsSupported = capabilities === undefined || (capabilities.includes('tunnel:list') && capabilities.includes('tunnel:open'));
+  const reviewLoop = capabilities?.includes('loop:review') && session.loopBreaker;
   const tunnelsSupportedRef = useRef(tunnelsSupported);
   tunnelsSupportedRef.current = tunnelsSupported;
   const element = useRef<HTMLDivElement>(null);
@@ -26,6 +27,7 @@ export function PhoneTerminal({ client, session, fault, connected, onResume, onR
   const [previewLink, setPreviewLink] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [loopReviewEmpty, setLoopReviewEmpty] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [attached, setAttached] = useState(true);
   const [history, setHistory] = useState<{ text: string; truncated: boolean } | null>(null);
@@ -100,12 +102,15 @@ export function PhoneTerminal({ client, session, fault, connected, onResume, onR
     try { await client.request(kind, session.id, session.hostId); onRefresh(); }
     catch (cause) { showError(cause); } finally { setBusy(false); }
   }
-  async function loopAction(kind: 'loop:interrupt' | 'loop:reset') {
-    if (!fault || !canControl || busy) return;
+  async function loopAction(kind: 'loop:review' | 'loop:interrupt' | 'loop:reset', faultId?: string) {
+    if (!canControl || busy) return;
+    const target = [session.id, session.hostId];
+    if (faultId) target.push(faultId);
     if (kind === 'loop:interrupt' && !window.confirm(`Interrupt the reviewed Claude pane for “${session.title}” on ${session.hostName}?`)) return;
     setBusy(true); setError('');
     try {
-      await client.request(kind, session.id, session.hostId, fault.id);
+      const result = await client.request(kind, ...target);
+      if (kind === 'loop:review') setLoopReviewEmpty(!result);
       await onRefresh();
     } catch (cause) { showError(cause); }
     finally { setBusy(false); }
@@ -154,14 +159,16 @@ export function PhoneTerminal({ client, session, fault, connected, onResume, onR
       {session.canAttach ? <><button disabled={!connected} onClick={() => { setAttached(!attached); setAttempt((value) => value + 1); }}>{attached ? 'Detach' : 'Attach'}</button><button disabled={!connected || !handle.current} onClick={() => void client.request<{ text: string; truncated: boolean }>('terminal:history', handle.current).then((value) => { setHistory(value); setQuery(''); setMatch(0); }).catch(showError)}>Find history</button>{control?.exitCode !== null && control ? <button onClick={() => setAttempt((value) => value + 1)}>Reattach</button> : null}</> : null}
       {session.canInterrupt ? <button disabled={!canControl || busy} onClick={() => void action('interrupt')}>Interrupt</button> : null}
       {session.canStop ? <button className="danger-text" disabled={!connected || !control?.canControl || busy || session.stale} onClick={() => void action('stop')}>Stop</button> : null}
+      {reviewLoop ? <button disabled={!canControl || busy} onClick={() => void loopAction('loop:review')}>Review current fault</button> : null}
     </div>
+    {reviewLoop && !fault && loopReviewEmpty ? <p role="status">No current confirmed fault.</p> : null}
     {fault && capabilities?.includes('loop:interrupt') && capabilities?.includes('loop:reset') ?
       <section aria-label="Loop Breaker">
         <p>{fault.label} · {fault.status}</p>
         <p>{fault.result || fault.detail}</p>
         <div className="phone-actions">
-          <button disabled={!canControl || busy || !['review', 'failed'].includes(fault.status)} onClick={() => void loopAction('loop:interrupt')}>Interrupt reviewed pane</button>
-          <button disabled={!canControl || busy || ['pending', 'attempted', 'unknown'].includes(fault.status)} onClick={() => void loopAction('loop:reset')}>Reset reviewed fault</button>
+          <button disabled={!canControl || busy || !['review', 'failed'].includes(fault.status)} onClick={() => void loopAction('loop:interrupt', fault.id)}>Interrupt reviewed pane</button>
+          <button disabled={!canControl || busy || ['pending', 'attempted', 'unknown'].includes(fault.status)} onClick={() => void loopAction('loop:reset', fault.id)}>Reset reviewed fault</button>
         </div>
       </section> : null}
     <div className="phone-actions"><label className="phone-image-picker">Attach image<input aria-label="Upload image" type="file" accept="image/*" disabled={!canControl || busy || !imageSupported} onChange={(event) => { const file = event.target.files?.[0]; if (file) void upload(file); event.target.value = ''; }} /></label><button disabled={!canControl || busy} onClick={() => void readPhoneClipboard().then((text) => setDraft((value) => value + text)).catch(showError)}>Paste text</button><button disabled={!terminal.current?.hasSelection()} onClick={() => void writePhoneClipboard(terminal.current!.getSelection()).catch(showError)}>Copy selection</button></div>

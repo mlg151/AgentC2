@@ -8,4 +8,6 @@ A fault appears in the Attention inbox with its evidence and current interrupt r
 
 Only Claude has the required verified per-tool failure hook today. Codex and Antigravity keep their existing process and turn alerts but cannot trigger this breaker. See the [Claude hooks reference](https://code.claude.com/docs/en/hooks#posttoolusefailure) for the failure input and [StopFailure](https://code.claude.com/docs/en/hooks#stopfailure) for API error categories.
 
+In the Rust desktop and paired companion, use **Review current fault** on a live managed Claude terminal. Take control to review or act from a phone. The review checks the original tmux session and pane process on the configured local Linux or SSH host. The phone can then interrupt the reviewed pane or reset the reviewed fault.
+
 Validate with `npm run test:ci`, `python3 tests/loop-breaker.py`, and `AGENTC2_HOST=<isolated SSH host> npm run test:loop-breaker`. The live fixture uses a managed shell and synthetic provider hook events, so it verifies scoped control and persistence without claiming an authenticated provider end-to-end run.

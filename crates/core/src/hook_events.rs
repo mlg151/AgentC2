@@ -62,6 +62,10 @@ pub fn read_events(home: &Path, session: &str) -> Vec<HookEvent> {
     {
         return Vec::new();
     }
+    decode_events(&text)
+}
+
+pub(crate) fn decode_events(text: &str) -> Vec<HookEvent> {
     let lines: Vec<&str> = text.lines().collect();
     lines[lines.len().saturating_sub(MAX_EVENTS)..]
         .iter()

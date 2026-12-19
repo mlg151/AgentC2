@@ -212,7 +212,7 @@ function mountLoopBreaker(workspace) {
   if (!workspace?.writable) return;
   const panel = document.createElement('details');
   panel.id = 'loop-breaker';
-  panel.innerHTML = `<summary>Loop Breaker</summary><p>Reviewed actions interrupt only the verified local Claude pane. Saved auto-interrupt runs once for a newly raised fault.</p>
+  panel.innerHTML = `<summary>Loop Breaker</summary><p>Reviewed actions interrupt the verified Claude pane on the selected host. Saved auto-interrupt runs once for a newly raised fault.</p>
     <button type="button" data-action="review">Review current fault</button>
     <button type="button" data-action="interrupt" disabled>Interrupt this pane</button>
     <button type="button" data-action="reset" disabled>Reset this fault</button>

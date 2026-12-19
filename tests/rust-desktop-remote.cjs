@@ -473,10 +473,15 @@ for label, role, action in json.loads(sys.argv[2]):
         await loopReview.getByText('Repeated fixture failure · interrupted', { exact: true }).waitFor();
         assert.ok(await loopReview.getByRole('button', { name: 'Interrupt reviewed pane' }).isDisabled());
         const resetFault = loopReview.getByRole('button', { name: 'Reset reviewed fault' });
+        const reviewFault = page.getByRole('button', { name: 'Review current fault' });
         assert.ok(await resetFault.isDisabled());
+        assert.ok(await reviewFault.isDisabled());
         await page.getByRole('button', { name: 'Take control', exact: true }).click();
         await page.getByText('You control this session', { exact: true }).waitFor();
         assert.ok(await resetFault.isEnabled());
+        assert.ok(await reviewFault.isEnabled());
+        await reviewFault.click();
+        await loopReview.getByText('Repeated fixture failure · interrupted', { exact: true }).waitFor();
         await page.screenshot({ path: path.join(evidence, 'production-phone-loop-breaker.png') });
         await allSessions.click();
         await page.locator('.phone-session-row').filter({ hasText: exerciseTitle }).click();
@@ -913,6 +918,10 @@ while True:
       fullPermissions: false, attentionHooks: true,
       loopBreaker: { enabled: true, autoInterrupt: false },
     });
+    if (useSshWorker) workspace.settings.presets.push({
+      ...workspace.settings.presets.at(-1), id: 'phone-ssh-loop-fixture', hostId: 'primary', cwd: '',
+      loopBreaker: { enabled: true, autoInterrupt: false, threshold: 2 },
+    });
     workspace.loopState = {
       ...workspace.loopState,
       [loopKey]: { fault: { id: loopFaultId, status: 'review', label: 'Repeated fixture failure',
@@ -1329,6 +1338,73 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as http:
       assert.equal(readFileSync(loopResult, 'utf8'), 'interrupt\n');
     });
     console.log('PASS phone Loop Breaker requires control and the reviewed fault and sends one scoped interrupt');
+    if (useSshWorker) {
+      const name = managedNameFromLaunch(launchIdentity());
+      const remoteRun = (...args) => run('ssh', ...sshArgs(), args.map(shellWord).join(' '));
+      const install = `
+from pathlib import Path
+import os, sys
+os.umask(0o077)
+directory = Path.home() / '.cache' / 'agent-hq' / sys.argv[1]
+directory.mkdir(parents=True)
+(directory / 'hook.py').write_text(sys.argv[2])
+print(directory)
+`;
+      const source = readFileSync(path.join(__dirname, '..', 'electron', 'session-hook.py'), 'utf8');
+      const dir = remoteRun('python3', '-c', install, name, source);
+      const failure = JSON.stringify({ hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', tool_input: { command: 'synthetic fixture' }, error: 'Exit code 7' });
+      const provider = `
+from pathlib import Path
+import signal, subprocess, sys
+directory = Path(sys.argv[1])
+def interrupted(_signal, _frame):
+    with (directory / 'interrupts').open('a') as output:
+        output.write('interrupt\\n')
+signal.signal(signal.SIGINT, interrupted)
+for _ in range(2):
+    subprocess.run([sys.executable, str(directory / 'hook.py'), 'claude', 'hook'], input=sys.argv[2], text=True, check=True)
+print('LOOP FIXTURE READY', flush=True)
+while True:
+    signal.pause()
+`;
+      let remoteId;
+      try {
+        remoteId = sshTmux('new-session', '-d', '-P', '-F', '#{session_id}', '-s', name,
+          ['exec', 'python3', '-u', '-c', provider, dir, failure].map(shellWord).join(' '));
+        sshTmux('set-option', '-t', remoteId, '@hq_provider', 'claude');
+        sshTmux('set-option', '-t', remoteId, '@hq_preset_id', 'phone-ssh-loop-fixture');
+        await until('the remote hook recorded failures', () => sshTmux('capture-pane', '-p', '-t', remoteId).includes('LOOP FIXTURE READY'));
+        await withPhone(async (connected, rpc, reply) => {
+          assert.ok(connected.capabilities.includes('loop:review'));
+          const target = [name, 'primary'];
+          const handle = await rpc('terminal:open', [name, 90, 25, 'primary']);
+          await rpc('terminal:ready', [handle]);
+          assert.match((await reply('loop:review', target)).error, /control/i);
+          await rpc('terminal:take', [handle]);
+          const fault = await rpc('loop:review', target);
+          assert.equal(fault.status, 'review');
+          assert.equal(fault.count, 2);
+          assert.equal(fault.sessionKey, `primary/tmux:${name}`);
+          const inventory = await rpc('inventory', []);
+          assert.ok(inventory.faults.some((item) => item.id === fault.id));
+          const unit = inventory.sessions.find((row) => row.key === fault.sessionKey);
+          assert.equal(unit.loopBreaker, true);
+          assert.equal(unit.presetId, undefined);
+          assert.match((await reply('loop:interrupt', [...target, launchIdentity()])).error, /Fault changed/);
+          const requestId = randomUUID();
+          const stopped = await rpc('loop:interrupt', [...target, fault.id], requestId);
+          assert.equal(stopped.status, 'interrupted');
+          await until('one remote Ctrl+C', () => remoteRun('cat', path.join(dir, 'interrupts')) === 'interrupt');
+          assert.deepEqual(await rpc('loop:interrupt', [...target, fault.id], requestId), stopped);
+          assert.equal(await rpc('loop:reset', [...target, fault.id]), null);
+          assert.equal(remoteRun('cat', path.join(dir, 'interrupts')), 'interrupt');
+        });
+      } finally {
+        if (remoteId) sshTmux('kill-session', '-t', remoteId);
+        remoteRun('python3', '-c', 'from pathlib import Path; import shutil, sys; shutil.rmtree(Path.home() / ".cache" / "agent-hq" / sys.argv[1])', name);
+      }
+      console.log('PASS paired phone reviews deployed Claude hooks and interrupts the exact Docker SSH pane once');
+    }
     await withPhone(async (connected, rpc, reply) => {
       assert.ok(connected.capabilities.includes('chat:open'));
       const inventory = await rpc('inventory', []);

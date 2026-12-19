@@ -308,6 +308,13 @@ impl Preview {
             .ok_or_else(|| "Terminal is detached".into())
     }
 
+    pub(super) fn tool_generation(&self) -> Result<Option<String>, String> {
+        let state = self.lock()?;
+        let terminal = state.as_ref().ok_or("Terminal is detached")?;
+        self.ensure_live_route(terminal)?;
+        Ok(terminal.live.as_ref().map(|live| live.0.generation()))
+    }
+
     pub(super) fn tool_attachment_for_upload(&self, expected: &str) -> Result<Arc<String>, String> {
         self.lock()?
             .as_ref()

@@ -17,23 +17,24 @@ pub async fn loop_tool(
     let Some(WorkspaceHandle::Store(store)) = workspace.inner() else {
         return Err("Loop Breaker requires a writable workspace".into());
     };
-    if preview.selected_chat_host().is_some() {
-        return Err("Loop Breaker currently reads verified local Claude hooks only".into());
-    }
     let (_selection, name) = preview.tool_scope(true).await?;
     let attachment = preview.tool_attachment()?;
+    let generation = preview.tool_generation()?;
     act(
         store,
         Scope {
             home: &preview.home,
             name: &name,
+            route: preview.route(),
             host_id: None,
-            generation: None,
+            generation: generation.as_deref(),
         },
         &action,
         fault_id.as_deref(),
         || {
-            if !Arc::ptr_eq(&attachment, &preview.tool_attachment()?) {
+            if !Arc::ptr_eq(&attachment, &preview.tool_attachment()?)
+                || preview.tool_generation()? != generation
+            {
                 return Err("Claude terminal changed; refresh before acting".into());
             }
             Ok(())

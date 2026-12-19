@@ -1,6 +1,6 @@
 use super::{
-    Arc, ConfiguredRoute, DeviceAuthority, Duration, HashMap, Instant, LiveTerminal, Request,
-    StreamExt, Terminals, Value, json, list_live_terminals, stream,
+    Arc, ConfiguredRoute, DeviceAuthority, Duration, HashMap, Instant, LOOP_RPCS, LiveTerminal,
+    Request, StreamExt, Terminals, Value, json, list_live_terminals, stream,
 };
 use crate::companion_gateway::observer::{decode_companion_png, valid_session_name};
 use crate::worktree::valid_operation_id;
@@ -182,31 +182,31 @@ impl Terminals {
                 }
                 Ok(Some(path))
             }
-            (method @ ("loop:interrupt" | "loop:reset"), [_, _, Value::String(fault)]) => {
-                if source.route.ssh.is_some()
-                    || !source.source.managed
-                    || source.provider != "claude"
-                {
-                    return Err("Loop Breaker requires a local Linux Claude terminal".into());
+            (method, args) if LOOP_RPCS.contains(&method) => {
+                if !source.source.managed || source.provider != "claude" {
+                    return Err("Loop Breaker requires a managed Claude terminal".into());
                 }
-                if !valid_operation_id(fault) {
-                    return Err("Invalid Loop Breaker fault ID".into());
-                }
+                let (action, fault) = match (method, args) {
+                    ("loop:review", [_, _]) => ("review", None),
+                    ("loop:interrupt" | "loop:reset", [_, _, Value::String(fault)])
+                        if valid_operation_id(fault) =>
+                    {
+                        (method.trim_start_matches("loop:"), Some(fault.as_str()))
+                    }
+                    _ => return Err("Invalid Loop Breaker fault request".into()),
+                };
                 let generation = source.identity.generation();
                 let result = crate::loop_breaker::act(
                     &self.workspace,
                     crate::loop_breaker::Scope {
                         home: &self.home,
                         name: &source.source.name,
+                        route: source.route.route(),
                         host_id: Some(&source.route.id),
                         generation: Some(&generation),
                     },
-                    if method == "loop:interrupt" {
-                        "interrupt"
-                    } else {
-                        "reset"
-                    },
-                    Some(fault),
+                    action,
+                    fault,
                     || {
                         let _authorized = authority.check()?;
                         if !self.available(source) || !source.source.is_owned_by(client_id) {
