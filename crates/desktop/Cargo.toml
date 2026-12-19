@@ -15,6 +15,8 @@ path = "src/main.rs"
 required-features = ["preview"]
 
 [dependencies]
+# flock(2) for the preview store's single-owner guard; already in the tree.
+libc = "0.2"
 agentc2-core = { path = "../core", optional = true }
 agentc2-host = { path = "../host", optional = true }
 dirs = { version = "7", optional = true }

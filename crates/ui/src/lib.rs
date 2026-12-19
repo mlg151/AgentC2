@@ -1293,3 +1293,373 @@ pub fn mount_overwatch(
     });
     Ok(())
 }
+/// The issue #103 orchestration surface: the CENTCOM approval queue and the
+/// SPECOPS mission board in one operator panel. Every mutation routes through
+/// the desktop IPC (scoped approvals, mission controls), and the panel reflects
+/// exactly what the engines report — no fabricated outcomes.
+#[wasm_bindgen]
+pub fn mount_orchestration(
+    load_centcom: Function,
+    load_specops: Function,
+    decide: Function,
+    control: Function,
+) -> Result<(), JsValue> {
+    let centcom = RwSignal::new(serde_json::json!({}));
+    let specops = RwSignal::new(serde_json::json!([]));
+    let notice = RwSignal::new(String::new());
+
+    mount_to_body(move || {
+        // Poll both engines so approvals, dispatch outcomes, and mission state
+        // stay current without a push channel (the preview has none). The
+        // effect must be created inside the mount's reactive scope.
+        Effect::new(move |_| {
+            let load_centcom = load_centcom.clone();
+            let load_specops = load_specops.clone();
+            spawn_local(async move {
+                loop {
+                    for (load, target) in [(&load_centcom, &centcom), (&load_specops, &specops)] {
+                        let Ok(promise) = load.call0(&JsValue::UNDEFINED) else {
+                            notice.set(
+                                "The panel could not call the orchestration engines; reload the preview.".to_string(),
+                            );
+                            continue;
+                        };
+                        // Surface poll failures instead of silently keeping a
+                        // stale empty queue: an operator must never mistake an
+                        // unreachable engine for an empty one.
+                        match JsFuture::from(Promise::resolve(&promise)).await {
+                            Ok(reply) => match serde_json::from_str::<serde_json::Value>(
+                                &reply.as_string().unwrap_or_default(),
+                            ) {
+                                Ok(value) => target.set(value),
+                                Err(err) => {
+                                    notice.set(format!("Orchestration poll failed: {err}"));
+                                }
+                            },
+                            Err(err) => {
+                                notice.set(format!("Orchestration poll rejected: {err:?}"));
+                            }
+                        }
+                    }
+                    situation_room::sleep_ms(3000).await;
+                }
+            });
+        });
+        let decision = decide.clone();
+        let controller = control.clone();
+        // Derive every list from the live engine signals so the first poll and
+        // each later one re-render the panel. Reading these eagerly (as a plain
+        // let) would freeze the queues on the pre-poll empty state.
+        let pending = Memo::new(move |_| {
+            centcom
+                .get()
+                .get("directives")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|directive| {
+                    directive.get("state").and_then(serde_json::Value::as_str) == Some("pending")
+                })
+                .collect::<Vec<serde_json::Value>>()
+        });
+        let recent = Memo::new(move |_| audit_rows(&centcom.get()));
+        let mission_rows =
+            Memo::new(move |_| specops.get().as_array().cloned().unwrap_or_default());
+        view! {
+            <main class="orchestration-window">
+                <header class="orchestration-header">
+                    <h2>"CENTCOM // SPECOPS"</h2>
+                    {move || {
+                        let state = centcom.get();
+                        let status = state
+                            .get("status")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("idle")
+                            .to_owned();
+                        let authority = state
+                            .get("config")
+                            .and_then(|config| config.get("authority"))
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("gated")
+                            .to_owned();
+                        let cost = state
+                            .get("costUsd")
+                            .and_then(serde_json::Value::as_f64)
+                            .unwrap_or(0.0);
+                        view! {
+                            <span class="orchestration-status" data-status=status>{format!("CENTCOM {status}")}</span>
+                            <span class="orchestration-authority">{format!("authority: {authority}")}</span>
+                            <span class="orchestration-cost">{format!("cost ${cost:.2}")}</span>
+                        }
+                    }}
+                </header>
+                <p class="orchestration-notice">{move || notice.get()}</p>
+                <section class="orchestration-section">
+                    <h3>"Pending approvals"</h3>
+                    {move || pending.get().into_iter().map(|directive| {
+                        let id = directive.get("id").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+                        // Staging writes the reviewed operation under
+                        // canonicalOperation; the raw field is only a legacy
+                        // fallback for records staged before that existed.
+                        let operation = directive
+                            .get("canonicalOperation")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|operation| !operation.is_empty())
+                            .or_else(|| directive.get("operation").and_then(serde_json::Value::as_str))
+                            .unwrap_or("")
+                            .to_owned();
+                        let scope = directive
+                            .get("reviewedScope")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let approve_id = id.clone();
+                        let deny_id = id.clone();
+                        let approve_decision = decision.clone();
+                        let deny_decision = decision.clone();
+                        view! {
+                            <article class="orchestration-card">
+                                <strong>{operation}</strong>
+                                <span class="orchestration-id">{id}</span>
+                                {(!scope.is_empty()).then_some(view! {
+                                    <p class="orchestration-row">{format!("reviewed scope: {scope}")}</p>
+                                })}
+                                <button type="button" on:click=move |_| {
+                                    let approve_decision = approve_decision.clone();
+                                    let approve_id = approve_id.clone();
+                                    spawn_local(async move {
+                                        send_decision(&approve_decision, "directive", &approve_id, "approve", &notice).await;
+                                    });
+                                }>"Approve"</button>
+                                <button type="button" on:click=move |_| {
+                                    let deny_decision = deny_decision.clone();
+                                    let deny_id = deny_id.clone();
+                                    spawn_local(async move {
+                                        send_decision(&deny_decision, "directive", &deny_id, "deny", &notice).await;
+                                    });
+                                }>"Deny"</button>
+                            </article>
+                        }
+                    }).collect::<Vec<_>>()}
+                    {move || pending.get().is_empty().then_some(view! {
+                        <p class="orchestration-empty">"No pending approvals."</p>
+                    })}
+                </section>
+                <section class="orchestration-section">
+                    <h3>"Recent outcomes"</h3>
+                    {move || recent.get().into_iter().map(|row| view! {
+                        <p class="orchestration-row">{row}</p>
+                    }).collect::<Vec<_>>()}
+                </section>
+                <section class="orchestration-section">
+                    <h3>"SPECOPS missions"</h3>
+                    {move || mission_rows.get().into_iter().map(|mission| {
+                        let id = mission.get("id").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+                        let stage = mission.get("stage").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+                        let mission_state = mission.get("state").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+                        let can_retry = mission.get("canRetry").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                        let can_resume = mission.get("canResume").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                        // Card details stay plain text: no anchors, no raw
+                        // visit payloads or runtime logs, only the engine's
+                        // own summary fields.
+                        let error = mission.get("error").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+                        let links = mission
+                            .get("sourceLinks")
+                            .and_then(serde_json::Value::as_array)
+                            .cloned()
+                            .unwrap_or_default()
+                            .iter()
+                            .filter_map(|link| {
+                                let kind = link.get("kind").and_then(serde_json::Value::as_str).unwrap_or("");
+                                let external = link.get("externalId").and_then(serde_json::Value::as_str).unwrap_or("");
+                                (!kind.is_empty() && !external.is_empty())
+                                    .then(|| format!("{kind} #{external}"))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let denials = mission
+                            .get("denials")
+                            .and_then(serde_json::Value::as_object)
+                            .map(|counts| {
+                                counts
+                                    .iter()
+                                    .map(|(stage, count)| {
+                                        format!("{stage}×{}", count.as_i64().unwrap_or_default())
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .filter(|summary| !summary.is_empty())
+                            .unwrap_or_default();
+                        let last_visit = mission
+                            .get("visits")
+                            .and_then(serde_json::Value::as_array)
+                            .and_then(|visits| visits.last())
+                            .map(|visit| {
+                                let visit_stage = visit.get("stage").and_then(serde_json::Value::as_str).unwrap_or("");
+                                let outcome = visit.get("outcome").and_then(serde_json::Value::as_str).unwrap_or("");
+                                let blocked = visit.get("launchBlocked").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                                format!(
+                                    "last visit: {visit_stage} {outcome}{}",
+                                    if blocked { " (launch blocked)" } else { "" }
+                                )
+                            })
+                            .unwrap_or_default();
+                        let cost = mission.get("costUsd").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+                        let cost_known = mission.get("costKnown").and_then(serde_json::Value::as_bool).unwrap_or(true);
+                        let resume_id = id.clone();
+                        let retry_id = id.clone();
+                        let cancel_id = id.clone();
+                        let resume_controller = controller.clone();
+                        let retry_controller = controller.clone();
+                        let cancel_controller = controller.clone();
+                        view! {
+                            <article class="orchestration-card" data-state=mission_state>
+                                <strong>{stage}</strong>
+                                <span class="orchestration-id">{format!("{mission_state} · {id}")}</span>
+                                {(!error.is_empty()).then_some(view! {
+                                    <p class="orchestration-row">{format!("halted reason: {error}")}</p>
+                                })}
+                                {(!links.is_empty()).then_some(view! {
+                                    <p class="orchestration-row">{format!("source: {links}")}</p>
+                                })}
+                                {(!denials.is_empty()).then_some(view! {
+                                    <p class="orchestration-row">{format!("denials: {denials}")}</p>
+                                })}
+                                {(!last_visit.is_empty()).then_some(view! {
+                                    <p class="orchestration-row">{last_visit}</p>
+                                })}
+                                <p class="orchestration-row">{format!("cost ${cost:.2}{}", if cost_known { "" } else { " (unknown)" })}</p>
+                                {can_resume.then(|| view! {
+                                    <button type="button" on:click=move |_| {
+                                        let resume_controller = resume_controller.clone();
+                                        let resume_id = resume_id.clone();
+                                        spawn_local(async move {
+                                            send_control(&resume_controller, &resume_id, "resume", &notice).await;
+                                        });
+                                    }>"Resume"</button>
+                                })}
+                                {can_retry.then(|| view! {
+                                    <button type="button" on:click=move |_| {
+                                        let retry_controller = retry_controller.clone();
+                                        let retry_id = retry_id.clone();
+                                        spawn_local(async move {
+                                            send_control(&retry_controller, &retry_id, "retry", &notice).await;
+                                        });
+                                    }>"Retry"</button>
+                                })}
+                                <button type="button" on:click=move |_| {
+                                    let cancel_controller = cancel_controller.clone();
+                                    let cancel_id = cancel_id.clone();
+                                    spawn_local(async move {
+                                        send_control(&cancel_controller, &cancel_id, "cancel", &notice).await;
+                                    });
+                                }>"Cancel"</button>
+                            </article>
+                        }
+                    }).collect::<Vec<_>>()}
+                    {move || mission_rows.get().is_empty().then_some(view! {
+                        <p class="orchestration-empty">"No SPECOPS missions yet."</p>
+                    })}
+                </section>
+            </main>
+        }
+    });
+    Ok(())
+}
+
+/// Send a scoped approval decision and report the outcome.
+async fn send_decision(
+    decide: &js_sys::Function,
+    collection: &str,
+    id: &str,
+    decision: &str,
+    notice: &RwSignal<String>,
+) {
+    let args = js_sys::Array::new();
+    args.push(&JsValue::from_str(collection));
+    args.push(&JsValue::from_str(id));
+    args.push(&JsValue::from_str(decision));
+    match decide.apply(&JsValue::UNDEFINED, &args) {
+        Ok(reply) => match JsFuture::from(Promise::resolve(&reply)).await {
+            Ok(_) => notice.set(format!("{decision} {id}")),
+            Err(error) => notice.set(format!(
+                "{collection} {decision} failed: {}",
+                rejection_text(&error)
+            )),
+        },
+        Err(error) => notice.set(format!(
+            "{collection} {decision} failed: {}",
+            rejection_text(&error)
+        )),
+    }
+}
+
+/// Send a mission control action and report the outcome.
+async fn send_control(
+    control: &js_sys::Function,
+    id: &str,
+    action: &str,
+    notice: &RwSignal<String>,
+) {
+    let args = js_sys::Array::new();
+    args.push(&JsValue::from_str(id));
+    args.push(&JsValue::from_str(action));
+    match control.apply(&JsValue::UNDEFINED, &args) {
+        Ok(reply) => match JsFuture::from(Promise::resolve(&reply)).await {
+            Ok(_) => notice.set(format!("{action} {id}")),
+            Err(error) => notice.set(format!("{action} failed: {}", rejection_text(&error))),
+        },
+        Err(error) => notice.set(format!("{action} failed: {}", rejection_text(&error))),
+    }
+}
+
+/// Tauri rejects commands with string JsValues; unwrap them so the notice
+/// shows the engine's message instead of a debug wrapper.
+fn rejection_text(error: &JsValue) -> String {
+    error.as_string().unwrap_or_else(|| format!("{error:?}"))
+}
+
+/// Render the most recent audit rows as short strings for the outcome feed.
+fn audit_rows(state: &serde_json::Value) -> Vec<String> {
+    state
+        .get("auditLog")
+        .and_then(serde_json::Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .take(8)
+                .map(|row| {
+                    let outcome = row
+                        .get("outcome")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let operation = row
+                        .get("operation")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|operation| !operation.is_empty())
+                        .map(str::to_owned)
+                        // Engine-pushed audit rows carry the operation inside
+                        // the redacted result instead of a top-level field.
+                        .or_else(|| {
+                            row.get("result")
+                                .and_then(|result| result.get("operation"))
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_default();
+                    // The engine's own unverified-outcome note, when present —
+                    // never a fabricated success claim.
+                    let note = row
+                        .get("result")
+                        .and_then(|result| result.get("note"))
+                        .and_then(serde_json::Value::as_str);
+                    match note {
+                        Some(note) => format!("{operation} → {outcome} — {note}"),
+                        None => format!("{operation} → {outcome}"),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}

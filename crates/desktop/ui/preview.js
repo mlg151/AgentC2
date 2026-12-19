@@ -1,4 +1,4 @@
-import init, { mount_preview, mount_situation_room, mount_overwatch } from './.generated/agentc2_ui.js';
+import init, { mount_preview, mount_situation_room, mount_overwatch, mount_orchestration } from './.generated/agentc2_ui.js';
 import { invoke, startTerminal } from './terminal.js';
 
 const startup = document.querySelector('#startup');
@@ -662,6 +662,24 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
         // The preview may be shutting down; stay quiet.
       }
     }, 2000);
+    return;
+  }
+  if (window.__AGENTC2_ORCHESTRATION) {
+    // The issue #103 control surface: the CENTCOM approval queue and the
+    // SPECOPS mission board. Every mutation routes through the desktop IPC;
+    // the panel polls both engines so approvals and outcomes stay current.
+    try {
+      mount_orchestration(
+        () => invoke('centcom_state').then(JSON.stringify),
+        () => invoke('specops_list').then(JSON.stringify),
+        (collection, id, decision) => invoke('centcom_decide', { collection, id, decision }),
+        (id, action) => invoke('specops_control', { id, action }),
+      );
+    } catch (error) {
+      if (startup) startup.textContent = 'MOUNT-ERR: ' + error;
+      return;
+    }
+    startup.remove();
     return;
   }
   // The live chat surface: one invoke wrapper per gateway chat RPC plus the
