@@ -604,7 +604,7 @@ jobs:
       - name: Install native rehearsal prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap dbus-x11 git gir1.2-atspi-2.0 \
+          sudo apt-get install -y --no-install-recommends at-spi2-core bubblewrap dbus-x11 git gir1.2-atspi-2.0 \
             imagemagick libayatana-appindicator3-1 libwebkit2gtk-4.1-0 openbox python3-gi \
             tesseract-ocr tmux wmctrl x11-utils xauth xdotool xvfb
           npm ci --ignore-scripts
