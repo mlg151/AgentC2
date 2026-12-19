@@ -49,9 +49,9 @@ fs.writeFileSync(`${directory}/updater.json`, JSON.stringify({
 CONFIG
 
 version=$(node -p 'require("./package.json").version')
-for target in appimage deb; do
+for config in tauri.appimage-candidate.conf.json tauri.debian-candidate.conf.json; do
   (cd crates/desktop && npx --no-install tauri build --features preview,signed-updater \
-    --config "tauri.$target-candidate.conf.json" --config "$rehearsal/updater.json" -- --locked)
+    --config "$config" --config "$rehearsal/updater.json" -- --locked)
 done
 for package in "appimage/agentc2_${version}_amd64.AppImage" "deb/agentc2_${version}_amd64.deb"; do
   source="target/release/bundle/$package"
