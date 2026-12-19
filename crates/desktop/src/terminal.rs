@@ -3062,13 +3062,9 @@ print(json.dumps({"ok": True, "result": {"name": result_name, "action": "cleanup
             .spawn()
             .unwrap();
         let pid = child.id().to_string();
-        preview
-            .lock()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .forwards
-            .push(crate::dev_tunnel::Forward::for_test(child));
+        preview.lock().unwrap().as_mut().unwrap().forwards.push(
+            crate::dev_tunnel::Forward::from_child(0, ("127.0.0.1", 8080), child),
+        );
         view.close_forwards();
         assert!(
             !std::process::Command::new("kill")
@@ -3096,13 +3092,9 @@ print(json.dumps({"ok": True, "result": {"name": result_name, "action": "cleanup
             .spawn()
             .unwrap();
         let pid = child.id().to_string();
-        preview
-            .lock()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .forwards
-            .push(crate::dev_tunnel::Forward::for_test(child));
+        preview.lock().unwrap().as_mut().unwrap().forwards.push(
+            crate::dev_tunnel::Forward::from_child(0, ("127.0.0.1", 8080), child),
+        );
         let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = preview.lock().unwrap();
             panic!("poison attachment slot");

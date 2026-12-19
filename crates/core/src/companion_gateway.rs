@@ -5,6 +5,7 @@ mod assets;
 mod chat;
 mod chat_hosts;
 mod control;
+mod development;
 mod launch;
 mod ledger;
 mod observer;
@@ -128,6 +129,7 @@ struct Gateway {
     stopped: watch::Receiver<bool>,
     terminal: Option<ObservedTerminal>,
     live_terminals: Option<Arc<Terminals>>,
+    development: Option<Arc<development::Development>>,
     /// The live structured chat registry, shared by every connection. `None`
     /// keeps the read-only refusal of `chat:*` methods.
     chats: Option<ChatGateway>,
@@ -1097,7 +1099,8 @@ async fn serve_inner(
     control: Option<Arc<RemoteControl>>,
     stopped: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    if listener.local_addr()?.ip() != Ipv4Addr::LOCALHOST {
+    let listener_address = listener.local_addr()?;
+    if listener_address.ip() != Ipv4Addr::LOCALHOST {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Companion listener must bind to 127.0.0.1",
@@ -1105,6 +1108,20 @@ async fn serve_inner(
     }
     if control.is_some() {
         bootstrap.capabilities = REMOTE_METHODS.map(str::to_owned).into();
+    }
+    let development = if control.is_some() && live_terminals.is_some() {
+        access.configured_origin().and_then(|origin| {
+            development::Development::new(&origin, listener_address.port(), stopped.clone())
+                .ok()
+                .map(Arc::new)
+        })
+    } else {
+        None
+    };
+    if development.is_some() {
+        bootstrap
+            .capabilities
+            .extend(terminals::previews::RPCS.map(str::to_owned));
     }
     if workspace.is_some()
         && control
@@ -1304,6 +1321,7 @@ async fn serve_inner(
             stopped,
             terminal,
             live_terminals,
+            development,
             chats: chat,
             assets,
             ledger,
@@ -1584,6 +1602,7 @@ async fn upgrade(
                     device_id,
                     &gateway.ledger,
                     gateway.production.as_ref(),
+                    gateway.development.as_ref(),
                 )
                 .await;
             }
@@ -1613,6 +1632,7 @@ async fn connection(
     device_id: String,
     ledger: &Arc<RequestLedger>,
     production: Option<&Arc<RemoteControl>>,
+    development: Option<&Arc<development::Development>>,
 ) {
     let client_id = format!("web:{}", Uuid::new_v4());
     let (chat_tx, chat_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1638,6 +1658,7 @@ async fn connection(
         device_id,
         ledger,
         production,
+        development,
     )
     .await;
     chat_views.disconnect().await;
@@ -1665,6 +1686,7 @@ async fn connection_session(
     device_id: String,
     ledger: &Arc<RequestLedger>,
     production: Option<&Arc<RemoteControl>>,
+    development: Option<&Arc<development::Development>>,
 ) {
     let mut events = events_tx.subscribe();
     if *stopped.borrow() {
@@ -2259,6 +2281,33 @@ async fn connection_session(
                             terminals::sitrep::outcome(&request, terminals, ledger, &events_tx, authority, chats).await
                         }
                     } => result,
+                };
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => false,
+                    _ = stopped.changed() => false,
+                    _ = &mut deadline => false,
+                    sent = send_outcome(&mut socket, &request.id, outcome) => sent,
+                }
+            }
+            Ok(request)
+                if development.is_some()
+                    && live_terminals.is_some()
+                    && terminals::previews::RPCS.contains(&request.method.as_str()) =>
+            {
+                let authority = DeviceAuthority {
+                    device_id: device_id.clone(),
+                    expires_at,
+                    revocation: revocation.clone(),
+                    stopped: stopped.clone(),
+                    production: production.cloned(),
+                };
+                let outcome = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
+                    _ = &mut deadline => { close_expired(&mut socket).await; break; }
+                    result = terminals::previews::outcome(&request, live_terminals.unwrap(), &mut native_views, chat_views, development.unwrap(), authority) => result,
                 };
                 tokio::select! {
                     biased;

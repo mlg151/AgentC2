@@ -1638,7 +1638,7 @@ impl Inner {
                 let (stream, _response) = connect_async_with_config(url, Some(config), false)
                     .await
                     .map_err(|_| DIAL_FAILED.to_owned())?;
-                let mut wire = Wire::Client(stream);
+                let mut wire = Wire::Client(Box::new(stream));
                 let hello: Hello = recv_json(&mut wire, AUTH_TIMEOUT)
                     .await
                     .map_err(|_| DIAL_FAILED.to_owned())?;
@@ -1778,7 +1778,7 @@ impl Inner {
             name,
             nonce: random_hex(32),
         };
-        let mut wire = Wire::Server(socket);
+        let mut wire = Wire::Server(Box::new(socket));
         let hello_text = serde_json::to_string(&hello).expect("hello serialises");
         if wire.send_text(&hello_text).await.is_err() {
             return;
@@ -2044,8 +2044,8 @@ async fn recv_json<T: DeserializeOwned>(wire: &mut Wire, timeout: Duration) -> R
 /// One end of an established peer connection: either the accepted side (an axum
 /// WebSocket) or the dialed side (a tokio-tungstenite stream).
 enum Wire {
-    Server(WebSocket),
-    Client(WebSocketStream<MaybeTlsStream<TcpStream>>),
+    Server(Box<WebSocket>),
+    Client(Box<WebSocketStream<MaybeTlsStream<TcpStream>>>),
 }
 
 impl Wire {

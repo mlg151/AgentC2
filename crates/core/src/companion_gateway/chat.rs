@@ -709,6 +709,45 @@ impl Chats {
         self.read(&host_id, &session_id, after, limit).await
     }
 
+    pub(super) async fn preview_history(
+        &self,
+        client_id: &str,
+        name: &str,
+    ) -> io::Result<Option<(ConfiguredRoute, String, Value)>> {
+        let Some((_, route)) = &self.configured else {
+            return Ok(None);
+        };
+        let (id, session, cursor) = {
+            let state = self.state.lock().await;
+            let mut views = state.handles.iter().filter_map(|(id, handle)| {
+                let record = state.sessions.get(&handle.key)?;
+                (handle.client == client_id
+                    && handle.ready
+                    && record.connection == Connection::Connected
+                    && record.session["managedName"] == name)
+                    .then_some((id, record))
+            });
+            let Some((id, record)) = views.next() else {
+                return Ok(None);
+            };
+            if views.any(|(_, other)| other.session_id != record.session_id) {
+                return Err(refused(
+                    "Chat session identity is ambiguous; refresh inventory",
+                ));
+            }
+            (
+                id.clone(),
+                record.session_id.clone(),
+                (record.latest_cursor - 40).max(record.retained_from - 1),
+            )
+        };
+        let page = self.read(&self.host_id, &session, cursor, 40).await?;
+        if page["session"]["managedName"] != name {
+            return Ok(None);
+        }
+        Ok(Some((route.clone(), id, page)))
+    }
+
     /// The deployed `take(client, id)`: one controller per session. The
     /// mutation queue serializes ownership changes with in-flight commands.
     pub async fn take(&self, client_id: &str, handle_id: &str) -> io::Result<Value> {

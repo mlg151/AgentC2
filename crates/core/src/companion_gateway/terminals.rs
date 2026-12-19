@@ -34,6 +34,7 @@ use super::{
 };
 
 pub(super) mod exercises;
+pub(super) mod previews;
 pub(super) mod sitrep;
 mod tools;
 pub use exercises::PhoneExerciseRequest;

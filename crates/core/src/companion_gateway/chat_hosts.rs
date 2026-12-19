@@ -240,8 +240,27 @@ pub(super) struct ChatViews {
     client_id: String,
     client_name: String,
     tx: mpsc::UnboundedSender<Push>,
-    handles: HashMap<String, Arc<Chats>>,
+    handles: HashMap<String, ChatView>,
     registered: Vec<Arc<Chats>>,
+}
+
+struct ChatView {
+    chat: Arc<Chats>,
+    lifetime: Arc<()>,
+}
+
+pub(super) struct ChatPreview {
+    pub route: ConfiguredRoute,
+    pub events: Value,
+    lifetime: Weak<()>,
+    chat: Weak<Chats>,
+}
+
+impl ChatPreview {
+    pub fn active(self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let Self { lifetime, chat, .. } = self;
+        move || lifetime.strong_count() > 0 && chat.upgrade().is_some_and(|chat| chat.available())
+    }
 }
 
 impl ChatViews {
@@ -256,7 +275,33 @@ impl ChatViews {
     }
 
     pub fn get(&self, handle: &str) -> Option<&Arc<Chats>> {
-        self.handles.get(handle)
+        self.handles.get(handle).map(|view| &view.chat)
+    }
+
+    pub(super) async fn preview(&self, key: &str) -> Result<Option<ChatPreview>, String> {
+        let Some((host, name)) = key.split_once("/tmux:") else {
+            return Ok(None);
+        };
+        let Some(chat) = self
+            .registered
+            .iter()
+            .find(|chat| chat.host_id() == host && chat.available())
+        else {
+            return Ok(None);
+        };
+        let Some((route, id, mut page)) = chat
+            .preview_history(&self.client_id, name)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
+        Ok(self.handles.get(&id).map(|view| ChatPreview {
+            route,
+            events: page["events"].take(),
+            lifetime: Arc::downgrade(&view.lifetime),
+            chat: Arc::downgrade(chat),
+        }))
     }
 
     pub async fn open(&mut self, chat: Arc<Chats>, identifier: &str) -> Result<String, String> {
@@ -276,7 +321,13 @@ impl ChatViews {
         }
         match chat.open(&self.client_id, identifier, chat.host_id()).await {
             Ok(handle) => {
-                self.handles.insert(handle.clone(), chat);
+                self.handles.insert(
+                    handle.clone(),
+                    ChatView {
+                        chat,
+                        lifetime: Arc::new(()),
+                    },
+                );
                 Ok(handle)
             }
             Err(error) => {
@@ -287,7 +338,7 @@ impl ChatViews {
     }
 
     pub async fn close(&mut self, handle: &str) -> Result<(), String> {
-        if let Some(chat) = self.handles.get(handle).cloned() {
+        if let Some(chat) = self.get(handle).cloned() {
             chat.close(&self.client_id, handle)
                 .await
                 .map_err(|error| error.to_string())?;
@@ -301,7 +352,7 @@ impl ChatViews {
         if !self
             .handles
             .values()
-            .any(|active| Arc::ptr_eq(active, chat))
+            .any(|active| Arc::ptr_eq(&active.chat, chat))
         {
             chat.unregister_client(&self.client_id).await;
             self.registered.retain(|active| !Arc::ptr_eq(active, chat));

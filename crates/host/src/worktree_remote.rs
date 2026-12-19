@@ -5,7 +5,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     process::{Child, Stdio},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -38,21 +38,8 @@ pub fn protocol() -> &'static str {
 }
 
 fn sitrep_protocol() -> &'static str {
-    static PROTOCOL: OnceLock<String> = OnceLock::new();
-    PROTOCOL.get_or_init(|| {
-        let source = concat!(
-            include_str!("worktree_remote.rs"),
-            include_str!("worktree.rs"),
-            include_str!("worktree_git.rs"),
-            include_str!("history_lock.rs"),
-            include_str!("../../core/src/worktree.rs"),
-            include_str!("../../../Cargo.lock"),
-        );
-        format!(
-            "v2-{}",
-            agentc2_core::worktree::sha256_hex(source.as_bytes())
-        )
-    })
+    // Keep the negotiated transfer contract stable across unrelated builds.
+    "v2-cf23f3cf6e4a7ef379922f48d95d1842e1137226f4c587cbe116068e317f0275"
 }
 
 #[derive(Clone, Copy, Debug)]

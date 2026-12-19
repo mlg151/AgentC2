@@ -6,6 +6,7 @@ pub mod cleanup;
 pub mod companion_access;
 pub mod companion_gateway;
 pub mod companion_wire;
+pub mod dev_url;
 pub mod github;
 pub mod hook_events;
 pub mod host_process;

@@ -105,6 +105,7 @@ async function main() {
     WEBKIT_DISABLE_COMPOSITING_MODE: '1', LIBGL_ALWAYS_SOFTWARE: '1' };
   const manager = spawn('openbox', [], { stdio: 'ignore' });
   let desktop;
+  let localDevelopment;
   let legacy;
   let legacyDesktop;
   let updaterDesktopPid;
@@ -364,6 +365,19 @@ for label, role, action in json.loads(sys.argv[2]):
     req.end(body);
   });
   const get = async (resource, headers) => (await request(resource, headers)).statusCode;
+  const previewRequest = (link, cookie, headers = {}) => new Promise((resolve, reject) => {
+    const url = new URL(link);
+    const devPort = port >= 65534 ? port - 2 : port + 2;
+    const req = http.get({ host: '127.0.0.1', port: devPort, path: url.pathname + url.search,
+      headers: { Host: url.host, ...(cookie ? { Cookie: cookie } : {}), ...headers } }, (response) => {
+      let data = '';
+      response.setEncoding('utf8');
+      response.on('data', (chunk) => { data += chunk; });
+      response.on('end', () => resolve({ status: response.statusCode, headers: response.headers, data }));
+    });
+    req.once('error', reject);
+    req.setTimeout(5000, () => req.destroy(new Error('Development preview timed out')));
+  });
   const withPhone = async (run, credential = cookie) => {
     const socket = new WebSocket(`ws://127.0.0.1:${port}/api/v1/socket`, {
       headers: { Host: new URL(saved.url).host, Origin: saved.url, Cookie: credential },
@@ -912,10 +926,20 @@ while True:
     workspace.workspace.tabs.push(historyKey);
     workspace.workspace.selectedKey = historyKey;
     writeFileSync(workspacePath, JSON.stringify(workspace), { mode: 0o600 });
+    localDevelopment = http.createServer((req, res) => {
+      if (req.headers.cookie || req.headers.authorization || req.headers['x-forwarded-user']) {
+        res.writeHead(403).end('Credentials reached the development server');
+        return;
+      }
+      res.setHeader('Set-Cookie', 'fixture=value');
+      res.end('local preview fixture');
+    });
+    await new Promise((resolve, reject) => localDevelopment.once('error', reject).listen(0, '127.0.0.1', resolve));
+    const localDevUrl = `http://127.0.0.1:${localDevelopment.address().port}/preview?key=value`;
     // Start the deployed v1 worker fixture before launching Rust with the
     // shared workspace. The fixture adapter owns a synthetic live provider.
     legacy = spawn('python3', [path.join(__dirname, 'chat-upgrade.py'), '--serve-legacy', workerRoot],
-      { env, stdio: ['ignore', 'ignore', 'inherit'] });
+      { env: { ...env, AGENTC2_TEST_CHAT_PREVIEW: localDevUrl }, stdio: ['ignore', 'ignore', 'inherit'] });
     worker = await until('deployed v1 worker', health);
     assert.equal(worker.pid, legacy.pid);
     const managedName = 'hq-012345abcdef';
@@ -1011,6 +1035,106 @@ while True:
     assert.equal(await get('/', { 'tailscale-funnel-request': 'true' }), 403);
     assert.equal(await get('/companion.html'), 200);
     assert.equal(await get('/index.html'), 404);
+    const checkDevelopment = async (origin, hostId, tmuxOnHost, responseText) => {
+      const devName = managedNameFromLaunch(launchIdentity());
+      const remoteId = tmuxOnHost('new-session', '-d', '-P', '-F', '#{session_id}', '-s', devName,
+        `printf '%s\\n' ${shellWord(origin)}; exec sleep 300`);
+      tmuxOnHost('set-option', '-t', remoteId, '@hq_provider', 'terminal');
+      try {
+        await withPhone(async (connected, rpc, reply) => {
+          assert.ok(connected.capabilities.includes('tunnel:list') && connected.capabilities.includes('tunnel:open'));
+          assert.match((await reply('tunnel:open', [devName, origin])).error, /Open the terminal/);
+          const handle = await rpc('terminal:open', [devName, 100, 25, hostId]);
+          await rpc('terminal:ready', [handle]);
+          const hints = await until('the gateway sees a loopback URL from this terminal', async () =>
+            (await rpc('tunnel:list', [`${hostId}/tmux:${devName}`])).find((item) => item.url === origin));
+          assert.equal(hints.local, hostId === 'local');
+          assert.match((await reply('tunnel:open', [handle, 'http://127.0.0.1:1/'])).error, /no longer visible/);
+          const link = await rpc('tunnel:open', [handle, origin]);
+          const issued = await previewRequest(link);
+          assert.equal(issued.status, 303, issued.data);
+          assert.equal(issued.headers.location, '/preview?key=value');
+          assert.equal((await previewRequest(link)).status, 401);
+          const previewUrl = new URL(issued.headers.location, link).href;
+          const cookies = issued.headers['set-cookie'][0].split(';')[0];
+          const response = await previewRequest(previewUrl, `${cookies}; ${cookie}`, {
+            Authorization: 'private fixture', 'X-Forwarded-User': 'private fixture',
+          });
+          assert.equal(response.status, 200, response.data);
+          assert.equal(response.data, responseText);
+          assert.equal(response.headers['set-cookie'], undefined);
+          assert.equal((await previewRequest(previewUrl, cookies, { 'Tailscale-Funnel-Request': 'true' })).status, 403);
+          await rpc('terminal:close', [handle]);
+          assert.equal((await previewRequest(previewUrl, cookies)).status, 401);
+        });
+      } finally {
+        tmuxOnHost('kill-session', '-t', remoteId);
+      }
+    };
+    await checkDevelopment(localDevUrl, 'local', tmux, 'local preview fixture');
+    await withPhone(async (_connected, rpc, reply) => {
+      const key = `local/tmux:${managedName}`;
+      assert.deepEqual(await rpc('tunnel:list', [key]), []);
+      const handle = await rpc('chat:open', [sessionId, 'local']);
+      assert.deepEqual(await rpc('tunnel:list', [key]), []);
+      await rpc('chat:ready', [handle]);
+      assert.deepEqual(await rpc('tunnel:list', [key]), [{
+        url: localDevUrl, hostId: 'local', port: localDevelopment.address().port, local: true,
+      }]);
+      assert.deepEqual(await rpc('tunnel:list', [`primary/tmux:${managedName}`]), []);
+      assert.match((await reply('tunnel:open', [key, 'http://127.0.0.1:1/'])).error, /no longer visible/);
+      const link = await rpc('tunnel:open', [key, localDevUrl]);
+      const issued = await previewRequest(link);
+      assert.equal(issued.status, 303, issued.data);
+      const previewUrl = new URL(issued.headers.location, link).href;
+      const cookies = issued.headers['set-cookie'][0].split(';')[0];
+      const response = await previewRequest(previewUrl, cookies);
+      assert.equal(response.status, 200, response.data);
+      assert.equal(response.data, 'local preview fixture');
+      assert.equal((await previewRequest(previewUrl, cookies, { 'Service-Worker': 'script' })).status, 403);
+      await rpc('chat:close', [handle]);
+      assert.equal((await previewRequest(previewUrl, cookies)).status, 401);
+    });
+    localDevelopment.closeAllConnections();
+    await new Promise((resolve) => localDevelopment.close(resolve));
+    if (useSshWorker) {
+      const remoteDevelopment = `
+import sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if any(self.headers.get(key) for key in ('Cookie', 'Authorization', 'X-Forwarded-User')):
+            self.send_error(403)
+            return
+        self.send_response(200)
+        self.send_header('Set-Cookie', 'fixture=value')
+        self.end_headers()
+        self.wfile.write(b'remote preview fixture')
+    def do_HEAD(self):
+        self.send_response(200)
+        self.end_headers()
+    def log_message(self, *_):
+        pass
+with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as http:
+    threading.Thread(target=http.serve_forever, daemon=True).start()
+    print(http.server_port, flush=True)
+    sys.stdin.buffer.read(1)
+    http.shutdown()
+`;
+      const sshServer = spawn('ssh', [...sshArgs(), ['python3', '-u', '-c', remoteDevelopment].map(shellWord).join(' ')],
+        { stdio: ['pipe', 'pipe', 'inherit'] });
+      let output = '';
+      sshServer.stdout.on('data', (chunk) => { output += chunk; });
+      try {
+        const devPort = await until('disposable SSH development server', () => /^\d+\n$/.test(output) && Number(output.trim()));
+        await checkDevelopment(`http://127.0.0.1:${devPort}/preview?key=value`, 'primary', sshTmux, 'remote preview fixture');
+      } finally {
+        sshServer.stdin.end();
+        try { await until('SSH development server shuts down', () => sshServer.exitCode !== null || sshServer.signalCode !== null); }
+        finally { if (sshServer.exitCode === null && sshServer.signalCode === null) sshServer.kill(); }
+      }
+    }
+    console.log('PASS paired phone previews use a separate origin, one handoff, credential stripping, and exact view lifetime');
     const survivors = async () => {
       assert.equal((await health()).bootId, worker.bootId);
       assert.equal(tmux('display-message', '-p', '-t', untouchedId, '#{pane_pid}'), untouchedPid);
@@ -1895,6 +2019,10 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     const runtime = appImageUpgrade ? 'AppImage' : debian ? 'Debian package' : 'source binary';
     console.log(`PASS ${runtime}: opt-in, overlap, bind recovery, native pair/revoke, background/restore, Quit, restart, disable, disposable cleanup, and v1 worker, history, and receipt continuity. Evidence: ${evidence}`);
   } finally {
+    if (localDevelopment?.listening) {
+      localDevelopment.closeAllConnections();
+      await new Promise((resolve) => localDevelopment.close(resolve));
+    }
     if (reservation.listening) await freePort();
     for (const child of flashProbes) await closeFlash(child).catch((error) => console.error(error));
     stop(desktop);

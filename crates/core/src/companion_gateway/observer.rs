@@ -628,6 +628,7 @@ pub(super) struct View {
     connected: bool,
     dimensions: (u16, u16),
     controller: Option<Control>,
+    lifetime: Arc<()>,
 }
 
 impl View {
@@ -637,6 +638,10 @@ impl View {
 
     pub(super) fn id(&self) -> Option<&str> {
         self.handle.as_ref().map(|(id, _)| id.as_str())
+    }
+
+    pub(super) fn lifetime(&self) -> std::sync::Weak<()> {
+        Arc::downgrade(&self.lifetime)
     }
 
     pub(super) async fn rpc(
