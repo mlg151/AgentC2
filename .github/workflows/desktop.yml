@@ -817,7 +817,15 @@ jobs:
           ln -s /Applications "$stage/Applications"
           mkdir -p "$bundle/dmg"
           dmg="$bundle/dmg/AgentC2_${version}_${TARGET_ARCH}.dmg"
-          hdiutil create -srcfolder "$stage" -volname AgentC2 -format UDZO -o "$dmg"
+          image=(-srcfolder "$stage" -volname AgentC2 -format UDZO -o "$dmg")
+          if output=$(hdiutil create "${image[@]}" 2>&1); then
+            printf '%s\n' "$output"
+          else
+            printf '%s\n' "$output" >&2
+            [[ "$output" == *'hdiutil: create failed - Resource busy'* ]]
+            sleep 5
+            hdiutil create -ov "${image[@]}"
+          fi
           hdiutil verify "$dmg"
       - name: Download the retained candidate DMG and ZIP
         if: inputs.macos_package_run != ''

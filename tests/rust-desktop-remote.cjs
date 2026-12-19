@@ -977,7 +977,12 @@ while True:
       const current = await receipt(uncertain.commandId);
       return current.state === 'unknown' && current;
     });
-    const transcriptBefore = await workerRequest('history', { sessionId });
+    // The deployed worker persists the receipt before it appends the error event.
+    const transcriptBefore = await until('deployed uncertain submission in the journal', async () => {
+      const transcript = await workerRequest('history', { sessionId });
+      const event = transcript.events.at(-1);
+      return event?.type === 'error' && event.data.code === 'uncertain_submission' && transcript;
+    });
     assert.equal((await health()).canRetire, false);
     const dispatchLog = path.join(workerRoot, 'dispatched.txt');
 
