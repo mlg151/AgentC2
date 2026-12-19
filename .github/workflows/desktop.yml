@@ -876,6 +876,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          version=$(node -p 'require("./package.json").version')
+          if [[ ! "$version" =~ ^0\.[0-4]\. ]]; then
+            echo "v$version requires the verified Rust release packages"
+            exit 1
+          fi
           npm ci --ignore-scripts
           node scripts/prepare-release.cjs release-assets
           node scripts/publish-release.cjs release-assets
