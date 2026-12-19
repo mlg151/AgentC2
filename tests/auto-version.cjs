@@ -68,9 +68,14 @@ const repository = 'owner/app', baseSha = 'a'.repeat(40), headSha = 'b'.repeat(4
     mainSha = versionSha;
     assert.match((await publishRelease(input)).skipped, /newer main/);
     await assert.rejects(publishRelease({ ...input, ref: 'refs/heads/feature' }), /must come from main/);
+    await assert.rejects(publishRelease({ ...input, version: '0.5.0' }), /Rust releases require the matching version tag/);
+    await assert.rejects(publishRelease({ ...input, version: '1.0.0' }), /Rust releases require the matching version tag/);
+    mainSha = headSha;
+    published = false;
+    assert.equal((await publishRelease({ ...input, version: '0.5.0', ref: 'refs/tags/v0.5.0' })).tag, 'v0.5.0');
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
   const workflow = yaml.load(fs.readFileSync(path.join(__dirname, '../.github/workflows/desktop.yml'), 'utf8'));
-  assert.deepEqual(workflow.jobs.release.needs, ['quality-gate']);
+  assert.deepEqual(workflow.jobs.release.needs, ['quality-gate', 'release-plan']);
   assert.match(workflow.jobs.release.if, /github.event_name == 'push'/);
   assert.match(workflow.jobs.release.if, /refs\/heads\/main/);
   const versionWorkflow = yaml.load(fs.readFileSync(path.join(__dirname, '../.github/workflows/auto-version.yml'), 'utf8'));

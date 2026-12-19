@@ -66,7 +66,18 @@ console.log('PASS unavailable WSL prerequisites fail even with CI=true');
 const workflow = require('js-yaml').load(fs.readFileSync(path.join(__dirname, '../.github/workflows/desktop.yml'), 'utf8'));
 assert.equal(workflow.jobs['quality-gate'].if, 'always()');
 assert.deepEqual([...workflow.jobs['quality-gate'].needs].sort(), Object.keys(rustSuccess).sort());
-assert.deepEqual(workflow.jobs.release.needs, ['quality-gate']);
+assert.deepEqual(workflow.jobs.release.needs, ['quality-gate', 'release-plan']);
+assert.match(workflow.jobs.release.if, /github.event_name == 'push'.*rust_release/);
+const rustSigningJobs = ['rust-packaged-native', 'rust-linux-candidate', 'rust-macos-candidate'];
+for (const name of rustSigningJobs) {
+  const steps = workflow.jobs[name].steps;
+  const signing = steps.find((step) => step.env?.TAURI_SIGNING_PRIVATE_KEY);
+  assert.match(signing.env.TAURI_SIGNING_PRIVATE_KEY, /rust_release == 'true' && secrets\.TAURI_SIGNING_PRIVATE_KEY/);
+  assert.ok(steps.some((step) => step.with?.name?.startsWith('Signed-Desktop-') && !step.if.includes('always()')));
+}
+const publishSteps = workflow.jobs.release.steps;
+const verifySignatures = publishSteps.findIndex((step) => step.run?.includes('verify-rust-release-signatures.sh'));
+assert.ok(verifySignatures >= 0 && verifySignatures < publishSteps.findIndex((step) => step.run?.includes('publish-release.cjs')));
 const qaDownload = workflow.jobs.release.steps.find((step) => step.with?.pattern === 'Linux-SSH-QA');
 assert.equal(qaDownload?.with?.path, 'rust-runtime-evidence/Linux-SSH-QA');
 assert.ok(workflow.jobs.release.steps.find((step) => step.name === 'Bundle tested native runtime evidence')?.run?.includes('test -d rust-runtime-evidence/Linux-SSH-QA'));

@@ -24,6 +24,8 @@ docker run --rm -i --platform linux/amd64 \
   --mount "type=bind,source=$inputs,target=/inputs,readonly" \
   --mount "type=bind,source=$output,target=/packages" \
   --env "AGENTC2_SOURCE_REVISION=$revision" \
+  --env AGENTC2_RUST_RELEASE --env AGENTC2_UPDATER_PUBLIC_KEY \
+  --env TAURI_SIGNING_PRIVATE_KEY --env TAURI_SIGNING_PRIVATE_KEY_PASSWORD \
   agentc2-rust-linux:ubuntu22 bash -se <<'BUILDER'
 set -euo pipefail
 umask 022
@@ -33,25 +35,12 @@ tar -xf /inputs/source.tar
 npm ci --ignore-scripts
 ./scripts/setup-rust-preview.sh
 npm run build:rust-preview
-
-rehearsal=$(mktemp -d)
-npx --no-install tauri signer generate --ci --write-keys "$rehearsal/updater.key" >/dev/null
-export TAURI_SIGNING_PRIVATE_KEY="$rehearsal/updater.key"
-export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=''
-node - "$rehearsal" <<'CONFIG'
-const fs = require('node:fs');
-const directory = process.argv[2];
-const pubkey = fs.readFileSync(`${directory}/updater.key.pub`, 'utf8').trim();
-fs.writeFileSync(`${directory}/updater.json`, JSON.stringify({
-  bundle: { createUpdaterArtifacts: true },
-  plugins: { updater: { pubkey } },
-}));
-CONFIG
+source scripts/rust-updater-build.sh
 
 version=$(node -p 'require("./package.json").version')
 for config in tauri.appimage-candidate.conf.json tauri.debian-candidate.conf.json; do
   (cd crates/desktop && npx --no-install tauri build --features preview,signed-updater \
-    --config "$config" --config "$rehearsal/updater.json" -- --locked)
+    --config "$config" --config "$updater_config" -- --locked)
 done
 for package in "appimage/agentc2_${version}_amd64.AppImage" "deb/agentc2_${version}_amd64.deb"; do
   source="target/release/bundle/$package"
@@ -62,7 +51,9 @@ for package in "appimage/agentc2_${version}_amd64.AppImage" "deb/agentc2_${versi
   cp -- "$source" "/packages/$name"
   cp -- "$source.sig" "/packages/$name.sig"
 done
-cp -- "$rehearsal/updater.key.pub" /packages/REHEARSAL_UPDATER_KEY.pub
+public_key=REHEARSAL_UPDATER_KEY.pub
+if [[ ${AGENTC2_RUST_RELEASE:-false} == true ]]; then public_key=UPDATER_KEY.pub; fi
+cp -- "$updater_public_key" "/packages/$public_key"
 cd /packages
 printf '%s\n' "$AGENTC2_SOURCE_REVISION" > SOURCE_REVISION.txt
 
@@ -79,6 +70,6 @@ for format in squashfs-root debian; do
   test "$(printf '%s\n' "$symbols" GLIBC_2.35 | sort -V | tail -n 1)" = GLIBC_2.35
 done | tee REHEARSAL_LINUX_ABI.txt
 
-sha256sum -- AgentC2-* REHEARSAL_LINUX_ABI.txt REHEARSAL_UPDATER_KEY.pub SOURCE_REVISION.txt > SHA256SUMS.txt
-chown -- "$(stat -c '%u:%g' .)" AgentC2-* REHEARSAL_LINUX_ABI.txt REHEARSAL_UPDATER_KEY.pub SOURCE_REVISION.txt SHA256SUMS.txt
+sha256sum -- AgentC2-* REHEARSAL_LINUX_ABI.txt "$public_key" SOURCE_REVISION.txt > SHA256SUMS.txt
+chown -- "$(stat -c '%u:%g' .)" AgentC2-* REHEARSAL_LINUX_ABI.txt "$public_key" SOURCE_REVISION.txt SHA256SUMS.txt
 BUILDER

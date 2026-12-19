@@ -5,10 +5,11 @@ const { github, parse, nextVersion } = require('./auto-version.cjs');
 const { checkVersion } = require('./check-version.cjs');
 
 async function publishRelease({ repository, sha, ref, version, directory, api = github, execute = (args) => execFileSync('gh', args, { stdio: 'inherit' }) }) {
-  parse(version);
+  const [major, minor] = parse(version);
   if (!/^[\w.-]+\/[\w.-]+$/.test(repository) || !/^[a-f0-9]{40}$/.test(sha)) throw Error('Invalid release repository or revision');
   const tag = `v${version}`, root = `repos/${repository}`;
   if (ref !== 'refs/heads/main' && ref !== `refs/tags/${tag}`) throw Error('Releases must come from main or the matching version tag');
+  if ((major > 0 || minor >= 5) && ref !== `refs/tags/${tag}`) throw Error('Rust releases require the matching version tag');
   const main = await api(`${root}/git/ref/heads/main`);
   if (ref === 'refs/heads/main' && main.object.sha !== sha) return { skipped: 'A newer main commit is being built' };
   if (main.object.sha !== sha) {
