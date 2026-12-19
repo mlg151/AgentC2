@@ -417,6 +417,65 @@ pub fn save_workspace_settings(
     }
 }
 
+/// Apply only cleanup policies from the projected baseline. A phone never
+/// submits host configuration, preset commands, or private policy extensions.
+fn save_phone_retention(
+    workspace: &WorkspaceStore,
+    cleanup: &CleanupService,
+    previous: &Value,
+    policies: &[Value],
+    authority: &CleanupAuthority,
+) -> Result<Value, String> {
+    if policies.len() > 90 {
+        return Err("Invalid cleanup policies".into());
+    }
+    cleanup.with_settings_gate(|| {
+        let current = workspace
+            .current_document()
+            .map_err(|error| error.to_string())?;
+        let settings = &current["settings"];
+        if &phone_settings(settings) != previous {
+            return Err("Settings changed on another desktop; reload before saving".into());
+        }
+        let mut draft = settings.clone();
+        let mut replacement = Vec::with_capacity(policies.len());
+        for policy in policies {
+            let Some(policy) = policy.as_object() else {
+                return Err("Invalid cleanup policies".into());
+            };
+            let fields = ["hostId", "provider", "days", "enabled"];
+            if policy.len() != fields.len()
+                || fields.iter().any(|field| !policy.contains_key(*field))
+            {
+                return Err("Invalid cleanup policies".into());
+            }
+            let mut row = settings["cleanup"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|previous| {
+                    previous["hostId"] == policy["hostId"]
+                        && previous["provider"] == policy["provider"]
+                })
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            for field in fields {
+                row[field] = policy[field].clone();
+            }
+            replacement.push(row);
+        }
+        draft["cleanup"] = Value::Array(replacement);
+        if let Some(guard) = workspace.settings_save_guard()? {
+            guard(settings, &draft)?;
+        }
+        let _authorized = authority.check()?;
+        workspace
+            .save_reviewed_settings(settings, &draft)
+            .map_err(|error| error.to_string())?;
+        Ok(phone_settings(&draft))
+    })
+}
+
 /// The phone's inventory view, with the live rows published to the shared
 /// store the way the deployed inventory sync does (`config.cjs`
 /// `setCachedUnits`): a session the preview is watching becomes eligible for
@@ -758,6 +817,16 @@ async fn serve_inner(
             "Companion listener must bind to 127.0.0.1",
         ));
     }
+    if control.is_some() {
+        bootstrap.capabilities = REMOTE_METHODS.map(str::to_owned).into();
+    }
+    // The production listener never binds to a terminal or chat snapshot
+    // supplied only for the preview. Cleanup uses the shared workspace backend.
+    let (terminal, chat) = if control.is_some() {
+        (None, None)
+    } else {
+        (terminal, chat)
+    };
     let observed = terminal.as_ref();
     for (supported, capability) in [
         (
@@ -801,7 +870,11 @@ async fn serve_inner(
         (cleanup.is_some(), "cleanup:preview"),
         (cleanup.is_some(), "cleanup:execute"),
         (cleanup.is_some(), "cleanup:state"),
-        (workspace.is_some(), "settings:save"),
+        (
+            cleanup.is_some() && workspace.is_some() && control.is_some(),
+            "cleanup:save-retention",
+        ),
+        (workspace.is_some() && control.is_none(), "settings:save"),
     ] {
         if supported
             && !bootstrap
@@ -822,25 +895,16 @@ async fn serve_inner(
             })?;
         }
     }
-    if control.is_some() {
-        bootstrap.capabilities = REMOTE_METHODS.map(str::to_owned).into();
-    }
-    // Production never subscribes to preview terminal, chat, or cleanup
-    // backends (including the cleanup event stream).
-    let (terminal, chat, cleanup) = if control.is_some() {
-        (None, None, None)
-    } else {
-        (terminal, chat, cleanup)
-    };
     let shutdown_receiver = stopped.clone();
-    // With a cleanup service, its shared fan-out also carries the pin and
-    // state events, so every device sees one stream; otherwise this listener
-    // keeps its own.
     let events_tx = match (&control, &cleanup) {
         (Some(control), _) => control.events(),
         (None, Some(cleanup)) => cleanup.events.clone(),
         (None, None) => broadcast::channel(64).0,
     };
+    let cleanup_updates = cleanup
+        .as_ref()
+        .filter(|cleanup| !cleanup.events.same_channel(&events_tx))
+        .map(|cleanup| cleanup.events.subscribe());
     let cleanup_service = cleanup.map(|cleanup| cleanup.service);
     // The production listener runs on the control surface's own registry, so
     // a revocation issued anywhere — `remote:revoke`, a logout, the desktop —
@@ -906,7 +970,7 @@ async fn serve_inner(
             attention_list: Arc::new(Mutex::new(attention_seed)),
             bootstrap,
             workspace,
-            events: events_tx,
+            events: events_tx.clone(),
             connections: Arc::new(Semaphore::new(CONNECTION_LIMIT)),
             stopped,
             terminal,
@@ -922,18 +986,36 @@ async fn serve_inner(
     if let Some(control) = &running_control {
         control.set_running(true);
     }
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            loop {
-                if *shutdown.borrow_and_update() {
-                    return;
-                }
-                if shutdown.changed().await.is_err() {
-                    return;
-                }
+    let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+        loop {
+            if *shutdown.borrow_and_update() {
+                return;
             }
-        })
-        .await
+            if shutdown.changed().await.is_err() {
+                return;
+            }
+        }
+    });
+    let Some(mut updates) = cleanup_updates else {
+        return server.await;
+    };
+    let transfer = async {
+        loop {
+            match updates.recv().await {
+                Ok(event) => {
+                    let _ = events_tx.send(event);
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    };
+    let server = std::future::IntoFuture::into_future(server);
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => result,
+        () = transfer => server.await,
+    }
 }
 
 async fn response_headers(mut response: Response) -> Response {
@@ -1197,7 +1279,7 @@ async fn connection(
     chats: Option<Arc<Chats>>,
     cleanup: Option<&Arc<CleanupService>>,
     device_id: String,
-    ledger: &RequestLedger,
+    ledger: &Arc<RequestLedger>,
     production: Option<&Arc<RemoteControl>>,
 ) {
     let client_id = format!("web:{}", Uuid::new_v4());
@@ -1251,7 +1333,7 @@ async fn connection_session(
     chats: Option<&Arc<Chats>>,
     cleanup: Option<&Arc<CleanupService>>,
     device_id: String,
-    ledger: &RequestLedger,
+    ledger: &Arc<RequestLedger>,
     production: Option<&Arc<RemoteControl>>,
 ) {
     let mut events = events_tx.subscribe();
@@ -1590,7 +1672,11 @@ async fn connection_session(
                     }
                 }
             }
-            Ok(request) if production.is_some() => {
+            Ok(request)
+                if production.is_some()
+                    && !(cleanup.is_some()
+                        && CLEANUP_METHODS.contains(&request.method.as_str())) =>
+            {
                 let control = production.unwrap();
                 let mut stop_wait = stopped.clone();
                 let peer = control::Peer {
@@ -1739,27 +1825,26 @@ async fn connection_session(
                 }
             }
             Ok(request) if CLEANUP_METHODS.contains(&request.method.as_str()) => {
-                // The same fences the terminal RPCs and chat dispatches run
-                // behind: a revoked, stopped, or expired device must not
-                // start a cleanup mutation. A mutation accepted here is not
-                // cancelled when this connection drops — it runs to
-                // completion and records its outcome, recoverable from
-                // cleanup:state.
+                let authority = CleanupAuthority {
+                    device_id: device_id.clone(),
+                    expires_at,
+                    revocation: revocation.clone(),
+                    stopped: stopped.clone(),
+                    production: production.cloned(),
+                };
+                let result = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
+                    _ = &mut deadline => { close_expired(&mut socket).await; break; }
+                    outcome = cleanup_outcome(&request, cleanup, workspace, ledger, &events_tx, authority) => outcome,
+                };
                 tokio::select! {
                     biased;
-                    _ = revocation.changed() => {
-                        close_revoked(&mut socket).await;
-                        false
-                    }
-                    _ = stopped.changed() => {
-                        close_disabled(&mut socket).await;
-                        false
-                    }
-                    _ = &mut deadline => {
-                        close_expired(&mut socket).await;
-                        false
-                    }
-                    sent = handle_cleanup_request(&mut socket, &request, cleanup, &device_id) => sent,
+                    _ = revocation.changed() => false,
+                    _ = stopped.changed() => false,
+                    _ = &mut deadline => false,
+                    sent = send_outcome(&mut socket, &request.id, result) => sent,
                 }
             }
             Ok(request) if CHAT_METHODS.contains(&request.method.as_str()) => {
@@ -2047,7 +2132,12 @@ const CHAT_METHODS: [&str; 9] = [
     "chat:close",
 ];
 
-const CLEANUP_METHODS: [&str; 3] = ["cleanup:preview", "cleanup:execute", "cleanup:state"];
+const CLEANUP_METHODS: [&str; 4] = [
+    "cleanup:preview",
+    "cleanup:execute",
+    "cleanup:state",
+    "cleanup:save-retention",
+];
 
 fn acknowledged_ids(
     acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
@@ -2255,94 +2345,101 @@ async fn handle_chat_request(
     }
 }
 
-async fn handle_cleanup_request(
-    socket: &mut WebSocket,
+struct CleanupAuthority {
+    device_id: String,
+    expires_at: u64,
+    revocation: watch::Receiver<bool>,
+    stopped: watch::Receiver<bool>,
+    production: Option<Arc<RemoteControl>>,
+}
+
+impl CleanupAuthority {
+    fn check(&self) -> Result<Option<std::sync::MutexGuard<'_, control::Lifecycle>>, String> {
+        if let Some(control) = &self.production {
+            return control
+                .authorize_peer(&control::Peer {
+                    device_id: &self.device_id,
+                    expires_at: self.expires_at,
+                    stopped: &self.stopped,
+                })
+                .map(Some);
+        }
+        if *self.revocation.borrow() || *self.stopped.borrow() || now_ms() >= self.expires_at {
+            return Err("The companion connection is no longer authorized".into());
+        }
+        Ok(None)
+    }
+}
+
+async fn cleanup_outcome(
     request: &Request,
     cleanup: Option<&Arc<CleanupService>>,
-    device: &str,
-) -> bool {
-    let Some(cleanup) = cleanup else {
-        return send_json_error(
-            socket,
-            Some(&request.id),
-            "Cleanup needs the desktop's cleanup service; start the companion from the desktop workspace.",
-        )
-        .await;
-    };
-    match request.method.as_str() {
-        "cleanup:preview" => {
-            let Some(input) = request.args.first() else {
-                return send_json_error(socket, Some(&request.id), "Invalid cleanup preview").await;
-            };
-            match cleanup.preview(input, Some(device)).await {
-                Ok(value) => {
-                    send_json(
-                        socket,
-                        Message::Reply {
-                            id: &request.id,
-                            result: Some(value),
-                        },
-                    )
-                    .await
-                }
-                Err(error) => send_json_error(socket, Some(&request.id), &error).await,
-            }
-        }
-        "cleanup:execute" => {
-            let Some(token) = request.args.first().and_then(Value::as_str) else {
-                return send_json_error(socket, Some(&request.id), "Invalid cleanup batch").await;
-            };
-            let Some(keys) = request.args.get(1).and_then(Value::as_array) else {
-                return send_json_error(socket, Some(&request.id), "Invalid cleanup batch").await;
-            };
-            let mut batch = Vec::with_capacity(keys.len());
-            for key in keys {
-                let Some(key) = key.as_str() else {
-                    return send_json_error(socket, Some(&request.id), "Invalid cleanup batch")
-                        .await;
-                };
-                batch.push(key.to_owned());
-            }
-            // The mutation runs on its own task: when this connection
-            // drops mid-deletion the task still finishes, records the
-            // outcome, and leaves it recoverable from cleanup:state.
-            let service = Arc::clone(cleanup);
-            let token = token.to_owned();
-            let device = device.to_owned();
-            let task =
-                tokio::spawn(
-                    async move { service.execute(&token, &batch, false, Some(&device)).await },
-                );
-            match task.await {
-                Ok(Ok(value)) => {
-                    send_json(
-                        socket,
-                        Message::Reply {
-                            id: &request.id,
-                            result: Some(value),
-                        },
-                    )
-                    .await
-                }
-                Ok(Err(error)) => send_json_error(socket, Some(&request.id), &error).await,
-                Err(_) => send_json_error(socket, Some(&request.id), "Cleanup failed").await,
-            }
-        }
-        // "cleanup:state"
-        _ => match cleanup.state() {
-            Ok(value) => {
-                send_json(
-                    socket,
-                    Message::Reply {
-                        id: &request.id,
-                        result: Some(value),
-                    },
-                )
+    workspace: Option<&Arc<WorkspaceStore>>,
+    ledger: &Arc<RequestLedger>,
+    events: &broadcast::Sender<(String, Value)>,
+    authority: CleanupAuthority,
+) -> Result<Option<Value>, String> {
+    let cleanup = cleanup.ok_or(
+        "Cleanup needs the desktop's cleanup service; start the companion from the desktop workspace.",
+    )?;
+    drop(authority.check()?);
+    match (request.method.as_str(), request.args.as_slice()) {
+        ("cleanup:preview", [input]) => {
+            return cleanup
+                .preview(input, Some(&authority.device_id))
                 .await
-            }
-            Err(error) => send_json_error(socket, Some(&request.id), &error.to_string()).await,
-        },
+                .map(Some);
+        }
+        ("cleanup:state", []) => {
+            return cleanup.state().map(Some).map_err(|error| error.to_string());
+        }
+        ("cleanup:execute", [Value::String(_), Value::Array(keys)])
+            if (1..=50).contains(&keys.len()) && keys.iter().all(Value::is_string) => {}
+        ("cleanup:save-retention", [Value::Array(_), Value::Object(_)])
+            if workspace.is_some() && authority.production.is_some() => {}
+        _ => return Err("Invalid cleanup request".into()),
     }
+    // Detach only the bounded, ledger-backed operation. It checks authorization
+    // again when it admits the mutation, after waiting behind any prior flight.
+    // Once admitted it records the outcome even if the socket is retired.
+    let request = request.clone();
+    let workspace = workspace.cloned();
+    let cleanup = Arc::clone(cleanup);
+    let ledger = Arc::clone(ledger);
+    let events = events.clone();
+    tokio::spawn(async move {
+        ledger
+            .once(&authority.device_id, &request, || async {
+                if request.method == "cleanup:execute" {
+                    let token = request.args[0].as_str().unwrap();
+                    let keys = request.args[1]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|key| key.as_str().unwrap().to_owned())
+                        .collect::<Vec<_>>();
+                    let value = cleanup
+                        .execute_authorized(token, &keys, false, Some(&authority.device_id), || {
+                            authority.check()
+                        })
+                        .await?;
+                    return Ok(Some(Value::Array(value)));
+                }
+                let workspace = workspace.as_ref().unwrap();
+                let settings = save_phone_retention(
+                    workspace,
+                    &cleanup,
+                    &request.args[1],
+                    request.args[0].as_array().unwrap(),
+                    &authority,
+                )?;
+                let _ = events.send(("state:updated".into(), Value::Null));
+                Ok(Some(settings))
+            })
+            .await
+    })
+    .await
+    .map_err(|_| "Cleanup failed".to_owned())?
 }
 
 async fn handle_session_pin(

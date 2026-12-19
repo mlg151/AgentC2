@@ -188,6 +188,16 @@ impl RemoteControl {
         Ok(())
     }
 
+    pub(super) fn authorize_peer(
+        &self,
+        peer: &Peer<'_>,
+    ) -> Result<MutexGuard<'_, Lifecycle>, String> {
+        let mut state = self.lifecycle();
+        self.check_current(&mut state)?;
+        self.check_peer(peer)?;
+        Ok(state)
+    }
+
     pub(super) fn listener_error(&self, stopped: &watch::Receiver<bool>, error: &str) {
         let mut state = self.lifecycle();
         if !*stopped.borrow() {

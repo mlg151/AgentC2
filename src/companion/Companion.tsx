@@ -60,6 +60,13 @@ export default function Companion() {
       client.on('connection', (value) => setConnection(value as string)),
       client.on('connected', (value) => { client.setCapabilities((value as CompanionState).capabilities); setState(value as CompanionState); setGeneration((number) => number + 1); setError(''); refresh(); void client.request<HostHealth[]>('health').then(setHealth).catch(() => {}); }),
       client.on('inventory:updated', (value) => setInventory(value as Inventory)),
+      client.on('sessions:deleted', (value) => {
+        const keys = new Set(value as string[]);
+        setInventory((current) => current && { ...current, sessions: current.sessions.filter((session) => !keys.has(session.key)) });
+        setKnown((current) => Object.fromEntries(Object.entries(current).filter(([key]) => !keys.has(key))));
+        setSelectedKey((key) => key && keys.has(key) ? null : key);
+        refresh();
+      }),
       client.on('health:updated', (value) => setHealth(value as HostHealth[])),
       client.on('state:updated', (value) => {
         const update = value as CompanionState;

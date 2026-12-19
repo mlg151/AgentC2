@@ -82,6 +82,7 @@ struct Runtime {
     deleting: HashSet<String>,
     busy: bool,
     scheduled: bool,
+    saving_settings: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +159,14 @@ impl Drop for ExecuteGuard<'_> {
         let mut inner = self.service.lock();
         inner.busy = false;
         inner.deleting.clear();
+    }
+}
+
+struct SettingsGuard<'a>(&'a CleanupService);
+
+impl Drop for SettingsGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().saving_settings = false;
     }
 }
 
@@ -458,7 +467,7 @@ impl CleanupService {
         let options = validate(input, &self.resolve_host)?;
         {
             let inner = self.lock();
-            if inner.busy || !inner.launches.is_empty() {
+            if inner.busy || inner.saving_settings || !inner.launches.is_empty() {
                 return Err("Wait for session launches or cleanup to finish".to_string());
             }
         }
@@ -604,7 +613,9 @@ impl CleanupService {
         };
         let value = entry.to_value();
         let mut inner = self.lock();
-        inner.previews.retain(|preview| preview.expires_at >= now);
+        inner.previews.retain(|preview| {
+            preview.expires_at >= now && (device.is_none() || preview.device.as_deref() != device)
+        });
         while inner.previews.len() >= MAX_PREVIEWS {
             inner.previews.remove(0);
         }
@@ -624,6 +635,19 @@ impl CleanupService {
         keys: &[String],
         automatic: bool,
         device: Option<&str>,
+    ) -> Result<Vec<Value>, String> {
+        self.execute_authorized(token, keys, automatic, device, || Ok(()))
+            .await
+    }
+
+    /// Take ownership of the confirmed batch while its caller remains authorized.
+    pub(crate) async fn execute_authorized<G>(
+        &self,
+        token: &str,
+        keys: &[String],
+        automatic: bool,
+        device: Option<&str>,
+        authorize: impl FnOnce() -> Result<G, String>,
     ) -> Result<Vec<Value>, String> {
         let now = (self.now)();
         let (entry, at, route) = {
@@ -666,13 +690,33 @@ impl CleanupService {
                     return Err("Choose eligible histories from this preview".to_string());
                 }
             }
-            if inner.busy || !inner.launches.is_empty() {
+            if inner.busy || inner.saving_settings || !inner.launches.is_empty() {
                 return Err("Wait for session launches or cleanup to finish".to_string());
             }
             let route = (self.resolve_host)(&entry.host_id).map_err(|error| error.to_string())?;
             if connection_key(&route) != entry.connection {
                 return Err("Host connection changed; preview again".to_string());
             }
+            if automatic {
+                let document = self
+                    .store
+                    .current_document()
+                    .map_err(|error| error.to_string())?;
+                let enabled = document["settings"]["cleanup"]
+                    .as_array()
+                    .is_some_and(|policies| {
+                        policies.iter().any(|policy| {
+                            policy["hostId"] == entry.host_id
+                                && policy["provider"] == entry.provider
+                                && policy["enabled"] == true
+                                && policy["days"] == entry.days
+                        })
+                    });
+                if !enabled {
+                    return Err("Retention settings changed; preview again".into());
+                }
+            }
+            let _authorization = authorize()?;
             // A timed-out mutation must never be blindly replayed: consume the
             // token before the first remote call.
             inner.previews.retain(|preview| preview.token != token);
@@ -888,7 +932,8 @@ impl CleanupService {
     pub async fn run_due(&self) -> io::Result<()> {
         {
             let mut inner = self.lock();
-            if inner.scheduled || inner.busy || !inner.launches.is_empty() {
+            if inner.scheduled || inner.busy || inner.saving_settings || !inner.launches.is_empty()
+            {
                 return Ok(());
             }
             inner.scheduled = true;
@@ -1094,6 +1139,11 @@ impl CleanupService {
                 "Wait for history cleanup before starting or resuming a session".to_string(),
             );
         }
+        if inner.saving_settings {
+            return Err(
+                "Wait for settings to finish saving before starting or resuming a session".into(),
+            );
+        }
         *inner.launches.entry(host_id.to_string()).or_default() += 1;
         Ok(LaunchGuard {
             inner: Arc::clone(&self.inner),
@@ -1138,9 +1188,17 @@ impl CleanupService {
         &self,
         action: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
-        if self.lock().busy {
-            return Err("Wait for history cleanup before changing settings".into());
-        }
+        let _guard = {
+            let mut inner = self.lock();
+            if inner.busy {
+                return Err("Wait for history cleanup before changing settings".into());
+            }
+            if inner.saving_settings {
+                return Err("Wait for the other settings save to finish".into());
+            }
+            inner.saving_settings = true;
+            SettingsGuard(self)
+        };
         action()
     }
 

@@ -4,12 +4,14 @@
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
+const { on } = require('node:events');
 const { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } = require('node:fs');
 const http = require('node:http');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
+const WebSocket = require('ws');
 const { cookie, saved } = require('./fixtures/companion-access-v1.json');
 
 const prefix = path.join(realpathSync(os.tmpdir()), 'agentc2-production-');
@@ -148,6 +150,39 @@ async function main() {
     req.end(body);
   });
   const get = async (resource, headers) => (await request(resource, headers)).statusCode;
+  const phoneCleanup = async (id, key) => {
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/api/v1/socket`, {
+      headers: { Host: new URL(saved.url).host, Origin: saved.url, Cookie: cookie },
+    });
+    const messages = on(socket, 'message', { signal: AbortSignal.timeout(20000) });
+    const next = async () => JSON.parse((await messages.next()).value[0]);
+    async function rpc(method, args, requestId = randomUUID()) {
+      socket.send(JSON.stringify({ id: requestId, method, args }));
+      for (;;) {
+        const answer = await next();
+        if (answer.id !== requestId) continue;
+        assert.equal(answer.error, undefined);
+        return answer.result;
+      }
+    }
+    try {
+      const connected = await next();
+      assert.equal(connected.event, 'connected');
+      assert.ok(connected.value.capabilities.includes('cleanup:execute'));
+      const preview = await rpc('cleanup:preview', [{ hostId: 'local', provider: 'claude', ids: [id], days: 30 }]);
+      assert.deepEqual(preview.items.map((item) => [item.key, item.eligible]), [[key, true]]);
+      const command = randomUUID();
+      const confirmed = await rpc('cleanup:execute', [preview.token, [key]], command);
+      assert.deepEqual(confirmed.map((result) => [result.key, result.status]), [[key, 'deleted']]);
+      assert.deepEqual(await rpc('cleanup:execute', [preview.token, [key]], command), confirmed);
+      const initial = connected.value.settings;
+      const policies = [{ hostId: 'local', provider: 'claude', days: 90, enabled: false }];
+      assert.deepEqual((await rpc('cleanup:save-retention', [policies, initial])).cleanup, policies);
+    } finally {
+      await messages.return();
+      socket.terminate();
+    }
+  };
   const offline = async () => {
     try { await get('/'); return false; }
     catch (error) { if (error.code === 'ECONNREFUSED') return true; throw error; }
@@ -197,10 +232,15 @@ async function main() {
     const transcript = path.join(claudeProject, `${historyId}.jsonl`);
     const unrelated = path.join(claudeProject, 'unrelated-history.jsonl');
     const history = JSON.stringify({ type: 'user', sessionId: historyId, message: { content: title } }) + '\n';
+    const phoneHistoryId = 'disposable-phone-history';
+    const phoneHistoryKey = `local/claude:${phoneHistoryId}`;
+    const phoneTranscript = path.join(claudeProject, `${phoneHistoryId}.jsonl`);
     writeFileSync(transcript, history);
+    writeFileSync(phoneTranscript, JSON.stringify({ type: 'user', sessionId: phoneHistoryId, message: { content: 'Disposable phone conversation' } }) + '\n');
     writeFileSync(unrelated, '{"sessionId":"unrelated-history"}\n');
     const old = new Date(Date.now() - 90 * 86400000);
     utimesSync(transcript, old, old);
+    utimesSync(phoneTranscript, old, old);
     for (const host of workspace.settings.hosts) host.enabled = host.id === 'local';
     workspace.cachedUnits.local.push({ key: historyKey, id: historyId, kind: 'conversation', provider: 'claude', title, state: 'saved', updatedAt: old.toISOString() });
     workspace.workspace.tabs.push(historyKey);
@@ -335,6 +375,10 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     writeFileSync(path.join(evidence, 'native-cleanup-results.png'), screen(window));
     shortcut(window, 'Escape');
     await until('cleanup results close', () => !findText(window, 'History provider').length);
+    await phoneCleanup(phoneHistoryId, phoneHistoryKey);
+    assert.equal(existsSync(phoneTranscript), false);
+    assert.equal(existsSync(unrelated), true);
+    assert.ok(JSON.parse(readFileSync(workspacePath, 'utf8')).deletedSessions.includes(phoneHistoryKey));
     shortcut(window, 'alt+F4');
     await until('enabled close minimizes the main window', () => { try { return !visible(window); } catch { return true; } });
     assert.ok(exists());
@@ -354,6 +398,7 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
       await legacyRead('after Rust');
       const rolledBack = JSON.parse(readFileSync(workspacePath, 'utf8'));
       assert.ok(rolledBack.deletedSessions.includes(historyKey));
+      assert.ok(rolledBack.deletedSessions.includes(phoneHistoryKey));
       assert.equal(existsSync(transcript), false);
       await survivors();
       console.log('PASS published Electron 0.4.19 → Rust → Electron 0.4.19 with the same phone credential, live processes, and cleanup tombstone');

@@ -8,7 +8,7 @@ type CleanupTarget = Pick<Session, 'hostId' | 'provider' | 'id' | 'title'>;
 export function SessionCleanupDialog({ settings, target, onSave, onClose, api = window.agentHQ }: {
   settings: Settings;
   target: CleanupTarget | null;
-  onSave: (settings: Settings) => Promise<void>;
+  onSave: (settings: Settings, previous: Settings) => Promise<Settings | void>;
   onClose: () => void;
   api?: CleanupApi;
 }) {
@@ -22,6 +22,7 @@ export function SessionCleanupDialog({ settings, target, onSave, onClose, api = 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [results, setResults] = useState<CleanupResult[]>([]);
+  const [baseline, setBaseline] = useState(settings);
   const [policies, setPolicies] = useState<CleanupPolicy[]>(() => structuredClone(settings.cleanup || []));
   const [saved, setSaved] = useState('');
   const [lastRuns, setLastRuns] = useState<Record<string, string>>({});
@@ -54,8 +55,8 @@ export function SessionCleanupDialog({ settings, target, onSave, onClose, api = 
   async function savePolicies() {
     setBusy(true); setError(''); setSaved('');
     try {
-      await onSave({ ...settings, cleanup: policies });
-      setPolicies(policies);
+      const draft = { ...baseline, cleanup: policies };
+      setBaseline(await onSave(draft, baseline) ?? draft);
       setSaved('Retention saved. Enabled policies run daily while AgentC2 is running.');
     }
     catch (cause) { setError(String(cause)); } finally { setBusy(false); }

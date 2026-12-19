@@ -89,10 +89,18 @@ export function PhoneTools({ client, state, inventory, selected, connected, onSe
     catch (cause) { setMessage(String(cause)); }
     finally { setBusy(false); }
   }
-  async function saveSettings(value: Settings) {
+  async function saveSettings(value: Settings, previous = state.settings) {
     // Send the baseline through the companion RPC; the desktop bridge keeps
     // its legacy one-argument Electron contract.
-    onSettings(await client.request<Settings>('settings:save', value, state.settings));
+    const updated = await client.request<Settings>('settings:save', value, previous);
+    onSettings(updated);
+    return updated;
+  }
+  async function saveRetention(value: Settings, previous: Settings) {
+    if (!capabilities?.includes('cleanup:save-retention')) return saveSettings(value, previous);
+    const updated = await client.request<Settings>('cleanup:save-retention', value.cleanup, previous);
+    onSettings(updated);
+    return updated;
   }
   function open(value: Panel) { setExpanded(false); setMessage(''); setPanel(value); }
   const sessions = inventory?.sessions || [];
@@ -110,9 +118,9 @@ export function PhoneTools({ client, state, inventory, selected, connected, onSe
     {panel === 'centcom' && centcomSupported ? <CentcomDialog settings={state.settings} onClose={close} /> : null}
     {panel === 'specops' && specopsSupported ? <SpecopsDialog settings={state.settings} onClose={close} /> : null}
     {panel === 'history' && historySupported ? <PhoneHistory sessions={sessions} onSelect={(session) => { onSelect(session); close(); }} onClose={close} /> : null}
-    {panel === 'settings' && settingsSupported ? <SettingsDialog settings={state.settings} capabilities={capabilities} onSave={saveSettings} onExternalSettings={onSettings} onSpecops={() => open('specops')} onClose={close} /> : null}
+    {panel === 'settings' && settingsSupported ? <SettingsDialog settings={state.settings} capabilities={capabilities} onSave={async (value) => { await saveSettings(value); }} onExternalSettings={onSettings} onSpecops={() => open('specops')} onClose={close} /> : null}
     {panel === 'exercise' ? <ExerciseDialog settings={state.settings} hostId={selected?.hostId || ''} onLaunched={onRefresh} onClose={close} /> : null}
-    {panel === 'cleanup' ? <SessionCleanupDialog settings={state.settings} target={selected} onSave={saveSettings} onClose={close} /> : null}
+    {panel === 'cleanup' ? <SessionCleanupDialog settings={state.settings} target={selected} onSave={saveRetention} onClose={close} /> : null}
     {panel === 'overwatch' && overwatchSupported ? <Overwatch sessions={sessions} situation={situationFor({ tabs: [], selectedKey: null, splitKey: null, metadata: state.metadata })} attention={state.attention} onSelect={(session) => { onSelect(session); close(); }} onClose={close} /> : null}
     {panel === 'flash' ? <FlashTraffic requests={flash} selectedId={flashId} busy={busy} error={message} onSelect={setFlashId} onDecide={(decision) => { const item = flash.find((value) => value.id === flashId) || flash[0]; if (item) void perform(async () => { await window.agentHQ!.decideFlashTraffic({ hostId: item.hostId, name: item.name, id: item.id, decision }); setFlash(await window.agentHQ!.listFlashTraffic()); }); }} onJump={() => { const item = flash.find((value) => value.id === flashId) || flash[0]; const session = sessions.find((value) => value.hostId === item?.hostId && value.id === item?.name); if (session) { onSelect(session); close(); } }} onClose={close} /> : null}
     {panel === 'sitrep' && selected ? <SitRepDialog source={selected} settings={state.settings} initialSummary={notes} onLaunched={async () => { onRefresh(); close(); }} onClose={close} /> : null}

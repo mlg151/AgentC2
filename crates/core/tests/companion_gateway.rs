@@ -1928,11 +1928,6 @@ async fn production_remote_methods_configure_pair_and_revoke() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (_workspace_dir, workspace) = cleanup_fixture_store();
-    let (events, _) = tokio::sync::broadcast::channel(16);
-    let cleanup = agentc2_core::companion_gateway::CleanupGateway {
-        service: cleanup_fake_service(workspace.clone(), events.clone()),
-        events,
-    };
     let mut production_bootstrap = bootstrap();
     production_bootstrap.capabilities = vec!["cleanup:execute".into()]; // Cannot widen dispatch via bootstrap.
     let task = tokio::spawn(serve(
@@ -1945,7 +1940,7 @@ async fn production_remote_methods_configure_pair_and_revoke() {
         CompanionAssets::default(),
         None,
         None,
-        Some(cleanup),
+        None,
         None,
         Some(control),
     ));
@@ -2670,6 +2665,162 @@ async fn cleanup_methods_route_to_the_shared_service_and_fan_out_events() {
     assert_eq!(state["result"]["results"][0]["status"], json!("deleted"));
     assert!(state["result"]["lastRuns"].as_object().unwrap().is_empty());
     task.abort();
+}
+
+#[tokio::test]
+async fn production_cleanup_reviews_history_and_saves_only_retention() {
+    use agentc2_core::companion_gateway::CleanupGateway;
+
+    let (directory, workspace) = cleanup_fixture_store();
+    let mut settings = workspace.document().unwrap()["settings"].clone();
+    settings["hosts"][0]["futureHostField"] = json!("private host data");
+    settings["cleanup"] = json!([{
+        "hostId": "default", "provider": "claude", "days": 30, "enabled": false,
+        "futurePolicyField": "private policy data",
+    }]);
+    workspace.save_settings(&settings).unwrap();
+    let saved = workspace.document().unwrap()["settings"].clone();
+    let fixture: Value = from_slice(include_bytes!(
+        "../../../tests/fixtures/companion-access-v1.json"
+    ))
+    .unwrap();
+    let access_path = directory.path().join("remote-access.json");
+    std::fs::write(&access_path, to_vec(&fixture["saved"]).unwrap()).unwrap();
+    let access = Arc::new(RemoteAccessStore::open(&access_path).unwrap());
+    let (rebind, _) = mpsc::unbounded_channel();
+    let control = Arc::new(RemoteControl::new(
+        Arc::clone(&access),
+        directory.path().to_path_buf(),
+        Arc::new(RevocationRegistry::default()),
+        rebind,
+    ));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (events, _) = tokio::sync::broadcast::channel(16);
+    let task = tokio::spawn(serve(
+        listener,
+        access.access(),
+        bootstrap(),
+        Some(Arc::clone(&workspace)),
+        None,
+        None,
+        CompanionAssets::default(),
+        None,
+        None,
+        Some(CleanupGateway {
+            service: cleanup_fake_service(Arc::clone(&workspace), events.clone()),
+            events,
+        }),
+        None,
+        Some(Arc::clone(&control)),
+    ));
+    let server = Fixture {
+        addr,
+        cookie: fixture["cookie"].as_str().unwrap().into(),
+        task,
+    };
+    let mut phone = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
+    let mut observer = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
+    let connected = message(&mut phone).await;
+    let capabilities = connected["value"]["capabilities"].as_array().unwrap();
+    for capability in [
+        "cleanup:preview",
+        "cleanup:execute",
+        "cleanup:state",
+        "cleanup:save-retention",
+    ] {
+        assert!(capabilities.contains(&json!(capability)));
+    }
+    assert!(!capabilities.contains(&json!("settings:save")));
+    let previous = connected["value"]["settings"].clone();
+    assert!(previous["hosts"][0].get("futureHostField").is_none());
+    assert!(previous["cleanup"][0].get("futurePolicyField").is_none());
+    assert_eq!(previous["presets"], json!([]));
+    assert_eq!(message(&mut observer).await["event"], "connected");
+
+    let cleanup = |id: &str, method: &str, args: Value| json!({"id": id, "method": format!("cleanup:{method}"), "args": args});
+    let mut policies = previous["cleanup"].clone();
+    policies[0]["days"] = json!(60);
+    let retention = cleanup("retention", "save-retention", json!([policies, previous]));
+    let retained = rpc(&mut phone, retention.clone()).await;
+    assert_eq!(retained["result"]["cleanup"], policies);
+    assert_eq!(rpc(&mut phone, retention).await, retained);
+    let updated = message(&mut observer).await;
+    assert_eq!(updated["event"], "state:updated");
+    assert_eq!(updated["value"]["settings"], retained["result"]);
+
+    let mut expected = saved;
+    expected["cleanup"][0]["days"] = json!(60);
+    assert_eq!(workspace.document().unwrap()["settings"], expected);
+    let stale = rpc(
+        &mut phone,
+        cleanup("stale", "save-retention", json!([[], previous])),
+    )
+    .await;
+    assert!(stale["error"].as_str().unwrap().contains("reload"));
+    policies[0]["futurePolicyField"] = json!("unreviewed");
+    let injection = rpc(
+        &mut phone,
+        cleanup(
+            "injection",
+            "save-retention",
+            json!([policies, retained["result"]]),
+        ),
+    )
+    .await;
+    assert_eq!(injection["error"], "Invalid cleanup policies");
+    assert_eq!(workspace.document().unwrap()["settings"], expected);
+
+    let key = "default/claude:fixture-old";
+    let review =
+        json!([{"hostId": "default", "provider": "claude", "days": 30, "ids": ["fixture-old"]}]);
+    let outdated = rpc(&mut phone, cleanup("outdated", "preview", review.clone())).await;
+    let preview = rpc(&mut phone, cleanup("review", "preview", review)).await;
+    assert_eq!(preview["result"]["items"][0]["key"], key, "{preview}");
+    let superseded = rpc(
+        &mut phone,
+        cleanup(
+            "superseded",
+            "execute",
+            json!([outdated["result"]["token"], [key]]),
+        ),
+    )
+    .await;
+    assert!(superseded.get("error").is_some());
+    assert_eq!(workspace.document().unwrap()["deletedSessions"], json!([]));
+    let execute = cleanup(
+        "confirm",
+        "execute",
+        json!([preview["result"]["token"], [key]]),
+    );
+    let confirmed = rpc(&mut phone, execute.clone()).await;
+    assert_eq!(confirmed["result"][0]["status"], "deleted");
+    assert_eq!(rpc(&mut phone, execute).await, confirmed);
+    assert_eq!(message(&mut observer).await["event"], "state:updated");
+    let deleted = message(&mut observer).await;
+    assert_eq!(deleted["event"], "sessions:deleted");
+    assert_eq!(deleted["value"], json!([key]));
+    assert_eq!(message(&mut observer).await["event"], "state:updated");
+    let state = rpc(&mut phone, cleanup("state", "state", json!([]))).await;
+    assert_eq!(state["result"]["results"], confirmed["result"]);
+    assert_eq!(
+        workspace.document().unwrap()["deletedSessions"],
+        json!([key])
+    );
+    let persisted: Value = from_slice(&std::fs::read(access_path).unwrap()).unwrap();
+    assert_eq!(persisted["requests"].as_array().unwrap().len(), 5);
+
+    let id = fixture["saved"]["devices"][0]["id"].as_str().unwrap();
+    control.revoke(id).unwrap();
+    assert!(matches!(
+        phone.next().await.unwrap().unwrap(),
+        Message::Close(_)
+    ));
+    assert!(matches!(
+        observer.next().await.unwrap().unwrap(),
+        Message::Close(_)
+    ));
+    assert!(server.ws(Some(ORIGIN), Some(&server.cookie)).await.is_err());
 }
 
 /// Without the desktop's cleanup service the methods refuse with the same

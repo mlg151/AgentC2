@@ -10,7 +10,7 @@ pub const SOCKET_PATH: &str = "/api/v1/socket";
 pub const MAX_MESSAGE_BYTES: usize = 1_100_000;
 const MAX_ARGS: usize = 6;
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Request {
     pub id: String,
     pub method: String,
