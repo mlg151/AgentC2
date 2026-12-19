@@ -12,6 +12,26 @@ const { Gateway } = require('../electron/gateway.cjs');
 platform.tailscaleStatus = originalStatus;
 const { PreviewGateway } = require('../electron/companion-preview.cjs');
 
+const close = (server) => new Promise((resolve) => server.close(resolve));
+
+async function reservePreviewPair() {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const preview = http.createServer();
+    preview.listen(0, '127.0.0.1');
+    await once(preview, 'listening');
+    const sync = http.createServer();
+    try {
+      sync.listen(preview.address().port - 1, '127.0.0.1');
+      await once(sync, 'listening');
+      return { preview, sync };
+    } catch (error) {
+      await close(preview);
+      if (error.code !== 'EADDRINUSE') throw error;
+    }
+  }
+  throw new Error('Could not allocate adjacent loopback fixture ports');
+}
+
 (async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-gateway-parity-'));
   const events = new EventEmitter(), calls = [];
@@ -54,7 +74,7 @@ const { PreviewGateway } = require('../electron/companion-preview.cjs');
     assert.deepEqual(await gateway.rpc(record, { id: 'save', method: 'settings:save', args: [{theme:'dark'}] }), {theme:'dark'});
     assert.deepEqual(await gateway.rpc(record, { id: 'save', method: 'settings:save', args: [{theme:'dark'}] }), {theme:'dark'});
     assert.equal(calls.filter(([name]) => name === 'settings').length, 1, 'Admin writes must deduplicate per device/request');
-    const reservation = http.createServer(); reservation.listen(0, '127.0.0.1'); await once(reservation,'listening'); gateway.data.port = reservation.address().port - 1; await new Promise((resolve) => reservation.close(resolve));
+    const reservation = http.createServer(); reservation.listen(0, '127.0.0.1'); await once(reservation,'listening'); gateway.data.port = reservation.address().port - 2; await close(reservation);
     const link = await gateway.previewUrl(record, 'terminal', target);
     assert.equal(new URL(link).origin, 'https://desktop.ts.net:8443');
     assert.deepEqual(calls.find(([name]) => name === 'devurl'), ['devurl', record.client, 'terminal', target]);
@@ -100,10 +120,18 @@ const { PreviewGateway } = require('../electron/companion-preview.cjs');
       assert.equal(new URL(edgeLink).origin,'https://desktop.ts.net:9443');
     } finally { PreviewGateway.prototype.start = start; await edge.dispose(); }
 
-    const coexist = create(); coexist.data.port = upstream.address().port - 1;
-    await coexist.previewUrl({client:{id:'web:coexist'},device:{id:'phone'}},'terminal',target);
-    assert.equal(coexist.preview.port, upstream.address().port + 1, 'Preview must coexist with the listener at gateway+1 used by desktop sync');
-    await coexist.dispose();
+    const coexist = create();
+    const pair = await reservePreviewPair();
+    try {
+      coexist.data.port = pair.sync.address().port - 1;
+      const previewPort = pair.preview.address().port;
+      await close(pair.preview);
+      await coexist.previewUrl({client:{id:'web:coexist'},device:{id:'phone'}},'terminal',target);
+      assert.equal(coexist.preview.port, previewPort, 'Preview must coexist with the listener at gateway+1 used by desktop sync');
+    } finally {
+      await coexist.dispose();
+      await close(pair.sync);
+    }
 
     const blocked = create(); blocked.data.port = upstream.address().port - 2;
     const failedStart = blocked.previewUrl({client:{id:'web:blocked'},device:{id:'phone'}},'terminal',target);
@@ -115,7 +143,7 @@ const { PreviewGateway } = require('../electron/companion-preview.cjs');
     console.log('PASS companion capability discovery, scoped admin writes/events, validated previews, listener reuse, startup failures and cleanup');
   } finally {
     for (const gateway of gateways) await gateway.dispose();
-    await new Promise((resolve) => upstream.close(resolve));
+    await close(upstream);
     fs.rmSync(directory, {recursive:true,force:true});
   }
 })().catch((error) => { console.error(error); process.exitCode=1; });
