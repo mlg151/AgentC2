@@ -1710,29 +1710,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // registry so both clients see the same handles, owner, and receipts. The
     // canonical host identity matches the roster's advertised host, so a
     // differently labelled open can never mint an independent record.
-    let production_chat_host = production_companion
-        .then(|| {
-            let document = companion_workspace.as_ref()?.current_document().ok()?;
-            let (host, _) = terminal::launch_host(&document["settings"], preview.route()).ok()?;
-            host.map(str::to_owned)
-        })
-        .flatten();
-    let chats = agentc2_core::companion_gateway::Chats::new(
-        crate::chat_connect::WorkerChatBackend::new(preview.chat_host()),
-        agentc2_core::companion_gateway::POLL_INTERVAL,
-        production_chat_host
-            .clone()
-            .or_else(|| first_configured_host_id(companion_workspace.as_ref()))
-            .unwrap_or_else(|| "preview".to_owned()),
-    );
-    let production_chats = production_chat_host.map(|_| {
-        use agentc2_core::companion_gateway::ChatRoute;
+    use agentc2_core::companion_gateway::{ChatHosts, ChatRoute, Chats, POLL_INTERVAL};
+    let production_chats = companion_workspace
+        .as_ref()
+        .filter(|_| production_companion)
+        .map(|workspace| {
+            ChatHosts::new(workspace, POLL_INTERVAL, |route| {
+                let host = match route {
+                    ChatRoute::Ssh { target, port } => chat_connect::ChatHost::Ssh {
+                        target: target.clone(),
+                        port: *port,
+                    },
+                    ChatRoute::Local if cfg!(target_os = "linux") => chat_connect::ChatHost::Local,
+                    ChatRoute::Local => return None,
+                };
+                Some(chat_connect::WorkerChatBackend::new(host))
+            })
+        });
+    let chats = if let Some(hosts) = &production_chats {
         let route = match preview.selected_chat_host() {
             Some((target, port)) => ChatRoute::Ssh { target, port },
             None => ChatRoute::Local,
         };
-        (Arc::clone(&chats), route)
-    });
+        hosts.for_route(&route)
+    } else {
+        Some(Chats::new(
+            chat_connect::WorkerChatBackend::new(preview.chat_host()),
+            POLL_INTERVAL,
+            first_configured_host_id(companion_workspace.as_ref())
+                .unwrap_or_else(|| "preview".to_owned()),
+        ))
+    };
     // The copied preview listener and the production writer are mutually
     // exclusive. Desktop IPC and every production generation share one store.
     let production = if production_companion {
@@ -1751,12 +1759,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         peer_guard::install_settings_save(
             store,
             cleanup_service.as_ref(),
-            &chats,
+            chats.as_ref(),
+            production_chats.as_ref(),
             guard_view.clone(),
         )?;
     }
     let companion = companion
         .map(|(config, assets)| {
+            let chats = chats
+                .as_ref()
+                .ok_or("The preview chat route is unavailable")?;
             start_companion(
                 &preview,
                 config,
@@ -1767,14 +1779,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &phone_metadata,
                 companion_workspace.clone(),
                 attention_log.clone(),
-                Arc::clone(&chats),
+                Arc::clone(chats),
                 cleanup_service.clone(),
                 cleanup_events.clone(),
             )
-            .map(|task| (task, Arc::clone(&chats)))
+            .map(|task| (task, Arc::clone(chats)))
         })
         .transpose()?;
-    let bridge_chats = Some(Arc::clone(&chats));
+    let bridge_chats = chats.clone();
     let inbox = attention_log.clone().map(|log| Inbox {
         home: home.clone(),
         log,
@@ -1798,7 +1810,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sync.set_commit_admission(Some(Arc::new(move || {
             peer_guard::settling_admission(admission_cleanup.as_ref())
         })));
-        peer_guard::install(sync, cleanup_service.as_ref(), &chats, guard_view);
+        peer_guard::install(
+            sync,
+            cleanup_service.as_ref(),
+            chats.as_ref(),
+            production_chats.as_ref(),
+            guard_view,
+        );
     }
     let worktree_read_only = preview.selected_chat_host().is_some();
     let app = with_terminal(

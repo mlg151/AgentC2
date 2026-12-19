@@ -18,17 +18,17 @@ use tokio::{
 use crate::{
     companion_wire::Request,
     terminal::{
-        LiveTmuxSession, Route, TerminalHistory, TmuxIdentity, list_live_terminals,
-        run_tmux_output, valid_ssh_target,
+        LiveTmuxSession, Route, TerminalHistory, TmuxIdentity, list_live_terminals, run_tmux_output,
     },
     terminal_stream::{Input, TerminalObserver, TerminalStream},
-    workspace_store::{WorkspaceStore, host_port},
+    workspace_store::WorkspaceStore,
 };
 
 use super::{
     DeviceAuthority,
     launch::{LaunchAuthorization, LaunchFuture, LaunchSession, PhoneLaunchRequest},
     observer::{DESKTOP_OWNER, ObservedTerminal, View},
+    routes::ConfiguredRoute,
     send_json_error,
 };
 
@@ -45,39 +45,6 @@ pub(super) const RPCS: [&str; 9] = [
 ];
 pub(super) const LIFECYCLE_RPCS: [&str; 2] = ["stop", "interrupt"];
 const VIEWS_PER_SOCKET: usize = 4;
-
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-struct ConfiguredRoute {
-    id: String,
-    ssh: Option<(String, u16)>,
-}
-
-impl ConfiguredRoute {
-    fn from_host(host: &Value) -> Option<Self> {
-        let id = host["id"].as_str()?.to_owned();
-        let ssh = if host["kind"] == "local" {
-            None
-        } else {
-            let target = host["target"].as_str()?;
-            let port = host_port(host.get("port"))?;
-            if !valid_ssh_target(target, port) {
-                return None;
-            }
-            Some((target.into(), port))
-        };
-        Some(Self { id, ssh })
-    }
-
-    fn route(&self) -> Route<'_> {
-        match &self.ssh {
-            Some((target, port)) => Route::Ssh {
-                target,
-                port: *port,
-            },
-            None => Route::Local,
-        }
-    }
-}
 
 /// A live, shared attachment. Its writer owns the actual PTY. Dropping the
 /// last viewer closes the input channel and ends only the attachment client.
@@ -189,29 +156,8 @@ impl Terminals {
         })
     }
 
-    fn routes(hosts: &[Value]) -> Vec<ConfiguredRoute> {
-        let parsed = hosts
-            .iter()
-            .filter_map(|host| Some((ConfiguredRoute::from_host(host)?, host["enabled"] == true)))
-            .collect::<Vec<_>>();
-        parsed
-            .iter()
-            .filter(|(route, enabled)| {
-                *enabled
-                    && parsed
-                        .iter()
-                        .filter(|(other, _)| other.ssh == route.ssh)
-                        .count()
-                        == 1
-            })
-            .map(|(route, _)| route.clone())
-            .collect()
-    }
-
     fn current(&self, route: &ConfiguredRoute) -> bool {
-        self.workspace
-            .configured_hosts()
-            .is_ok_and(|hosts| Self::routes(&hosts).contains(route))
+        route.current(&self.workspace)
     }
 
     pub fn available(&self, terminal: &LiveTerminal) -> bool {
@@ -219,7 +165,7 @@ impl Terminals {
     }
 
     pub fn desktop_host(&self, route: Route<'_>) -> Option<String> {
-        Self::routes(&self.workspace.configured_hosts().ok()?)
+        ConfiguredRoute::enabled(&self.workspace.configured_hosts().ok()?)
             .into_iter()
             .find(|host| match (route, host.route()) {
                 (Route::Local, Route::Local) => true,
@@ -246,7 +192,7 @@ impl Terminals {
             .workspace
             .configured_hosts()
             .map_err(|error| error.to_string())?;
-        let route = Self::routes(&hosts)
+        let route = ConfiguredRoute::enabled(&hosts)
             .into_iter()
             .find(|route| route.id == request.host_id)
             .ok_or("Launch host is disabled, unavailable, or ambiguous")?;
@@ -302,7 +248,7 @@ impl Terminals {
         {
             return Err("Terminal history was deleted; refresh the session list".into());
         }
-        let route = Self::routes(
+        let route = ConfiguredRoute::enabled(
             document["settings"]["hosts"]
                 .as_array()
                 .map_or(&[], Vec::as_slice),
@@ -500,7 +446,7 @@ impl Terminals {
         let Ok(hosts) = self.workspace.configured_hosts() else {
             return Vec::new();
         };
-        let routes = Self::routes(&hosts);
+        let routes = ConfiguredRoute::enabled(&hosts);
         let mut cached = self.roster.lock().await;
         if let Some((at, previous, rows)) = &*cached
             && previous == &routes

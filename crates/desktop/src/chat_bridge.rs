@@ -46,11 +46,12 @@ impl ChatBridge {
 
     /// Register the desktop client the first time a command needs it.
     async fn ensure_registered(&self) {
-        if !*self.registered.lock().await {
+        let mut registered = self.registered.lock().await;
+        if !*registered {
             self.chats
                 .register_client(DESKTOP_CLIENT, "Desktop", self.tx.clone())
                 .await;
-            *self.registered.lock().await = true;
+            *registered = true;
         }
     }
 }
@@ -58,9 +59,10 @@ impl ChatBridge {
 /// The managed bridge, with the companion's absence reported as the preview's
 /// string errors: live chat only exists while the companion runs.
 fn bridge<'a>(state: tauri::State<'a, Option<ChatBridge>>) -> Result<&'a ChatBridge, String> {
-    state.inner().as_ref().ok_or_else(|| {
-        "Live chat needs the companion; restart the preview with --companion".to_string()
-    })
+    state
+        .inner()
+        .as_ref()
+        .ok_or_else(|| "Structured chat is unavailable on the selected host".to_string())
 }
 
 /// Run one chat RPC under the desktop client identity, mapping the registry's

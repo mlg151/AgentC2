@@ -3,17 +3,21 @@
 
 mod assets;
 mod chat;
+mod chat_hosts;
 mod control;
 mod launch;
 mod ledger;
 mod observer;
 mod pairing;
 mod revocations;
+mod routes;
 mod terminals;
 pub use assets::CompanionAssets;
 pub use chat::{
     CHAT_EVENTS, ChatActivity, ChatBackend, Chats, HANDLED as CHAT_HANDLED, POLL_INTERVAL, Push,
 };
+use chat_hosts::{ChatGateway, ChatRoster, ChatViews};
+pub use chat_hosts::{ChatHosts, ChatRoute};
 pub use control::{RemoteControl, RevocationRegistry};
 pub use launch::{LaunchAuthorization, PhoneLaunchRequest};
 pub use ledger::PersistedEntry;
@@ -150,48 +154,6 @@ struct Gateway {
 pub struct CleanupGateway {
     pub service: Arc<CleanupService>,
     pub events: broadcast::Sender<(String, Value)>,
-}
-
-/// Match the worker's startup route to the current enabled workspace host.
-/// A changed or ambiguous route must never expose the old worker under a
-/// reused host ID.
-#[derive(Clone)]
-pub enum ChatRoute {
-    Local,
-    Ssh { target: String, port: u16 },
-}
-
-#[derive(Clone)]
-struct ChatGateway {
-    registry: Arc<Chats>,
-    route: Option<ChatRoute>,
-}
-
-impl ChatGateway {
-    fn available(&self, workspace: Option<&Arc<WorkspaceStore>>) -> bool {
-        let Some(route) = &self.route else {
-            return true;
-        };
-        let Some(document) = workspace.and_then(|store| store.current_document().ok()) else {
-            return false;
-        };
-        let mut candidates = document["settings"]["hosts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|host| match route {
-                ChatRoute::Local => host["kind"] == "local",
-                ChatRoute::Ssh { target, port } => {
-                    host["kind"] != "local"
-                        && host["target"] == target.as_str()
-                        && host_port(host.get("port")).unwrap_or(22) == *port
-                }
-            });
-        candidates
-            .next()
-            .is_some_and(|host| host["id"] == self.registry.host_id() && host["enabled"] == true)
-            && candidates.next().is_none()
-    }
 }
 
 /// The workspace-qualified host id the shared inbox's session keys use,
@@ -561,14 +523,26 @@ fn save_phone_retention(
 fn apply_chat_roster(
     inventory: &mut Value,
     workspace: Option<&Arc<WorkspaceStore>>,
-    host_id: &str,
-    live: Vec<Value>,
+    roster: ChatRoster,
+    live_keys: &mut std::collections::HashSet<String>,
 ) {
+    let ChatRoster {
+        host_id,
+        route,
+        rows: live,
+    } = roster;
+    let host_id = host_id.as_str();
     let Some(sessions) = inventory.get("sessions").and_then(Value::as_array).cloned() else {
         return;
     };
     let document = workspace.and_then(|store| store.document().ok());
-    if workspace.is_some() && document.is_none() {
+    if (workspace.is_some() && document.is_none())
+        || route.as_ref().is_some_and(|route| {
+            document
+                .as_ref()
+                .is_none_or(|document| !route.matches_document(document))
+        })
+    {
         return;
     }
     let deleted = document
@@ -611,23 +585,48 @@ fn apply_chat_roster(
         }
         host_rows.push(row);
     }
-    for row in live {
+    let host_name = document
+        .as_ref()
+        .and_then(|doc| {
+            doc["settings"]["hosts"]
+                .as_array()?
+                .iter()
+                .find(|host| host["id"] == host_id)
+                .and_then(|host| host["name"].as_str())
+        })
+        .unwrap_or(host_id);
+    let mut published = Vec::new();
+    for mut row in live {
         let Some(key) = row_key(&row).map(str::to_owned) else {
             continue;
         };
         if deleted.contains(&key) {
             continue;
         }
+        row["hostName"] = json!(host_name);
         host_rows.retain(|existing| row_key(existing) != Some(key.as_str()));
-        host_rows.push(row);
+        host_rows.push(row.clone());
+        published.push(row);
     }
-    if let Some(workspace) = workspace
-        && workspace
-            .sync_cached_units(host_id, host_rows.clone())
-            .is_err()
-    {
-        return;
+    if let Some(workspace) = workspace {
+        let saved = if let Some(route) = &route {
+            workspace.merge_cached_units_if(
+                host_id,
+                published.clone(),
+                |row| {
+                    row["transport"] != "chat"
+                        && !published.iter().any(|live| row_key(live) == row_key(row))
+                },
+                |document| route.matches_document(document),
+            )
+        } else {
+            workspace.sync_cached_units(host_id, host_rows.clone())
+        };
+        if saved.is_err() {
+            return;
+        }
     }
+    live_keys.extend(published.iter().filter_map(row_key).map(str::to_owned));
     let mut sessions = sessions
         .into_iter()
         .filter(|row| row.get("hostId").and_then(Value::as_str) != Some(host_id))
@@ -641,7 +640,7 @@ fn apply_chat_roster(
         {
             host["connected"] = Value::Bool(true);
         } else {
-            hosts.push(json!({"id": host_id, "name": host_id, "target": "", "connected": true}));
+            hosts.push(json!({"id": host_id, "name": host_name, "target": "", "connected": true}));
         }
     }
 }
@@ -768,7 +767,14 @@ fn project_phone_inventory(inventory: &mut Value, live: &std::collections::HashS
                 "exitCode",
                 "outputActivity",
             ] {
-                projected.insert(field.to_owned(), row[field].clone());
+                if let Some(value) = row.get(field) {
+                    projected.insert(field.to_owned(), value.clone());
+                }
+            }
+            if row["transport"] == "chat" {
+                for field in ["canResume", "providerSessionId", "roeProfile"] {
+                    projected.insert(field.to_owned(), row[field].clone());
+                }
             }
         }
         *row = Value::Object(projected);
@@ -868,13 +874,7 @@ pub async fn serve(
     let (terminal, chat) = if control.is_some() {
         (None, None)
     } else {
-        (
-            terminal,
-            chat.map(|registry| ChatGateway {
-                registry,
-                route: None,
-            }),
-        )
+        (terminal, chat.map(ChatGateway::Preview))
     };
     serve_inner(
         listener,
@@ -907,14 +907,11 @@ pub async fn supervise(
     bootstrap: Bootstrap,
     workspace: Arc<WorkspaceStore>,
     terminals: Option<Arc<Terminals>>,
-    chat: Option<(Arc<Chats>, ChatRoute)>,
+    chat: Option<Arc<ChatHosts>>,
     cleanup: Option<CleanupGateway>,
     attention: Option<Arc<AttentionLog>>,
 ) {
-    let chat = chat.map(|(registry, route)| ChatGateway {
-        registry,
-        route: Some(route),
-    });
+    let chat = chat.map(ChatGateway::Production);
     loop {
         while rebind.try_recv().is_ok() {}
         if *quit.borrow() || control.check_current(&mut control.lifecycle()).is_err() {
@@ -1507,12 +1504,7 @@ async fn connection(
 ) {
     let client_id = format!("web:{}", Uuid::new_v4());
     let (chat_tx, chat_rx) = tokio::sync::mpsc::unbounded_channel();
-    if let Some(chats) = &chats {
-        chats
-            .registry
-            .register_client(&client_id, &client_name, chat_tx)
-            .await;
-    }
+    let mut chat_views = ChatViews::new(client_id.clone(), client_name, chat_tx);
     connection_session(
         socket,
         bootstrap,
@@ -1529,15 +1521,14 @@ async fn connection(
         client_id.clone(),
         chat_rx,
         chats.as_ref(),
+        &mut chat_views,
         cleanup,
         device_id,
         ledger,
         production,
     )
     .await;
-    if let Some(chats) = &chats {
-        chats.registry.unregister_client(&client_id).await;
-    }
+    chat_views.disconnect().await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1557,6 +1548,7 @@ async fn connection_session(
     client_id: String,
     mut chat_rx: tokio::sync::mpsc::UnboundedReceiver<Push>,
     chats: Option<&ChatGateway>,
+    chat_views: &mut ChatViews,
     cleanup: Option<&Arc<CleanupService>>,
     device_id: String,
     ledger: &Arc<RequestLedger>,
@@ -1776,13 +1768,13 @@ async fn connection_session(
             // the deployed gateway's per-client `chat:state`/`chat:events`.
             push = chat_rx.recv(), if chats.is_some() => {
                 let Some(push) = push else { break; };
-                if !chats.is_some_and(|chats| chats.available(workspace)) {
+                let (event, handle, value) = match push {
+                    Push::State { handle, value } => ("chat:state", handle, value),
+                    Push::Events { handle, value } => ("chat:events", handle, value),
+                };
+                if !chat_views.get(&handle).is_some_and(|registry| registry.available()) {
                     continue;
                 }
-                let (event, value) = match push {
-                    Push::State { value, .. } => ("chat:state", value),
-                    Push::Events { value, .. } => ("chat:events", value),
-                };
                 let sent = tokio::select! {
                     biased;
                     _ = revocation.changed() => { close_revoked(&mut socket).await; false }
@@ -1868,29 +1860,21 @@ async fn connection_session(
                     acknowledged,
                     workspace,
                 );
-                if let Some(chats) = chats.filter(|chats| chats.available(workspace)) {
+                let mut live = std::collections::HashSet::new();
+                if let Some(chats) = chats {
                     let rows = tokio::select! {
                         biased;
                         _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
                         _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
                         _ = &mut deadline => { close_expired(&mut socket).await; break; }
-                        rows = chats.registry.roster() => rows,
+                        rows = chats.roster() => rows,
                     };
-                    if let Ok(rows) = rows
-                        && chats.available(workspace)
-                    {
-                        apply_chat_roster(
-                            &mut inventory,
-                            workspace,
-                            chats.registry.host_id(),
-                            rows,
-                        );
+                    for roster in rows {
+                        apply_chat_roster(&mut inventory, workspace, roster, &mut live);
                     }
                 }
                 if production.is_some() {
-                    let live = if let (Some(terminals), Some(workspace)) =
-                        (live_terminals, workspace)
-                    {
+                    if let (Some(terminals), Some(workspace)) = (live_terminals, workspace) {
                         let rows = tokio::select! {
                             biased;
                             _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
@@ -1898,10 +1882,8 @@ async fn connection_session(
                             _ = &mut deadline => { close_expired(&mut socket).await; break; }
                             rows = terminals.roster() => rows,
                         };
-                        apply_terminal_roster(&mut inventory, workspace, rows)
-                    } else {
-                        std::collections::HashSet::new()
-                    };
+                        live.extend(apply_terminal_roster(&mut inventory, workspace, rows));
+                    }
                     project_phone_inventory(&mut inventory, &live);
                 }
                 send_json(
@@ -1994,7 +1976,6 @@ async fn connection_session(
                         request,
                         live_terminals.unwrap(),
                         chats,
-                        workspace,
                         ledger,
                         &events_tx,
                         authority,
@@ -2307,7 +2288,7 @@ async fn connection_session(
                         close_expired(&mut socket).await;
                         false
                     }
-                    sent = handle_chat_request(&mut socket, &request, chats, workspace, &client_id) => sent,
+                    sent = handle_chat_request(&mut socket, &request, chats, chat_views, &client_id) => sent,
                 }
             }
             Ok(request) if request.method == "settings:save" => {
@@ -2656,7 +2637,7 @@ async fn handle_chat_request(
     socket: &mut WebSocket,
     request: &Request,
     gateway_chat: Option<&ChatGateway>,
-    workspace: Option<&Arc<WorkspaceStore>>,
+    views: &mut ChatViews,
     client_id: &str,
 ) -> bool {
     let Some(gateway_chat) = gateway_chat else {
@@ -2668,10 +2649,6 @@ async fn handle_chat_request(
         )
         .await;
     };
-    if request.method != "chat:close" && !gateway_chat.available(workspace) {
-        return send_json_error(socket, Some(&request.id), "Chat host is unavailable").await;
-    }
-    let chats = &gateway_chat.registry;
     let args = &request.args;
     let text = |index: usize| args.get(index).and_then(Value::as_str);
     let handle = || {
@@ -2684,6 +2661,28 @@ async fn handle_chat_request(
             .and_then(Value::as_i64)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid chat number"))
     };
+    if request.method == "chat:close" {
+        let result = match handle() {
+            Ok(handle) => views.close(&handle).await,
+            Err(error) => Err(error.to_string()),
+        };
+        return send_outcome(socket, &request.id, result.map(|()| None)).await;
+    }
+    let registry = match request.method.as_str() {
+        "chat:capabilities" => gateway_chat.host(text(0)),
+        "chat:open" => gateway_chat.host(Some(text(1).unwrap_or("default"))),
+        _ => text(0)
+            .and_then(|id| views.get(id))
+            .cloned()
+            .ok_or_else(|| "Chat view is disconnected".into()),
+    };
+    let chats = match registry {
+        Ok(registry) if registry.available() => registry,
+        Ok(_) => {
+            return send_json_error(socket, Some(&request.id), "Chat host is unavailable").await;
+        }
+        Err(error) => return send_json_error(socket, Some(&request.id), &error).await,
+    };
     let result: io::Result<Option<Value>> = async {
         match request.method.as_str() {
             "chat:capabilities" => chats.capabilities().await.map(Some),
@@ -2694,11 +2693,11 @@ async fn handle_chat_request(
                         "Invalid chat session ID",
                     ));
                 };
-                let host_id = text(1).unwrap_or("default");
-                chats
-                    .open(client_id, identifier, host_id)
+                views
+                    .open(Arc::clone(&chats), identifier)
                     .await
                     .map(|id| Some(Value::String(id)))
+                    .map_err(io::Error::other)
             }
             "chat:ready" => {
                 let handle = handle()?;
@@ -2753,10 +2752,6 @@ async fn handle_chat_request(
                 let handle = handle()?;
                 chats.prune(client_id, &handle).await.map(Some)
             }
-            "chat:close" => {
-                let handle = handle()?;
-                chats.close(client_id, &handle).await.map(|()| None)
-            }
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Unsupported companion operation",
@@ -2764,11 +2759,11 @@ async fn handle_chat_request(
         }
     }
     .await;
-    if request.method != "chat:close" && !gateway_chat.available(workspace) {
+    if !chats.available() {
         if request.method == "chat:open"
             && let Ok(Some(Value::String(handle))) = &result
         {
-            let _ = chats.close(client_id, handle).await;
+            let _ = views.close(handle).await;
         }
         return send_json_error(socket, Some(&request.id), "Chat host is unavailable").await;
     }
@@ -2815,14 +2810,12 @@ async fn rename_chat_outcome(
     let [Value::String(key), Value::String(title)] = request.args.as_slice() else {
         return Err("Invalid session rename".into());
     };
-    if !chats.available(workspace) {
-        return Err("Chat host is unavailable".into());
-    }
-    let updated = chats
-        .registry
+    let (host_id, _) = key.split_once("/tmux:").ok_or("Invalid session rename")?;
+    let registry = chats.host(Some(host_id))?;
+    let updated = registry
         .rename_managed(client_id, key, title, || {
             let _authorization = authority.check().map_err(io::Error::other)?;
-            if !chats.available(workspace) {
+            if !registry.available() {
                 return Err(io::Error::other("Chat host is unavailable"));
             }
             if workspace
@@ -2866,14 +2859,14 @@ fn start_create(
     request: Request,
     terminals: &Arc<Terminals>,
     chats: Option<&ChatGateway>,
-    workspace: Option<&Arc<WorkspaceStore>>,
     ledger: &Arc<RequestLedger>,
     events: &broadcast::Sender<(String, Value)>,
     authority: DeviceAuthority,
 ) -> Result<CreateReply, String> {
     let launch = PhoneLaunchRequest::parse(&request.args)?;
     let chat_available = chats
-        .is_some_and(|chat| chat.registry.host_id() == launch.host_id && chat.available(workspace));
+        .and_then(|chat| chat.host(Some(&launch.host_id)).ok())
+        .is_some_and(|registry| registry.available());
     drop(authority.check()?);
     let device_id = authority.device_id.clone();
     let terminals = Arc::clone(terminals);
@@ -3384,9 +3377,12 @@ mod method_tests {
 
 #[cfg(test)]
 mod inventory_tests {
-    use super::{apply_chat_roster, merge_cached_rows, workspace_inventory_rows};
+    use super::{
+        ChatRoster, apply_chat_roster, merge_cached_rows, routes::ConfiguredRoute,
+        workspace_inventory_rows,
+    };
     use crate::workspace_store::{SettingsSaveGuard, WorkspaceStore};
-    use serde_json::{Value, json};
+    use serde_json::json;
     use std::{collections::HashSet, sync::Arc};
 
     #[test]
@@ -3621,7 +3617,7 @@ mod inventory_tests {
                 vec![terminal.clone(), old_chat.clone(), conversation.clone()],
             )
             .unwrap();
-        let live_chat = json!({
+        let mut live_chat = json!({
             "key": "default/tmux:hq-abcdef012345",
             "id": "hq-abcdef012345",
             "hostId": "default",
@@ -3635,11 +3631,26 @@ mod inventory_tests {
             "hosts": [],
             "sessions": [terminal.clone(), old_chat.clone(), conversation.clone()],
         });
+        let hosts = store.configured_hosts().unwrap();
+        let route = ConfiguredRoute::enabled(&hosts)
+            .into_iter()
+            .find(|route| route.id == "default")
+            .unwrap();
+        let mut live_keys = HashSet::new();
         apply_chat_roster(
             &mut inventory,
             Some(&store),
-            "default",
-            vec![live_chat.clone()],
+            ChatRoster {
+                host_id: route.id.clone(),
+                route: Some(route),
+                rows: vec![live_chat.clone()],
+            },
+            &mut live_keys,
+        );
+        live_chat["hostName"] = hosts[0]["name"].clone();
+        assert_eq!(
+            live_keys,
+            HashSet::from(["default/tmux:hq-abcdef012345".into()])
         );
         let rows = inventory["sessions"].as_array().unwrap();
         assert!(rows.contains(&live_chat));
@@ -3648,7 +3659,7 @@ mod inventory_tests {
         assert!(!rows.contains(&old_chat));
         assert_eq!(
             store.document().unwrap()["cachedUnits"]["default"],
-            Value::Array(rows.clone())
+            json!([live_chat, terminal, conversation])
         );
     }
 }

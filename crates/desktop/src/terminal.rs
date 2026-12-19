@@ -1166,6 +1166,7 @@ async fn interrupt_session(
                 .await
                 .map(|_| ())
                 .map_err(|error| error.to_string()),
+            None if preview.terminals.is_some() => Err("Chat host is unavailable".into()),
             None => {
                 super::session_ops::chat_control(preview.chat_host(), &chat_session_id, "interrupt")
                     .await
@@ -1365,6 +1366,7 @@ pub(super) async fn stop_attached(
                 .await
                 .map(|_| ())
                 .map_err(|error| error.to_string()),
+            None if preview.terminals.is_some() => Err("Chat host is unavailable".into()),
             None => {
                 super::session_ops::chat_control(preview.chat_host(), &chat_session_id, "stop")
                     .await

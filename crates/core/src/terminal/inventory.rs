@@ -226,6 +226,10 @@ pub async fn kill_session(route: Route<'_>, home: &Path, name: &str) -> io::Resu
     kill_session_by_id(route, home, &id).await
 }
 
+// tmux can replace literal tabs under the C locale. The route accepts only
+// session names that cannot contain the printable separator.
+const SESSION_IDENTITIES: &[&str] = &["list-sessions", "-F", "#{session_id}|#{session_name}"];
+
 /// The tmux session's unique numeric id, or `None` when no session has this
 /// exact name. The id is resolved through `list-sessions`, which matches
 /// names exactly: that avoids both the prefix ambiguity of a bare tmux
@@ -235,12 +239,7 @@ pub async fn kill_session(route: Route<'_>, home: &Path, name: &str) -> io::Resu
 /// bound to one can never redirect to another target.
 pub async fn session_id(route: Route<'_>, home: &Path, name: &str) -> io::Result<Option<String>> {
     validate_name(name)?;
-    let command = tmux_command(
-        route,
-        home,
-        false,
-        &["list-sessions", "-F", "#{session_id}\t#{session_name}"],
-    )?;
+    let command = tmux_command(route, home, false, SESSION_IDENTITIES)?;
     let text = match timeout(Duration::from_secs(15), read_tmux(&command, 64 * 1024)).await {
         // A clean host with no tmux server reads as absent, exactly as the
         // deployed `tmux_option` does; only a timeout is an error.
@@ -253,21 +252,7 @@ pub async fn session_id(route: Route<'_>, home: &Path, name: &str) -> io::Result
             ));
         }
     };
-    for line in String::from_utf8_lossy(&text).lines() {
-        let Some((id, session_name)) = line.split_once('\t') else {
-            continue;
-        };
-        // tmux prints session ids with a `$` prefix, like `%` for panes, and
-        // targets accept that prefixed form directly.
-        if session_name == name
-            && id.strip_prefix('$').is_some_and(|digits| {
-                !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
-            })
-        {
-            return Ok(Some(id.to_owned()));
-        }
-    }
-    Ok(None)
+    Ok(matching_session_id(&text, name))
 }
 
 /// Confirmed session presence for launch reconciliation: `Ok(Some(id))`
@@ -282,12 +267,7 @@ pub async fn session_presence(
     name: &str,
 ) -> io::Result<Option<String>> {
     validate_name(name)?;
-    let command = tmux_command(
-        route,
-        home,
-        false,
-        &["list-sessions", "-F", "#{session_id}\t#{session_name}"],
-    )?;
+    let command = tmux_command(route, home, false, SESSION_IDENTITIES)?;
     let (success, bytes, stderr) = timeout(
         Duration::from_secs(15),
         read_tmux_output(&command, 64 * 1024),
@@ -295,19 +275,7 @@ pub async fn session_presence(
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux session listing timed out"))??;
     if success {
-        for line in String::from_utf8_lossy(&bytes).lines() {
-            let Some((id, session_name)) = line.split_once('\t') else {
-                continue;
-            };
-            if session_name == name
-                && id.strip_prefix('$').is_some_and(|digits| {
-                    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
-                })
-            {
-                return Ok(Some(id.to_owned()));
-            }
-        }
-        return Ok(None);
+        return Ok(matching_session_id(&bytes, name));
     }
     // A clean tmux server proves absence, exactly as the deployed helper
     // reads it: either the server socket is simply not there, or its
@@ -322,6 +290,17 @@ pub async fn session_presence(
         "tmux session listing failed: {}",
         message.trim()
     )))
+}
+
+fn matching_session_id(bytes: &[u8], name: &str) -> Option<String> {
+    String::from_utf8_lossy(bytes).lines().find_map(|line| {
+        let (id, session_name) = line.split_once('|')?;
+        let digits = id.strip_prefix('$')?;
+        (session_name == name
+            && !digits.is_empty()
+            && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| id.to_owned())
+    })
 }
 
 fn no_tmux_server(stderr: &[u8]) -> bool {

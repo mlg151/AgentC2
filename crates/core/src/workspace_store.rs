@@ -1190,13 +1190,26 @@ impl WorkspaceStore {
     pub(crate) fn merge_cached_units(
         &self,
         host_id: &str,
+        rows: Vec<Value>,
+        retain: impl Fn(&Value) -> bool,
+    ) -> io::Result<()> {
+        self.merge_cached_units_if(host_id, rows, retain, |_| true)
+    }
+
+    pub(crate) fn merge_cached_units_if(
+        &self,
+        host_id: &str,
         mut rows: Vec<Value>,
         retain: impl Fn(&Value) -> bool,
+        accept: impl FnOnce(&Value) -> bool,
     ) -> io::Result<()> {
         if !valid_id(host_id, 80) {
             return Err(invalid_data("Invalid cached theater inventory"));
         }
         self.commit(|document| {
+            if !accept(document) {
+                return Err(invalid_data("Inventory host changed"));
+            }
             let mut units = document
                 .get("cachedUnits")
                 .and_then(Value::as_object)

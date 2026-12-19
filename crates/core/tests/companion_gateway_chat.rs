@@ -135,12 +135,22 @@ fn capabilities_report() -> Value {
 }
 
 fn all_capabilities() -> Value {
-    json!([
-        capabilities_report(),
-        {"provider": "claude", "version": null, "status": "unverified", "reason": "not probed"},
-        {"provider": "antigravity", "version": null, "status": "unverified", "reason": "not probed"},
-        {"provider": "opencode", "version": null, "status": "unverified", "reason": "not probed"},
-    ])
+    let supported = capabilities_report();
+    let mut reports = vec![supported.clone()];
+    for provider in ["claude", "antigravity", "opencode"] {
+        let mut report = supported.clone();
+        for value in report.as_object_mut().unwrap().values_mut() {
+            if value.is_boolean() {
+                *value = json!(false);
+            }
+        }
+        report["provider"] = json!(provider);
+        report["version"] = Value::Null;
+        report["status"] = json!("unverified");
+        report["reason"] = json!("not probed");
+        reports.push(report);
+    }
+    Value::Array(reports)
 }
 
 fn session_object() -> Value {
@@ -562,7 +572,7 @@ impl Client {
 #[tokio::test]
 async fn production_chat_uses_the_current_enabled_worker_route() {
     use agentc2_core::{
-        companion_gateway::{ChatRoute, RemoteControl, supervise},
+        companion_gateway::{ChatHosts, ChatRoute, RemoteControl, supervise},
         remote_access::RemoteAccessStore,
         workspace_store::WorkspaceStore,
     };
@@ -575,6 +585,10 @@ async fn production_chat_uses_the_current_enabled_worker_route() {
     settings["hosts"].as_array_mut().unwrap().push(json!({
         "id": HOST_ID, "name": "Fixture host", "kind": "local", "target": "localhost",
         "port": 22, "enabled": true,
+    }));
+    settings["hosts"].as_array_mut().unwrap().push(json!({
+        "id": "remote", "name": "Remote fixture", "kind": "ssh", "target": "second.invalid",
+        "port": 2222, "enabled": true,
     }));
     workspace.save_settings(&settings).unwrap();
     workspace
@@ -606,7 +620,25 @@ async fn production_chat_uses_the_current_enabled_worker_route() {
         rebind,
     ));
     let worker = FakeWorker::new(4);
-    let chats = Chats::new(worker.clone(), Duration::from_millis(50), HOST_ID.into());
+    let remote_worker = FakeWorker::new(2);
+    remote_worker.journal.lock().unwrap().session["title"] = json!("SSH journal");
+    let replacement = FakeWorker::new(1);
+    replacement.journal.lock().unwrap().session["title"] = json!("Replacement journal");
+    let local = Arc::clone(&worker);
+    let remote = Arc::clone(&remote_worker);
+    let chats = ChatHosts::new(&workspace, Duration::from_millis(50), move |route| {
+        let backend = match route {
+            ChatRoute::Local => &local,
+            ChatRoute::Ssh { target, port: 2222 } if target == "second.invalid" => &remote,
+            ChatRoute::Ssh { target, port: 2222 } if target == "moved.invalid" => &replacement,
+            _ => return None,
+        };
+        Some(Arc::clone(backend) as Arc<dyn ChatBackend>)
+    });
+    assert!(Arc::ptr_eq(
+        &chats.for_route(&ChatRoute::Local).unwrap(),
+        &chats.for_host(HOST_ID).unwrap()
+    ));
     let (quit, stopping) = watch::channel(false);
     let supervisor = tokio::spawn(supervise(
         Arc::clone(&control),
@@ -621,7 +653,7 @@ async fn production_chat_uses_the_current_enabled_worker_route() {
         },
         Arc::clone(&workspace),
         None,
-        Some((chats, ChatRoute::Local)),
+        Some(chats),
         None,
         None,
     ));
@@ -658,6 +690,10 @@ async fn production_chat_uses_the_current_enabled_worker_route() {
         rows.iter()
             .any(|row| row["chatSessionId"] == SESSION && row["hostId"] == HOST_ID)
     );
+    assert!(rows.iter().any(|row| row["chatSessionId"] == SESSION
+        && row["hostId"] == "remote"
+        && row["title"] == "SSH journal"
+        && row["hostName"] == "Remote fixture"));
     let cached = rows.iter().find(|row| row["id"] == "cached-1234").unwrap();
     assert_eq!(cached["stale"], true);
     for field in ["canAttach", "outputTail", "futureField"] {
@@ -703,17 +739,89 @@ async fn production_chat_uses_the_current_enabled_worker_route() {
     );
     assert_eq!(renamed_page["result"]["events"], page["result"]["events"]);
 
+    let capabilities = client.send("chat:capabilities", json!(["remote"])).await;
+    assert!(capabilities["result"].is_array(), "{capabilities}");
+    let remote_open = client.send("chat:open", json!([SESSION, "remote"])).await;
+    let remote_handle = remote_open["result"].as_str().unwrap();
+    let remote_page = client.send("chat:ready", json!([remote_handle, 0])).await;
+    assert_eq!(remote_page["result"]["session"]["title"], "SSH journal");
+    assert_eq!(remote_page["result"]["state"]["canControl"], false);
+    let command_id = "55bc2649-8af0-4ee6-8610-798368afde44";
+    let command = send_command(command_id, "Remote command");
+    let denied = client
+        .send("chat:submit", json!([remote_handle, command]))
+        .await;
+    assert!(denied["error"].as_str().unwrap().contains("Take control"));
+    assert_eq!(
+        client.send("chat:take", json!([remote_handle])).await["result"]["canControl"],
+        true
+    );
+    assert!(
+        client
+            .send("chat:submit", json!([remote_handle, command]))
+            .await
+            .get("error")
+            .is_none()
+    );
+    assert_eq!(worker.command_count(), 0);
+    assert_eq!(remote_worker.command_count(), 1);
+    assert_eq!(
+        client
+            .send("chat:receipt", json!([remote_handle, command_id]))
+            .await["result"]["commandId"],
+        command_id
+    );
+    assert!(
+        client
+            .send("chat:receipt", json!([handle, command_id]))
+            .await
+            .get("error")
+            .is_some()
+    );
+    let renamed = client
+        .send(
+            "session:rename",
+            json!(["remote/tmux:hq-abcdef012345", "Remote renamed"]),
+        )
+        .await;
+    assert_eq!(renamed["result"], "Remote renamed");
+    assert_eq!(
+        worker.journal.lock().unwrap().session["title"],
+        "Production chat"
+    );
+
+    settings["hosts"][2]["target"] = json!("moved.invalid");
+    workspace.save_settings(&settings).unwrap();
+    let refused = client
+        .send("chat:history", json!([remote_handle, 0, 10]))
+        .await;
+    assert_eq!(refused["error"], "Chat host is unavailable");
+    let replacement = client.send("chat:open", json!([SESSION, "remote"])).await;
+    let replacement = replacement["result"].as_str().unwrap();
+    let page = client
+        .send("chat:history", json!([replacement, 0, 10]))
+        .await;
+    assert_eq!(page["result"]["session"]["title"], "Replacement journal");
+    let refused = client
+        .send("chat:submit", json!([remote_handle, command]))
+        .await;
+    assert_eq!(refused["error"], "Chat host is unavailable");
+    assert!(
+        client
+            .send("chat:close", json!([remote_handle]))
+            .await
+            .get("error")
+            .is_none()
+    );
+
     settings["hosts"][1]["enabled"] = json!(false);
     workspace.save_settings(&settings).unwrap();
     let refused = client.send("chat:history", json!([handle, 0, 10])).await;
     assert_eq!(refused["error"], "Chat host is unavailable");
     let inventory = client.send("inventory", json!([])).await;
-    assert!(
-        inventory["result"]["sessions"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    let rows = inventory["result"]["sessions"].as_array().unwrap();
+    assert!(rows.iter().all(|row| row["hostId"] != HOST_ID));
+    assert!(rows.iter().any(|row| row["title"] == "Replacement journal"));
     let closed = client.send("chat:close", json!([handle])).await;
     assert!(closed.get("error").is_none());
     quit.send_replace(true);

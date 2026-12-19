@@ -75,6 +75,7 @@ async function main() {
   let providerPid;
   let phoneProviderPid;
   let worker;
+  let sshWorker;
   const workerRequest = (action, fields = {}) => new Promise((resolve, reject) => {
     const connection = net.connect(workerSocket).setEncoding('utf8');
     let received = '';
@@ -95,8 +96,8 @@ async function main() {
     });
   });
   const health = () => workerRequest('health');
-  const submit = (operation, payload, sessionId) => {
-    const command = { protocolVersion: 1, commandId: randomUUID(), operation, payload };
+  const submit = (operation, payload, sessionId, commandId = randomUUID()) => {
+    const command = { protocolVersion: 1, commandId, operation, payload };
     if (sessionId) command.sessionId = sessionId;
     return workerRequest('command', { command });
   };
@@ -106,14 +107,56 @@ async function main() {
   const git = (...args) => execFileSync('git', args, { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000 }).trim();
   const sshTarget = process.env.AGENTC2_NATIVE_TERMINAL_SSH_TARGET;
   const sshPort = process.env.AGENTC2_NATIVE_TERMINAL_SSH_PORT || '22';
+  const useSshWorker = process.env.AGENTC2_NATIVE_CHAT_SSH_FIXTURE === '1';
+  const sshChatTitle = 'Deployed SSH worker fixture';
   const shellWord = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
-  const sshTmux = (...args) => run('ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
-    '-o', 'StrictHostKeyChecking=yes', '-p', sshPort, '-T', '--', sshTarget,
-    ['tmux', ...args].map(shellWord).join(' '));
+  const sshArgs = () => ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
+    '-o', 'StrictHostKeyChecking=yes', '-p', sshPort, '-T', '--', sshTarget];
+  const sshTmux = (...args) => run('ssh', ...sshArgs(), ['tmux', ...args].map(shellWord).join(' '));
+  const startSshWorker = async (name, commandId) => {
+    assert.ok(sshTarget, 'The isolated SSH chat fixture requires a test host');
+    const root = path.join(__dirname, '..');
+    const source = readFileSync(path.join(__dirname, 'fixtures/companion-ssh-worker.py'), 'utf8');
+    const archive = execFileSync('tar', ['-czf', '-', '-C', root, 'electron', 'tests/chat-upgrade.py',
+      'tests/chat-worker.py', 'tests/fixtures/legacy-chat-worker.py', 'crates/host/tests/fixtures/chat-worker-v1'],
+    { maxBuffer: 4_000_000, timeout: 8000 }).toString('base64');
+    sshWorker = spawn('ssh', [...sshArgs(), ['python3', '-u', '-c', source].map(shellWord).join(' ')],
+      { stdio: ['pipe', 'pipe', 'inherit'] });
+    const exited = new Promise((resolve) => {
+      sshWorker.once('error', (error) => resolve(error));
+      sshWorker.once('exit', (code, signal) => resolve(new Error(`SSH worker exited (${code ?? signal})`)));
+      sshWorker.stdin.once('error', (error) => resolve(error));
+    });
+    let received = '';
+    sshWorker.stdout.setEncoding('utf8').on('data', (chunk) => {
+      if (received.length < 8192) received += chunk;
+    });
+    sshWorker.stdin.write(JSON.stringify({ archive, commandId, title: sshChatTitle, name }) + '\n');
+    return Promise.race([
+      until('deployed v1 SSH worker', () => {
+        const end = received.indexOf('\n');
+        return end >= 0 && JSON.parse(received.slice(0, end));
+      }),
+      exited.then((error) => { throw error; }),
+    ]);
+  };
+  const stopSshWorker = async () => {
+    if (!sshWorker) return;
+    const child = sshWorker;
+    child.stdin.end();
+    try {
+      await until('disposable SSH worker cleanup', () => child.exitCode !== null || child.signalCode !== null);
+      assert.equal(child.exitCode, 0, 'Disposable SSH worker cleanup failed');
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      sshWorker = undefined;
+    }
+  };
   const terminalName = `hq-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   const lifecycleName = `hq-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   let sshTerminalId;
   let sshLaunch;
+  let sshChatLaunch;
   const launchIdentity = () => randomUUID().replaceAll('-', '');
   const managedNameFromLaunch = (launchId) => `hq-${createHash('sha256').update(launchId).digest('hex').slice(0, 12)}`;
   const chatCommandFor = (name) => run('python3', '-c',
@@ -243,7 +286,16 @@ async function main() {
         await page.getByRole('button', { name: 'Take control', exact: true }).click();
         await page.getByText('You control this chat', { exact: true }).waitFor();
         await page.screenshot({ path: path.join(evidence, 'production-phone-chat.png') });
-        await page.getByRole('button', { name: 'All sessions', exact: true }).click();
+        const allSessions = page.getByRole('button', { name: 'All sessions', exact: true });
+        await allSessions.click();
+        if (useSshWorker) {
+          await page.locator('.phone-session-row').filter({ hasText: sshChatTitle }).click();
+          await page.getByRole('heading', { name: sshChatTitle }).waitFor();
+          await page.getByRole('button', { name: 'Take control', exact: true }).click();
+          await page.getByText('You control this chat', { exact: true }).waitFor();
+          await page.screenshot({ path: path.join(evidence, 'production-phone-ssh-chat.png') });
+          await allSessions.click();
+        }
         await page.locator('.phone-session-row').filter({ hasText: terminalName })
           .filter({ hasText: 'Local fixture' }).click();
         const terminal = page.getByLabel('Remote terminal');
@@ -407,13 +459,20 @@ async function main() {
     worker = await until('deployed v1 worker', health);
     assert.equal(worker.pid, legacy.pid);
     const managedName = 'hq-012345abcdef';
-    const creating = await submit('create', { provider: 'codex', cwd: home, title: 'Deployed worker fixture', roeProfile: 'gated', managedName });
+    const createCommand = chatCommandFor(managedName);
+    const creating = await submit('create', { provider: 'codex', cwd: home, title: 'Deployed worker fixture', roeProfile: 'gated', managedName },
+      undefined, createCommand);
     const created = await until('fixture provider is live', async () => {
       const current = await receipt(creating.commandId);
       return current.state === 'completed' && current;
     });
     providerPid = created.result.pid;
     const sessionId = created.sessionId;
+    if (useSshWorker) {
+      const remote = await startSshWorker(managedName, createCommand);
+      assert.equal(remote.sessionId, sessionId, 'Local and SSH fixture workers must reuse the same session ID');
+      assert.equal(remote.health.canRetire, false);
+    }
     const uncertain = await submit('send', { text: 'uncertain' }, sessionId);
     const originalReceipt = await until('deployed uncertain receipt', async () => {
       const current = await receipt(uncertain.commandId);
@@ -573,7 +632,7 @@ async function main() {
     await withPhone(async (connected, rpc, reply) => {
       assert.ok(connected.capabilities.includes('chat:open'));
       const inventory = await rpc('inventory', []);
-      const chat = inventory.sessions.find((row) => row.chatSessionId === sessionId);
+      const chat = inventory.sessions.find((row) => row.hostId === 'local' && row.chatSessionId === sessionId);
       assert.equal(chat?.hostId, 'local');
       assert.equal(chat.transport, 'chat');
       const cached = inventory.sessions.find((row) => row.key === historyKey);
@@ -582,7 +641,7 @@ async function main() {
       assert.equal(await rpc('session:pin', [historyKey, true]), true);
       assert.equal(JSON.parse(readFileSync(workspacePath, 'utf8')).workspace.metadata[historyKey].pinned, true);
       assert.equal(await rpc('session:pin', [historyKey, false]), false);
-      assert.equal((await reply('chat:open', [sessionId, 'primary'])).error, 'Unknown chat host');
+      assert.equal((await reply('chat:open', [sessionId, 'paused'])).error, 'Unknown chat host');
       const handle = await rpc('chat:open', [sessionId, chat.hostId]);
       const page = await rpc('chat:history', [handle, 0, 50]);
       assert.equal(page.session.id, transcriptBefore.session.id);
@@ -592,7 +651,54 @@ async function main() {
       assert.equal((await workerRequest('history', { sessionId })).session.title, 'Renamed by a paired device');
       assert.equal(await rpc('session:rename', [chat.key, transcriptBefore.session.title]), transcriptBefore.session.title);
       assert.deepEqual(await rpc('chat:receipt', [handle, uncertain.commandId]), originalReceipt);
+      if (useSshWorker) {
+        const sshChat = inventory.sessions.find((row) => row.hostId === 'primary' && row.chatSessionId === sessionId);
+        assert.equal(sshChat?.title, sshChatTitle);
+        assert.notEqual(sshChat.key, chat.key);
+        const sshHandle = await rpc('chat:open', [sessionId, 'primary']);
+        assert.equal((await rpc('chat:history', [sshHandle, 0, 50])).session.title, sshChatTitle);
+        assert.equal((await rpc('chat:take', [sshHandle])).canControl, true);
+        assert.equal((await rpc('chat:ready', [handle])).state.canControl, true);
+        const commandId = randomUUID();
+        const remote = await rpc('chat:submit', [sshHandle,
+          { protocolVersion: 1, operation: 'send', commandId, sessionId, payload: { text: 'Paired SSH fixture input' } }]);
+        assert.equal(remote.commandId, commandId);
+        await until('SSH chat receipt completes', async () =>
+          (await rpc('chat:receipt', [sshHandle, commandId])).state === 'completed');
+        assert.match((await reply('chat:receipt', [handle, commandId])).error, /receipt/i);
+        assert.equal(await rpc('session:rename', [sshChat.key, 'Renamed on the SSH worker']), 'Renamed on the SSH worker');
+        assert.equal((await rpc('chat:history', [sshHandle, 0, 50])).session.title, 'Renamed on the SSH worker');
+        assert.equal((await workerRequest('history', { sessionId })).session.title, transcriptBefore.session.title);
+        await rpc('session:rename', [sshChat.key, sshChatTitle]);
+        await rpc('chat:close', [sshHandle]);
+      }
       await rpc('chat:close', [handle]);
+    });
+    if (useSshWorker) await withPhone(async (_connected, rpc) => {
+      const launch = { hostId: 'primary', provider: 'codex', transport: 'chat',
+        title: 'Created SSH chat', launchId: launchIdentity() };
+      const name = managedNameFromLaunch(launch.launchId);
+      const createCommandId = chatCommandFor(name);
+      sshChatLaunch = { name, sessionId: `chat-${createCommandId.replaceAll('-', '')}` };
+      const result = await rpc('create', [launch]);
+      assert.equal(result.name, name);
+      assert.deepEqual(await rpc('create', [launch]), result);
+      const row = await until('structured SSH launch appears in the host roster', async () =>
+        (await rpc('inventory', [])).sessions.find((row) =>
+          row.hostId === 'primary' && row.id === result.name && row.chatSessionId));
+      const handle = await rpc('chat:open', [row.chatSessionId, 'primary']);
+      assert.equal((await rpc('chat:history', [handle, 0, 50])).session.title, launch.title);
+      await until('deployed SSH worker completed the create', async () =>
+        (await rpc('chat:receipt', [handle, createCommandId])).state === 'completed');
+      await rpc('chat:take', [handle]);
+      const commandId = randomUUID();
+      await rpc('chat:submit', [handle, { protocolVersion: 1, operation: 'stop', commandId,
+        sessionId: row.chatSessionId, payload: {} }]);
+      await until('structured SSH fixture stopped', async () =>
+        (await rpc('chat:receipt', [handle, commandId])).state === 'completed');
+      await rpc('chat:close', [handle]);
+      sshChatLaunch = undefined;
+      console.log('PASS production phone keeps same-ID chats host-scoped and starts a chat on the deployed SSH worker');
     });
     await withPhone(async (connected, rpc, reply, exchange) => {
       assert.ok(connected.capabilities.includes('create'));
@@ -818,6 +924,7 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     assert.equal((await workerRequest('history', { sessionId })).session.title, titleAfterQuit);
     assert.deepEqual(await receipt(uncertain.commandId), originalReceipt);
     assert.equal(readFileSync(dispatchLog, 'utf8'), `${uncertain.commandId}\n`);
+    await stopSshWorker();
     console.log(`PASS ${packaged ? 'Debian package' : 'source binary'}: opt-in, overlap, bind recovery, native pair/revoke, background/restore, Quit, restart, disable, disposable cleanup, and v1 worker, history, and receipt continuity. Evidence: ${evidence}`);
   } finally {
     if (reservation.listening) await freePort();
@@ -836,6 +943,15 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
         if (sshTmux('display-message', '-p', '-t', sshLaunch.id, '#{session_name}') === sshLaunch.name)
           sshTmux('kill-session', '-t', sshLaunch.id);
       } catch { /* The fixture session may already have exited. */ }
+    }
+    await stopSshWorker().catch((error) => console.error(error));
+    if (sshChatLaunch) {
+      try {
+        const target = `=${sshChatLaunch.name}`;
+        const id = sshTmux('display-message', '-p', '-t', target, '#{session_id}');
+        if (/^\$\d+$/.test(id) && sshTmux('show-options', '-qv', '-t', id, '@hq_chat_session_id') === sshChatLaunch.sessionId)
+          sshTmux('kill-session', '-t', id);
+      } catch { /* The deployed worker may already have stopped its session. */ }
     }
     try {
       const { pid } = await health();
