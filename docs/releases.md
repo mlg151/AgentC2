@@ -51,7 +51,7 @@ export CARGO_TARGET_DIR="$PWD/target/rust-debian-candidate"
 (cd crates/desktop && npx tauri build --debug --features preview --config tauri.debian-candidate.conf.json -- --locked)
 ```
 
-On Debian or Ubuntu x64, run the installed path with `bubblewrap`, `python3-gi`, `gir1.2-atspi-2.0`, and the native smoke prerequisites. Set `AGENTC2_LEGACY_DEB` to the verified v0.4.19 package and `AGENTC2_PREVIEW_CHROMIUM` to an installed Chromium executable.
+On Debian or Ubuntu x64, run the installed path with `bubblewrap`, `python3-gi`, `gir1.2-atspi-2.0`, `wmctrl`, and the native smoke prerequisites. Set `AGENTC2_LEGACY_DEB` to the verified v0.4.19 package and `AGENTC2_PREVIEW_CHROMIUM` to an installed Chromium executable. To rehearse from a different verified Electron v0.4 release, also set `AGENTC2_LEGACY_VERSION`.
 
 ```bash
 version=$(node -p 'require("./package.json").version')
@@ -65,7 +65,7 @@ The rehearsal uses `dpkg` and `update-alternatives` in a private filesystem. It 
 
 Build the AppImage with its own candidate configuration and WebKitGTK 4.1. This configuration points the launcher at the binary inside the AppImage. Build the frontend with `umask 022` so the packaged assets are readable by the user who runs the AppImage. Set `AGENTC2_LEGACY_APPIMAGE` to the verified v0.4.19 AppImage and use the same display, accessibility, and Chromium prerequisites as for the Debian rehearsal.
 
-Build the Linux packaging image with `docker build -f scripts/rust-linux.Dockerfile -t agentc2-rust-linux scripts`. It uses the supported Ubuntu 22.04 baseline so libraries packaged inside the AppImage can run on that release. Use a writable archive of the candidate commit and run `npm ci --ignore-scripts` inside the image. `scripts/setup-rust-preview.sh` installs the Rust WASM target and the matching `wasm-bindgen` CLI if building the frontend there. The image runs AppImage packaging tools in extraction mode so the container needs no FUSE device. Use the native Windows and macOS runners for their respective installers and smoke checks.
+Run `bash scripts/build-rust-linux-candidate.sh test-results/rust-linux-candidate-packages` from the candidate commit to build both installers in Docker. The image uses Ubuntu 22.04 so the AppImage's bundled libraries run on the supported baseline. The script builds from the committed source, signs updates with a disposable rehearsal key, and records the commit and checksums. The image uses extraction mode for AppImage packaging, which works without a FUSE device. Dispatch **Desktop CI and releases** with `linux_candidate` to build the same Docker image and run both installed upgrade and rollback checks on a clean Ubuntu 22.04 runner.
 
 ```bash
 umask 022
@@ -78,7 +78,7 @@ xvfb-run -a -s '-screen 0 1280x1200x24' dbus-run-session -- node tests/rust-desk
 
 The rehearsal points an extracted copy of the published Electron application at a loopback release feed and drives its Updates dialog. Electron downloads the candidate, checks its SHA-512 digest, replaces the disposable installed AppImage, and restarts into Rust. The test checks the restarted pairing and worker, exercises the candidate's desktop and phone, and restores the published AppImage to verify rollback.
 
-To exercise the Rust installers with the production app identifier and version, enable `macos_candidate` when dispatching **Desktop CI and releases** on the candidate branch. It installs the Windows NSIS package and opens the DMG and ZIP packages on Intel and Apple Silicon, using disposable tmux sessions. Keep the exact archives, hashes, and probe logs. A macOS runner needs a desktop session with Accessibility and keyboard-event access for the keyboard and resize checks to pass.
+To exercise the Rust installers across all supported desktop platforms, enable `macos_candidate` when dispatching **Desktop CI and releases** on the candidate branch. Alongside the Linux job, it installs the Windows NSIS package on Windows and opens the DMG and ZIP packages on Intel and Apple Silicon, using disposable tmux sessions. The jobs retain the exact archives, hashes, and probe logs. A macOS runner needs a desktop session with Accessibility and keyboard-event access for the keyboard and resize checks to pass.
 
 Before publishing v0.5.0, retain the package and updater evidence for Linux DEB and AppImage, Windows NSIS, both macOS architectures, and the supported PWA and Android clients. The rehearsal needs a populated v0.4.19 installation, active sessions, worker receipts, workspace and peer state, and existing device pairings. Keep a compatible Electron rollback installer available until the Rust rollout is accepted. Publish through the existing verified release flow after the remaining parity and runtime checks pass.
 

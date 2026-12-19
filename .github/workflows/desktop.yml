@@ -8,7 +8,11 @@ on:
   workflow_dispatch:
     inputs:
       macos_candidate:
-        description: Rehearse the Rust NSIS, DMG and ZIP candidates on native runners
+        description: Rehearse the Rust Linux, Windows and macOS candidates
+        type: boolean
+        default: false
+      linux_candidate:
+        description: Rehearse the Rust Linux candidates built in Docker
         type: boolean
         default: false
       macos_package_run:
@@ -24,7 +28,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: desktop-${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && (inputs.macos_candidate || inputs.windows_package_run) && format('-candidate-{0}', github.sha) || '' }}
+  group: desktop-${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && (inputs.macos_candidate || inputs.linux_candidate || inputs.windows_package_run) && format('-candidate-{0}', github.sha) || '' }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
@@ -207,7 +211,7 @@ jobs:
           # The union of both sides: the gate builds the AppImage (extract-and-run,
           # so hosted runners need no FUSE) and the package that links the
           # appindicator, and the packaged checks need openbox for a real WM.
-          sudo apt-get install -y --no-install-recommends pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libfuse2 xvfb x11-utils xdotool xclip imagemagick tesseract-ocr dbus-x11 openbox python3-pyatspi
+          sudo apt-get install -y --no-install-recommends pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libfuse2 xvfb x11-utils xdotool xclip imagemagick tesseract-ocr dbus-x11 openbox python3-pyatspi wmctrl
           export PATH="$CARGO_HOME/bin:$PATH"
           npm run build:rust-preview
           # The deb and AppImage the packaged checks extract. Debug profile
@@ -556,6 +560,73 @@ jobs:
         with:
           name: Rust-Packaged-QA-${{ matrix.platform }}-${{ matrix.arch }}
           path: test-results/rust-*/
+          retention-days: 14
+
+  rust-linux-candidate:
+    name: Rust Linux candidate (Docker Ubuntu 22.04)
+    if: github.event_name == 'workflow_dispatch' && (inputs.linux_candidate || inputs.macos_candidate)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - name: Build and sign disposable Linux candidate packages
+        run: bash scripts/build-rust-linux-candidate.sh "$RUNNER_TEMP/rust-linux-candidate"
+      - name: Install native rehearsal prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap dbus-x11 git gir1.2-atspi-2.0 \
+            imagemagick libayatana-appindicator3-1 libwebkit2gtk-4.1-0 openbox python3-gi \
+            tesseract-ocr tmux wmctrl x11-utils xauth xdotool xvfb
+          npm ci --ignore-scripts
+          npx --no-install playwright-core install --with-deps chromium
+      - name: Download and verify the deployed Linux installers
+        run: |
+          set -euo pipefail
+          directory=$(mktemp -d "$RUNNER_TEMP/agentc2-legacy-linux.XXXXXX")
+          cd "$directory"
+          version=0.4.19
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/v$version"
+          curl -fsSL --retry 3 "$base/SHA256SUMS.txt" -o SHA256SUMS.txt
+          for asset in "AgentC2-$version-linux-x86_64.AppImage" "AgentC2-$version-linux-amd64.deb"; do
+            curl -fsSL --retry 3 "$base/$asset" -o "$asset"
+            awk -v asset="$asset" '$2 == asset { print; count++ } END { if (count != 1) exit 1 }' SHA256SUMS.txt | sha256sum -c -
+          done
+          chmod +x "AgentC2-$version-linux-x86_64.AppImage"
+          printf '%s\n' \
+            "AGENTC2_LEGACY_APPIMAGE=$directory/AgentC2-$version-linux-x86_64.AppImage" \
+            "AGENTC2_LEGACY_DEB=$directory/AgentC2-$version-linux-amd64.deb" >> "$GITHUB_ENV"
+      - name: Rehearse the installed DEB and AppImage with the native desktop and PWA
+        env:
+          AGENTC2_PREVIEW_REQUIRE_UPDATES: '1'
+        run: |
+          set -euo pipefail
+          version=$(node -p 'require("./package.json").version')
+          directory="$RUNNER_TEMP/rust-linux-candidate"
+          (cd "$directory" && sha256sum -c SHA256SUMS.txt)
+          export AGENTC2_PREVIEW_CHROMIUM=$(node -e 'console.log(require("playwright-core").chromium.executablePath())')
+          for format in debian appimage; do
+            case "$format" in
+              debian) package="AgentC2-$version-linux-amd64.deb" ;;
+              appimage) package="AgentC2-$version-linux-x86_64.AppImage" ;;
+            esac
+            export AGENTC2_PREVIEW_EVIDENCE_DIR="$PWD/test-results/rust-linux-candidate/$format"
+            mkdir -p "$AGENTC2_PREVIEW_EVIDENCE_DIR"
+            timeout 360 xvfb-run -a -s '-screen 0 1280x1200x24' dbus-run-session -- \
+              node tests/rust-desktop-remote.cjs "--$format-upgrade" "$directory/$package" \
+              2>&1 | tee "$AGENTC2_PREVIEW_EVIDENCE_DIR/runtime.log"
+          done
+      - name: Retain candidate packages and runtime evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Rust-Linux-Candidate-x64
+          path: |
+            ${{ runner.temp }}/rust-linux-candidate/
+            test-results/rust-linux-candidate/
+          if-no-files-found: error
           retention-days: 14
 
   rust-macos-candidate:

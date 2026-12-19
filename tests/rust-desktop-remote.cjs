@@ -2,6 +2,7 @@
 // Pass --deb PACKAGE, --debian-upgrade PACKAGE, --appimage-upgrade PACKAGE,
 // or BINARY PWA_BUILD. Supply the verified v0.4.19 artifact via
 // AGENTC2_LEGACY_DEB or AGENTC2_LEGACY_APPIMAGE for the matching upgrade.
+// Set AGENTC2_LEGACY_VERSION when rehearsing from another v0.4 release.
 const assert = require('node:assert/strict');
 const { createHash, randomUUID } = require('node:crypto');
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
@@ -42,12 +43,14 @@ async function main() {
   const packagePath = realpathSync(assetsArg);
   const legacyEnv = appImageUpgrade ? 'AGENTC2_LEGACY_APPIMAGE' : 'AGENTC2_LEGACY_DEB';
   const legacyPackage = process.env[legacyEnv] && realpathSync(process.env[legacyEnv]);
+  const legacyVersion = process.env.AGENTC2_LEGACY_VERSION || '0.4.19';
+  assert.match(legacyVersion, /^0\.4\.\d+$/);
   if (installed) assert.ok(legacyPackage, `The installed upgrade requires ${legacyEnv}.`);
   const candidateVersion = debianUpgrade ? require('../package.json').version : null;
   if (debianUpgrade) {
     assert.equal(run('dpkg-deb', '--field', packagePath, 'Package'), 'agentc2');
     assert.equal(run('dpkg-deb', '--field', packagePath, 'Version'), candidateVersion);
-    run('dpkg', '--compare-versions', candidateVersion, 'gt', '0.4.19');
+    run('dpkg', '--compare-versions', candidateVersion, 'gt', legacyVersion);
   }
   if (installed) {
     run('/usr/bin/python3', '-c', "import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi");
@@ -55,10 +58,10 @@ async function main() {
   if (legacyPackage && !appImageUpgrade) {
     assert.ok(debian, 'The rollback rehearsal needs both Debian packages.');
     assert.equal(run('dpkg-deb', '--field', legacyPackage, 'Package'), 'agentc2');
-    assert.equal(run('dpkg-deb', '--field', legacyPackage, 'Version'), '0.4.19');
+    assert.equal(run('dpkg-deb', '--field', legacyPackage, 'Version'), legacyVersion);
   }
   // Missing executables are setup failures, not an unresponsive window.
-  for (const tool of ['openbox', 'xprop', 'xwininfo', 'xdotool', 'import', 'convert', 'tesseract', 'tmux', 'git', 'python3', ...(debian ? ['dpkg-deb'] : []), ...(debianUpgrade ? ['bwrap'] : [])]) {
+  for (const tool of ['openbox', 'wmctrl', 'xprop', 'xwininfo', 'xdotool', 'import', 'convert', 'tesseract', 'tmux', 'git', 'python3', ...(debian ? ['dpkg-deb'] : []), ...(debianUpgrade ? ['bwrap'] : [])]) {
     const probe = spawnSync(tool, ['--version'], { stdio: 'ignore', timeout: 3000 });
     if (probe.error) throw new Error(`Cannot run Linux production smoke prerequisite: ${tool}`, { cause: probe.error });
   }
@@ -257,6 +260,7 @@ async function main() {
     xdotool('windowactivate', '--sync', window);
     xdotool('key', '--clearmodifiers', keys);
   };
+  const closeWindow = (window) => run('wmctrl', '-ic', window);
 
   const screen = (window) => execFileSync('import', ['-window', window, 'png:-']);
   const findText = (window, text) => {
@@ -328,16 +332,24 @@ for label, role, action in json.loads(sys.argv[2]):
     ['Delete selected histories', 'PUSH_BUTTON', 'click'],
   ]);
   const reviewCleanup = async (window) => {
-    if (appImageUpgrade) {
-      nativeControls(window, [
-        ['Session cleanup', 'PUSH_BUTTON', 'click'],
-        ['Preview selected history', 'PUSH_BUTTON', 'click'],
-        ['Confirm permanent history deletion', 'CHECK_BOX', 'visible'],
-      ]);
-    } else {
-      await click(window, 'Session cleanup');
-      await click(window, 'Preview selected history');
-      await locate(window, 'Eligible for deletion');
+    try {
+      if (appImageUpgrade) {
+        nativeControls(window, [
+          ['Session cleanup', 'PUSH_BUTTON', 'click'],
+          ['Preview selected history', 'PUSH_BUTTON', 'click'],
+        ]);
+        await until('cleanup review allows explicit confirmation', () => {
+          nativeControls(window, [['Confirm permanent history deletion', 'CHECK_BOX', 'visible']]);
+          return true;
+        });
+      } else {
+        await click(window, 'Session cleanup');
+        await click(window, 'Preview selected history');
+        await locate(window, 'Eligible for deletion');
+      }
+    } catch (error) {
+      writeFileSync(path.join(evidence, 'native-cleanup-preview-failure.png'), screen(window));
+      throw error;
     }
   };
   let port;
@@ -615,15 +627,15 @@ for label, role, action in json.loads(sys.argv[2]):
       : path.join(debianUpgrade ? extracted : path.join(fixture, 'electron'), 'opt', 'AgentC2', 'agentc2');
     legacyDesktop = launch(legacyBinary, ['--no-sandbox', '--disable-gpu']);
     try {
-      await until(`v0.4.19 gateway ${phase}`, async () =>
+      await until(`v${legacyVersion} gateway ${phase}`, async () =>
         await get('/api/v1/state', { Cookie: cookie }) === 200);
       assert.equal(await get('/api/v1/state'), 401);
       assert.equal(await get('/companion.html'), 200);
     } finally {
       stop(legacyDesktop);
-      await until(`v0.4.19 desktop exits ${phase}`, () =>
+      await until(`v${legacyVersion} desktop exits ${phase}`, () =>
         legacyDesktop.exitCode !== null || legacyDesktop.signalCode !== null);
-      await until(`v0.4.19 listener closes ${phase}`, offline);
+      await until(`v${legacyVersion} listener closes ${phase}`, offline);
     }
   };
   const appImageChecksum = async (file) => {
@@ -675,7 +687,7 @@ for label, role, action in json.loads(sys.argv[2]):
       xdotool('windowactivate', '--sync', oldWindow);
       await click(oldWindow, 'Update available');
       await locate(oldWindow, 'Application updates');
-      await locate(oldWindow, 'Installed version: 0.4.19');
+      await locate(oldWindow, `Installed version: ${legacyVersion}`);
       // The deployed dialog focuses Close and wraps Shift+Tab to its primary action.
       shortcut(oldWindow, 'shift+Tab');
       shortcut(oldWindow, 'Return');
@@ -722,7 +734,7 @@ for label, role, action in json.loads(sys.argv[2]):
       switchAppImage(legacyPackage);
     } else if (debianUpgrade) {
       installation = debianInstall(extracted);
-      installation.install(legacyPackage, '0.4.19', '/opt/AgentC2/agentc2');
+      installation.install(legacyPackage, legacyVersion, '/opt/AgentC2/agentc2');
     } else {
       if (debian) run('dpkg-deb', '-x', packagePath, extracted);
       if (legacyPackage) run('dpkg-deb', '-x', legacyPackage, path.join(fixture, 'electron'));
@@ -849,8 +861,13 @@ for label, role, action in json.loads(sys.argv[2]):
       assert.ok(await offline(), 'preview without production opt-in must not load an enabled gateway');
       assert.deepEqual(invitationFiles(), originalInvitations);
       assert.equal(readFileSync(state, 'utf8'), original);
-      shortcut(window, 'alt+F4');
-      await until('desktop without companion opt-in exits on close', () => !exists());
+      closeWindow(window);
+      try {
+        await until(`desktop exits on close with flags ${JSON.stringify(flags)}`, () => !exists());
+      } catch (error) {
+        writeFileSync(path.join(evidence, 'native-preview-close-windows.txt'), run('xwininfo', '-root', '-tree'));
+        throw error;
+      }
       assert.equal(desktop.exitCode, 0);
     }
 
@@ -1371,7 +1388,7 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     assert.equal(existsSync(phoneTranscript), false);
     assert.equal(existsSync(unrelated), true);
     assert.ok(JSON.parse(readFileSync(workspacePath, 'utf8')).deletedSessions.includes(phoneHistoryKey));
-    shortcut(window, 'alt+F4');
+    closeWindow(window);
     await until('enabled close minimizes the main window', () => { try { return !visible(window); } catch { return true; } });
     assert.ok(exists());
     assert.equal(await get('/api/v1/state', { Cookie: cookie }), 200);
@@ -1390,7 +1407,7 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
       if (appImageUpgrade) {
         switchAppImage(legacyPackage);
       } else if (debianUpgrade) {
-        installation.install(legacyPackage, '0.4.19', '/opt/AgentC2/agentc2');
+        installation.install(legacyPackage, legacyVersion, '/opt/AgentC2/agentc2');
         assert.equal(existsSync(binary), false);
       }
       await legacyRead('after Rust');
@@ -1401,7 +1418,7 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
       if (installed) assert.equal(readFileSync(previewWorkspace, 'utf8'), previewMarker);
       await survivors();
       const format = appImageUpgrade ? 'AppImage' : debianUpgrade ? 'installed DEB' : 'extracted DEB';
-      console.log(`PASS ${format} Electron 0.4.19 → Rust → Electron 0.4.19 with the same phone credential, live processes, and cleanup tombstone`);
+      console.log(`PASS ${format} Electron ${legacyVersion} → Rust → Electron ${legacyVersion} with the same phone credential, live processes, and cleanup tombstone`);
       if (installed) installCandidate();
     }
     window = await start(...production, '--local-session', terminalName);

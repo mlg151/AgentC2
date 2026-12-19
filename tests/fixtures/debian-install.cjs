@@ -25,14 +25,14 @@ function debianInstall(root) {
   const options = { encoding: 'utf8', timeout: 90000, maxBuffer: 2 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] };
   const command = (...args) => execFileSync('bwrap', [...sandbox, ...args], options).trim();
   const packageInput = (file) => ['--ro-bind', file, '/tmp/package.deb'];
+  const packageStatus = () => command('/usr/bin/dpkg-query', '-W', '-f=${Status} ${Version}', 'agentc2');
   // Runtime dependencies are on the test host. The isolated filesystem runs
   // the installer and its scripts, then the native smoke runs its launcher target.
   const installArgs = ['/usr/bin/dpkg', '--force-depends', '--install', '/tmp/package.deb'];
   return {
     install(file, expectedVersion, expectedBinary) {
       command(...packageInput(file), ...installArgs);
-      assert.equal(command('/usr/bin/dpkg-query', '-W', '-f=${Status} ${Version}', 'agentc2'),
-        `install ok installed ${expectedVersion}`);
+      assert.equal(packageStatus(), `install ok installed ${expectedVersion}`);
       assert.equal(command('/usr/bin/readlink', '-f', '/usr/bin/agentc2'), expectedBinary);
       return path.join(root, expectedBinary);
     },
@@ -40,6 +40,7 @@ function debianInstall(root) {
       // Mount a fixture process at the installed Electron executable path.
       // The original executable stays in the private installation untouched.
       const legacy = '/opt/AgentC2/agentc2';
+      const before = packageStatus();
       const result = spawnSync('bwrap', [...sandbox, ...packageInput(file),
         '--ro-bind', '/usr/bin/bash', legacy, '/bin/sh', '-eu', '-c', `
           "$1" -c 'sleep 60 & wait' &
@@ -55,8 +56,7 @@ function debianInstall(root) {
         `, 'debian-upgrade-fixture', legacy, ...installArgs], options);
       assert.equal(result.status, 1, result.stderr);
       assert.match(result.stderr, /Quit AgentC2 before installing this update/);
-      assert.equal(command('/usr/bin/dpkg-query', '-W', '-f=${Status} ${Version}', 'agentc2'),
-        'install ok installed 0.4.19');
+      assert.equal(packageStatus(), before);
     },
   };
 }
