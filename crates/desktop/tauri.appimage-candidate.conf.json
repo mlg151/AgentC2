@@ -1,0 +1,11 @@
+{
+  "productName": "agentc2",
+  "mainBinaryName": "agentc2-rust",
+  "version": "../../package.json",
+  "identifier": "com.agentc2.desktop",
+  "bundle": {
+    "targets": ["appimage"],
+    "category": "DeveloperTool",
+    "shortDescription": "Manage remote agent sessions over SSH"
+  }
+}
