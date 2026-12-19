@@ -109,6 +109,9 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   });
   const detected = new Set();
   const decoder = new TextDecoder();
+  const userAgent = window.navigator?.userAgent || '';
+  const webkitDecoder = userAgent.includes('Macintosh') && userAgent.includes('AppleWebKit') && !userAgent.includes('Chrome')
+    ? new TextDecoder('utf-8', { ignoreBOM: true }) : null;
   let carry = '';
   function feedUrls(data) {
     const { name, attachment, autoForward } = frame;
@@ -193,11 +196,18 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   // so report through the diagnostic command, which writes to stderr. Still
   // purely observational: the call is fire-and-forget and cannot throw into the
   // input path, and the flag is decided by Rust as well as here.
-  const noteInput = frame.diagnostics
+  const diagnostics = frame.diagnostics;
+  const noteInput = diagnostics
     ? (reason) => {
         try { void invoke('terminal_diagnostic', { message: `input ${reason}` }).catch(() => {}); } catch { /* ignore */ }
       }
     : () => {};
+  const noteRendererError = ({ error, lineno, colno }) => {
+    const name = ['TypeError', 'RangeError', 'ReferenceError', 'SyntaxError', 'DOMException', 'Error'].includes(error?.name)
+      ? error.name : 'unknown';
+    noteInput(`terminal renderer error ${name} at ${lineno}:${colno}`);
+  };
+  if (diagnostics) window.addEventListener('error', noteRendererError);
 
   function stopInput() {
     acceptingInput = false;
@@ -371,7 +381,8 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
             const stopHeartbeat = frame.diagnostics && !acceptingInput ? heartbeat(stage, setStatus) : () => 0;
             let beats;
             try {
-              await startup(write(bytes), stage);
+              const text = webkitDecoder ? webkitDecoder.decode(bytes, { stream: true }) : bytes;
+              await startup(write(text), stage);
             } finally {
               beats = stopHeartbeat();
             }
@@ -437,11 +448,13 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
         tools.remove();
         carry = '';
         decoder.decode();
+        webkitDecoder?.decode();
       }
     }
   } finally {
     stopInput();
     observer.disconnect();
+    if (diagnostics) window.removeEventListener('error', noteRendererError);
     tools.remove();
     takeControl.remove();
     if (fitFrame !== undefined) cancelAnimationFrame(fitFrame);

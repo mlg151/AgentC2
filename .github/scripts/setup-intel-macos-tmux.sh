@@ -29,7 +29,7 @@ fetch tmux-3.5a.tar.gz \
 )
 (
   cd tmux-3.5a
-  PKG_CONFIG_PATH="$prefix/lib/pkgconfig" ./configure --prefix="$prefix"
+  PKG_CONFIG_PATH="$prefix/lib/pkgconfig" ./configure --prefix="$prefix" --disable-utf8proc
   make -j4
   make install
 )
