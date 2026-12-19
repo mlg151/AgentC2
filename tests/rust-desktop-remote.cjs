@@ -1920,8 +1920,7 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
         }
       });
       console.log('PASS paired phone creates, launches, verifies, and promotes an isolated Joint Exercise with scoped approval');
-      if (remoteFixture) await withPhone(async (connected, rpc, reply) => {
-        assert.ok(connected.capabilities.includes('exercise:ssh'));
+      if (remoteFixture) {
         const hit = (...args) => run('ssh', ...sshArgs(), args.map(shellWord).join(' '));
         const repository = remoteFixture.repository;
         hit('git', '-C', repository, 'add', '--all');
@@ -1930,12 +1929,15 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
         const originalReadme = hit('cat', path.join(repository, 'README.md'));
         const definition = { ...draft, title: 'Reviewed SSH exercise', repository,
           contestants: draft.contestants.map((item) => ({ ...item, presetId: 'phone-ssh-preset' })) };
-        const exercise = await rpc('exercise:tool', ['primary', 'create', definition]);
+        const exercise = await withPhone(async (connected, rpc) => {
+          assert.ok(connected.capabilities.includes('exercise:ssh'));
+          return rpc('exercise:tool', ['primary', 'create', definition]);
+        });
         assert.equal(exercise.hostId, 'primary');
         const inputs = exercise.contestants.map((item) => ({ id: exercise.id, contestantId: item.id }));
         const launched = [];
         for (const [index, input] of inputs.entries()) {
-          const result = await rpc('exercise:tool', ['primary', 'launch', input]);
+          const result = await withPhone((_connected, rpc) => rpc('exercise:tool', ['primary', 'launch', input]));
           const contestant = result.contestants[index];
           assert.equal(contestant.state, 'launched', contestant.error);
           launched.push(contestant.name);
@@ -1948,31 +1950,36 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
         uncertain.state = 'launching';
         uncertain.name = '';
         writeFileSync(sidecar, JSON.stringify(dispatched));
-        const reconciled = await rpc('exercise:tool', ['primary', 'reconcile', selected]);
+        const reconciled = await withPhone((_connected, rpc) => rpc('exercise:tool', ['primary', 'reconcile', selected]));
         assert.equal(reconciled.contestants[0].name, launched[0]);
         assert.equal(sshTmux('display-message', '-p', '-t', launched[0], '#{pane_pid}'), winnerPane);
         const expected = 'Reviewed SSH exercise result';
         await editSshWorktree(selected.contestantId, expected);
-        await rpc('exercise:tool', ['primary', 'complete', selected]);
-        const verified = await rpc('exercise:tool', ['primary', 'verify', selected]);
-        assert.equal(verified.test.exitCode, 0);
-        assert.match(verified.patch, /Reviewed SSH exercise result/);
-        assert.match((await reply('exercise:tool', ['local', 'preview', selected])).error, /unavailable on the selected route/);
-        const review = await rpc('exercise:tool', ['primary', 'preview', selected]);
-        const applied = await rpc('exercise:tool', ['primary', 'promote', { ...selected, reviewToken: review.reviewToken }]);
+        const review = await withPhone(async (_connected, rpc, reply) => {
+          await rpc('exercise:tool', ['primary', 'complete', selected]);
+          const verified = await rpc('exercise:tool', ['primary', 'verify', selected]);
+          assert.equal(verified.test.exitCode, 0);
+          assert.match(verified.patch, /Reviewed SSH exercise result/);
+          assert.match((await reply('exercise:tool', ['local', 'preview', selected])).error, /unavailable on the selected route/);
+          return rpc('exercise:tool', ['primary', 'preview', selected]);
+        });
+        const applied = await withPhone((_connected, rpc) => rpc('exercise:tool', ['primary', 'promote', { ...selected, reviewToken: review.reviewToken }]));
         assert.equal(applied.applied, true);
         assert.equal(hit('git', '-C', repository, 'status', '--porcelain'), 'M  README.md');
         assert.equal(hit('cat', path.join(repository, 'README.md')), `${originalReadme}\n${expected}`);
-        for (const name of launched) {
+        for (const name of launched) await withPhone(async (_connected, rpc) => {
           const handle = await rpc('terminal:open', [name, 90, 25, 'primary']);
           await rpc('terminal:ready', [handle]);
           await rpc('terminal:take', [handle]);
           await rpc('stop', [name, 'primary']);
-        }
-        const unselected = await rpc('exercise:tool', ['primary', 'inspect', loser]);
-        await rpc('exercise:tool', ['primary', 'archive', { ...loser, headCommit: unselected.headCommit }]);
+        });
+        await withPhone(async (_connected, rpc) => {
+          const unselected = await rpc('exercise:tool', ['primary', 'inspect', loser]);
+          const archived = await rpc('exercise:tool', ['primary', 'archive', { ...loser, headCommit: unselected.headCommit }]);
+          assert.equal(archived.state, 'archived');
+        });
         console.log('PASS paired phone launches, reconciles, verifies, promotes, and archives on the Docker SSH exercise host');
-      });
+      }
     } else await withPhone(async (_connected, rpc, reply) => {
       const view = await rpc('exercise:tool', ['local', 'list', {}]);
       assert.equal(view.editable, true);
