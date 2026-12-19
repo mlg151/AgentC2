@@ -369,7 +369,7 @@ fn shell_client(tmux: &CommandBuilder, args: &[&str]) -> CommandBuilder {
         line.push_str(&word.replace('\'', "'\\''"));
         line.push('\'');
     }
-    let mut client = CommandBuilder::new("sh");
+    let mut client = crate::host_process::pty_command("sh");
     client.args(["-c", &line]);
     client.env_remove("TMUX");
     for key in ["TERM", "PATH", "TMUX_TMPDIR"] {
@@ -385,7 +385,7 @@ fn shell_client(tmux: &CommandBuilder, args: &[&str]) -> CommandBuilder {
 
 fn local_output(tmux: &CommandBuilder, args: &[&str]) -> io::Result<String> {
     let (program, prefix) = tmux.get_argv().split_first().unwrap();
-    let mut command = std::process::Command::new(program);
+    let mut command = crate::host_process::command(program);
     command
         .args(prefix)
         .args(args)
@@ -434,7 +434,7 @@ async fn read_tmux(command: &CommandBuilder, limit: u64) -> io::Result<Vec<u8>> 
 
     let (program, args) = command.get_argv().split_first().unwrap();
     let mut child = {
-        let mut process = Command::new(program);
+        let mut process = Command::from(crate::host_process::command(program));
         process
             .args(args)
             .stdin(Stdio::null())
@@ -483,7 +483,7 @@ pub(crate) async fn read_tmux_output(
     use tokio::process::Command;
 
     let (program, args) = command.get_argv().split_first().unwrap();
-    let mut process = Command::new(program);
+    let mut process = Command::from(crate::host_process::command(program));
     process
         .args(args)
         .stdin(Stdio::null())
@@ -549,7 +549,7 @@ fn tmux_command(
                     "Invalid SSH target or port",
                 ));
             }
-            let mut ssh = CommandBuilder::new(ssh_binary());
+            let mut ssh = crate::host_process::pty_command(ssh_binary());
             ssh.args([
                 "-o",
                 "BatchMode=yes",
@@ -688,13 +688,13 @@ fn local_path(home: &Path, inherited: Option<std::ffi::OsString>) -> Vec<std::pa
 fn local_tmux(_home: &Path) -> CommandBuilder {
     #[cfg(target_os = "windows")]
     {
-        let mut command = CommandBuilder::new(windows_system32().join("wsl.exe"));
+        let mut command = crate::host_process::pty_command(windows_system32().join("wsl.exe"));
         command.args(["--exec", "env", "TERM=xterm-256color", "tmux"]);
         command
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let mut command = CommandBuilder::new("tmux");
+        let mut command = crate::host_process::pty_command("tmux");
         if let Ok(path) = std::env::join_paths(local_path(_home, std::env::var_os("PATH"))) {
             command.env("PATH", path);
         }

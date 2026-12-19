@@ -10,7 +10,7 @@
 
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::Duration;
 
 /// The deployed message when the lock file is not a plain, single-linked,
@@ -130,7 +130,7 @@ pub fn acquire_remote(target: &str, port: u16) -> io::Result<HistoryLock> {
 /// process whose stdin keeps the remote flock held. On failure the deployed
 /// error the snippet wrote to stderr is surfaced verbatim.
 fn spawn_holder(binary: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> io::Result<HistoryLock> {
-    let mut child = Command::new(binary)
+    let mut child = agentc2_core::host_process::command(binary)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

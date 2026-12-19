@@ -40,7 +40,7 @@ impl Sandbox {
     }
 
     pub(super) fn command(&self) -> Command {
-        let mut command = Command::new(&self.git);
+        let mut command = agentc2_core::host_process::command(&self.git);
         let rules = Arc::clone(&self.rules);
         let filter = Arc::clone(&self.filter);
         let parent = std::process::id() as libc::pid_t;

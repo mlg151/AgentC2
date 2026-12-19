@@ -21,7 +21,7 @@ use std::{
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc,
@@ -140,7 +140,7 @@ fn run_capped(
     let sandbox = matches!(program, Program::Git(Some(_)));
     let mut command = match program {
         Program::Git(Some(sandbox)) => sandbox.command(),
-        _ => Command::new(program.name()),
+        _ => agentc2_core::host_process::command(program.name()),
     };
     if matches!(program, Program::Git(_)) {
         command

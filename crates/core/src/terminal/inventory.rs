@@ -449,7 +449,7 @@ pub async fn run_host_command(route: Route<'_>, home: &Path, argv: &[&str]) -> i
             let (program, args) = argv.split_first().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "Host command is empty")
             })?;
-            let mut command = portable_pty::CommandBuilder::new(program);
+            let mut command = crate::host_process::pty_command(program);
             command.args(args);
             command.cwd(home);
             command
@@ -480,7 +480,7 @@ pub async fn run_host_command(route: Route<'_>, home: &Path, argv: &[&str]) -> i
                 }
                 line.push_str(&crate::launch::shlex_join(arg));
             }
-            let mut ssh = portable_pty::CommandBuilder::new(super::ssh_binary());
+            let mut ssh = crate::host_process::pty_command(super::ssh_binary());
             ssh.args([
                 "-o",
                 "BatchMode=yes",

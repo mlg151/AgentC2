@@ -1,7 +1,7 @@
 use std::{
     io,
     net::{Ipv4Addr, TcpListener},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -131,7 +131,7 @@ fn open_forward(ssh: (&str, u16), dev: &DevUrl<'_>) -> io::Result<Forward> {
     let mut forward = Forward {
         port,
         destination: (dev.target, dev.port),
-        child: Command::new(ssh_binary())
+        child: agentc2_core::host_process::command(ssh_binary())
             .args(forward_args(ssh, port, dev)?)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -143,7 +143,7 @@ fn open_forward(ssh: (&str, u16), dev: &DevUrl<'_>) -> io::Result<Forward> {
     let host = format!("Host: {}:{}", dev.target, dev.port);
     let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline && forward.alive() {
-        let status = Command::new("curl")
+        let status = agentc2_core::host_process::command("curl")
             .args([
                 "-q",
                 "--noproxy",
@@ -220,7 +220,7 @@ fn browser_command(raw: &str) -> io::Result<(&'static str, Vec<String>)> {
 
 fn open_browser(raw: &str) -> io::Result<()> {
     let (program, args) = browser_command(raw)?;
-    let status = Command::new(program)
+    let status = agentc2_core::host_process::command(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

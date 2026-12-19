@@ -20,7 +20,7 @@ use std::{
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::atomic::{AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
@@ -416,7 +416,7 @@ fn valid_digest(digest: &str) -> bool {
 }
 
 fn run_capture(program: &str, args: &[impl AsRef<OsStr>], timeout: Duration) -> io::Result<String> {
-    let child = Command::new(program)
+    let child = agentc2_core::host_process::command(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -440,7 +440,7 @@ fn run_launcher(
     stderr: fs::File,
     env: Option<&[(OsString, OsString)]>,
 ) -> io::Result<()> {
-    let mut command = Command::new(program);
+    let mut command = agentc2_core::host_process::command(program);
     command
         .args(args)
         .stdin(Stdio::null())

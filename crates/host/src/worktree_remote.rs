@@ -3,7 +3,7 @@
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -178,7 +178,7 @@ pub struct LaunchLease {
 impl LaunchLease {
     pub fn open(target: &str, port: u16) -> Result<Self, String> {
         let invocation = helper(target, port, LAUNCH_MODE)?;
-        let mut child = Command::new(&invocation.binary)
+        let mut child = agentc2_core::host_process::command(&invocation.binary)
             .args(&invocation.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

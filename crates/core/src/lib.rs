@@ -8,6 +8,7 @@ pub mod companion_gateway;
 pub mod companion_wire;
 pub mod github;
 pub mod hook_events;
+pub mod host_process;
 pub mod launch;
 pub mod peer_state;
 pub mod peer_sync;

@@ -381,7 +381,7 @@ impl RemoteControl {
         use tokio::io::AsyncReadExt;
         let mut child = None;
         for binary in tailscale_binaries() {
-            let mut command = tokio::process::Command::new(binary);
+            let mut command = tokio::process::Command::from(crate::host_process::command(binary));
             command
                 .args(["status", "--json"])
                 .env("TAILSCALE_BE_CLI", "1")
