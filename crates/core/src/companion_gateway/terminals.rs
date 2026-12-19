@@ -30,6 +30,7 @@ use super::{
     observer::{DESKTOP_OWNER, ObservedTerminal, View},
     routes::ConfiguredRoute,
     send_json_error,
+    worktree_review::WorktreeRead,
 };
 
 pub(super) const RPCS: [&str; 9] = [
@@ -113,6 +114,8 @@ type OpenKey = (ConfiguredRoute, String);
 type CachedRoster = Option<(Instant, Vec<ConfiguredRoute>, Vec<HostTerminals>)>;
 type HookCleanup = dyn Fn(Option<(String, u16)>, String) -> HookCleanupFuture + Send + Sync;
 type HookCleanupFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+type ReviewWorktree =
+    dyn Fn(Option<(String, u16)>, WorktreeRead, Value) -> Result<Value, String> + Send + Sync;
 
 /// The native PTYs for a writable desktop and its paired devices. The
 /// registry keeps weak references so a session's last viewer owns teardown.
@@ -124,12 +127,15 @@ pub struct Terminals {
     roster: AsyncMutex<CachedRoster>,
     cleanup_hook: Box<HookCleanup>,
     create: Box<LaunchSession>,
+    review_worktree: Box<ReviewWorktree>,
+    worktree_reads: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
 pub(super) struct HostTerminals {
-    pub host_id: String,
+    pub route: ConfiguredRoute,
     pub rows: Option<Vec<Value>>,
+    pub chat_worktrees: HashMap<String, (String, String)>,
 }
 
 impl Terminals {
@@ -144,6 +150,10 @@ impl Terminals {
         + Send
         + Sync
         + 'static,
+        review_worktree: impl Fn(Option<(String, u16)>, WorktreeRead, Value) -> Result<Value, String>
+        + Send
+        + Sync
+        + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
             workspace,
@@ -153,11 +163,52 @@ impl Terminals {
             roster: AsyncMutex::default(),
             cleanup_hook: Box::new(cleanup_hook),
             create: Box::new(create),
+            review_worktree: Box::new(review_worktree),
+            worktree_reads: Arc::new(Semaphore::new(4)),
         })
     }
 
     fn current(&self, route: &ConfiguredRoute) -> bool {
         route.current(&self.workspace)
+    }
+
+    pub(super) async fn review(
+        self: &Arc<Self>,
+        request: &Request,
+        authority: DeviceAuthority,
+    ) -> Result<Option<Value>, String> {
+        drop(authority.check()?);
+        let (host, action, payload) = WorktreeRead::parse(request)?;
+        let hosts = self
+            .workspace
+            .configured_hosts()
+            .map_err(|error| error.to_string())?;
+        let route = ConfiguredRoute::enabled(&hosts)
+            .into_iter()
+            .find(|route| route.id == host)
+            .ok_or("Worktree host is disabled, unavailable, or ambiguous")?;
+        let permit = Arc::clone(&self.worktree_reads)
+            .try_acquire_owned()
+            .map_err(|_| "Worktree review is busy; retry shortly")?;
+        let terminals = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            // Keep the permit until the host request exits even if the socket closes.
+            let _permit = permit;
+            let check = || {
+                let _authorized = authority.check()?;
+                if terminals.current(&route) {
+                    Ok(())
+                } else {
+                    Err("Worktree host changed; refresh the session roster".to_owned())
+                }
+            };
+            check()?;
+            let result = (terminals.review_worktree)(route.ssh.clone(), action, payload);
+            check()?;
+            result.map(Some)
+        })
+        .await
+        .map_err(|error| format!("Worktree review failed: {error}"))?
     }
 
     pub fn available(&self, terminal: &LiveTerminal) -> bool {
@@ -284,7 +335,9 @@ impl Terminals {
         let reviewed = inventory
             .into_iter()
             .find(|session| {
-                session.row.id == name && session.row.state == "live" && !session.structured_chat
+                session.row.id == name
+                    && session.row.state == "live"
+                    && session.chat_session_id.is_none()
             })
             .ok_or("Session is unavailable in the live terminal inventory")?;
         if !self.current(&route) {
@@ -456,6 +509,7 @@ impl Terminals {
         }
         let rows: Vec<_> = stream::iter(routes.iter().cloned().map(|route| async move {
             let _probe = self.probes.acquire().await.ok();
+            let mut chat_worktrees = HashMap::new();
             let sessions = list_live_terminals(route.route(), &self.home)
                 .await
                 .ok()
@@ -463,13 +517,29 @@ impl Terminals {
                 .map(|sessions| {
                     sessions
                         .into_iter()
-                        .filter(|session| !session.structured_chat)
-                        .map(|session| self.row(&route, session))
+                        .filter_map(|session| {
+                            if let Some(chat) = session.chat_session_id {
+                                if session.row.kind == "managed"
+                                    && crate::worktree::valid_operation_id(
+                                        &session.row.worktree_operation,
+                                    )
+                                {
+                                    chat_worktrees.insert(
+                                        session.row.id,
+                                        (chat, session.row.worktree_operation),
+                                    );
+                                }
+                                None
+                            } else {
+                                Some(self.row(&route, session))
+                            }
+                        })
                         .collect()
                 });
             HostTerminals {
-                host_id: route.id,
+                route,
                 rows: sessions,
+                chat_worktrees,
             }
         }))
         .buffered(8)
@@ -496,6 +566,7 @@ impl Terminals {
             "provider": row.provider, "transport": "terminal", "kind": row.kind,
             "state": row.state, "managed": row.kind == "managed", "stale": false,
             "hostId": route.id, "cwd": row.cwd, "updatedAt": null,
+            "worktreeOperation": (row.kind == "managed" && crate::worktree::valid_operation_id(&row.worktree_operation)).then_some(row.worktree_operation),
             "title": if row.title.is_empty() { &row.id } else { &row.title },
             "exitCode": row.exit_code, "canAttach": row.state == "live", "outputActivity": activity,
             "canStop": row.kind == "managed" && row.state == "live",

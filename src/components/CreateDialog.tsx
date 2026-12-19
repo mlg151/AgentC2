@@ -7,8 +7,8 @@ function usesCustomCommand(preset: LaunchPreset) {
   return preset.requiresTerminal ?? (preset.command !== (preset.provider === 'antigravity' ? 'agy' : preset.provider) || Boolean(preset.args.trim()));
 }
 
-export function CreateDialog({ resume, settings, hostId, onClose, onSubmit, busy, presetsOnly = false, error = '' }: {
-  resume: Session | null; settings: Settings; hostId: string; onClose: () => void; onSubmit: (input: CreateInput) => void; busy: boolean; presetsOnly?: boolean; error?: string;
+export function CreateDialog({ resume, settings, hostId, onClose, onSubmit, busy, presetsOnly = false, archiveWorktrees = true, error = '' }: {
+  resume: Session | null; settings: Settings; hostId: string; onClose: () => void; onSubmit: (input: CreateInput) => void; busy: boolean; presetsOnly?: boolean; archiveWorktrees?: boolean; error?: string;
 }) {
   const options = settings.presets.filter((p) => !resume || p.provider === resume.provider);
   const initial = options.find((option) => option.id === resume?.presetId) || options[0];
@@ -96,7 +96,7 @@ export function CreateDialog({ resume, settings, hostId, onClose, onSubmit, busy
             <div key={item.operationId} className="worktree-row">
               <span><code>{item.branch || item.operationId}</code><small>{item.state} · {item.status.active ? 'tmux session present' : item.status.dirty ? 'dirty' : item.status.merged ? 'clean and merged' : 'unmerged or unavailable'} · {item.path}</small>{item.sitrepSource ? <small>SitRep from {item.sitrepSource.hostId}/{item.sitrepSource.name} · {item.sitrepSource.repository}</small> : null}</span>
               {(item.state === 'ready' || item.state === 'provisioning') && (!item.sitrepSource || item.state === 'ready') ? <button type="button" disabled={busy || worktreeBusy || Boolean(item.sitrepSource && !item.status.owned)} onClick={() => retry(item)}>{item.sitrepSource ? 'Recover SitRep' : 'Use for retry'}</button> : null}
-              <button type="button" disabled={busy || worktreeBusy || !item.status.owned || !item.status.exists || item.status.active || item.status.dirty !== false || item.status.merged !== true} onClick={() => void archive(item)}>Archive clean worktree</button>
+              {archiveWorktrees ? <button type="button" disabled={busy || worktreeBusy || !item.status.owned || !item.status.exists || item.status.active || item.status.dirty !== false || item.status.merged !== true} onClick={() => void archive(item)}>Archive clean worktree</button> : null}
             </div>
           ) : <small>No owned worktrees found.</small>}
           {worktreeError ? <p role="alert">{worktreeError}</p> : null}

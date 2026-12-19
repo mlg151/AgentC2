@@ -127,6 +127,16 @@ def recover_fixture_task(home, repository, operation):
     return True
 
 
+def edit_fixture_task(home, repository, operation, text):
+    _, record, path = next(row for row in fixture_tasks(home, repository)
+                           if row[0].stem == operation)
+    readme = path / "README.md"
+    if record["state"] != "launched" or readme.resolve() != readme or not readme.is_file():
+        raise RuntimeError("The managed fixture file is unavailable")
+    readme.write_text("SSH isolated fixture\n" + text + "\n")
+    return True
+
+
 def clean_fixture_tasks(home, repository):
     for entry, record, path in fixture_tasks(home, repository):
         sessions = subprocess.run(["tmux", "list-sessions", "-F", "#{session_id}|#{session_name}"],
@@ -193,7 +203,10 @@ def main():
                       flush=True)
                 while line := sys.stdin.buffer.readline(4096):
                     request = json.loads(line)
-                    result = recover_fixture_task(home, repository, request["operationId"])
+                    if "reviewText" in request:
+                        result = edit_fixture_task(home, repository, request["operationId"], request["reviewText"])
+                    else:
+                        result = recover_fixture_task(home, repository, request["operationId"])
                     print(json.dumps(result), flush=True)
             finally:
                 try:

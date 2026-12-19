@@ -10,8 +10,40 @@ use serde_json::{Value, json};
 #[cfg(not(target_os = "linux"))]
 const UNSUPPORTED: &str = "Isolated worktree launches are only available on Linux";
 
-use agentc2_core::terminal::Route;
+use agentc2_core::{companion_gateway::WorktreeRead, terminal::Route};
 pub(super) use agentc2_host::worktree_remote::Action;
+
+pub(super) fn phone_review(
+    ssh: Option<(String, u16)>,
+    action: WorktreeRead,
+    payload: Value,
+) -> Result<Value, String> {
+    use agentc2_host::worktree_remote;
+    let (action, method) = match action {
+        WorktreeRead::List => (Action::List, "list"),
+        WorktreeRead::Files => (Action::Files, "files"),
+        WorktreeRead::Detail => (Action::Detail, "detail"),
+        WorktreeRead::Inspect => (Action::Inspect, "inspect"),
+    };
+    if let Some((target, port)) = ssh {
+        return worktree_remote::request(&target, port, action, &payload);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Use the same bounded, isolated host review as SSH, without an SSH connection.
+        let input = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
+        let mut response = worktree_remote::serve(worktree_remote::protocol(), method, &*input);
+        if let Some(error) = response["error"].as_str() {
+            return Err(error.to_owned());
+        }
+        Ok(response["result"].take())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = method;
+        Err("Local worktree review requires Linux".to_owned())
+    }
+}
 
 /// The hunk mutation binds to the session that demonstrably carries the
 /// record: the named session must exist on the selected route and its

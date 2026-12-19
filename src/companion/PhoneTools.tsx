@@ -12,7 +12,7 @@ import { SitRepDialog } from '../components/SitRepDialog';
 import { DiffDrawer } from '../components/DiffDrawer';
 import { DeleteSessionDialog } from '../components/DeleteSessionDialog';
 import { situationFor } from '../workspace';
-import type { CompanionState, FlashRequest, Inventory, Session, Settings } from '../types';
+import type { CompanionState, DiffArtifact, DiffScope, FlashRequest, Inventory, Session, Settings } from '../types';
 import type { CompanionClient } from './client';
 
 type Panel = 'centcom' | 'specops' | 'history' | 'settings' | 'exercise' | 'flash' | 'cleanup' | 'overwatch' | 'sitrep' | 'diff' | 'delete' | null;
@@ -41,7 +41,9 @@ export function PhoneTools({ client, state, inventory, selected, connected, onSe
   const desktopOnly = capabilities?.includes('session-tools:desktop-only');
   const flashSupported = supports(['flash:list', 'flash:decide']);
   const cleanupSupported = supports(['cleanup:preview', 'cleanup:execute', 'cleanup:state']);
-  const diffSupported = supports(['diff:files', 'diff:detail', 'diff:hunk']);
+  const diffSupported = supports(['diff:files', 'diff:detail']);
+  const inspectSupported = capabilities?.includes('diff:inspect');
+  const inspectDiff = useCallback((input: DiffScope & { fileId: string; revision: string }) => client.request<DiffArtifact>('diff:inspect', input), [client]);
   const deleteSupported = supports(['session:delete']);
   const updatesSupported = supports(['updates:check', 'updates:state', 'updates:download', 'updates:install']);
   const centcomSupported = supports(['centcom:state', 'centcom:configure', 'centcom:start', 'centcom:submit', 'centcom:interrupt', 'centcom:pause', 'centcom:reset', 'centcom:decide-directive', 'centcom:decide-all-directives', 'centcom:apply-automation']);
@@ -124,7 +126,7 @@ export function PhoneTools({ client, state, inventory, selected, connected, onSe
     {panel === 'overwatch' && overwatchSupported ? <Overwatch sessions={sessions} situation={situationFor({ tabs: [], selectedKey: null, splitKey: null, metadata: state.metadata })} attention={state.attention} onSelect={(session) => { onSelect(session); close(); }} onClose={close} /> : null}
     {panel === 'flash' ? <FlashTraffic requests={flash} selectedId={flashId} busy={busy} error={message} onSelect={setFlashId} onDecide={(decision) => { const item = flash.find((value) => value.id === flashId) || flash[0]; if (item) void perform(async () => { await window.agentHQ!.decideFlashTraffic({ hostId: item.hostId, name: item.name, id: item.id, decision }); setFlash(await window.agentHQ!.listFlashTraffic()); }); }} onJump={() => { const item = flash.find((value) => value.id === flashId) || flash[0]; const session = sessions.find((value) => value.hostId === item?.hostId && value.id === item?.name); if (session) { onSelect(session); close(); } }} onClose={close} /> : null}
     {panel === 'sitrep' && selected ? <SitRepDialog source={selected} settings={state.settings} initialSummary={notes} onLaunched={async () => { onRefresh(); close(); }} onClose={close} /> : null}
-    {panel === 'diff' && selected && diffSupported ? <div className="phone-diff"><DiffDrawer session={selected} visible onClose={close} /></div> : null}
+    {panel === 'diff' && selected?.worktreeOperation && diffSupported ? <div className="phone-diff"><DiffDrawer key={`${selected.key}/${selected.worktreeOperation}`} session={selected} visible={connected} onClose={close} readOnly={!supports(['diff:hunk'])} inspect={inspectSupported ? inspectDiff : undefined} /></div> : null}
     {panel === 'delete' && selected && deleteSupported ? <DeleteSessionDialog session={selected} onClose={close} onDeleted={() => { onSelect(null); close(); onRefresh(); }} /> : null}
   </section>;
 }

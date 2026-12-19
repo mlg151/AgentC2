@@ -129,6 +129,7 @@ export interface DiffScope { hostId: string; name: string; operationId: string }
 export interface DiffFile { id: string; path: string; staged: boolean; unstaged: boolean; untracked: boolean }
 export interface DiffHunk { id: string; text: string; actionable: boolean }
 export interface DiffDetail { revision: string; staged: DiffHunk[]; unstaged: DiffHunk[]; summary: string; binary: boolean; large: boolean }
+export interface DiffArtifact { path: string; revision: string; sizeBytes: number; text: string }
 
 export type CentcomAuthority = 'gated' | 'autonomous';
 

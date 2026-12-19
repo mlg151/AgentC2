@@ -12,6 +12,7 @@ mod pairing;
 mod revocations;
 mod routes;
 mod terminals;
+mod worktree_review;
 pub use assets::CompanionAssets;
 pub use chat::{
     CHAT_EVENTS, ChatActivity, ChatBackend, Chats, HANDLED as CHAT_HANDLED, POLL_INTERVAL, Push,
@@ -31,6 +32,7 @@ use pairing::Pairing;
 pub use revocations::RevocationLog;
 use terminals::{HostTerminals, TerminalViews};
 pub use terminals::{LiveTerminal, TerminalActionPermit, Terminals};
+pub use worktree_review::WorktreeRead;
 
 use std::{
     io,
@@ -760,6 +762,13 @@ fn project_phone_inventory(inventory: &mut Value, live: &std::collections::HashS
             }
         }
         if row_key(row).is_some_and(|key| live.contains(key)) {
+            if row["managed"] == true
+                && let Some(operation) = row["worktreeOperation"]
+                    .as_str()
+                    .filter(|operation| crate::worktree::valid_operation_id(operation))
+            {
+                projected.insert("worktreeOperation".into(), json!(operation));
+            }
             for field in [
                 "canAttach",
                 "canInterrupt",
@@ -808,23 +817,29 @@ fn apply_terminal_roster(
         let Some(mut rows) = host.rows else {
             continue;
         };
+        let host_id = &host.route.id;
         let Some(settings) = document["settings"]["hosts"]
             .as_array()
             .into_iter()
             .flatten()
-            .find(|row| row["id"] == host.host_id && row["enabled"] == true)
+            .find(|row| row["id"] == host_id.as_str())
         else {
             continue;
         };
         rows.retain(|row| {
             row_key(row).is_some_and(|key| !deleted.contains(key) && !chat_keys.contains(key))
         });
-        let name = settings["name"].as_str().unwrap_or(&host.host_id);
+        let name = settings["name"].as_str().unwrap_or(host_id);
         for row in &mut rows {
             row["hostName"] = json!(name);
         }
         if workspace
-            .merge_cached_units(&host.host_id, rows.clone(), |row| !cached_terminal_row(row))
+            .merge_cached_units_if(
+                host_id,
+                rows.clone(),
+                |row| !cached_terminal_row(row),
+                |document| host.route.matches_document(document),
+            )
             .is_err()
         {
             continue;
@@ -833,12 +848,22 @@ fn apply_terminal_roster(
             .as_array_mut()
             .into_iter()
             .flatten()
-            .find(|row| row["id"] == host.host_id)
+            .find(|row| row["id"] == host_id.as_str())
         {
             status["connected"] = json!(true);
         }
         if let Some(sessions) = inventory["sessions"].as_array_mut() {
-            sessions.retain(|row| row["hostId"] != host.host_id || !cached_terminal_row(row));
+            sessions.retain(|row| row["hostId"] != host_id.as_str() || !cached_terminal_row(row));
+            for row in sessions
+                .iter_mut()
+                .filter(|row| row["hostId"] == host_id.as_str() && row["transport"] == "chat")
+            {
+                let marker = row["id"]
+                    .as_str()
+                    .and_then(|name| host.chat_worktrees.get(name))
+                    .filter(|(chat, _)| row["chatSessionId"] == chat.as_str());
+                row["worktreeOperation"] = json!(marker.map(|(_, operation)| operation));
+            }
             live.extend(rows.iter().filter_map(row_key).map(str::to_owned));
             sessions.extend(rows);
         }
@@ -1041,6 +1066,9 @@ async fn serve_inner(
             .capabilities
             .extend(terminals::LIFECYCLE_RPCS.map(str::to_owned));
         bootstrap.capabilities.push("create".into());
+        bootstrap
+            .capabilities
+            .extend(worktree_review::RPCS.map(str::to_owned));
     }
     let observed = terminal.as_ref();
     for (supported, capability) in [
@@ -1987,6 +2015,33 @@ async fn connection_session(
                         true
                     }
                     Err(error) => send_json_error(&mut socket, Some(&id), &error).await,
+                }
+            }
+            Ok(request)
+                if live_terminals.is_some()
+                    && worktree_review::RPCS.contains(&request.method.as_str()) =>
+            {
+                let authority = DeviceAuthority {
+                    device_id: device_id.clone(),
+                    expires_at,
+                    revocation: revocation.clone(),
+                    stopped: stopped.clone(),
+                    production: production.cloned(),
+                };
+                let read = live_terminals.unwrap().review(&request, authority);
+                let result = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
+                    _ = &mut deadline => { close_expired(&mut socket).await; break; }
+                    result = read => result,
+                };
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; false }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; false }
+                    _ = &mut deadline => { close_expired(&mut socket).await; false }
+                    sent = send_outcome(&mut socket, &request.id, result) => sent,
                 }
             }
             Ok(request)

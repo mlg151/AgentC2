@@ -103,7 +103,7 @@ impl TmuxIdentity {
 pub(crate) struct LiveTmuxSession {
     pub row: TmuxSession,
     pub identity: TmuxIdentity,
-    pub structured_chat: bool,
+    pub chat_session_id: Option<String>,
 }
 
 pub(crate) async fn list_live_terminals(
@@ -153,7 +153,7 @@ fn live_terminal(line: &str) -> Option<LiveTmuxSession> {
             server: server.parse().ok()?,
             created: created.parse().ok()?,
         },
-        structured_chat: !chat.is_empty(),
+        chat_session_id: (!chat.is_empty()).then(|| unescape_format(chat)),
     })
 }
 

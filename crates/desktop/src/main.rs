@@ -1675,6 +1675,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         access,
                     ))
                 },
+                worktree_ops::phone_review,
             )
         });
     preview.terminals = production_terminals.clone();

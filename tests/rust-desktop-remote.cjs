@@ -116,6 +116,10 @@ async function main() {
   const sshWorkerFrames = [];
   const nextSshWorkerFrame = (label) => until(label, () =>
     sshWorkerFrames.length > 0 && JSON.parse(sshWorkerFrames.shift()));
+  const editSshWorktree = async (operationId, reviewText) => {
+    sshWorker.stdin.write(JSON.stringify({ operationId, reviewText }) + '\n');
+    assert.equal(await nextSshWorkerFrame('edit the managed SSH fixture README'), true);
+  };
   const startSshWorker = async (name, commandId) => {
     assert.ok(sshTarget, 'The isolated SSH chat fixture requires a test host');
     const root = path.join(__dirname, '..');
@@ -361,6 +365,8 @@ async function main() {
           await page.getByRole('button', { name: 'New', exact: true }).click();
           await launchDialog.getByLabel('Launch preset').selectOption('phone-ssh-preset');
           await launchDialog.getByLabel('Isolate this task in a Git worktree').check();
+          await launchDialog.getByText('agentc2/phone-ssh-', { exact: false }).first().waitFor();
+          assert.equal(await launchDialog.getByRole('button', { name: 'Archive clean worktree' }).count(), 0);
           await launchDialog.getByLabel('Task slug').fill('phone-browser-ssh');
           await launchDialog.getByLabel('Session name').fill('Isolated from the phone');
           await page.screenshot({ path: path.join(evidence, 'production-phone-ssh-isolated-dialog.png') });
@@ -368,6 +374,26 @@ async function main() {
           await page.getByRole('heading', { name: 'Isolated from the phone' }).waitFor({ timeout: 25000 });
           await page.getByLabel('Remote terminal').getByText('SSH ISOLATED PRESET READY', { exact: false }).waitFor();
           await page.screenshot({ path: path.join(evidence, 'production-phone-ssh-isolated-terminal.png') });
+          const row = await withPhone(async (_connected, rpc) => until('browser worktree in the SSH roster', async () =>
+            (await rpc('inventory', [])).sessions.find((item) => item.hostId === 'primary' && item.title === 'Isolated from the phone' && item.worktreeOperation)));
+          await editSshWorktree(row.worktreeOperation, 'SSH review from mobile Chromium');
+          await page.getByRole('button', { name: 'Session tools', exact: true }).click();
+          await page.getByRole('button', { name: 'Review diff', exact: true }).click();
+          const review = page.getByRole('region', { name: 'Worktree diff' });
+          await review.getByRole('navigation', { name: 'Changed files' }).getByRole('button', { name: /README\.md/ }).waitFor();
+          await review.getByText('+SSH review from mobile Chromium', { exact: false }).waitFor();
+          assert.equal(await review.getByRole('button', { name: /stage hunk|revert/i }).count(), 0);
+          await page.screenshot({ path: path.join(evidence, 'production-phone-ssh-worktree-diff.png') });
+          await review.getByRole('button', { name: 'Inspect file' }).click();
+          const artifact = review.getByRole('region', { name: 'File contents' });
+          await artifact.waitFor();
+          assert.equal(await artifact.textContent(), 'SSH isolated fixture\nSSH review from mobile Chromium\n');
+          await page.screenshot({ path: path.join(evidence, 'production-phone-ssh-worktree-inspect.png') });
+          await review.getByRole('button', { name: 'Back to diff' }).click();
+          await artifact.waitFor({ state: 'hidden' });
+          await review.getByRole('button', { name: 'Close worktree diff' }).click();
+          await review.waitFor({ state: 'hidden' });
+          console.log('PASS mobile Chromium reviews and inspects a tracked file in a managed SSH worktree');
         }
         assert.equal(await page.locator('vite-error-overlay').count(), 0);
         assert.deepEqual(errors, []);
@@ -799,9 +825,11 @@ async function main() {
     console.log('PASS production companion creates local and SSH shells and launches a deployed worker with replay protection and unresolved-placeholder refusal');
     const repository = path.join(fixture, 'launch-repository');
     git('init', '-b', 'main', repository);
+    writeFileSync(path.join(repository, 'README.md'), 'Local isolated fixture\n');
+    git('-C', repository, 'add', 'README.md');
     git('-C', repository, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-      'commit', '--allow-empty', '-m', 'Fixture base');
-    await withPhone(async (_connected, rpc) => {
+      'commit', '-m', 'Fixture base');
+    await withPhone(async (connected, rpc) => {
       const launchId = launchIdentity();
       const task = { provider: 'codex', transport: 'terminal', hostId: 'local', presetId: 'phone-test-preset',
         launchId, title: 'Phone isolated task', cwd: repository,
@@ -812,6 +840,15 @@ async function main() {
       const workdir = tmux('show-options', '-qv', '-t', launch.name, '@hq_cwd');
       assert.notEqual(workdir, repository);
       assert.equal(git('-C', workdir, 'rev-parse', 'HEAD'), git('-C', repository, 'rev-parse', 'HEAD'));
+      assert.ok(connected.capabilities.includes('diff:inspect'));
+      assert.ok(!connected.capabilities.includes('diff:hunk'));
+      assert.ok((await rpc('worktrees:list', ['local'])).some((entry) => entry.operationId === launchId && entry.status.active));
+      writeFileSync(path.join(workdir, 'README.md'), 'Local worktree review\n');
+      const scope = { hostId: 'local', name: launch.name, operationId: launchId };
+      const [file] = await rpc('diff:files', [scope]);
+      assert.equal(file.path, 'README.md');
+      const detail = await rpc('diff:detail', [{ ...scope, fileId: file.id }]);
+      assert.equal((await rpc('diff:inspect', [{ ...scope, fileId: file.id, revision: detail.revision }])).text, 'Local worktree review\n');
       const handle = await rpc('terminal:open', [launch.name, 90, 25, 'local']);
       await rpc('terminal:ready', [handle]);
       await until('the provider starts in its new worktree', async () =>
@@ -820,7 +857,7 @@ async function main() {
       await rpc('terminal:take', [handle]);
       await rpc('stop', [launch.name, 'local']);
     });
-    console.log('PASS production companion starts and reconciles an isolated local worktree launch');
+    console.log('PASS production companion starts, reconciles, and reviews an isolated local worktree launch');
     if (remoteFixture) {
       for (const transport of ['terminal', 'chat']) await withPhone(async (_connected, rpc, reply) => {
         const launchId = launchIdentity();
@@ -847,6 +884,27 @@ async function main() {
         assert.deepEqual(await rpc('create', [task]), launch);
         assert.equal(sshTmux('display-message', '-p', '-t', launch.name, '#{session_id}'), session);
         assert.equal(sshTmux('show-options', '-qv', '-t', session, '@hq_worktree'), launchId);
+        const row = await until(`phone roster shows the SSH ${transport} worktree`, async () =>
+          (await rpc('inventory', [])).sessions.find((item) => item.hostId === 'primary' && item.id === launch.name && item.worktreeOperation === launchId));
+        assert.equal(row.transport, transport);
+        assert.ok((await rpc('worktrees:list', ['primary'])).some((entry) => entry.operationId === launchId && entry.status.active));
+        const scope = { hostId: 'primary', name: launch.name, operationId: launchId };
+        await editSshWorktree(launchId, 'SSH worktree review');
+        const [file] = await rpc('diff:files', [scope]);
+        assert.equal(file.path, 'README.md');
+        const detail = await rpc('diff:detail', [{ ...scope, fileId: file.id }]);
+        assert.match(detail.unstaged[0].text, /\+SSH worktree review/);
+        const inspected = { ...scope, fileId: file.id, revision: detail.revision };
+        assert.equal((await rpc('diff:inspect', [inspected])).text, 'SSH isolated fixture\nSSH worktree review\n');
+        assert.match((await reply('diff:inspect', [{ ...inspected, hostId: 'missing' }])).error, /host/);
+        assert.ok((await reply('diff:inspect', [{ ...inspected, hostId: 'local' }])).error);
+        assert.ok((await reply('diff:inspect', [{ ...inspected, name: managedNameFromLaunch(launchIdentity()) }])).error);
+        assert.ok((await reply('diff:inspect', [{ ...inspected, operationId: launchIdentity() }])).error);
+        assert.match((await reply('diff:inspect', [{ ...inspected, fileId: undefined, path: 'README.md' }])).error, /changed file/);
+        assert.ok((await reply('diff:hunk', [{ ...inspected, hunkId: detail.unstaged[0].id, operation: 'stage' }])).error);
+        await editSshWorktree(launchId, 'A later SSH revision');
+        assert.match((await reply('diff:inspect', [inspected])).error, /diff changed/i);
+        assert.equal((await rpc('diff:files', [scope]))[0].staged, false);
         if (transport === 'terminal') {
           const handle = await rpc('terminal:open', [launch.name, 90, 25, 'primary']);
           await rpc('terminal:ready', [handle]);
@@ -870,7 +928,7 @@ async function main() {
           await rpc('chat:close', [handle]);
         }
       });
-      console.log('PASS production companion reconciles terminal and chat launches in isolated SSH worktrees');
+      console.log('PASS production companion reconciles and reviews terminal and chat launches in isolated SSH worktrees');
     }
     await survivors();
     await click(window, 'Pair a device');
