@@ -113,6 +113,9 @@ async function main() {
   const sshArgs = () => ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
     '-o', 'StrictHostKeyChecking=yes', '-p', sshPort, '-T', '--', sshTarget];
   const sshTmux = (...args) => run('ssh', ...sshArgs(), ['tmux', ...args].map(shellWord).join(' '));
+  const sshWorkerFrames = [];
+  const nextSshWorkerFrame = (label) => until(label, () =>
+    sshWorkerFrames.length > 0 && JSON.parse(sshWorkerFrames.shift()));
   const startSshWorker = async (name, commandId) => {
     assert.ok(sshTarget, 'The isolated SSH chat fixture requires a test host');
     const root = path.join(__dirname, '..');
@@ -129,14 +132,14 @@ async function main() {
     });
     let received = '';
     sshWorker.stdout.setEncoding('utf8').on('data', (chunk) => {
-      if (received.length < 8192) received += chunk;
+      received += chunk;
+      const lines = received.split('\n');
+      received = lines.pop();
+      sshWorkerFrames.push(...lines);
     });
     sshWorker.stdin.write(JSON.stringify({ archive, commandId, title: sshChatTitle, name }) + '\n');
     return Promise.race([
-      until('deployed v1 SSH worker', () => {
-        const end = received.indexOf('\n');
-        return end >= 0 && JSON.parse(received.slice(0, end));
-      }),
+      nextSshWorkerFrame('deployed v1 SSH worker'),
       exited.then((error) => { throw error; }),
     ]);
   };
@@ -353,6 +356,19 @@ async function main() {
         await page.getByRole('heading', { name: 'Started from the phone' }).waitFor();
         await page.getByLabel('Remote terminal').getByText('PRESET READY', { exact: false }).waitFor();
         await page.screenshot({ path: path.join(evidence, 'production-phone-launched-terminal.png') });
+        if (useSshWorker) {
+          await allSessions.click();
+          await page.getByRole('button', { name: 'New', exact: true }).click();
+          await launchDialog.getByLabel('Launch preset').selectOption('phone-ssh-preset');
+          await launchDialog.getByLabel('Isolate this task in a Git worktree').check();
+          await launchDialog.getByLabel('Task slug').fill('phone-browser-ssh');
+          await launchDialog.getByLabel('Session name').fill('Isolated from the phone');
+          await page.screenshot({ path: path.join(evidence, 'production-phone-ssh-isolated-dialog.png') });
+          await launchDialog.getByRole('button', { name: 'Start session', exact: true }).click();
+          await page.getByRole('heading', { name: 'Isolated from the phone' }).waitFor({ timeout: 25000 });
+          await page.getByLabel('Remote terminal').getByText('SSH ISOLATED PRESET READY', { exact: false }).waitFor();
+          await page.screenshot({ path: path.join(evidence, 'production-phone-ssh-isolated-terminal.png') });
+        }
         assert.equal(await page.locator('vite-error-overlay').count(), 0);
         assert.deepEqual(errors, []);
       } finally {
@@ -468,10 +484,15 @@ async function main() {
     });
     providerPid = created.result.pid;
     const sessionId = created.sessionId;
+    let remoteFixture;
     if (useSshWorker) {
-      const remote = await startSshWorker(managedName, createCommand);
-      assert.equal(remote.sessionId, sessionId, 'Local and SSH fixture workers must reuse the same session ID');
-      assert.equal(remote.health.canRetire, false);
+      remoteFixture = await startSshWorker(managedName, createCommand);
+      assert.equal(remoteFixture.sessionId, sessionId, 'Local and SSH fixture workers must reuse the same session ID');
+      assert.equal(remoteFixture.health.canRetire, false);
+      const preset = workspace.settings.presets.find((preset) => preset.id === 'phone-test-preset');
+      workspace.settings.presets.push({ ...preset, id: 'phone-ssh-preset', name: 'SSH fixture preset',
+        hostId: 'primary', command: remoteFixture.preset, cwd: remoteFixture.repository });
+      writeFileSync(workspacePath, JSON.stringify(workspace), { mode: 0o600 });
     }
     const uncertain = await submit('send', { text: 'uncertain' }, sessionId);
     const originalReceipt = await until('deployed uncertain receipt', async () => {
@@ -769,6 +790,7 @@ async function main() {
       const uncertainId = tmux('new-session', '-P', '-F', '#{session_id}', '-d', '-s', uncertainName, 'sleep 600');
       const missingCommand = chatCommandFor(uncertainName);
       tmux('set-option', '-t', uncertainId, '@hq_provider', 'codex');
+      tmux('set-option', '-t', uncertainId, '@hq_cwd', home);
       tmux('set-option', '-t', uncertainId, '@hq_chat_session_id', `chat-${missingCommand.replaceAll('-', '')}`);
       assert.match((await reply('create', [uncertainLaunch])).error, /launch outcome is unknown/);
       await assert.rejects(receipt(missingCommand), /Command receipt is unavailable/);
@@ -799,6 +821,57 @@ async function main() {
       await rpc('stop', [launch.name, 'local']);
     });
     console.log('PASS production companion starts and reconciles an isolated local worktree launch');
+    if (remoteFixture) {
+      for (const transport of ['terminal', 'chat']) await withPhone(async (_connected, rpc, reply) => {
+        const launchId = launchIdentity();
+        const task = {
+          provider: 'codex', hostId: 'primary', transport, launchId, title: `Phone SSH isolated ${transport}`,
+          cwd: remoteFixture.repository,
+          worktree: { operationId: launchId, repository: remoteFixture.repository, baseRef: 'HEAD', slug: 'phone-ssh' },
+          ...(transport === 'terminal' ? { presetId: 'phone-ssh-preset' } : { model: 'fixture-ssh-model' }),
+        };
+        const privateTask = { ...task, worktree: { ...task.worktree, rustExerciseId: launchIdentity() } };
+        assert.equal((await reply('create', [privateTask])).error, 'Invalid isolated task');
+        const launch = await rpc('create', [task]);
+        assert.equal(launch.name, managedNameFromLaunch(launchId));
+        const session = sshTmux('display-message', '-p', '-t', launch.name, '#{session_id}');
+        assert.match(session, /^\$\d+$/);
+        assert.equal(sshTmux('show-options', '-qv', '-t', session, '@hq_worktree'), launchId);
+        const checkout = sshTmux('show-options', '-qv', '-t', session, '@hq_cwd');
+        assert.notEqual(checkout, remoteFixture.repository);
+        assert.equal(run('ssh', ...sshArgs(), ['cat', `${checkout}/README.md`].map(shellWord).join(' ')),
+          'SSH isolated fixture');
+        sshWorker.stdin.write(JSON.stringify({ operationId: launchId }) + '\n');
+        assert.equal(await nextSshWorkerFrame('simulate a lost SSH launch confirmation'), true);
+        sshTmux('set-option', '-u', '-t', session, '@hq_worktree');
+        assert.deepEqual(await rpc('create', [task]), launch);
+        assert.equal(sshTmux('display-message', '-p', '-t', launch.name, '#{session_id}'), session);
+        assert.equal(sshTmux('show-options', '-qv', '-t', session, '@hq_worktree'), launchId);
+        if (transport === 'terminal') {
+          const handle = await rpc('terminal:open', [launch.name, 90, 25, 'primary']);
+          await rpc('terminal:ready', [handle]);
+          await until('SSH preset starts in its new worktree', async () =>
+            (await rpc('terminal:history', [handle])).text.includes('SSH ISOLATED PRESET READY'));
+          await rpc('terminal:take', [handle]);
+          await rpc('stop', [launch.name, 'primary']);
+        } else {
+          const commandId = chatCommandFor(launch.name);
+          const sessionId = `chat-${commandId.replaceAll('-', '')}`;
+          const handle = await rpc('chat:open', [sessionId, 'primary']);
+          await until('deployed worker completed the isolated SSH create', async () =>
+            (await rpc('chat:receipt', [handle, commandId])).state === 'completed');
+          assert.equal((await rpc('chat:history', [handle, 0, 50])).session.model, task.model);
+          await rpc('chat:take', [handle]);
+          const stopId = randomUUID();
+          await rpc('chat:submit', [handle, { protocolVersion: 1, operation: 'stop',
+            commandId: stopId, sessionId, payload: {} }]);
+          await until('isolated SSH fixture stopped', async () =>
+            (await rpc('chat:receipt', [handle, stopId])).state === 'completed');
+          await rpc('chat:close', [handle]);
+        }
+      });
+      console.log('PASS production companion reconciles terminal and chat launches in isolated SSH worktrees');
+    }
     await survivors();
     await click(window, 'Pair a device');
     const [linkX, linkY] = await locate(window, 'Pairing link');

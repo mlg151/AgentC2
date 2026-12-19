@@ -530,7 +530,6 @@ pub async fn create_provider(
             ("@hq_preset_id", launch.preset_id),
             ("@hq_cwd", launch.cwd),
             ("@hq_roe", launch.roe_profile),
-            ("@hq_worktree", launch.worktree.unwrap_or_default()),
             ("@hq_chat_session_id", ""),
         ] {
             let actual = agentc2_core::terminal::session_option_checked(route, home, &id, option)
@@ -543,6 +542,7 @@ pub async fn create_provider(
                 );
             }
         }
+        let pending = verify_worktree_reservation(route, home, &id, launch.worktree).await?;
         let windows = agentc2_core::terminal::run_tmux_output(
             route,
             home,
@@ -554,6 +554,10 @@ pub async fn create_provider(
             .split(|byte| *byte == b'\n')
             .any(|window| window == launch.window.as_bytes())
         {
+            if let Some(operation_id) = pending {
+                authorize()?;
+                mark_launched_worktree(route, home, &id, operation_id).await?;
+            }
             Ok(())
         } else {
             Err("The previous launch could not be confirmed; inspect the session before trying again".into())
@@ -600,6 +604,8 @@ pub async fn create_provider(
             return Err(format!("The session could not be started: {error}"));
         }
     }
+    stamp_worktree_reservation(route, home, &id, launch.worktree).await?;
+    authorize()?;
     agentc2_core::terminal::run_tmux(
         route,
         home,
@@ -667,6 +673,50 @@ async fn mark_launched_worktree(
     })
 }
 
+async fn stamp_worktree_reservation(
+    route: agentc2_core::terminal::Route<'_>,
+    home: &std::path::Path,
+    id: &str,
+    worktree: Option<&str>,
+) -> Result<(), String> {
+    if let Some(operation) = worktree {
+        agentc2_core::terminal::run_tmux(
+            route,
+            home,
+            &["set-option", "-t", id, "@hq_worktree_pending", operation],
+        )
+        .await
+        .map_err(|error| format!("The worktree launch could not be reserved: {error}"))?;
+    }
+    Ok(())
+}
+
+async fn verify_worktree_reservation<'a>(
+    route: agentc2_core::terminal::Route<'_>,
+    home: &std::path::Path,
+    id: &str,
+    worktree: Option<&'a str>,
+) -> Result<Option<&'a str>, String> {
+    let marker = agentc2_core::terminal::session_option_checked(route, home, id, "@hq_worktree")
+        .await
+        .map_err(|error| error.to_string())?;
+    if marker.as_deref() == worktree {
+        return Ok(None);
+    }
+    if marker.is_none()
+        && let Some(operation) = worktree
+    {
+        let pending =
+            agentc2_core::terminal::session_option_checked(route, home, id, "@hq_worktree_pending")
+                .await
+                .map_err(|error| error.to_string())?;
+        if pending.as_deref() == Some(operation) {
+            return Ok(Some(operation));
+        }
+    }
+    Err("A different session already uses this launch identity; refresh sessions".into())
+}
+
 /// The deployed structured-chat create: a placeholder tmux session carrying
 /// the ownership metadata, then one worker command that starts the provider.
 /// The command ID is derived from the session name, so a same-name retry
@@ -705,7 +755,7 @@ pub async fn create_chat_session(
             ("@hq_chat_session_id", chat_session_id.as_str()),
             ("@hq_provider", plan.provider.as_str()),
             ("@hq_preset_id", plan.preset_id.as_str()),
-            ("@hq_worktree", worktree.unwrap_or_default()),
+            ("@hq_cwd", plan.cwd.as_str()),
         ] {
             let value = agentc2_core::terminal::session_option_checked(route, home, &id, option)
                 .await
@@ -714,7 +764,13 @@ pub async fn create_chat_session(
                 return Err("Managed session identity changed; refresh sessions".into());
             }
         }
-        return confirm_chat_create(host, &command_id).await;
+        let pending = verify_worktree_reservation(route, home, &id, worktree).await?;
+        confirm_chat_create(host, &command_id).await?;
+        if let Some(operation) = pending {
+            authorize()?;
+            mark_launched_worktree(route, home, &id, operation).await?;
+        }
+        return Ok(());
     }
     authorize()?;
     let id = {
@@ -752,6 +808,7 @@ pub async fn create_chat_session(
             .await
             .map_err(|error| format!("The chat session could not be stamped: {error}"))?;
         }
+        stamp_worktree_reservation(route, home, &id, worktree).await?;
         id
     };
     // One v1 create command, submitted exactly once. A lost acknowledgement is
@@ -770,6 +827,7 @@ pub async fn create_chat_session(
     if let Some(model) = &plan.model {
         payload["model"] = serde_json::Value::from(model.as_str());
     }
+    authorize()?;
     let submitted = crate::chat_connect::submit_chat_command(
         host.clone(),
         serde_json::json!({

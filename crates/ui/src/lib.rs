@@ -631,7 +631,9 @@ pub fn mount_preview(
                         on:input=move |event| create_cwd.set(event_target_value(&event))
                         on:keydown=move |event: leptos::ev::KeyboardEvent| {
                             if event.key() != "Enter" || !create_open.get_untracked()
-                                 || (create_isolate.get_untracked() && worktree.get_untracked().is_some_and(|api| api.read_only)) {
+                                 || (create_isolate.get_untracked() && !worktree_ui::isolated_launch_ready(
+                                     &create_cwd.get_untracked(), &create_base_ref.get_untracked(), &create_slug.get_untracked(),
+                                 )) {
                                 return;
                             }
                             event.prevent_default();
@@ -656,7 +658,7 @@ pub fn mount_preview(
                             ), selection, status);
                         } />
                     <label class="checkbox-label">
-                        <input type="checkbox" aria-label={move || if worktree.get().is_some_and(|api| api.read_only) { "SSH worktrees (read-only)" } else { "Isolate this task in a Git worktree" }}
+                        <input type="checkbox" aria-label="Isolate this task in a Git worktree"
                             checked=move || create_isolate.get()
                             on:change=move |event| {
                                 let checked = event_target_checked(&event);
@@ -679,7 +681,7 @@ pub fn mount_preview(
                                     });
                                 }
                             } />
-                        {move || if worktree.get().is_some_and(|api| api.read_only) { "SSH worktrees (read-only)" } else { "Isolate this task in a Git worktree" }}
+                        "Isolate this task in a Git worktree"
                     </label>
                     {move || create_isolate.get().then(|| view! {
                         <input type="text" aria-label="Base ref" maxlength="200"
@@ -729,7 +731,11 @@ pub fn mount_preview(
                                     .and_then(serde_json::Value::as_bool)
                                     .unwrap_or(false);
                                 let writable = worktree.get().is_some_and(|api| !api.read_only);
-                                let retry = writable.then(|| worktree_ui::retry_action(&state, sitrep_source)).flatten();
+                                let retry = if writable || !sitrep_source {
+                                    worktree_ui::retry_action(&state, sitrep_source)
+                                } else {
+                                    None
+                                };
                                 let archive = writable && worktree.get().is_some_and(|api| api.archive.is_some()) && worktree_ui::archive_enabled(
                                     owned,
                                     status_field("exists")
@@ -890,12 +896,11 @@ pub fn mount_preview(
                     }
                     disabled=move || {
                         create_isolate.get()
-                            && (worktree.get().is_some_and(|api| api.read_only)
-                                || !worktree_ui::isolated_launch_ready(
-                                    &create_cwd.get_untracked(),
-                                    &create_base_ref.get_untracked(),
-                                    &create_slug.get_untracked(),
-                                ))
+                            && !worktree_ui::isolated_launch_ready(
+                                &create_cwd.get(),
+                                &create_base_ref.get(),
+                                &create_slug.get(),
+                            )
                     }>"Start"</button>
                 </div>
                 <div class="preview-content" class:with-workspace=show_sidebar>

@@ -67,7 +67,7 @@ try:
     click('List tmux sessions')
     click('Attach to Packaged SSH worktree')
     click('Create a managed terminal session')
-    click('SSH worktrees (read-only)')
+    click('Isolate this task in a Git worktree')
     text('agentc2/packaged-review-')
     assert not control('Archive').getState().contains(pyatspi.STATE_SENSITIVE)
     for label, value in (
@@ -81,7 +81,8 @@ try:
         assert field.queryComponent().grabFocus(), label
         subprocess.run(['xdotool', 'key', 'ctrl+a'], check=True)
         subprocess.run(['xdotool', 'type', '--clearmodifiers', value], check=True)
-    assert not control('Start').getState().contains(pyatspi.STATE_SENSITIVE)
+    wait(lambda node: node.name == 'Start' and node.getRole() == pyatspi.ROLE_PUSH_BUTTON
+         and node.getState().contains(pyatspi.STATE_SENSITIVE))
     screenshot('worktree-list')
     click('Create a managed terminal session')
     click('Review worktree diff')

@@ -24,60 +24,18 @@ pub(super) struct Sandbox {
 
 impl Sandbox {
     pub(super) fn review() -> io::Result<Self> {
-        let git = system_git()?;
-        let filter = review_filter()?;
-        // ABI 3 includes truncation, which earlier Landlock policies cannot
-        // deny even when they deny ordinary write opens.
-        let abi = unsafe {
-            libc::syscall(
-                libc::SYS_landlock_create_ruleset,
-                0,
-                0,
-                LANDLOCK_CREATE_RULESET_VERSION,
-            )
-        };
-        if abi < 3 {
-            return Err(io::Error::other(
-                "Git review requires Linux Landlock ABI 3 or later",
-            ));
-        }
-        let writes = LANDLOCK_ACCESS_FS_WRITE_FILE
-            | LANDLOCK_ACCESS_FS_TRUNCATE
-            | LANDLOCK_ACCESS_FS_REMOVE_DIR
-            | LANDLOCK_ACCESS_FS_REMOVE_FILE
-            | LANDLOCK_ACCESS_FS_MAKE_CHAR
-            | LANDLOCK_ACCESS_FS_MAKE_DIR
-            | LANDLOCK_ACCESS_FS_MAKE_REG
-            | LANDLOCK_ACCESS_FS_MAKE_SOCK
-            | LANDLOCK_ACCESS_FS_MAKE_FIFO
-            | LANDLOCK_ACCESS_FS_MAKE_BLOCK
-            | LANDLOCK_ACCESS_FS_MAKE_SYM
-            | LANDLOCK_ACCESS_FS_REFER;
-        // Only the first attribute field is needed. Its size is supported by
-        // every ABI that admits the flags above.
-        let access = u64::from(writes);
-        let raw = unsafe {
-            libc::syscall(
-                libc::SYS_landlock_create_ruleset,
-                &access,
-                size_of::<u64>(),
-                0,
-            )
-        };
-        if raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // The syscall returned a new owned ruleset descriptor.
-        let rules = unsafe { OwnedFd::from_raw_fd(raw as i32) };
-        allow(
-            &rules,
-            Path::new("/dev/null"),
-            LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE,
-        )?;
         Ok(Self {
-            git,
-            rules: Arc::new(rules),
-            filter: filter.into(),
+            git: system_git()?,
+            rules: ruleset(&[])?,
+            filter: review_filter()?.into(),
+        })
+    }
+
+    pub(super) fn provision(&self, writable: &[&Path]) -> io::Result<Self> {
+        Ok(Self {
+            git: self.git.clone(),
+            rules: ruleset(writable)?,
+            filter: Arc::clone(&self.filter),
         })
     }
 
@@ -106,6 +64,12 @@ impl Sandbox {
                 "index.threads=1",
                 "-c",
                 "pack.threads=1",
+                "-c",
+                "checkout.workers=1",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "maintenance.auto=false",
             ]);
         // This closure runs after fork. It uses only raw syscalls, stack
         // values, and the descriptor opened by the parent. The parent-death
@@ -134,6 +98,69 @@ impl Sandbox {
         }
         command
     }
+}
+
+fn ruleset(writable: &[&Path]) -> io::Result<Arc<OwnedFd>> {
+    // ABI 3 includes truncation, which earlier Landlock policies cannot
+    // deny even when they deny ordinary write opens.
+    let abi = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            0,
+            0,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    if abi < 3 {
+        return Err(io::Error::other(
+            "Git review requires Linux Landlock ABI 3 or later",
+        ));
+    }
+    let writes = LANDLOCK_ACCESS_FS_WRITE_FILE
+        | LANDLOCK_ACCESS_FS_TRUNCATE
+        | LANDLOCK_ACCESS_FS_REMOVE_DIR
+        | LANDLOCK_ACCESS_FS_REMOVE_FILE
+        | LANDLOCK_ACCESS_FS_MAKE_CHAR
+        | LANDLOCK_ACCESS_FS_MAKE_DIR
+        | LANDLOCK_ACCESS_FS_MAKE_REG
+        | LANDLOCK_ACCESS_FS_MAKE_SOCK
+        | LANDLOCK_ACCESS_FS_MAKE_FIFO
+        | LANDLOCK_ACCESS_FS_MAKE_BLOCK
+        | LANDLOCK_ACCESS_FS_MAKE_SYM
+        | LANDLOCK_ACCESS_FS_REFER;
+    // Only the first attribute field is needed. Its size is supported by
+    // every ABI that admits the flags above.
+    let access = u64::from(writes);
+    let raw = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            &access,
+            size_of::<u64>(),
+            0,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // The syscall returned a new owned ruleset descriptor.
+    let rules = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+    allow(
+        &rules,
+        Path::new("/dev/null"),
+        LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE,
+    )?;
+    for path in writable {
+        let rights = LANDLOCK_ACCESS_FS_WRITE_FILE
+            | LANDLOCK_ACCESS_FS_TRUNCATE
+            | LANDLOCK_ACCESS_FS_MAKE_DIR
+            | LANDLOCK_ACCESS_FS_MAKE_REG
+            | LANDLOCK_ACCESS_FS_MAKE_SYM
+            | LANDLOCK_ACCESS_FS_REMOVE_FILE
+            | LANDLOCK_ACCESS_FS_REMOVE_DIR
+            | LANDLOCK_ACCESS_FS_REFER;
+        allow(&rules, path, rights)?;
+    }
+    Ok(Arc::new(rules))
 }
 
 fn review_filter() -> io::Result<Vec<libc::sock_filter>> {

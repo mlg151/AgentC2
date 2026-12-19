@@ -655,22 +655,37 @@ async fn launch_session(
         .as_ref()
         .is_some_and(|terminal| terminal.shared.is_some());
     ensure_unshared(shared)?;
+    let remote_worktree = request
+        .worktree
+        .as_ref()
+        .and_then(|_| preview.selected_chat_host());
     // The deployed createSession holds the host's history lock for the
     // whole action. The worktree provision, the session create, and the
     // confirmation are one serialized unit on the execution host, so a
     // concurrent launch, archive, or cleanup can never interleave with
     // them: two callers can never both receive `ready`, and archive can
     // never remove a directory between prepare and create.
-    // Remote provisioning is not admitted without durable create reconciliation.
     if request.worktree.is_some() {
-        super::worktree_ops::require_local(preview.route())?;
-        check_local_preset(
-            &settings,
-            request.preset_id.as_deref(),
-            request.provider.as_deref().unwrap_or_default(),
-        )?;
+        let provider = request.provider.as_deref().unwrap_or_default();
+        if remote_worktree.is_some() {
+            if let Some(preset_id) = request.preset_id.as_deref() {
+                let preset = workspace_preset_raw(&settings, preset_id, provider)
+                    .ok_or("Launch preset is unavailable")?;
+                if let Some(preset_host) = preset["hostId"].as_str().filter(|id| !id.is_empty())
+                    && Some(preset_host) != host_id
+                {
+                    return Err("Launch preset belongs to a different host".into());
+                }
+            }
+        } else {
+            check_local_preset(&settings, request.preset_id.as_deref(), provider)?;
+        }
     }
-    let mut _history_lock = Some(lock_launch_history(preview).await?);
+    let mut _history_lock = if remote_worktree.is_none() {
+        Some(lock_launch_history(preview).await?)
+    } else {
+        None
+    };
     // One operation identity through retry: the dialog's launch ID fixes the
     // managed name, so a retry reconciles the same session instead of minting
     // a fresh one while a partial launch may still be running.
@@ -741,6 +756,42 @@ async fn launch_session(
             Some(operation_id.to_owned())
         }
     };
+    let prepare_remote_chat = if remote_worktree.is_some() && plan.window == "chat" {
+        agentc2_core::terminal::session_presence(preview.route(), &preview.home, &name)
+            .await
+            .map_err(|error| error.to_string())?
+            .is_none()
+    } else {
+        false
+    };
+    if prepare_remote_chat {
+        // SDK preparation may take several minutes. Complete it before
+        // holding the SSH history lock for Git and session dispatch.
+        check()?;
+        verify_chat_launch(preview, &plan.provider, phone.is_some()).await?;
+    }
+    if remote_worktree.is_some() && plan.install_hook {
+        check()?;
+        // Hook installation takes its own history lock on the SSH host.
+        // Finish that step before opening the worktree launch lease.
+        let existing =
+            agentc2_core::terminal::session_presence(preview.route(), &preview.home, &name)
+                .await
+                .map_err(|error| error.to_string())?;
+        let hook = if existing.is_none() {
+            Some(install_remote_hook(preview, preset, &request, &plan, &name).await?)
+        } else {
+            None
+        };
+        plan = super::session_ops::provider_plan_with_hook(
+            &request,
+            &presets,
+            &shell,
+            host_roe,
+            hook.as_deref(),
+        )?;
+    }
+    let mut lease = None;
     if let Some(operation_id) = &worktree_operation {
         let worktree = request
             .worktree
@@ -757,7 +808,7 @@ async fn launch_session(
             20000,
         );
         check()?;
-        let prepared = super::worktree_ops::prepare_launch(
+        let mut payload = super::worktree_ops::prepare_payload(
             operation_id,
             worktree,
             &plan.provider,
@@ -769,7 +820,29 @@ async fn launch_session(
             } else {
                 "terminal"
             },
-        )?;
+        );
+        let prepared = if let Some((target, port)) = remote_worktree.as_ref() {
+            let target = target.clone();
+            let port = *port;
+            if let Some(model) = &plan.model {
+                payload["model"] = serde_json::json!(model);
+            }
+            let (locked, prepared) = tauri::async_runtime::spawn_blocking(move || {
+                let locked = agentc2_host::worktree_remote::LaunchLease::open(&target, port)?;
+                let prepared = locked.prepare(&payload)?;
+                Ok::<_, String>((locked, prepared))
+            })
+            .await
+            .map_err(|_| "The remote worktree launch could not be started".to_owned())??;
+            lease = Some(Arc::new(locked));
+            prepared
+        } else {
+            super::worktree_ops::prepare_launch(&payload)?
+        };
+        if prepared["name"] != name || prepared["worktree"]["operationId"] != operation_id.as_str()
+        {
+            return Err("The worktree result does not match this launch".into());
+        }
         if prepared.get("launched") == Some(&serde_json::Value::Bool(true)) {
             // The managed session already exists and is active: attach to it
             // instead of creating a second agent.
@@ -777,9 +850,16 @@ async fn launch_session(
         }
         plan.cwd = prepared["worktree"]["path"]
             .as_str()
-            .unwrap_or_default()
+            .filter(|path| {
+                path.starts_with('/') && path.len() <= 4096 && !path.chars().any(char::is_control)
+            })
+            .ok_or("The execution host did not return an isolated checkout")?
             .to_owned();
     }
+    let launch_check = || {
+        check()?;
+        lease.as_ref().map_or(Ok(()), |lease| lease.check())
+    };
     if plan.cwd.is_empty() {
         plan.cwd = launch_home(preview.route(), &preview.home).await?;
     }
@@ -787,19 +867,10 @@ async fn launch_session(
     // Structured chat is offered only when the worker reports support; the
     // refusal names the Terminal fallback, exactly as deployed.
     if plan.window == "chat" {
-        let host = preview.chat_host();
-        check()?;
-        let prepare = phone.map(|_| plan.provider.clone());
-        let reports = crate::chat_connect::chat_worker_capabilities(host, prepare)
-            .await
-            .map_err(|error| {
-                format!(
-                    "{error}. Select Terminal in the launch dialog to use the existing CLI flow."
-                )
-            })?;
-        let reports: Vec<agentc2_core::launch::Capability> = serde_json::from_value(reports)
-            .map_err(|_| "Worker did not report the full provider capability set".to_owned())?;
-        agentc2_core::launch::require_chat_capability(&plan.provider, "chat", &reports)?;
+        launch_check()?;
+        if !prepare_remote_chat {
+            verify_chat_launch(preview, &plan.provider, phone.is_some() && lease.is_none()).await?;
+        }
         // The deployed structured chat: a stamped placeholder plus one worker
         // command. The terminal view opens on the placeholder like any other
         // managed session.
@@ -810,18 +881,18 @@ async fn launch_session(
             &plan,
             request.conversation_id.as_deref(),
             worktree_operation.as_deref(),
-            check,
+            launch_check,
         )
         .await?;
         if let Some(operation_id) = &worktree_operation {
             // The worker receipt has confirmed this create.
-            super::worktree_ops::confirm(operation_id, &name)?;
+            confirm_worktree_launch(lease.as_ref(), operation_id, &name).await?;
         }
         // A created session is reported even when the attach fails: the user
         // must never retry a launch that already exists on the host.
         return Ok(attach_launched(preview, name, phone.is_none(), false).await);
     }
-    if plan.install_hook && helper_hook {
+    if plan.install_hook && helper_hook && remote_worktree.is_none() {
         let presence =
             agentc2_core::terminal::session_presence(preview.route(), &preview.home, &name)
                 .await
@@ -873,6 +944,7 @@ async fn launch_session(
             )?;
         }
     } else if plan.install_hook
+        && !helper_hook
         && agentc2_core::terminal::session_presence(preview.route(), &preview.home, &name)
             .await
             .map_err(|error| error.to_string())?
@@ -892,16 +964,58 @@ async fn launch_session(
         preset_id: &plan.preset_id,
         worktree: worktree_operation.as_deref(),
     };
-    super::session_ops::create_provider(preview.route(), &preview.home, &name, &launch, check)
-        .await?;
+    super::session_ops::create_provider(
+        preview.route(),
+        &preview.home,
+        &name,
+        &launch,
+        launch_check,
+    )
+    .await?;
     if let Some(operation_id) = &worktree_operation {
-        super::worktree_ops::confirm(operation_id, &name)?;
+        confirm_worktree_launch(lease.as_ref(), operation_id, &name).await?;
     }
     // Attach through the same path as an existing session, so control and the
     // phone work. Do not pre-seed the attachment: the attach validates against
     // the live inventory. This preview created the session, so the attachment
     // carries the managed flag that authorizes stopping it.
     Ok(attach_launched(preview, name, phone.is_none(), true).await)
+}
+
+async fn verify_chat_launch(
+    preview: &Preview,
+    provider: &str,
+    prepare: bool,
+) -> Result<(), String> {
+    let reports = crate::chat_connect::chat_worker_capabilities(
+        preview.chat_host(),
+        prepare.then(|| provider.to_owned()),
+    )
+    .await
+    .map_err(|error| {
+        format!("{error}. Select Terminal in the launch dialog to use the existing CLI flow.")
+    })?;
+    let reports: Vec<agentc2_core::launch::Capability> = serde_json::from_value(reports)
+        .map_err(|_| "Worker did not report the full provider capability set".to_owned())?;
+    agentc2_core::launch::require_chat_capability(provider, "chat", &reports)
+}
+
+async fn confirm_worktree_launch(
+    lease: Option<&Arc<agentc2_host::worktree_remote::LaunchLease>>,
+    operation_id: &str,
+    name: &str,
+) -> Result<(), String> {
+    if let Some(lease) = lease {
+        let lease = Arc::clone(lease);
+        let operation_id = operation_id.to_owned();
+        let name = name.to_owned();
+        tauri::async_runtime::spawn_blocking(move || lease.confirm(&operation_id, &name))
+            .await
+            .map_err(|_| "The remote worktree launch could not be confirmed".to_owned())??;
+    } else {
+        super::worktree_ops::confirm(operation_id, name)?;
+    }
+    Ok(())
 }
 
 async fn lock_launch_history(

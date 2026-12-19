@@ -18,7 +18,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::{
         ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -752,7 +752,11 @@ impl Service {
             .and_then(Value::as_str)
             .unwrap_or("HEAD");
         let path = Path::new(path_text);
-        let active = run_tolerant(Program::Tmux, &["has-session", "-t", name], TMUX_TIMEOUT).0 == 0;
+        let active = if self.sandbox.is_some() {
+            tmux_identity(name)?.is_some()
+        } else {
+            run_tolerant(Program::Tmux, &["has-session", "-t", name], TMUX_TIMEOUT).0 == 0
+        };
         let token = wt::token(operation_id);
         let repository_digest = wt::sha256_hex(repository.as_bytes());
         let expected = self
@@ -1240,10 +1244,25 @@ impl Service {
         }
         let mut record = record.ok_or("Worktree ownership record is invalid".to_owned())?;
         let mut status = self.state(&record, true)?;
-        if status.get("exists").and_then(Value::as_bool) != Some(true) {
-            if record.get("state").and_then(Value::as_str) != Some("provisioning") {
-                return Err("Owned worktree is missing; inspect before retrying".to_owned());
+        let missing = status["exists"] != true;
+        if missing && status["active"] == true {
+            return Err("Tmux name belongs to a different session; inspect before retrying".into());
+        }
+        if missing && record["state"] != "provisioning" {
+            return Err("Owned worktree is missing; inspect before retrying".to_owned());
+        }
+        if let Some(sandbox) = &self.sandbox
+            && record["state"] == "provisioning"
+            && status["active"] != true
+        {
+            if !missing && status["owned"] != true {
+                return Err(
+                    "Worktree ownership cannot be verified; inspect before retrying".to_owned(),
+                );
             }
+            self.provision_over_ssh(sandbox, &record, missing)?;
+            status = self.state(&record, true)?;
+        } else if missing {
             let parent = derived
                 .path
                 .parent()
@@ -1355,9 +1374,18 @@ impl Service {
             }
         }
         if status.get("active").and_then(Value::as_bool) == Some(true) {
-            if tmux_option(&name, "@hq_worktree") != operation_id
-                || tmux_option(&name, "@hq_cwd") != path_text
+            let id =
+                tmux_identity(&name)?.ok_or("The managed session changed; refresh sessions")?;
+            let marker = archive_session_option(&id, "@hq_worktree")?;
+            let directory = archive_session_option(&id, "@hq_cwd")?;
+            if record["state"] == "ready"
+                && marker.is_empty()
+                && directory == path_text
+                && archive_session_option(&id, "@hq_worktree_pending")? == operation_id
             {
+                return Ok(json!({"name": name, "worktree": record, "launched": false}));
+            }
+            if marker != operation_id || directory != path_text {
                 return Err(
                     "Tmux name belongs to a different session; inspect before retrying".to_owned(),
                 );
@@ -1439,6 +1467,133 @@ impl Service {
         Ok(json!({"name": name, "worktree": record, "launched": false}))
     }
 
+    fn provision_over_ssh(
+        &self,
+        sandbox: &Sandbox,
+        record: &Value,
+        missing: bool,
+    ) -> Result<(), String> {
+        let repository = record["repository"]
+            .as_str()
+            .ok_or("Invalid worktree repository")?;
+        let branch = record["branch"].as_str().ok_or("Invalid worktree branch")?;
+        let path = record["path"].as_str().ok_or("Invalid worktree path")?;
+        let checkout = Path::new(path);
+        let base = base_commit_text(record)?;
+        let git_dir = git(
+            self.git_program(),
+            &["-C", repository, "rev-parse", "--absolute-git-dir"],
+            STATE_TIMEOUT,
+        )?;
+        let git_dir = Path::new(&git_dir)
+            .canonicalize()
+            .map_err(|error| format!("Git administration directory is unavailable: {error}"))?;
+        let scoped = |paths: &[&Path]| {
+            sandbox
+                .provision(paths)
+                .map_err(|error| format!("SSH Git isolation is unavailable: {error}"))
+        };
+        if missing {
+            let parent = checkout
+                .parent()
+                .ok_or("Invalid worktree storage directory")?;
+            for directory in [&self.root.join("paths"), parent] {
+                match fs::DirBuilder::new().mode(0o700).create(directory) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => {
+                        return Err(format!("Owned worktree could not be created: {error}"));
+                    }
+                }
+                if directory.canonicalize().ok().as_deref() != Some(directory)
+                    || !directory.metadata().is_ok_and(|value| {
+                        value.is_dir()
+                            && value.uid() == getuid().as_raw()
+                            && value.mode() & 0o022 == 0
+                    })
+                {
+                    return Err("Worktree storage directory is unsafe".to_owned());
+                }
+            }
+            let registration = scoped(&[&git_dir, parent])?;
+            let program = Program::Git(Some(&registration));
+            let reference = format!("refs/heads/{branch}");
+            let present = run_tolerant(
+                self.git_program(),
+                &[
+                    "-C", repository, "show-ref", "--verify", "--quiet", &reference,
+                ],
+                SHORT_TIMEOUT,
+            );
+            match present.0 {
+                0 if git(
+                    self.git_program(),
+                    &["-C", repository, "rev-parse", "--verify", &reference],
+                    SHORT_TIMEOUT,
+                )? != base =>
+                {
+                    return Err("Existing task branch changed; inspect before retrying".to_owned());
+                }
+                0 => {}
+                1 => {
+                    git(
+                        program,
+                        &["-C", repository, "branch", "--no-track", branch, &base],
+                        LONG_TIMEOUT,
+                    )?;
+                }
+                _ => {
+                    return Err(
+                        "The task branch could not be verified; inspect before retrying".to_owned(),
+                    );
+                }
+            }
+            // Register the existing branch without running Git's checkout
+            // subprocesses. Populate and reconcile it with a separate builtin.
+            git(
+                program,
+                &[
+                    "-C",
+                    repository,
+                    "worktree",
+                    "add",
+                    "--quiet",
+                    "--no-checkout",
+                    path,
+                    branch,
+                ],
+                LONG_TIMEOUT,
+            )?;
+        }
+        if self.state(record, false)?["owned"] != true
+            || git(
+                self.git_program(),
+                &["-C", path, "rev-parse", "HEAD"],
+                STATE_TIMEOUT,
+            )? != base
+        {
+            return Err("Worktree checkout changed; inspect before retrying".to_owned());
+        }
+        let admin = git(
+            self.git_program(),
+            &["-C", path, "rev-parse", "--absolute-git-dir"],
+            STATE_TIMEOUT,
+        )?;
+        let admin = Path::new(&admin)
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        if admin.parent() != Some(git_dir.join("worktrees").as_path()) {
+            return Err("Worktree checkout changed; inspect before retrying".to_owned());
+        }
+        let writer = scoped(&[&admin, checkout])?;
+        git(
+            Program::Git(Some(&writer)),
+            &["-C", path, "read-tree", "-m", "-u", &base],
+            LONG_TIMEOUT,
+        )?;
+        Ok(())
+    }
+
     /// Mark the record `launched` once the caller's create step produced a
     /// tmux session carrying the worktree identity. The identity check is
     /// the deployed reconciliation: a mismatched name is never adopted.
@@ -1466,19 +1621,14 @@ impl Service {
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or("Owned worktree is unavailable".to_owned())?;
-            let (code, identity, _) = run_tolerant(
-                Program::Tmux,
-                &[
-                    "display-message",
-                    "-p",
-                    "-t",
-                    name,
-                    "#{session_name}\n#{@hq_worktree}\n#{@hq_cwd}",
-                ],
-                TMUX_TIMEOUT,
-            );
-            if code != 0 || identity != format!("{name}\n{operation_id}\n{path_text}\n").as_bytes()
-            {
+            let matches = match tmux_identity(name)? {
+                Some(id) => {
+                    archive_session_option(&id, "@hq_worktree")? == operation_id
+                        && archive_session_option(&id, "@hq_cwd")? == path_text
+                }
+                None => false,
+            };
+            if !matches {
                 return Err(
                     "Exact managed tmux session could not be confirmed; no launch was replayed"
                         .to_owned(),

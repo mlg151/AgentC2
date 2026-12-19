@@ -45,6 +45,18 @@ impl PhoneLaunchRequest {
         if launch.recover_sitrep {
             return Err("Recover this SitRep from the desktop".into());
         }
+        if let Some(worktree) = &launch.worktree
+            && !worktree.as_object().is_some_and(|task| {
+                task.keys().all(|key| {
+                    matches!(
+                        key.as_str(),
+                        "operationId" | "repository" | "baseRef" | "slug"
+                    )
+                })
+            })
+        {
+            return Err("Invalid isolated task".into());
+        }
         if launch.cwd.contains('\0')
             || launch.cwd.len() > 4096
             || launch

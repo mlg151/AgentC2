@@ -13,8 +13,6 @@ const UNSUPPORTED: &str = "Isolated worktree launches are only available on Linu
 use agentc2_core::terminal::Route;
 pub(super) use agentc2_host::worktree_remote::Action;
 
-const SSH_GAP: &str = "SSH isolated launch and companion worktree dispatch are unavailable in this build; use a local route.";
-
 /// The hunk mutation binds to the session that demonstrably carries the
 /// record: the named session must exist on the selected route and its
 /// worktree marker must name this operation. A stale or foreign session
@@ -49,7 +47,9 @@ pub(super) async fn assert_hunk_owner(
 pub(super) fn require_local(route: Route<'_>) -> Result<(), String> {
     match route {
         Route::Local => Ok(()),
-        Route::Ssh { .. } => Err(SSH_GAP.to_owned()),
+        Route::Ssh { .. } => {
+            Err("This worktree action requires a local execution host.".to_owned())
+        }
     }
 }
 
@@ -110,7 +110,7 @@ fn service() -> Result<agentc2_host::worktree::Service, String> {
 /// so the caller must not create a second one. A retry re-runs this call,
 /// which only reads state: an uncertain mutation is never replayed.
 #[allow(clippy::too_many_arguments)]
-pub fn prepare_launch(
+pub(super) fn prepare_payload(
     operation_id: &str,
     worktree: &Value,
     provider: &str,
@@ -118,40 +118,35 @@ pub fn prepare_launch(
     preset: Option<&Value>,
     instructions: &str,
     transport: &str,
-) -> Result<Value, String> {
+) -> Value {
+    json!({
+        "operationId": operation_id,
+        "repository": worktree.get("repository").cloned().unwrap_or(Value::Null),
+        "baseRef": worktree.get("baseRef").cloned().unwrap_or(Value::Null),
+        "slug": worktree.get("slug").cloned().unwrap_or(Value::Null),
+        "provider": provider,
+        "title": title,
+        "preset": preset.cloned().unwrap_or(Value::Null),
+        "instructions": instructions,
+        "transport": transport,
+        "sitrep": worktree.get("sitrep").cloned().unwrap_or(Value::Null),
+        "expectedWorktreeRevision": worktree
+            .get("expectedWorktreeRevision")
+            .cloned()
+            .unwrap_or(Value::Null),
+        "recoverSitrep": worktree.get("recoverSitrep").cloned().unwrap_or(Value::Null),
+        "rustExerciseId": worktree.get("rustExerciseId").cloned().unwrap_or(Value::Null),
+    })
+}
+
+pub(super) fn prepare_launch(payload: &Value) -> Result<Value, String> {
     #[cfg(target_os = "linux")]
     {
-        let payload = json!({
-            "operationId": operation_id,
-            "repository": worktree.get("repository").cloned().unwrap_or(Value::Null),
-            "baseRef": worktree.get("baseRef").cloned().unwrap_or(Value::Null),
-            "slug": worktree.get("slug").cloned().unwrap_or(Value::Null),
-            "provider": provider,
-            "title": title,
-            "preset": preset.cloned().unwrap_or(Value::Null),
-            "instructions": instructions,
-            "transport": transport,
-            "sitrep": worktree.get("sitrep").cloned().unwrap_or(Value::Null),
-            "expectedWorktreeRevision": worktree
-                .get("expectedWorktreeRevision")
-                .cloned()
-                .unwrap_or(Value::Null),
-            "recoverSitrep": worktree.get("recoverSitrep").cloned().unwrap_or(Value::Null),
-            "rustExerciseId": worktree.get("rustExerciseId").cloned().unwrap_or(Value::Null),
-        });
-        service()?.prepare(&payload)
+        service()?.prepare(payload)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (
-            operation_id,
-            worktree,
-            provider,
-            title,
-            preset,
-            instructions,
-            transport,
-        );
+        let _ = payload;
         Err(UNSUPPORTED.to_owned())
     }
 }

@@ -1,11 +1,13 @@
 """Serve the v1 test adapter on the disposable SSH host until stdin closes."""
 
 import base64
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import pwd
+import re
 import shutil
 import signal
 import socket
@@ -95,6 +97,53 @@ def stop_worker(root, worker):
             worker.wait(timeout=3)
 
 
+def git(repository, *args):
+    subprocess.run(["git", "-C", repository, *args], check=True, stdout=subprocess.DEVNULL, timeout=8)
+
+
+def fixture_tasks(home, repository):
+    worktrees = home / ".cache" / "agent-hq" / "worktrees"
+    token = hashlib.sha256(str(repository).encode()).hexdigest()[:16]
+    for entry in (worktrees / "records").glob("*.json"):
+        if entry.is_symlink() or not re.fullmatch(r"[a-f0-9]{32}", entry.stem):
+            continue
+        record = json.loads(entry.read_text())
+        path = worktrees / "paths" / token / entry.stem
+        if (record.get("repository") == str(repository) and record.get("path") == str(path)
+                and record.get("operationId") == entry.stem):
+            yield entry, record, path
+
+
+def recover_fixture_task(home, repository, operation):
+    record_path, record, _path = next(row for row in fixture_tasks(home, repository)
+                                     if row[0].stem == operation)
+    if record["state"] != "launched":
+        raise RuntimeError("The fixture task had not been confirmed")
+    # Recreate the narrow window between dispatch and its saved confirmation.
+    record["state"] = "ready"
+    temporary = record_path.with_suffix(".fixture-ready")
+    temporary.write_text(json.dumps(record))
+    temporary.replace(record_path)
+    return True
+
+
+def clean_fixture_tasks(home, repository):
+    for entry, record, path in fixture_tasks(home, repository):
+        sessions = subprocess.run(["tmux", "list-sessions", "-F", "#{session_id}|#{session_name}"],
+                                  capture_output=True, text=True, timeout=5)
+        for line in sessions.stdout.splitlines():
+            session, _, name = line.partition("|")
+            if name != record.get("name") or not re.fullmatch(r"\$[0-9]+", session):
+                continue
+            cwd = subprocess.run(["tmux", "show-options", "-qv", "-t", session, "@hq_cwd"],
+                                 capture_output=True, text=True, timeout=5)
+            if cwd.stdout.rstrip("\n") == str(path):
+                subprocess.run(["tmux", "kill-session", "-t", session], check=True, timeout=5)
+        if path.exists():
+            git(repository, "worktree", "remove", "--force", str(path))
+        entry.unlink()
+
+
 def main():
     home = isolated_home()
     payload = json.loads(sys.stdin.buffer.readline(8_000_001))
@@ -106,6 +155,15 @@ def main():
     backup = parent / (".companion-probe-backup-" + uuid.uuid4().hex)
     with tempfile.TemporaryDirectory(prefix=".companion-ssh-", dir=home) as stage:
         stage = Path(stage)
+        repository = stage / "repository"
+        repository.mkdir()
+        git(repository, "init", "-q")
+        (repository / "README.md").write_text("SSH isolated fixture\n")
+        git(repository, "add", "README.md")
+        git(repository, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Fixture")
+        preset = stage / "terminal-preset"
+        preset.write_text("#!/bin/sh\nprintf 'SSH ISOLATED PRESET READY\\n'\nexec sleep 600\n")
+        preset.chmod(0o700)
         with tarfile.open(fileobj=io.BytesIO(base64.b64decode(payload["archive"], validate=True)), mode="r:gz") as archive:
             archive.extractall(stage, filter="data")
         if root.exists() or root.is_symlink():
@@ -130,11 +188,18 @@ def main():
                         raise RuntimeError(receipt["error"])
                     return receipt if receipt["state"] == "completed" else None
                 receipt = poll(completed)
-                print(json.dumps(dict(health=rpc(root, "health"), sessionId=receipt["sessionId"])),
+                print(json.dumps(dict(health=rpc(root, "health"), sessionId=receipt["sessionId"],
+                                      repository=str(repository), preset=str(preset))),
                       flush=True)
-                sys.stdin.buffer.read(1)
+                while line := sys.stdin.buffer.readline(4096):
+                    request = json.loads(line)
+                    result = recover_fixture_task(home, repository, request["operationId"])
+                    print(json.dumps(result), flush=True)
             finally:
-                stop_worker(root, worker)
+                try:
+                    stop_worker(root, worker)
+                finally:
+                    clean_fixture_tasks(home, repository)
         finally:
             if root.is_symlink() or root.stat().st_ino != inode:
                 raise RuntimeError("The isolated worker directory changed during the probe")

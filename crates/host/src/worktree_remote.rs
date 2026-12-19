@@ -1,20 +1,32 @@
 //! One exchange with a manually installed, matching Linux worktree helper.
 //! The caller supplies the explicit execution route, never a payload field.
 
-use std::{sync::OnceLock, time::Duration};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
 
-use serde_json::Value;
-#[cfg(any(target_os = "linux", test))]
-use serde_json::json;
+use serde_json::{Value, json};
+#[cfg(target_os = "linux")]
+use std::io;
 
 use crate::chat_remote::{Invocation, run_output, ssh_args};
 
 pub const MODE: &str = "worktree-ssh";
 const INPUT_LIMIT: usize = 16 * 1024;
-#[cfg(target_os = "linux")]
 const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
+const LAUNCH_INPUT_LIMIT: usize = 256 * 1024;
 #[cfg(target_os = "linux")]
 pub const HOST_DEADLINE: Duration = Duration::from_secs(45);
+#[cfg(target_os = "linux")]
+pub const LAUNCH_DEADLINE: Duration = Duration::from_secs(300);
+pub const LAUNCH_MODE: &str = "launch";
 const UNAVAILABLE: &str = "SSH worktree helper unavailable; install the matching agentc2-host on the configured host's PATH";
 
 /// The private route protocol and the source fingerprint for its worktree implementation.
@@ -70,6 +82,16 @@ fn invocation(
     action: Action,
     payload: &Value,
 ) -> Result<Invocation, String> {
+    let stdin = serde_json::to_vec(payload).map_err(|error| error.to_string())?;
+    if stdin.len() > INPUT_LIMIT {
+        return Err("SSH worktree request exceeds the size limit".to_owned());
+    }
+    let mut invocation = helper(target, port, action.wire())?;
+    invocation.stdin = stdin;
+    Ok(invocation)
+}
+
+fn helper(target: &str, port: u16, action: &str) -> Result<Invocation, String> {
     if target.len() > 255
         || !target
             .as_bytes()
@@ -83,6 +105,11 @@ fn invocation(
     }
     let mut args = ssh_args(target, port).map_err(|error| error.to_string())?;
     args.truncate(args.len() - 3); // Replace target and the Python helper command.
+    if action == LAUNCH_MODE {
+        args.extend(
+            ["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"].map(str::to_owned),
+        );
+    }
     args.extend(
         [
             "-T",
@@ -97,21 +124,17 @@ fn invocation(
             "agentc2-host",
             MODE,
             protocol(),
-            action.wire(),
+            action,
         ]
         .map(str::to_owned),
     );
-    let stdin = serde_json::to_vec(payload).map_err(|error| error.to_string())?;
-    if stdin.len() > INPUT_LIMIT {
-        return Err("SSH worktree request exceeds the size limit".to_owned());
-    }
     Ok(Invocation {
         binary: agentc2_core::terminal::ssh_binary()
             .into_os_string()
             .into_string()
             .map_err(|_| "Invalid system SSH executable path".to_owned())?,
         args,
-        stdin,
+        stdin: Vec::new(),
     })
 }
 
@@ -127,8 +150,12 @@ pub fn request(target: &str, port: u16, action: Action, payload: &Value) -> Resu
         .map_err(|error| unavailable(&error.to_string().chars().take(500).collect::<String>()))?;
     let response: Value =
         serde_json::from_slice(&output).map_err(|_| unavailable("invalid response"))?;
+    result(response)
+}
+
+fn result(response: Value) -> Result<Value, String> {
     if response["protocol"] != protocol() {
-        return Err(unavailable("helper build or protocol mismatch"));
+        return Err(format!("{UNAVAILABLE}: helper build or protocol mismatch"));
     }
     if let Some(error) = response["error"].as_str() {
         return Err(error.to_owned());
@@ -136,7 +163,215 @@ pub fn request(target: &str, port: u16, action: Action, payload: &Value) -> Resu
     response
         .get("result")
         .cloned()
-        .ok_or_else(|| unavailable("missing result"))
+        .ok_or_else(|| format!("{UNAVAILABLE}: missing result"))
+}
+
+/// Keeps the remote history lock for provisioning, tmux/worker launch, and
+/// confirmation on one connection. Each request is sent at most once.
+pub struct LaunchLease {
+    child: Child,
+    requests: Option<mpsc::Sender<Vec<u8>>>,
+    replies: Mutex<mpsc::Receiver<Result<Value, String>>>,
+    connected: Arc<AtomicBool>,
+}
+
+impl LaunchLease {
+    pub fn open(target: &str, port: u16) -> Result<Self, String> {
+        let invocation = helper(target, port, LAUNCH_MODE)?;
+        let mut child = Command::new(&invocation.binary)
+            .args(&invocation.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("{UNAVAILABLE}: {error}"))?;
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let (requests, next_request) = mpsc::channel::<Vec<u8>>();
+        let (next_reply, replies) = mpsc::sync_channel(1);
+        let connected = Arc::new(AtomicBool::new(true));
+        let live = Arc::clone(&connected);
+        std::thread::spawn(move || {
+            for frame in next_request {
+                if stdin.write_all(&frame).is_err() {
+                    break;
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            loop {
+                match read_frame(&mut stdout, OUTPUT_LIMIT) {
+                    Ok(Some(reply)) => {
+                        if next_reply.send(Ok(reply)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        let _ = next_reply.send(Err(error));
+                        break;
+                    }
+                }
+            }
+            live.store(false, Ordering::Release);
+        });
+        let lease = Self {
+            child,
+            requests: Some(requests),
+            replies: Mutex::new(replies),
+            connected,
+        };
+        if lease.receive(Duration::from_secs(25))? != json!("locked") {
+            return Err("The remote worktree launch lock could not be verified".into());
+        }
+        Ok(lease)
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if self.connected.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err("The remote worktree launch lock disconnected; reconcile before retrying".into())
+        }
+    }
+
+    pub fn prepare(&self, payload: &Value) -> Result<Value, String> {
+        self.exchange("prepare", payload, Duration::from_secs(100))
+    }
+
+    pub fn confirm(&self, operation: &str, name: &str) -> Result<Value, String> {
+        let payload = json!({"operationId": operation, "name": name});
+        self.exchange("confirm", &payload, Duration::from_secs(25))
+    }
+
+    fn exchange(&self, action: &str, payload: &Value, timeout: Duration) -> Result<Value, String> {
+        self.check()?;
+        let mut frame = serde_json::to_vec(&json!({"action": action, "payload": payload}))
+            .map_err(|error| error.to_string())?;
+        if frame.len() > LAUNCH_INPUT_LIMIT {
+            return Err("SSH worktree launch request exceeds the size limit".into());
+        }
+        frame.push(b'\n');
+        self.requests
+            .as_ref()
+            .expect("live request sender")
+            .send(frame)
+            .map_err(
+                |_| "The remote worktree launch lock disconnected; reconcile before retrying",
+            )?;
+        self.receive(timeout)
+    }
+
+    fn receive(&self, timeout: Duration) -> Result<Value, String> {
+        let replies = self
+            .replies
+            .lock()
+            .map_err(|_| "The remote worktree launch reply is unavailable")?;
+        let envelope = replies.recv_timeout(timeout).map_err(|_| {
+            format!("{UNAVAILABLE}: worktree launch reply unavailable; reconcile before retrying")
+        })??;
+        result(envelope)
+    }
+}
+
+impl Drop for LaunchLease {
+    fn drop(&mut self) {
+        self.requests.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn read_frame(reader: &mut impl BufRead, limit: usize) -> Result<Option<Value>, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take((limit + 1) as u64)
+        .read_until(b'\n', &mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    if bytes.len() > limit || bytes.last() != Some(&b'\n') {
+        return Err("Invalid or oversized SSH worktree launch frame".into());
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| "Invalid SSH worktree launch response".into())
+}
+
+#[cfg(target_os = "linux")]
+pub fn serve_launch(
+    version: &str,
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> io::Result<()> {
+    fn answer(output: &mut impl Write, result: Result<Value, String>) -> io::Result<()> {
+        let response = match result {
+            Ok(result) => json!({"protocol": protocol(), "result": result}),
+            Err(error) => json!({"protocol": protocol(), "error": error}),
+        };
+        write_response(&response, &mut *output)?;
+        output.write_all(b"\n")?;
+        output.flush()
+    }
+    if version != protocol() {
+        return answer(&mut output, Err(UNAVAILABLE.into()));
+    }
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return answer(&mut output, Err("Worktree storage is unavailable".into()));
+    };
+    let Some(root) = crate::worktree::default_root() else {
+        return answer(&mut output, Err("Worktree storage is unavailable".into()));
+    };
+    let _lock = match crate::history_lock::acquire_local(&home) {
+        Ok(lock) => lock,
+        Err(error) => return answer(&mut output, Err(error.to_string())),
+    };
+    let service = match crate::worktree::Service::open_ssh_review(root) {
+        Ok(service) => service,
+        Err(error) => return answer(&mut output, Err(error)),
+    };
+    answer(&mut output, Ok(json!("locked")))?;
+    let prepare = match read_frame(&mut input, LAUNCH_INPUT_LIMIT + 1) {
+        Ok(Some(frame)) if frame["action"] == "prepare" => frame,
+        Ok(None) => return Ok(()),
+        _ => {
+            return answer(
+                &mut output,
+                Err("Expected one worktree prepare request".into()),
+            );
+        }
+    };
+    if !prepare["payload"]["sitrep"].is_null() {
+        return answer(
+            &mut output,
+            Err("SSH SitRep transfers are unavailable".into()),
+        );
+    }
+    let prepared = match service.prepare(&prepare["payload"]) {
+        Ok(prepared) => prepared,
+        Err(error) => return answer(&mut output, Err(error)),
+    };
+    answer(&mut output, Ok(prepared.clone()))?;
+    let confirmation = match read_frame(&mut input, LAUNCH_INPUT_LIMIT + 1) {
+        Ok(Some(frame)) if frame["action"] == "confirm" => frame,
+        Ok(None) => return Ok(()),
+        _ => return answer(&mut output, Err("Expected a worktree confirmation".into())),
+    };
+    let payload = &confirmation["payload"];
+    if payload["operationId"] != prepared["worktree"]["operationId"]
+        || payload["name"] != prepared["name"]
+    {
+        return answer(
+            &mut output,
+            Err("Worktree confirmation does not match the prepared launch".into()),
+        );
+    }
+    answer(&mut output, service.confirm(payload))?;
+    // Keep the lock until the desktop has observed the confirmation and
+    // disconnects. No further action can be sent on this lease.
+    let _ = read_frame(&mut input, 1);
+    Ok(())
 }
 
 /// Linux host CLI entry: reject a mismatched build before opening the worktree

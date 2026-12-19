@@ -242,6 +242,66 @@ impl Fixture {
 }
 
 #[test]
+fn ssh_launch_lease_serializes_provisioning_and_confirmation() {
+    use agentc2_host::{
+        history_lock::acquire_local,
+        worktree_remote::{LAUNCH_MODE, MODE, protocol},
+    };
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::Stdio,
+    };
+
+    let mut fixture = Fixture::new();
+    let home = fixture.root.path().join("launch-host");
+    std::fs::create_dir(&home).unwrap();
+    let reader = |output: &mut BufReader<std::process::ChildStdout>| {
+        let mut frame = String::new();
+        output.read_line(&mut frame).unwrap();
+        serde_json::from_str::<Value>(&frame).unwrap()
+    };
+    let mut lease = Command::new(env!("CARGO_BIN_EXE_agentc2-host"))
+        .args([MODE, protocol(), LAUNCH_MODE])
+        .env("HOME", &home)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = lease.stdin.take().unwrap();
+    let mut output = BufReader::new(lease.stdout.take().unwrap());
+    assert_eq!(reader(&mut output)["result"], "locked");
+    assert!(
+        acquire_local(&home).is_err(),
+        "launch holds the deployed history lock"
+    );
+    let launch = fixture.payload(0x820);
+    writeln!(input, "{}", json!({"action": "prepare", "payload": launch})).unwrap();
+    let ready = reader(&mut output);
+    assert_eq!(ready["result"]["launched"], false, "{ready}");
+    let record = &ready["result"]["worktree"];
+    let name = record["name"].as_str().unwrap();
+    let operation_id = launch["operationId"].as_str().unwrap();
+    let checkout = record["path"].as_str().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(Path::new(checkout).join("README.md")).unwrap(),
+        "fixture\n"
+    );
+    fixture.spawn_session(name, operation_id, checkout);
+    writeln!(
+        input,
+        "{}",
+        json!({"action": "confirm", "payload": {"operationId": operation_id, "name": name}})
+    )
+    .unwrap();
+    let confirmed = reader(&mut output);
+    assert_eq!(confirmed["result"]["state"], "launched", "{confirmed}");
+    drop(input);
+    assert!(lease.wait().unwrap().success());
+    assert!(acquire_local(&home).is_ok());
+}
+
+#[test]
 fn ssh_helper_reviews_owned_files_and_fences_configured_filters() {
     use agentc2_host::worktree_remote::{MODE, protocol};
     use std::{io::Write, os::unix::fs::PermissionsExt, process::Stdio};
