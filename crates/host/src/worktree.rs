@@ -1079,21 +1079,18 @@ impl Service {
             _ => {}
         }
         let sitrep_source = |record: &Value| truthy_value(record.get("sitrepSource"));
-        let recovery = payload.get("recoverSitrep") == Some(&json!(true))
-            && record.as_ref().is_some_and(|record| {
-                sitrep_source(record)
-                    && record.get("state").and_then(Value::as_str) == Some("ready")
-            })
-            && sitrep.is_none();
+        let retained_sitrep = record.as_ref().is_some_and(|existing| {
+            !existing["sitrepSource"].is_null() || !existing["sitrepApplied"].is_null()
+        });
+        if truthy_value(payload.get("recoverSitrep")) || (retained_sitrep && sitrep.is_none()) {
+            return Err("Retained SitRep recovery is unavailable; inspect the worktree or attach to the existing recipient".to_owned());
+        }
         if let Some(existing) = &record {
             let digest_matches = existing.get("requestDigest") == Some(&json!(digest));
             let identity = existing.get("path") == Some(&json!(path_text))
                 && existing.get("branch") == Some(&json!(branch))
                 && existing.get("name") == Some(&json!(name));
-            if (!digest_matches && !recovery)
-                || !identity
-                || existing.get("state") == Some(&json!("archived"))
-            {
+            if !digest_matches || !identity || existing.get("state") == Some(&json!("archived")) {
                 return Err("Operation ID belongs to another or archived task".to_owned());
             }
             if existing.get("state") == Some(&json!("launched")) {
@@ -1287,25 +1284,6 @@ impl Service {
                     "SitRep worktree changed after transfer; inspect before recovery".to_owned(),
                 );
             }
-        }
-        if recovery {
-            record["requestDigest"] = json!(digest);
-            record["provider"] = value_or_null(payload.get("provider"));
-            record["title"] = json!(
-                payload
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-            );
-            record["presetName"] = json!(
-                payload
-                    .get("preset")
-                    .and_then(|preset| preset.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-            );
-            record["hasInstructions"] = json!(truthy_value(payload.get("instructions")));
-            self.save_record(&record)?;
         }
         if status.get("active").and_then(Value::as_bool) == Some(true) {
             if tmux_option(&name, "@hq_worktree") != operation_id

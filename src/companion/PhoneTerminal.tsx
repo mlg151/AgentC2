@@ -11,7 +11,11 @@ import { imagePayload } from './image';
 
 const keys = [['Enter', '\r'], ['Esc', '\x1b'], ['Tab', '\t'], ['↑', '\x1b[A'], ['↓', '\x1b[B'], ['←', '\x1b[D'], ['→', '\x1b[C'], ['Ctrl-C', '\x03']];
 
-export function PhoneTerminal({ client, session, connected, onResume, onRefresh }: { client: CompanionClient; session: Session; connected: boolean; onResume: () => void; onRefresh: () => void }) {
+export function PhoneTerminal({ client, session, connected, onResume, onRefresh, capabilities }: { client: CompanionClient; session: Session; connected: boolean; onResume: () => void; onRefresh: () => void; capabilities?: string[] }) {
+  const imageSupported = capabilities === undefined || capabilities.includes('image:upload');
+  const tunnelsSupported = capabilities === undefined || (capabilities.includes('tunnel:list') && capabilities.includes('tunnel:open'));
+  const tunnelsSupportedRef = useRef(tunnelsSupported);
+  tunnelsSupportedRef.current = tunnelsSupported;
   const element = useRef<HTMLDivElement>(null);
   const terminal = useRef<Terminal | null>(null);
   const fit = useRef<FitAddon | null>(null);
@@ -40,7 +44,7 @@ export function PhoneTerminal({ client, session, connected, onResume, onRefresh 
     let sequence = 0;
     const pending: { data: string; sequence: number }[] = [];
     const term = new Terminal({ cols: 100, rows: 30, fontFamily: 'Cascadia Code, Consolas, monospace', fontSize: 12, scrollback: 5000, disableStdin: true, theme: { background: '#0a1218', foreground: '#dbe6ec', cursor: '#35c9cc', selectionBackground: '#255b68' } });
-    const addon = new FitAddon(); term.loadAddon(addon); enableTerminalLinks(term, (url) => { if (handle.current) void client.request<string>('tunnel:open', handle.current, url).then((preview) => { setPreviewLink(preview); window.open(preview, '_blank', 'noopener,noreferrer'); }).catch(showError); }); term.open(node); terminal.current = term; fit.current = addon;
+    const addon = new FitAddon(); term.loadAddon(addon); enableTerminalLinks(term, (url) => { if (!tunnelsSupportedRef.current) return; if (handle.current) void client.request<string>('tunnel:open', handle.current, url).then((preview) => { setPreviewLink(preview); window.open(preview, '_blank', 'noopener,noreferrer'); }).catch(showError); }); term.open(node); terminal.current = term; fit.current = addon;
     function apply(state: TerminalState) {
       setControl(state);
       term.options.disableStdin = !state.canControl || state.connection !== 'connected';
@@ -114,7 +118,7 @@ export function PhoneTerminal({ client, session, connected, onResume, onRefresh 
     } catch (cause) { showError(cause); } finally { setBusy(false); }
   }
   async function upload(file: File) {
-    if (!handle.current || !canControl) return;
+    if (!handle.current || !canControl || !imageSupported) return;
     setBusy(true); setError('');
     try {
       const png = await imagePayload(file);
@@ -138,7 +142,7 @@ export function PhoneTerminal({ client, session, connected, onResume, onRefresh 
       {session.canInterrupt ? <button disabled={!canControl || busy} onClick={() => void action('interrupt')}>Interrupt</button> : null}
       {session.canStop ? <button className="danger-text" disabled={!connected || !control?.canControl || busy || session.stale} onClick={() => void action('stop')}>Stop</button> : null}
     </div>
-    <div className="phone-actions"><label className="phone-image-picker">Attach image<input aria-label="Upload image" type="file" accept="image/*" disabled={!canControl || busy} onChange={(event) => { const file = event.target.files?.[0]; if (file) void upload(file); event.target.value = ''; }} /></label><button disabled={!canControl || busy} onClick={() => void readPhoneClipboard().then((text) => setDraft((value) => value + text)).catch(showError)}>Paste text</button><button disabled={!terminal.current?.hasSelection()} onClick={() => void writePhoneClipboard(terminal.current!.getSelection()).catch(showError)}>Copy selection</button></div>
+    <div className="phone-actions"><label className="phone-image-picker">Attach image<input aria-label="Upload image" type="file" accept="image/*" disabled={!canControl || busy || !imageSupported} onChange={(event) => { const file = event.target.files?.[0]; if (file) void upload(file); event.target.value = ''; }} /></label><button disabled={!canControl || busy} onClick={() => void readPhoneClipboard().then((text) => setDraft((value) => value + text)).catch(showError)}>Paste text</button><button disabled={!terminal.current?.hasSelection()} onClick={() => void writePhoneClipboard(terminal.current!.getSelection()).catch(showError)}>Copy selection</button></div>
     {error ? <p className="phone-error" role="alert">{error}</p> : null}
     {session.canAttach && attached ? <div className="phone-terminal-scroll"><div className="phone-terminal" style={control && !canControl ? { width: Math.ceil(control.cols * 7.3 + 28) } : undefined} ref={element} aria-label="Remote terminal" /></div> : <div className="phone-empty">{session.kind === 'unmanaged' ? 'This process is read-only. Resume its saved conversation to create a managed session.' : session.canResume ? 'Resume this conversation to continue.' : 'Terminal detached. Remote sessions keep running.'}</div>}
     {session.canAttach && attached ? <>
@@ -146,7 +150,7 @@ export function PhoneTerminal({ client, session, connected, onResume, onRefresh 
       <form className="phone-composer" onSubmit={(event) => { event.preventDefault(); void send(); }}><label htmlFor="prompt">{session.provider === 'terminal' ? 'Command' : 'Prompt or reply'}</label><textarea id="prompt" rows={3} value={draft} maxLength={20000} onChange={(event) => setDraft(event.target.value)} placeholder={canControl ? session.provider === 'terminal' ? 'Enter a shell command…' : 'Write instructions for this agent…' : 'Take control to send input'} /><button className="button-primary" disabled={!canControl || busy || !draft.trim()} type="submit">{busy ? 'Sending…' : 'Send'}</button></form>
     </> : null}
     {previewLink ? <a className="phone-preview-link" href={previewLink} target="_blank" rel="noopener noreferrer">Open development preview</a> : null}
-    <PhoneDevUrls client={client} sessionKey={session.key} target={handle.current} connected={connected} />
+    <PhoneDevUrls client={client} sessionKey={session.key} target={handle.current} connected={connected} capabilities={capabilities} />
     {history ? <div className="phone-history" role="dialog" aria-label="Terminal history"><div className="phone-section-heading"><h2>Retained history</h2><button onClick={() => setHistory(null)}>Close history</button></div><p>{history.truncated ? 'Most recent 4 million characters.' : 'Snapshot of up to 50,000 retained lines.'}</p><input aria-label="Find in history" value={query} onChange={(e) => { setQuery(e.target.value); setMatch(0); }} placeholder="Find text…" /><div className="phone-actions"><span>{matches.length ? `${match % matches.length + 1} of ${matches.length}` : query ? 'No matches' : 'Enter text to search'}</span><button disabled={!matches.length} onClick={() => setMatch((value) => (value - 1 + matches.length) % matches.length)}>Previous</button><button disabled={!matches.length} onClick={() => setMatch((value) => value + 1)}>Next</button><button onClick={() => { if (handle.current) void client.request<{ text: string; truncated: boolean }>('terminal:history', handle.current).then(setHistory).catch(showError); }}>Reload</button></div><pre>{position < 0 ? history.text.slice(-20000) : <>{history.text.slice(Math.max(0, position - 1500), position)}<mark>{history.text.slice(position, position + query.length)}</mark>{history.text.slice(position + query.length, position + query.length + 1500)}</>}</pre></div> : null}
   </section>;
 }

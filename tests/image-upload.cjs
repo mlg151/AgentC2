@@ -11,6 +11,12 @@ const { readClipboardPng } = require('../electron/clipboard-image.cjs');
   assert.doesNotThrow(() => validatePng(png));
   assert.throws(() => validatePng(png.subarray(0, -1)), /invalid/);
   assert.throws(() => validatePng(Buffer.alloc(PNG_LIMIT + 1)), /larger than 8 MB/);
+  for (const [width, height] of [[0, 1], [10001, 1], [1, 10001], [5000, 5000]]) {
+    const invalid = Buffer.from(png);
+    invalid.writeUInt32BE(width, 16);
+    invalid.writeUInt32BE(height, 20);
+    assert.throws(() => validatePng(invalid), /dimensions/);
+  }
   assert.throws(() => uploadPng({ png: Buffer.from('not an image') }), /invalid/);
 
   let command;

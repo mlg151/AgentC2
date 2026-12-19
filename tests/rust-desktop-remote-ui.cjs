@@ -25,6 +25,8 @@ async function main() {
       const origin = 'https://desktop-fixture.example.ts.net';
       const device = { id: 'fixture-phone', name: 'Fixture phone', createdAt: '2026-01-01T00:00:00Z', expiresAt: Date.now() + 45 * 86400000 };
       const status = { enabled: true, running: true, port: 43127, url: '', transport: 'https', error: '', writeBlocked: null, devices: [device] };
+      const settings = { hosts: [{ id: 'local', name: 'Fixture host', enabled: true }], cleanup: [] };
+      const history = { key: 'local/claude:fixture-history', id: 'fixture-history', kind: 'conversation', provider: 'claude', title: 'Fixture conversation' };
       let tailscale = Promise.withResolvers();
       let held;
       window.__test = {
@@ -52,7 +54,30 @@ async function main() {
             window.__test.saved = args.input;
             return structuredClone(status);
           case 'desktop_quit': window.__test.quit = true; return;
-          case 'workspace_snapshot': return { tabs: [], hosts: [], metadata: {}, settings: { hosts: [] } };
+          case 'workspace_snapshot': return {
+            writable: true,
+            selectedKey: history.key,
+            tabs: [],
+            hosts: [{ id: 'local', name: 'Fixture host', units: [history] }],
+            metadata: {},
+            settings: structuredClone(settings),
+          };
+          case 'cleanup_state': return { lastRuns: {}, results: [] };
+          case 'cleanup_preview':
+            window.__test.cleanupInput = args.input;
+            return {
+              token: 'fixture-review', hostId: 'local', items: [{
+                ...history, eligible: true, bytes: 120, files: ['/fixture/conversation.jsonl'],
+              }],
+            };
+          case 'cleanup_execute':
+            window.__test.cleanupExecuted = args;
+            if (window.__test.expireCleanup) throw new Error('Cleanup preview expired');
+            return [{ status: 'deleted', provider: 'claude', hostId: 'local', key: history.key, detail: 'Fixture conversation removed' }];
+          case 'workspace_save_settings':
+            window.__test.cleanupSaved = args;
+            Object.assign(settings, args.settings);
+            return structuredClone(settings);
           case 'terminal_snapshot': return { status: 'disabled' };
           case 'terminal_inventory': return [];
           default: return null;
@@ -60,6 +85,49 @@ async function main() {
       } };
     });
     await page.goto(`${origin}/`);
+    await page.getByRole('button', { name: 'Session cleanup', exact: true }).click();
+    const cleanup = page.getByRole('dialog', { name: 'Session cleanup' });
+    await cleanup.getByText('Fixture conversation', { exact: true }).waitFor();
+    const review = cleanup.getByRole('button', { name: 'Preview selected history' });
+    const remove = cleanup.getByRole('button', { name: 'Delete selected histories' });
+    const confirm = cleanup.getByRole('checkbox', { name: 'Confirm permanent history deletion' });
+
+    await review.click();
+    assert.deepEqual(await page.evaluate(() => window.__test.cleanupInput), {
+      hostId: 'local', provider: 'claude', days: 30, ids: ['fixture-history'], allowPinned: false,
+    });
+    assert.ok(await remove.isDisabled());
+    await cleanup.getByText('1 reviewed files / indexes').click();
+    await cleanup.getByText('/fixture/conversation.jsonl').waitFor();
+    await page.screenshot({ path: path.join(output, 'session-cleanup-review.png') });
+    await cleanup.getByRole('button', { name: 'Close', exact: true }).click();
+    await cleanup.waitFor({ state: 'hidden' });
+    assert.equal(await page.evaluate(() => window.__test.cleanupExecuted), undefined);
+
+    await page.getByRole('button', { name: 'Session cleanup', exact: true }).click();
+    await review.click();
+    await confirm.check();
+    await page.evaluate(() => { window.__test.expireCleanup = true; });
+    await remove.click();
+    await cleanup.getByRole('alert').getByText('Error: Cleanup preview expired').waitFor();
+    assert.equal(await remove.count(), 0);
+    await review.click();
+    await confirm.check();
+    await page.evaluate(() => { window.__test.expireCleanup = false; });
+    await remove.click();
+    await cleanup.getByText('Fixture conversation removed').waitFor();
+    assert.deepEqual(await page.evaluate(() => window.__test.cleanupExecuted), {
+      token: 'fixture-review', keys: ['local/claude:fixture-history'],
+    });
+    await cleanup.getByRole('checkbox', { name: 'Enable automatic history cleanup' }).check();
+    await cleanup.getByRole('button', { name: 'Save retention' }).click();
+    await cleanup.getByRole('status').getByText(/Retention saved/).waitFor();
+    const saved = await page.evaluate(() => window.__test.cleanupSaved);
+    assert.deepEqual(saved.previous.cleanup, []);
+    assert.deepEqual(saved.settings.cleanup, [{ hostId: 'local', provider: 'claude', enabled: true, days: 30 }]);
+    assert.deepEqual(saved.previous.hosts, saved.settings.hosts);
+    await cleanup.getByRole('button', { name: 'Close', exact: true }).click();
+    await cleanup.waitFor({ state: 'hidden' });
     const open = page.getByRole('button', { name: 'Remote access', exact: true });
     try { await open.click({ timeout: 5000 }); }
     catch (error) { throw new Error(`Fixture shell did not mount: ${await page.locator('body').innerText()}`, { cause: error }); }
@@ -116,7 +184,7 @@ async function main() {
     assert.equal(await dialog.getByRole('alert').filter({ hasText: 'changed on disk' }).count(), 1);
     await dialog.getByRole('button', { name: 'Quit AgentC2' }).click();
     assert.equal(await page.evaluate(() => window.__test.quit), true);
-    console.log(`PASS Rust Remote access with stub IPC: failed and delayed Tailscale probes, pairing, revocation, bind error, and Quit. Evidence: ${output}`);
+    console.log(`PASS Rust Remote access with stub IPC: failed and delayed Tailscale probes, pairing, revocation, bind error, and Quit, plus cleanup review and retention. Evidence: ${output}`);
   } finally {
     await browser.close();
   }

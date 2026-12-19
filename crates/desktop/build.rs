@@ -25,6 +25,7 @@ fn main() {
             "flash_tool",
             "terminal_paste_image",
             "terminal_dev_url",
+            "terminal_open_dev_url",
             "sitrep_tool",
             "loop_tool",
             "exercise_tool",

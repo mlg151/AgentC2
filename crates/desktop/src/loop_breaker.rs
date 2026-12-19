@@ -184,7 +184,7 @@ fn observe(state: &mut Value, events: &[HookEvent], head: Option<&str>, policy: 
                         .chars()
                         .take(100)
                         .collect();
-                    state["fault"] = json!({"id":event.id,"at":event.at,"count":count,"label":label,"status":"review","detail":format!("{count} consecutive matching provider failures in {minutes} minutes"),"autoInterrupt":false});
+                    state["fault"] = json!({"id":event.id,"at":event.at,"count":count,"label":label,"status":"review","detail":format!("{count} consecutive matching provider failures in {minutes} minutes"),"autoInterrupt":policy["autoInterrupt"] == true});
                 }
             }
             ("working" | "completed" | "tool_ok" | "input" | "tool_failed" | "failed", _) => {
@@ -274,17 +274,61 @@ async fn interrupt_target(
     })
 }
 
-// The rotating v1 backup can predate an accepted interrupt. Neither a
-// renderer action nor a saved autoInterrupt policy can authorize a resend.
+// A persisted attempted/unknown result never authorizes a resend. The explicit
+// interrupt action must first revalidate the fault and exact pane.
 fn check_action(action: &str) -> Result<(), String> {
     match action {
-        "review" | "poll" | "reset" => Ok(()),
-        "interrupt" => Err("Loop Breaker is observation-only; inspect the terminal and interrupt manually if needed".into()),
+        "review" | "poll" | "reset" | "interrupt" => Ok(()),
         _ => Err("Unknown Loop Breaker action".into()),
     }
 }
 
-fn reset_fault(state: &mut Value, id: Option<&str>) -> Result<(), String> {
+fn record_interrupt(state: &mut Value, status: &str, result: String) {
+    state["fault"]["status"] = json!(status);
+    state["fault"]["result"] = json!(result.chars().take(300).collect::<String>());
+}
+
+fn prepare_interrupt(
+    state: &mut Value,
+    id: Option<&str>,
+    target: &InterruptTarget,
+) -> Result<(), String> {
+    if id.is_none() || state["fault"]["id"].as_str() != id {
+        return Err("Fault changed; refresh before acting".into());
+    }
+    if !matches!(state["fault"]["status"].as_str(), Some("review" | "failed")) {
+        return Err("Inspect the terminal; an uncertain interrupt cannot be rearmed".into());
+    }
+    if !target.matches_fault(&state["fault"]) {
+        return Err("Claude terminal changed; refresh before interrupting".into());
+    }
+    record_interrupt(
+        state,
+        "attempted",
+        "A scoped interrupt was requested; awaiting remote acceptance".into(),
+    );
+    Ok(())
+}
+
+fn prepare_auto_interrupt(
+    state: &mut Value,
+    new_fault: bool,
+    policy: &Value,
+    target: &InterruptTarget,
+) -> Result<bool, String> {
+    if !new_fault || policy["autoInterrupt"] != true {
+        return Ok(false);
+    }
+    let id = state["fault"]["id"].as_str().map(str::to_owned);
+    prepare_interrupt(state, id.as_deref(), target)?;
+    Ok(true)
+}
+
+fn reset_fault(
+    state: &mut Value,
+    id: Option<&str>,
+    target: &InterruptTarget,
+) -> Result<(), String> {
     if id.is_none() || state["fault"]["id"].as_str() != id {
         return Err("Fault changed; refresh before acting".into());
     }
@@ -293,6 +337,9 @@ fn reset_fault(state: &mut Value, id: Option<&str>) -> Result<(), String> {
         Some("pending" | "attempted" | "unknown")
     ) {
         return Err("Inspect the terminal; an uncertain interrupt cannot be rearmed".into());
+    }
+    if !target.matches_fault(&state["fault"]) {
+        return Err("Claude terminal changed; refresh before resetting".into());
     }
     state["fault"] = Value::Null;
     clear_streak(state);
@@ -356,13 +403,8 @@ pub async fn loop_tool(
     let document = store
         .current_document()
         .map_err(|error| error.to_string())?;
-    let host = document["settings"]["hosts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|host| host["enabled"] == true && host["kind"] == "local")
-        .and_then(|host| host["id"].as_str())
-        .ok_or("Enable a local host in the workspace")?;
+    let (host, _) = crate::terminal::launch_host(&document["settings"], route)?;
+    let host = host.ok_or("Enable a local host in the workspace")?;
     let policy = document["settings"]["presets"]
         .as_array()
         .into_iter()
@@ -378,17 +420,19 @@ pub async fn loop_tool(
         .map(|item| &item["loopBreaker"])
         .ok_or("Enable Loop Breaker and attention hooks on this Claude preset")?;
     let key = format!("{host}/tmux:{name}");
-    let previous = &document["loopState"][&key];
+    let previous = document["loopState"][&key].clone();
     let mut state = if previous.is_object() {
         previous.clone()
     } else {
         json!({ "fault":null })
     };
+    let mut saved = previous.clone();
     let save = |old: &Value, state: &Value| {
         store
             .save_loop_unit(&key, old, state.clone(), Some(&document["settings"]))
             .map_err(|error| error.to_string())
     };
+    let mut dispatch = false;
     match action.as_str() {
         "review" | "poll" => {
             recover_attempt(&mut state);
@@ -428,17 +472,53 @@ pub async fn loop_tool(
                     state["fault"]["generation"] = json!(target.generation);
                     state["fault"]["pane"] = json!(target.pane);
                     state["fault"]["paneProcess"] = json!(target.process);
+                    dispatch = prepare_auto_interrupt(&mut state, new_fault, policy, &target)?;
                 }
             }
         }
-        "reset" => reset_fault(&mut state, fault_id.as_deref())?,
+        "reset" => reset_fault(&mut state, fault_id.as_deref(), &target)?,
+        "interrupt" => {
+            prepare_interrupt(&mut state, fault_id.as_deref(), &target)?;
+            dispatch = true;
+        }
         _ => unreachable!("action validated before reading the terminal"),
     }
-    if &state != previous {
-        save(previous, &state)?;
+    if dispatch {
+        // Persist the intent before dispatch. A crash after the signal but
+        // before this final write leaves `attempted`, never a retryable review.
+        save(&saved, &state)?;
+        saved = state.clone();
+        match terminal::interrupt_pane_by_id(route, home, &target.pane).await {
+            Ok(()) => record_interrupt(
+                &mut state,
+                "interrupted",
+                "Remote tmux accepted one scoped Ctrl+C".into(),
+            ),
+            Err(error) => {
+                let current = interrupt_target(&preview, &session_id, &name).await;
+                let same = current
+                    .as_ref()
+                    .is_ok_and(|current| current.matches_fault(&state["fault"]));
+                let detail = if same {
+                    format!(
+                        "Interrupt acknowledgement could not be read: {error}. Inspect the terminal; no action was resent."
+                    )
+                } else {
+                    format!(
+                        "The original Claude pane could not be reconciled: {error}. Inspect the terminal; no action was resent."
+                    )
+                };
+                record_interrupt(&mut state, "unknown", detail);
+            }
+        }
+        save(&saved, &state)?;
+        saved = state.clone();
+    }
+    if &state != &saved {
+        save(&saved, &state)?;
     }
     let mut fault = state["fault"].clone();
-    if fault["status"] == "review" {
+    if !fault.is_null() {
         fault["targetVerified"] = json!(target.matches_fault(&fault));
     }
     Ok(fault)
@@ -613,6 +693,82 @@ exec sleep 30
         target.pane = "%0".into();
         target.process = "1000/13".into(); // Same PID can be recycled.
         assert!(!target.matches_fault(&fault), "same pane, new process");
+        let mut reviewed = fault.clone();
+        reviewed["id"] = json!("fault");
+        reviewed["status"] = json!("review");
+        let mut state = json!({"fault": reviewed});
+        let before = state.clone();
+        assert!(reset_fault(&mut state, Some("fault"), &target).is_err());
+        assert_eq!(
+            state, before,
+            "a replacement pane cannot clear the old fault"
+        );
+        target.process = "1000/12".into();
+        reset_fault(&mut state, Some("fault"), &target).unwrap();
+        assert!(state["fault"].is_null());
+    }
+
+    #[test]
+    fn interrupt_requires_a_reviewed_matching_pane_and_records_uncertainty() {
+        let target = InterruptTarget {
+            generation: "100/$0/123".into(),
+            pane: "%0".into(),
+            process: "1000/12".into(),
+            started: 123,
+        };
+        let mut state = json!({"fault":{
+            "id":"fault","status":"review","generation":target.generation.clone(),
+            "pane":target.pane.clone(),"paneProcess":target.process.clone()
+        }});
+        let mut automatic = state.clone();
+        assert!(
+            !prepare_auto_interrupt(
+                &mut automatic,
+                false,
+                &json!({"autoInterrupt":true}),
+                &target
+            )
+            .unwrap()
+        );
+        assert!(
+            !prepare_auto_interrupt(
+                &mut automatic,
+                true,
+                &json!({"autoInterrupt":false}),
+                &target
+            )
+            .unwrap()
+        );
+        assert_eq!(automatic["fault"]["status"], "review");
+        assert!(
+            prepare_auto_interrupt(
+                &mut automatic,
+                true,
+                &json!({"autoInterrupt":true}),
+                &target
+            )
+            .unwrap()
+        );
+        assert_eq!(automatic["fault"]["status"], "attempted");
+        assert!(prepare_interrupt(&mut state, None, &target).is_err());
+        prepare_interrupt(&mut state, Some("fault"), &target).unwrap();
+        assert_eq!(state["fault"]["status"], "attempted");
+        for status in ["pending", "attempted", "unknown"] {
+            let mut uncertain = state.clone();
+            uncertain["fault"]["status"] = json!(status);
+            let before = uncertain.clone();
+            assert!(prepare_interrupt(&mut uncertain, Some("fault"), &target).is_err());
+            assert_eq!(uncertain, before);
+        }
+        let mut replaced = state.clone();
+        replaced["fault"]["status"] = json!("review");
+        replaced["fault"]["pane"] = json!("%1");
+        assert!(prepare_interrupt(&mut replaced, Some("fault"), &target).is_err());
+        record_interrupt(&mut state, "interrupted", "accepted".into());
+        assert_eq!(state["fault"]["status"], "interrupted");
+        record_interrupt(&mut state, "unknown", "x".repeat(400));
+        assert_eq!(state["fault"]["status"], "unknown");
+        assert_eq!(state["fault"]["result"].as_str().unwrap().len(), 300);
     }
 
     #[test]
@@ -653,11 +809,7 @@ exec sleep 30
         );
         assert_eq!(restored["fault"]["status"], "review");
         assert_eq!(restored["fault"]["id"], "fixture");
-        assert!(
-            check_action("interrupt")
-                .unwrap_err()
-                .contains("observation-only")
-        );
+        assert!(check_action("interrupt").is_ok());
     }
 
     #[test]
@@ -666,7 +818,8 @@ exec sleep 30
             serde_json::from_value::<HookEvent>(json!({"id":format!("{id:032x}"), "source":"claude","kind":kind,"at":"2026-09-01T12:00:00Z","failureSignature":"api:rate_limit"})).unwrap()
         };
         let now = parse_time_ms("2026-09-01T12:00:00Z").unwrap();
-        let policy = json!({"threshold":2,"windowMinutes":10,"cooldownMinutes":15});
+        let policy =
+            json!({"threshold":2,"windowMinutes":10,"cooldownMinutes":15,"autoInterrupt":true});
         let mut state = json!({"fault":null});
         let events = [
             event(1, "failed"),
@@ -678,14 +831,21 @@ exec sleep 30
         assert!(state["fault"].is_null());
         observe(&mut state, &events, Some("a"), &policy, now);
         assert_eq!(state["fault"]["status"], "review");
+        assert_eq!(state["fault"]["autoInterrupt"], true);
         state["fault"]["status"] = json!("attempted");
         recover_attempt(&mut state);
         observe(&mut state, &events, Some("b"), &policy, now);
         assert_eq!(state["fault"]["status"], "unknown");
         let before = state.clone();
         let id = before["fault"]["id"].as_str();
+        let target = InterruptTarget {
+            generation: String::new(),
+            pane: String::new(),
+            process: String::new(),
+            started: 0,
+        };
         assert!(
-            reset_fault(&mut state, id)
+            reset_fault(&mut state, id, &target)
                 .unwrap_err()
                 .contains("cannot be rearmed")
         );

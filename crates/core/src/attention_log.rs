@@ -698,8 +698,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn refuses_public_files_links_and_oversized_keys() {
+        use std::os::unix::fs::PermissionsExt;
+
         let directory = tempfile::tempdir().unwrap();
-        // A world-readable directory is refused outright.
+        // Exercise a world-readable directory even under a restrictive umask.
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         let error = match AttentionLog::open(directory.path()) {
             Ok(_) => panic!("a world-readable directory must be refused"),
             Err(error) => error,

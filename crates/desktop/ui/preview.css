@@ -15,8 +15,13 @@ main.situation-room.fullscreen:has(> .session-tool-shelf) { grid-template-rows: 
 .session-tool-shelf pre { overflow-wrap: anywhere; }
 h1 { margin: 0; font-size: 1.15rem; }
 p { margin: 0.25rem 0 0; color: #a9c8c2; }
-.preview-content { min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.preview-content { min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
 .preview-content.with-workspace { grid-template-columns: minmax(12rem, 17rem) minmax(0, 1fr); gap: 0.75rem; }
+.preview-content > [aria-label="Development URLs"] { grid-column: 1; grid-row: 1; }
+.preview-content > #terminal { grid-column: 1; grid-row: 2; }
+.preview-content.with-workspace #workspace { grid-column: 1; grid-row: 1 / span 2; }
+.preview-content.with-workspace > [aria-label="Development URLs"] { grid-column: 2; }
+.preview-content.with-workspace > #terminal { grid-column: 2; }
 #terminal { overflow: hidden; min-width: 0; min-height: 0; }
 #terminal .xterm { height: 100%; }
 /* xterm paints its viewport black; the canvas stops short of it, so the gap

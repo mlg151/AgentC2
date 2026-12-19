@@ -40,6 +40,49 @@ pub fn stop_plan<'a>(
     }
 }
 
+/// Remove the deployed private hook directory after a confirmed local stop.
+/// Parent and target symlinks are refused rather than followed.
+pub(super) fn cleanup_local_hook(home: &std::path::Path, name: &str) -> Result<(), String> {
+    let failure =
+        |detail: String| format!("Session stopped, but private hook cleanup failed: {detail}");
+    if !is_managed(name) {
+        return Err(failure("invalid managed session name".into()));
+    }
+    let root = home.join(agentc2_core::hook_events::HOOK_ROOT);
+    for path in [home.join(".cache"), root.clone()] {
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Err(failure("unsafe hook parent".into())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(failure(error.to_string())),
+        }
+    }
+    let directory = root.join(name);
+    match std::fs::symlink_metadata(&directory) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err(failure("unsafe hook directory".into())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(failure(error.to_string())),
+    }
+    std::fs::remove_dir_all(directory).map_err(|error| failure(error.to_string()))
+}
+
+/// Clean the execution home after a confirmed local stop. Windows tmux runs
+/// through WSL, so route-aware callers use the deployed helper instead of
+/// treating a Windows `Path` as the execution home.
+pub(super) fn cleanup_stopped_hook(home: &std::path::Path, name: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let _ = (home, name);
+        // Defensive fallback: direct deletion must never target a Windows path.
+        Err("WSL helper cleanup is required on Windows".into())
+    }
+    #[cfg(not(windows))]
+    {
+        cleanup_local_hook(home, name)
+    }
+}
+
 /// The deployed session-title rule: 1–100 characters without control
 /// characters, trimmed. A rename updates this title and keeps the session
 /// name stable, so the title is the only user-facing rename surface.
@@ -343,6 +386,30 @@ pub async fn verify_owner(
     name: &str,
 ) -> Result<String, String> {
     match agentc2_core::terminal::session_option(route, home, name, "@hq_provider").await {
+        Some(provider)
+            if matches!(
+                provider.as_str(),
+                "codex" | "claude" | "antigravity" | "opencode" | "terminal"
+            ) =>
+        {
+            Ok(provider)
+        }
+        _ => Err("This action is only available for AgentC2 sessions".into()),
+    }
+}
+
+/// Verify ownership on the exact resolved session id used for a stop. Unlike
+/// the deployed read used by rename/interrupt, an unreadable id is an error,
+/// never evidence that the session is absent or unowned.
+pub async fn verify_owner_id(
+    route: agentc2_core::terminal::Route<'_>,
+    home: &std::path::Path,
+    id: &str,
+) -> Result<String, String> {
+    let provider = agentc2_core::terminal::session_option_checked(route, home, id, "@hq_provider")
+        .await
+        .map_err(|error| format!("The session ownership could not be read: {error}"))?;
+    match provider {
         Some(provider)
             if matches!(
                 provider.as_str(),
@@ -886,6 +953,41 @@ mod tests {
     }
 
     #[test]
+    fn local_stop_cleanup_removes_only_the_private_hook_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let name = "hq-012345abcdef";
+        let root = home.path().join(agentc2_core::hook_events::HOOK_ROOT);
+        let directory = root.join(name);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("hook.py"), "private").unwrap();
+        std::fs::write(directory.join("events.jsonl"), "private").unwrap();
+        let sibling = root.join("hq-ffffffffffff");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(sibling.join("keep"), "sibling").unwrap();
+
+        cleanup_local_hook(home.path(), name).unwrap();
+        assert!(!directory.exists());
+        assert!(sibling.join("keep").exists());
+        cleanup_local_hook(home.path(), name).unwrap();
+
+        #[cfg(unix)]
+        {
+            let outside = home.path().join("outside");
+            std::fs::create_dir(&outside).unwrap();
+            std::fs::write(outside.join("keep"), "outside").unwrap();
+            std::os::unix::fs::symlink(&outside, &directory).unwrap();
+            assert!(cleanup_local_hook(home.path(), name).is_err());
+            assert!(outside.join("keep").exists());
+            assert!(
+                std::fs::symlink_metadata(&directory)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+    }
+
+    #[test]
     fn titles_follow_the_deployed_validation() {
         // The deployed rule: 1–100 characters, no control characters, trimmed.
         assert_eq!(validate_title("  My title  ").unwrap(), "My title");
@@ -1094,6 +1196,15 @@ mod create_provider_proof {
             "hq-aaaaaaaaaaaa",
         ));
         assert!(absence.unwrap().is_none(), "a clean host reads as absence");
+        assert!(
+            !runtime
+                .block_on(agentc2_core::terminal::session_exists(
+                    agentc2_core::terminal::Route::Local,
+                    scratch.path(),
+                    "hq-aaaaaaaaaaaa",
+                ))
+                .unwrap()
+        );
         let name = "hq-aaaaaaaaaaaa";
         std::process::Command::new("tmux")
             .args(["new-session", "-d", "-s", name, "sleep", "300"])
@@ -1109,6 +1220,15 @@ mod create_provider_proof {
             .unwrap()
             .expect("the live session reads as present");
         assert!(id.starts_with('$'), "tmux ids carry their $ prefix: {id}");
+        assert!(
+            runtime
+                .block_on(agentc2_core::terminal::session_exists(
+                    agentc2_core::terminal::Route::Local,
+                    scratch.path(),
+                    name,
+                ))
+                .unwrap()
+        );
         let _ = runtime.block_on(agentc2_core::terminal::kill_session(
             agentc2_core::terminal::Route::Local,
             scratch.path(),

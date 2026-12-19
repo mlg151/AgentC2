@@ -171,6 +171,7 @@ fn with_terminal<R: tauri::Runtime>(
             session_tools::flash_tool,
             session_tools::terminal_paste_image,
             dev_tunnel::terminal_dev_url,
+            dev_tunnel::terminal_open_dev_url,
             sitrep::sitrep_tool,
             loop_breaker::loop_tool,
             exercises::exercise_tool,
@@ -698,41 +699,15 @@ async fn workspace_save_settings(
     let Some(WorkspaceHandle::Store(store)) = workspace.inner() else {
         return Err("Workspace settings are read-only in this preview".into());
     };
-    // The deployed saveSettings refuses while a history cleanup is in
-    // flight. The gate is held across the write, so a cleanup can never
-    // start between the check and the commit.
     let service = cleanup.inner().as_ref().cloned();
     let store = Arc::clone(store);
     async_runtime::spawn_blocking(move || {
-        // The reply is the settings actually committed, so the editor can re-arm
-        // its baseline from the write rather than from whatever a reload sees:
-        // a peer update landing during the reload must not become the baseline
-        // for a draft the user is still holding.
-        let save = || -> Result<Value, String> {
-            // Compare against the settings the user actually edited, not the
-            // current document: a peer projection can land between load and
-            // save, and committing the stale draft would propagate a rollback.
-            let current = store
-                .current_document()
-                .map_err(|error| error.to_string())?["settings"]
-                .clone();
-            if previous != current {
-                return Err("Settings changed on another desktop; reload before saving".into());
-            }
-            if settings["opOrders"] != current["opOrders"] {
-                return Err(
-                    "OpOrders must be edited through their review panel; reload settings".into(),
-                );
-            }
-            store
-                .save_reviewed_settings(&current, &settings)
-                .map_err(|error| format!("Could not save settings: {error}"))?;
-            Ok(settings)
-        };
-        match service {
-            Some(service) => service.with_settings_gate(save),
-            None => save(),
-        }
+        agentc2_core::companion_gateway::save_workspace_settings(
+            store.as_ref(),
+            service.as_ref(),
+            &previous,
+            &settings,
+        )
     })
     .await
     .map_err(|_| "Could not save settings")?
@@ -917,6 +892,14 @@ fn start_companion(
     let source_name = source.name.clone();
     source.stop = Some(stop);
     source.rename = Some(renames);
+    let (flash, mut flash_queue): (agentc2_core::companion_gateway::FlashSession, _) =
+        tokio::sync::mpsc::unbounded_channel();
+    source.flash = Some(flash);
+    let (image_upload, mut image_upload_queue): (
+        agentc2_core::companion_gateway::ImageUploadSession,
+        _,
+    ) = tokio::sync::mpsc::unbounded_channel();
+    source.image_upload = Some(image_upload);
     // The session's worktree identity rides the companion inventory, exactly
     // as the deployed centcom bindings publish it per unit.
     let (identity_ssh, identity_home) = preview.stop_target();
@@ -940,9 +923,12 @@ fn start_companion(
     // own route gate and record checks: every request resolves through the
     // host worktree service with the same validation the desktop IPC runs,
     // and the hunk mutation binds to the session carrying the record.
-    let (worktrees, mut worktree_queue) = tokio::sync::mpsc::unbounded_channel();
-    source.worktree = Some(worktrees);
     let (wt_ssh, wt_home) = preview.stop_target();
+    let (worktrees, mut worktree_queue) = tokio::sync::mpsc::unbounded_channel();
+    // The phone worktree surface is local-only; SSH keeps its explicit desktop gap.
+    if wt_ssh.is_none() {
+        source.worktree = Some(worktrees);
+    }
     async_runtime::spawn(async move {
         while let Some((request, reply)) = worktree_queue.recv().await {
             let route =
@@ -1017,6 +1003,70 @@ fn start_companion(
             let _ = reply.send(result);
         }
     });
+    let (flash_ssh, _) = preview.stop_target();
+    let flash_name = source_name.clone();
+    let flash_attachment = preview.tool_attachment()?;
+    let flash_guard = preview.guard_view();
+    async_runtime::spawn(async move {
+        while let Some((request, reply)) = flash_queue.recv().await {
+            let decision = request.is_some();
+            let run = |payload: Value| {
+                crate::cleanup::run_selected_helper(flash_ssh.clone(), payload)
+                    .map_err(|error| error.to_string())
+            };
+            let result = if decision {
+                // Keep the generation locked across dispatch. A reconnect or
+                // detach cannot redirect the helper to a same-name replacement.
+                flash_guard
+                    .with_attachment(&flash_name, &flash_attachment, || {
+                        crate::session_tools::flash_companion(&flash_name, request.as_ref(), &run)
+                    })
+                    .and_then(|result| result)
+            } else {
+                crate::session_tools::flash_companion(&flash_name, None, &run)
+            };
+            let result = if decision
+                && result.is_ok()
+                && flash_guard
+                    .with_attachment(&flash_name, &flash_attachment, || ())
+                    .is_err()
+            {
+                Err(
+                    "Terminal changed; inspect the Flash Traffic outcome; no action was resent"
+                        .into(),
+                )
+            } else {
+                result
+            };
+            let _ = reply.send(result);
+        }
+    });
+    let (image_ssh, _) = preview.stop_target();
+    let image_name = source_name.clone();
+    let image_attachment = preview.tool_attachment()?;
+    let image_guard = preview.guard_view();
+    async_runtime::spawn(async move {
+        while let Some((png, reply)) = image_upload_queue.recv().await {
+            let result = image_guard
+                .with_attachment(&image_name, &image_attachment, || {
+                    crate::session_tools::upload_companion_image(png, |png| {
+                        crate::cleanup::upload_selected_image(image_ssh.clone(), png)
+                            .map_err(|error| error.to_string())
+                    })
+                })
+                .and_then(|result| result);
+            let result = if result.is_ok()
+                && image_guard
+                    .with_attachment(&image_name, &image_attachment, || ())
+                    .is_err()
+            {
+                Err("Terminal changed during image upload; no path was returned".into())
+            } else {
+                result
+            };
+            let _ = reply.send(result);
+        }
+    });
     let (rename_ssh, rename_home) = preview.stop_target();
     let rename_name = source_name.clone();
     async_runtime::spawn(async move {
@@ -1048,14 +1098,15 @@ fn start_companion(
     let (stop_ssh, stop_home) = preview.stop_target();
     let stop_chats = Arc::clone(&chats);
     async_runtime::spawn(async move {
-        while let Some((client_id, reply)) = stops.recv().await {
+        while let Some((client_id, operation, reply)) = stops.recv().await {
             let _ = reply.send(
-                terminal::stop_session(
+                terminal::control_session(
                     &stop_chats,
                     stop_ssh.as_ref(),
                     &stop_home,
                     &source_name,
                     &client_id,
+                    &operation,
                 )
                 .await,
             );
@@ -1565,6 +1616,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // attachment slot, so it needs the shared view now, before the preview
     // moves into the builder below.
     let guard_view = preview.guard_view();
+    let forward_cleanup = guard_view.clone();
     let phone_metadata: BTreeMap<String, serde_json::Value> = match workspace.as_ref() {
         Some(WorkspaceHandle::Snapshot(snapshot)) => metadata_summary(snapshot),
         Some(WorkspaceHandle::Store(store)) => metadata_summary(&store.snapshot()?),
@@ -1651,6 +1703,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    if let Some(store) = companion_workspace.as_ref() {
+        peer_guard::install_settings_save(
+            store,
+            cleanup_service.as_ref(),
+            &chats,
+            guard_view.clone(),
+        )?;
+    }
     let companion = companion
         .map(|(config, assets)| {
             start_companion(
@@ -1828,6 +1888,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     quit.send_replace(true);
+    forward_cleanup.close_forwards();
     if let Some(supervisor) = supervisor {
         let _ = async_runtime::block_on(supervisor);
     }

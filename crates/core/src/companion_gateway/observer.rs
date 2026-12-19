@@ -1,18 +1,19 @@
 use std::sync::{Arc, mpsc::TryRecvError};
 
 use axum::extract::ws::WebSocket;
+use base64::Engine as _;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::{expired, send_json, send_json_error};
+use super::{expired, now_ms, send_json, send_json_error};
 use crate::{
     companion_wire::{
         Connection, Controller, Message, Request, TerminalData, TerminalSnapshot, TerminalState,
     },
     terminal::TerminalHistory,
     terminal_stream::Input,
-    terminal_stream::{Event, Subscription, TerminalObserver},
+    terminal_stream::{Event, InputHandle, Subscription, TerminalObserver},
 };
 
 /// The deployment name the PWA shows for whoever holds a terminal, matching
@@ -37,7 +38,7 @@ pub struct ObservedTerminal {
     pub health: Option<watch::Receiver<Vec<Value>>>,
     /// The desktop's PTY input channel. `None` means the phone may observe but
     /// cannot type, so writes are refused instead of silently dropped.
-    pub input: Option<tokio::sync::mpsc::UnboundedSender<Input>>,
+    pub input: Option<InputHandle>,
     /// True when this preview created the session, so the phone may stop it.
     pub managed: bool,
     /// The workspace's configured host this preview's sessions belong to when
@@ -59,6 +60,12 @@ pub struct ObservedTerminal {
     /// reason `stop` and `rename` are: the phone reuses the desktop's route
     /// gate and ownership checks instead of reimplementing them.
     pub worktree: Option<WorktreeSession>,
+    /// Flash Traffic list and decision requests, resolved by the desktop's
+    /// existing helper transaction so the phone cannot invent a host action.
+    pub flash: Option<FlashSession>,
+    /// Bounded companion PNG uploads, resolved by the desktop without pasting
+    /// or submitting terminal input on the phone's behalf.
+    pub image_upload: Option<ImageUploadSession>,
     /// The phone currently holding control, shared by every socket watching
     /// this session: `terminal:take` records and overwrites, `terminal:release`
     /// clears, and `None` is the desktop's control. One controller per session,
@@ -66,12 +73,15 @@ pub struct ObservedTerminal {
     pub controller: std::sync::Mutex<Option<String>>,
 }
 
-/// A sender that resolves once the desktop has stopped the attached session.
-/// The requesting client's identity rides along: a chat-transport session
-/// stops through the chat registry's ownership check, which needs to know who
-/// asked (the deployed `action()` route).
-pub type StopSession =
-    tokio::sync::mpsc::UnboundedSender<(String, tokio::sync::oneshot::Sender<Result<(), String>>)>;
+/// A sender that resolves once the desktop has stopped or interrupted the
+/// attached session. The requesting client's identity and operation ride
+/// along: a chat-transport session uses the chat registry's ownership check,
+/// which needs to know who asked (the deployed `action()` route).
+pub type StopSession = tokio::sync::mpsc::UnboundedSender<(
+    String,
+    String,
+    tokio::sync::oneshot::Sender<Result<(), String>>,
+)>;
 
 /// A rename request: the new title plus the channel that resolves once the host
 /// has saved it.
@@ -116,6 +126,20 @@ pub type WorktreeSession = tokio::sync::mpsc::UnboundedSender<(
     tokio::sync::oneshot::Sender<Result<Value, String>>,
 )>;
 
+/// Flash list (`None`) and decision (`Some(input)`) requests. The desktop
+/// resolves both through the same deployed helper and duplicate guard.
+pub type FlashSession = tokio::sync::mpsc::UnboundedSender<(
+    Option<Value>,
+    tokio::sync::oneshot::Sender<Result<Value, String>>,
+)>;
+
+/// A validated companion PNG and the desktop's upload-result channel. The
+/// response is only a remote path; the gateway never writes terminal input.
+pub type ImageUploadSession = tokio::sync::mpsc::UnboundedSender<(
+    String,
+    tokio::sync::oneshot::Sender<Result<String, String>>,
+)>;
+
 /// The deployed `TMUX_NAME`: a managed session name and nothing else.
 fn valid_session_name(value: &str) -> bool {
     let bytes = value.as_bytes();
@@ -133,6 +157,73 @@ fn valid_sha256(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+const MAX_COMPANION_PNG_B64: usize = 1_048_576;
+const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+const PNG_IEND: [u8; 12] = [0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
+
+fn decode_companion_png(encoded: &str) -> Result<String, String> {
+    let invalid = || "Select a PNG image no larger than 768 KiB".to_owned();
+    if encoded.is_empty()
+        || encoded.len() > MAX_COMPANION_PNG_B64
+        || !encoded.len().is_multiple_of(4)
+    {
+        return Err(invalid());
+    }
+    let padding = encoded
+        .bytes()
+        .rev()
+        .take_while(|byte| *byte == b'=')
+        .count();
+    if padding > 2
+        || !encoded
+            .bytes()
+            .take(encoded.len() - padding)
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
+    {
+        return Err(invalid());
+    }
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| invalid())?;
+    validate_companion_png(&png)?;
+    Ok(encoded.to_owned())
+}
+
+fn validate_companion_png(png: &[u8]) -> Result<(), String> {
+    if png.len() < 45
+        || png.len() > 8 * 1024 * 1024
+        || png[..8] != PNG_SIGNATURE
+        || png[png.len() - 12..] != PNG_IEND
+    {
+        return Err("Clipboard PNG is missing, invalid, or larger than 8 MB".into());
+    }
+    if png[8..12] != 13u32.to_be_bytes() || &png[12..16] != b"IHDR" {
+        return Err("Clipboard PNG has no image header".into());
+    }
+    let width = u32::from_be_bytes(png[16..20].try_into().expect("validated PNG header"));
+    let height = u32::from_be_bytes(png[20..24].try_into().expect("validated PNG header"));
+    if width == 0
+        || height == 0
+        || width > 10_000
+        || height > 10_000
+        || u64::from(width) * u64::from(height) > 24_000_000
+    {
+        return Err("Clipboard image dimensions exceed the supported limit".into());
+    }
+    Ok(())
+}
+
+fn observed_host_id(source: &ObservedTerminal) -> &str {
+    source
+        .workspace_host_id
+        .as_deref()
+        .unwrap_or(source.host_id.as_str())
+}
+
+fn observed_key(source: &ObservedTerminal) -> String {
+    format!("{}/tmux:{}", observed_host_id(source), source.name)
 }
 
 pub(super) fn inventory(
@@ -161,14 +252,11 @@ pub(super) fn inventory(
         // deployed eligibility rule (the host must exist in settings.hosts)
         // accepts a pin on an advertised row. Without one, the preview host
         // stands in. The key shape is the deployed `host/tmux:name`.
-        let host_id = source
-            .workspace_host_id
-            .as_deref()
-            .unwrap_or(source.host_id.as_str());
+        let host_id = observed_host_id(source);
         hosts.push(
             json!({"id": host_id, "name": "Preview terminal", "target": "", "connected": !closed}),
         );
-        let key = format!("{host_id}/tmux:{}", source.name);
+        let key = observed_key(source);
         sessions.push(json!({
             "key": key,
             "id": source.name, "hostId": host_id, "hostName": "Preview terminal",
@@ -252,6 +340,197 @@ fn controller_of(source: &ObservedTerminal) -> Control {
         .unwrap_or_default()
 }
 
+async fn flash_call(source: &ObservedTerminal, request: Option<Value>) -> Result<Value, String> {
+    let flash = source
+        .flash
+        .as_ref()
+        .ok_or("Flash Traffic is unavailable in this preview")?;
+    let (reply, resolved) = tokio::sync::oneshot::channel();
+    flash
+        .send((request, reply))
+        .map_err(|_| "Flash Traffic is unavailable in this preview".to_owned())?;
+    resolved
+        .await
+        .map_err(|_| "Flash Traffic outcome is unavailable".to_owned())?
+}
+
+async fn image_upload_call(source: &ObservedTerminal, png: String) -> Result<String, String> {
+    let upload = source
+        .image_upload
+        .as_ref()
+        .ok_or("Image upload is unavailable in this preview")?;
+    let (reply, resolved) = tokio::sync::oneshot::channel();
+    upload
+        .send((png, reply))
+        .map_err(|_| "Image upload is unavailable in this preview".to_owned())?;
+    resolved
+        .await
+        .map_err(|_| "Image upload outcome is unavailable".to_owned())?
+}
+
+fn terminal_previews(source: &ObservedTerminal, request: &Request) -> Result<Value, String> {
+    let [Value::Array(keys)] = request.args.as_slice() else {
+        return Err("Choose up to 16 unique units".into());
+    };
+    if keys.len() > 16 || keys.iter().any(|key| !key.is_string()) {
+        return Err("Choose up to 16 unique units".into());
+    }
+    let mut unique = std::collections::HashSet::new();
+    if keys.iter().any(|key| !unique.insert(key.as_str().unwrap())) {
+        return Err("Choose up to 16 unique units".into());
+    }
+    let observed = observed_key(source);
+    let display = source.display.borrow();
+    let attached = display.status().3.is_none();
+    let snapshot = attached.then(|| display.tail());
+    drop(display);
+    let sampled_at = now_ms();
+    Ok(Value::Array(
+        keys.iter()
+            .map(|value| {
+                let key = value.as_str().unwrap();
+                if key != observed.as_str() {
+                    json!({"key": key, "text": "Snapshot unavailable. Check this theater or refresh inventory.", "sampledAt": null, "error": true})
+                } else if !attached {
+                    json!({"key": key, "text": "This process has no attachable terminal.", "sampledAt": null, "error": true})
+                } else {
+                    json!({"key": key, "text": snapshot.clone().unwrap_or_default(), "sampledAt": sampled_at, "error": false})
+                }
+            })
+            .collect(),
+    ))
+}
+
+fn lowercase(value: &str) -> String {
+    value.chars().flat_map(|ch| ch.to_lowercase()).collect()
+}
+
+fn original_range(line: &str, start: usize, end: usize) -> (usize, usize) {
+    let mut lowered_start = 0;
+    let mut original_start = None;
+    let mut original_end = None;
+    for (index, ch) in line.char_indices() {
+        let lowered_end = lowered_start
+            + ch.to_lowercase()
+                .map(|lower| lower.len_utf8())
+                .sum::<usize>();
+        if original_start.is_none() && start >= lowered_start && start < lowered_end {
+            original_start = Some(index);
+        }
+        if end > lowered_start && end <= lowered_end {
+            original_end = Some(index + ch.len_utf8());
+        }
+        lowered_start = lowered_end;
+    }
+    match (original_start, original_end) {
+        (Some(start), Some(end)) if start <= end => (start, end),
+        _ => (0, line.len()),
+    }
+}
+
+fn history_excerpt(line: &str, start: usize, end: usize, query_len: usize) -> String {
+    let prefix = line[..start]
+        .char_indices()
+        .rev()
+        .nth(69)
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+    let match_chars = line[start..end].chars().count();
+    let after = (query_len + 100).saturating_sub(match_chars);
+    let suffix = line[end..]
+        .char_indices()
+        .nth(after)
+        .map(|(index, _)| end + index)
+        .unwrap_or(line.len());
+    line[prefix..suffix].to_owned()
+}
+
+fn history_matches(text: &str, query: &str, key: &str) -> (Vec<Value>, bool) {
+    let query_len = query.encode_utf16().count();
+    let query = lowercase(query);
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    if query.is_empty() {
+        return (matches, truncated);
+    }
+    for (index, line) in text.split('\n').enumerate() {
+        let lowered = lowercase(line);
+        let Some(start) = lowered.find(&query) else {
+            continue;
+        };
+        if matches.len() >= 5 {
+            truncated = true;
+            break;
+        }
+        let (start, end) = original_range(line, start, start + query.len());
+        matches.push(json!({
+            "key": key,
+            "line": index + 1,
+            "excerpt": history_excerpt(line, start, end, query_len),
+        }));
+    }
+    (matches, truncated)
+}
+
+async fn terminal_search(source: &ObservedTerminal, request: &Request) -> Result<Value, String> {
+    let invalid = || "History search needs 3–200 characters and up to 200 unit keys".to_owned();
+    let (Some(Value::String(query)), Some(Value::Array(values))) =
+        (request.args.first(), request.args.get(1))
+    else {
+        return Err(invalid());
+    };
+    let query_len = query.encode_utf16().count();
+    if !(3..=200).contains(&query_len)
+        || query.contains('\0')
+        || values.len() > 200
+        || values.iter().any(|key| !key.is_string())
+    {
+        return Err(invalid());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut keys = Vec::new();
+    for value in values {
+        let key = value.as_str().unwrap().to_owned();
+        if seen.insert(key.clone()) {
+            keys.push(key);
+        }
+    }
+    let observed = observed_key(source);
+    let attached = source.display.borrow().status().3.is_none();
+    let requested = keys.contains(&observed);
+    let mut errors: Vec<String> = keys
+        .iter()
+        .filter(|key| key.as_str() != observed.as_str())
+        .cloned()
+        .collect();
+    let mut matches = Vec::new();
+    let mut searched = 0;
+    let mut truncated = keys.len() > 1;
+    if requested {
+        if !attached {
+            errors.push(observed.clone());
+        } else {
+            searched = 1;
+            match source.history.capture().await {
+                Ok(capture) => {
+                    let (found, search_truncated) =
+                        history_matches(&capture.text, query, &observed);
+                    matches = found;
+                    truncated |= capture.truncated || search_truncated;
+                }
+                Err(_) => errors.push(observed.clone()),
+            }
+        }
+    }
+    Ok(json!({
+        "matches": matches,
+        "searched": searched,
+        "total": keys.len(),
+        "truncated": truncated,
+        "errors": errors,
+    }))
+}
+
 #[derive(Default)]
 pub(super) struct View {
     // A handle stays bound to one output sequence even if the desktop replaces it.
@@ -275,10 +554,59 @@ impl View {
         expires_at: u64,
         client_id: &str,
     ) -> bool {
-        // Lifecycle mutations (`create`, `stop`, `interrupt`) never reach here:
+        // Lifecycle mutations (`create`, `stop`, `interrupt`, `flash:decide`, `image:upload`) never reach here:
         // the gateway routes them through the deduplication ledger's
         // [`View::lifecycle`] so the outcome is recorded before the frame
         // travels. A retry replays it instead of repeating the action.
+        if request.method == "terminal:previews" {
+            return match terminal_previews(source, &request) {
+                Ok(value) => {
+                    let reply: Message<'_, Value> = Message::Reply {
+                        id: &request.id,
+                        result: Some(value),
+                    };
+                    send_json(socket, reply).await
+                }
+                Err(reason) => send_json_error(socket, Some(&request.id), &reason).await,
+            };
+        }
+        if request.method == "terminal:search" {
+            let result = terminal_search(source, &request).await;
+            if expired(socket, expires_at).await {
+                return false;
+            }
+            return match result {
+                Ok(value) => {
+                    let reply: Message<'_, Value> = Message::Reply {
+                        id: &request.id,
+                        result: Some(value),
+                    };
+                    send_json(socket, reply).await
+                }
+                Err(reason) => send_json_error(socket, Some(&request.id), &reason).await,
+            };
+        }
+        if request.method == "flash:list" {
+            return match flash_call(source, None).await {
+                Ok(mut value) => {
+                    let connected = source.display.borrow().status().3.is_none();
+                    let host_id = observed_host_id(source);
+                    if let Some(rows) = value.as_array_mut() {
+                        for row in rows {
+                            row["hostId"] = json!(host_id);
+                            row["hostName"] = json!("Preview terminal");
+                            row["connected"] = json!(connected);
+                        }
+                    }
+                    let reply: Message<'_, Value> = Message::Reply {
+                        id: &request.id,
+                        result: Some(value),
+                    };
+                    send_json(socket, reply).await
+                }
+                Err(reason) => send_json_error(socket, Some(&request.id), &reason).await,
+            };
+        }
         // The first argument is the opaque handle from `terminal:open`, never the
         // session name; passing a name yields "Terminal view not found".
         let handle_arg = request.args.first().and_then(Value::as_str);
@@ -805,12 +1133,61 @@ impl View {
         source: &ObservedTerminal,
         request: &Request,
         client_id: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Value>, String> {
         match request.method.as_str() {
             "create" => {
                 // Creating a provider session needs a launch preset from settings and
                 // the provider's own command on the host; this preview has neither.
                 Err("Creating sessions needs launch presets and the provider CLI on the host. Create it from the desktop, then attach here.".to_owned())
+            }
+            "image:upload" => {
+                if !self.handle.as_ref().is_some_and(|(handle, _)| {
+                    request.args.first().and_then(Value::as_str) == Some(handle.as_str())
+                }) {
+                    return Err("Terminal view not found".to_owned());
+                }
+                if !controller_of(source).permits(client_id) {
+                    return Err("Take control of this session first".to_owned());
+                }
+                let (_, _, ready, exit_code) = source.display.borrow().status();
+                if !ready || exit_code.is_some() {
+                    return Err("Terminal is not connected".to_owned());
+                }
+                let encoded = request
+                    .args
+                    .get(1)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let png = decode_companion_png(encoded)?;
+                image_upload_call(source, png)
+                    .await
+                    .map(|path| Some(Value::String(path)))
+            }
+            "flash:decide" => {
+                if !source.managed || !controller_of(source).permits(client_id) {
+                    return Err("This action is only available for AgentC2 sessions".to_owned());
+                }
+                let host_id = observed_host_id(source);
+                let input = request.args.first().and_then(Value::as_object).cloned();
+                let valid = input.as_ref().is_some_and(|input| {
+                    input.get("name").and_then(Value::as_str) == Some(source.name.as_str())
+                        && input.get("hostId").and_then(Value::as_str) == Some(host_id)
+                        && input
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(crate::worktree::valid_operation_id)
+                        && input
+                            .get("decision")
+                            .and_then(Value::as_str)
+                            .is_some_and(|decision| matches!(decision, "allow" | "deny"))
+                });
+                if !valid {
+                    return Err("Invalid Flash Traffic decision".to_owned());
+                }
+                if source.display.borrow().status().3.is_some() {
+                    return Err("Target terminal is disconnected or exited".to_owned());
+                }
+                flash_call(source, input.map(Value::Object)).await.map(Some)
             }
             "stop" | "interrupt" => {
                 // Only a session this preview created is its to end, and the
@@ -823,10 +1200,7 @@ impl View {
                 // host, so a request must target this gateway's one observed
                 // session under the identity its inventory reports; a stale or
                 // lying phone cannot reach a different session through it.
-                let host_id = source
-                    .workspace_host_id
-                    .as_deref()
-                    .unwrap_or(source.host_id.as_str());
+                let host_id = observed_host_id(source);
                 let targets = (
                     request.args.first().and_then(Value::as_str),
                     request.args.get(1).and_then(Value::as_str),
@@ -834,24 +1208,40 @@ impl View {
                 if targets != (Some(source.name.as_str()), Some(host_id)) {
                     return Err("Open the session and take control first".to_owned());
                 }
-                if request.method == "interrupt" {
-                    // Interrupt sends Ctrl-C through the client, which the
-                    // deployed helper does with `send-keys C-c`.
-                    if let Some(input) = &source.input {
-                        let _ = input.send(Input::Write(vec![0x03]));
-                    }
-                    return Ok(());
-                }
+                let operation = request.method.as_str();
                 let Some(stop) = &source.stop else {
+                    if operation == "interrupt" {
+                        // Only a legacy preview without the desktop callback
+                        // uses direct input. Real desktop sources install the
+                        // callback so structured-chat placeholders use worker
+                        // control instead of a pane Ctrl-C.
+                        if let Some(input) = &source.input {
+                            let _ = input.send(Input::Write(vec![0x03]));
+                        }
+                        return Ok(None);
+                    }
                     return Err("Stopping is unavailable in this preview".to_owned());
                 };
                 let (reply, result) = tokio::sync::oneshot::channel();
-                if stop.send((client_id.to_owned(), reply)).is_err() {
-                    return Err("Stopping is unavailable in this preview".to_owned());
+                if stop
+                    .send((client_id.to_owned(), operation.to_owned(), reply))
+                    .is_err()
+                {
+                    return Err(if operation == "stop" {
+                        "Stopping is unavailable in this preview".to_owned()
+                    } else {
+                        "Interrupting is unavailable in this preview".to_owned()
+                    });
                 }
                 match result.await {
-                    Ok(Ok(())) => Ok(()),
-                    _ => Err("The session could not be stopped".to_owned()),
+                    Ok(Ok(())) => Ok(None),
+                    Ok(Err(error)) if operation == "interrupt" => Err(error),
+                    Ok(Err(_)) => Err("The session could not be stopped".to_owned()),
+                    Err(_) => Err(if operation == "stop" {
+                        "The session could not be stopped".to_owned()
+                    } else {
+                        "The session could not be interrupted".to_owned()
+                    }),
                 }
             }
             _ => unreachable!("the gateway routes only lifecycle methods here"),
@@ -1030,11 +1420,13 @@ fn decode(pending: &mut Vec<u8>, bytes: &[u8]) -> String {
 /// `session:pin` is not here: the gateway commits pins through the shared
 /// workspace store in the connection loop.
 #[cfg(test)]
-pub(super) const HANDLED: [&str; 18] = [
+pub(super) const HANDLED: [&str; 23] = [
     "terminal:open",
     "terminal:ready",
     "terminal:state",
     "terminal:history",
+    "terminal:previews",
+    "terminal:search",
     "terminal:take",
     "terminal:release",
     "terminal:write",
@@ -1049,6 +1441,9 @@ pub(super) const HANDLED: [&str; 18] = [
     "diff:files",
     "diff:detail",
     "diff:hunk",
+    "flash:list",
+    "flash:decide",
+    "image:upload",
 ];
 
 #[cfg(test)]
@@ -1158,6 +1553,51 @@ mod tests {
         assert_eq!(Control::default(), Control::Desktop);
         let view = View::default();
         assert!(view.handle.is_none() && view.subscription.is_none());
+    }
+
+    #[test]
+    fn history_search_bounds_matches_and_preserves_unicode_excerpts() {
+        let text = (0..6)
+            .map(|index| format!("needle {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (matches, truncated) = history_matches(&text, "needle", "fixture/tmux:hq-012345abcdef");
+        assert_eq!(matches.len(), 5);
+        assert!(truncated);
+        assert_eq!(matches[0]["line"], json!(1));
+
+        let (matches, truncated) = history_matches("prefix İ needle", "İ", "key");
+        assert!(!truncated);
+        assert_eq!(matches.len(), 1);
+        assert!(matches[0]["excerpt"].as_str().unwrap().contains('İ'));
+    }
+
+    #[test]
+    fn companion_png_validation_enforces_deployed_boundaries() {
+        use base64::Engine as _;
+
+        let png = |width: u32, height: u32| {
+            let mut png = vec![0; 45];
+            png[..8].copy_from_slice(&PNG_SIGNATURE);
+            png[8..12].copy_from_slice(&13u32.to_be_bytes());
+            png[12..16].copy_from_slice(b"IHDR");
+            png[16..20].copy_from_slice(&width.to_be_bytes());
+            png[20..24].copy_from_slice(&height.to_be_bytes());
+            png[33..45].copy_from_slice(&PNG_IEND);
+            png
+        };
+        let encoded = base64::engine::general_purpose::STANDARD.encode(png(1, 1));
+        assert_eq!(decode_companion_png(&encoded).unwrap(), encoded);
+        for invalid in [png(0, 1), png(10_001, 1), png(5_000, 5_000)] {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(invalid);
+            assert!(decode_companion_png(&encoded).is_err());
+        }
+        let mut no_header = png(1, 1);
+        no_header[12..16].copy_from_slice(b"NOPE");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(no_header);
+        assert!(decode_companion_png(&encoded).is_err());
+        assert!(decode_companion_png("not base64").is_err());
+        assert!(decode_companion_png("====").is_err());
     }
 
     #[test]

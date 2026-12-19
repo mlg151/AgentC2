@@ -71,6 +71,13 @@ window.agentc2Chat = {
   ...chatEntryPoints,
 };
 
+const loadCleanup = workspace => {
+  if (workspace?.writable) {
+    void import('./cleanup.js').then(({ installCleanup }) => installCleanup(invoke))
+      .catch(error => console.error('Could not load session cleanup:', error));
+  }
+};
+
 function appendSessionTool(panel) {
   const main = document.querySelector('main');
   if (!main) return;
@@ -170,8 +177,9 @@ function mountLoopBreaker(workspace) {
   if (!workspace?.writable) return;
   const panel = document.createElement('details');
   panel.id = 'loop-breaker';
-  panel.innerHTML = `<summary>Loop Breaker</summary><p>Observation only. Inspect the attached Claude terminal before interrupting manually.</p>
+  panel.innerHTML = `<summary>Loop Breaker</summary><p>Reviewed actions interrupt only the verified local Claude pane. Saved auto-interrupt runs once for a newly raised fault.</p>
     <button type="button" data-action="review">Review current fault</button>
+    <button type="button" data-action="interrupt" disabled>Interrupt this pane</button>
     <button type="button" data-action="reset" disabled>Reset this fault</button>
     <p role="status"></p>`;
   const status = panel.querySelector('[role=status]');
@@ -191,6 +199,7 @@ function mountLoopBreaker(workspace) {
     } finally {
       summary.textContent = fault ? `Loop Breaker · ${fault.status}` : 'Loop Breaker';
       panel.querySelector('[data-action=reset]').disabled = !fault || ['pending', 'attempted', 'unknown'].includes(fault.status);
+      panel.querySelector('[data-action=interrupt]').disabled = !fault || !['review', 'failed'].includes(fault.status) || fault.targetVerified === false;
       busy = false;
     }
   }
@@ -646,6 +655,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     mountExercises(workspace);
     startup.remove();
     loadRemoteAccess();
+    loadCleanup(workspace);
     // The same shared-snapshot poll keeps the room synced with edits from
     // another device while the room itself is not mid-save.
     let lastWorkspaceJson = JSON.stringify(workspace);
@@ -726,6 +736,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
   mountExercises(workspace);
   startup.remove();
   loadRemoteAccess();
+  loadCleanup(workspace);
   void establishChatWorker();
   // The preview has no push channel without the tauri event plugin: poll the
   // shared snapshot so edits from another device (a phone pin, another

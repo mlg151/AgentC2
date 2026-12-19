@@ -59,6 +59,10 @@ struct Journal {
 
 impl Journal {
     fn append(&mut self, event_type: &str, data: Value) -> Value {
+        self.append_with_item(event_type, data, None)
+    }
+
+    fn append_with_item(&mut self, event_type: &str, data: Value, item_id: Option<&str>) -> Value {
         self.next_sequence += 1;
         let event = json!({
             "protocolVersion": 1,
@@ -68,7 +72,7 @@ impl Journal {
             "provider": "codex",
             "providerSessionId": null,
             "turnId": null,
-            "itemId": null,
+            "itemId": item_id,
             "type": event_type,
             "data": data,
         });
@@ -152,7 +156,7 @@ fn session_object() -> Value {
         "createdAt": "2026-12-16T00:00:00.000Z",
         "updatedAt": "2026-12-16T00:00:00.000Z",
         "model": null,
-        "managedName": null,
+        "managedName": "hq-abcdef012345",
         "canStop": true,
         "capabilities": capabilities_report(),
     })
@@ -196,6 +200,11 @@ impl FakeWorker {
     fn append(&self, event_type: &str, data: Value) -> Value {
         let mut journal = self.journal.lock().unwrap();
         journal.append(event_type, data)
+    }
+
+    fn append_with_item(&self, event_type: &str, data: Value, item_id: &str) -> Value {
+        let mut journal = self.journal.lock().unwrap();
+        journal.append_with_item(event_type, data, Some(item_id))
     }
 
     fn set(&self, uncertain: bool, fail_history: bool) {
@@ -565,6 +574,93 @@ async fn open_ready(client: &mut Client) -> String {
 }
 
 #[tokio::test]
+async fn inventory_enriches_sparse_worker_rows_into_phone_chat_roster() {
+    let fixture = Fixture::start(0).await;
+    fixture.worker.append(
+        "approval.requested",
+        json!({"requestId": "request-1", "action": "allow", "detail": "review"}),
+    );
+    fixture.worker.append_with_item(
+        "tool.started",
+        json!({"name": "shell", "input": "echo hello"}),
+        "tool-1",
+    );
+    fixture.worker.append_with_item(
+        "tool.completed",
+        json!({"name": "shell", "output": "boom", "isError": true}),
+        "tool-1",
+    );
+    fixture.worker.append(
+        "request.resolved",
+        json!({"requestId": "request-1", "state": "resolved", "decision": "allow"}),
+    );
+    fixture.worker.append(
+        "turn.completed",
+        json!({"outcome": "completed", "detail": "done"}),
+    );
+    fixture.worker.append(
+        "usage.updated",
+        json!({
+            "inputTokens": 10,
+            "outputTokens": 20,
+            "totalTokens": 30,
+            "costUsd": 0.25,
+            "contextUsedTokens": 75,
+            "contextCapacityTokens": 100,
+        }),
+    );
+    let mut client = connect(&fixture).await;
+    let response = client.send("inventory", json!([])).await;
+    assert!(response.get("result").is_some(), "{response}");
+    let row = response["result"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["chatSessionId"] == SESSION)
+        .expect("the sparse worker list is enriched into a chat row");
+    assert_eq!(row["key"], "local/tmux:hq-abcdef012345");
+    assert_eq!(row["hostId"], HOST_ID);
+    assert_eq!(row["transport"], "chat");
+    assert_eq!(row["chatState"], "idle");
+    assert_eq!(row["state"], "live");
+    assert_eq!(row["canAttach"], true);
+    assert_eq!(row["canStop"], true);
+    assert_eq!(row["canInterrupt"], false);
+    let events = row["events"].as_array().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| { event["kind"] == "input" && event["requestId"] == "request-1" })
+    );
+    assert!(events.iter().any(|event| event["kind"] == "completed"));
+    let failure = events
+        .iter()
+        .find(|event| event["kind"] == "tool_failed")
+        .unwrap();
+    assert_eq!(
+        failure["failureSignature"],
+        "596da5017c774aa38b8fcd19c6630d6a"
+    );
+    assert_eq!(failure["failureLabel"], "shell tool failed");
+    assert_eq!(row["resolvedRequestIds"], json!(["request-1"]));
+    assert_eq!(row["telemetry"]["status"], "reported");
+    assert_eq!(row["telemetry"]["context"]["percent"].as_f64(), Some(75.0));
+    assert_eq!(row["telemetry"]["totalTokens"], 30);
+    assert_eq!(row["telemetry"]["costUsd"].as_f64(), Some(0.25));
+    assert_eq!(row["telemetry"]["costBasis"], "provider estimate");
+    assert!(fixture.worker.history_calls() >= 2);
+
+    // The advertised row is directly routable through the existing open RPC.
+    let opened = client
+        .send(
+            "chat:open",
+            json!([row["chatSessionId"].clone(), row["hostId"].clone()]),
+        )
+        .await;
+    assert!(opened.get("result").is_some(), "{opened}");
+}
+
+#[tokio::test]
 async fn live_submission_reaches_the_journal_and_the_poll_pushes_it() {
     let fixture = Fixture::start(2).await;
     let mut client = connect(&fixture).await;
@@ -657,6 +753,57 @@ async fn reconnect_resumes_by_cursor_and_never_replays_a_submit() {
     assert!(fixture.worker.history_calls() > calls_before);
     // One submit across the whole disconnect: nothing was repeated.
     assert_eq!(fixture.worker.command_count(), 1);
+}
+
+#[tokio::test]
+async fn terminal_lifecycle_control_uses_chat_ownership_and_one_worker_command() {
+    let worker = FakeWorker::new(1);
+    let chats = Chats::new(
+        worker.clone(),
+        Duration::from_millis(50),
+        HOST_ID.to_owned(),
+    );
+    let (phone_events, _phone_rx) = tokio::sync::mpsc::unbounded_channel();
+    chats
+        .register_client("web:phone", "Phone", phone_events)
+        .await;
+    let handle = chats.open("web:phone", SESSION, HOST_ID).await.unwrap();
+    chats.ready("web:phone", &handle, Some(0)).await.unwrap();
+
+    // A terminal placeholder cannot bypass the chat controller or queue.
+    assert!(
+        chats
+            .control("web:phone", SESSION, "interrupt")
+            .await
+            .is_err()
+    );
+    assert_eq!(worker.command_count(), 0);
+    chats.take("web:phone", &handle).await.unwrap();
+    let receipt = chats
+        .control("web:phone", SESSION, "interrupt")
+        .await
+        .unwrap();
+    assert_eq!(receipt["state"], "completed");
+    assert_eq!(worker.command_count(), 1);
+    let commands = worker.journal.lock().unwrap().commands.clone();
+    assert_eq!(commands[0]["operation"], "interrupt");
+    assert_eq!(commands[0]["sessionId"], SESSION);
+
+    // Another device's handle does not transfer ownership or authorize a
+    // second interrupt.
+    let (other_events, _other_rx) = tokio::sync::mpsc::unbounded_channel();
+    chats
+        .register_client("web:other", "Other phone", other_events)
+        .await;
+    let other = chats.open("web:other", SESSION, HOST_ID).await.unwrap();
+    chats.ready("web:other", &other, Some(0)).await.unwrap();
+    assert!(
+        chats
+            .control("web:other", SESSION, "interrupt")
+            .await
+            .is_err()
+    );
+    assert_eq!(worker.command_count(), 1);
 }
 
 #[tokio::test]

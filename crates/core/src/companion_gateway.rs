@@ -17,7 +17,8 @@ pub use ledger::PersistedEntry;
 use ledger::RequestLedger;
 use observer::View;
 pub use observer::{
-    ObservedTerminal, RenameSession, StopSession, WorktreeRequest, WorktreeSession,
+    FlashSession, ImageUploadSession, ObservedTerminal, RenameSession, StopSession,
+    WorktreeRequest, WorktreeSession,
 };
 use pairing::Pairing;
 pub use revocations::RevocationLog;
@@ -56,7 +57,7 @@ use crate::{
     companion_access::{AccessError, AccessState},
     companion_wire::{MAX_MESSAGE_BYTES, Message, Request, SOCKET_PATH},
     terminal::MAX_HISTORY_CHARS,
-    workspace_store::{MetadataField, WorkspaceStore, js_port, js_truthy},
+    workspace_store::{MetadataField, WorkspaceStore, host_port, js_truthy},
 };
 
 const STATE_PATH: &str = "/api/v1/state";
@@ -265,7 +266,7 @@ fn phone_settings(settings: &Value) -> Value {
             "id": host["id"].as_str(),
             "name": if !name.is_empty() { name } else if local { "This computer" } else { target },
             "kind": if local { "local" } else { "ssh" },
-            "target": target, "port": if local { Some(22) } else { js_port(host.get("port")) },
+            "target": target, "port": if local { Some(22) } else { host_port(host.get("port")) },
             "enabled": js_truthy(&host["enabled"]), "autoForward": js_truthy(&host["autoForward"]),
         })
     }).collect::<Vec<_>>();
@@ -285,26 +286,306 @@ fn phone_settings(settings: &Value) -> Value {
     json!({ "hosts": hosts, "presets": [], "notifications": false, "cleanup": cleanup })
 }
 
+fn row_key(row: &Value) -> Option<&str> {
+    row.get("key").and_then(Value::as_str)
+}
+
+fn cached_terminal_row(row: &Value) -> bool {
+    row.get("transport").and_then(Value::as_str) != Some("chat")
+        && matches!(
+            row.get("kind").and_then(Value::as_str),
+            Some("managed") | Some("external-tmux")
+        )
+}
+
+/// Merge cached rows with the one live terminal projection. Cached terminal
+/// rows for the observed host are replaced by that live row; terminal rows for
+/// other hosts remain as stale cache. Cached chat and conversation rows are
+/// always preserved until their own live roster replaces them.
+fn merge_cached_rows(
+    cached: &[Value],
+    live: &[Value],
+    deleted: &std::collections::HashSet<String>,
+    live_host: Option<&str>,
+) -> Vec<Value> {
+    let mut rows: Vec<Value> = live
+        .iter()
+        .filter(|row| row_key(row).is_some_and(|key| !deleted.contains(key)))
+        .cloned()
+        .collect();
+    for row in cached {
+        let Some(key) = row_key(row) else {
+            continue;
+        };
+        let replaced_by_live =
+            cached_terminal_row(row) && row.get("hostId").and_then(Value::as_str) == live_host;
+        if deleted.contains(key) || replaced_by_live {
+            continue;
+        }
+        rows.retain(|live| row_key(live) != Some(key));
+        rows.push(row.clone());
+    }
+    rows
+}
+
+/// Project the workspace's cached roster without pretending to poll other
+/// hosts. Only enabled hosts contribute cache; the observed host is live when
+/// its host row says connected, and every other cached row is stale.
+fn workspace_inventory_rows(
+    document: &Value,
+    live: &[Value],
+    observed_host: Option<&str>,
+    host_connected: bool,
+) -> Vec<Value> {
+    let deleted = document
+        .get("deletedSessions")
+        .and_then(Value::as_array)
+        .map(|keys| {
+            keys.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<std::collections::HashSet<_>>()
+        })
+        .unwrap_or_default();
+    let hosts = document
+        .get("settings")
+        .and_then(|settings| settings.get("hosts"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let units = document
+        .get("cachedUnits")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut cached = Vec::new();
+    for host in hosts {
+        if host.get("enabled").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(host_id) = host.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let host_name = host.get("name").and_then(Value::as_str).unwrap_or(host_id);
+        let stale = observed_host != Some(host_id) || !host_connected;
+        if let Some(rows) = units.get(host_id).and_then(Value::as_array) {
+            for row in rows {
+                let mut row = row.clone();
+                row["hostId"] = json!(host_id);
+                row["hostName"] = json!(host_name);
+                row["stale"] = json!(stale);
+                cached.push(row);
+            }
+        }
+    }
+    merge_cached_rows(&cached, live, &deleted, observed_host)
+}
+
+/// Save a reviewed settings draft through the same baseline, OpOrders, and
+/// cleanup-gate checks used by desktop IPC. The caller supplies the exact
+/// settings baseline its editor loaded; a stale draft is never committed.
+pub fn save_workspace_settings(
+    workspace: &WorkspaceStore,
+    cleanup: Option<&Arc<CleanupService>>,
+    previous: &Value,
+    settings: &Value,
+) -> Result<Value, String> {
+    let save = || -> Result<Value, String> {
+        let current = workspace
+            .current_document()
+            .map_err(|error| error.to_string())?["settings"]
+            .clone();
+        if previous != &current {
+            return Err("Settings changed on another desktop; reload before saving".into());
+        }
+        if settings["opOrders"] != current["opOrders"] {
+            return Err(
+                "OpOrders must be edited through their review panel; reload settings".into(),
+            );
+        }
+        if let Some(guard) = workspace.settings_save_guard()? {
+            guard(&current, settings)?;
+        }
+        workspace
+            .save_reviewed_settings(&current, settings)
+            .map_err(|error| format!("Could not save settings: {error}"))?;
+        Ok(settings.clone())
+    };
+    match cleanup {
+        Some(service) => service.with_settings_gate(save),
+        None => save(),
+    }
+}
+
 /// The phone's inventory view, with the live rows published to the shared
 /// store the way the deployed inventory sync does (`config.cjs`
 /// `setCachedUnits`): a session the preview is watching becomes eligible for
 /// pin/project/notes edits like any other live session, under the real
 /// workspace identity. Without a store the inventory is served unchanged.
+/// Merge one canonical chat host's live roster into the partial inventory.
+/// Terminal and saved-conversation rows survive; stale chat rows do not.
+fn apply_chat_roster(
+    inventory: &mut Value,
+    workspace: Option<&Arc<WorkspaceStore>>,
+    host_id: &str,
+    live: Vec<Value>,
+) {
+    let Some(sessions) = inventory.get("sessions").and_then(Value::as_array).cloned() else {
+        return;
+    };
+    let document = workspace.and_then(|store| store.document().ok());
+    if workspace.is_some() && document.is_none() {
+        return;
+    }
+    let deleted = document
+        .as_ref()
+        .and_then(|document| document.get("deletedSessions"))
+        .and_then(Value::as_array)
+        .map(|keys| {
+            keys.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<std::collections::HashSet<_>>()
+        })
+        .unwrap_or_default();
+    let cached = document
+        .as_ref()
+        .and_then(|document| document.get("cachedUnits"))
+        .and_then(|units| units.get(host_id))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let current = sessions
+        .iter()
+        .filter(|row| row.get("hostId").and_then(Value::as_str) == Some(host_id))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut host_rows = current
+        .iter()
+        .filter(|row| {
+            row.get("transport").and_then(Value::as_str) != Some("chat")
+                && row_key(row).is_some_and(|key| !deleted.contains(key))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    for row in cached {
+        if row.get("transport").and_then(Value::as_str) == Some("chat")
+            || row_key(&row).is_none_or(|key| deleted.contains(key))
+            || host_rows.iter().any(|live| row_key(live) == row_key(&row))
+        {
+            continue;
+        }
+        host_rows.push(row);
+    }
+    for row in live {
+        let Some(key) = row_key(&row).map(str::to_owned) else {
+            continue;
+        };
+        if deleted.contains(&key) {
+            continue;
+        }
+        host_rows.retain(|existing| row_key(existing) != Some(key.as_str()));
+        host_rows.push(row);
+    }
+    if let Some(workspace) = workspace
+        && workspace
+            .sync_cached_units(host_id, host_rows.clone())
+            .is_err()
+    {
+        return;
+    }
+    let mut sessions = sessions
+        .into_iter()
+        .filter(|row| row.get("hostId").and_then(Value::as_str) != Some(host_id))
+        .collect::<Vec<_>>();
+    sessions.extend(host_rows);
+    inventory["sessions"] = Value::Array(sessions);
+    if let Some(hosts) = inventory["hosts"].as_array_mut() {
+        if let Some(host) = hosts
+            .iter_mut()
+            .find(|host| host.get("id").and_then(Value::as_str) == Some(host_id))
+        {
+            host["connected"] = Value::Bool(true);
+        } else {
+            hosts.push(json!({"id": host_id, "name": host_id, "target": "", "connected": true}));
+        }
+    }
+}
+
 fn observed_inventory(
     terminal: Option<&ObservedTerminal>,
     attention: &Value,
     acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
     workspace: Option<&Arc<WorkspaceStore>>,
 ) -> Value {
-    let inventory = observer::inventory(terminal, attention, acknowledged_ids(acknowledged));
-    if let (Some(terminal), Some(workspace)) = (terminal, workspace)
-        && let Some(rows) = inventory.get("sessions").and_then(Value::as_array)
-    {
-        let host_id = terminal
+    let mut inventory = observer::inventory(terminal, attention, acknowledged_ids(acknowledged));
+    let Some(workspace) = workspace else {
+        return inventory;
+    };
+    let Ok(document) = workspace.document() else {
+        return inventory;
+    };
+    let observed_host = terminal.map(|terminal| {
+        terminal
             .workspace_host_id
             .as_deref()
-            .unwrap_or(terminal.host_id.as_str());
-        let _ = workspace.sync_cached_units(host_id, rows.clone());
+            .unwrap_or(terminal.host_id.as_str())
+    });
+    let host_connected = observed_host.is_some_and(|host_id| {
+        inventory["hosts"].as_array().is_some_and(|hosts| {
+            hosts.iter().any(|host| {
+                host.get("id").and_then(Value::as_str) == Some(host_id)
+                    && host.get("connected").and_then(Value::as_bool) == Some(true)
+            })
+        })
+    });
+    let live = inventory
+        .get("sessions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let rows = workspace_inventory_rows(&document, &live, observed_host, host_connected);
+    let published = if let Some(host_id) = observed_host {
+        let host_rows = rows
+            .iter()
+            .filter(|row| row.get("hostId").and_then(Value::as_str) == Some(host_id))
+            .cloned()
+            .collect();
+        workspace.sync_cached_units(host_id, host_rows).is_ok()
+    } else {
+        true
+    };
+    if !published {
+        return inventory;
+    }
+    inventory["sessions"] = Value::Array(rows);
+    if let Some(hosts) = inventory["hosts"].as_array_mut() {
+        let settings_hosts = document
+            .get("settings")
+            .and_then(|settings| settings.get("hosts"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for host in settings_hosts {
+            if host.get("enabled").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
+            let Some(host_id) = host.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if hosts
+                .iter()
+                .any(|row| row.get("id").and_then(Value::as_str) == Some(host_id))
+            {
+                continue;
+            }
+            hosts.push(json!({
+                "id": host_id,
+                "name": host.get("name").and_then(Value::as_str).unwrap_or(host_id),
+                "target": host.get("target").and_then(Value::as_str).unwrap_or(""),
+                "connected": false,
+            }));
+        }
     }
     inventory
 }
@@ -476,6 +757,60 @@ async fn serve_inner(
             io::ErrorKind::InvalidInput,
             "Companion listener must bind to 127.0.0.1",
         ));
+    }
+    let observed = terminal.as_ref();
+    for (supported, capability) in [
+        (
+            observed.is_some_and(|source| source.flash.is_some()),
+            "flash:list",
+        ),
+        (
+            observed.is_some_and(|source| source.flash.is_some()),
+            "flash:decide",
+        ),
+        (
+            observed.is_some_and(|source| source.image_upload.is_some()),
+            "image:upload",
+        ),
+        (
+            observed.is_some_and(|source| source.rename.is_some()),
+            "session:rename",
+        ),
+        (
+            observed.is_some_and(|source| source.worktree.is_some()),
+            "worktrees:list",
+        ),
+        (
+            observed.is_some_and(|source| source.worktree.is_some()),
+            "worktrees:archive",
+        ),
+        (
+            observed.is_some_and(|source| source.worktree.is_some()),
+            "diff:files",
+        ),
+        (
+            observed.is_some_and(|source| source.worktree.is_some()),
+            "diff:detail",
+        ),
+        (
+            observed.is_some_and(|source| source.worktree.is_some()),
+            "diff:hunk",
+        ),
+        (observed.is_some(), "terminal:previews"),
+        (observed.is_some(), "terminal:search"),
+        (cleanup.is_some(), "cleanup:preview"),
+        (cleanup.is_some(), "cleanup:execute"),
+        (cleanup.is_some(), "cleanup:state"),
+        (workspace.is_some(), "settings:save"),
+    ] {
+        if supported
+            && !bootstrap
+                .capabilities
+                .iter()
+                .any(|value| value == capability)
+        {
+            bootstrap.capabilities.push(capability.into());
+        }
     }
     if let Some(log) = &revocation_log {
         for device in log.restore_devices(&access)? {
@@ -1190,16 +1525,22 @@ async fn connection_session(
                 .await
             }
             Ok(request) if request.method == "inventory" => {
+                let mut inventory = observed_inventory(
+                    terminal,
+                    &current_attention(&attention_list),
+                    acknowledged,
+                    workspace.filter(|_| production.is_none()),
+                );
+                if let Some(chats) = chats
+                    && let Ok(rows) = chats.roster().await
+                {
+                    apply_chat_roster(&mut inventory, workspace, chats.host_id(), rows);
+                }
                 send_json(
                     &mut socket,
                     Message::Reply {
                         id: &request.id,
-                        result: Some(observed_inventory(
-                            terminal.filter(|_| production.is_none()),
-                            &current_attention(&attention_list),
-                            acknowledged,
-                            workspace,
-                        )),
+                        result: Some(inventory),
                     },
                 )
                 .await
@@ -1445,6 +1786,62 @@ async fn connection_session(
                     sent = handle_chat_request(&mut socket, &request, chats, &client_id) => sent,
                 }
             }
+            Ok(request) if request.method == "settings:save" => {
+                let outcome = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => {
+                        close_revoked(&mut socket).await;
+                        None
+                    }
+                    _ = stopped.changed() => {
+                        close_disabled(&mut socket).await;
+                        None
+                    }
+                    _ = &mut deadline => {
+                        close_expired(&mut socket).await;
+                        None
+                    }
+                    outcome = ledger.once(&device_id, &request, || async {
+                        let Some(workspace) = workspace else {
+                            return Err("Settings saves require a writable workspace".into());
+                        };
+                        let [settings, previous] = request.args.as_slice() else {
+                            return Err("Settings save requires a draft and its previous baseline".into());
+                        };
+                        if !settings.is_object() || !previous.is_object() {
+                            return Err("Settings draft and baseline must be objects".into());
+                        }
+                        let workspace = Arc::clone(workspace);
+                        let cleanup = cleanup.cloned();
+                        let settings = settings.clone();
+                        let previous = previous.clone();
+                        tokio::task::spawn_blocking(move || {
+                            save_workspace_settings(
+                                workspace.as_ref(),
+                                cleanup.as_ref(),
+                                &previous,
+                                &settings,
+                            )
+                        })
+                        .await
+                        .map_err(|_| "Could not save settings".to_owned())?
+                        .map(Some)
+                    }) => Some(outcome),
+                };
+                match outcome {
+                    None => false,
+                    Some(Err(error)) => {
+                        send_json_error(&mut socket, Some(&request.id), &error).await
+                    }
+                    Some(Ok(result)) => {
+                        let reply: Message<'_, Value> = Message::Reply {
+                            id: &request.id,
+                            result,
+                        };
+                        send_json(&mut socket, reply).await
+                    }
+                }
+            }
             Ok(request) if LIFECYCLE_METHODS.contains(&request.method.as_str()) => {
                 // The deployed `once` ledger: an uncertain mutation runs at
                 // most once per (device, request id); a retry replays the
@@ -1466,14 +1863,13 @@ async fn connection_session(
                     outcome = ledger.once(&device_id, &request, || async {
                         match terminal {
                             Some(source) => {
-                                view.lifecycle(source, &request, &client_id)
-                                    .await
-                                    .map(|()| None)
+                                view.lifecycle(source, &request, &client_id).await
                             }
                             None => Err(match request.method.as_str() {
                                 "create" => {
                                     "Creating sessions needs launch presets and the provider CLI on the host. Create it from the desktop, then attach here."
                                 }
+                                "image:upload" => "Image upload is unavailable in this preview",
                                 _ => "Unsupported companion operation",
                             }
                             .to_owned()),
@@ -1498,7 +1894,10 @@ async fn connection_session(
                 Some(source)
                     if matches!(
                         request.method.as_str(),
-                        m if TERMINAL_METHODS.contains(&m) || WORKTREE_METHODS.contains(&m)
+                        m if TERMINAL_METHODS.contains(&m)
+                            || WORKTREE_METHODS.contains(&m)
+                            || FLASH_METHODS.contains(&m)
+                            || IMAGE_METHODS.contains(&m)
                     ) =>
                 {
                     tokio::select! {
@@ -1529,6 +1928,10 @@ async fn connection_session(
                         "Terminal control is unavailable in the read-only preview"
                     } else if WORKTREE_METHODS.contains(&request.method.as_str()) {
                         "Isolated worktree operations are unavailable in this preview"
+                    } else if FLASH_METHODS.contains(&request.method.as_str()) {
+                        "Flash Traffic is unavailable in this preview"
+                    } else if IMAGE_METHODS.contains(&request.method.as_str()) {
+                        "Image upload is unavailable in this preview"
                     } else {
                         "Unsupported companion operation"
                     };
@@ -1575,11 +1978,13 @@ fn now_iso() -> String {
 /// fails if a method is added to one side and not the other. `session:pin`
 /// is not here: it commits through the shared workspace store in the
 /// connection loop, not through the terminal observer.
-const TERMINAL_METHODS: [&str; 13] = [
+const TERMINAL_METHODS: [&str; 15] = [
     "terminal:open",
     "terminal:ready",
     "terminal:state",
     "terminal:history",
+    "terminal:previews",
+    "terminal:search",
     "terminal:take",
     "terminal:release",
     "terminal:write",
@@ -1604,7 +2009,16 @@ const WORKTREE_METHODS: [&str; 5] = [
     "diff:hunk",
 ];
 
-const LIFECYCLE_METHODS: [&str; 3] = ["create", "stop", "interrupt"];
+const FLASH_METHODS: [&str; 2] = ["flash:list", "flash:decide"];
+const IMAGE_METHODS: [&str; 1] = ["image:upload"];
+
+const LIFECYCLE_METHODS: [&str; 5] = [
+    "create",
+    "stop",
+    "interrupt",
+    "flash:decide",
+    "image:upload",
+];
 
 /// The production remote-access configuration methods, advertised through
 /// `capabilities` so the phone's Tools view can use them. `remote:save` and
@@ -2077,7 +2491,7 @@ async fn send(socket: &mut WebSocket, frame: Frame) -> bool {
 
 #[cfg(test)]
 mod method_tests {
-    use super::{CHAT_METHODS, TERMINAL_METHODS, WORKTREE_METHODS};
+    use super::{CHAT_METHODS, FLASH_METHODS, IMAGE_METHODS, TERMINAL_METHODS, WORKTREE_METHODS};
 
     #[tokio::test]
     async fn production_cancels_a_pending_tailscale_reply_on_revocation_expiry_and_rebind() {
@@ -2298,6 +2712,8 @@ mod method_tests {
         let mut routed: Vec<&str> = TERMINAL_METHODS
             .iter()
             .chain(WORKTREE_METHODS.iter())
+            .chain(FLASH_METHODS.iter())
+            .chain(IMAGE_METHODS.iter())
             .copied()
             .collect();
         let mut handled = handled;
@@ -2334,6 +2750,277 @@ mod method_tests {
         );
         // The pushed event names are part of the same wire contract.
         assert_eq!(super::chat::CHAT_EVENTS, ["chat:state", "chat:events"]);
+    }
+}
+
+#[cfg(test)]
+mod inventory_tests {
+    use super::{apply_chat_roster, merge_cached_rows, workspace_inventory_rows};
+    use crate::workspace_store::{SettingsSaveGuard, WorkspaceStore};
+    use serde_json::{Value, json};
+    use std::{collections::HashSet, sync::Arc};
+
+    #[test]
+    fn partial_terminal_sync_preserves_chat_rows_and_tombstones() {
+        let key = "default/tmux:hq-abcdef012345";
+        let chat = json!({
+            "key": key,
+            "id": "hq-abcdef012345",
+            "provider": "codex",
+            "kind": "managed",
+            "transport": "chat",
+            "chatSessionId": "chat-00000000000000000000000000000001",
+            "title": "Structured chat",
+        });
+        let conversation = json!({
+            "key": "default/codex:saved",
+            "id": "saved",
+            "provider": "codex",
+            "kind": "conversation",
+            "title": "Saved conversation",
+        });
+        let stale_terminal = json!({
+            "key": "default/tmux:hq-000000000000",
+            "id": "hq-000000000000",
+            "hostId": "default",
+            "provider": "terminal",
+            "kind": "external-tmux",
+        });
+        let deleted_chat = json!({
+            "key": "default/tmux:hq-111111111111",
+            "id": "hq-111111111111",
+            "provider": "codex",
+            "kind": "managed",
+            "transport": "chat",
+        });
+        let live = vec![
+            json!({
+                "key": key,
+                "id": "hq-abcdef012345",
+                "provider": "terminal",
+                "kind": "managed",
+                "transport": "terminal",
+            }),
+            json!({
+                "key": "default/tmux:hq-222222222222",
+                "id": "hq-222222222222",
+                "provider": "terminal",
+                "kind": "external-tmux",
+                "transport": "terminal",
+            }),
+        ];
+        let deleted = HashSet::from(["default/tmux:hq-111111111111".to_owned()]);
+        let rows = merge_cached_rows(
+            &[
+                chat.clone(),
+                conversation.clone(),
+                stale_terminal,
+                deleted_chat,
+            ],
+            &live,
+            &deleted,
+            Some("default"),
+        );
+        assert_eq!(rows.len(), 3);
+        assert!(rows.contains(&chat));
+        assert!(rows.contains(&conversation));
+        assert!(
+            rows.iter()
+                .any(|row| row["key"] == "default/tmux:hq-222222222222")
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row["key"] == "default/tmux:hq-000000000000")
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row["key"] == "default/tmux:hq-111111111111")
+        );
+        assert_eq!(
+            rows.iter().filter(|row| row["key"] == key).count(),
+            1,
+            "the structured-chat row replaces the same-key terminal row"
+        );
+    }
+
+    #[test]
+    fn workspace_inventory_projects_enabled_cached_hosts_as_stale() {
+        let row = |host: &str, id: &str, transport: &str| {
+            json!({
+                "key": format!("{host}/tmux:{id}"),
+                "id": id,
+                "provider": if transport == "chat" { "codex" } else { "terminal" },
+                "kind": "external-tmux",
+                "transport": transport,
+            })
+        };
+        let document = json!({
+            "settings": {"hosts": [
+                {"id":"live", "name":"Live", "enabled":true},
+                {"id":"remote", "name":"Remote", "kind":"ssh", "target":"remote.invalid", "port":22, "enabled":true},
+                {"id":"disabled", "name":"Disabled", "enabled":false},
+            ]},
+            "deletedSessions": ["remote/tmux:hq-333333333333"],
+            "cachedUnits": {
+                "live": [row("live", "hq-000000000000", "terminal")],
+                "remote": [
+                    row("remote", "hq-111111111111", "terminal"),
+                    row("remote", "hq-222222222222", "chat"),
+                    row("remote", "hq-333333333333", "terminal"),
+                ],
+                "disabled": [row("disabled", "hq-444444444444", "terminal")],
+            },
+        });
+        let live = vec![json!({
+            "key":"live/tmux:hq-abcdef012345", "id":"hq-abcdef012345",
+            "hostId":"live", "provider":"terminal", "kind":"managed", "transport":"terminal",
+        })];
+        let rows = workspace_inventory_rows(&document, &live, Some("live"), true);
+        assert!(rows.contains(&live[0]));
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row["key"] == "live/tmux:hq-000000000000")
+        );
+        let remote = rows
+            .iter()
+            .find(|row| row["key"] == "remote/tmux:hq-111111111111")
+            .unwrap();
+        assert_eq!(remote["hostId"], "remote");
+        assert_eq!(remote["hostName"], "Remote");
+        assert_eq!(remote["stale"], true);
+        assert!(
+            rows.iter()
+                .any(|row| row["key"] == "remote/tmux:hq-222222222222")
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row["key"] == "remote/tmux:hq-333333333333")
+        );
+        assert!(!rows.iter().any(|row| row["hostId"] == "disabled"));
+    }
+
+    #[test]
+    fn observed_inventory_projects_cached_workspace_without_a_terminal() {
+        let directory = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(WorkspaceStore::open(&directory.path().join("workspace.json")).unwrap());
+        let host_id = store.document().unwrap()["settings"]["hosts"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let key = format!("{host_id}/tmux:hq-abcdef012345");
+        store
+            .sync_cached_units(
+                &host_id,
+                vec![json!({
+                    "key": key,
+                    "id": "hq-abcdef012345",
+                    "provider": "terminal",
+                    "kind": "external-tmux",
+                    "transport": "terminal",
+                })],
+            )
+            .unwrap();
+        let inventory = super::observed_inventory(
+            None,
+            &json!([]),
+            &std::sync::Mutex::new(HashSet::new()),
+            Some(&store),
+        );
+        let row = inventory["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["key"] == key)
+            .unwrap();
+        assert_eq!(row["hostId"], host_id);
+        assert_eq!(row["stale"], true);
+        assert_eq!(inventory["hosts"][0]["connected"], false);
+    }
+
+    #[test]
+    fn settings_save_guard_blocks_the_shared_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::open(&directory.path().join("workspace.json")).unwrap();
+        let current = store.document().unwrap()["settings"].clone();
+        let guard: SettingsSaveGuard = Arc::new(|_, _| Err("active owner".to_owned()));
+        store.set_settings_save_guard(guard).unwrap();
+        let mut draft = current.clone();
+        draft["hosts"][0]["name"] = json!("Guarded rename");
+        let error = super::save_workspace_settings(&store, None, &current, &draft).unwrap_err();
+        assert_eq!(error, "active owner");
+        assert_eq!(store.document().unwrap()["settings"], current);
+    }
+
+    #[test]
+    fn live_chat_merge_replaces_only_chat_cache_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(WorkspaceStore::open(&directory.path().join("workspace.json")).unwrap());
+        let terminal = json!({
+            "key": "default/tmux:hq-222222222222",
+            "id": "hq-222222222222",
+            "hostId": "default",
+            "provider": "terminal",
+            "kind": "external-tmux",
+            "transport": "terminal",
+        });
+        let old_chat = json!({
+            "key": "default/tmux:hq-111111111111",
+            "id": "hq-111111111111",
+            "hostId": "default",
+            "provider": "codex",
+            "kind": "managed",
+            "transport": "chat",
+            "title": "Old chat",
+        });
+        let conversation = json!({
+            "key": "default/codex:saved",
+            "id": "saved",
+            "hostId": "default",
+            "provider": "codex",
+            "kind": "conversation",
+            "title": "Saved conversation",
+        });
+        store
+            .sync_cached_units(
+                "default",
+                vec![terminal.clone(), old_chat.clone(), conversation.clone()],
+            )
+            .unwrap();
+        let live_chat = json!({
+            "key": "default/tmux:hq-abcdef012345",
+            "id": "hq-abcdef012345",
+            "hostId": "default",
+            "provider": "codex",
+            "kind": "managed",
+            "transport": "chat",
+            "chatSessionId": "chat-00000000000000000000000000000001",
+            "title": "Live chat",
+        });
+        let mut inventory = json!({
+            "hosts": [],
+            "sessions": [terminal.clone(), old_chat.clone(), conversation.clone()],
+        });
+        apply_chat_roster(
+            &mut inventory,
+            Some(&store),
+            "default",
+            vec![live_chat.clone()],
+        );
+        let rows = inventory["sessions"].as_array().unwrap();
+        assert!(rows.contains(&live_chat));
+        assert!(rows.contains(&terminal));
+        assert!(rows.contains(&conversation));
+        assert!(!rows.contains(&old_chat));
+        assert_eq!(
+            store.document().unwrap()["cachedUnits"]["default"],
+            Value::Array(rows.clone())
+        );
     }
 }
 

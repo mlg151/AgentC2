@@ -523,14 +523,21 @@ if [[ ${AGENTC2_PREVIEW_CHECK_WORKSPACE:-0} == 1 ]]; then
     awk '$1 == 5 && $12 == "Search" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
   xdotool mousemove --window "$window" "$search_x" "$search_y" click 1
   xdotool type --clearmodifiers 'LOCAL terminal'
-  wait_rendered 'Cached sessions shown: 1' "$evidence/workspace-searched.png" '285x540+0+110'
+  # The roster is scrollable; bring its status into view before OCR.
+  xdotool mousemove --window "$window" 150 400 click --repeat 6 5
+  sleep 0.2
+  wait_rendered 'Cached sessions shown: 1' "$evidence/workspace-searched.png" '285x480+0+110'
   [[ $(<"$evidence/rendered.txt") == *'Local fixture'* && $(<"$evidence/rendered.txt") != *'Primary fixture'* ]]
   read -r pin_x pin_y < <(preview_ocr "$evidence/workspace-searched.png" "" tsv |
     awk '$1 == 5 && $12 == "Pinned" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
   xdotool mousemove --window "$window" "$pin_x" "$pin_y" click 1
-  wait_rendered 'No matching cached sessions' "$evidence/workspace-no-matches.png" '285x540+0+110'
-  xdotool mousemove --window "$window" "$search_x" "$search_y" click 1 key ctrl+a BackSpace
-  wait_rendered 'Primary fixture' "$evidence/workspace-pinned.png" '285x540+0+110'
+  wait_rendered 'No matching cached sessions' "$evidence/workspace-no-matches.png" '285x480+0+110'
+  # The pinned checkbox has focus; Shift+Tab returns to the search field without
+  # relying on its old, now-scrolled coordinates.
+  xdotool key shift+Tab ctrl+a BackSpace
+  xdotool mousemove --window "$window" 150 400 click --repeat 6 5
+  sleep 0.2
+  wait_rendered 'Primary fixture' "$evidence/workspace-pinned.png" '285x480+0+110'
   [[ $(<"$evidence/rendered.txt") != *'Local fixture'* ]]
   if [[ ${AGENTC2_PREVIEW_CHECK_PIN_EXPORT:-0} == 1 ]]; then
     # The export control sits below the fold of the scrolling roster, so scroll it
@@ -615,6 +622,7 @@ assert.equal(fs.statSync(copy).mode & 0o777, 0o600);
 JS
     printf 'PASS packaged notes replacement preserves line breaks and leaves other fields unchanged\n'
   fi
+  xdotool mousemove --window "$window" 330 200 click 1
   printf 'PASS packaged offline roster combines search and pinned-only filtering\n'
 fi
 if [[ ${AGENTC2_PREVIEW_CHECK_CHAT:-0} == 1 ]]; then
@@ -690,12 +698,14 @@ if [[ ${AGENTC2_PREVIEW_CHECK_CHAT:-0} == 1 ]]; then
     done
     printf 'PASS packaged Leptos preview reads saved v1 chat transcripts and reports pruning\n'
   fi
+  xdotool mousemove --window "$window" 330 200 click 1
 fi
 if [[ ${AGENTC2_PREVIEW_CHECK_INVENTORY:-0} == 1 && ${AGENTC2_PREVIEW_CHECK_ATTACH:-0} != 1 ]]; then
   xdotool mousemove --window "$window" 85 79 click 1
   wait_rendered 'Live tmux inventory' "$evidence/inventory.png"
   wait_rendered 'Managed' "$evidence/inventory.png"
   [[ $(<"$evidence/rendered.txt") == *"$session"* ]]
+  xdotool mousemove --window "$window" 330 200 click 1
   printf 'PASS packaged Leptos preview lists live managed tmux sessions\n'
 fi
 if [[ -n ${AGENTC2_COMPANION_BUILD:-} ]]; then

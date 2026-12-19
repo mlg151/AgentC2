@@ -27,8 +27,8 @@ use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
 use crate::chat_protocol::{
-    PAGE_LIMIT, capabilities, capabilities_response, command_id as valid_command_id,
-    session_id as valid_session_id, validate_command,
+    PAGE_LIMIT, PROVIDERS, capabilities, capabilities_response, command_id as valid_command_id,
+    prefixed_hex, session_id as valid_session_id, validate_command,
 };
 
 /// The deployed journal poll cadence (`interval` in `chat.cjs`).
@@ -217,6 +217,11 @@ pub struct Chats {
 }
 
 impl Chats {
+    /// The canonical host identity used by inventory rows and `open` checks.
+    pub fn host_id(&self) -> &str {
+        &self.host_id
+    }
+
     /// `interval` overrides the deployed 750 ms poll cadence for tests;
     /// production passes [`POLL_INTERVAL`]. `host_id` is the canonical
     /// identity of the configured route: the record key, the inventory rows,
@@ -332,6 +337,72 @@ impl Chats {
             }
         }
         Ok(inventory)
+    }
+
+    /// The read-only phone roster projection. Most worker list entries already
+    /// contain the session object; sparse entries are enriched through the same
+    /// validated history reader as `open`, without minting a client handle.
+    pub async fn roster(&self) -> io::Result<Vec<Value>> {
+        let inventory = self.list().await?;
+        let items = inventory
+            .as_array()
+            .ok_or_else(|| invalid("Invalid chat session inventory"))?;
+        let mut rows = Vec::new();
+        for item in items {
+            let identifier = item.get("id").and_then(Value::as_str).unwrap_or_default();
+            if item.get("managedName").is_some_and(Value::is_null) {
+                continue;
+            }
+            let complete = [
+                "managedName",
+                "provider",
+                "providerSessionId",
+                "title",
+                "cwd",
+                "state",
+                "createdAt",
+                "updatedAt",
+                "capabilities",
+                "canStop",
+            ]
+            .iter()
+            .all(|field| item.get(*field).is_some());
+            let mut session = item.clone();
+            let first_page = if complete {
+                let Ok(page) = self.read(&self.host_id, identifier, 0, 1).await else {
+                    continue;
+                };
+                page
+            } else {
+                let Ok(page) = self.read(&self.host_id, identifier, 0, 1).await else {
+                    continue;
+                };
+                session = page["session"].clone();
+                if session.get("capabilities").is_none() {
+                    session["capabilities"] = item["capabilities"].clone();
+                }
+                if session.get("canStop").is_none() {
+                    session["canStop"] = item["canStop"].clone();
+                }
+                page
+            };
+            let Some(latest) = first_page["latestCursor"].as_i64() else {
+                continue;
+            };
+            let after = latest.saturating_sub(60).max(0);
+            let Ok(page) = self.read(&self.host_id, identifier, after, 100).await else {
+                continue;
+            };
+            let Some(mut row) = inventory_row(&self.host_id, &session) else {
+                continue;
+            };
+            let events = page["events"].as_array().cloned().unwrap_or_default();
+            row["events"] = inventory_events(&events, &session);
+            row["telemetry"] = inventory_telemetry(&events);
+            row["resolvedRequestIds"] = inventory_request_ids(&events);
+            rows.push(row);
+        }
+        Ok(rows)
     }
 
     /// The deployed `open(client, identifier, hostId)`: validate the session by
@@ -1066,6 +1137,240 @@ async fn poll_loop(chats: Weak<Chats>, key: String, token: u64) {
         }
         chats.poll(&key).await;
     }
+}
+
+fn roster_text(value: &Value, max: usize) -> Option<String> {
+    let text = value.as_str()?;
+    (!text.contains('\0') && text.encode_utf16().count() <= max).then(|| text.to_owned())
+}
+
+fn optional_roster_text(value: Option<&Value>, max: usize) -> Option<Value> {
+    match value {
+        None | Some(Value::Null) => Some(Value::Null),
+        Some(value) => Some(Value::String(roster_text(value, max)?)),
+    }
+}
+
+/// Project one worker session into the phone's `Session` row shape. Invalid or
+/// unattached worker sessions are omitted rather than published as dead rows.
+fn inventory_row(host_id: &str, session: &Value) -> Option<Value> {
+    let identifier = session.get("id")?.as_str()?;
+    if !valid_session_id(identifier) {
+        return None;
+    }
+    let name = session.get("managedName")?.as_str()?;
+    if !prefixed_hex(name, "hq-", 12) {
+        return None;
+    }
+    let provider = session.get("provider")?.as_str()?;
+    if !PROVIDERS.contains(&provider) {
+        return None;
+    }
+    let title = match session.get("title") {
+        Some(value) => roster_text(value, 150)?,
+        None => identifier.to_owned(),
+    };
+    let cwd = match session.get("cwd") {
+        Some(value) => roster_text(value, 500)?,
+        None => String::new(),
+    };
+    let state = session
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    if !SESSION_STATES.contains(&state) {
+        return None;
+    }
+    let report = session.get("capabilities")?;
+    if !capabilities(report) {
+        return None;
+    }
+    let updated_at = optional_roster_text(session.get("updatedAt"), 80)?;
+    let started_at = optional_roster_text(session.get("createdAt"), 80)?;
+    let provider_session_id = optional_roster_text(session.get("providerSessionId"), 200)?;
+    let roe_profile = match session.get("roeProfile") {
+        None | Some(Value::Null) => "unknown",
+        Some(value) => match roster_text(value, 100)?.as_str() {
+            "full" => "full",
+            "gated" => "gated",
+            "provider-default" => "provider-default",
+            _ => "unknown",
+        },
+    };
+    let can_stop = session
+        .get("canStop")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let display_state = match state {
+        "waiting" => "waiting_for_input",
+        "stopped" | "failed" => "exited",
+        "starting" | "unknown" => state,
+        _ => "live",
+    };
+    let can_interrupt = can_stop
+        && matches!(state, "running" | "waiting")
+        && report["interrupt"].as_bool() == Some(true);
+    let can_resume = matches!(state, "stopped" | "failed" | "unknown")
+        && provider_session_id
+            .as_str()
+            .is_some_and(|identifier| !identifier.is_empty())
+        && report["resume"].as_bool() == Some(true);
+    Some(json!({
+        "key": format!("{host_id}/tmux:{name}"),
+        "id": name,
+        "hostId": host_id,
+        "hostName": host_id,
+        "provider": provider,
+        "transport": "chat",
+        "chatSessionId": identifier,
+        "providerSessionId": provider_session_id,
+        "title": title,
+        "cwd": cwd,
+        "roeProfile": roe_profile,
+        "state": display_state,
+        "chatState": state,
+        "updatedAt": updated_at,
+        "startedAt": started_at,
+        "kind": "managed",
+        "managed": true,
+        "canAttach": true,
+        "canStop": can_stop && state != "stopped",
+        "canInterrupt": can_interrupt,
+        "canResume": can_resume,
+        "events": [],
+        "outputTail": "",
+        "exitCode": null,
+    }))
+}
+
+fn inventory_events(events: &[Value], session: &Value) -> Value {
+    let chat_id = session["id"].as_str().unwrap_or_default();
+    let provider = session["provider"].as_str().unwrap_or_default();
+    let provider_session_id = session
+        .get("providerSessionId")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut tool_inputs: HashMap<Option<String>, (String, String)> = HashMap::new();
+    let mut normalized = Vec::new();
+    for event in events {
+        let Some(event_type) = event["type"].as_str() else {
+            continue;
+        };
+        let data = &event["data"];
+        if event_type == "tool.started"
+            && let (Some(name), Some(input)) = (data["name"].as_str(), data["input"].as_str())
+        {
+            tool_inputs.insert(
+                event["itemId"].as_str().map(str::to_owned),
+                (name.to_owned(), input.to_owned()),
+            );
+        }
+        let kind = match event_type {
+            "approval.requested" | "question.requested" => Some("input"),
+            "turn.completed" => Some(
+                if matches!(data["outcome"].as_str(), Some("completed" | "interrupted")) {
+                    "completed"
+                } else {
+                    "failed"
+                },
+            ),
+            "session.updated" if data["state"].as_str() == Some("running") => Some("working"),
+            "tool.completed" => Some(if data["isError"].as_bool() == Some(true) {
+                "tool_failed"
+            } else {
+                "tool_ok"
+            }),
+            _ => None,
+        };
+        let Some(kind) = kind else {
+            continue;
+        };
+        let sequence = event["sequence"].as_i64().unwrap_or_default();
+        let digest = crate::worktree::sha256_hex(format!("{chat_id}:{sequence}").as_bytes());
+        let mut item = json!({
+            "id": digest[..32],
+            "at": event["timestamp"],
+            "kind": kind,
+            "source": provider,
+            "requestId": data.get("requestId").cloned().unwrap_or(Value::Null),
+            "session": provider_session_id,
+        });
+        if kind == "tool_failed" {
+            let item_id = event["itemId"].as_str().map(str::to_owned);
+            if let Some((name, input)) = tool_inputs.get(&item_id) {
+                let signature =
+                    crate::worktree::sha256_hex(&crate::worktree::save_bytes(&json!([
+                        name, input
+                    ])));
+                item["failureSignature"] = Value::String(signature[..32].to_owned());
+                let label = data["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(80)
+                    .collect::<String>();
+                item["failureLabel"] = Value::String(format!("{label} tool failed"));
+            }
+        }
+        normalized.push(item);
+    }
+    Value::Array(normalized)
+}
+
+fn inventory_request_ids(events: &[Value]) -> Value {
+    Value::Array(
+        events
+            .iter()
+            .filter(|event| event["type"] == "request.resolved")
+            .filter_map(|event| {
+                event["data"]["requestId"]
+                    .as_str()
+                    .map(|identifier| Value::String(identifier.to_owned()))
+            })
+            .collect(),
+    )
+}
+
+fn inventory_telemetry(events: &[Value]) -> Value {
+    let usage = events
+        .iter()
+        .rev()
+        .find(|event| event["type"] == "usage.updated");
+    let field = |key| usage.and_then(|event| event["data"].get(key));
+    let used = field("contextUsedTokens");
+    let capacity = field("contextCapacityTokens");
+    let percent = match (
+        used.and_then(Value::as_f64),
+        capacity.and_then(Value::as_f64),
+    ) {
+        (Some(used), Some(capacity)) if capacity != 0.0 => {
+            let percent = (used * 100.0 / capacity).min(100.0);
+            percent.is_finite().then_some(percent)
+        }
+        _ => None,
+    };
+    let context = match percent {
+        Some(percent) => json!({
+            "usedTokens": used.cloned().unwrap_or(Value::Null),
+            "capacityTokens": capacity.cloned().unwrap_or(Value::Null),
+            "percent": percent,
+        }),
+        None => Value::Null,
+    };
+    json!({
+        "status": if usage.is_some() { "reported" } else { "unknown" },
+        "sampledAt": usage.map(|event| event["timestamp"].clone()).unwrap_or(Value::Null),
+        "source": "structured-chat",
+        "context": context,
+        "totalTokens": field("totalTokens").cloned().unwrap_or(Value::Null),
+        "tokensPerMinute": null,
+        "costUsd": field("costUsd").cloned().unwrap_or(Value::Null),
+        "costBasis": if field("costUsd").is_some_and(|value| !value.is_null()) {
+            json!("provider estimate")
+        } else {
+            Value::Null
+        },
+    })
 }
 
 /// The deployed `read()` page validation: session identity, monotonic event

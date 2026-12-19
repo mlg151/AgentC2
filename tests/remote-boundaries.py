@@ -280,10 +280,229 @@ class RemoteBoundaries(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "only available"):
                 self.call("managed_action", {"name": name}, "stop")
 
+    def test_private_hook_cleanup_is_scoped_and_idempotent(self):
+        root = self.scope["HOOK_ROOT"]
+        target = root / NAME
+        target.mkdir(parents=True)
+        (target / "hook.py").write_text("private")
+        sibling = root / "hq-ffffffffffff"
+        sibling.mkdir()
+        (sibling / "keep").write_text("sibling")
+        run = Mock(return_value=self.result())
+        self.scope["run"] = run
+        managed = Mock()
+        self.scope["managed_action"] = managed
+        for name in ("external", None, "hq-123456ABCDEF", "hq-123456abcde", "hq-123456abcdef0", "../" + NAME):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "managed session name"):
+                self.call("cleanup_hook", {"name": name})
+        run.assert_not_called()
+        expected = ["tmux", "list-sessions", "-F", "#{session_name}"]
+        self.assertEqual(self.call("cleanup_hook", {"name": NAME}), {"name": NAME, "action": "cleanup_hook"})
+        self.assertFalse(target.exists())
+        self.assertEqual((sibling / "keep").read_text(), "sibling")
+        self.call("cleanup_hook", {"name": NAME})
+        self.assertFalse(target.exists())
+        self.assertEqual((sibling / "keep").read_text(), "sibling")
+        self.assertEqual([call.args[0] for call in run.call_args_list], [expected, expected])
+        managed.assert_not_called()
+
+        outside = self.home / "outside"
+        outside.mkdir()
+        (outside / "keep").write_text("outside")
+        target.symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            self.call("cleanup_hook", {"name": NAME})
+        self.assertTrue(target.is_symlink())
+        self.assertEqual((outside / "keep").read_text(), "outside")
+        target.unlink()
+
+        linked_root = self.home / "linked-hooks"
+        linked_root.symlink_to(outside, target_is_directory=True)
+        self.scope["HOOK_ROOT"] = linked_root
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            self.call("cleanup_hook", {"name": NAME})
+        self.assertEqual((outside / "keep").read_text(), "outside")
+
+        bad_root = self.home / "bad-hooks"
+        bad_root.write_text("not a directory")
+        self.scope["HOOK_ROOT"] = bad_root
+        with self.assertRaisesRegex(ValueError, "non-directory"):
+            self.call("cleanup_hook", {"name": NAME})
+        self.scope["HOOK_ROOT"] = root
+        target.write_text("not a directory")
+        with self.assertRaisesRegex(ValueError, "non-directory"):
+            self.call("cleanup_hook", {"name": NAME})
+        self.assertEqual(target.read_text(), "not a directory")
+        self.assertTrue(all("kill-session" not in call.args[0] and "stop" not in call.args[0] for call in run.call_args_list))
+
+    def test_private_hook_cleanup_refuses_live_and_unknown_tmux(self):
+        target = self.scope["HOOK_ROOT"] / NAME
+        target.mkdir(parents=True)
+        (target / "hook.py").write_text("private")
+        run = Mock(return_value=self.result(stdout="other\n" + NAME + "\n"))
+        self.scope["run"] = run
+        with self.assertRaisesRegex(RuntimeError, "live"):
+            self.call("cleanup_hook", {"name": NAME})
+        self.assertTrue(target.is_dir())
+        run.return_value = self.result(1, stderr="permission denied")
+        with self.assertRaisesRegex(RuntimeError, "unknown"):
+            self.call("cleanup_hook", {"name": NAME})
+        self.assertTrue(target.is_dir())
+        expected = ["tmux", "list-sessions", "-F", "#{session_name}"]
+        self.assertEqual([call.args[0] for call in run.call_args_list], [expected, expected])
+        run.return_value = self.result(1, stderr="no server running on fixture")
+        self.call("cleanup_hook", {"name": NAME})
+        self.assertFalse(target.exists())
+
+    def test_private_hook_install_deploys_arguments_and_retries_without_touching_siblings(self):
+        root = self.home / ".cache" / "agent-hq"
+        self.scope["HOOK_ROOT"] = root
+        run = Mock(return_value=self.result(stdout="other\n"))
+        self.scope["run"] = run
+        managed = Mock()
+        self.scope["managed_action"] = managed
+        original = self.scope["hook_arguments"]
+        calls = []
+        def record(provider, name, payload):
+            arguments = original(provider, name, payload)
+            calls.append(arguments)
+            return arguments
+        self.scope["hook_arguments"] = record
+        payload = {"name": NAME, "provider": "claude", "hookSource": "# fixture\n"}
+        first = self.call("hook_install", payload)
+        script = root / NAME / "hook.py"
+        self.assertEqual(first["name"], NAME)
+        self.assertEqual(first["action"], "hook_install")
+        self.assertEqual(first["path"], str(script.absolute()))
+        self.assertTrue(Path(first["path"]).is_absolute())
+        self.assertEqual(first["arguments"], calls[-1])
+        self.assertEqual(script.read_text(), payload["hookSource"])
+        self.assertEqual(script.stat().st_mode & 0o777, 0o600)
+        (script.parent / "keep").write_text("keep")
+        sibling = root / "hq-ffffffffffff"
+        sibling.mkdir()
+        (sibling / "keep").write_text("sibling")
+        run.return_value = self.result(1, stderr="no server running on fixture")
+        second = self.call("hook_install", payload)
+        self.assertEqual(second, first)
+        self.assertEqual(calls, [first["arguments"], first["arguments"]])
+        self.assertEqual((script.parent / "keep").read_text(), "keep")
+        self.assertEqual((sibling / "keep").read_text(), "sibling")
+        expected = ["tmux", "list-sessions", "-F", "#{session_name}"]
+        self.assertEqual([call.args[0] for call in run.call_args_list], [expected, expected])
+        managed.assert_not_called()
+        self.assertTrue(all("kill-session" not in call.args[0] and "stop" not in call.args[0] for call in run.call_args_list))
+
+    def test_private_hook_install_rejects_invalid_payload_without_writes(self):
+        run = Mock()
+        self.scope["run"] = run
+        managed = Mock()
+        self.scope["managed_action"] = managed
+        invalid = [
+            {"name": "external", "provider": "codex", "hookSource": "x"},
+            {"name": None, "provider": "codex", "hookSource": "x"},
+            {"name": "hq-123456ABCDEF", "provider": "codex", "hookSource": "x"},
+            {"name": NAME, "provider": "opencode", "hookSource": "x"},
+            {"name": NAME, "provider": "terminal", "hookSource": "x"},
+            {"name": NAME, "provider": None, "hookSource": "x"},
+            {"name": NAME, "provider": "codex", "hookSource": None},
+            {"name": NAME, "provider": "codex", "hookSource": 123},
+            {"name": NAME, "provider": "codex", "hookSource": ""},
+            {"name": NAME, "provider": "codex", "hookSource": "x" * 1_000_001},
+            {"name": NAME, "provider": "codex", "hookSource": "\ud800"},
+        ]
+        for payload in invalid:
+            with self.subTest(payload=repr(payload)), self.assertRaises(ValueError):
+                self.call("hook_install", payload)
+        run.assert_not_called()
+        managed.assert_not_called()
+        self.assertFalse(self.scope["HOOK_ROOT"].exists())
+
+    def test_private_hook_install_refuses_live_and_unknown_tmux_without_writes(self):
+        root = self.scope["HOOK_ROOT"]
+        run = Mock()
+        self.scope["run"] = run
+        managed = Mock()
+        self.scope["managed_action"] = managed
+        payload = {"name": NAME, "provider": "codex", "hookSource": "# fixture"}
+        refused = [(self.result(stdout=NAME + "\n"), "live"), (self.result(1, stderr="permission denied"), "unknown")]
+        for result, message in refused:
+            run.return_value = result
+            with self.subTest(message=message, existing=False), self.assertRaisesRegex(RuntimeError, message):
+                self.call("hook_install", payload)
+            self.assertFalse(root.exists())
+        target = root / NAME
+        target.mkdir(parents=True)
+        script = target / "hook.py"
+        script.write_text("before")
+        for result, message in refused:
+            run.return_value = result
+            with self.subTest(message=message, existing=True), self.assertRaisesRegex(RuntimeError, message):
+                self.call("hook_install", payload)
+            self.assertEqual(script.read_text(), "before")
+        expected = ["tmux", "list-sessions", "-F", "#{session_name}"]
+        self.assertEqual([call.args[0] for call in run.call_args_list], [expected] * 4)
+        managed.assert_not_called()
+        self.assertTrue(all("kill-session" not in call.args[0] and "stop" not in call.args[0] for call in run.call_args_list))
+
+    def test_private_hook_install_rejects_unsafe_paths_without_following_them(self):
+        root = self.scope["HOOK_ROOT"]
+        outside = self.home / "outside"
+        outside.mkdir()
+        (outside / "keep").write_text("outside")
+        run = Mock(return_value=self.result())
+        self.scope["run"] = run
+        managed = Mock()
+        self.scope["managed_action"] = managed
+        payload = {"name": NAME, "provider": "claude", "hookSource": "# fixture"}
+        linked_root = self.home / "linked-hooks"
+        linked_root.symlink_to(outside, target_is_directory=True)
+        self.scope["HOOK_ROOT"] = linked_root
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            self.call("hook_install", payload)
+        self.assertEqual((outside / "keep").read_text(), "outside")
+
+        self.scope["HOOK_ROOT"] = root
+        root.mkdir(parents=True)
+        target = root / NAME
+        target.symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "target"):
+            self.call("hook_install", payload)
+        self.assertEqual((outside / "keep").read_text(), "outside")
+        target.unlink()
+
+        target.mkdir()
+        outside_script = self.home / "outside.py"
+        outside_script.write_text("outside")
+        script = target / "hook.py"
+        script.symlink_to(outside_script)
+        with self.assertRaisesRegex(ValueError, "script"):
+            self.call("hook_install", payload)
+        self.assertTrue(script.is_symlink())
+        self.assertEqual(outside_script.read_text(), "outside")
+        script.unlink()
+        script.mkdir()
+        with self.assertRaisesRegex(ValueError, "non-regular"):
+            self.call("hook_install", payload)
+        script.rmdir()
+        target.rmdir()
+        target.write_text("not a directory")
+        with self.assertRaisesRegex(ValueError, "non-directory"):
+            self.call("hook_install", payload)
+        self.assertEqual(target.read_text(), "not a directory")
+
+        bad_root = self.home / "bad-hooks"
+        bad_root.write_text("not a directory")
+        self.scope["HOOK_ROOT"] = bad_root
+        with self.assertRaisesRegex(ValueError, "non-directory"):
+            self.call("hook_install", payload)
+        managed.assert_not_called()
+        self.assertTrue(all("kill-session" not in call.args[0] and "stop" not in call.args[0] for call in run.call_args_list))
+
     def test_dispatch_routes_every_request_once_with_required_locks(self):
         routes = {name: name for name in ("inventory", "github", "health", "chat", "launch_paths", "create", "worktree_list", "worktree_launch", "worktree_archive", "oporder_preview", "oporder_sync", "sitrep_source_preview", "sitrep_target_preview", "exercise_base", "exercise_capabilities", "exercise_inspect", "flash_list", "flash_decide", "diff_files", "artifact_read", "diff_detail", "cleanup_preview", "cleanup_delete", "centcom_sync", "rename", "history")}
-        routes.update(github="github_request", chat="chat_remote", configure="configure_session", scroll="scroll_session", exercise_target_preview="exercise_target", exercise_promote="exercise_target", diff_hunk="diff_hunk_action", interrupt="managed_action", stop="managed_action")
-        locked = {"create", "worktree_launch", "worktree_archive", "oporder_sync", "exercise_promote", "diff_hunk", "centcom_sync"}
+        routes.update(github="github_request", chat="chat_remote", configure="configure_session", scroll="scroll_session", exercise_target_preview="exercise_target", exercise_promote="exercise_target", diff_hunk="diff_hunk_action", interrupt="managed_action", stop="managed_action", cleanup_hook="cleanup_hook", hook_install="hook_install")
+        locked = {"create", "worktree_launch", "worktree_archive", "oporder_sync", "exercise_promote", "diff_hunk", "centcom_sync", "cleanup_hook", "hook_install"}
         cleanup_lock = self.scope["cleanup_lock"]
         for action, target in routes.items():
             with self.subTest(action=action):

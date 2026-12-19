@@ -2,7 +2,7 @@
 // Pass --deb PACKAGE for bundled assets, or BINARY PWA_BUILD for a source check.
 const assert = require('node:assert/strict');
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
-const { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } = require('node:fs');
+const { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } = require('node:fs');
 const http = require('node:http');
 const net = require('node:net');
 const os = require('node:os');
@@ -144,7 +144,25 @@ async function main() {
     await until('Openbox ready', () => run('xprop', '-root', '_NET_SUPPORTING_WM_CHECK').includes('window id'));
 
     // Materialize a deployed workspace before testing read-only discovery.
-    writeFileSync(path.join(directory, 'workspace.json'), JSON.stringify(require('./fixtures/workspace-v1.json')), { mode: 0o600 });
+    const workspacePath = path.join(directory, 'workspace.json');
+    const workspace = require('./fixtures/workspace-v1.json');
+    const historyId = 'disposable-native-history';
+    const historyKey = `local/claude:${historyId}`;
+    const title = 'Disposable conversation';
+    const claudeProject = path.join(home, '.claude', 'projects', 'fixture');
+    mkdirSync(claudeProject, { recursive: true });
+    const transcript = path.join(claudeProject, `${historyId}.jsonl`);
+    const unrelated = path.join(claudeProject, 'unrelated-history.jsonl');
+    const history = JSON.stringify({ type: 'user', sessionId: historyId, message: { content: title } }) + '\n';
+    writeFileSync(transcript, history);
+    writeFileSync(unrelated, '{"sessionId":"unrelated-history"}\n');
+    const old = new Date(Date.now() - 90 * 86400000);
+    utimesSync(transcript, old, old);
+    for (const host of workspace.settings.hosts) host.enabled = host.id === 'local';
+    workspace.cachedUnits.local.push({ key: historyKey, id: historyId, kind: 'conversation', provider: 'claude', title, state: 'saved', updatedAt: old.toISOString() });
+    workspace.workspace.tabs.push(historyKey);
+    workspace.workspace.selectedKey = historyKey;
+    writeFileSync(workspacePath, JSON.stringify(workspace), { mode: 0o600 });
     for (const [flags, expected] of [
       [['--production-companion'], 'requires --discover-workspace --workspace-writable'],
       [['--discover-workspace', '--production-companion'], 'requires --discover-workspace --workspace-writable'],
@@ -222,6 +240,27 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     await until('device revoked from the native panel', async () => await get('/api/v1/state', { Cookie: newCookie }) === 401);
     assert.equal(await get('/api/v1/state', { Cookie: cookie }), 200);
     await closeDialog(window);
+    await click(window, 'Session cleanup');
+    await click(window, 'Preview selected history');
+    await locate(window, 'Eligible for deletion');
+    writeFileSync(path.join(evidence, 'native-cleanup-review.png'), screen(window));
+    shortcut(window, 'Escape');
+    await until('cleanup review closes', () => !findText(window, 'Preview selected history').length);
+    assert.equal(readFileSync(transcript, 'utf8'), history);
+    await click(window, 'Session cleanup');
+    await click(window, 'Preview selected history');
+    await locate(window, 'Eligible for deletion');
+    await click(window, 'Permanently delete');
+    await click(window, 'Delete selected histories');
+    await until('selected history removed and tombstoned', () => {
+      const saved = JSON.parse(readFileSync(workspacePath, 'utf8'));
+      return !existsSync(transcript) && saved.deletedSessions.includes(historyKey);
+    });
+    assert.equal(existsSync(unrelated), true);
+    await locate(window, 'Cleanup results');
+    writeFileSync(path.join(evidence, 'native-cleanup-results.png'), screen(window));
+    shortcut(window, 'Escape');
+    await until('cleanup results close', () => !findText(window, 'History provider').length);
     shortcut(window, 'alt+F4');
     await until('enabled close minimizes the main window', () => { try { return !visible(window); } catch { return true; } });
     assert.ok(exists());
@@ -252,7 +291,7 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     await until('restarted desktop quits', () => !exists());
     assert.equal(desktop.exitCode, 0);
     await survivors();
-    console.log(`PASS ${packaged ? 'Debian package' : 'source binary'}: opt-in, overlap, bind recovery, native pair/revoke, background/restore, Quit, restart, disable, and unchanged v1 worker/tmux. Evidence: ${evidence}`);
+    console.log(`PASS ${packaged ? 'Debian package' : 'source binary'}: opt-in, overlap, bind recovery, native pair/revoke, background/restore, Quit, restart, disable, disposable cleanup, and unchanged v1 worker/tmux. Evidence: ${evidence}`);
   } finally {
     if (reservation.listening) await freePort();
     if (desktop && exists()) desktop.kill();

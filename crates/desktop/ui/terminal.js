@@ -15,9 +15,9 @@ const LOOPBACK = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):\d{1,5}(?=[/?#]
 // Clicking a link in terminal output must go through the managed tunnel, the
 // way the deployed pane does; a new webview is denied outright, so opening the
 // URL locally would point at the wrong machine's loopback port.
-export function tunnelLink(call, name, uri, setStatus) {
+export function tunnelLink(call, name, uri, setStatus, attachment) {
   if (!LOOPBACK.test(uri)) return false;
-  call('terminal_dev_url', { name, url: uri }).then(
+  call('terminal_dev_url', { name, attachment, url: uri }).then(
     (mapped) => setStatus(`Tunnel ready: ${mapped}`),
     (error) => setStatus(`Tunnel failed: ${error}`),
   );
@@ -78,7 +78,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   // tunnel so a forwarded port works from the app, and anything else is denied
   // rather than opening a second webview. Detection is left to the addon so the
   // shipped `linkHandler` keeps its click-through behavior.
-  const openTunnel = (uri) => tunnelLink(invoke, frame.name, uri, setStatus);
+  const openTunnel = (uri) => tunnelLink(invoke, frame.name, uri, setStatus, frame.attachment);
   const term = new Terminal({ disableStdin: true, theme: { background: '#101719', foreground: '#e3f1ee' } });
   const fit = new FitAddon();
   term.loadAddon(fit);
@@ -88,11 +88,84 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   }));
   container.hidden = false;
   term.open(container);
-  const write = data => new Promise(resolve => term.write(data, resolve));
+  const tools = document.createElement('div');
+  tools.setAttribute('aria-label', 'Development URLs');
+  container.before(tools);
+  const detected = new Set();
+  const decoder = new TextDecoder();
+  let carry = '';
+  function feedUrls(data) {
+    const { name, attachment, autoForward } = frame;
+    const plain = (carry + (typeof data === 'string' ? data : decoder.decode(data, { stream: true }))).slice(-4096).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+    carry = plain.slice(-2048);
+    for (const match of plain.matchAll(/https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):\d{1,5}(?:[/?#][^\s<>"'`\\\x00-\x1f]*)?(?=[\s<>"'`\\\x00-\x1f),;\]])/gi)) {
+      const url = match[0].replace(/[),.;!?]+$/, '');
+      if (detected.size >= 8 || detected.has(url)) continue;
+      let port;
+      try { port = new URL(url).port || (url.toLowerCase().startsWith('https') ? '443' : '80'); } catch { continue; }
+      if (port === '0') continue;
+      detected.add(url);
+      const button = document.createElement('button');
+      const field = document.createElement('input');
+      field.hidden = true;
+      field.readOnly = true;
+      field.setAttribute('aria-label', 'Local development URL');
+      field.onfocus = () => field.select();
+      const openButton = document.createElement('button');
+      openButton.type = 'button';
+      openButton.textContent = 'Open browser';
+      openButton.hidden = true;
+      openButton.onclick = async () => {
+        if (openButton.disabled) return;
+        openButton.disabled = true;
+        try {
+          const mapped = await invoke('terminal_open_dev_url', { name, attachment, url });
+          if (signal.aborted) return;
+          field.value = mapped;
+          field.hidden = false;
+          setStatus('Development URL opened in your browser.');
+        } catch (error) {
+          if (!signal.aborted) setStatus(String(error));
+        } finally { openButton.disabled = false; }
+      };
+      button.type = 'button';
+      button.textContent = `Tunnel :${port}`;
+      button.onclick = async () => {
+        if (button.disabled) return;
+        button.disabled = true;
+        field.hidden = true;
+        openButton.hidden = true;
+        try {
+          field.value = await invoke('terminal_dev_url', { name, attachment, url });
+          if (signal.aborted) return;
+          field.hidden = false;
+          openButton.hidden = false;
+          field.focus();
+          button.textContent = `Tunnel :${port}`;
+          setStatus('Development URL ready. Open the selected link in your browser.');
+        } catch (error) {
+          if (!signal.aborted) setStatus(String(error));
+          button.textContent = `Retry :${port}`;
+        } finally { button.disabled = false; }
+      };
+      tools.append(button, field, openButton);
+      if (autoForward === true) {
+        void (async () => {
+          await button.onclick();
+          if (!signal.aborted && !openButton.hidden) await openButton.onclick();
+        })().catch(() => {});
+      }
+    }
+  }
+  const write = data => {
+    feedUrls(data);
+    return new Promise(resolve => term.write(data, resolve));
+  };
   let acceptingInput = false;
   let inputFailed = false;
   let pendingInput = 0;
   let inputQueue = Promise.resolve();
+  let inputEpoch = 0;
   let resizing;
   let requestedSize;
   let fitFrame;
@@ -112,6 +185,13 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
       }
     : () => {};
 
+  function stopInput() {
+    acceptingInput = false;
+    term.options.disableStdin = true;
+    inputEpoch++;
+    pendingInput = 0;
+  }
+
   function input(bytes) {
     if (signal.aborted || !acceptingInput || inputFailed) {
       noteInput(`dropped: aborted=${signal.aborted} accepting=${acceptingInput} failed=${inputFailed} bytes=${bytes.length}`);
@@ -124,10 +204,12 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
       return;
     }
     pendingInput += bytes.length;
+    const epoch = inputEpoch;
+    const { attachment } = frame;
     inputQueue = inputQueue.then(async () => {
-      for (let offset = 0; offset < bytes.length && acceptingInput && !inputFailed && !signal.aborted; offset += INPUT_CHUNK) {
+      for (let offset = 0; offset < bytes.length && epoch === inputEpoch && acceptingInput && !inputFailed && !signal.aborted; offset += INPUT_CHUNK) {
         try {
-          await invoke('terminal_input', { bytes: Array.from(bytes.subarray(offset, offset + INPUT_CHUNK)) });
+          await invoke('terminal_input', { attachment, bytes: Array.from(bytes.subarray(offset, offset + INPUT_CHUNK)) });
           noteInput(`sent ${bytes.length} bytes`);
         } catch (error) {
           noteInput(`rejected: ${error}`);
@@ -135,10 +217,11 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
         }
       }
     }).catch(error => {
+      if (epoch !== inputEpoch || signal.aborted) return;
       inputFailed = true;
       term.options.disableStdin = true;
       setStatus(`Input stopped: ${error}`);
-    }).finally(() => { pendingInput -= bytes.length; });
+    }).finally(() => { if (epoch === inputEpoch) pendingInput -= bytes.length; });
   }
 
   function resize() {
@@ -167,7 +250,8 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
     // mirror dimensions alone cannot confirm a successful native resize.
     if (key === requestedSize) return;
     requestedSize = key;
-    resizing = invoke('terminal_resize', { cols, rows }).catch(error => {
+    const { attachment } = frame;
+    resizing = invoke('terminal_resize', { attachment, cols, rows }).catch(error => {
       requestedSize = undefined;
       if (!signal.aborted) setStatus(`Resize failed: ${error}`);
     }).finally(() => {
@@ -191,7 +275,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
     if (uploadingImage) return;
     if (image.size > 8 * 1024 * 1024) { setStatus('Clipboard PNG exceeds 8 MB.'); return; }
     uploadingImage = true;
-    const name = frame.name;
+    const { name, attachment } = frame;
     try {
       let png = image;
       if (image.type === 'image/jpeg') {
@@ -214,7 +298,8 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
       });
       await inputQueue;
       if (signal.aborted || !acceptingInput) return;
-      await invoke('terminal_paste_image', { name, png: encoded, bracketed: term.modes.bracketedPasteMode });
+      if (frame.attachment !== attachment) throw new Error('Terminal attachment changed; no image was uploaded');
+      await invoke('terminal_paste_image', { name, attachment, png: encoded, bracketed: term.modes.bracketedPasteMode });
       if (!signal.aborted) setStatus('Image path inserted. Review it before submitting.');
     } catch (error) { if (!signal.aborted) setStatus(`Image paste stopped: ${error}`); }
     finally { uploadingImage = false; }
@@ -278,11 +363,12 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
           }
         }
         if (signal.aborted || gap) break;
+        if (batch.resnapshot) break; // Lost the display subscription, not the PTY.
         if (batch.disconnected) {
-          // The deployed client reconnects on its own: drop anything still
-          // in flight (never replayed) and re-attach once per outage.
-          pendingInput = 0;
-          inputQueue = Promise.resolve();
+          // Invalidate queued chunks before opening a replacement PTY. The
+          // native attachment check also fences any outstanding IPC write.
+          stopInput();
+          inputFailed = false;
           setStatus('Connection lost. Reconnecting terminal…');
           try {
             await invoke('terminal_reconnect');
@@ -290,7 +376,8 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
             setStatus(`Could not reconnect: ${error}`);
             break;
           }
-          continue;
+          // The replacement needs a fresh snapshot and attachment generation.
+          break;
         }
         if (batch.ready && !acceptingInput) {
           acceptingInput = true;
@@ -309,16 +396,22 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
         if (!acceptingInput && performance.now() >= deadline) throw new Error('Timed out waiting for tmux');
         if (!batch.events.length) await delay(20);
       }
-      acceptingInput = false;
-      term.options.disableStdin = true;
+      stopInput();
       await inputQueue;
       if (signal.aborted) break;
+      requestedSize = undefined;
+      const previous = { name: frame.name, attachment: frame.attachment };
       frame = await snapshot(signal, setSwitchable);
+      if (frame.name !== previous.name || frame.attachment !== previous.attachment) {
+        detected.clear();
+        tools.replaceChildren();
+        carry = '';
+      }
     }
   } finally {
-    acceptingInput = false;
-    term.options.disableStdin = true;
+    stopInput();
     observer.disconnect();
+    tools.remove();
     if (fitFrame !== undefined) cancelAnimationFrame(fitFrame);
     container.removeEventListener('paste', pasteImage, true);
     // Do not let a write or resize for this view reach the next attachment.

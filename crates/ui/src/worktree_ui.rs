@@ -27,45 +27,31 @@ pub fn sanitize_slug(value: &str) -> String {
 
 /// The worktree object the launch request carries, mirroring the deployed
 /// `worktree: { operationId, repository, baseRef, slug }`.
-pub fn worktree_object(
-    operation_id: &str,
-    repository: &str,
-    base_ref: &str,
-    slug: &str,
-    recover_sitrep: bool,
-) -> Value {
-    let mut object = json!({
+pub fn worktree_object(operation_id: &str, repository: &str, base_ref: &str, slug: &str) -> Value {
+    json!({
         "operationId": operation_id,
         "repository": repository,
         "baseRef": base_ref,
         "slug": slug,
-    });
-    // The deployed dialog sends the flag only when set; an absent key and
-    // false must not diverge on the recovery path.
-    if recover_sitrep {
-        object["recoverSitrep"] = json!(true);
-    }
-    object
+    })
 }
 
-/// The deployed retry button: offered for a record that can still be
-/// recovered, labelled by whether it carries a retained SitRep patch, and
-/// disabled while an unowned record still claims a SitRep source.
-pub fn retry_action(state: &str, sitrep_source: bool, owned: bool) -> Option<(&'static str, bool)> {
+pub fn has_retained_sitrep(record: &Value) -> bool {
+    ["sitrepSource", "sitrepApplied"]
+        .into_iter()
+        .any(|key| record.get(key).is_some_and(|value| !value.is_null()))
+}
+
+/// Retained SitRep records cannot be retried with re-entered instructions:
+/// their saved record does not authenticate the original launch route.
+pub fn retry_action(state: &str, sitrep_source: bool) -> Option<(&'static str, bool)> {
     if state != "ready" && state != "provisioning" {
         return None;
     }
-    if sitrep_source && state != "ready" {
-        return None;
+    if sitrep_source {
+        return Some(("Retained SitRep recovery unavailable", true));
     }
-    Some((
-        if sitrep_source {
-            "Recover SitRep"
-        } else {
-            "Use for retry"
-        },
-        sitrep_source && !owned,
-    ))
+    Some(("Use for retry", false))
 }
 
 /// The deployed archive gate: only an owned, existing, inactive, clean, and
@@ -80,11 +66,11 @@ pub fn archive_enabled(
     owned && exists && !active && dirty == &Value::Bool(false) && merged == &Value::Bool(true)
 }
 
-/// The deployed retry notice: the visible reason a retry re-enters the
-/// dialog, including the SitRep recovery instructions.
+/// The visible reason a retry re-enters the dialog. Retained SitRep recovery
+/// stays unavailable until its source and launch route have trusted provenance.
 pub fn retry_notice(sitrep_source: bool, has_instructions: bool) -> &'static str {
     if sitrep_source {
-        "The reviewed SitRep patch is retained. Re-enter recipient instructions, review the target and source association, then recover this same worktree."
+        "Retained SitRep recovery is unavailable; inspect the worktree or attach to the existing recipient."
     } else if has_instructions {
         "Re-enter the original starting instructions before retrying this operation."
     } else {

@@ -212,12 +212,11 @@ fn reconcile_terminal_exercise(
     {
         return Err("Contestant ownership could not be verified; no launch was replayed".into());
     }
-    if record["state"] == "ready" {
-        let name = record["name"].as_str().ok_or("Invalid worktree name")?;
-        service.confirm(&json!({"operationId": operation, "name": name}))?; // Exact active tmux identity only.
-    } else if record["state"] != "launched" {
+    if record["state"] != "ready" && record["state"] != "launched" {
         return Err("Contestant dispatch is unresolved; no launch was replayed".into());
     }
+    let name = record["name"].as_str().ok_or("Invalid worktree name")?;
+    service.confirm(&json!({"operationId": operation, "name": name}))?; // Exact active tmux identity only.
     Ok(Some(record["name"].clone()))
 }
 
@@ -355,6 +354,96 @@ mod ownership_proof {
             assert!(error.contains("without a worker receipt"));
             assert_eq!(reopened.load_record(&id).unwrap(), Some(record.clone()));
         }
+    }
+
+    #[test]
+    fn launched_exercise_reconciliation_requires_live_tmux_identity() {
+        use std::process::Command;
+
+        let _serial = crate::session_ops::tmux_env::lock();
+        let scratch = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("TMUX_TMPDIR");
+        // SAFETY: the shared lock serialises environment changes, and the
+        // previous value is restored before returning.
+        unsafe { std::env::set_var("TMUX_TMPDIR", scratch.path()) };
+        let repo = scratch.path().join("repository");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "AgentC2 fixture"]);
+        git(&["config", "user.email", "fixture@example.invalid"]);
+        std::fs::write(repo.join("README.md"), "fixture\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-qm", "Base"]);
+
+        let service = agentc2_host::worktree::Service::open(scratch.path().join("owned"));
+        let operation = "a".repeat(32);
+        let exercise = "b".repeat(32);
+        let payload = json!({
+            "operationId": operation.clone(),
+            "repository": repo.to_string_lossy(),
+            "baseRef": "HEAD",
+            "slug": "task",
+            "provider": "codex",
+            "title": "task",
+            "preset": null,
+            "instructions": "",
+            "transport": "terminal",
+            "rustExerciseId": exercise.clone(),
+            "expectedWorktreeRevision": "absent"
+        });
+        let prepared = service.prepare(&payload).unwrap();
+        let record = prepared["worktree"].clone();
+        let name = record["name"].as_str().unwrap().to_owned();
+        let path = record["path"].as_str().unwrap().to_owned();
+        let tmux = |args: &[&str]| {
+            let output = Command::new("tmux")
+                .args(args)
+                .env_remove("TMUX")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "tmux {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        tmux(&["new-session", "-d", "-s", &name, "sleep", "300"]);
+        tmux(&["set-option", "-t", &name, "@hq_worktree", &operation]);
+        tmux(&["set-option", "-t", &name, "@hq_cwd", &path]);
+        service
+            .confirm(&json!({"operationId": operation.clone(), "name": name.clone()}))
+            .unwrap();
+        tmux(&["kill-session", "-t", &name]);
+
+        let result = reconcile_terminal_exercise(
+            &service,
+            &exercise,
+            &operation,
+            &record["repository"],
+            &record["baseCommit"],
+            &record["provider"],
+        );
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("TMUX_TMPDIR", value),
+                None => std::env::remove_var("TMUX_TMPDIR"),
+            }
+        }
+        let error = result.unwrap_err();
+        assert!(error.contains("Exact managed tmux session"), "{error}");
     }
 
     /// The hunk mutation binds to the session carrying the record: a session

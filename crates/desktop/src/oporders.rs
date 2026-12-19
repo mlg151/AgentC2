@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use agentc2_core::{cleanup::CleanupService, workspace_store::WorkspaceStore};
+use agentc2_core::{cleanup::CleanupService, terminal::Route, workspace_store::WorkspaceStore};
 use serde_json::{Value, json};
 
 use crate::{WorkspaceHandle, cleanup::run_oporder_helper};
@@ -29,6 +29,132 @@ fn unchanged(preview: &Value) -> bool {
         && preview["changes"]
             .as_array()
             .is_some_and(|rows| rows.iter().all(|row| row["status"] == "unchanged"))
+}
+
+fn valid_revision(revision: &str) -> bool {
+    revision.len() == 64
+        && revision
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Reduce a readback to bounded evidence for the private journal. The host
+/// revision changes after a sync, so the post-sync revision is recorded rather
+/// than incorrectly compared with the dispatch revision.
+fn compact_observation(
+    preview: &Value,
+    order: &Value,
+    require_unchanged: bool,
+) -> io::Result<Value> {
+    let invalid = || io::Error::other("Host returned invalid OpOrder evidence");
+    let repository = order["repository"].as_str().ok_or_else(|| invalid())?;
+    let unsupported_valid = preview
+        .get("unsupported")
+        .map_or(true, |value| value.as_array().is_some_and(Vec::is_empty));
+    if preview["ready"] != true
+        || preview["repository"].as_str() != Some(repository)
+        || !preview["revision"].as_str().is_some_and(valid_revision)
+        || !unsupported_valid
+    {
+        return Err(invalid());
+    }
+    if require_unchanged && !unchanged(preview) {
+        return Err(io::Error::other(
+            "Sync is not visible on the host; inspect and preview again",
+        ));
+    }
+    let rows = preview["changes"].as_array().ok_or_else(|| invalid())?;
+    let changes = rows
+        .iter()
+        .map(|row| {
+            let path = row["path"]
+                .as_str()
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| invalid())?;
+            let status = row["status"]
+                .as_str()
+                .filter(|status| matches!(*status, "unchanged" | "create" | "update" | "remove"))
+                .ok_or_else(|| invalid())?;
+            Ok(json!({"path": path, "status": status}))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok(json!({
+        "ready": true,
+        "repository": repository,
+        "revision": preview["revision"],
+        "unsupported": [],
+        "changes": changes
+    }))
+}
+
+fn recovery_observation(preview: &Value, order: &Value) -> io::Result<Value> {
+    compact_observation(preview, order, true)
+}
+
+fn unknown_observation(preview: &Value, order: &Value) -> io::Result<Value> {
+    compact_observation(preview, order, false)
+}
+
+fn unknown_apply(record: &Value, result: Value, error: String) -> Value {
+    let mut next = record.clone();
+    let error = if error.is_empty() {
+        "OpOrder sync outcome is unknown".to_owned()
+    } else {
+        error
+    };
+    next["state"] = json!("unknown");
+    next["reconciled"] = json!(false);
+    next["committed"] = json!(false);
+    next["result"] = result;
+    next["observed"] = Value::Null;
+    next["error"] = json!(error.chars().take(500).collect::<String>());
+    next
+}
+
+fn applied_apply(record: &Value, result: Value, observed: Value) -> Value {
+    let mut next = record.clone();
+    next["state"] = json!("applied");
+    next["reconciled"] = json!(true);
+    next["committed"] = if record["state"] == "applied" {
+        record["committed"].clone()
+    } else {
+        json!(false)
+    };
+    next["result"] = if result.is_null() {
+        record["result"].clone()
+    } else {
+        result
+    };
+    next["observed"] = observed;
+    next["error"] = Value::Null;
+    next
+}
+
+fn record_unknown(
+    store: &WorkspaceStore,
+    previous: &Value,
+    result: Value,
+    error: &io::Error,
+) -> io::Result<()> {
+    store.save_oporder_apply_record(previous, unknown_apply(previous, result, error.to_string()))
+}
+
+fn record_reconciled_unknown(
+    store: &WorkspaceStore,
+    previous: &Value,
+    result: Value,
+    observed: Value,
+    error: &io::Error,
+) -> io::Result<()> {
+    let detail = previous["error"]
+        .as_str()
+        .filter(|error| !error.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| error.to_string());
+    let mut next = unknown_apply(previous, result, detail);
+    next["reconciled"] = json!(true);
+    next["observed"] = observed;
+    store.save_oporder_apply_record(previous, next)
 }
 
 fn orders(document: &Value) -> impl Iterator<Item = &Value> {
@@ -69,9 +195,7 @@ impl OpOrders {
         if result["ready"].as_bool() == Some(true) {
             let revision = result["revision"]
                 .as_str()
-                .filter(|value| {
-                    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
+                .filter(|value| valid_revision(value))
                 .ok_or_else(|| io::Error::other("Host returned an invalid OpOrder preview"))?;
             *slot = Some(Review {
                 settings: document["settings"].clone(),
@@ -95,41 +219,210 @@ impl OpOrders {
         run: impl Fn(&Value, Value) -> io::Result<Value>,
     ) -> io::Result<Value> {
         let mut slot = self.dispatch_gate()?;
-        let review = slot
-            .take()
+        // Consumption happens before every possible error, including recovery.
+        let reviewed = slot.take();
+        let document = store.current_document()?;
+        let records = store.oporder_apply_records()?;
+        let mut matching = records
+            .iter()
+            .filter(|record| record["revision"].as_str() == Some(revision));
+        let exact = matching.next().cloned();
+        if matching.next().is_some() {
+            return Err(io::Error::other(
+                "OpOrder recovery revision is ambiguous; no action was repeated",
+            ));
+        }
+        if let Some(record) = exact {
+            if reviewed
+                .as_ref()
+                .is_some_and(|review| review.order != record["order"])
+            {
+                return Err(io::Error::other(
+                    "OpOrder recovery revision belongs to a different order",
+                ));
+            }
+            // A durable intent is authority to read, never authority to sync again.
+            return self.recover_apply(store, &record, &run);
+        }
+        let review = reviewed
             .filter(|review| review.revision == revision && review.expires > Instant::now())
             .ok_or_else(|| {
                 io::Error::other("OpOrder approval expired or was cancelled; preview again")
             })?;
-        let document = store.current_document()?;
-        if document["settings"] != review.settings {
+        if &document["settings"] != &review.settings {
             return Err(io::Error::other(
                 "Workspace settings changed; preview again",
             ));
         }
-        let next = WorkspaceStore::settings_with_oporder(&review.settings, review.order.clone())?;
-        // The deployed helper checks the revision against the project before writing.
-        // The one-shot review is already consumed: a lost reply is never replayed.
-        let result = run(
-            &document,
-            json!({"action": "oporder_sync", "order": review.order, "revision": review.revision}),
+        let id = review.order["id"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("Invalid OpOrder ID"))?;
+        let existing = records
+            .iter()
+            .find(|record| record["id"].as_str() == Some(id))
+            .cloned();
+        if existing
+            .as_ref()
+            .is_some_and(|record| record["state"] == "dispatching")
+        {
+            let pending = existing
+                .as_ref()
+                .and_then(|record| record["revision"].as_str())
+                .unwrap_or_default();
+            return Err(io::Error::other(format!(
+                "OpOrder apply is unresolved at revision {pending}; recover that exact revision without replay"
+            )));
+        }
+        let record = store.begin_oporder_apply(
+            existing.as_ref(),
+            &review.settings,
+            &document["opOrderConflicts"][id],
+            &review.order,
+            &review.revision,
         )?;
-        let observed = run(
+        // The helper checks the revision against the project before writing. The
+        // durable dispatching record is the precondition for this sole sync call.
+        let result = match run(
             &document,
-            json!({"action": "oporder_preview", "order": review.order}),
-        )?;
-        if !unchanged(&observed) {
+            json!({"action": "oporder_sync", "order": record["order"], "revision": record["revision"]}),
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                record_unknown(store, &record, Value::Null, &error)?;
+                return Err(error);
+            }
+        };
+        let observed = match run(
+            &document,
+            json!({"action": "oporder_preview", "order": record["order"]}),
+        ) {
+            Ok(observed) => observed,
+            Err(error) => {
+                record_unknown(store, &record, result.clone(), &error)?;
+                return Err(error);
+            }
+        };
+        let evidence = match recovery_observation(&observed, &record["order"]) {
+            Ok(evidence) => evidence,
+            Err(error) => {
+                if let Ok(observation) = unknown_observation(&observed, &record["order"]) {
+                    record_reconciled_unknown(store, &record, result.clone(), observation, &error)?;
+                } else {
+                    record_unknown(store, &record, result.clone(), &error)?;
+                }
+                return Err(error);
+            }
+        };
+        let applied = applied_apply(&record, result.clone(), evidence);
+        store.save_oporder_apply_record(&record, applied.clone())?;
+        self.finish_apply(store, &applied)?;
+        Ok(result)
+    }
+
+    /// Reconcile a retained intent with a read-only host observation. This is
+    /// called only by an explicit apply; inventory reconciliation never enters
+    /// this path and never issues oporder_sync.
+    fn recover_apply(
+        &self,
+        store: &WorkspaceStore,
+        record: &Value,
+        run: impl Fn(&Value, Value) -> io::Result<Value>,
+    ) -> io::Result<Value> {
+        let order = &record["order"];
+        let next = WorkspaceStore::settings_with_oporder(&record["settings"], order.clone())?;
+        let document = store.current_document()?;
+        // Check the route's settings before contacting the host. A changed host
+        // configuration must not turn recovery into a read of a different host.
+        if &document["settings"] != &record["settings"] && &document["settings"] != &next {
             return Err(io::Error::other(
-                "Sync is not visible on the host; inspect and preview again",
+                "Workspace settings changed; inspect the retained OpOrder apply",
             ));
         }
-        store.save_oporder_state(&review.settings, Some(&next), &review.order, None)?;
-        if let Ok(mut connection) = self.connection.lock()
-            && let Some(id) = review.order["id"].as_str()
-        {
-            connection.synced.insert(id.to_owned(), review.order);
+        let observed = match run(
+            &document,
+            json!({"action": "oporder_preview", "order": order}),
+        ) {
+            Ok(observed) => observed,
+            Err(error) => {
+                if record["state"] != "applied" {
+                    record_unknown(store, record, record["result"].clone(), &error)?;
+                }
+                return Err(error);
+            }
+        };
+        let evidence = match recovery_observation(&observed, order) {
+            Ok(evidence) => evidence,
+            Err(error) => {
+                if record["state"] != "applied" {
+                    if let Ok(observation) = unknown_observation(&observed, order) {
+                        record_reconciled_unknown(
+                            store,
+                            record,
+                            record["result"].clone(),
+                            observation,
+                            &error,
+                        )?;
+                    } else {
+                        record_unknown(store, record, record["result"].clone(), &error)?;
+                    }
+                }
+                return Err(error);
+            }
+        };
+        if record["state"] == "applied" && &record["observed"] != &evidence {
+            return Err(io::Error::other(
+                "OpOrder host evidence changed; inspect before applying again",
+            ));
         }
-        Ok(result)
+        let applied = applied_apply(record, record["result"].clone(), evidence);
+        store.save_oporder_apply_record(record, applied.clone())?;
+        self.finish_apply(store, &applied)?;
+        if applied["result"].is_null() {
+            Ok(json!({"status": "applied", "revision": applied["observed"]["revision"]}))
+        } else {
+            Ok(applied["result"].clone())
+        }
+    }
+
+    /// Commit only the reviewed settings transition after exact host evidence.
+    /// Repeating the CAS write also fences settings and conflict changes.
+    fn finish_apply(&self, store: &WorkspaceStore, record: &Value) -> io::Result<()> {
+        let order = &record["order"];
+        let baseline = record
+            .get("conflict")
+            .filter(|value| value.is_null() || value.is_object())
+            .ok_or_else(|| {
+                io::Error::other("OpOrder recovery intent has no valid reviewed conflict baseline")
+            })?;
+        let id = order["id"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("Invalid OpOrder ID"))?;
+        let next = WorkspaceStore::settings_with_oporder(&record["settings"], order.clone())?;
+        let current = store.current_document()?;
+        let (previous, settings) = if &current["settings"] == &record["settings"] {
+            (record["settings"].clone(), Some(next.clone()))
+        } else if &current["settings"] == &next {
+            (next.clone(), None)
+        } else {
+            return Err(io::Error::other(
+                "Workspace settings changed; inspect the retained OpOrder apply",
+            ));
+        };
+        if &current["opOrderConflicts"][id] != baseline {
+            return Err(io::Error::other(
+                "OpOrder conflict changed; inspect the retained OpOrder apply",
+            ));
+        }
+        store.save_oporder_apply_state(&previous, settings.as_ref(), order, baseline)?;
+        if record["committed"] != true {
+            let mut committed = record.clone();
+            committed["committed"] = json!(true);
+            store.save_oporder_apply_record(record, committed)?;
+        }
+        if let Ok(mut connection) = self.connection.lock() {
+            connection.synced.insert(id.to_owned(), order.clone());
+        }
+        Ok(())
     }
 
     fn pause(&self, store: &WorkspaceStore, id: &Value) -> io::Result<Value> {
@@ -151,9 +444,30 @@ impl OpOrders {
         Ok(Value::Null)
     }
 
-    /// An inventory success is the local host observation. No probing or
-    /// automatic dispatch to a configured-but-unobserved host.
+    /// An inventory success is the host observation. No probing or automatic
+    /// dispatch to a configured-but-unobserved host.
     pub fn observe_local(self: &Arc<Self>, store: Arc<WorkspaceStore>, connected: bool) {
+        self.observe(store, connected, None);
+    }
+
+    /// SSH inventory uses the same read-only reconciliation, bound to the
+    /// explicitly selected route. Automatic host writes remain disabled.
+    pub fn observe_ssh(
+        self: &Arc<Self>,
+        store: Arc<WorkspaceStore>,
+        connected: bool,
+        target: String,
+        port: u16,
+    ) {
+        self.observe(store, connected, Some((target, port)));
+    }
+
+    fn observe(
+        self: &Arc<Self>,
+        store: Arc<WorkspaceStore>,
+        connected: bool,
+        ssh: Option<(String, u16)>,
+    ) {
         let Ok(mut state) = self.connection.lock() else {
             return;
         };
@@ -174,7 +488,13 @@ impl OpOrders {
         state.last = Some(Instant::now());
         let this = Arc::clone(self);
         tauri::async_runtime::spawn_blocking(move || {
-            if let Err(error) = this.reconcile_local(&store, run_oporder_helper) {
+            let route = ssh
+                .as_ref()
+                .map_or(Route::Local, |(target, port)| Route::Ssh {
+                    target,
+                    port: *port,
+                });
+            if let Err(error) = this.reconcile(&store, route, run_oporder_helper) {
                 eprintln!("OpOrder reconciliation: {error}");
             }
             if let Ok(mut state) = this.connection.lock() {
@@ -183,18 +503,32 @@ impl OpOrders {
         });
     }
 
+    #[cfg(test)]
     fn reconcile_local(
         &self,
         store: &WorkspaceStore,
         run: impl Fn(&Value, Value) -> io::Result<Value>,
     ) -> io::Result<()> {
+        self.reconcile(store, Route::Local, run)
+    }
+
+    fn reconcile(
+        &self,
+        store: &WorkspaceStore,
+        route: Route<'_>,
+        run: impl Fn(&Value, Value) -> io::Result<Value>,
+    ) -> io::Result<()> {
         let snapshot = store.current_document()?;
-        let Some(host) = crate::terminal::launch_host(
-            &snapshot["settings"],
-            agentc2_core::terminal::Route::Local,
-        )
-        .map_err(io::Error::other)?
-        .0
+        let records = store.oporder_apply_records()?;
+        let unresolved = |records: &[Value], id: &str| {
+            records
+                .iter()
+                .find(|record| record["id"].as_str() == Some(id))
+                .is_some_and(|record| record["state"] != "applied" || record["committed"] != true)
+        };
+        let Some(host) = crate::terminal::launch_host(&snapshot["settings"], route)
+            .map_err(io::Error::other)?
+            .0
         else {
             return Ok(());
         };
@@ -204,6 +538,9 @@ impl OpOrders {
             let Some(id) = order["id"].as_str() else {
                 continue;
             };
+            if unresolved(&records, id) {
+                continue;
+            }
             {
                 let state = self
                     .connection
@@ -222,6 +559,12 @@ impl OpOrders {
             // Pause can finish while the read is in flight. Do not recreate a
             // paused order's conflict or clobber a newer manual review.
             let _gate = self.dispatch_gate()?;
+            // The explicit apply may have started while this preview was in
+            // flight. Recheck under the same dispatch gate before mutating state.
+            let records = store.oporder_apply_records()?;
+            if unresolved(&records, id) {
+                continue;
+            }
             let current = store.current_document()?;
             if current["settings"] != snapshot["settings"]
                 || current["opOrderConflicts"][id] != snapshot["opOrderConflicts"][id]
@@ -454,11 +797,352 @@ mod tests {
                 .apply(&store, revision, |_, _| Err(io::Error::other("lost reply")))
                 .is_err()
         );
-        assert!(reviews.apply(&store, revision, never_send).is_err());
+        assert!(reviews.apply(&store, revision, read_only).is_err());
         assert_eq!(
             store.current_document().unwrap()["settings"],
             doc["settings"]
         );
+    }
+
+    #[test]
+    fn oporder_apply_recovers_interrupted_and_lost_replies_without_replay() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path();
+        let repo = home.join("repo");
+        fs::create_dir(&repo).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(repo.join("AGENTS.md"), "Operator-owned instructions\n").unwrap();
+        let workspace = home.join("workspace.json");
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let sibling = json!({"version":1,"id":"sibling","hostId":"default","repository":home.join("sibling"),"instructions":"sibling must survive","mcp":[],"enabled":false});
+        let before = store.current_document().unwrap()["settings"].clone();
+        let settings = WorkspaceStore::settings_with_oporder(&before, sibling).unwrap();
+        store.save_reviewed_settings(&before, &settings).unwrap();
+        let mut order = json!({"version":1,"id":"fixture","hostId":"default","repository":repo,"instructions":"first version","mcp":[]});
+        let sync_calls = Cell::new(0);
+        let run = |_: &Value, payload: Value| {
+            if payload["action"] == "oporder_sync" {
+                sync_calls.set(sync_calls.get() + 1);
+            }
+            use agentc2_host::chat_remote::{cleanup_helper, local_invocation, run};
+            run(
+                &local_invocation(&payload, cleanup_helper()),
+                Duration::from_secs(10),
+                "fixture failed",
+                |command| {
+                    command.env("HOME", home);
+                },
+            )
+        };
+        let preview = |reviews: &OpOrders, store: &WorkspaceStore, order: &Value| {
+            let doc = store.current_document().unwrap();
+            reviews
+                .preview(&doc, order.clone(), |payload| run(&doc, payload))
+                .unwrap()
+        };
+
+        // A crash after the host write leaves only the durable dispatching intent.
+        let reviews = OpOrders::default();
+        let first = preview(&reviews, &store, &order);
+        let first_revision = first["revision"].as_str().unwrap().to_owned();
+        let doc = store.current_document().unwrap();
+        let mut enabled = order.clone();
+        enabled["enabled"] = json!(true);
+        let intent = store
+            .begin_oporder_apply(
+                None,
+                &doc["settings"],
+                &doc["opOrderConflicts"]["fixture"],
+                &enabled,
+                &first_revision,
+            )
+            .unwrap();
+        assert_eq!(intent["state"], "dispatching");
+        let synced = run(
+            &doc,
+            json!({"action":"oporder_sync","order":enabled.clone(),"revision":first_revision.clone()}),
+        )
+        .unwrap();
+        assert_eq!(synced["status"], "applied");
+        drop(store);
+        drop(reviews);
+
+        // Restart reconciles with a read-only preview and never repeats sync.
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let recovered = OpOrders::default();
+        recovered
+            .apply(&store, &first_revision, |doc, payload| {
+                assert_eq!(payload["action"], "oporder_preview");
+                run(doc, payload)
+            })
+            .unwrap();
+        assert_eq!(sync_calls.get(), 1);
+        assert_eq!(
+            store.document().unwrap()["settings"]["opOrders"][1]["enabled"],
+            true
+        );
+        assert_eq!(
+            store.document().unwrap()["settings"]["opOrders"][0]["instructions"],
+            "sibling must survive"
+        );
+        assert_eq!(store.oporder_apply_records().unwrap()[0]["committed"], true);
+
+        // A lost reply after a second host write is also recovered after restart.
+        order["instructions"] = json!("second version");
+        let lost = OpOrders::default();
+        let second = preview(&lost, &store, &order);
+        let second_revision = second["revision"].as_str().unwrap().to_owned();
+        let error = lost
+            .apply(&store, &second_revision, |doc, payload| {
+                assert_eq!(payload["action"], "oporder_sync");
+                let records = store.oporder_apply_records().unwrap();
+                assert_eq!(records[0]["state"], "dispatching");
+                let _ = run(doc, payload)?;
+                Err(io::Error::other("lost reply"))
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("lost reply"));
+        assert_eq!(sync_calls.get(), 2);
+        assert_eq!(
+            store.oporder_apply_records().unwrap()[0]["state"],
+            "unknown"
+        );
+        assert_eq!(
+            store.document().unwrap()["settings"]["opOrders"][1]["instructions"],
+            "first version"
+        );
+        drop(store);
+        drop(lost);
+        drop(recovered);
+
+        let store = WorkspaceStore::open(&workspace).unwrap();
+        let restarted = OpOrders::default();
+        restarted
+            .apply(&store, &second_revision, |doc, payload| {
+                assert_eq!(payload["action"], "oporder_preview");
+                run(doc, payload)
+            })
+            .unwrap();
+        assert_eq!(sync_calls.get(), 2, "recovery must not replay either sync");
+        assert_eq!(
+            store.document().unwrap()["settings"]["opOrders"][1]["instructions"],
+            "second version"
+        );
+        assert_eq!(
+            store.document().unwrap()["settings"]["opOrders"][0]["instructions"],
+            "sibling must survive"
+        );
+        let records = store.oporder_apply_records().unwrap();
+        assert_eq!(records[0]["state"], "applied");
+        assert_eq!(records[0]["committed"], true);
+    }
+
+    #[test]
+    fn apply_preserves_conflict_created_during_sync() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let store = WorkspaceStore::open(&fixture.path().join("workspace.json")).unwrap();
+        let order = json!({"version":1,"id":"fixture","hostId":"default","repository":repo.clone(),"instructions":"Reviewed guidance","mcp":[],"enabled":false});
+        let before = store.current_document().unwrap()["settings"].clone();
+        let settings = WorkspaceStore::settings_with_oporder(&before, order.clone()).unwrap();
+        store.save_reviewed_settings(&before, &settings).unwrap();
+        let current = store.current_document().unwrap();
+        store
+            .save_oporder_state(
+                &current["settings"],
+                None,
+                &order,
+                Some("reviewed conflict"),
+            )
+            .unwrap();
+        let document = store.current_document().unwrap();
+        let revision = "a".repeat(64);
+        let reviews = OpOrders::default();
+        reviews
+            .preview(&document, order, |_| {
+                Ok(json!({"ready":true,"revision":revision.clone(),"repository":repo.clone(),"unsupported":[],"changes":[]}))
+            })
+            .unwrap();
+
+        let error = reviews
+            .apply(&store, &revision, |_, payload| {
+                if payload["action"] == "oporder_sync" {
+                    let current = store.current_document().unwrap();
+                    let sync_order = payload["order"].clone();
+                    store
+                        .save_oporder_state(
+                            &current["settings"],
+                            None,
+                            &sync_order,
+                            Some("newer conflict"),
+                        )
+                        .unwrap();
+                    return Ok(json!({"status":"applied","revision":payload["revision"]}));
+                }
+                assert_eq!(payload["action"], "oporder_preview");
+                Ok(json!({"ready":true,"repository":repo.clone(),"revision":"b".repeat(64),"unsupported":[],"changes":[{"path":"AGENTS.md","status":"unchanged"}]}))
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("conflict changed"), "{error}");
+        let current = store.current_document().unwrap();
+        assert_eq!(current["settings"]["opOrders"][0]["enabled"], false);
+        assert_eq!(
+            current["opOrderConflicts"]["fixture"]["detail"],
+            "newer conflict"
+        );
+        let records = store.oporder_apply_records().unwrap();
+        assert_eq!(records[0]["conflict"]["detail"], "reviewed conflict");
+        assert_eq!(records[0]["committed"], false);
+        assert!(reviews.connection.lock().unwrap().synced.is_empty());
+    }
+
+    #[test]
+    fn automatic_reconcile_defers_unresolved_apply_without_conflict_or_synced_mutation() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let store = WorkspaceStore::open(&fixture.path().join("workspace.json")).unwrap();
+        let mut settings = store.current_document().unwrap()["settings"].clone();
+        settings["hosts"][0]["kind"] = json!("local");
+        settings["hosts"][0]["target"] = json!("localhost");
+        store.save_settings(&settings).unwrap();
+        let order = json!({"version":1,"id":"fixture","hostId":"default","repository":repo,"instructions":"Reviewed guidance","mcp":[],"enabled":true});
+        let before = store.current_document().unwrap()["settings"].clone();
+        let settings = WorkspaceStore::settings_with_oporder(&before, order.clone()).unwrap();
+        store.save_reviewed_settings(&before, &settings).unwrap();
+        let current = store.current_document().unwrap();
+        store
+            .save_oporder_state(
+                &current["settings"],
+                None,
+                &order,
+                Some("keep pending conflict"),
+            )
+            .unwrap();
+        let revision = "a".repeat(64);
+        let document = store.current_document().unwrap();
+        let record = store
+            .begin_oporder_apply(
+                None,
+                &document["settings"],
+                &document["opOrderConflicts"]["fixture"],
+                &order,
+                &revision,
+            )
+            .unwrap();
+        let orders = OpOrders::default();
+        orders.connection.lock().unwrap().connected = true;
+        let calls = Cell::new(0);
+        let read = |_: &Value, _: Value| {
+            calls.set(calls.get() + 1);
+            Ok(json!({"ready":true,"changes":[]}))
+        };
+
+        orders.reconcile_local(&store, &read).unwrap();
+        assert_eq!(calls.get(), 0, "dispatching apply must not be read back");
+        assert_eq!(
+            store.current_document().unwrap()["opOrderConflicts"]["fixture"]["detail"],
+            "keep pending conflict"
+        );
+        assert!(orders.connection.lock().unwrap().synced.is_empty());
+
+        // Even read-only reconciliation of an unknown outcome is not settled.
+        let mut unknown = record.clone();
+        unknown["state"] = json!("unknown");
+        unknown["reconciled"] = json!(true);
+        unknown["error"] = json!("lost reply");
+        unknown["observed"] = json!({"ready":true,"repository":repo,"revision":"b".repeat(64),"unsupported":[],"changes":[{"path":"AGENTS.md","status":"create"}]});
+        store
+            .save_oporder_apply_record(&record, unknown.clone())
+            .unwrap();
+        // A readback with pending changes does not prove that the old sync
+        // was not partially applied. A fresh revision cannot replace it.
+        assert!(
+            store
+                .begin_oporder_apply(
+                    Some(&unknown),
+                    &document["settings"],
+                    &document["opOrderConflicts"]["fixture"],
+                    &order,
+                    &"c".repeat(64),
+                )
+                .is_err()
+        );
+        assert_eq!(
+            store.oporder_apply_records().unwrap()[0]["revision"],
+            revision
+        );
+        orders.reconcile_local(&store, &read).unwrap();
+        assert_eq!(calls.get(), 0, "unknown apply must not be read back");
+        assert_eq!(
+            store.current_document().unwrap()["opOrderConflicts"]["fixture"]["detail"],
+            "keep pending conflict"
+        );
+        assert!(orders.connection.lock().unwrap().synced.is_empty());
+    }
+
+    #[test]
+    fn ssh_reconcile_is_route_bound_and_read_only() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let store = WorkspaceStore::open(&fixture.path().join("workspace.json")).unwrap();
+        let mut settings = store.current_document().unwrap()["settings"].clone();
+        settings["hosts"] = json!([{
+            "id": "remote",
+            "name": "Remote fixture",
+            "kind": "ssh",
+            "target": "remote.test",
+            "port": 2222,
+            "enabled": true
+        }]);
+        store.save_settings(&settings).unwrap();
+        let order = json!({"version":1,"id":"fixture","hostId":"remote","repository":repo,"instructions":"Review only","mcp":[],"enabled":true});
+        let settings = WorkspaceStore::settings_with_oporder(
+            &store.current_document().unwrap()["settings"],
+            order,
+        )
+        .unwrap();
+        store.save_settings(&settings).unwrap();
+        let orders = OpOrders::default();
+        orders.connection.lock().unwrap().connected = true;
+        let calls = Cell::new(0);
+        orders
+            .reconcile(
+                &store,
+                Route::Ssh {
+                    target: "remote.test",
+                    port: 2222,
+                },
+                |_, payload| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(payload["action"], "oporder_preview");
+                    assert_eq!(payload["enrolledOnly"], true);
+                    assert_eq!(payload["order"]["hostId"], "remote");
+                    Ok(json!({"ready":true,"changes":[]}))
+                },
+            )
+            .unwrap();
+        assert_eq!(calls.get(), 1);
+        orders
+            .reconcile(
+                &store,
+                Route::Ssh {
+                    target: "other.test",
+                    port: 2222,
+                },
+                |_, _| panic!("a different SSH route must not be queried"),
+            )
+            .unwrap();
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
@@ -531,7 +1215,8 @@ mod tests {
             "Edited after review\n"
         );
         assert!(reviews.apply(&store, &approved, run).is_err());
-        assert_eq!(calls.get(), 4);
+        // The retry reads the retained intent; it does not replay the stale sync.
+        assert_eq!(calls.get(), 5);
         let approved = revision(preview(&reviews));
         assert_eq!(
             reviews.apply(&store, &approved, run).unwrap()["status"],

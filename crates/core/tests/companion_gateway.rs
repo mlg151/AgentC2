@@ -1373,6 +1373,96 @@ async fn send_request(socket: &mut Socket, value: Value) -> Value {
 }
 
 #[tokio::test]
+async fn phone_settings_save_shares_workspace_validation_and_ledger() {
+    use agentc2_core::workspace_store::WorkspaceStore;
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(WorkspaceStore::open(&directory.path().join("workspace.json")).unwrap());
+    let (access, cookie) = access_fixture();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(serve(
+        listener,
+        access,
+        bootstrap(),
+        Some(Arc::clone(&store)),
+        None,
+        None,
+        CompanionAssets::default(),
+        None,
+        None,
+        None,
+        None,
+        None,
+    ));
+    let server = Fixture { addr, cookie, task };
+    let mut socket = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
+    let connected = message(&mut socket).await;
+    assert!(
+        connected["value"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("settings:save"))
+    );
+
+    let previous = store.document().unwrap()["settings"].clone();
+    let mut draft = previous.clone();
+    draft["notifications"] = json!(true);
+    let save = json!({
+        "id": "settings-save",
+        "method": "settings:save",
+        "args": [draft.clone(), previous.clone()],
+    });
+    let first = send_request(&mut socket, save.clone()).await;
+    assert_eq!(first["result"], draft);
+    assert_eq!(store.document().unwrap()["settings"], draft);
+    // Replaying the same request returns the recorded result instead of
+    // rejecting the now-stale baseline or writing a second time.
+    assert_eq!(send_request(&mut socket, save).await, first);
+
+    let stale = send_request(
+        &mut socket,
+        json!({
+            "id": "settings-stale",
+            "method": "settings:save",
+            "args": [draft.clone(), previous],
+        }),
+    )
+    .await;
+    assert_eq!(
+        stale["error"],
+        "Settings changed on another desktop; reload before saving"
+    );
+
+    let current = store.document().unwrap()["settings"].clone();
+    let mut direct_oporders = current.clone();
+    direct_oporders["opOrders"] = json!([{"id": "direct-edit"}]);
+    let rejected = send_request(
+        &mut socket,
+        json!({
+            "id": "settings-oporders",
+            "method": "settings:save",
+            "args": [direct_oporders, current],
+        }),
+    )
+    .await;
+    assert_eq!(
+        rejected["error"],
+        "OpOrders must be edited through their review panel; reload settings"
+    );
+
+    let invalid = send_request(
+        &mut socket,
+        json!({"id":"settings-shape", "method":"settings:save", "args":[draft]}),
+    )
+    .await;
+    assert_eq!(
+        invalid["error"],
+        "Settings save requires a draft and its previous baseline"
+    );
+}
+
+#[tokio::test]
 async fn lifecycle_mutations_are_deduplicated_per_device_and_request_id() {
     let server = Fixture::start(CompanionAssets::default()).await;
     let mut socket = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
@@ -2220,6 +2310,8 @@ async fn start_listener(
 #[cfg(unix)]
 #[tokio::test]
 async fn phone_acknowledgements_survive_a_listener_restart() {
+    use std::time::Duration;
+
     let directory = private_attention_dir();
     let (access, cookie) = access_fixture();
 
@@ -2271,7 +2363,17 @@ async fn phone_acknowledgements_survive_a_listener_restart() {
     // acknowledgements — the desktop reads the same file. The first handle
     // must go first: the exclusive lock lives until every clone is dropped.
     let (access, _) = access_fixture();
+    let previous_listener = std::sync::Arc::downgrade(&log);
     drop(log);
+    // Axum owns the upgraded connection separately from the listener task.
+    // Wait for that connection to release the store before opening the next.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while previous_listener.strong_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("listener did not release the attention store");
     let log = std::sync::Arc::new(
         agentc2_core::attention_log::AttentionLog::open(directory.path()).unwrap(),
     );
@@ -2484,7 +2586,17 @@ async fn cleanup_methods_route_to_the_shared_service_and_fan_out_events() {
     headers.insert("origin", ORIGIN.parse().unwrap());
     headers.insert("cookie", cookie.parse().unwrap());
     let (mut socket, _) = connect_async(request).await.unwrap();
-    assert_eq!(message(&mut socket).await["event"], "connected");
+    let connected = message(&mut socket).await;
+    assert_eq!(connected["event"], "connected");
+    for capability in ["cleanup:preview", "cleanup:execute", "cleanup:state"] {
+        assert!(
+            connected["value"]["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(capability)),
+            "missing cleanup capability {capability}"
+        );
+    }
 
     socket
         .send(Message::Text(

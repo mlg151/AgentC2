@@ -31,6 +31,42 @@ pub enum Input {
     Stop,
 }
 
+#[derive(Debug)]
+pub struct InputHandleError;
+
+#[derive(Clone)]
+pub struct InputHandle(Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<Input>>>>);
+
+impl InputHandle {
+    pub fn new(sender: tokio::sync::mpsc::UnboundedSender<Input>) -> Self {
+        Self(Arc::new(Mutex::new(Some(sender))))
+    }
+
+    pub fn send(&self, command: Input) -> Result<(), InputHandleError> {
+        let sender = self.0.lock().map_err(|_| InputHandleError)?;
+        sender
+            .as_ref()
+            .ok_or(InputHandleError)?
+            .send(command)
+            .map_err(|_| InputHandleError)
+    }
+
+    pub fn replace(
+        &self,
+        sender: tokio::sync::mpsc::UnboundedSender<Input>,
+    ) -> Result<Option<tokio::sync::mpsc::UnboundedSender<Input>>, InputHandleError> {
+        let mut current = self.0.lock().map_err(|_| InputHandleError)?;
+        Ok(current.replace(sender))
+    }
+
+    pub fn clear(
+        &self,
+    ) -> Result<Option<tokio::sync::mpsc::UnboundedSender<Input>>, InputHandleError> {
+        let mut current = self.0.lock().map_err(|_| InputHandleError)?;
+        Ok(current.take())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Event {
     Output { sequence: u64, bytes: Arc<[u8]> },

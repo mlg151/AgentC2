@@ -1,0 +1,76 @@
+.rust-cleanup .dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  display: grid;
+  place-items: center;
+  background: rgb(0 0 0 / 65%);
+}
+.rust-cleanup .create-dialog {
+  box-sizing: border-box;
+  width: min(43rem, calc(100vw - 2rem));
+  max-height: 88dvh;
+  display: flex;
+  flex-direction: column;
+  padding: 1.2rem;
+  border: 1px solid #365752;
+  border-radius: 0.45rem;
+  background: #101719;
+}
+.rust-cleanup .dialog-heading,
+.rust-cleanup .inline-actions,
+.rust-cleanup .form-grid {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.7rem;
+}
+.rust-cleanup .dialog-heading {
+  align-items: start;
+  justify-content: space-between;
+}
+.rust-cleanup h2,
+.rust-cleanup h3 {
+  margin: 0;
+  font-size: 1.1rem;
+}
+.rust-cleanup .cleanup-body {
+  display: grid;
+  gap: 0.85rem;
+  overflow: auto;
+  padding: 0.7rem 0;
+}
+.rust-cleanup .cleanup-body > button,
+.rust-cleanup .cleanup-preview > button {
+  justify-self: start;
+}
+.rust-cleanup label:not(.checkbox-label),
+.rust-cleanup .cleanup-preview,
+.rust-cleanup fieldset {
+  display: grid;
+  gap: 0.5rem;
+}
+.rust-cleanup .cleanup-item,
+.rust-cleanup fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0.7rem;
+  border: 1px solid #365752;
+  border-radius: 0.3rem;
+  overflow-wrap: anywhere;
+}
+.rust-cleanup .cleanup-item ul {
+  max-height: 10rem;
+  overflow: auto;
+}
+.rust-cleanup .field-note,
+.rust-cleanup .cleanup-result {
+  font-size: 0.875rem;
+}
+.rust-cleanup .form-error,
+.rust-cleanup .danger-text {
+  color: #ffc3bb;
+}
+.rust-cleanup :is(button, select, input):disabled {
+  opacity: 0.6;
+}

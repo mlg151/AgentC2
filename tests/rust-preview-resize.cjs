@@ -16,7 +16,8 @@ process.on('exit', (code) => {
 (async () => {
   const file = path.join(__dirname, '../crates/desktop/ui/terminal.js');
   const source = fs.readFileSync(file, 'utf8').replace(/^import .*$/gm, '').replace(/^export /gm, '');
-  const container = { clientWidth: 800, clientHeight: 600, addEventListener() {}, removeEventListener() {} };
+  const tools = { setAttribute() {}, remove() {} };
+  const container = { before(node) { assert.equal(node, tools); }, clientWidth: 800, clientHeight: 600, addEventListener() {}, removeEventListener() {} };
   const controller = new AbortController();
   const calls = [];
   const statuses = [];
@@ -26,7 +27,8 @@ process.on('exit', (code) => {
   let poll;
   let proposal = { cols: 80, rows: 24 };
   const context = {
-    performance, TextEncoder, setTimeout, clearTimeout,
+    performance, TextEncoder, TextDecoder, setTimeout, clearTimeout,
+    document: { createElement() { return tools; } },
     requestAnimationFrame(callback) { frames.set(++frameId, callback); return frameId; },
     cancelAnimationFrame(id) { frames.delete(id); },
     ResizeObserver: class {
@@ -50,13 +52,14 @@ process.on('exit', (code) => {
     WebLinksAddon: class {},
     window: { __TAURI_INTERNALS__: { invoke(command, args) {
       if (command === 'terminal_snapshot') {
-        return Promise.resolve({ name: 'fixture', cols: 100, rows: 30, sequence: 0, text: '' });
+        return Promise.resolve({ name: 'fixture', attachment: 'attached-fixture', cols: 100, rows: 30, sequence: 0, text: '' });
       }
       if (command === 'terminal_poll') {
         poll = Promise.withResolvers();
         return poll.promise;
       }
       assert.equal(command, 'terminal_resize');
+      assert.equal(args.attachment, 'attached-fixture');
       const call = Promise.withResolvers();
       calls.push({ ...call, ...args });
       return call.promise;

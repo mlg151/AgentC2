@@ -42,6 +42,13 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   listeners.get('terminal:state')({ ...state, canControl: false }); view.render(); assert.equal(image().props.disabled, true); const previousUploads = calls.filter(([name]) => name === 'image:upload').length; image().props.onChange({ target: { files: [{}], value: 'chosen' } }); await view.flush(); assert.equal(calls.filter(([name]) => name === 'image:upload').length, previousUploads);
   // Taking control re-enables the terminal and sizes it only after the handoff.
   const take = view.button('Take control'); assert.notEqual(take.props.disabled, true, 'Take control is enabled while another device controls the session'); take.props.onClick(); await view.flush(); assert.ok(calls.some(([name]) => name === 'terminal:take')); assert.equal(image().props.disabled, false); assert.equal(view.find((node) => node.type === 'textarea').props.placeholder, 'Write instructions for this agent…');
+  view.render({ ...props, capabilities: [] }); assert.equal(image().props.disabled, true);
+  const unsupportedPreviews = calls.filter(([name]) => name === 'tunnel:open').length;
+  links('http://localhost:5173'); await view.flush(); assert.equal(calls.filter(([name]) => name === 'tunnel:open').length, unsupportedPreviews, 'Unsupported Rust desktops must not activate terminal preview links');
+  const unsupportedUploads = calls.filter(([name]) => name === 'image:upload').length;
+  image().props.onChange({ target: { files: [{}], value: 'chosen' } }); await view.flush();
+  assert.equal(calls.filter(([name]) => name === 'image:upload').length, unsupportedUploads);
+  view.render(props); assert.equal(image().props.disabled, false);
   view.close(); assert.ok(calls.some(([name]) => name === 'touchDisposed'));
   console.log('PASS phone terminal image receipts/failures, local clipboard controls, and development preview routing');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

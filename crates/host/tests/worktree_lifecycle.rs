@@ -573,7 +573,7 @@ fn concurrent_prepare_is_serialized_by_the_lock() {
 }
 
 #[test]
-fn sitrep_patch_applies_once_and_recovers_without_reapplying() {
+fn sitrep_patch_applies_once_and_retained_recovery_fails_closed() {
     let fixture = Fixture::new();
     std::fs::write(fixture.repo.join("README.md"), "fixture\nhandoff\n").unwrap();
     let patch = git_bytes(
@@ -619,22 +619,45 @@ fn sitrep_patch_applies_once_and_recovers_without_reapplying() {
         std::fs::read_to_string(worktree.join("README.md")).unwrap(),
         "fixture\nhandoff\n"
     );
-    // A ready transfer recovers after a restart: a changed worktree blocks
-    // recovery, the reviewed content passes it without reapplying.
+    // Re-entered instructions cannot rewrite a retained transfer. Exact
+    // original retries remain idempotent and never reapply the patch.
     let prepared_12 = fixture.service.prepare(&payload_with_sitrep(12)).unwrap();
     let worktree_12 = Path::new(prepared_12["worktree"]["path"].as_str().unwrap());
+    let operation_12 = prepared_12["worktree"]["operationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let before_recovery = fixture.service.load_record(&operation_12).unwrap().unwrap();
     let mut recovery = fixture.payload(12);
     recovery["instructions"] = json!("Re-entered objective");
     recovery["recoverSitrep"] = json!(true);
-    std::fs::write(worktree_12.join("README.md"), "unexpected change\n").unwrap();
     let error = fixture.service.prepare(&recovery).unwrap_err();
-    assert!(error.contains("changed after transfer"), "{error}");
-    std::fs::write(worktree_12.join("README.md"), "fixture\nhandoff\n").unwrap();
-    let recovered = fixture.service.prepare(&recovery).unwrap();
-    assert_eq!(
-        recovered["worktree"]["sitrepSource"]["operationId"],
-        json!("source")
+    assert!(
+        error.contains("Retained SitRep recovery is unavailable"),
+        "{error}"
     );
+    assert_eq!(
+        fixture.service.load_record(&operation_12).unwrap(),
+        Some(before_recovery.clone())
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree_12.join("README.md")).unwrap(),
+        "fixture\nhandoff\n"
+    );
+    let unpatched = fixture.payload(12);
+    assert!(
+        fixture
+            .service
+            .prepare(&unpatched)
+            .unwrap_err()
+            .contains("Retained SitRep recovery is unavailable")
+    );
+    assert_eq!(
+        fixture.service.load_record(&operation_12).unwrap(),
+        Some(before_recovery)
+    );
+    let exact_retry = fixture.service.prepare(&payload_with_sitrep(12)).unwrap();
+    assert_eq!(exact_retry["launched"], json!(false));
     assert_eq!(
         std::fs::read_to_string(worktree_12.join("README.md")).unwrap(),
         "fixture\nhandoff\n"

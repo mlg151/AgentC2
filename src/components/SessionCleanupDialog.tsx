@@ -1,8 +1,17 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Modal } from './Modal';
-import type { CleanupPolicy, CleanupPreview, CleanupResult, Session, Settings } from '../types';
+import type { AgentHQApi, CleanupPolicy, CleanupPreview, CleanupResult, Session, Settings } from '../types';
 
-export function SessionCleanupDialog({ settings, target, onSave, onClose }: { settings: Settings; target: Session | null; onSave: (settings: Settings) => Promise<void>; onClose: () => void }) {
+type CleanupApi = Pick<AgentHQApi, 'cleanupState' | 'previewCleanup' | 'executeCleanup'>;
+type CleanupTarget = Pick<Session, 'hostId' | 'provider' | 'id' | 'title'>;
+
+export function SessionCleanupDialog({ settings, target, onSave, onClose, api = window.agentHQ }: {
+  settings: Settings;
+  target: CleanupTarget | null;
+  onSave: (settings: Settings) => Promise<void>;
+  onClose: () => void;
+  api?: CleanupApi;
+}) {
   const [hostId, setHostId] = useState(target?.hostId || settings.hosts.find((host) => host.enabled)?.id || '');
   const [provider, setProvider] = useState<CleanupPolicy['provider']>(target && target.provider !== 'terminal' ? target.provider : 'codex');
   const [days, setDays] = useState(30);
@@ -19,25 +28,25 @@ export function SessionCleanupDialog({ settings, target, onSave, onClose }: { se
   const policy = policies.find((item) => item.hostId === hostId && item.provider === provider);
   const single = target?.hostId === hostId && target.provider === provider ? target : null;
   const close = useCallback(() => { if (!busy) onClose(); }, [busy, onClose]);
-  useEffect(() => { void window.agentHQ?.cleanupState().then((state) => { setResults(state.results); setLastRuns(state.lastRuns); }).catch((cause) => setError(String(cause))); }, []);
+  useEffect(() => { void api?.cleanupState().then((state) => { setResults(state.results); setLastRuns(state.lastRuns); }).catch((cause) => setError(String(cause))); }, [api]);
   function invalidate() { setPreview(null); setSelected(new Set()); setConfirmed(false); setError(''); }
   function updatePolicy(patch: Partial<CleanupPolicy>) {
     setSaved('');
     setPolicies((current) => [...current.filter((item) => item.hostId !== hostId || item.provider !== provider), { hostId, provider, enabled: false, days: 30, ...policy, ...patch }]);
   }
   async function review(retention = false) {
-    if (!window.agentHQ) return;
+    if (!api) return;
     invalidate(); setBusy(true);
     try {
-      const next = await window.agentHQ.previewCleanup({ hostId, provider, days: retention ? policy?.days || 30 : days, ids: !retention && single ? [single.id] : undefined, allowPinned: !retention && allowPinned });
+      const next = await api.previewCleanup({ hostId, provider, days: retention ? policy?.days || 30 : days, ids: !retention && single ? [single.id] : undefined, allowPinned: !retention && allowPinned });
       setPreview(next); setSelected(new Set(next.items.filter((item) => item.eligible).map((item) => item.key)));
     } catch (cause) { setError(String(cause)); } finally { setBusy(false); }
   }
   async function execute() {
-    if (!window.agentHQ || !preview || !confirmed) return;
+    if (!api || !preview || !confirmed) return;
     setBusy(true); setError('');
     try {
-      setResults(await window.agentHQ.executeCleanup(preview.token, [...selected]));
+      setResults(await api.executeCleanup(preview.token, [...selected]));
       setPreview(null); setSelected(new Set()); setConfirmed(false);
     } catch (cause) { setError(String(cause)); setPreview(null); setConfirmed(false); }
     finally { setBusy(false); }

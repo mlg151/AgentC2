@@ -74,7 +74,9 @@ def hook_arguments(provider, name, payload):
     directory.mkdir(parents=True, mode=0o700, exist_ok=True)
     directory.chmod(0o700)
     script = directory / "hook.py"
-    script.write_text(payload["hookSource"], encoding="utf-8")
+    descriptor = os.open(script, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+        output.write(payload["hookSource"])
     script.chmod(0o600)
     if provider == "codex":
         # An explicitly configured notify override wins over our adapter.
@@ -813,6 +815,119 @@ def centcom_sync(payload):
     return {"path": str(root), "written": written}
 
 
+def private_hook_root():
+    try:
+        relative_root = HOOK_ROOT.relative_to(HOME)
+    except ValueError:
+        raise ValueError("Unsafe private hook root")
+    if ".." in relative_root.parts:
+        raise ValueError("Unsafe private hook root")
+    return relative_root
+
+
+def require_hook_absent(name, operation):
+    listed = run(["tmux", "list-sessions", "-F", "#{session_name}"], timeout=5)
+    if listed.returncode == 0:
+        if name in (listed.stdout or "").splitlines():
+            raise RuntimeError(f"Refusing private hook {operation} while tmux session {name} is live")
+    else:
+        stdout = (listed.stdout or "").strip()
+        stderr = listed.stderr or ""
+        clean_absence = not stdout and (
+            "no server running" in stderr
+            or ("error connecting to" in stderr and "No such file or directory" in stderr)
+        )
+        if not clean_absence:
+            raise RuntimeError(f"tmux session state is unknown; private hook {operation} refused")
+
+
+def private_hook_target(name, relative_root, create=False):
+    parents = [HOME]
+    current = HOME
+    for part in relative_root.parts:
+        current = current / part
+        parents.append(current)
+    for index, path in enumerate(parents):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if index == 0:
+                raise ValueError("Unsafe private hook parent: missing HOME")
+            if not create:
+                return None
+            path.mkdir(mode=0o700)
+            info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("Unsafe private hook parent: symlink or non-directory")
+    candidate = HOOK_ROOT / name
+    try:
+        info = candidate.lstat()
+    except FileNotFoundError:
+        return candidate if create else None
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("Unsafe private hook target: symlink or non-directory")
+    return candidate
+
+
+def cleanup_hook(payload):
+    name = payload.get("name", "")
+    if not isinstance(name, str) or not TMUX_RE.fullmatch(name):
+        raise ValueError("Invalid managed session name")
+    relative_root = private_hook_root()
+    require_hook_absent(name, "cleanup")
+    target = private_hook_target(name, relative_root)
+    if target is not None:
+        try:
+            shutil.rmtree(target)
+        except FileNotFoundError:
+            pass
+    return {"name": name, "action": "cleanup_hook"}
+
+
+def hook_install(payload):
+    name = payload.get("name", "")
+    if not isinstance(name, str) or not TMUX_RE.fullmatch(name):
+        raise ValueError("Invalid managed session name")
+    provider = payload.get("provider")
+    if provider not in ("codex", "claude"):
+        raise ValueError("Unsupported hook provider")
+    source = payload.get("hookSource")
+    if not isinstance(source, str) or not source:
+        raise ValueError("Invalid hook source")
+    try:
+        source_size = len(source.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise ValueError("Invalid hook source")
+    if source_size > 1_000_000:
+        raise ValueError("Hook source is too large")
+
+    relative_root = private_hook_root()
+    require_hook_absent(name, "installation")
+    target = private_hook_target(name, relative_root, create=True)
+    script = target / "hook.py"
+    try:
+        info = script.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Unsafe private hook script: symlink or non-regular file")
+
+    arguments = hook_arguments(provider, name, payload)
+    try:
+        info = script.lstat()
+    except FileNotFoundError:
+        raise RuntimeError("Hook installation did not create hook.py")
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("Unsafe private hook script: symlink or non-regular file")
+    return {
+        "name": name,
+        "action": "hook_install",
+        "path": str(script.absolute()),
+        "arguments": arguments,
+    }
+
+
 def managed_action(payload, action):
     name = payload.get("name", "")
     if not TMUX_RE.fullmatch(name) or tmux_option(name, "@hq_provider") not in SESSION_PROVIDERS:
@@ -918,6 +1033,12 @@ def main():
         if captured.returncode != 0:
             raise ValueError("Terminal preview is unavailable")
         result = {"text": "\n".join(captured.stdout.splitlines()[-30:])[:16000]}
+    elif action == "cleanup_hook":
+        with cleanup_lock():
+            result = cleanup_hook(payload)
+    elif action == "hook_install":
+        with cleanup_lock():
+            result = hook_install(payload)
     elif action in ("interrupt", "stop"):
         result = managed_action(payload, action)
     else:
