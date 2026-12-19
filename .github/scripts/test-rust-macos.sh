@@ -190,6 +190,15 @@ for format in dmg zip; do
     "${server[@]}" kill-session -t "=$session"
     continue
   fi
+  for _ in {1..100}; do
+    if grep -Fq "preview renderer input connected $session " "$evidence/$format-native.log"; then break; fi
+    if grep -Fq 'terminal renderer error' "$evidence/$format-native.log"; then break; fi
+    sleep 0.25
+  done
+  if ! grep -Fq "preview renderer input connected $session " "$evidence/$format-native.log"; then
+    echo "$format terminal renderer did not become ready; see $evidence/$format-native.log" >&2
+    exit 1
+  fi
   client_pid=${BASH_REMATCH[1]} cols=${BASH_REMATCH[2]} rows=${BASH_REMATCH[3]}
   # 100x30 is the attachment seed, but may also be the initial fit on this
   # display. What is required is that the window resize reaches the session.

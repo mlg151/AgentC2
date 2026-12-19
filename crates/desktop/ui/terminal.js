@@ -109,9 +109,6 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   });
   const detected = new Set();
   const decoder = new TextDecoder();
-  const userAgent = window.navigator?.userAgent || '';
-  const webkitDecoder = userAgent.includes('Macintosh') && userAgent.includes('AppleWebKit') && !userAgent.includes('Chrome')
-    ? new TextDecoder('utf-8', { ignoreBOM: true }) : null;
   let carry = '';
   function feedUrls(data) {
     const { name, attachment, autoForward } = frame;
@@ -381,8 +378,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
             const stopHeartbeat = frame.diagnostics && !acceptingInput ? heartbeat(stage, setStatus) : () => 0;
             let beats;
             try {
-              const text = webkitDecoder ? webkitDecoder.decode(bytes, { stream: true }) : bytes;
-              await startup(write(text), stage);
+              await startup(write(bytes), stage);
             } finally {
               beats = stopHeartbeat();
             }
@@ -448,7 +444,6 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
         tools.remove();
         carry = '';
         decoder.decode();
-        webkitDecoder?.decode();
       }
     }
   } finally {
