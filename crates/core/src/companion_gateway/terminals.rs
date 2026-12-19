@@ -1,6 +1,8 @@
 use std::{
     collections::HashMap,
+    future::Future,
     path::PathBuf,
+    pin::Pin,
     sync::{Arc, Mutex, Weak, atomic::Ordering},
     time::Duration,
 };
@@ -40,6 +42,7 @@ pub(super) const RPCS: [&str; 9] = [
     "terminal:resize",
     "terminal:close",
 ];
+pub(super) const LIFECYCLE_RPCS: [&str; 2] = ["stop", "interrupt"];
 const VIEWS_PER_SOCKET: usize = 4;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -140,6 +143,8 @@ impl Drop for TerminalActionPermit {
 type OpenSlot = AsyncMutex<Weak<LiveTerminal>>;
 type OpenKey = (ConfiguredRoute, String);
 type CachedRoster = Option<(Instant, Vec<ConfiguredRoute>, Vec<HostTerminals>)>;
+type HookCleanup = dyn Fn(Option<(String, u16)>, String) -> HookCleanupFuture + Send + Sync;
+type HookCleanupFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
 /// The native PTYs for a writable desktop and its paired devices. The
 /// registry keeps weak references so a session's last viewer owns teardown.
@@ -149,6 +154,7 @@ pub struct Terminals {
     records: Mutex<HashMap<OpenKey, Arc<OpenSlot>>>,
     probes: Semaphore,
     roster: AsyncMutex<CachedRoster>,
+    cleanup_hook: Box<HookCleanup>,
 }
 
 #[derive(Clone)]
@@ -158,13 +164,21 @@ pub(super) struct HostTerminals {
 }
 
 impl Terminals {
-    pub fn new(workspace: Arc<WorkspaceStore>, home: PathBuf) -> Arc<Self> {
+    pub fn new(
+        workspace: Arc<WorkspaceStore>,
+        home: PathBuf,
+        cleanup_hook: impl Fn(Option<(String, u16)>, String) -> HookCleanupFuture
+        + Send
+        + Sync
+        + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
             workspace,
             home,
             records: Mutex::default(),
             probes: Semaphore::new(8),
             roster: AsyncMutex::default(),
+            cleanup_hook: Box::new(cleanup_hook),
         })
     }
 
@@ -402,6 +416,46 @@ impl Terminals {
         Ok(Some(json!(title)))
     }
 
+    pub(super) async fn lifecycle(
+        &self,
+        source: &Arc<LiveTerminal>,
+        client_id: &str,
+        operation: &str,
+        authority: &DeviceAuthority,
+    ) -> Result<Option<Value>, String> {
+        let args = match operation {
+            "stop" => vec!["kill-session", "-t", source.identity.target()],
+            "interrupt" => vec!["send-keys", "-t", source.identity.target(), "C-c"],
+            _ => return Err("Invalid terminal action".into()),
+        };
+        let _permit = {
+            let _authorized = authority.check()?;
+            if !source.source.managed || !self.available(source) {
+                return Err("Managed terminal is unavailable; refresh sessions".into());
+            }
+            source.action(client_id)?
+        };
+        let name = &source.source.name;
+        let guarded = source.identity.guard_managed(name, source.provider, &args);
+        let output = run_tmux_output(
+            source.route.route(),
+            &self.home,
+            &guarded.each_ref().map(String::as_str),
+        )
+        .await
+        .map_err(|_| format!("The {operation} outcome could not be confirmed; refresh sessions"))?;
+        if !output.is_empty() {
+            return Err(format!(
+                "Managed terminal changed; refresh sessions before sending {operation}"
+            ));
+        }
+        self.roster.lock().await.take();
+        if operation == "stop" {
+            (self.cleanup_hook)(source.route.ssh.clone(), name.clone()).await?;
+        }
+        Ok(Some(json!({"name": name, "action": operation})))
+    }
+
     pub(super) async fn roster(&self) -> Vec<HostTerminals> {
         let Ok(hosts) = self.workspace.configured_hosts() else {
             return Vec::new();
@@ -458,6 +512,8 @@ impl Terminals {
             "hostId": route.id, "cwd": row.cwd, "updatedAt": null,
             "title": if row.title.is_empty() { &row.id } else { &row.title },
             "exitCode": row.exit_code, "canAttach": row.state == "live", "outputActivity": activity,
+            "canStop": row.kind == "managed" && row.state == "live",
+            "canInterrupt": row.kind == "managed" && row.state == "live",
         })
     }
 }
@@ -481,6 +537,10 @@ impl TerminalViews {
 
     pub(super) fn find_session(&self, key: &str) -> Option<&Arc<LiveTerminal>> {
         let (host, name) = key.split_once("/tmux:")?;
+        self.find(host, name)
+    }
+
+    pub(super) fn find(&self, host: &str, name: &str) -> Option<&Arc<LiveTerminal>> {
         self.views
             .iter()
             .rev()

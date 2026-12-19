@@ -105,6 +105,7 @@ async function main() {
     '-o', 'StrictHostKeyChecking=yes', '-p', sshPort, '-T', '--', sshTarget,
     ['tmux', ...args].map(shellWord).join(' '));
   const terminalName = `hq-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  const lifecycleName = `hq-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   let sshTerminalId;
   const production = ['--discover-workspace', '--workspace-writable', '--production-companion'];
   const start = (...flags) => {
@@ -189,7 +190,8 @@ async function main() {
   const phoneCleanup = (id, key) => withPhone(async (connected, rpc) => {
     assert.ok(connected.capabilities.includes('cleanup:execute'));
     const preview = await rpc('cleanup:preview', [{ hostId: 'local', provider: 'claude', ids: [id], days: 30 }]);
-    assert.deepEqual(preview.items.map((item) => [item.key, item.eligible]), [[key, true]]);
+    assert.deepEqual(preview.items.map((item) => [item.key, item.eligible]), [[key, true]],
+      preview.items.map((item) => item.reason).filter(Boolean).join(', ') || undefined);
     const command = randomUUID();
     const confirmed = await rpc('cleanup:execute', [preview.token, [key]], command);
     assert.deepEqual(confirmed.map((result) => [result.key, result.status]), [[key, 'deleted']]);
@@ -231,8 +233,21 @@ async function main() {
           .filter({ hasText: 'Local fixture' }).click();
         const terminal = page.getByLabel('Remote terminal');
         await terminal.getByText('TERMINAL READY', { exact: false }).waitFor();
+        const stop = page.getByRole('button', { name: 'Stop', exact: true });
+        const interrupt = page.getByRole('button', { name: 'Interrupt', exact: true });
+        assert.ok(await stop.isDisabled() && await interrupt.isDisabled());
         await page.getByRole('button', { name: 'Take control', exact: true }).click();
         await page.getByText('You control this session', { exact: true }).waitFor();
+        assert.ok(await stop.isEnabled() && await interrupt.isEnabled());
+        await stop.scrollIntoViewIfNeeded();
+        await page.screenshot({ path: path.join(evidence, 'production-phone-terminal-controls.png') });
+        const confirmation = page.waitForEvent('dialog');
+        const clickStop = stop.click();
+        const stopDialog = await confirmation;
+        assert.equal(stopDialog.type(), 'confirm');
+        assert.match(stopDialog.message(), /ends the session process/);
+        await stopDialog.dismiss();
+        await clickStop;
         await page.getByRole('textbox', { name: 'Command', exact: true }).fill('PROD PWA');
         await page.getByRole('button', { name: 'Send', exact: true }).click();
         try {
@@ -304,13 +319,19 @@ async function main() {
     port = reservation.address().port;
     await freePort();
     writeFileSync(state, JSON.stringify({ ...saved, port }), { mode: 0o600 });
-    tmux('new-session', '-d', '-s', 'untouched', 'sleep 600');
-    const pane = tmux('display-message', '-p', '-t', '=untouched', '#{session_id}:#{pane_pid}');
-    tmux('new-session', '-d', '-s', terminalName,
+    const untouchedId = tmux('new-session', '-P', '-F', '#{session_id}', '-d', '-s', 'untouched', 'sleep 600');
+    const untouchedPid = tmux('display-message', '-p', '-t', untouchedId, '#{pane_pid}');
+    const terminalId = tmux('new-session', '-P', '-F', '#{session_id}', '-d', '-s', terminalName,
       'printf "TERMINAL READY\\n"; while IFS= read -r line; do printf "RECEIVED %s\\n" "$line"; done');
-    const terminalId = tmux('display-message', '-p', '-t', `=${terminalName}`, '#{session_id}');
     const terminalPid = tmux('display-message', '-p', '-t', terminalId, '#{pane_pid}');
     tmux('set-option', '-t', terminalId, '@hq_provider', 'terminal');
+    const lifecycleId = tmux('new-session', '-P', '-F', '#{session_id}', '-d', '-s', lifecycleName,
+      `trap 'printf "FIXTURE INTERRUPTED\\n"' INT; printf 'LIFECYCLE READY\\n'; while :; do read -r line; done`);
+    for (const id of [untouchedId, terminalId, lifecycleId]) assert.match(id, /^\$\d+$/);
+    tmux('set-option', '-t', lifecycleId, '@hq_provider', 'terminal');
+    const lifecycleHook = path.join(home, '.cache', 'agent-hq', lifecycleName);
+    mkdirSync(lifecycleHook, { recursive: true });
+    writeFileSync(path.join(lifecycleHook, 'fixture'), 'owned by this test');
     if (sshTarget) {
       sshTerminalId = sshTmux('new-session', '-P', '-F', '#{session_id}', '-d', '-s', terminalName,
         'printf "SSH TERMINAL READY\\n"; while IFS= read -r line; do printf "SSH RECEIVED %s\\n" "$line"; done');
@@ -417,7 +438,7 @@ async function main() {
     assert.equal(await get('/index.html'), 404);
     const survivors = async () => {
       assert.equal((await health()).bootId, worker.bootId);
-      assert.equal(tmux('display-message', '-p', '-t', '=untouched', '#{session_id}:#{pane_pid}'), pane);
+      assert.equal(tmux('display-message', '-p', '-t', untouchedId, '#{pane_pid}'), untouchedPid);
       process.kill(providerPid, 0);
       assert.deepEqual(await workerRequest('history', { sessionId }), transcriptBefore);
       assert.deepEqual(await receipt(uncertain.commandId), originalReceipt);
@@ -481,6 +502,42 @@ async function main() {
     });
     await until('last phone closes only its tmux client', () => tmux('list-clients', '-t', terminalId) === '');
     await survivors();
+    const actionArgs = [lifecycleName, 'local'];
+    const stoppedRequest = randomUUID();
+    const stopResult = { name: lifecycleName, action: 'stop' };
+    await withPhone(async (connected, rpc, reply) => {
+      assert.ok(connected.capabilities.includes('interrupt') && connected.capabilities.includes('stop'));
+      const rows = (await rpc('inventory', [])).sessions;
+      const lifecycle = rows.find((row) => row.id === lifecycleName && row.hostId === 'local');
+      assert.ok(lifecycle?.canInterrupt && lifecycle?.canStop);
+      assert.match((await reply('stop', actionArgs)).error, /Open the terminal/);
+      const handle = await rpc('terminal:open', [lifecycleName, 90, 25, 'local']);
+      assert.match((await rpc('terminal:ready', [handle])).text, /LIFECYCLE READY/);
+      assert.match((await reply('interrupt', actionArgs)).error, /Take control/);
+      await rpc('terminal:take', [handle]);
+      const interrupted = randomUUID();
+      const interruptResult = { name: lifecycleName, action: 'interrupt' };
+      assert.deepEqual(await rpc('interrupt', actionArgs, interrupted), interruptResult);
+      assert.deepEqual(await rpc('interrupt', actionArgs, interrupted), interruptResult);
+      assert.match((await reply('stop', actionArgs, interrupted)).error, /already used/);
+      await until('the foreground process handled the interrupt', () =>
+        tmux('capture-pane', '-p', '-t', lifecycleId).includes('FIXTURE INTERRUPTED'));
+      assert.equal(tmux('capture-pane', '-p', '-t', lifecycleId).match(/FIXTURE INTERRUPTED/g).length, 1);
+      tmux('set-option', '-t', lifecycleId, '@hq_provider', 'claude');
+      assert.match((await reply('stop', actionArgs)).error, /Managed terminal changed/);
+      assert.equal(tmux('display-message', '-p', '-t', lifecycleId, '#{session_name}'), lifecycleName);
+      tmux('set-option', '-t', lifecycleId, '@hq_provider', 'terminal');
+      assert.deepEqual(await rpc('stop', actionArgs, stoppedRequest), stopResult);
+      assert.ok(!tmux('list-sessions', '-F', '#{session_name}').split('\n').includes(lifecycleName));
+      assert.equal(existsSync(lifecycleHook), false);
+    });
+    const replacementLifecycleId = tmux('new-session', '-P', '-F', '#{session_id}', '-d', '-s', lifecycleName, 'sleep 600');
+    tmux('set-option', '-t', replacementLifecycleId, '@hq_provider', 'terminal');
+    await withPhone(async (_connected, rpc) => {
+      assert.deepEqual(await rpc('stop', actionArgs, stoppedRequest), stopResult);
+    });
+    assert.equal(tmux('display-message', '-p', '-t', replacementLifecycleId, '#{session_name}'), lifecycleName);
+    console.log('PASS production phone interrupt, managed stop and hook cleanup, and receipt replay with same-name replacement');
     await withPhone(async (connected, rpc, reply) => {
       assert.ok(connected.capabilities.includes('chat:open'));
       const inventory = await rpc('inventory', []);
@@ -600,7 +657,9 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
       assert.equal((await rpc('terminal:ready', [handle])).state.controller.name, 'This desktop');
       assert.equal((await rpc('terminal:take', [handle])).canControl, true);
       try {
-        await click(window, 'Take control of terminal');
+        const [takeX, takeY] = await locate(window, 'Take control of terminal');
+        writeFileSync(path.join(evidence, 'native-terminal-takeover.png'), screen(window));
+        xdotool('mousemove', '--window', window, takeX, takeY, 'click', '1');
       } catch (error) {
         writeFileSync(path.join(evidence, 'native-terminal-control-missing.png'), screen(window));
         throw error;

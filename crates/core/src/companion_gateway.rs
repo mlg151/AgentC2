@@ -732,7 +732,13 @@ fn project_phone_inventory(inventory: &mut Value, live: &std::collections::HashS
             }
         }
         if row_key(row).is_some_and(|key| live.contains(key)) {
-            for field in ["canAttach", "exitCode", "outputActivity"] {
+            for field in [
+                "canAttach",
+                "canInterrupt",
+                "canStop",
+                "exitCode",
+                "outputActivity",
+            ] {
                 projected.insert(field.to_owned(), row[field].clone());
             }
         }
@@ -1005,6 +1011,9 @@ async fn serve_inner(
         bootstrap
             .capabilities
             .extend(terminals::RPCS.map(str::to_owned));
+        bootstrap
+            .capabilities
+            .extend(terminals::LIFECYCLE_RPCS.map(str::to_owned));
     }
     let observed = terminal.as_ref();
     for (supported, capability) in [
@@ -1425,7 +1434,7 @@ async fn upgrade(
                     revocation,
                     gateway.stopped.clone(),
                     gateway.terminal.as_ref(),
-                    gateway.live_terminals.as_deref(),
+                    gateway.live_terminals.as_ref(),
                     &gateway.acknowledged,
                     gateway.attention_list.clone(),
                     gateway.attention.as_ref(),
@@ -1454,7 +1463,7 @@ async fn connection(
     revocation: watch::Receiver<bool>,
     stopped: watch::Receiver<bool>,
     terminal: Option<&ObservedTerminal>,
-    live_terminals: Option<&Terminals>,
+    live_terminals: Option<&Arc<Terminals>>,
     acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
     attention_list: Arc<Mutex<Value>>,
     attention: Option<&Arc<AttentionLog>>,
@@ -1510,7 +1519,7 @@ async fn connection_session(
     mut revocation: watch::Receiver<bool>,
     mut stopped: watch::Receiver<bool>,
     terminal: Option<&ObservedTerminal>,
-    live_terminals: Option<&Terminals>,
+    live_terminals: Option<&Arc<Terminals>>,
     acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
     attention_list: Arc<Mutex<Value>>,
     attention: Option<&Arc<AttentionLog>>,
@@ -1923,6 +1932,54 @@ async fn connection_session(
                     _ = stopped.changed() => { close_disabled(&mut socket).await; false }
                     _ = &mut deadline => { close_expired(&mut socket).await; false }
                     sent = native_views.rpc(&mut socket, terminals, request, &authority) => sent,
+                }
+            }
+            Ok(request)
+                if live_terminals.is_some()
+                    && terminals::LIFECYCLE_RPCS.contains(&request.method.as_str()) =>
+            {
+                let authority = DeviceAuthority {
+                    device_id: device_id.clone(),
+                    expires_at,
+                    revocation: revocation.clone(),
+                    stopped: stopped.clone(),
+                    production: production.cloned(),
+                };
+                let id = request.id.clone();
+                let source = match request.args.as_slice() {
+                    [Value::String(name), Value::String(host)] => {
+                        native_views.find(host, name).cloned()
+                    }
+                    _ => {
+                        if !send_json_error(&mut socket, Some(&id), "Invalid terminal action").await
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let outcome = terminal_lifecycle_outcome(
+                    request,
+                    live_terminals.unwrap(),
+                    source,
+                    &client_id,
+                    ledger,
+                    &events_tx,
+                    authority,
+                );
+                let result = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
+                    _ = &mut deadline => { close_expired(&mut socket).await; break; }
+                    result = outcome => result,
+                };
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; false }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; false }
+                    _ = &mut deadline => { close_expired(&mut socket).await; false }
+                    sent = send_outcome(&mut socket, &id, result) => sent,
                 }
             }
             Ok(request)
@@ -2727,6 +2784,41 @@ impl DeviceAuthority {
         }
         Ok(None)
     }
+}
+
+async fn terminal_lifecycle_outcome(
+    request: Request,
+    terminals: &Arc<Terminals>,
+    source: Option<Arc<LiveTerminal>>,
+    client_id: &str,
+    ledger: &Arc<RequestLedger>,
+    events: &broadcast::Sender<(String, Value)>,
+    authority: DeviceAuthority,
+) -> Result<Option<Value>, String> {
+    drop(authority.check()?);
+    let terminals = Arc::clone(terminals);
+    let client_id = client_id.to_owned();
+    let ledger = Arc::clone(ledger);
+    let events = events.clone();
+    // An admitted operation finishes recording its result even if the socket
+    // closes. A retry uses the deployed receipt before looking for a view.
+    tokio::spawn(async move {
+        let result = ledger
+            .once(&authority.device_id, &request, || async {
+                let source =
+                    source.ok_or("Open the terminal and take control before changing it")?;
+                terminals
+                    .lifecycle(&source, &client_id, &request.method, &authority)
+                    .await
+            })
+            .await;
+        if result.is_ok() {
+            let _ = events.send(("state:updated".into(), Value::Null));
+        }
+        result
+    })
+    .await
+    .map_err(|_| "The terminal action outcome could not be confirmed".to_owned())?
 }
 
 async fn cleanup_outcome(

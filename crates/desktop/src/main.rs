@@ -1634,7 +1634,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .filter(|_| production_companion)
         .map(|store| {
-            agentc2_core::companion_gateway::Terminals::new(Arc::clone(store), home.clone())
+            agentc2_core::companion_gateway::Terminals::new(
+                Arc::clone(store),
+                home.clone(),
+                |ssh, name| Box::pin(terminal::cleanup_stopped_session_hook_on_host(ssh, name)),
+            )
         });
     preview.terminals = production_terminals.clone();
     // Peer-sync (issue #105 finding 1): the reconciliation service is owned by

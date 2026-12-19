@@ -1133,7 +1133,15 @@ async fn cleanup_stopped_session_hook(
     if ssh.is_none() && !cfg!(windows) {
         return super::session_ops::cleanup_stopped_hook(home, name);
     }
-    let name = name.to_owned();
+    cleanup_stopped_session_hook_on_host(ssh, name.to_owned()).await
+}
+
+/// The helper acquires the execution host's history lock and verifies that
+/// the name is vacant before removing its hook directory.
+pub(super) async fn cleanup_stopped_session_hook_on_host(
+    ssh: Option<(String, u16)>,
+    name: String,
+) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let expected = name.clone();
         let result = super::cleanup::run_selected_helper(

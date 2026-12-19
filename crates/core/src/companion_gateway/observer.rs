@@ -109,6 +109,7 @@ impl ObservedTerminal {
     pub(super) fn claim_desktop(&self) {
         if let Ok(mut holder) = self.controller.lock()
             && holder.is_none()
+            && !self.action_in_flight.load(Ordering::Acquire)
         {
             *holder = Some(DESKTOP_OWNER.into());
         }
