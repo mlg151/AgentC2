@@ -47,10 +47,10 @@ fn compact_observation(
     require_unchanged: bool,
 ) -> io::Result<Value> {
     let invalid = || io::Error::other("Host returned invalid OpOrder evidence");
-    let repository = order["repository"].as_str().ok_or_else(|| invalid())?;
+    let repository = order["repository"].as_str().ok_or_else(&invalid)?;
     let unsupported_valid = preview
         .get("unsupported")
-        .map_or(true, |value| value.as_array().is_some_and(Vec::is_empty));
+        .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty));
     if preview["ready"] != true
         || preview["repository"].as_str() != Some(repository)
         || !preview["revision"].as_str().is_some_and(valid_revision)
@@ -63,18 +63,18 @@ fn compact_observation(
             "Sync is not visible on the host; inspect and preview again",
         ));
     }
-    let rows = preview["changes"].as_array().ok_or_else(|| invalid())?;
+    let rows = preview["changes"].as_array().ok_or_else(&invalid)?;
     let changes = rows
         .iter()
         .map(|row| {
             let path = row["path"]
                 .as_str()
                 .filter(|path| !path.is_empty())
-                .ok_or_else(|| invalid())?;
+                .ok_or_else(&invalid)?;
             let status = row["status"]
                 .as_str()
                 .filter(|status| matches!(*status, "unchanged" | "create" | "update" | "remove"))
-                .ok_or_else(|| invalid())?;
+                .ok_or_else(&invalid)?;
             Ok(json!({"path": path, "status": status}))
         })
         .collect::<io::Result<Vec<_>>>()?;
@@ -249,7 +249,7 @@ impl OpOrders {
             .ok_or_else(|| {
                 io::Error::other("OpOrder approval expired or was cancelled; preview again")
             })?;
-        if &document["settings"] != &review.settings {
+        if document["settings"] != review.settings {
             return Err(io::Error::other(
                 "Workspace settings changed; preview again",
             ));
@@ -333,7 +333,7 @@ impl OpOrders {
         let document = store.current_document()?;
         // Check the route's settings before contacting the host. A changed host
         // configuration must not turn recovery into a read of a different host.
-        if &document["settings"] != &record["settings"] && &document["settings"] != &next {
+        if document["settings"] != record["settings"] && document["settings"] != next {
             return Err(io::Error::other(
                 "Workspace settings changed; inspect the retained OpOrder apply",
             ));
@@ -369,7 +369,7 @@ impl OpOrders {
                 return Err(error);
             }
         };
-        if record["state"] == "applied" && &record["observed"] != &evidence {
+        if record["state"] == "applied" && record["observed"] != evidence {
             return Err(io::Error::other(
                 "OpOrder host evidence changed; inspect before applying again",
             ));
@@ -399,9 +399,9 @@ impl OpOrders {
             .ok_or_else(|| io::Error::other("Invalid OpOrder ID"))?;
         let next = WorkspaceStore::settings_with_oporder(&record["settings"], order.clone())?;
         let current = store.current_document()?;
-        let (previous, settings) = if &current["settings"] == &record["settings"] {
+        let (previous, settings) = if current["settings"] == record["settings"] {
             (record["settings"].clone(), Some(next.clone()))
-        } else if &current["settings"] == &next {
+        } else if current["settings"] == next {
             (next.clone(), None)
         } else {
             return Err(io::Error::other(
@@ -1046,7 +1046,7 @@ mod tests {
             Ok(json!({"ready":true,"changes":[]}))
         };
 
-        orders.reconcile_local(&store, &read).unwrap();
+        orders.reconcile_local(&store, read).unwrap();
         assert_eq!(calls.get(), 0, "dispatching apply must not be read back");
         assert_eq!(
             store.current_document().unwrap()["opOrderConflicts"]["fixture"]["detail"],
@@ -1080,7 +1080,7 @@ mod tests {
             store.oporder_apply_records().unwrap()[0]["revision"],
             revision
         );
-        orders.reconcile_local(&store, &read).unwrap();
+        orders.reconcile_local(&store, read).unwrap();
         assert_eq!(calls.get(), 0, "unknown apply must not be read back");
         assert_eq!(
             store.current_document().unwrap()["opOrderConflicts"]["fixture"]["detail"],

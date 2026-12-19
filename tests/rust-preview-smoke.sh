@@ -548,6 +548,14 @@ if [[ ${AGENTC2_PREVIEW_CHECK_WORKSPACE:-0} == 1 ]]; then
     read -r export_x export_y < <(preview_ocr "$evidence/workspace-export-visible.png" "" tsv |
       awk '$1 == 5 && index($12, "Export") && $8 > 300 && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
     xdotool mousemove --window "$window" "$export_x" "$export_y" click 1
+    for _ in {1..150}; do
+      if [[ -f $export_copy ]]; then break; fi
+      sleep 0.2
+    done
+    [[ -f $export_copy ]]
+    # The status is above the scrolled roster. Bring it back into view after
+    # the file proves the native click reached the export command.
+    xdotool mousemove --window "$window" 150 400 click --repeat 12 4
     wait_rendered 'Workspace copy exported.' "$evidence/workspace-pin-export.png" '285x540+0+110'
     node - "$workspace" "$export_copy" <<'JS'
 const fs = require('node:fs');
@@ -645,9 +653,12 @@ if [[ ${AGENTC2_PREVIEW_CHECK_CHAT:-0} == 1 ]]; then
     xdotool type --clearmodifiers 'Package renamed'
     wait_rendered 'Check rename' "$evidence/chat-rename-typed.png"
     if [[ ${AGENTC2_PREVIEW_CHECK_CHAT_RENAME:-0} == 1 ]]; then
-      # Focus is in the title field; the next control is the Check rename button.
-      xdotool key Tab Return
-      # The answer wraps in the narrow sidebar, so check it one word at a time.
+      # The answer appears above the transcript, outside the scrolled editor.
+      # Submit using the visible button and scroll back to the answer.
+      read -r click_x click_y < <(preview_ocr "$evidence/chat-rename-typed.png" "" tsv |
+        awk '$1 == 5 && $12 == "Check" { x=int($7 + $9 / 2); y=int($8 + $10 / 2) } END { if (y) print x, y }')
+      xdotool mousemove --window "$window" "$click_x" "$click_y" click 1
+      xdotool mousemove --window "$window" 170 580 click --repeat 18 4
       wait_rendered 'Worker would store' "$evidence/chat-rename-accepted.png"
       [[ $(<"$evidence/rendered.txt") == *'Package'* ]]
       printf 'PASS packaged preview shows the deployed rename answer without writing the backup\n'

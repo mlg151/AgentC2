@@ -514,7 +514,7 @@ pub async fn loop_tool(
         save(&saved, &state)?;
         saved = state.clone();
     }
-    if &state != &saved {
+    if state != saved {
         save(&saved, &state)?;
     }
     let mut fault = state["fault"].clone();

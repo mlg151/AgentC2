@@ -1020,11 +1020,11 @@ fn start_companion(
                 // detach cannot redirect the helper to a same-name replacement.
                 flash_guard
                     .with_attachment(&flash_name, &flash_attachment, || {
-                        crate::session_tools::flash_companion(&flash_name, request.as_ref(), &run)
+                        crate::session_tools::flash_companion(&flash_name, request.as_ref(), run)
                     })
                     .and_then(|result| result)
             } else {
-                crate::session_tools::flash_companion(&flash_name, None, &run)
+                crate::session_tools::flash_companion(&flash_name, None, run)
             };
             let result = if decision
                 && result.is_ok()
@@ -1571,7 +1571,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // explicit recovery snapshot is imported read-only; ordinary preview open
     // failures remain best-effort, while a requested recovery failure is fatal.
     let orchestration: OrchestrationState = if orchestration_surface {
-        let opened = if let Some(source) = orchestration_recovery.as_deref() {
+        let opened = if let Some(source) = orchestration_recovery {
             orchestration::Orchestration::open_with_workspace_and_recovery(
                 &home,
                 orchestration_workspace,

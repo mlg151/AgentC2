@@ -1673,13 +1673,12 @@ impl Terminal {
     }
 
     fn stop_input(&mut self) -> Result<(), String> {
-        if let Some(input) = self.input.take() {
-            if let Some(sender) = input
+        if let Some(input) = self.input.take()
+            && let Some(sender) = input
                 .clear()
                 .map_err(|_| "Terminal input stream closed".to_owned())?
-            {
-                let _ = sender.send(Input::Stop);
-            }
+        {
+            let _ = sender.send(Input::Stop);
         }
         Ok(())
     }
@@ -2235,6 +2234,10 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "Serializes process-wide tmux or SSH fixture overrides until the async operation and restoration finish"
+    )]
     async fn local_stop_removes_private_hook_after_confirmed_kill() {
         let _serial = crate::session_ops::tmux_env::lock();
         let scratch = tempfile::tempdir().unwrap();
@@ -2301,6 +2304,10 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "Serializes process-wide tmux or SSH fixture overrides until the async operation and restoration finish"
+    )]
     async fn remote_hook_install_uses_the_selected_route_and_validates_the_path() {
         let _serial = crate::session_ops::tmux_env::lock();
         let scratch = tempfile::tempdir().unwrap();
@@ -2395,6 +2402,10 @@ print(json.dumps({"ok": True, "result": result}))
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "Serializes process-wide tmux or SSH fixture overrides until the async operation and restoration finish"
+    )]
     async fn ssh_cleanup_uses_the_deployed_helper_payload() {
         let _serial = crate::session_ops::tmux_env::lock();
         let scratch = tempfile::tempdir().unwrap();
@@ -2478,6 +2489,10 @@ print(json.dumps({"ok": True, "result": {"name": result_name, "action": "cleanup
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "Serializes process-wide tmux or SSH fixture overrides until the async operation and restoration finish"
+    )]
     async fn shared_reconnect_moves_the_original_input_handle() {
         let _serial = crate::session_ops::tmux_env::lock();
         let scratch = tempfile::tempdir().unwrap();
