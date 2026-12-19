@@ -23,17 +23,15 @@
     ClearErrors
     GetTempFileName $R2 "$R3"
     ${If} ${Errors}
-      !insertmacro WriteErrorToConsole "Could not create a staging path beside the existing AgentC2 installation.$\n"
-      SetErrorLevel 1
-      Abort
+      SetErrorLevel 31
+      Abort "Could not create a staging path beside the existing AgentC2 installation."
     ${EndIf}
     Delete "$R2"
     CreateDirectory "$R2"
     CopyFiles /SILENT "$R0\Uninstall AgentC2.exe" "$R2"
     ${If} ${Errors}
-      !insertmacro WriteErrorToConsole "Could not stage the existing AgentC2 uninstaller.$\n"
-      SetErrorLevel 1
-      Abort
+      SetErrorLevel 32
+      Abort "Could not stage the existing AgentC2 uninstaller."
     ${EndIf}
     ReadEnvStr $R4 "TMP"
     ReadEnvStr $R5 "TEMP"
@@ -50,9 +48,8 @@
     RMDir "$R2"
     ${If} $R1 != 0
     ${OrIf} ${FileExists} "$R0\resources\app.asar"
-      !insertmacro WriteErrorToConsole "Could not remove the Electron AgentC2 binaries (uninstaller exit $R1). Close AgentC2 and retry the update.$\n"
-      SetErrorLevel 1
-      Abort
+      SetErrorLevel 33
+      Abort "Could not remove the Electron AgentC2 binaries (uninstaller exit $R1). Close AgentC2 and retry the update."
     ${EndIf}
     StrCpy $INSTDIR $R0
     SetOutPath "$INSTDIR"
