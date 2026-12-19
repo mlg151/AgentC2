@@ -855,7 +855,8 @@ fn route_host<'s>(
                 Route::Ssh { target, port } => {
                     host["kind"] != "local"
                         && host["target"] == target
-                        && host["port"].as_u64().unwrap_or(22) == u64::from(port)
+                        && agentc2_core::workspace_store::host_port(host.get("port")).unwrap_or(22)
+                            == port
                 }
             });
     let Some(host) = matches.next() else {

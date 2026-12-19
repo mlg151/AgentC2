@@ -113,7 +113,7 @@ struct Gateway {
     terminal: Option<ObservedTerminal>,
     /// The live structured chat registry, shared by every connection. `None`
     /// keeps the read-only refusal of `chat:*` methods.
-    chats: Option<Arc<Chats>>,
+    chats: Option<ChatGateway>,
     assets: CompanionAssets,
     /// The deployed v1 request-deduplication ledger: every mutating request
     /// runs at most once per (device, request id), and replays its recorded
@@ -144,6 +144,48 @@ struct Gateway {
 pub struct CleanupGateway {
     pub service: Arc<CleanupService>,
     pub events: broadcast::Sender<(String, Value)>,
+}
+
+/// Match the worker's startup route to the current enabled workspace host.
+/// A changed or ambiguous route must never expose the old worker under a
+/// reused host ID.
+#[derive(Clone)]
+pub enum ChatRoute {
+    Local,
+    Ssh { target: String, port: u16 },
+}
+
+#[derive(Clone)]
+struct ChatGateway {
+    registry: Arc<Chats>,
+    route: Option<ChatRoute>,
+}
+
+impl ChatGateway {
+    fn available(&self, workspace: Option<&Arc<WorkspaceStore>>) -> bool {
+        let Some(route) = &self.route else {
+            return true;
+        };
+        let Some(document) = workspace.and_then(|store| store.current_document().ok()) else {
+            return false;
+        };
+        let mut candidates = document["settings"]["hosts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|host| match route {
+                ChatRoute::Local => host["kind"] == "local",
+                ChatRoute::Ssh { target, port } => {
+                    host["kind"] != "local"
+                        && host["target"] == target.as_str()
+                        && host_port(host.get("port")).unwrap_or(22) == *port
+                }
+            });
+        candidates
+            .next()
+            .is_some_and(|host| host["id"] == self.registry.host_id() && host["enabled"] == true)
+            && candidates.next().is_none()
+    }
 }
 
 /// The workspace-qualified host id the shared inbox's session keys use,
@@ -649,6 +691,46 @@ fn observed_inventory(
     inventory
 }
 
+/// Use the same bounded fields for live chat and cached rows. A cached
+/// terminal's prior controller flags, process details and output stay local.
+fn project_phone_inventory(inventory: &mut Value) {
+    let Some(sessions) = inventory["sessions"].as_array_mut() else {
+        return;
+    };
+    for row in sessions {
+        let mut projected = serde_json::Map::new();
+        for field in [
+            "key",
+            "id",
+            "title",
+            "cwd",
+            "provider",
+            "kind",
+            "state",
+            "hostId",
+            "hostName",
+            "updatedAt",
+            "startedAt",
+            "transport",
+            "chatSessionId",
+            "chatState",
+        ] {
+            if let Some(value) = row
+                .get(field)
+                .filter(|value| value.is_string() || value.is_null())
+            {
+                projected.insert(field.to_owned(), value.clone());
+            }
+        }
+        for field in ["managed", "stale"] {
+            if let Some(value) = row.get(field).filter(|value| value.is_boolean()) {
+                projected.insert(field.to_owned(), value.clone());
+            }
+        }
+        *row = Value::Object(projected);
+    }
+}
+
 /// Serves the pairing snapshot until stopped. Logout lasts for this listener's
 /// lifetime or is saved to the optional preview log. Do not start this
 /// preview listener alongside a production gateway using the same state.
@@ -674,6 +756,17 @@ pub async fn serve(
     if let Some(control) = &control {
         control.attach_stop(stopped_tx.clone());
     }
+    let (terminal, chat) = if control.is_some() {
+        (None, None)
+    } else {
+        (
+            terminal,
+            chat.map(|registry| ChatGateway {
+                registry,
+                route: None,
+            }),
+        )
+    };
     serve_inner(
         listener,
         access,
@@ -703,9 +796,14 @@ pub async fn supervise(
     load_assets: impl Fn() -> io::Result<CompanionAssets>,
     bootstrap: Bootstrap,
     workspace: Arc<WorkspaceStore>,
+    chat: Option<(Arc<Chats>, ChatRoute)>,
     cleanup: Option<CleanupGateway>,
     attention: Option<Arc<AttentionLog>>,
 ) {
+    let chat = chat.map(|(registry, route)| ChatGateway {
+        registry,
+        route: Some(route),
+    });
     loop {
         while rebind.try_recv().is_ok() {}
         if *quit.borrow() || control.check_current(&mut control.lifecycle()).is_err() {
@@ -733,7 +831,7 @@ pub async fn supervise(
                     bootstrap.clone(),
                     Some(workspace.clone()),
                     None,
-                    None,
+                    chat.clone(),
                     assets,
                     None,
                     None,
@@ -802,7 +900,7 @@ async fn serve_inner(
     mut bootstrap: Bootstrap,
     workspace: Option<Arc<WorkspaceStore>>,
     terminal: Option<ObservedTerminal>,
-    chat: Option<Arc<Chats>>,
+    chat: Option<ChatGateway>,
     assets: CompanionAssets,
     revocation_log: Option<RevocationLog>,
     invitation_dir: Option<PathBuf>,
@@ -820,13 +918,11 @@ async fn serve_inner(
     if control.is_some() {
         bootstrap.capabilities = REMOTE_METHODS.map(str::to_owned).into();
     }
-    // The production listener never binds to a terminal or chat snapshot
-    // supplied only for the preview. Cleanup uses the shared workspace backend.
-    let (terminal, chat) = if control.is_some() {
-        (None, None)
-    } else {
-        (terminal, chat)
-    };
+    if control.is_some() && chat.is_some() {
+        bootstrap
+            .capabilities
+            .extend(CHAT_METHODS.map(str::to_owned));
+    }
     let observed = terminal.as_ref();
     for (supported, capability) in [
         (
@@ -1276,7 +1372,7 @@ async fn connection(
     attention: Option<&Arc<AttentionLog>>,
     events_tx: broadcast::Sender<(String, Value)>,
     client_name: String,
-    chats: Option<Arc<Chats>>,
+    chats: Option<ChatGateway>,
     cleanup: Option<&Arc<CleanupService>>,
     device_id: String,
     ledger: &Arc<RequestLedger>,
@@ -1286,6 +1382,7 @@ async fn connection(
     let (chat_tx, chat_rx) = tokio::sync::mpsc::unbounded_channel();
     if let Some(chats) = &chats {
         chats
+            .registry
             .register_client(&client_id, &client_name, chat_tx)
             .await;
     }
@@ -1311,7 +1408,7 @@ async fn connection(
     )
     .await;
     if let Some(chats) = &chats {
-        chats.unregister_client(&client_id).await;
+        chats.registry.unregister_client(&client_id).await;
     }
 }
 
@@ -1330,7 +1427,7 @@ async fn connection_session(
     events_tx: broadcast::Sender<(String, Value)>,
     client_id: String,
     mut chat_rx: tokio::sync::mpsc::UnboundedReceiver<Push>,
-    chats: Option<&Arc<Chats>>,
+    chats: Option<&ChatGateway>,
     cleanup: Option<&Arc<CleanupService>>,
     device_id: String,
     ledger: &Arc<RequestLedger>,
@@ -1529,13 +1626,21 @@ async fn connection_session(
             // the deployed gateway's per-client `chat:state`/`chat:events`.
             push = chat_rx.recv(), if chats.is_some() => {
                 let Some(push) = push else { break; };
+                if !chats.is_some_and(|chats| chats.available(workspace)) {
+                    continue;
+                }
                 let (event, value) = match push {
                     Push::State { value, .. } => ("chat:state", value),
                     Push::Events { value, .. } => ("chat:events", value),
                 };
-                if expired(&mut socket, expires_at).await || !send_json(&mut socket, Message::Event {
-                    event, value,
-                }).await { break; }
+                let sent = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; false }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; false }
+                    _ = &mut deadline => { close_expired(&mut socket).await; false }
+                    sent = send_json(&mut socket, Message::Event { event, value }) => sent,
+                };
+                if !sent { break; }
                 continue;
             }
             frame = socket.recv() => frame,
@@ -1611,12 +1716,29 @@ async fn connection_session(
                     terminal,
                     &current_attention(&attention_list),
                     acknowledged,
-                    workspace.filter(|_| production.is_none()),
+                    workspace,
                 );
-                if let Some(chats) = chats
-                    && let Ok(rows) = chats.roster().await
-                {
-                    apply_chat_roster(&mut inventory, workspace, chats.host_id(), rows);
+                if let Some(chats) = chats.filter(|chats| chats.available(workspace)) {
+                    let rows = tokio::select! {
+                        biased;
+                        _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
+                        _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
+                        _ = &mut deadline => { close_expired(&mut socket).await; break; }
+                        rows = chats.registry.roster() => rows,
+                    };
+                    if let Ok(rows) = rows
+                        && chats.available(workspace)
+                    {
+                        apply_chat_roster(
+                            &mut inventory,
+                            workspace,
+                            chats.registry.host_id(),
+                            rows,
+                        );
+                    }
+                }
+                if production.is_some() {
+                    project_phone_inventory(&mut inventory);
                 }
                 send_json(
                     &mut socket,
@@ -1675,7 +1797,8 @@ async fn connection_session(
             Ok(request)
                 if production.is_some()
                     && !(cleanup.is_some()
-                        && CLEANUP_METHODS.contains(&request.method.as_str())) =>
+                        && CLEANUP_METHODS.contains(&request.method.as_str()))
+                    && !(chats.is_some() && CHAT_METHODS.contains(&request.method.as_str())) =>
             {
                 let control = production.unwrap();
                 let mut stop_wait = stopped.clone();
@@ -1868,7 +1991,7 @@ async fn connection_session(
                         close_expired(&mut socket).await;
                         false
                     }
-                    sent = handle_chat_request(&mut socket, &request, chats, &client_id) => sent,
+                    sent = handle_chat_request(&mut socket, &request, chats, workspace, &client_id) => sent,
                 }
             }
             Ok(request) if request.method == "settings:save" => {
@@ -2216,10 +2339,11 @@ async fn close_expired(socket: &mut WebSocket) {
 async fn handle_chat_request(
     socket: &mut WebSocket,
     request: &Request,
-    chats: Option<&Arc<Chats>>,
+    gateway_chat: Option<&ChatGateway>,
+    workspace: Option<&Arc<WorkspaceStore>>,
     client_id: &str,
 ) -> bool {
-    let Some(chats) = chats else {
+    let Some(gateway_chat) = gateway_chat else {
         // Structured chat needs a live worker connection and SDK.
         return send_json_error(
             socket,
@@ -2228,6 +2352,10 @@ async fn handle_chat_request(
         )
         .await;
     };
+    if request.method != "chat:close" && !gateway_chat.available(workspace) {
+        return send_json_error(socket, Some(&request.id), "Chat host is unavailable").await;
+    }
+    let chats = &gateway_chat.registry;
     let args = &request.args;
     let text = |index: usize| args.get(index).and_then(Value::as_str);
     let handle = || {
@@ -2320,6 +2448,14 @@ async fn handle_chat_request(
         }
     }
     .await;
+    if request.method != "chat:close" && !gateway_chat.available(workspace) {
+        if request.method == "chat:open"
+            && let Ok(Some(Value::String(handle))) = &result
+        {
+            let _ = chats.close(client_id, handle).await;
+        }
+        return send_json_error(socket, Some(&request.id), "Chat host is unavailable").await;
+    }
     match result {
         Ok(Some(value)) => {
             send_json(

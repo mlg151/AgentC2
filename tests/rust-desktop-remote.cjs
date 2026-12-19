@@ -150,39 +150,44 @@ async function main() {
     req.end(body);
   });
   const get = async (resource, headers) => (await request(resource, headers)).statusCode;
-  const phoneCleanup = async (id, key) => {
+  const withPhone = async (run) => {
     const socket = new WebSocket(`ws://127.0.0.1:${port}/api/v1/socket`, {
       headers: { Host: new URL(saved.url).host, Origin: saved.url, Cookie: cookie },
     });
     const messages = on(socket, 'message', { signal: AbortSignal.timeout(20000) });
     const next = async () => JSON.parse((await messages.next()).value[0]);
-    async function rpc(method, args, requestId = randomUUID()) {
+    async function reply(method, args, requestId = randomUUID()) {
       socket.send(JSON.stringify({ id: requestId, method, args }));
       for (;;) {
         const answer = await next();
-        if (answer.id !== requestId) continue;
-        assert.equal(answer.error, undefined);
-        return answer.result;
+        if (answer.id === requestId) return answer;
       }
     }
     try {
       const connected = await next();
       assert.equal(connected.event, 'connected');
-      assert.ok(connected.value.capabilities.includes('cleanup:execute'));
-      const preview = await rpc('cleanup:preview', [{ hostId: 'local', provider: 'claude', ids: [id], days: 30 }]);
-      assert.deepEqual(preview.items.map((item) => [item.key, item.eligible]), [[key, true]]);
-      const command = randomUUID();
-      const confirmed = await rpc('cleanup:execute', [preview.token, [key]], command);
-      assert.deepEqual(confirmed.map((result) => [result.key, result.status]), [[key, 'deleted']]);
-      assert.deepEqual(await rpc('cleanup:execute', [preview.token, [key]], command), confirmed);
-      const initial = connected.value.settings;
-      const policies = [{ hostId: 'local', provider: 'claude', days: 90, enabled: false }];
-      assert.deepEqual((await rpc('cleanup:save-retention', [policies, initial])).cleanup, policies);
+      const rpc = async (...args) => {
+        const answer = await reply(...args);
+        assert.equal(answer.error, undefined);
+        return answer.result;
+      };
+      return await run(connected.value, rpc, reply);
     } finally {
       await messages.return();
       socket.terminate();
     }
   };
+  const phoneCleanup = (id, key) => withPhone(async (connected, rpc) => {
+    assert.ok(connected.capabilities.includes('cleanup:execute'));
+    const preview = await rpc('cleanup:preview', [{ hostId: 'local', provider: 'claude', ids: [id], days: 30 }]);
+    assert.deepEqual(preview.items.map((item) => [item.key, item.eligible]), [[key, true]]);
+    const command = randomUUID();
+    const confirmed = await rpc('cleanup:execute', [preview.token, [key]], command);
+    assert.deepEqual(confirmed.map((result) => [result.key, result.status]), [[key, 'deleted']]);
+    assert.deepEqual(await rpc('cleanup:execute', [preview.token, [key]], command), confirmed);
+    const policies = [{ hostId: 'local', provider: 'claude', days: 90, enabled: false }];
+    assert.deepEqual((await rpc('cleanup:save-retention', [policies, connected.settings])).cleanup, policies);
+  });
   const offline = async () => {
     try { await get('/'); return false; }
     catch (error) { if (error.code === 'ECONNREFUSED') return true; throw error; }
@@ -322,6 +327,25 @@ async function main() {
       assert.deepEqual(await receipt(uncertain.commandId), originalReceipt);
       assert.equal(readFileSync(dispatchLog, 'utf8'), `${uncertain.commandId}\n`);
     };
+    await withPhone(async (connected, rpc, reply) => {
+      assert.ok(connected.capabilities.includes('chat:open'));
+      const inventory = await rpc('inventory', []);
+      const chat = inventory.sessions.find((row) => row.chatSessionId === sessionId);
+      assert.equal(chat?.hostId, 'local');
+      assert.equal(chat.transport, 'chat');
+      const cached = inventory.sessions.find((row) => row.key === historyKey);
+      assert.equal(cached?.stale, true);
+      assert.equal(cached?.canAttach, undefined);
+      assert.equal((await reply('chat:open', [sessionId, 'primary'])).error, 'Unknown chat host');
+      const handle = await rpc('chat:open', [sessionId, chat.hostId]);
+      const page = await rpc('chat:history', [handle, 0, 50]);
+      assert.equal(page.session.id, transcriptBefore.session.id);
+      assert.deepEqual(page.events, transcriptBefore.events);
+      assert.equal((await rpc('chat:take', [handle])).canControl, true);
+      assert.deepEqual(await rpc('chat:receipt', [handle, uncertain.commandId]), originalReceipt);
+      await rpc('chat:close', [handle]);
+    });
+    await survivors();
     await click(window, 'Pair a device');
     const [linkX, linkY] = await locate(window, 'Pairing link');
     xdotool('mousemove', '--window', window, linkX, linkY + 26, 'click', '1', 'key', '--clearmodifiers', 'ctrl+a', 'ctrl+c');

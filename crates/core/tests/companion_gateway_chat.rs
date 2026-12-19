@@ -559,6 +559,134 @@ impl Client {
     }
 }
 
+#[tokio::test]
+async fn production_chat_uses_the_current_enabled_worker_route() {
+    use agentc2_core::{
+        companion_gateway::{ChatRoute, RemoteControl, supervise},
+        remote_access::RemoteAccessStore,
+        workspace_store::WorkspaceStore,
+    };
+    use tokio::sync::{mpsc, watch};
+
+    let directory = tempfile::tempdir().unwrap();
+    let workspace =
+        Arc::new(WorkspaceStore::open(&directory.path().join("workspace.json")).unwrap());
+    let mut settings = workspace.document().unwrap()["settings"].clone();
+    settings["hosts"].as_array_mut().unwrap().push(json!({
+        "id": HOST_ID, "name": "Fixture host", "kind": "local", "target": "localhost",
+        "port": 22, "enabled": true,
+    }));
+    workspace.save_settings(&settings).unwrap();
+    workspace
+        .sync_cached_units(
+            HOST_ID,
+            vec![json!({
+                "key": "local/claude:cached-1234", "id": "cached-1234", "kind": "conversation",
+                "provider": "claude", "title": "Cached history", "canAttach": true,
+                "outputTail": "private terminal buffer", "futureField": "private extension",
+            })],
+        )
+        .unwrap();
+    let mut fixture: Value = from_slice(include_bytes!(
+        "../../../tests/fixtures/companion-access-v1.json"
+    ))
+    .unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    fixture["saved"]["port"] = json!(addr.port());
+    let path = directory.path().join("remote-access.json");
+    std::fs::write(&path, to_vec(&fixture["saved"]).unwrap()).unwrap();
+    let access = Arc::new(RemoteAccessStore::open(&path).unwrap());
+    let (rebind, receiver) = mpsc::unbounded_channel();
+    let control = Arc::new(RemoteControl::new(
+        access,
+        directory.path().to_path_buf(),
+        Arc::default(),
+        rebind,
+    ));
+    let worker = FakeWorker::new(4);
+    let chats = Chats::new(worker.clone(), Duration::from_millis(50), HOST_ID.into());
+    let (quit, stopping) = watch::channel(false);
+    let supervisor = tokio::spawn(supervise(
+        Arc::clone(&control),
+        receiver,
+        stopping,
+        || Ok(CompanionAssets::default()),
+        Bootstrap {
+            settings: json!({}),
+            metadata: json!({}),
+            attention: json!([]),
+            capabilities: vec![],
+        },
+        Arc::clone(&workspace),
+        Some((chats, ChatRoute::Local)),
+        None,
+        None,
+    ));
+    timeout(Duration::from_secs(5), async {
+        while control.status()["running"] != true {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut request = format!("ws://{addr}/api/v1/socket")
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert("host", HOST.parse().unwrap());
+    request
+        .headers_mut()
+        .insert("origin", ORIGIN.parse().unwrap());
+    request.headers_mut().insert(
+        "cookie",
+        fixture["cookie"].as_str().unwrap().parse().unwrap(),
+    );
+    let (mut socket, _) = connect_async(request).await.unwrap();
+    let connected = next_value(&mut socket).await;
+    assert!(
+        connected["value"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("chat:open"))
+    );
+    let mut client = Client { socket, next: 0 };
+    let inventory = client.send("inventory", json!([])).await;
+    let rows = inventory["result"]["sessions"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row["chatSessionId"] == SESSION && row["hostId"] == HOST_ID)
+    );
+    let cached = rows.iter().find(|row| row["id"] == "cached-1234").unwrap();
+    assert_eq!(cached["stale"], true);
+    for field in ["canAttach", "outputTail", "futureField"] {
+        assert!(cached.get(field).is_none(), "{field}");
+    }
+    let open = client.send("chat:open", json!([SESSION, HOST_ID])).await;
+    let handle = open["result"].as_str().unwrap();
+    let page = client.send("chat:history", json!([handle, 0, 10])).await;
+    assert_eq!(page["result"]["events"].as_array().unwrap().len(), 4);
+
+    settings["hosts"][1]["enabled"] = json!(false);
+    workspace.save_settings(&settings).unwrap();
+    let refused = client.send("chat:history", json!([handle, 0, 10])).await;
+    assert_eq!(refused["error"], "Chat host is unavailable");
+    let inventory = client.send("inventory", json!([])).await;
+    assert!(
+        inventory["result"]["sessions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let closed = client.send("chat:close", json!([handle])).await;
+    assert!(closed.get("error").is_none());
+    quit.send_replace(true);
+    timeout(Duration::from_secs(5), supervisor)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 async fn next_value(socket: &mut Socket) -> Value {
     let frame = timeout(Duration::from_secs(10), socket.next())
         .await

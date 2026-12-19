@@ -1684,12 +1684,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // registry so both clients see the same handles, owner, and receipts. The
     // canonical host identity matches the roster's advertised host, so a
     // differently labelled open can never mint an independent record.
+    let production_chat_host = production_companion
+        .then(|| {
+            let document = companion_workspace.as_ref()?.current_document().ok()?;
+            let (host, _) = terminal::launch_host(&document["settings"], preview.route()).ok()?;
+            host.map(str::to_owned)
+        })
+        .flatten();
     let chats = agentc2_core::companion_gateway::Chats::new(
         crate::chat_connect::WorkerChatBackend::new(preview.chat_host()),
         agentc2_core::companion_gateway::POLL_INTERVAL,
-        first_configured_host_id(companion_workspace.as_ref())
+        production_chat_host
+            .clone()
+            .or_else(|| first_configured_host_id(companion_workspace.as_ref()))
             .unwrap_or_else(|| "preview".to_owned()),
     );
+    let production_chats = production_chat_host.map(|_| {
+        use agentc2_core::companion_gateway::ChatRoute;
+        let route = match preview.selected_chat_host() {
+            Some((target, port)) => ChatRoute::Ssh { target, port },
+            None => ChatRoute::Local,
+        };
+        (Arc::clone(&chats), route)
+    });
     // The copied preview listener and the production writer are mutually
     // exclusive. Desktop IPC and every production generation share one store.
     let production = if production_companion {
@@ -1870,6 +1887,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 bootstrap,
                 workspace,
+                production_chats,
                 cleanup_service.map(|service| CleanupGateway {
                     service,
                     events: cleanup_events,
