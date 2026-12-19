@@ -182,6 +182,52 @@ impl Terminals {
                 }
                 Ok(Some(path))
             }
+            (method @ ("loop:interrupt" | "loop:reset"), [_, _, Value::String(fault)]) => {
+                if source.route.ssh.is_some()
+                    || !source.source.managed
+                    || source.provider != "claude"
+                {
+                    return Err("Loop Breaker requires a local Linux Claude terminal".into());
+                }
+                if !valid_operation_id(fault) {
+                    return Err("Invalid Loop Breaker fault ID".into());
+                }
+                let generation = source.identity.generation();
+                let result = crate::loop_breaker::act(
+                    &self.workspace,
+                    crate::loop_breaker::Scope {
+                        home: &self.home,
+                        name: &source.source.name,
+                        host_id: Some(&source.route.id),
+                        generation: Some(&generation),
+                    },
+                    if method == "loop:interrupt" {
+                        "interrupt"
+                    } else {
+                        "reset"
+                    },
+                    Some(fault),
+                    || {
+                        let _authorized = authority.check()?;
+                        if !self.available(source) || !source.source.is_owned_by(client_id) {
+                            return Err(
+                                "Terminal control changed; refresh sessions before acting".into()
+                            );
+                        }
+                        Ok(())
+                    },
+                )
+                .await?;
+                self.roster.lock().await.take();
+                Ok(Some(
+                    super::super::phone_loop_fault(
+                        &format!("{}/tmux:{}", source.route.id, source.source.name),
+                        &generation,
+                        &result,
+                    )
+                    .unwrap_or(Value::Null),
+                ))
+            }
             _ => Err("Invalid terminal tool request".into()),
         }
     }

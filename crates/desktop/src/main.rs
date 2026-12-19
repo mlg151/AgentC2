@@ -138,7 +138,6 @@ fn with_terminal<R: tauri::Runtime>(
         .manage(sitrep::SitRep::default())
         .manage(exercises::ExerciseReview::default())
         .manage(updates::DesktopUpdates::default())
-        .manage(tokio::sync::Mutex::new(()))
         .manage(preview)
         .manage(workspace)
         .manage(chat)

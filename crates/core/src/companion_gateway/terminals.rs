@@ -50,6 +50,7 @@ pub(super) const RPCS: [&str; 9] = [
     "terminal:close",
 ];
 pub(super) const LIFECYCLE_RPCS: [&str; 4] = ["stop", "interrupt", "flash:decide", "image:upload"];
+pub(super) const LOOP_RPCS: [&str; 2] = ["loop:interrupt", "loop:reset"];
 const VIEWS_PER_SOCKET: usize = 4;
 
 /// A live, shared attachment. Its writer owns the actual PTY. Dropping the
@@ -492,7 +493,7 @@ impl Terminals {
         authority: &DeviceAuthority,
     ) -> Result<Option<Value>, String> {
         let operation = request.method.as_str();
-        if matches!(operation, "flash:decide" | "image:upload") {
+        if matches!(operation, "flash:decide" | "image:upload") || LOOP_RPCS.contains(&operation) {
             return self
                 .tool_action(source, client_id, request, authority)
                 .await;
@@ -676,6 +677,14 @@ impl TerminalViews {
                 self.find(host, name)
             }
             ("flash:decide", _) => return Err("Invalid Flash Traffic decision"),
+            (method, [Value::String(name), Value::String(host), Value::String(_)])
+                if LOOP_RPCS.contains(&method) =>
+            {
+                self.find(host, name)
+            }
+            (method, _) if LOOP_RPCS.contains(&method) => {
+                return Err("Invalid Loop Breaker request");
+            }
             (_, [Value::String(name), Value::String(host)]) => self.find(host, name),
             _ => return Err("Invalid terminal action"),
         };

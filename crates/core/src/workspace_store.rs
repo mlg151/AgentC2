@@ -167,6 +167,7 @@ pub struct WorkspaceStore {
     _lock: File,
     state: Mutex<State>,
     settings_save_guard: RwLock<Option<SettingsSaveGuard>>,
+    pub(crate) loop_action_lock: tokio::sync::Mutex<()>,
 }
 
 impl WorkspaceStore {
@@ -272,6 +273,7 @@ impl WorkspaceStore {
                 identity,
             }),
             settings_save_guard: RwLock::new(None),
+            loop_action_lock: tokio::sync::Mutex::new(()),
         })
     }
 

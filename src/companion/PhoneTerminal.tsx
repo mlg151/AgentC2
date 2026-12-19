@@ -5,13 +5,13 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { enableTerminalLinks } from '../terminalLinks';
 import { enableTerminalTouchScroll } from '../terminalTouch';
-import type { Session, TerminalSnapshot, TerminalState } from '../types';
+import type { FaultRecord, Session, TerminalSnapshot, TerminalState } from '../types';
 import { CompanionClient } from './client';
 import { imagePayload } from './image';
 
 const keys = [['Enter', '\r'], ['Esc', '\x1b'], ['Tab', '\t'], ['↑', '\x1b[A'], ['↓', '\x1b[B'], ['←', '\x1b[D'], ['→', '\x1b[C'], ['Ctrl-C', '\x03']];
 
-export function PhoneTerminal({ client, session, connected, onResume, onRefresh, capabilities }: { client: CompanionClient; session: Session; connected: boolean; onResume: () => void; onRefresh: () => void; capabilities?: string[] }) {
+export function PhoneTerminal({ client, session, fault, connected, onResume, onRefresh, capabilities }: { client: CompanionClient; session: Session; fault?: FaultRecord; connected: boolean; onResume: () => void; onRefresh: () => void; capabilities?: string[] }) {
   const imageSupported = capabilities === undefined || capabilities.includes('image:upload');
   const tunnelsSupported = capabilities === undefined || (capabilities.includes('tunnel:list') && capabilities.includes('tunnel:open'));
   const tunnelsSupportedRef = useRef(tunnelsSupported);
@@ -100,6 +100,16 @@ export function PhoneTerminal({ client, session, connected, onResume, onRefresh,
     try { await client.request(kind, session.id, session.hostId); onRefresh(); }
     catch (cause) { showError(cause); } finally { setBusy(false); }
   }
+  async function loopAction(kind: 'loop:interrupt' | 'loop:reset') {
+    if (!fault || !canControl || busy) return;
+    if (kind === 'loop:interrupt' && !window.confirm(`Interrupt the reviewed Claude pane for “${session.title}” on ${session.hostName}?`)) return;
+    setBusy(true); setError('');
+    try {
+      await client.request(kind, session.id, session.hostId, fault.id);
+      await onRefresh();
+    } catch (cause) { showError(cause); }
+    finally { setBusy(false); }
+  }
   async function send() {
     if (!draft || !handle.current || !canControl) return;
     setBusy(true); setError('');
@@ -145,6 +155,15 @@ export function PhoneTerminal({ client, session, connected, onResume, onRefresh,
       {session.canInterrupt ? <button disabled={!canControl || busy} onClick={() => void action('interrupt')}>Interrupt</button> : null}
       {session.canStop ? <button className="danger-text" disabled={!connected || !control?.canControl || busy || session.stale} onClick={() => void action('stop')}>Stop</button> : null}
     </div>
+    {fault && capabilities?.includes('loop:interrupt') && capabilities?.includes('loop:reset') ?
+      <section aria-label="Loop Breaker">
+        <p>{fault.label} · {fault.status}</p>
+        <p>{fault.result || fault.detail}</p>
+        <div className="phone-actions">
+          <button disabled={!canControl || busy || !['review', 'failed'].includes(fault.status)} onClick={() => void loopAction('loop:interrupt')}>Interrupt reviewed pane</button>
+          <button disabled={!canControl || busy || ['pending', 'attempted', 'unknown'].includes(fault.status)} onClick={() => void loopAction('loop:reset')}>Reset reviewed fault</button>
+        </div>
+      </section> : null}
     <div className="phone-actions"><label className="phone-image-picker">Attach image<input aria-label="Upload image" type="file" accept="image/*" disabled={!canControl || busy || !imageSupported} onChange={(event) => { const file = event.target.files?.[0]; if (file) void upload(file); event.target.value = ''; }} /></label><button disabled={!canControl || busy} onClick={() => void readPhoneClipboard().then((text) => setDraft((value) => value + text)).catch(showError)}>Paste text</button><button disabled={!terminal.current?.hasSelection()} onClick={() => void writePhoneClipboard(terminal.current!.getSelection()).catch(showError)}>Copy selection</button></div>
     {error ? <p className="phone-error" role="alert">{error}</p> : null}
     {session.canAttach && attached ? <div className="phone-terminal-scroll"><div className="phone-terminal" style={control && !canControl ? { width: Math.ceil(control.cols * 7.3 + 28) } : undefined} ref={element} aria-label="Remote terminal" /></div> : <div className="phone-empty">{session.kind === 'unmanaged' ? 'This process is read-only. Resume its saved conversation to create a managed session.' : session.canResume ? 'Resume this conversation to continue.' : 'Terminal detached. Remote sessions keep running.'}</div>}

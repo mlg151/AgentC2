@@ -10,6 +10,7 @@ pub mod github;
 pub mod hook_events;
 pub mod host_process;
 pub mod launch;
+pub mod loop_breaker;
 pub mod peer_state;
 pub mod peer_sync;
 pub mod readiness;

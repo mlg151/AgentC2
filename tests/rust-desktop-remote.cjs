@@ -406,7 +406,7 @@ for label, role, action in json.loads(sys.argv[2]):
     const policies = [{ hostId: 'local', provider: 'claude', days: 90, enabled: false }];
     assert.deepEqual((await rpc('cleanup:save-retention', [policies, connected.settings])).cleanup, policies);
   });
-  const checkPhoneUi = async (credential, chatTitle, terminalName, historyTitle, exerciseTitle) => {
+  const checkPhoneUi = async (credential, chatTitle, terminalName, historyTitle, exerciseTitle, loopTitle) => {
     const executablePath = process.env.AGENTC2_PREVIEW_CHROMIUM;
     if (!executablePath) {
       console.log('SKIP production PWA browser smoke (AGENTC2_PREVIEW_CHROMIUM is unset)');
@@ -443,6 +443,17 @@ for label, role, action in json.loads(sys.argv[2]):
         await page.getByText('You control this chat', { exact: true }).waitFor();
         await page.screenshot({ path: path.join(evidence, 'production-phone-chat.png') });
         const allSessions = page.getByRole('button', { name: 'All sessions', exact: true });
+        await allSessions.click();
+        await page.locator('.phone-session-row').filter({ hasText: loopTitle }).click();
+        const loopReview = page.getByRole('region', { name: 'Loop Breaker' });
+        await loopReview.getByText('Repeated fixture failure · interrupted', { exact: true }).waitFor();
+        assert.ok(await loopReview.getByRole('button', { name: 'Interrupt reviewed pane' }).isDisabled());
+        const resetFault = loopReview.getByRole('button', { name: 'Reset reviewed fault' });
+        assert.ok(await resetFault.isDisabled());
+        await page.getByRole('button', { name: 'Take control', exact: true }).click();
+        await page.getByText('You control this session', { exact: true }).waitFor();
+        assert.ok(await resetFault.isEnabled());
+        await page.screenshot({ path: path.join(evidence, 'production-phone-loop-breaker.png') });
         await allSessions.click();
         await page.locator('.phone-session-row').filter({ hasText: exerciseTitle }).click();
         await page.getByRole('button', { name: 'Session tools', exact: true }).click();
@@ -842,6 +853,47 @@ for label, role, action in json.loads(sys.argv[2]):
       command: presetCommand, args: presetArgument, cwd: home, instructions: presetInstructions,
       roeProfile: 'provider-default', fullPermissions: false, attentionHooks: false,
     });
+    const loopName = managedNameFromLaunch(launchIdentity());
+    const loopFaultId = launchIdentity();
+    const loopKey = `local/tmux:${loopName}`;
+    const loopTitle = 'Phone Loop Breaker fixture';
+    const loopResult = path.join(fixture, 'loop-interrupts');
+    const loopReady = path.join(fixture, 'loop-ready');
+    const loopScript = path.join(fixture, 'loop-fixture.py');
+    writeFileSync(loopScript, `from pathlib import Path
+import signal
+import sys
+def received(_signal, _frame):
+    with Path(sys.argv[1]).open('a') as output:
+        output.write('interrupt\\n')
+signal.signal(signal.SIGINT, received)
+Path(sys.argv[2]).touch()
+while True:
+    signal.pause()
+`);
+    const loopTarget = tmux('new-session', '-P', '-F', '#{session_id}', '-d', '-s', loopName, '-c', home,
+      `exec python3 ${shellWord(loopScript)} ${shellWord(loopResult)} ${shellWord(loopReady)}`);
+    await until('Loop Breaker fixture handles interrupts', () => existsSync(loopReady));
+    tmux('set-option', '-t', loopTarget, '@hq_provider', 'claude');
+    tmux('set-option', '-t', loopTarget, '@hq_cwd', home);
+    tmux('set-option', '-t', loopTarget, '@hq_title', loopTitle);
+    tmux('set-option', '-t', loopTarget, '@hq_preset_id', 'phone-loop-fixture');
+    const [loopServer, loopCreated, loopPane, loopPid] = tmux('display-message', '-p', '-t', loopTarget,
+      '#{pid} #{session_created} #{pane_id} #{pane_pid}').split(' ');
+    const loopStat = readFileSync(`/proc/${loopPid}/stat`, 'utf8');
+    const loopStart = loopStat.slice(loopStat.lastIndexOf(')') + 1).trim().split(/\s+/)[19];
+    workspace.settings.presets.push({
+      id: 'phone-loop-fixture', name: 'Phone Loop Breaker', hostId: 'local', provider: 'claude',
+      command: 'claude', args: '', cwd: home, instructions: '', roeProfile: 'provider-default',
+      fullPermissions: false, attentionHooks: true,
+      loopBreaker: { enabled: true, autoInterrupt: false },
+    });
+    workspace.loopState = {
+      ...workspace.loopState,
+      [loopKey]: { fault: { id: loopFaultId, status: 'review', label: 'Repeated fixture failure',
+        detail: 'Review the fixture pane', at: new Date().toISOString(), count: 2, autoInterrupt: false,
+        generation: `${loopServer}/${loopTarget}/${loopCreated}`, pane: loopPane, paneProcess: `${loopPid}/${loopStart}` } },
+    };
     if (sshTarget) Object.assign(workspace.settings.hosts.find((host) => host.id === 'primary'), {
       target: sshTarget, port: Number(sshPort), enabled: true,
     });
@@ -1121,6 +1173,27 @@ for label, role, action in json.loads(sys.argv[2]):
     });
     assert.equal(tmux('display-message', '-p', '-t', replacementLifecycleId, '#{session_name}'), lifecycleName);
     console.log('PASS production phone interrupt, managed stop and hook cleanup, and receipt replay with same-name replacement');
+    const loopRequest = [loopName, 'local', loopFaultId];
+    const loopReceipt = randomUUID();
+    let loopOutcome;
+    await withPhone(async (connected, rpc, reply) => {
+      assert.ok(connected.capabilities.includes('loop:interrupt') && connected.capabilities.includes('loop:reset'));
+      assert.match((await reply('loop:interrupt', loopRequest)).error, /Open the terminal and take control/);
+      const handle = await rpc('terminal:open', [loopName, 90, 25, 'local']);
+      await rpc('terminal:ready', [handle]);
+      assert.match((await reply('loop:interrupt', loopRequest)).error, /control/i);
+      await rpc('terminal:take', [handle]);
+      assert.match((await reply('loop:interrupt', [loopName, 'local', launchIdentity()])).error, /Fault changed/);
+      loopOutcome = await rpc('loop:interrupt', loopRequest, loopReceipt);
+      assert.equal(loopOutcome.status, 'interrupted');
+      assert.equal(loopOutcome.pane, undefined);
+      await until('one Loop Breaker interrupt reaches the Claude pane', () =>
+        existsSync(loopResult) && readFileSync(loopResult, 'utf8') === 'interrupt\n');
+      assert.deepEqual(await rpc('loop:interrupt', loopRequest, loopReceipt), loopOutcome);
+      assert.match((await reply('loop:interrupt', loopRequest)).error, /cannot be rearmed/);
+      assert.equal(readFileSync(loopResult, 'utf8'), 'interrupt\n');
+    });
+    console.log('PASS phone Loop Breaker requires control and the reviewed fault and sends one scoped interrupt');
     await withPhone(async (connected, rpc, reply) => {
       assert.ok(connected.capabilities.includes('chat:open'));
       const inventory = await rpc('inventory', []);
@@ -1569,7 +1642,15 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
       assert.deepEqual((await rpc('oporder:save', [row, true])).opOrders, [policy]);
       console.log('PASS phone OpOrder applies only to the reviewed SSH checkout');
     });
-    await checkPhoneUi(newCookie, transcriptBefore.session.title, terminalName, title, contestantTitle);
+    await checkPhoneUi(newCookie, transcriptBefore.session.title, terminalName, title, contestantTitle, loopTitle);
+    await withPhone(async (_connected, rpc) => {
+      const handle = await rpc('terminal:open', [loopName, 90, 25, 'local']);
+      await rpc('terminal:ready', [handle]);
+      await rpc('terminal:take', [handle]);
+      assert.equal(await rpc('loop:reset', loopRequest), null);
+      assert.equal(readFileSync(loopResult, 'utf8'), 'interrupt\n');
+      await rpc('stop', [loopName, 'local']);
+    });
     assert.equal(readFileSync(transcript, 'utf8'), history);
     await closeDialog(window); // Hide the consumed link before opening the device list.
     await click(window, 'Remote access');
@@ -1668,6 +1749,8 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     assert.equal(await get('/api/v1/state', { Cookie: newCookie }), 401);
     await withPhone(async (_connected, rpc, reply) => {
       assert.deepEqual(await rpc('sitrep:launch', [sitrepLaunch], sitrepCommand), { name: managedNameFromLaunch(recipient.operationId), hostId: 'local' });
+      assert.deepEqual(await rpc('loop:interrupt', loopRequest, loopReceipt), loopOutcome);
+      assert.equal(readFileSync(loopResult, 'utf8'), 'interrupt\n');
       assert.deepEqual(await rpc('oporder:list', []), [policy]);
       assert.match((await reply('oporder:enroll', [policy, revision])).error, /enrollment has changed/);
       assert.deepEqual((await rpc('oporder:save', [policy, true])).opOrders, []);

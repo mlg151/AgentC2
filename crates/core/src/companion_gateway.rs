@@ -1125,6 +1125,11 @@ async fn serve_inner(
         bootstrap
             .capabilities
             .extend(terminals::LIFECYCLE_RPCS.map(str::to_owned));
+        if cfg!(target_os = "linux") {
+            bootstrap
+                .capabilities
+                .extend(terminals::LOOP_RPCS.map(str::to_owned));
+        }
         bootstrap.capabilities.push("create".into());
         bootstrap.capabilities.push("flash:list".into());
         bootstrap
@@ -2123,7 +2128,9 @@ async fn connection_session(
             }
             Ok(request)
                 if live_terminals.is_some()
-                    && terminals::LIFECYCLE_RPCS.contains(&request.method.as_str()) =>
+                    && (terminals::LIFECYCLE_RPCS.contains(&request.method.as_str())
+                        || (cfg!(target_os = "linux")
+                            && terminals::LOOP_RPCS.contains(&request.method.as_str()))) =>
             {
                 let authority = DeviceAuthority {
                     device_id: device_id.clone(),
@@ -3098,7 +3105,10 @@ async fn terminal_lifecycle_outcome(
                     .await
             })
             .await;
-        if result.is_ok() && matches!(request.method.as_str(), "stop" | "interrupt") {
+        if result.is_ok()
+            && (matches!(request.method.as_str(), "stop" | "interrupt")
+                || terminals::LOOP_RPCS.contains(&request.method.as_str()))
+        {
             let _ = events.send(("state:updated".into(), Value::Null));
         }
         result
