@@ -15,6 +15,10 @@ on:
         description: Optional Actions run ID with retained macOS packages to rehearse
         type: string
         default: ''
+      windows_package_run:
+        description: Optional Actions run ID with a retained Windows candidate to rebundle
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -443,9 +447,12 @@ jobs:
             bundles: nsis
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 50
+    permissions:
+      actions: read
+      contents: read
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
-      CANDIDATE: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_candidate }}
+      CANDIDATE: ${{ github.event_name == 'workflow_dispatch' && (inputs.macos_candidate || inputs.windows_package_run != '') }}
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-node@v7.1.0
@@ -464,6 +471,7 @@ jobs:
           node -e "if (process.arch !== process.env.TARGET_ARCH) throw Error('Native Node architecture mismatch')"
       - run: npm ci --ignore-scripts
       - name: Build the Rust package with the pinned toolchain
+        if: github.event_name != 'workflow_dispatch' || inputs.windows_package_run == ''
         shell: bash
         env:
           BUNDLES: ${{ matrix.bundles }}
@@ -478,12 +486,45 @@ jobs:
           config=()
           if [[ "$CANDIDATE" == true ]]; then config=(--config tauri.native-candidate.conf.json); fi
           npx tauri build --debug --features preview --bundles "$BUNDLES" "${config[@]}" -- --locked
+      - name: Rebundle a retained Windows executable with the current installer hooks
+        if: github.event_name == 'workflow_dispatch' && inputs.windows_package_run != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_RUN: ${{ inputs.windows_package_run }}
+        run: |
+          if ($env:PACKAGE_RUN -notmatch '^\d+$') { throw 'Expected a numeric source Actions run ID' }
+          $source = gh run view $env:PACKAGE_RUN --repo $env:GITHUB_REPOSITORY --json event,headBranch --jq '[.event,.headBranch] | join(":")'
+          if ($source -ne "workflow_dispatch:$env:GITHUB_REF_NAME") { throw 'Expected retained packages from this candidate branch' }
+          $archive = Join-Path $env:RUNNER_TEMP 'previous-rust-nsis'
+          gh run download $env:PACKAGE_RUN --repo $env:GITHUB_REPOSITORY --name Rust-Packages-win-x64 --dir $archive
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download the Windows candidate' }
+          $version = node -p 'require("./package.json").version'
+          $name = "AgentC2_${version}_x64-setup.exe"
+          $installer = Join-Path $archive $name
+          $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ("$hash  $name" -notin @(Get-Content (Join-Path $archive 'SHA256SUMS.txt'))) { throw 'Retained candidate checksum mismatch' }
+          $extracted = Join-Path $archive 'payload'
+          & "$env:ProgramFiles\7-Zip\7z.exe" x -y "-o$extracted" $installer
+          if ($LASTEXITCODE -ne 0) { throw 'Could not extract the Rust installer payload' }
+          New-Item -Force -ItemType Directory target/debug | Out-Null
+          Copy-Item -LiteralPath (Join-Path $extracted 'AgentC2.exe') -Destination target/debug/AgentC2.exe
+          Copy-Item -LiteralPath (Join-Path $extracted 'companion') -Destination crates/desktop/companion-dist -Recurse
+          rustup toolchain install 1.91.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install the pinned Rust toolchain' }
+          Push-Location crates/desktop
+          npx tauri bundle --debug --features preview --config tauri.native-candidate.conf.json --bundles nsis
+          if ($LASTEXITCODE -ne 0) { throw 'Could not build the updated NSIS installer' }
+          Pop-Location
+          $retained = Join-Path $env:RUNNER_TEMP 'rust-tested-packages'
+          New-Item -Force -ItemType Directory $retained | Out-Null
+          "https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:PACKAGE_RUN" | Set-Content (Join-Path $retained 'SOURCE_RUN.txt')
       - name: Provision Ubuntu WSL1
         if: runner.os == 'Windows'
         shell: pwsh
         run: .github/scripts/setup-windows-wsl.ps1
       - name: Download and verify the deployed Electron NSIS installer
-        if: inputs.macos_candidate
+        if: github.event_name == 'workflow_dispatch' && (inputs.macos_candidate || inputs.windows_package_run != '')
         shell: pwsh
         run: |
           $base = 'https://github.com/mlg151/AgentC2/releases/download/v0.4.19'
