@@ -572,6 +572,18 @@ jobs:
           [[ "$source" == "workflow_dispatch:$GITHUB_REF_NAME" ]]
           gh run download "$PACKAGE_RUN" --repo "$GITHUB_REPOSITORY" --name "Rust-Mac-Candidate-$TARGET_ARCH" --dir "$RUNNER_TEMP/rust-tested-packages"
           printf '%s\n' "https://github.com/$GITHUB_REPOSITORY/actions/runs/$PACKAGE_RUN" > "$RUNNER_TEMP/rust-tested-packages/SOURCE_RUN.txt"
+      - name: Download and verify the deployed Electron ZIP
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          directory=$(mktemp -d "$RUNNER_TEMP/agentc2-legacy-mac.XXXXXX")
+          cd "$directory"
+          base=https://github.com/mlg151/AgentC2/releases/download/v0.4.19
+          asset="AgentC2-0.4.19-mac-$TARGET_ARCH.zip"
+          curl -fsSL --retry 3 "$base/$asset" -o "$asset"
+          curl -fsSL --retry 3 "$base/SHA256SUMS.txt" -o SHA256SUMS.txt
+          awk -v asset="$asset" '$2 == asset {print}' SHA256SUMS.txt | shasum -a 256 -c -
+          printf '%s\n' "AGENTC2_LEGACY_MAC_ZIP=$directory/$asset" >> "$GITHUB_ENV"
       - name: Run the installed DMG and ZIP terminal checks
         env:
           PACKAGE_RUN: ${{ inputs.macos_package_run }}

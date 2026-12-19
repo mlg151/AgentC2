@@ -87,6 +87,93 @@ bounded 30 hdiutil detach "$mount" >>"$evidence/mount.log" 2>&1
 mounted=0
 ditto -x -k "$zip" "$fixture/from-zip"
 
+if [[ -n ${AGENTC2_LEGACY_MAC_ZIP:-} ]]; then
+  ditto -x -k "$AGENTC2_LEGACY_MAC_ZIP" "$fixture/from-electron"
+  legacy="$fixture/from-electron/AgentC2.app"
+  [[ $(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$legacy/Contents/Info.plist") == com.agentc2.desktop ]]
+  [[ $(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$legacy/Contents/Info.plist") == 0.4.19 ]]
+  [[ $(lipo -archs "$legacy/Contents/MacOS/AgentC2") == "$(uname -m)" ]]
+  "${server[@]}" new-session -ds mac-migration 'exec sleep 300'
+  node - "$fixture" "$evidence" "$legacy" <<'NODE'
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { once } = require('node:events');
+const { spawn, execFileSync } = require('node:child_process');
+const path = require('node:path');
+const http = require('node:http');
+const { setTimeout: delay } = require('node:timers/promises');
+const { saved, cookie } = require('./tests/fixtures/companion-access-v1.json');
+const workspace = require('./tests/fixtures/workspace-v1.json');
+const [fixture, evidence, legacy] = process.argv.slice(2);
+const directory = path.join(fixture, 'deployed-profile');
+const installed = path.join(fixture, 'Applications', 'AgentC2.app');
+const current = path.join(installed, 'Contents', 'MacOS', 'AgentC2');
+const paneIdentity = () => execFileSync('tmux', ['display-message', '-pt', '=mac-migration:', '#{session_id}/#{pane_id}/#{pane_pid}'], { encoding: 'utf8' }).trim();
+const env = { ...process.env, AGENTC2_DATA_DIR: directory, AGENT_HQ_DATA_DIR: '' };
+for (const host of workspace.settings.hosts) host.enabled = host.id === 'local';
+const markerKey = 'local/tmux:mac-migration';
+const marker = { pinned: true, project: 'Native upgrade fixture', notes: 'Keep this paired workspace' };
+workspace.workspace = { tabs: [], selectedKey: null, splitKey: null, metadata: { [markerKey]: marker } };
+fs.mkdirSync(directory, { mode: 0o700 });
+fs.mkdirSync(path.dirname(installed), { mode: 0o700 });
+const workspaceFile = path.join(directory, 'workspace.json');
+const accessFile = path.join(directory, 'remote-access.json');
+fs.writeFileSync(workspaceFile, JSON.stringify(workspace), { mode: 0o600 });
+
+async function main() {
+  const reservation = http.createServer();
+  reservation.listen(0, '127.0.0.1');
+  await once(reservation, 'listening');
+  const { port } = reservation.address();
+  await new Promise((resolve) => reservation.close(resolve));
+  fs.writeFileSync(accessFile, JSON.stringify({ ...saved, port }), { mode: 0o600 });
+  const host = new URL(saved.url).host;
+  const status = (credential) => new Promise((resolve) => {
+    const headers = credential ? { Host: host, Cookie: credential } : { Host: host };
+    const request = http.get({ hostname: '127.0.0.1', port, path: '/api/v1/state', headers }, (response) => {
+      response.resume();
+      resolve(response.statusCode);
+    });
+    request.setTimeout(1000, () => request.destroy());
+    request.on('error', () => resolve(0));
+  });
+  const pane = paneIdentity();
+  for (const [phase, app, args] of [
+    ['electron', legacy, [`--user-data-dir=${path.join(fixture, 'electron-browser')}`]],
+    ['rust', path.join(fixture, 'from-dmg', 'AgentC2.app'), []],
+    ['rollback', legacy, [`--user-data-dir=${path.join(fixture, 'electron-browser')}`]],
+  ]) {
+    if (fs.existsSync(installed)) fs.renameSync(installed, path.join(fixture, `${phase}-previous.app`));
+    execFileSync('ditto', [app, installed]);
+    const log = fs.openSync(path.join(evidence, `migration-${phase}.log`), 'w');
+    const desktop = spawn(current, args, { env, stdio: ['ignore', log, log] });
+    fs.closeSync(log);
+    const exited = once(desktop, 'exit');
+    try {
+      const deadline = Date.now() + 20000;
+      while (await status(cookie) !== 200) {
+        assert.equal(desktop.exitCode, null, `${phase} exited during startup`);
+        assert.ok(Date.now() < deadline, `${phase} did not accept the deployed pairing`);
+        await delay(200);
+      }
+      assert.equal(await status(), 401, `${phase} must enforce pairing`);
+      assert.deepEqual(JSON.parse(fs.readFileSync(workspaceFile)).workspace.metadata[markerKey], marker);
+      assert.equal(JSON.parse(fs.readFileSync(accessFile)).devices[0].id, saved.devices[0].id);
+      assert.equal(paneIdentity(), pane);
+      console.log(`PASS ${phase} opened the same installed profile, accepted the paired phone and retained the same tmux pane`);
+    } finally {
+      if (desktop.exitCode === null && desktop.signalCode === null) desktop.kill('SIGTERM');
+      const stop = setTimeout(() => desktop.kill('SIGKILL'), 5000);
+      try { await exited; } finally { clearTimeout(stop); }
+    }
+    assert.equal(await status(cookie), 0, `${phase} gateway remained active after exit`);
+  }
+}
+main().catch((error) => { console.error(error); process.exitCode = 1; });
+NODE
+  "${server[@]}" kill-session -t '=mac-migration'
+fi
+
 # CoreGraphics queries the actual desktop. It can observe window ownership,
 # layer and bounds even where screen-recording permission redacts window titles.
 swiftc -o "$fixture/window-probe" - <<'SWIFT'
