@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: desktop-${{ github.workflow }}-${{ github.ref }}
+  group: desktop-${{ github.workflow }}-${{ github.ref }}${{ inputs.macos_candidate && format('-{0}', github.sha) || '' }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
@@ -514,6 +514,7 @@ jobs:
       - name: Verify native runner architecture and install tmux
         env:
           TARGET_ARCH: ${{ matrix.arch }}
+          HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
           node -e "if (process.arch !== process.env.TARGET_ARCH) throw Error('Native Node architecture mismatch')"
           command -v tmux || brew install tmux
