@@ -355,7 +355,8 @@ function mountExercises(workspace) {
   if (!workspace?.writable) return;
   const panel = document.createElement('details');
   panel.id = 'joint-exercises';
-  panel.innerHTML = `<summary>Joint Exercises</summary><form>
+  panel.innerHTML = `<summary>Joint Exercises</summary>
+  <p data-read-only hidden>Exercise history is read-only while this workspace or its backup contains Electron exercises.</p><form>
     <p>Dispatch two or three contestants in separate local worktrees at one Git commit.</p>
     <label>Exercise title <input name="title" required maxlength="100"></label>
     <label>Primary checkout <input name="repository" required maxlength="4096"></label>
@@ -389,17 +390,22 @@ function mountExercises(workspace) {
   const comparison = panel.querySelector('[data-comparison]');
   comparison.style.cssText = 'display:grid;gap:1rem;grid-template-columns:repeat(auto-fit,minmax(min(26ch,100%),1fr));';
   let records = [];
+  let editable = null;
   let busy = false;
   let approval;
   let snapshots = new Map();
   const request = (action, input = null) => invoke('exercise_tool', { action, input });
   const selected = () => records.find(row => row.id === select.value);
+  const updateRecords = (view) => ({ records, editable } = view);
   function render() {
     const exercise = selected();
     const promotion = exercise?.promotionAttempt || exercise?.promotion;
-    cancel.disabled = busy || !exercise || exercise.state === 'cancelled' || Boolean(promotion);
+    cancel.disabled = busy || !editable || !exercise || exercise.state === 'cancelled' || Boolean(promotion);
     discard.disabled = busy || !approval;
-    for (const node of [select, panel.querySelector('[data-refresh]'), ...form.elements]) node.disabled = busy;
+    form.hidden = cancel.hidden = discard.hidden = !editable;
+    panel.querySelector('[data-read-only]').hidden = editable !== false;
+    for (const node of [select, panel.querySelector('[data-refresh]')]) node.disabled = busy;
+    for (const node of form.elements) node.disabled = busy || !editable;
     comparison.replaceChildren();
     if (!exercise) return;
     for (const item of exercise.contestants) {
@@ -421,10 +427,10 @@ function mountExercises(workspace) {
         node.onclick = () => run(action, { id: exercise.id, contestantId: item.id, ...extra });
         card.append(node);
       };
-      if (item.state === 'queued' && !promotion && exercise.state !== 'cancelled') button('Launch contestant', 'launch');
-      if (item.state === 'launching') button('Reconcile launch', 'reconcile');
-      if (item.state === 'launched') {
-        button('Inspect changes', 'inspect');
+      if (editable && item.state === 'queued' && !promotion && exercise.state !== 'cancelled') button('Launch contestant', 'launch');
+      if (editable && item.state === 'launching') button('Reconcile launch', 'reconcile');
+      if (item.state === 'launched') button('Inspect changes', 'inspect');
+      if (editable && item.state === 'launched') {
         if (!item.markedComplete && !promotion) button('Mark complete', 'complete');
         if (!promotion && !item.evidence?.checking) button('Run verification', 'verify');
         if (item.evidence?.checking) details.textContent += '\n\nPrevious verification outcome is unresolved; the command will not be rerun.';
@@ -447,7 +453,7 @@ function mountExercises(workspace) {
       const result = action === 'cancelReview' ? null : await request(action, input);
       if (action === 'inspect' || action === 'verify') snapshots.set(input.contestantId, result);
       if (action === 'archive') snapshots.delete(input.contestantId);
-      records = action === 'list' ? result : await request('list');
+      updateRecords(action === 'list' ? result : await request('list'));
       const current = action === 'create' ? result.id : input?.id || select.value;
       select.replaceChildren(...records.map(record => new Option(`${record.title} · ${record.state}`, record.id)));
       if (records.some(record => record.id === current)) select.value = current;
@@ -463,12 +469,13 @@ function mountExercises(workspace) {
       status.textContent = String(error);
       if (['launch', 'promote', 'archive', 'verify'].includes(action)) {
         status.textContent += '\nInspect the saved exercise and its worktrees. No action was resent.';
-        try { records = await request('list'); } catch { /* Original outcome stays visible. */ }
+        try { updateRecords(await request('list')); } catch { /* Original outcome stays visible. */ }
       }
     } finally { busy = false; render(); }
   }
   form.onsubmit = event => {
     event.preventDefault();
+    if (!editable) return;
     const draft = Object.fromEntries(new FormData(form));
     const contestants = [1, 2, 3].filter(index => draft[`provider${index}`]).map(index => ({ provider: draft[`provider${index}`], presetId: draft[`preset${index}`], roeProfile: draft[`roe${index}`] }));
     void run('create', { ...draft, contestants });

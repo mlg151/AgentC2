@@ -774,6 +774,37 @@ for label, role, action in json.loads(sys.argv[2]):
     // Materialize a deployed workspace before testing read-only discovery.
     const workspacePath = path.join(directory, 'workspace.json');
     const workspace = require('./fixtures/workspace-v1.json');
+    const exerciseRepo = path.join(fixture, 'deployed-exercise');
+    git('init', '-b', 'main', exerciseRepo);
+    writeFileSync(path.join(exerciseRepo, 'README.md'), 'Exercise fixture base\n');
+    git('-C', exerciseRepo, 'add', 'README.md');
+    git('-C', exerciseRepo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Exercise fixture');
+    const exerciseBase = git('-C', exerciseRepo, 'rev-parse', 'HEAD');
+    const contestantId = launchIdentity();
+    const contestantName = managedNameFromLaunch(contestantId);
+    const contestantBranch = `exercise-1-${createHash('sha256').update(contestantId).digest('hex').slice(0, 16)}`;
+    const worktreeRoot = path.join(home, '.cache', 'agent-hq', 'worktrees');
+    const contestantPath = path.join(worktreeRoot, 'paths', createHash('sha256').update(exerciseRepo).digest('hex').slice(0, 16), contestantId);
+    mkdirSync(path.dirname(contestantPath), { recursive: true, mode: 0o700 });
+    git('-C', exerciseRepo, 'worktree', 'add', '-b', contestantBranch, contestantPath, exerciseBase);
+    writeFileSync(path.join(contestantPath, 'README.md'), 'Reviewed fixture branch patch\n');
+    const contestantPane = tmux('new-session', '-P', '-F', '#{session_id}', '-d', '-s', contestantName, '-c', contestantPath, 'sleep 600');
+    tmux('set-option', '-t', contestantPane, '@hq_worktree', contestantId);
+    tmux('set-option', '-t', contestantPane, '@hq_provider', 'codex');
+    const contestantPid = tmux('display-message', '-p', '-t', contestantPane, '#{pane_pid}');
+    const records = path.join(worktreeRoot, 'records');
+    mkdirSync(records, { mode: 0o700 });
+    writeFileSync(path.join(records, `${contestantId}.json`), JSON.stringify({ operationId: contestantId, repository: exerciseRepo,
+      baseRef: exerciseBase, baseCommit: exerciseBase, branch: contestantBranch, path: contestantPath,
+      name: contestantName, provider: 'codex', transport: 'terminal', slug: 'exercise-1', state: 'launched' }), { mode: 0o600 });
+    const exerciseTestMarker = path.join(fixture, 'unexpected-exercise-test-run');
+    const contestant = { presetId: '', roeProfile: '', error: '', markedComplete: false, evidence: null };
+    const legacyExercises = [{ version: 1, id: launchIdentity(), hostId: 'local', title: 'Deployed exercise fixture', repository: exerciseRepo,
+      baseCommit: exerciseBase, prompt: 'Review the tracked file', testCommand: `touch ${shellWord(exerciseTestMarker)}`,
+      contestants: [{ ...contestant, id: contestantId, provider: 'codex', name: contestantName, slug: 'exercise-1', state: 'launched' },
+        { ...contestant, id: launchIdentity(), provider: 'claude', name: '', slug: 'exercise-2', state: 'queued' }],
+      state: 'partial', createdAt: Date.now(), promotion: null }];
+    workspace.exercises = legacyExercises;
     const historyId = 'disposable-native-history';
     const historyKey = `local/claude:${historyId}`;
     const title = 'Disposable conversation';
@@ -911,6 +942,9 @@ for label, role, action in json.loads(sys.argv[2]):
       assert.deepEqual(await receipt(uncertain.commandId), originalReceipt);
       assert.equal(readFileSync(dispatchLog, 'utf8'), `${uncertain.commandId}\n`);
       assert.equal(tmux('display-message', '-p', '-t', terminalId, '#{pane_pid}'), terminalPid);
+      assert.equal(tmux('display-message', '-p', '-t', contestantPane, '#{pane_pid}'), contestantPid);
+      assert.deepEqual(JSON.parse(readFileSync(workspacePath, 'utf8')).exercises, legacyExercises);
+      assert.equal(existsSync(exerciseTestMarker), false);
     };
     await withPhone(async (connected, rpc, reply) => {
       assert.ok(connected.capabilities.includes('terminal:open'));
@@ -1451,6 +1485,25 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     writeFileSync(path.join(evidence, 'native-cleanup-results.png'), screen(window));
     shortcut(window, 'Escape');
     await until('cleanup results close', () => !findText(window, 'History provider').length);
+    await click(window, 'Joint Exercises');
+    await locate(window, 'Exercise history is');
+    await click(window, 'Inspect changes');
+    try {
+      await until('reviewed exercise patch', () => {
+        if (findText(window, 'fixture branch patch').length) return true;
+        xdotool('click', '5');
+        return false;
+      });
+    } catch (error) {
+      writeFileSync(path.join(evidence, 'native-deployed-exercise-failure.png'), screen(window));
+      throw error;
+    }
+    assert.equal(findText(window, 'Launch contestant').length, 0);
+    assert.equal(findText(window, 'Run verification').length, 0);
+    writeFileSync(path.join(evidence, 'native-deployed-exercise.png'), screen(window));
+    await click(window, 'Joint Exercises');
+    await survivors();
+    console.log('PASS saved Electron exercise remains visible with its original live contestant and read-only patch review');
     await phoneCleanup(phoneHistoryId, phoneHistoryKey);
     assert.equal(existsSync(phoneTranscript), false);
     assert.equal(existsSync(unrelated), true);

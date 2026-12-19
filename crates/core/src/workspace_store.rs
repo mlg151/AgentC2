@@ -586,6 +586,24 @@ impl WorkspaceStore {
         Ok(self.read_exercise_journal()?.unwrap_or_default())
     }
 
+    /// Read the active workspace's v1 exercise history alongside the Rust journal.
+    /// Legacy rows in either workspace generation keep the existing dispatch fence.
+    pub fn exercise_view(&self) -> io::Result<(Vec<Value>, bool)> {
+        let _lock = self.acquire_commit_lock()?;
+        let (mut records, legacy_present) = self.exercise_workspace_records()?;
+        let mut ids = records
+            .iter()
+            .filter_map(|record| record["id"].as_str().map(str::to_owned))
+            .collect::<HashSet<_>>();
+        records.extend(
+            self.read_exercise_journal()?
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|record| ids.insert(record["id"].as_str().unwrap_or_default().to_owned())),
+        );
+        Ok((records, !legacy_present))
+    }
+
     /// Insert or compare-and-swap in the Rust-only journal. No fallback to an
     /// older sidecar generation: that could erase an in-flight command.
     pub fn save_exercise(&self, id: &str, previous: Option<&Value>, next: Value) -> io::Result<()> {
@@ -638,7 +656,22 @@ impl WorkspaceStore {
     }
 
     fn check_exercise_isolation(&self) -> io::Result<()> {
-        for path in [&self.file, &self.directory.join(BACKUP_FILE)] {
+        let (_, legacy_present) = self.exercise_workspace_records()?;
+        if legacy_present {
+            return Err(invalid_data(
+                "Exercise changes are unavailable: the workspace or backup contains legacy exercise rows",
+            ));
+        }
+        Ok(())
+    }
+
+    fn exercise_workspace_records(&self) -> io::Result<(Vec<Value>, bool)> {
+        let mut records = Vec::new();
+        let mut legacy_present = false;
+        for (index, path) in [&self.file, &self.directory.join(BACKUP_FILE)]
+            .into_iter()
+            .enumerate()
+        {
             let bytes = match read_workspace_with_limit(path, MAX_WRITABLE_BYTES) {
                 Ok(bytes) => bytes,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -653,16 +686,28 @@ impl WorkspaceStore {
             if !document.is_object() {
                 return Err(unreadable());
             }
-            if document
-                .get("exercises")
-                .is_some_and(|rows| !rows.as_array().is_some_and(Vec::is_empty))
-            {
-                return Err(invalid_data(
-                    "Rust exercises are unavailable: the workspace or backup contains legacy exercise rows. No rows were imported or changed.",
-                ));
+            let Some(rows) = document.get("exercises") else {
+                continue;
+            };
+            let rows = rows.as_array().ok_or_else(unreadable)?;
+            legacy_present |= !rows.is_empty();
+            if index == 0 {
+                let mut ids = HashSet::new();
+                records.extend(
+                    rows.iter()
+                        .filter_map(|row| {
+                            let id = row["id"].as_str()?;
+                            (row["version"] == 1
+                                && row["contestants"].is_array()
+                                && crate::worktree::valid_operation_id(id)
+                                && ids.insert(id))
+                            .then(|| row.clone())
+                        })
+                        .take(50),
+                );
             }
         }
-        Ok(())
+        Ok((records, legacy_present))
     }
 
     fn read_exercise_journal(&self) -> io::Result<Option<Vec<Value>>> {
@@ -3336,6 +3381,7 @@ mod tests {
             std::fs::read(&backup).unwrap(),
         ];
         assert!(store.exercise_records().unwrap().is_empty());
+        assert_eq!(store.exercise_view().unwrap(), (Vec::new(), true));
         let phases = [
             json!({"contestants":[{"state":"launching","dispatchAttempt":true}]}),
             json!({"contestants":[{"state":"launched","evidence":{"checking":"pending"}}]}),
@@ -3392,11 +3438,17 @@ const old = require(path.join(source, 'exercises.cjs')).createExercises({
             }
         }
         let mut legacy: Value = serde_json::from_slice(&original[1]).unwrap();
-        legacy["exercises"] = json!([expected[0]]);
+        let deployed = json!({"version": 1, "id":"f".repeat(32), "hostId":"local", "title":"Saved Electron exercise", "state":"running", "contestants":[{"id":"e".repeat(32),"state":"launched","markedComplete":true,"evidence":{"revision":"d".repeat(64),"test":null}}]});
+        legacy["exercises"] = json!([deployed, expected[0]]);
         let mixed = serde_json::to_vec(&legacy).unwrap();
         for (index, snapshot) in [&primary, &backup].into_iter().enumerate() {
             std::fs::write(snapshot, &mixed).unwrap();
             let store = WorkspaceStore::open(&primary).unwrap();
+            let mut visible = expected.clone();
+            if index == 0 {
+                visible.insert(0, deployed.clone());
+            }
+            assert_eq!(store.exercise_view().unwrap(), (visible, false));
             assert!(
                 store
                     .exercise_records()

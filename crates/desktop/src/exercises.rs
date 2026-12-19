@@ -111,17 +111,13 @@ pub async fn exercise_tool(
     let host = crate::terminal::launch_host(&document["settings"], preview.route())?
         .0
         .ok_or("Enable a local host for Joint Exercises")?;
-    let records = store
-        .exercise_records()
-        .map_err(|error| error.to_string())?;
+    let (records, editable) = store.exercise_view().map_err(|error| error.to_string())?;
     if action == "list" {
-        return Ok(Value::Array(
-            records
-                .iter()
-                .filter(|record| record["hostId"] == host)
-                .cloned()
-                .collect(),
-        ));
+        let records = records
+            .into_iter()
+            .filter(|record| record["hostId"] == host)
+            .collect::<Vec<_>>();
+        return Ok(json!({"records": records, "editable": editable}));
     }
     if action == "cancelReview" {
         *approval
@@ -129,6 +125,9 @@ pub async fn exercise_tool(
             .lock()
             .map_err(|_| "Promotion review unavailable")? = None;
         return Ok(Value::Null);
+    }
+    if !editable && action != "inspect" {
+        return Err("This exercise history is read-only while the workspace or backup contains Electron exercises".into());
     }
     if action == "create" {
         let repository = field(&input, "repository", 4096)?;
