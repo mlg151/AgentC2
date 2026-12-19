@@ -516,9 +516,13 @@ fn hunks_json(hunks: &[wt::ParsedHunk]) -> Vec<Value> {
         .collect()
 }
 
-/// The deployed SitRep apply arguments: `git apply --index <extra> -`.
+/// Apply the reviewed bytes exactly, including any whitespace.
 fn apply_args<'a>(extra: &[&'a str]) -> Vec<&'a OsStr> {
-    let mut args = vec![OsStr::new("apply"), OsStr::new("--index")];
+    let mut args = vec![
+        OsStr::new("apply"),
+        OsStr::new("--index"),
+        OsStr::new("--whitespace=nowarn"),
+    ];
     for extra in extra {
         args.push(OsStr::new(*extra));
     }
@@ -1401,9 +1405,28 @@ impl Service {
             && record.get("sitrepApplied") != Some(&json!(sitrep_digest.as_str()))
         {
             if !patch.is_empty() {
+                let writer = self
+                    .sandbox
+                    .as_ref()
+                    .map(|sandbox| {
+                        let git_dir = self.git_directory(&root_text)?;
+                        let checkout = Path::new(&path_text);
+                        let admin = self.checkout_admin(&path_text, &git_dir)?;
+                        let objects = git_dir.join("objects");
+                        if objects.canonicalize().ok().as_deref() != Some(objects.as_path()) {
+                            return Err("Git object directory is unavailable or unsafe".to_owned());
+                        }
+                        // Indexed apply writes the checkout, its private index, and new
+                        // loose blobs in the repository's shared object store.
+                        sandbox
+                            .provision(&[&admin, checkout, &objects])
+                            .map_err(|error| format!("SSH Git isolation is unavailable: {error}"))
+                    })
+                    .transpose()?;
+                let program = Program::Git(writer.as_ref());
                 if status.get("dirty").and_then(Value::as_bool) == Some(true) {
                     let reverse = diff_git(
-                        self.git_program(),
+                        program,
                         OsStr::new(&path_text),
                         &apply_args(&["--reverse", "--check"]),
                         Some(&patch),
@@ -1414,7 +1437,7 @@ impl Service {
                     }
                 } else {
                     let check = diff_git(
-                        self.git_program(),
+                        program,
                         OsStr::new(&path_text),
                         &apply_args(&["--check"]),
                         Some(&patch),
@@ -1424,7 +1447,7 @@ impl Service {
                         return Err("SitRep patch does not apply to the target worktree".to_owned());
                     }
                     let applied = diff_git(
-                        self.git_program(),
+                        program,
                         OsStr::new(&path_text),
                         &apply_args(&[]),
                         Some(&patch),
@@ -1480,14 +1503,7 @@ impl Service {
         let path = record["path"].as_str().ok_or("Invalid worktree path")?;
         let checkout = Path::new(path);
         let base = base_commit_text(record)?;
-        let git_dir = git(
-            self.git_program(),
-            &["-C", repository, "rev-parse", "--absolute-git-dir"],
-            STATE_TIMEOUT,
-        )?;
-        let git_dir = Path::new(&git_dir)
-            .canonicalize()
-            .map_err(|error| format!("Git administration directory is unavailable: {error}"))?;
+        let git_dir = self.git_directory(repository)?;
         let scoped = |paths: &[&Path]| {
             sandbox
                 .provision(paths)
@@ -1574,17 +1590,7 @@ impl Service {
         {
             return Err("Worktree checkout changed; inspect before retrying".to_owned());
         }
-        let admin = git(
-            self.git_program(),
-            &["-C", path, "rev-parse", "--absolute-git-dir"],
-            STATE_TIMEOUT,
-        )?;
-        let admin = Path::new(&admin)
-            .canonicalize()
-            .map_err(|error| error.to_string())?;
-        if admin.parent() != Some(git_dir.join("worktrees").as_path()) {
-            return Err("Worktree checkout changed; inspect before retrying".to_owned());
-        }
+        let admin = self.checkout_admin(path, &git_dir)?;
         let writer = scoped(&[&admin, checkout])?;
         git(
             Program::Git(Some(&writer)),
@@ -1592,6 +1598,25 @@ impl Service {
             LONG_TIMEOUT,
         )?;
         Ok(())
+    }
+
+    fn git_directory(&self, path: &str) -> Result<PathBuf, String> {
+        let directory = git(
+            self.git_program(),
+            &["-C", path, "rev-parse", "--absolute-git-dir"],
+            STATE_TIMEOUT,
+        )?;
+        Path::new(&directory)
+            .canonicalize()
+            .map_err(|error| format!("Git administration directory is unavailable: {error}"))
+    }
+
+    fn checkout_admin(&self, path: &str, git_dir: &Path) -> Result<PathBuf, String> {
+        let admin = self.git_directory(path)?;
+        if admin.parent() != Some(git_dir.join("worktrees").as_path()) {
+            return Err("Worktree checkout changed; inspect before retrying".to_owned());
+        }
+        Ok(admin)
     }
 
     /// Mark the record `launched` once the caller's create step produced a

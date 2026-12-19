@@ -448,7 +448,7 @@ for label, role, action in json.loads(sys.argv[2]):
         await page.getByRole('button', { name: 'Session tools', exact: true }).click();
         await page.getByRole('button', { name: 'Send SitRep', exact: true }).click();
         const handoff = page.getByRole('dialog', { name: 'SitRep handoff' });
-        assert.ok(await handoff.getByRole('combobox', { name: 'Target host', exact: true }).isDisabled());
+        assert.ok(await handoff.getByRole('combobox', { name: 'Target host', exact: true }).isEnabled());
         await handoff.getByLabel('What changed', { exact: true }).fill('Reviewed the changed fixture file.');
         await handoff.getByRole('button', { name: 'Preview SitRep and target' }).click();
         await handoff.getByText('Ready to send', { exact: true }).waitFor();
@@ -1314,7 +1314,10 @@ for label, role, action in json.loads(sys.argv[2]):
     await withPhone(async (connected, rpc, reply) => {
       assert.ok(connected.capabilities.includes('sitrep:launch'));
       assert.match((await reply('sitrep:preview', [{ ...sitrepSource, testCommand: 'true' }])).error, /verification commands from the desktop/);
-      assert.match((await reply('sitrep:preview', [{ ...sitrepSource, targetHostId: 'primary' }])).error, /enabled local Linux/);
+      assert.match((await reply('sitrep:preview', [{ ...sitrepSource, targetHostId: 'missing' }])).error, /enabled Linux execution hosts/);
+      if (remoteFixture) {
+        assert.match((await reply('sitrep:preview', [{ ...sitrepSource, targetHostId: 'primary' }])).error, /primary Git checkout on the recipient host/);
+      }
       const cancelled = await rpc('sitrep:preview', [sitrepSource]);
       assert.equal(cancelled.ready, true);
       assert.match(cancelled.patchPreview, /Local worktree review/);
@@ -1335,6 +1338,62 @@ for label, role, action in json.loads(sys.argv[2]):
       assert.equal(readFileSync(path.join(recipientPath, 'README.md'), 'utf8'), 'Local worktree review\n');
       assert.equal(readFileSync(path.join(repository, 'README.md'), 'utf8'), 'Local isolated fixture\n');
       assert.equal(tmux('show-options', '-qv', '-t', sourceWorktree.name, '@hq_worktree'), sourceWorktree.operationId);
+    });
+    if (remoteFixture) await withPhone(async (_connected, rpc) => {
+      const crossHost = { ...sitrepSource, targetHostId: 'primary', repository: remoteFixture.repository };
+      const incompatible = await rpc('sitrep:preview', [crossHost]);
+      assert.equal(incompatible.ready, false);
+      assert.match(incompatible.target.reason, /does not contain the source base commit/);
+      const bundle = path.join(fixture, 'sitrep.bundle');
+      git('-C', repository, 'bundle', 'create', bundle, 'refs/heads/main');
+      const remoteBundle = path.join(path.dirname(remoteFixture.repository), 'sitrep.bundle');
+      execFileSync('ssh', [...sshArgs(), `umask 077 && cat > ${shellWord(remoteBundle)} &&
+        git -C ${shellWord(remoteFixture.repository)} fetch --quiet --no-write-fetch-head ${shellWord(remoteBundle)} refs/heads/main:refs/heads/sitrep-fixture-base`],
+      { input: readFileSync(bundle), timeout: 8000 });
+      // A staged addition exercises both the SitRep lease's larger frame and
+      // Git's need to write a new blob without modifying the primary index.
+      const stagedText = 'reviewed fixture detail\n'.repeat(9_200);
+      const stagedDigest = createHash('sha256').update(stagedText).digest('hex');
+      writeFileSync(path.join(sourceWorktree.workdir, 'DETAILS.md'), stagedText);
+      git('-C', sourceWorktree.workdir, 'add', 'DETAILS.md');
+      const reviewed = await rpc('sitrep:preview', [crossHost]);
+      assert.equal(reviewed.ready, true);
+      assert.ok(reviewed.patchBytes > 200_000 && reviewed.patchPreviewTruncated);
+      assert.match(reviewed.patchPreview, /Local worktree review/);
+      const outbound = { ...recipient, id: reviewed.id, operationId: launchIdentity(), presetId: 'phone-ssh-preset' };
+      const receipt = randomUUID();
+      const launched = await rpc('sitrep:launch', [outbound], receipt);
+      assert.deepEqual(launched, { name: managedNameFromLaunch(outbound.operationId), hostId: 'primary' });
+      assert.deepEqual(await rpc('sitrep:launch', [outbound], receipt), launched);
+      const targetPath = sshTmux('show-options', '-qv', '-t', launched.name, '@hq_cwd');
+      assert.notEqual(targetPath, remoteFixture.repository);
+      const readSsh = (directory) => run('ssh', ...sshArgs(), ['cat', directory + '/README.md'].map(shellWord).join(' '));
+      assert.equal(readSsh(targetPath), 'Local worktree review');
+      assert.equal(readSsh(remoteFixture.repository), 'SSH isolated fixture');
+      const remoteDigest = run('ssh', ...sshArgs(), ['sha256sum', targetPath + '/DETAILS.md'].map(shellWord).join(' '));
+      assert.equal(remoteDigest.split(' ')[0], stagedDigest);
+      assert.equal(run('ssh', ...sshArgs(),
+        ['git', '-C', remoteFixture.repository, 'status', '--porcelain'].map(shellWord).join(' ')), '');
+      assert.equal(sshTmux('show-options', '-qv', '-t', launched.name, '@hq_worktree'), outbound.operationId);
+      assert.equal(readFileSync(path.join(sourceWorktree.workdir, 'README.md'), 'utf8'), 'Local worktree review\n');
+      const reviewedReturn = await rpc('sitrep:preview', [{
+        ...sitrepSource, sourceHostId: 'primary', targetHostId: 'local', repository,
+        name: launched.name, operationId: outbound.operationId,
+      }]);
+      assert.equal(reviewedReturn.ready, true);
+      const inbound = { ...recipient, id: reviewedReturn.id, operationId: launchIdentity() };
+      const returned = await rpc('sitrep:launch', [inbound]);
+      assert.deepEqual(returned, { name: managedNameFromLaunch(inbound.operationId), hostId: 'local' });
+      const returnPath = tmux('show-options', '-qv', '-t', returned.name, '@hq_cwd');
+      assert.equal(readFileSync(path.join(returnPath, 'README.md'), 'utf8'), 'Local worktree review\n');
+      assert.equal(readFileSync(path.join(returnPath, 'DETAILS.md'), 'utf8'), stagedText);
+      for (const { name, hostId } of [returned, launched]) {
+        const handle = await rpc('terminal:open', [name, 90, 25, hostId]);
+        await rpc('terminal:ready', [handle]);
+        await rpc('terminal:take', [handle]);
+        await rpc('stop', [name, hostId]);
+      }
+      console.log('PASS paired phone SitRep transfers a reviewed patch in both directions between local and SSH Linux fixtures');
     });
     await withPhone(async (_connected, rpc) => {
       for (const unit of [sourceWorktree.name, managedNameFromLaunch(recipient.operationId)]) {

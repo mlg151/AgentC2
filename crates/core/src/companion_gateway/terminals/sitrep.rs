@@ -6,7 +6,10 @@ use super::{
     TerminalTool, Terminals, TmuxIdentity, Value, json, list_live_terminals,
 };
 use crate::{
-    chat_protocol::prefixed_hex, companion_gateway::RequestLedger, launch::new_command_id, worktree,
+    chat_protocol::prefixed_hex,
+    companion_gateway::{RequestLedger, chat_hosts::ChatGateway},
+    launch::new_command_id,
+    worktree,
 };
 
 pub(in crate::companion_gateway) const RPCS: [&str; 3] =
@@ -66,7 +69,8 @@ impl Recipient {
 
 pub(super) struct Review {
     id: String,
-    route: ConfiguredRoute,
+    source_route: ConfiguredRoute,
+    target_route: ConfiguredRoute,
     source: Source,
     terminal: TmuxIdentity,
     repository: String,
@@ -167,22 +171,29 @@ impl Terminals {
             .workspace
             .configured_hosts()
             .map_err(|error| error.to_string())?;
-        let route = ConfiguredRoute::enabled(&hosts)
-            .into_iter()
-            .find(|route| {
-                route.ssh.is_none()
-                    && route.id == source.source_host_id
-                    && route.id == source.target_host_id
-            })
-            .ok_or("Phone SitRep requires an enabled local Linux source and recipient host")?;
+        let routes = ConfiguredRoute::enabled(&hosts);
+        let route = |id: &str| {
+            routes
+                .iter()
+                .find(|route| route.id == id && (cfg!(target_os = "linux") || route.ssh.is_some()))
+                .cloned()
+                .ok_or("SitRep requires enabled Linux execution hosts")
+        };
+        let source_route = route(&source.source_host_id)?;
+        let target_route = route(&source.target_host_id)?;
+        if source_route != target_route && source.repository.is_empty() {
+            return Err("Choose the primary Git checkout on the recipient host".into());
+        }
 
         // Serialize replacement and cancellation of a device's approval with
         // the preview. A revoked connection cannot install a new approval.
         let mut reviews = self.sitrep_reviews.lock().await;
         let now = Instant::now();
         reviews.retain(|device, review| device != &authority.device_id && review.expires > now);
-        let terminal = self.sitrep_terminal(&route, &source).await?;
-        let mut evidence = self.sitrep_source(&route, &source, &authority).await?;
+        let terminal = self.sitrep_terminal(&source_route, &source).await?;
+        let mut evidence = self
+            .sitrep_source(&source_route, &source, &authority)
+            .await?;
         let repository = if source.repository.is_empty() {
             evidence["source"]["repository"]
                 .as_str()
@@ -192,21 +203,27 @@ impl Terminals {
         }
         .to_owned();
         let target = self
-            .sitrep_target(&route, &repository, &evidence, &authority)
+            .sitrep_target(&target_route, &repository, &evidence, &authority)
             .await?;
         let ready =
             target["ready"] == true && evidence["warnings"].as_array().is_some_and(Vec::is_empty);
         let id = new_command_id().replace('-', "");
         if ready {
-            if terminal != self.sitrep_terminal(&route, &source).await? || !self.current(&route) {
-                return Err("Source changed during SitRep preview; review again".into());
+            if terminal != self.sitrep_terminal(&source_route, &source).await?
+                || !self.current(&source_route)
+                || !self.current(&target_route)
+            {
+                return Err(
+                    "Source or recipient host changed during SitRep preview; review again".into(),
+                );
             }
             drop(authority.check()?);
             reviews.insert(
                 authority.device_id,
                 Review {
                     id: id.clone(),
-                    route,
+                    source_route,
+                    target_route,
                     source,
                     terminal,
                     repository,
@@ -229,7 +246,7 @@ impl Terminals {
         self: &Arc<Self>,
         recipient: Recipient,
         authority: DeviceAuthority,
-        chat_available: bool,
+        chats: Option<&ChatGateway>,
     ) -> Result<Option<Value>, String> {
         let review = self
             .sitrep_reviews
@@ -239,14 +256,15 @@ impl Terminals {
             .filter(|review| review.id == recipient.id && review.expires > Instant::now())
             .ok_or("SitRep approval expired or changed; preview again")?;
         drop(authority.check()?);
-        let route = review.route;
-        if !self.current(&route)
-            || self.sitrep_terminal(&route, &review.source).await? != review.terminal
+        let source_route = review.source_route;
+        let target_route = review.target_route;
+        if !self.current(&source_route)
+            || self.sitrep_terminal(&source_route, &review.source).await? != review.terminal
         {
             return Err("SitRep source session changed; preview again".into());
         }
         let current = self
-            .sitrep_source(&route, &review.source, &authority)
+            .sitrep_source(&source_route, &review.source, &authority)
             .await?;
         if current["revision"] != review.revision
             || !current["warnings"].as_array().is_some_and(Vec::is_empty)
@@ -254,12 +272,14 @@ impl Terminals {
             return Err("Source changed after SitRep preview; review again".into());
         }
         let target = self
-            .sitrep_target(&route, &review.repository, &current, &authority)
+            .sitrep_target(&target_route, &review.repository, &current, &authority)
             .await?;
         if target["ready"] != true {
             return Err("Target is no longer compatible; preview again".into());
         }
-        if self.sitrep_terminal(&route, &review.source).await? != review.terminal {
+        if !self.current(&source_route)
+            || self.sitrep_terminal(&source_route, &review.source).await? != review.terminal
+        {
             return Err("SitRep source session changed; preview again".into());
         }
         let patch = current["patchBase64"]
@@ -272,7 +292,7 @@ impl Terminals {
             recipient.objective,
             recipient.summary,
             recipient.next_steps,
-            route.id,
+            source_route.id,
             review.source.name,
             source["repository"],
             source["branch"],
@@ -283,11 +303,32 @@ impl Terminals {
         if instructions.encode_utf16().count() > 20_000 {
             return Err("SitRep exceeds provider instruction limit".into());
         }
-        let worktree = json!({"operationId":recipient.operation_id,"repository":review.repository,"baseRef":source["baseCommit"],"slug":recipient.slug,"expectedWorktreeRevision":"absent","sitrep":{"patchBase64":patch,"digest":digest,"source":{"version":1,"hostId":route.id,"operationId":review.source.operation_id,"name":review.source.name,"repository":source["repository"],"revision":review.revision}}});
-        let host = route.id.clone();
+        let worktree = json!({
+            "operationId": recipient.operation_id,
+            "repository": review.repository,
+            "baseRef": source["baseCommit"],
+            "slug": recipient.slug,
+            "expectedWorktreeRevision": "absent",
+            "sitrep": {
+                "patchBase64": patch,
+                "digest": digest,
+                "source": {
+                    "version": 1,
+                    "hostId": source_route.id,
+                    "operationId": review.source.operation_id,
+                    "name": review.source.name,
+                    "repository": source["repository"],
+                    "revision": review.revision,
+                },
+            },
+        });
+        let host = target_route.id.clone();
+        let chat_available = chats
+            .and_then(|chats| chats.host(Some(&host)).ok())
+            .is_some_and(|registry| registry.available());
         let mut launched = self
             .create_on_route(
-                route,
+                target_route,
                 PhoneLaunchRequest {
                     host_id: host.clone(),
                     provider: recipient.provider,
@@ -321,7 +362,7 @@ pub(in crate::companion_gateway) async fn outcome(
     ledger: &Arc<RequestLedger>,
     events: &broadcast::Sender<(String, Value)>,
     authority: DeviceAuthority,
-    chat_available: bool,
+    chats: Option<&ChatGateway>,
 ) -> Result<Option<Value>, String> {
     drop(authority.check()?);
     match (request.method.as_str(), request.args.as_slice()) {
@@ -347,13 +388,14 @@ pub(in crate::companion_gateway) async fn outcome(
                 Arc::clone(terminals),
             );
             let device = authority.device_id.clone();
+            let chats = chats.cloned();
             // Record the dispatch before contacting the host and complete the
             // receipt even if the socket disappears during launch.
             tokio::spawn(async move {
                 ledger
                     .once(&device, &request, || async {
                         let result = terminals
-                            .launch_sitrep(recipient, authority, chat_available)
+                            .launch_sitrep(recipient, authority, chats.as_ref())
                             .await?;
                         let _ = events.send(("state:updated".into(), Value::Null));
                         Ok(result)

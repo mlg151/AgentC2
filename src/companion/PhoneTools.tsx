@@ -40,7 +40,8 @@ export function PhoneTools({ client, state, inventory, selected, connected, onSe
   const supports = (methods: string[]) => capabilities === undefined || methods.every((method) => capabilities.includes(method));
   const readNotes = capabilities?.includes('metadata:read');
   const desktopOnly = capabilities?.includes('session-tools:desktop-only');
-  const localSitrep = desktopOnly && supports(['sitrep:preview', 'sitrep:launch', 'sitrep:cancel']) && state.settings.hosts.some((host) => host.id === selected?.hostId && host.enabled && host.kind === 'local');
+  const sitrepHosts = state.settings.hosts.filter((host) => host.enabled && (host.kind === 'ssh' || supports(['sitrep:local'])));
+  const nativeSitrep = desktopOnly && supports(['sitrep:preview', 'sitrep:launch', 'sitrep:cancel']) && sitrepHosts.some((host) => host.id === selected?.hostId);
   const flashSupported = supports(['flash:list', 'flash:decide']);
   const cleanupSupported = supports(['cleanup:preview', 'cleanup:execute', 'cleanup:state']);
   const diffSupported = supports(['diff:files', 'diff:detail']);
@@ -60,9 +61,9 @@ export function PhoneTools({ client, state, inventory, selected, connected, onSe
   const notesReady = !readNotes || loadedNotesKey === selected?.key;
   const close = useCallback(() => setPanel(null), []);
   const closeSitrep = useCallback(() => {
-    if (localSitrep) void client.request('sitrep:cancel').catch(() => {});
+    if (nativeSitrep) void client.request('sitrep:cancel').catch(() => {});
     close();
-  }, [client, close, localSitrep]);
+  }, [client, close, nativeSitrep]);
   useEffect(() => {
     setSessionTools(false); setMessage(''); setDirty({ project: false, notes: false });
     setProject(state.metadata[selected?.key || '']?.project || '');
@@ -135,7 +136,7 @@ export function PhoneTools({ client, state, inventory, selected, connected, onSe
     {selected && sessionTools ? <div className="phone-session-tools">
       <label>Project<input value={project} disabled={busy || !notesReady} onChange={(event) => { setProject(event.target.value); setDirty((current) => ({ ...current, project: true })); }} maxLength={100} /></label>
       <label>Notes & handoff<textarea value={notes} disabled={busy || !notesReady} onChange={(event) => { setNotes(event.target.value); setDirty((current) => ({ ...current, notes: true })); }} rows={4} maxLength={20000} /></label>
-      <div className="phone-actions"><button disabled={!connected || busy || !notesReady} onClick={() => void perform(async () => { await client.request('metadata:update', selected.key, { ...(dirty.project ? { project } : {}), ...(dirty.notes ? { notes } : {}) }); setDirty({ project: false, notes: false }); setMessage('Saved notes and project.'); })}>Save notes & project</button><button disabled={!connected || !cleanupSupported} onClick={() => open('cleanup')}>Clean up this history</button><button disabled={!connected || !deleteSupported} onClick={() => open('delete')}>Delete session</button>{selected.worktreeOperation ? <><button disabled={!connected || (desktopOnly && !localSitrep)} onClick={() => open('sitrep')}>Send SitRep</button><button disabled={!connected || !diffSupported} onClick={() => open('diff')}>Review diff</button></> : null}<button disabled={!connected || busy || desktopOnly || !faultSupported} onClick={() => void perform(() => window.agentHQ!.resetFault(selected.key))}>Reset fault baseline</button></div>
+      <div className="phone-actions"><button disabled={!connected || busy || !notesReady} onClick={() => void perform(async () => { await client.request('metadata:update', selected.key, { ...(dirty.project ? { project } : {}), ...(dirty.notes ? { notes } : {}) }); setDirty({ project: false, notes: false }); setMessage('Saved notes and project.'); })}>Save notes & project</button><button disabled={!connected || !cleanupSupported} onClick={() => open('cleanup')}>Clean up this history</button><button disabled={!connected || !deleteSupported} onClick={() => open('delete')}>Delete session</button>{selected.worktreeOperation ? <><button disabled={!connected || (desktopOnly && !nativeSitrep)} onClick={() => open('sitrep')}>Send SitRep</button><button disabled={!connected || !diffSupported} onClick={() => open('diff')}>Review diff</button></> : null}<button disabled={!connected || busy || desktopOnly || !faultSupported} onClick={() => void perform(() => window.agentHQ!.resetFault(selected.key))}>Reset fault baseline</button></div>
       {inventory?.faults.filter((fault) => fault.sessionKey === selected.key).map((fault) => <p key={fault.id}>{fault.label}: {fault.detail} · {fault.status}</p>)}
     </div> : null}
     {(desktopOnly || unsupportedTools || !flashSupported || !cleanupSupported) && (expanded || sessionTools) ? <p className="phone-tool-message">Use the Rust desktop for unsupported session tools.</p> : null}
@@ -149,7 +150,7 @@ export function PhoneTools({ client, state, inventory, selected, connected, onSe
     {panel === 'cleanup' ? <SessionCleanupDialog settings={state.settings} target={selected} onSave={saveRetention} onClose={close} /> : null}
     {panel === 'overwatch' && overwatchSupported ? <Overwatch sessions={sessions} situation={situationFor({ tabs: [], selectedKey: null, splitKey: null, metadata: state.metadata })} attention={state.attention} onSelect={(session) => { onSelect(session); close(); }} onClose={close} /> : null}
     {panel === 'flash' ? <FlashTraffic requests={flash} selectedId={flashId} busy={busy} error={message} onSelect={setFlashId} onDecide={(decision) => { if (selectedFlash) void perform(async () => { await window.agentHQ!.decideFlashTraffic({ hostId: selectedFlash.hostId, name: selectedFlash.name, id: selectedFlash.id, decision }); setFlash(await window.agentHQ!.listFlashTraffic()); }); }} onJump={() => void jumpToFlash()} onClose={close} /> : null}
-    {panel === 'sitrep' && selected && (!desktopOnly || localSitrep) ? <SitRepDialog key={selected.key} source={selected} settings={state.settings} initialSummary={notes} localReview={localSitrep} onLaunched={async () => { void onRefresh(); close(); }} onClose={closeSitrep} /> : null}
+    {panel === 'sitrep' && selected && (!desktopOnly || nativeSitrep) ? <SitRepDialog key={selected.key} source={selected} settings={nativeSitrep ? { ...state.settings, hosts: sitrepHosts } : state.settings} initialSummary={notes} phoneReview={nativeSitrep} onLaunched={async () => { void onRefresh(); close(); }} onClose={closeSitrep} /> : null}
     {panel === 'diff' && selected?.worktreeOperation && diffSupported ? <div className="phone-diff"><DiffDrawer key={`${selected.key}/${selected.worktreeOperation}`} session={selected} visible={connected} onClose={close} readOnly={!supports(['diff:hunk'])} inspect={inspectSupported ? inspectDiff : undefined} /></div> : null}
     {panel === 'delete' && selected && deleteSupported ? <DeleteSessionDialog session={selected} onClose={close} onDeleted={() => { onSelect(null); close(); onRefresh(); }} /> : null}
   </section>;

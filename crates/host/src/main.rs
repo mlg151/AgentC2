@@ -125,9 +125,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         && mode == agentc2_host::worktree_remote::MODE
     {
         use agentc2_host::worktree_remote::{
-            HOST_DEADLINE, LAUNCH_DEADLINE, LAUNCH_MODE, serve, serve_launch, write_response,
+            HOST_DEADLINE, LAUNCH_DEADLINE, LAUNCH_MODE, SITREP_LAUNCH_MODE, serve, serve_launch,
+            write_response,
         };
-        let launch = action == LAUNCH_MODE;
+        let sitrep = action == SITREP_LAUNCH_MODE;
+        let launch = action == LAUNCH_MODE || sitrep;
         // Bound the entire exchange, including stdin, Git, and stdout.
         std::thread::spawn(move || {
             std::thread::sleep(if launch {
@@ -138,7 +140,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(124);
         });
         if launch {
-            serve_launch(text(version)?, io::stdin().lock(), io::stdout().lock())?;
+            serve_launch(
+                text(version)?,
+                sitrep,
+                io::stdin().lock(),
+                io::stdout().lock(),
+            )?;
         } else {
             let response = serve(text(version)?, text(action)?, io::stdin().lock());
             write_response(&response, io::stdout().lock())?;

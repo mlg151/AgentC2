@@ -22,16 +22,22 @@ pub const MODE: &str = "worktree-ssh";
 const INPUT_LIMIT: usize = 16 * 1024;
 const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
 const LAUNCH_INPUT_LIMIT: usize = 256 * 1024;
+const SITREP_INPUT_LIMIT: usize = 1024 * 1024;
 #[cfg(target_os = "linux")]
 pub const HOST_DEADLINE: Duration = Duration::from_secs(45);
 #[cfg(target_os = "linux")]
 pub const LAUNCH_DEADLINE: Duration = Duration::from_secs(300);
 pub const LAUNCH_MODE: &str = "launch";
+pub const SITREP_LAUNCH_MODE: &str = "launch-sitrep";
 const UNAVAILABLE: &str = "SSH worktree helper unavailable; install the matching agentc2-host on the configured host's PATH";
 
-/// The private route protocol and the source fingerprint for its worktree implementation.
-/// Pass this as part of the same invocation as the action, not a separate preflight.
+/// The original wire contract, including the fingerprint accepted by helpers
+/// already installed for the v0.5.0 candidate. Its action set stays unchanged.
 pub fn protocol() -> &'static str {
+    "v1-29c973c4f7dedc3dca0fce8771ae44cc52a83da17ef59a7f905110654a4568f0"
+}
+
+fn sitrep_protocol() -> &'static str {
     static PROTOCOL: OnceLock<String> = OnceLock::new();
     PROTOCOL.get_or_init(|| {
         let source = concat!(
@@ -43,7 +49,7 @@ pub fn protocol() -> &'static str {
             include_str!("../../../Cargo.lock"),
         );
         format!(
-            "v1-{}",
+            "v2-{}",
             agentc2_core::worktree::sha256_hex(source.as_bytes())
         )
     })
@@ -105,7 +111,7 @@ fn helper(target: &str, port: u16, action: &str) -> Result<Invocation, String> {
     }
     let mut args = ssh_args(target, port).map_err(|error| error.to_string())?;
     args.truncate(args.len() - 3); // Replace target and the Python helper command.
-    if action == LAUNCH_MODE {
+    if matches!(action, LAUNCH_MODE | SITREP_LAUNCH_MODE) {
         args.extend(
             ["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"].map(str::to_owned),
         );
@@ -123,7 +129,11 @@ fn helper(target: &str, port: u16, action: &str) -> Result<Invocation, String> {
             target,
             "agentc2-host",
             MODE,
-            protocol(),
+            if action == SITREP_LAUNCH_MODE {
+                sitrep_protocol()
+            } else {
+                protocol()
+            },
             action,
         ]
         .map(str::to_owned),
@@ -150,11 +160,11 @@ pub fn request(target: &str, port: u16, action: Action, payload: &Value) -> Resu
         .map_err(|error| unavailable(&error.to_string().chars().take(500).collect::<String>()))?;
     let response: Value =
         serde_json::from_slice(&output).map_err(|_| unavailable("invalid response"))?;
-    result(response)
+    result(response, protocol())
 }
 
-fn result(response: Value) -> Result<Value, String> {
-    if response["protocol"] != protocol() {
+fn result(response: Value, version: &str) -> Result<Value, String> {
+    if response["protocol"] != version {
         return Err(format!("{UNAVAILABLE}: helper build or protocol mismatch"));
     }
     if let Some(error) = response["error"].as_str() {
@@ -173,11 +183,17 @@ pub struct LaunchLease {
     requests: Option<mpsc::Sender<Vec<u8>>>,
     replies: Mutex<mpsc::Receiver<Result<Value, String>>>,
     connected: Arc<AtomicBool>,
+    sitrep: bool,
 }
 
 impl LaunchLease {
-    pub fn open(target: &str, port: u16) -> Result<Self, String> {
-        let invocation = helper(target, port, LAUNCH_MODE)?;
+    pub fn open(target: &str, port: u16, sitrep: bool) -> Result<Self, String> {
+        let mode = if sitrep {
+            SITREP_LAUNCH_MODE
+        } else {
+            LAUNCH_MODE
+        };
+        let invocation = helper(target, port, mode)?;
         let mut child = agentc2_core::host_process::command(&invocation.binary)
             .args(&invocation.args)
             .stdin(Stdio::piped())
@@ -220,6 +236,7 @@ impl LaunchLease {
             requests: Some(requests),
             replies: Mutex::new(replies),
             connected,
+            sitrep,
         };
         if lease.receive(Duration::from_secs(25))? != json!("locked") {
             return Err("The remote worktree launch lock could not be verified".into());
@@ -248,7 +265,12 @@ impl LaunchLease {
         self.check()?;
         let mut frame = serde_json::to_vec(&json!({"action": action, "payload": payload}))
             .map_err(|error| error.to_string())?;
-        if frame.len() > LAUNCH_INPUT_LIMIT {
+        let limit = if self.sitrep {
+            SITREP_INPUT_LIMIT
+        } else {
+            LAUNCH_INPUT_LIMIT
+        };
+        if frame.len() > limit {
             return Err("SSH worktree launch request exceeds the size limit".into());
         }
         frame.push(b'\n');
@@ -270,7 +292,14 @@ impl LaunchLease {
         let envelope = replies.recv_timeout(timeout).map_err(|_| {
             format!("{UNAVAILABLE}: worktree launch reply unavailable; reconcile before retrying")
         })??;
-        result(envelope)
+        result(
+            envelope,
+            if self.sitrep {
+                sitrep_protocol()
+            } else {
+                protocol()
+            },
+        )
     }
 }
 
@@ -300,21 +329,27 @@ fn read_frame(reader: &mut impl BufRead, limit: usize) -> Result<Option<Value>, 
 }
 
 #[cfg(target_os = "linux")]
-pub fn serve_launch(
+pub fn serve_launch<W: Write>(
     version: &str,
+    sitrep: bool,
     mut input: impl BufRead,
-    mut output: impl Write,
+    mut output: W,
 ) -> io::Result<()> {
-    fn answer(output: &mut impl Write, result: Result<Value, String>) -> io::Result<()> {
+    let expected_version = if sitrep {
+        sitrep_protocol()
+    } else {
+        protocol()
+    };
+    let answer = |output: &mut W, result: Result<Value, String>| -> io::Result<()> {
         let response = match result {
-            Ok(result) => json!({"protocol": protocol(), "result": result}),
-            Err(error) => json!({"protocol": protocol(), "error": error}),
+            Ok(result) => json!({"protocol": expected_version, "result": result}),
+            Err(error) => json!({"protocol": expected_version, "error": error}),
         };
         write_response(&response, &mut *output)?;
         output.write_all(b"\n")?;
         output.flush()
-    }
-    if version != protocol() {
+    };
+    if version != expected_version {
         return answer(&mut output, Err(UNAVAILABLE.into()));
     }
     let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
@@ -332,7 +367,12 @@ pub fn serve_launch(
         Err(error) => return answer(&mut output, Err(error)),
     };
     answer(&mut output, Ok(json!("locked")))?;
-    let prepare = match read_frame(&mut input, LAUNCH_INPUT_LIMIT + 1) {
+    let limit = if sitrep {
+        SITREP_INPUT_LIMIT
+    } else {
+        LAUNCH_INPUT_LIMIT
+    };
+    let prepare = match read_frame(&mut input, limit + 1) {
         Ok(Some(frame)) if frame["action"] == "prepare" => frame,
         Ok(None) => return Ok(()),
         _ => {
@@ -342,13 +382,20 @@ pub fn serve_launch(
             );
         }
     };
-    if !prepare["payload"]["sitrep"].is_null() {
+    let payload = &prepare["payload"];
+    if !sitrep && !payload["sitrep"].is_null() {
         return answer(
             &mut output,
             Err("SSH SitRep transfers are unavailable".into()),
         );
     }
-    let prepared = match service.prepare(&prepare["payload"]) {
+    if sitrep && (payload["sitrep"].is_null() || payload["expectedWorktreeRevision"] != "absent") {
+        return answer(
+            &mut output,
+            Err("SSH SitRep requires a fresh reviewed transfer".into()),
+        );
+    }
+    let prepared = match service.prepare(payload) {
         Ok(prepared) => prepared,
         Err(error) => return answer(&mut output, Err(error)),
     };

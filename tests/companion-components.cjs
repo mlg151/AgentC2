@@ -82,7 +82,7 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   assert.equal(rust.all().some((node) => node.type?.name === 'UpdateButton'), false, 'Unsupported update controls must not start update RPCs');
   assert.match(rust.text(rust.tree), /Use the Rust desktop/);
 
-  const sitrepState = { ...state, capabilities: ['session-tools:desktop-only', 'sitrep:preview', 'sitrep:launch', 'sitrep:cancel'], settings: {
+  const sitrepState = { ...state, capabilities: ['session-tools:desktop-only', 'sitrep:preview', 'sitrep:launch', 'sitrep:cancel', 'sitrep:local'], settings: {
     hosts: [{ id: 'other', name: 'SSH', kind: 'ssh', enabled: true }, { id: session.hostId, name: 'Local fixture', kind: 'local', enabled: true },
       { id: 'disabled', name: 'Paused', kind: 'local', enabled: false }], presets: [],
   } };
@@ -91,17 +91,17 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   assert.equal(handoffTools.button('Send SitRep').props.disabled, false);
   handoffTools.button('Send SitRep').props.onClick(); handoffTools.render();
   const handoff = handoffTools.component('SitRepDialog');
-  assert.equal(handoff.props.localReview, true);
+  assert.equal(handoff.props.phoneReview, true);
   const handoffForm = phoneComponent('../components/SitRepDialog.tsx', { ...handoff.props, source: { ...session, provider: 'codex' } }, {
     modules: { '../companion/identifier': { randomIdentifier: () => '1'.repeat(32) } }, window: { agentHQ: api },
   });
   const target = () => handoffForm.all().find((node) => node.type === 'select');
-  assert.equal(target().props.disabled, true);
   assert.ok(!handoffForm.all().some((node) => node.props?.placeholder === 'npm test'));
-  handoffForm.render({ ...handoff.props, source: { ...session, provider: 'codex' }, localReview: undefined });
   assert.equal(target().props.disabled, false);
   target().props.onChange({ target: { value: 'other' } }); handoffForm.render();
   assert.equal(target().props.value, 'other');
+  assert.equal(handoffForm.button('Preview SitRep and target').props.disabled, true);
+  handoffForm.render({ ...handoff.props, source: { ...session, provider: 'codex' }, phoneReview: undefined });
   assert.ok(handoffForm.all().some((node) => node.props?.placeholder === 'npm test'));
   handoffForm.close();
   responses.set('sitrep:cancel', new Error('Connection closed'));

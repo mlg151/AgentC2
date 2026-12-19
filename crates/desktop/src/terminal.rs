@@ -828,7 +828,9 @@ async fn launch_session(
                 payload["model"] = serde_json::json!(model);
             }
             let (locked, prepared) = tauri::async_runtime::spawn_blocking(move || {
-                let locked = agentc2_host::worktree_remote::LaunchLease::open(&target, port)?;
+                let sitrep = !payload["sitrep"].is_null();
+                let locked =
+                    agentc2_host::worktree_remote::LaunchLease::open(&target, port, sitrep)?;
                 let prepared = locked.prepare(&payload)?;
                 Ok::<_, String>((locked, prepared))
             })
