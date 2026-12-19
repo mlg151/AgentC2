@@ -466,7 +466,7 @@ fn save_phone_retention(
     cleanup: &CleanupService,
     previous: &Value,
     policies: &[Value],
-    authority: &CleanupAuthority,
+    authority: &DeviceAuthority,
 ) -> Result<Value, String> {
     if policies.len() > 90 {
         return Err("Invalid cleanup policies".into());
@@ -938,7 +938,8 @@ async fn serve_inner(
             "image:upload",
         ),
         (
-            observed.is_some_and(|source| source.rename.is_some()),
+            observed.is_some_and(|source| source.rename.is_some())
+                || (control.is_some() && chat.is_some()),
             "session:rename",
         ),
         (
@@ -971,6 +972,7 @@ async fn serve_inner(
             "cleanup:save-retention",
         ),
         (workspace.is_some() && control.is_none(), "settings:save"),
+        (workspace.is_some(), "session:pin"),
     ] {
         if supported
             && !bootstrap
@@ -1796,9 +1798,40 @@ async fn connection_session(
             }
             Ok(request)
                 if production.is_some()
+                    && chats.is_some()
+                    && request.method == "session:rename" =>
+            {
+                let authority = DeviceAuthority {
+                    device_id: device_id.clone(),
+                    expires_at,
+                    revocation: revocation.clone(),
+                    stopped: stopped.clone(),
+                    production: production.cloned(),
+                };
+                let outcome = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
+                    _ = &mut deadline => { close_expired(&mut socket).await; break; }
+                    result = rename_chat_outcome(chats.unwrap(), workspace, &request, &client_id, &authority) => result,
+                };
+                if outcome.is_ok() {
+                    let _ = events_tx.send(("state:updated".into(), Value::Null));
+                }
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; false }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; false }
+                    _ = &mut deadline => { close_expired(&mut socket).await; false }
+                    sent = send_outcome(&mut socket, &request.id, outcome) => sent,
+                }
+            }
+            Ok(request)
+                if production.is_some()
                     && !(cleanup.is_some()
                         && CLEANUP_METHODS.contains(&request.method.as_str()))
-                    && !(chats.is_some() && CHAT_METHODS.contains(&request.method.as_str())) =>
+                    && !(chats.is_some() && CHAT_METHODS.contains(&request.method.as_str()))
+                    && !(workspace.is_some() && request.method == "session:pin") =>
             {
                 let control = production.unwrap();
                 let mut stop_wait = stopped.clone();
@@ -1844,16 +1877,22 @@ async fn connection_session(
                 }
             }
             Ok(request) if request.method == "session:pin" => {
-                handle_session_pin(
-                    &mut socket,
-                    &request,
-                    workspace,
-                    bootstrap,
-                    &current_attention(&attention_list),
-                    &events_tx,
-                    cleanup,
-                )
-                .await
+                let authority = DeviceAuthority {
+                    device_id: device_id.clone(),
+                    expires_at,
+                    revocation: revocation.clone(),
+                    stopped: stopped.clone(),
+                    production: production.cloned(),
+                };
+                let outcome =
+                    session_pin_outcome(&request, workspace, &events_tx, cleanup, &authority);
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; false }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; false }
+                    _ = &mut deadline => { close_expired(&mut socket).await; false }
+                    sent = send_outcome(&mut socket, &request.id, outcome) => sent,
+                }
             }
             Ok(request) if request.method == "acknowledge" => {
                 // Idempotent: an unknown or already-acknowledged id still
@@ -1948,7 +1987,7 @@ async fn connection_session(
                 }
             }
             Ok(request) if CLEANUP_METHODS.contains(&request.method.as_str()) => {
-                let authority = CleanupAuthority {
+                let authority = DeviceAuthority {
                     device_id: device_id.clone(),
                     expires_at,
                     revocation: revocation.clone(),
@@ -2481,7 +2520,7 @@ async fn handle_chat_request(
     }
 }
 
-struct CleanupAuthority {
+struct DeviceAuthority {
     device_id: String,
     expires_at: u64,
     revocation: watch::Receiver<bool>,
@@ -2489,7 +2528,44 @@ struct CleanupAuthority {
     production: Option<Arc<RemoteControl>>,
 }
 
-impl CleanupAuthority {
+async fn rename_chat_outcome(
+    chats: &ChatGateway,
+    workspace: Option<&Arc<WorkspaceStore>>,
+    request: &Request,
+    client_id: &str,
+    authority: &DeviceAuthority,
+) -> Result<Option<Value>, String> {
+    let [Value::String(key), Value::String(title)] = request.args.as_slice() else {
+        return Err("Invalid session rename".into());
+    };
+    if !chats.available(workspace) {
+        return Err("Chat host is unavailable".into());
+    }
+    let updated = chats
+        .registry
+        .rename_managed(client_id, key, title, || {
+            let _authorization = authority.check().map_err(io::Error::other)?;
+            if !chats.available(workspace) {
+                return Err(io::Error::other("Chat host is unavailable"));
+            }
+            if workspace
+                .and_then(|store| store.document().ok())
+                .is_none_or(|document| {
+                    document["deletedSessions"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(|row| row == key.as_str()))
+                })
+            {
+                return Err(io::Error::other("Session unavailable; refresh inventory"));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(Some(updated["title"].clone()))
+}
+
+impl DeviceAuthority {
     fn check(&self) -> Result<Option<std::sync::MutexGuard<'_, control::Lifecycle>>, String> {
         if let Some(control) = &self.production {
             return control
@@ -2513,7 +2589,7 @@ async fn cleanup_outcome(
     workspace: Option<&Arc<WorkspaceStore>>,
     ledger: &Arc<RequestLedger>,
     events: &broadcast::Sender<(String, Value)>,
-    authority: CleanupAuthority,
+    authority: DeviceAuthority,
 ) -> Result<Option<Value>, String> {
     let cleanup = cleanup.ok_or(
         "Cleanup needs the desktop's cleanup service; start the companion from the desktop workspace.",
@@ -2578,71 +2654,40 @@ async fn cleanup_outcome(
     .map_err(|_| "Cleanup failed".to_owned())?
 }
 
-async fn handle_session_pin(
-    socket: &mut WebSocket,
+fn session_pin_outcome(
     request: &Request,
     workspace: Option<&Arc<WorkspaceStore>>,
-    bootstrap: &Bootstrap,
-    attention: &Value,
     events: &broadcast::Sender<(String, Value)>,
     cleanup: Option<&Arc<CleanupService>>,
-) -> bool {
+    authority: &DeviceAuthority,
+) -> Result<Option<Value>, String> {
     let (Some(key), Some(pinned)) = (
         request.args.first().and_then(Value::as_str),
         request.args.get(1).and_then(Value::as_bool),
     ) else {
-        return send_json_error(socket, Some(&request.id), "Invalid session pin").await;
+        return Err("Invalid session pin".into());
     };
-    let Some(workspace) = workspace else {
-        return send_json_error(
-            socket,
-            Some(&request.id),
-            "Pinning needs the writable workspace store; start the companion from the desktop workspace.",
-        )
-        .await;
+    let workspace = workspace.ok_or(
+        "Pinning needs the writable workspace store; start the companion from the desktop workspace.",
+    )?;
+    // Keep the pinned flag stable between cleanup's eligibility check and the
+    // deletion dispatch. The workspace commit also refuses tombstoned keys.
+    let save = || {
+        let _authorized = authority.check()?;
+        workspace
+            .set_session_metadata(key, MetadataField::Pinned, json!(pinned))
+            .map_err(|error| error.to_string())
     };
-    // A session being deleted must not gain a new pin: the deletion's
-    // tombstone pass and this edit would race on the same metadata entry.
-    if let Some(cleanup) = cleanup
-        && cleanup.is_deleting(key)
-    {
-        return send_json_error(
-            socket,
-            Some(&request.id),
-            "Wait for history cleanup before editing this session",
-        )
-        .await;
+    match cleanup {
+        Some(cleanup) => cleanup.with_settings_gate(save)?,
+        None => save()?,
     }
-    match workspace.set_session_metadata(key, MetadataField::Pinned, json!(pinned)) {
-        Ok(()) => {
-            // The deployed service emits `session:pinned` and then
-            // `state:updated` after a successful pin; every connected device
-            // learns of the pin without polling, and the PWA refreshes its
-            // shared state on the latter.
-            let _ = events.send((
-                "session:pinned".to_owned(),
-                json!({"key": key, "pinned": pinned}),
-            ));
-            let state = live_bootstrap(bootstrap, attention, Some(workspace), false);
-            let _ = events.send((
-                "state:updated".to_owned(),
-                json!({
-                    "settings": state.settings,
-                    "metadata": state.metadata,
-                    "attention": state.attention,
-                }),
-            ));
-            send_json(
-                socket,
-                Message::Reply {
-                    id: &request.id,
-                    result: Some(json!(pinned)),
-                },
-            )
-            .await
-        }
-        Err(error) => send_json_error(socket, Some(&request.id), &error.to_string()).await,
-    }
+    let _ = events.send((
+        "session:pinned".into(),
+        json!({"key": key, "pinned": pinned}),
+    ));
+    let _ = events.send(("state:updated".into(), Value::Null));
+    Ok(Some(json!(pinned)))
 }
 
 /// The production remote-access configuration methods. Reads answer from the

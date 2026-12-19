@@ -1959,6 +1959,7 @@ async fn production_remote_methods_configure_pair_and_revoke() {
             "remote:pair",
             "remote:revoke",
             "remote:tailscale",
+            "session:pin",
             "session-tools:desktop-only",
             "metadata:read",
             "metadata:update"
@@ -1973,7 +1974,6 @@ async fn production_remote_methods_configure_pair_and_revoke() {
     assert!(inventory["result"]["sessions"].is_array());
     let before = std::fs::read(&store_path).unwrap();
     for (index, (method, args)) in [
-        ("session:pin", json!(["default/claude:fixture-old", true])),
         ("acknowledge", json!(["all"])),
         ("cleanup:preview", json!([{"kind":"all"}])),
         ("cleanup:execute", json!(["fixture", []])),

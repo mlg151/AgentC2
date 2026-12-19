@@ -662,10 +662,45 @@ async fn production_chat_uses_the_current_enabled_worker_route() {
     for field in ["canAttach", "outputTail", "futureField"] {
         assert!(cached.get(field).is_none(), "{field}");
     }
+    let key = cached["key"].as_str().unwrap();
+    let pinned = client.send("session:pin", json!([key, true])).await;
+    assert_eq!(pinned["result"], true);
+    let pin_event = client
+        .event("session:pinned", |value| value["key"] == key)
+        .await;
+    assert_eq!(pin_event["pinned"], true);
+    assert_eq!(
+        workspace.document().unwrap()["workspace"]["metadata"][key]["pinned"],
+        true
+    );
     let open = client.send("chat:open", json!([SESSION, HOST_ID])).await;
     let handle = open["result"].as_str().unwrap();
     let page = client.send("chat:history", json!([handle, 0, 10])).await;
     assert_eq!(page["result"]["events"].as_array().unwrap().len(), 4);
+    let denied = client
+        .send(
+            "session:rename",
+            json!(["local/tmux:hq-abcdef012345", "Denied"]),
+        )
+        .await;
+    assert!(denied["error"].as_str().unwrap().contains("Take control"));
+    assert_eq!(
+        client.send("chat:take", json!([handle])).await["result"]["canControl"],
+        true
+    );
+    let renamed = client
+        .send(
+            "session:rename",
+            json!(["local/tmux:hq-abcdef012345", "Production chat"]),
+        )
+        .await;
+    assert_eq!(renamed["result"], "Production chat");
+    let renamed_page = client.send("chat:history", json!([handle, 0, 10])).await;
+    assert_eq!(
+        renamed_page["result"]["session"]["title"],
+        "Production chat"
+    );
+    assert_eq!(renamed_page["result"]["events"], page["result"]["events"]);
 
     settings["hosts"][1]["enabled"] = json!(false);
     workspace.save_settings(&settings).unwrap();

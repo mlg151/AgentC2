@@ -791,6 +791,51 @@ impl Chats {
     }
 
     pub async fn rename(&self, client_id: &str, handle_id: &str, title: &str) -> io::Result<Value> {
+        self.rename_authorized(client_id, handle_id, title, None, || Ok(()))
+            .await
+    }
+
+    pub(super) async fn rename_managed(
+        &self,
+        client_id: &str,
+        key: &str,
+        title: &str,
+        authorize: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Value> {
+        let (host_id, name) = key
+            .split_once("/tmux:")
+            .filter(|(host, name)| *host == self.host_id && prefixed_hex(name, "hq-", 12))
+            .ok_or_else(|| invalid("Invalid managed chat key"))?;
+        let handle_id = {
+            let state = self.state.lock().await;
+            let mut matches = state.handles.iter().filter(|(_, handle)| {
+                handle.client == client_id
+                    && state.sessions.get(&handle.key).is_some_and(|record| {
+                        record.host_id == host_id && record.session["managedName"] == name
+                    })
+            });
+            let (id, handle) = matches
+                .next()
+                .ok_or_else(|| refused("Open the chat and take control before renaming it"))?;
+            if matches.any(|(_, other)| other.key != handle.key) {
+                return Err(refused(
+                    "Chat session identity is ambiguous; refresh inventory",
+                ));
+            }
+            id.clone()
+        };
+        self.rename_authorized(client_id, &handle_id, title, Some(name), authorize)
+            .await
+    }
+
+    async fn rename_authorized(
+        &self,
+        client_id: &str,
+        handle_id: &str,
+        title: &str,
+        expected_name: Option<&str>,
+        authorize: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Value> {
         if title.trim().is_empty()
             || title.encode_utf16().count() > 100
             || title.chars().any(char::is_control)
@@ -828,8 +873,14 @@ impl Chats {
                 .as_str()
                 .filter(|name| prefixed_hex(name, "hq-", 12))
                 .ok_or_else(|| refused("Only managed chats can be renamed"))?;
+            if expected_name.is_some_and(|expected| expected != managed_name) {
+                return Err(refused(
+                    "Managed chat changed; open it again before renaming",
+                ));
+            }
             (record.session_id.clone(), managed_name.to_owned())
         };
+        authorize()?;
         let result = self
             .backend
             .rename(&session_id, &managed_name, title)

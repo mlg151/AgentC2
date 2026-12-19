@@ -13,6 +13,7 @@ const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const WebSocket = require('ws');
 const { cookie, saved } = require('./fixtures/companion-access-v1.json');
+const { companionProxy } = require('./fixtures/companion-proxy.cjs');
 
 const prefix = path.join(realpathSync(os.tmpdir()), 'agentc2-production-');
 const run = (name, ...args) => execFileSync(name, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000 }).trim();
@@ -188,6 +189,57 @@ async function main() {
     const policies = [{ hostId: 'local', provider: 'claude', days: 90, enabled: false }];
     assert.deepEqual((await rpc('cleanup:save-retention', [policies, connected.settings])).cleanup, policies);
   });
+  const checkPhoneUi = async (credential, chatTitle, historyTitle) => {
+    const executablePath = process.env.AGENTC2_PREVIEW_CHROMIUM;
+    if (!executablePath) {
+      console.log('SKIP production PWA browser smoke (AGENTC2_PREVIEW_CHROMIUM is unset)');
+      return;
+    }
+    const { chromium } = require('playwright-core');
+    const browser = await chromium.launch({ executablePath });
+    try {
+      const context = await browser.newContext({
+        viewport: { width: 430, height: 820 }, isMobile: true, hasTouch: true, serviceWorkers: 'block',
+      });
+      const [name, value] = credential.split('=');
+      await context.addCookies([{ name, value, url: saved.url, secure: true, httpOnly: true, sameSite: 'Strict' }]);
+      const errors = [];
+      const proxy = await companionProxy(context, saved.url, port, errors);
+      try {
+        const { page } = proxy;
+        page.setDefaultTimeout(10000);
+        page.on('console', (entry) => { if (entry.type() === 'error') errors.push(entry.text()); });
+        const url = new URL('/companion.html', saved.url).href;
+        assert.equal((await page.goto(url)).status(), 200);
+        assert.equal(page.url(), url);
+        assert.match(await page.title(), /AgentC2/);
+        await page.locator('.phone-session-row').filter({ hasText: chatTitle }).click();
+        await page.getByRole('heading', { name: chatTitle }).waitFor();
+        await page.getByRole('button', { name: 'Take control', exact: true }).click();
+        await page.getByText('You control this chat', { exact: true }).waitFor();
+        await page.screenshot({ path: path.join(evidence, 'production-phone-chat.png') });
+        await page.getByRole('button', { name: 'All sessions', exact: true }).click();
+        await page.getByRole('button', { name: 'Managed only' }).click();
+        await page.locator('.phone-session-row').filter({ hasText: historyTitle }).click();
+        await page.getByRole('button', { name: 'Session tools', exact: true }).click();
+        await page.getByRole('button', { name: 'Clean up this history', exact: true }).click();
+        const dialog = page.getByRole('dialog', { name: 'Session cleanup' });
+        await dialog.getByRole('button', { name: 'Preview selected history' }).click();
+        await dialog.getByText('Eligible for deletion', { exact: false }).waitFor();
+        await page.screenshot({ path: path.join(evidence, 'production-phone-cleanup.png') });
+        await dialog.getByRole('button', { name: 'Close session cleanup' }).click();
+        await dialog.waitFor({ state: 'hidden' });
+        assert.equal(await page.locator('vite-error-overlay').count(), 0);
+        assert.deepEqual(errors, []);
+      } finally {
+        await proxy.close();
+        await context.close();
+      }
+      console.log('PASS packaged production PWA opens shared chat, takes control, and reviews exact history');
+    } finally {
+      await browser.close();
+    }
+  };
   const offline = async () => {
     try { await get('/'); return false; }
     catch (error) { if (error.code === 'ECONNREFUSED') return true; throw error; }
@@ -336,12 +388,18 @@ async function main() {
       const cached = inventory.sessions.find((row) => row.key === historyKey);
       assert.equal(cached?.stale, true);
       assert.equal(cached?.canAttach, undefined);
+      assert.equal(await rpc('session:pin', [historyKey, true]), true);
+      assert.equal(JSON.parse(readFileSync(workspacePath, 'utf8')).workspace.metadata[historyKey].pinned, true);
+      assert.equal(await rpc('session:pin', [historyKey, false]), false);
       assert.equal((await reply('chat:open', [sessionId, 'primary'])).error, 'Unknown chat host');
       const handle = await rpc('chat:open', [sessionId, chat.hostId]);
       const page = await rpc('chat:history', [handle, 0, 50]);
       assert.equal(page.session.id, transcriptBefore.session.id);
       assert.deepEqual(page.events, transcriptBefore.events);
       assert.equal((await rpc('chat:take', [handle])).canControl, true);
+      assert.equal(await rpc('session:rename', [chat.key, 'Renamed by a paired device']), 'Renamed by a paired device');
+      assert.equal((await workerRequest('history', { sessionId })).session.title, 'Renamed by a paired device');
+      assert.equal(await rpc('session:rename', [chat.key, transcriptBefore.session.title]), transcriptBefore.session.title);
       assert.deepEqual(await rpc('chat:receipt', [handle, uncertain.commandId]), originalReceipt);
       await rpc('chat:close', [handle]);
     });
@@ -372,6 +430,8 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     assert.equal(typeof newCookie, 'string');
     assert.equal(await get('/api/v1/state', { Cookie: newCookie }), 200);
     assert.equal((await postPair()).statusCode, 401);
+    await checkPhoneUi(newCookie, transcriptBefore.session.title, title);
+    assert.equal(readFileSync(transcript, 'utf8'), history);
     await closeDialog(window); // Hide the consumed link before opening the device list.
     await click(window, 'Remote access');
     await click(window, 'Revoke', true, 2);
