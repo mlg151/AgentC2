@@ -98,11 +98,12 @@ if [[ -n ${AGENTC2_LEGACY_MAC_ZIP:-} ]]; then
   node - "$fixture" "$evidence" "$legacy" <<'NODE'
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const { once } = require('node:events');
+const { on, once } = require('node:events');
 const { spawn, execFileSync } = require('node:child_process');
 const path = require('node:path');
 const http = require('node:http');
 const { setTimeout: delay } = require('node:timers/promises');
+const { WebSocket } = require('ws');
 const { saved, cookie } = require('./tests/fixtures/companion-access-v1.json');
 const workspace = require('./tests/fixtures/workspace-v1.json');
 const [fixture, evidence, legacy] = process.argv.slice(2);
@@ -115,11 +116,34 @@ for (const host of workspace.settings.hosts) host.enabled = host.id === 'local';
 const markerKey = 'local/tmux:mac-migration';
 const marker = { pinned: true, project: 'Native upgrade fixture', notes: 'Keep this paired workspace' };
 workspace.workspace = { tabs: [], selectedKey: null, splitKey: null, metadata: { [markerKey]: marker } };
+workspace.cachedUnits.local = [{ key: markerKey, id: 'mac-migration', kind: 'external-tmux', provider: 'terminal', title: 'Native upgrade fixture', state: 'live', updatedAt: null }];
 fs.mkdirSync(directory, { mode: 0o700 });
 fs.mkdirSync(path.dirname(installed), { mode: 0o700 });
 const workspaceFile = path.join(directory, 'workspace.json');
 const accessFile = path.join(directory, 'remote-access.json');
 fs.writeFileSync(workspaceFile, JSON.stringify(workspace), { mode: 0o600 });
+
+async function saveNotes(port, host) {
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/api/v1/socket`, {
+    headers: { Host: host, Origin: saved.url, Cookie: cookie }, handshakeTimeout: 5000,
+  });
+  const replies = on(socket, 'message', { signal: AbortSignal.timeout(8000) });
+  try {
+    await once(socket, 'open');
+    marker.notes = 'Saved by the paired phone after upgrading to Rust';
+    const id = 'native-upgrade-notes';
+    socket.send(JSON.stringify({ id, method: 'metadata:update', args: [markerKey, { notes: marker.notes }] }));
+    for await (const [message] of replies) {
+      const reply = JSON.parse(message);
+      if (reply.id !== id) continue;
+      assert.equal(reply.error, undefined);
+      return;
+    }
+  } finally {
+    await replies.return();
+    socket.terminate();
+  }
+}
 
 async function main() {
   const reservation = http.createServer();
@@ -161,6 +185,7 @@ async function main() {
         await delay(200);
       }
       assert.equal(await status(), 401, `${phase} must enforce pairing`);
+      if (phase === 'rust') await saveNotes(port, host);
       assert.deepEqual(JSON.parse(fs.readFileSync(workspaceFile)).workspace.metadata[markerKey], marker);
       assert.equal(JSON.parse(fs.readFileSync(accessFile)).devices[0].id, saved.devices[0].id);
       assert.equal(paneIdentity(), pane);

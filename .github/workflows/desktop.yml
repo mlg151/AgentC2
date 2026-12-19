@@ -551,7 +551,6 @@ jobs:
             fi
           fi
       - run: npm ci --ignore-scripts
-        if: inputs.macos_package_run == ''
       - name: Build DMG with the pinned Rust toolchain
         if: inputs.macos_package_run == ''
         run: |
