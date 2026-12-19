@@ -1128,9 +1128,15 @@ jobs:
         env:
           AGENTC2_UPDATER_PUBLIC_KEY: ${{ vars.AGENTC2_UPDATER_PUBLIC_KEY }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends minisign
-          bash scripts/verify-rust-release-signatures.sh release-assets
+          docker run --rm -i --env AGENTC2_UPDATER_PUBLIC_KEY \
+            --mount "type=bind,source=$PWD/release-assets,target=/release-assets,readonly" \
+            --mount "type=bind,source=$PWD/package.json,target=/package.json,readonly" \
+            --mount "type=bind,source=$PWD/scripts/verify-rust-release-signatures.sh,target=/verify.sh,readonly" \
+            node:22-bookworm bash -se <<'VERIFY'
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends minisign
+          bash /verify.sh /release-assets
+          VERIFY
       - name: Publish checked packages
         env:
           GH_TOKEN: ${{ github.token }}
