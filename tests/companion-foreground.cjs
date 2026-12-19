@@ -47,6 +47,8 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   assert.equal(pairing.all().some((node) => node.type?.name === 'PhoneTools'), false, 'New pairing waits for authoritative bootstrap before rendering workflows');
   events.get('connection')('connected'); pairing.render(); pairing.button('New').props.onClick(); pairing.render();
   assert.equal(pairing.all().some((node) => node.type?.name === 'CreateDialog'), false, 'A launch dialog waits for settings during bootstrap');
+  events.get('connected')(state); await pairing.flush();
+  assert.equal(pairing.component('CreateDialog').props.archiveWorktrees, false, 'Archiving requires a Rust gateway capability');
   const { capabilities, ...legacyState } = state;
   events.get('connected')(legacyState); await pairing.flush(); const launch = pairing.component('CreateDialog');
   assert.equal(launch.props.archiveWorktrees, true, 'Legacy desktops retain worktree archiving');

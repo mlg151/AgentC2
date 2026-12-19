@@ -115,6 +115,8 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
     assert(!legacySettings.all().some((node) => node.type?.name === component));
     legacySettings.render(settingsProps);
   }
+  legacySettings.button('Launch presets').props.onClick(); legacySettings.render();
+  assert.equal(legacySettings.button('Launch presets').props.className, 'active');
   legacySettings.close();
   const remoteSettings = phoneComponent('../components/SettingsDialog.tsx', { ...settingsProps, capabilities: ['settings:save', 'remote:status', 'remote:save', 'remote:pair', 'remote:revoke', 'remote:tailscale'] });
   assert(buttonLabels(remoteSettings).includes('Remote access'));
@@ -144,14 +146,19 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
       { id: 'rust', name: 'Saved Rust preset', provider: 'codex', requiresTerminal: true, hostId: 'default', cwd: '/repo', instructions: 'Draft' },
     ],
   };
-  const launch = phoneComponent('../components/CreateDialog.tsx', {
+  const launchProps = {
     resume: null, settings: launchSettings, hostId: '', onClose() {}, onSubmit: (value) => submitted.push(value), busy: false, archiveWorktrees: false,
-  }, { window: { agentHQ: { listWorktrees: async () => [{
+  };
+  const archived = [];
+  const launchModules = { '../chatClient': { chatCommandId: () => originalId } };
+  const launch = phoneComponent('../components/CreateDialog.tsx', launchProps, { window: { agentHQ: {
+    archiveWorktree: async (host, operationId) => archived.push([host, operationId]),
+    listWorktrees: async () => archived.length ? [] : [{
     operationId: recoveredId, state: 'ready', repository: '/repo', path: '/isolated/repo', baseRef: 'main', slug: 'review',
     title: 'Recovered review', provider: 'codex', presetName: 'Saved Rust preset', transport: 'terminal',
     status: { owned: true, exists: true, active: false, dirty: false, merged: true },
     sitrepSource: { hostId: 'default', name: 'source', repository: '/repo' },
-  }] } }, modules: { '../chatClient': { chatCommandId: () => originalId } } });
+  }] } }, modules: launchModules });
   assert.equal(launch.find((node) => node.props?.['aria-label'] === 'Interaction mode').props.value, 'terminal');
   launch.find((node) => node.type === 'select' && node.props.value === 'legacy').props.onChange({ target: { value: 'rust' } });
   launch.render();
@@ -160,17 +167,71 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   launch.render();
   await launch.flush();
   assert(!buttonLabels(launch).includes('Archive clean worktree'));
-  launch.button('Recover SitRep').props.onClick(); launch.render();
-  assert.equal(launch.button('Start session').props.disabled, false);
   const submit = () => launch.find((node) => node.type === 'form').props.onSubmit({ preventDefault() {} });
   submit();
-  assert.deepEqual(submitted[0].worktree, { operationId: recoveredId, repository: '/repo', baseRef: 'main', slug: 'review' });
-  assert.equal(submitted[0].recoverSitrep, true);
-  assert.equal(submitted[0].transport, 'terminal');
+  assert.deepEqual(submitted[0].worktree, { operationId: originalId, repository: '/repo', baseRef: 'HEAD', slug: 'task' });
+  assert.equal(submitted[0].recoverSitrep, undefined);
+  launch.button('Recover SitRep').props.onClick(); launch.render();
+  assert.equal(launch.button('Start session').props.disabled, false);
+  submit();
+  assert.deepEqual(submitted[1].worktree, { operationId: recoveredId, repository: '/repo', baseRef: 'main', slug: 'review' });
+  assert.equal(submitted[1].recoverSitrep, true);
+  assert.equal(submitted[1].transport, 'terminal');
+  launch.render({ ...launchProps, archiveWorktrees: true });
+  assert.equal(launch.button('Archive clean worktree').props.disabled, false);
+  launch.button('Archive clean worktree').props.onClick(); await launch.flush();
+  assert.deepEqual(archived, [['default', recoveredId]]);
+  assert.match(launch.text(launch.tree), /No owned worktrees found/);
   launch.find((node) => node.type === 'select' && node.props.value === 'agent').props.onChange({ target: { value: 'terminal' } });
   launch.render(); submit();
-  assert.deepEqual(submitted[1], { provider: 'terminal', launchId: recoveredId, cwd: '/repo', title: 'Recovered review', hostId: 'default' });
+  assert.deepEqual(submitted[2], { provider: 'terminal', launchId: recoveredId, cwd: '/repo', title: 'Recovered review', hostId: 'default' });
   launch.close();
+
+  const standardPreset = { id: 'standard', name: 'Standard Codex', provider: 'codex', command: 'codex', args: '', hostId: 'default', cwd: '/repo', instructions: '' };
+  const standard = { ...launchSettings, presets: [standardPreset] };
+  const chatLaunch = phoneComponent('../components/CreateDialog.tsx', { ...launchProps, settings: standard }, { window: { agentHQ: undefined }, modules: launchModules });
+  assert.equal(chatLaunch.find((node) => node.props?.['aria-label'] === 'Interaction mode').props.value, 'chat');
+  chatLaunch.find((node) => node.type === 'select' && node.props.value === 'standard').props.onChange({ target: { value: '' } });
+  chatLaunch.find((node) => node.props?.['aria-label'] === 'Launch model').props.onChange({ target: { value: ' fixture-model ' } });
+  chatLaunch.find((node) => node.type === 'select' && chatLaunch.text(node).includes('Inherit saved policy')).props.onChange({ target: { value: 'provider-default' } });
+  chatLaunch.render();
+  chatLaunch.find((node) => node.type === 'form').props.onSubmit({ preventDefault() {} });
+  assert.equal(submitted[3].transport, 'chat');
+  assert.equal(submitted[3].model, 'fixture-model');
+  assert.equal(submitted[3].presetId, undefined);
+  assert.equal(submitted[3].roeProfile, 'provider-default');
+  chatLaunch.find((node) => node.type === 'select' && node.props.value === 'codex').props.onChange({ target: { value: 'antigravity' } });
+  chatLaunch.render();
+  assert.match(chatLaunch.text(chatLaunch.tree), /Command: agy/);
+  chatLaunch.find((node) => node.type === 'select' && chatLaunch.text(node).includes('Inherit saved policy')).props.onChange({ target: { value: 'gated' } });
+  chatLaunch.find((node) => node.props?.['aria-label'] === 'Interaction mode').props.onChange({ target: { value: 'terminal' } });
+  chatLaunch.render();
+  assert.equal(chatLaunch.button('Start session').props.disabled, true, 'Antigravity terminal mode cannot enforce gated permissions');
+  chatLaunch.find((node) => node.type === 'input' && node.props.type === 'checkbox').props.onChange({ target: { checked: true } });
+  chatLaunch.render();
+  assert.doesNotMatch(chatLaunch.text(chatLaunch.tree), /Owned worktrees on this host/);
+  chatLaunch.close();
+
+  const gated = phoneComponent('../components/CreateDialog.tsx', { ...launchProps, settings: {
+    ...standard,
+    presets: [{ ...standardPreset, args: '--sandbox read-only' }],
+    roe: { version: 1, hostDefaults: { default: 'gated' } },
+  } }, { modules: launchModules });
+  assert.match(gated.text(gated.tree), /cannot enforce gated mode/);
+  assert.equal(gated.button('Start session').props.disabled, true);
+  gated.close();
+
+  const conversation = { provider: 'codex', id: 'session', providerSessionId: 'conversation', hostId: 'default', transport: 'terminal' };
+  for (const agentId of [undefined, 'background-agent']) {
+    const reference = { ...conversation, agentId, providerSessionId: agentId ? conversation.providerSessionId : undefined };
+    const resume = phoneComponent('../components/CreateDialog.tsx', { ...launchProps, resume: reference, settings: standard }, { modules: launchModules });
+    if (agentId) assert.match(resume.text(resume.tree), /permission mode is unknown/);
+    resume.find((node) => node.type === 'form').props.onSubmit({ preventDefault() {} });
+    assert.equal(submitted.at(-1).conversationId, reference.providerSessionId || reference.id);
+    assert.equal(submitted.at(-1).agentId, agentId);
+    assert.equal(submitted.at(-1).transport, 'terminal');
+    resume.close();
+  }
 
   const refresh = () => rust.render({ ...scoped, state: { ...scoped.state, metadata: {} } });
   refresh(); const stale = pending.shift();
