@@ -992,6 +992,9 @@ def main():
         result = exercise_capabilities(payload)
     elif action == "exercise_inspect":
         result = exercise_inspect(payload)
+    elif action == "exercise_reconcile":
+        with cleanup_lock():
+            result = exercise_reconcile(payload)
     elif action == "exercise_target_preview":
         result = exercise_target(payload)
     elif action == "exercise_promote":

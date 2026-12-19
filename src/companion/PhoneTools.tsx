@@ -54,7 +54,10 @@ export function PhoneTools({ client, state, inventory, selected, connected, onSe
   const historySupported = supports(['terminal:search']);
   const settingsSupported = supports(['settings:save']);
   const opOrdersSupported = capabilities?.includes('oporder:list');
-  const nativeExercises = capabilities?.includes('exercise:tool') && state.settings.hosts.some((host) => host.enabled && host.kind === 'local');
+  const exerciseSsh = capabilities?.includes('exercise:ssh') === true;
+  const exerciseLocal = !exerciseSsh || capabilities?.includes('exercise:local') === true;
+  const exerciseHosts = state.settings.hosts.filter((host) => host.enabled && (host.kind === 'local' ? exerciseLocal : exerciseSsh));
+  const nativeExercises = capabilities?.includes('exercise:tool') && exerciseHosts.length > 0;
   const overwatchSupported = supports(['terminal:previews']);
   const faultSupported = supports(['fault:interrupt-all', 'fault:reset']);
   const unsupportedTools = !updatesSupported || !centcomSupported || !specopsSupported || !historySupported || !settingsSupported || !overwatchSupported || !faultSupported;
@@ -147,7 +150,7 @@ export function PhoneTools({ client, state, inventory, selected, connected, onSe
     {panel === 'history' && historySupported ? <PhoneHistory sessions={sessions} onSelect={(session) => { onSelect(session); close(); }} onClose={close} /> : null}
     {panel === 'settings' && settingsSupported ? <SettingsDialog settings={state.settings} capabilities={capabilities} onSave={async (value) => { await saveSettings(value); }} onExternalSettings={onSettings} onSpecops={() => open('specops')} onClose={close} /> : null}
     {panel === 'oporders' && opOrdersSupported ? <PhoneOpOrders client={client} settings={state.settings} onClose={close} /> : null}
-    {panel === 'exercise' ? <ExerciseDialog settings={state.settings} nativeClient={nativeExercises ? client : undefined} hostId={selected?.hostId || ''} onLaunched={onRefresh} onClose={close} /> : null}
+    {panel === 'exercise' ? <ExerciseDialog settings={state.settings} nativeClient={nativeExercises ? client : undefined} nativeHosts={nativeExercises ? exerciseHosts : undefined} hostId={selected?.hostId || ''} onLaunched={onRefresh} onClose={close} /> : null}
     {panel === 'cleanup' ? <SessionCleanupDialog settings={state.settings} target={selected} onSave={saveRetention} onClose={close} /> : null}
     {panel === 'overwatch' && overwatchSupported ? <Overwatch sessions={sessions} situation={situationFor({ tabs: [], selectedKey: null, splitKey: null, metadata: state.metadata })} attention={state.attention} onSelect={(session) => { onSelect(session); close(); }} onClose={close} /> : null}
     {panel === 'flash' ? <FlashTraffic requests={flash} selectedId={flashId} busy={busy} error={message} onSelect={setFlashId} onDecide={(decision) => { if (selectedFlash) void perform(async () => { await window.agentHQ!.decideFlashTraffic({ hostId: selectedFlash.hostId, name: selectedFlash.name, id: selectedFlash.id, decision }); setFlash(await window.agentHQ!.listFlashTraffic()); }); }} onJump={() => void jumpToFlash()} onClose={close} /> : null}

@@ -118,16 +118,21 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   exerciseTools.button('Joint Exercises').props.onClick(); exerciseTools.render();
   const phoneExercise = exerciseTools.component('ExerciseDialog').props;
   assert.equal(phoneExercise.nativeClient, props.client);
+  const remoteExerciseState = { ...exerciseState, capabilities: [...exerciseState.capabilities, 'exercise:ssh'] };
+  exerciseTools.render({ ...props, state: remoteExerciseState });
+  assert.deepEqual(exerciseTools.component('ExerciseDialog').props.nativeHosts.map((host) => host.id), ['other']);
+  exerciseTools.render({ ...props, state: { ...remoteExerciseState, capabilities: [...remoteExerciseState.capabilities, 'exercise:local'] } });
+  assert.deepEqual(new Set(exerciseTools.component('ExerciseDialog').props.nativeHosts.map((host) => host.id)), new Set([session.hostId, 'other']));
   const exerciseId = 'a'.repeat(32), contestantId = 'b'.repeat(32);
   const loserId = 'c'.repeat(32);
   const inspection = { revision: 'reviewed', branch: 'contestant', patch: '+Verified', patchBytes: 9, warnings: [], untracked: [], active: true, headCommit: 'base' };
-  let exercise, editable = true;
+  let exercise, readOnly, editable = true;
   let promotionPending = false;
   responses.set('listWorktrees', () => [{ operationId: loserId, state: 'launched', status: { owned: true, active: false, dirty: false, merged: true } }]);
   responses.set('exercise:tool', (host, action, input) => {
     assert.equal(host, session.hostId);
     switch (action) {
-      case 'list': return { records: exercise ? [exercise] : [], editable };
+      case 'list': return { records: exercise ? [exercise] : [], editable, readOnly };
       case 'create':
         assert.deepEqual(input.contestants.map((choice) => choice.presetId), ['', '']);
         return exercise = { id: exerciseId, hostId: host, title: input.title, repository: input.repository, state: 'launching',
@@ -217,15 +222,40 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   assert.equal(archivedExercises.button('Run verification').props.disabled, true);
   archivedExercises.button('Inspect diff').props.onClick(); await archivedExercises.flush();
   archivedExercises.close();
+  editable = true; readOnly = [exerciseId];
+  const mixedExercises = phoneComponent('../components/ExerciseDialog.tsx', phoneExercise, { window: { agentHQ: api } });
+  await mixedExercises.flush();
+  mixedExercises.find((node) => node.type === 'select').props.onChange({ target: { value: exerciseId } });
+  mixedExercises.render();
+  assert.match(mixedExercises.text(mixedExercises.tree), /available for inspection/);
+  assert.equal(mixedExercises.button('Run verification').props.disabled, true);
+  mixedExercises.close();
   const missingExerciseHost = phoneComponent('../components/ExerciseDialog.tsx', {
     ...phoneExercise,
     settings: { hosts: [], presets: [] },
+    nativeHosts: [],
     nativeClient: { request: async () => { throw new Error('Exercise host is unavailable'); } },
   });
   await missingExerciseHost.flush();
   assert.match(missingExerciseHost.text(missingExerciseHost.tree), /Exercise host is unavailable/);
   assert.equal(missingExerciseHost.button('Create exercise').props.disabled, true);
   missingExerciseHost.close();
+  const hostCalls = [];
+  const crossHostExercise = phoneComponent('../components/ExerciseDialog.tsx', {
+    ...phoneExercise,
+    hostId: '',
+    nativeHosts: sitrepState.settings.hosts.filter((host) => host.kind !== 'local'),
+    nativeClient: { request: async (_method, host, action) => {
+      hostCalls.push([host, action]);
+      return { records: [], editable: true };
+    } },
+  });
+  await crossHostExercise.flush();
+  const hostSelect = crossHostExercise.find((node) => node.type === 'select' && node.props.value === 'other');
+  hostSelect.props.onChange({ target: { value: 'other' } });
+  await crossHostExercise.flush();
+  assert.deepEqual(hostCalls, [['other', 'list'], ['other', 'list']]);
+  crossHostExercise.close();
   let legacyRecord;
   responses.set('exerciseCapabilities', { codex: true, claude: false, antigravity: false, opencode: true });
   responses.set('listExercises', () => legacyRecord ? [legacyRecord] : []);
@@ -236,9 +266,11 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   responses.set('previewExercisePromotion', { contestantId, branch: 'main', revision: inspection.revision, ready: true });
   responses.set('archiveWorktree', undefined);
   responses.set('promoteExercise', () => { legacyRecord.promotion = { contestantId, branch: 'main', at: Date.now() }; });
-  const legacyExercise = phoneComponent('../components/ExerciseDialog.tsx', { ...phoneExercise, nativeClient: undefined }, { window: { agentHQ: api } });
+  const legacyExercise = phoneComponent('../components/ExerciseDialog.tsx', { ...phoneExercise, nativeClient: undefined, nativeHosts: undefined }, { window: { agentHQ: api } });
   await legacyExercise.flush();
   assert.equal(legacyExercise.button('Launch exercise').props.disabled, true);
+  legacyExercise.find((node) => node.type === 'select' && node.props.value === session.hostId).props.onChange({ target: { value: session.hostId } });
+  await legacyExercise.flush();
   // Changing a provider on the form is preserved when capabilities refresh.
   const providerSelect = legacyExercise.all().find((node) => node.type === 'select' && node.props.value === 'opencode');
   providerSelect.props.onChange({ target: { value: 'claude' } }); await legacyExercise.flush();

@@ -95,10 +95,11 @@ function appendSessionTool(panel) {
   shelf.append(panel);
 }
 
-function setLocalPresets(select, provider, workspace) {
-  const localIds = new Set(workspace?.settings?.hosts?.filter(host => host.enabled && host.kind === 'local').map(host => host.id));
-  const presets = workspace?.settings?.presets?.filter(preset => preset.provider === provider && (!preset.hostId || localIds.has(preset.hostId))) || [];
+function setExercisePresets(select, provider, workspace, hostId) {
+  const presets = workspace?.settings?.presets?.filter(preset => preset.provider === provider && (!preset.hostId || preset.hostId === hostId)) || [];
+  const current = select.value;
   select.replaceChildren(new Option('Default provider command', ''), ...presets.map(preset => new Option(preset.name, preset.id)));
+  if (presets.some(preset => preset.id === current)) select.value = current;
 }
 
 function mountSitRep(workspace) {
@@ -388,20 +389,23 @@ function mountExercises(workspace) {
   const panel = document.createElement('details');
   panel.id = 'joint-exercises';
   panel.innerHTML = `<summary>Joint Exercises</summary>
-  <p data-read-only hidden>Exercise history is read-only while this workspace or its backup contains Electron exercises.</p><form>
-    <p>Dispatch two or three contestants in separate local worktrees at one Git commit.</p>
+  <label>Exercise <select data-exercises></select></label>
+  <p data-read-only hidden>Exercise history is available for inspection.</p><form>
+    <p>Dispatch two or three contestants in separate worktrees at one Git commit.</p>
     <label>Exercise title <input name="title" required maxlength="100"></label>
     <label>Primary checkout <input name="repository" required maxlength="4096"></label>
     <label>Base ref <input name="baseRef" value="HEAD" required maxlength="200"></label>
     <label>Shared task <textarea name="prompt" rows="3" required maxlength="12000"></textarea></label>
     <label>Optional verification command <input name="testCommand" maxlength="500"></label>
     <div data-setup></div><button type="submit">Create exercise</button>
-  </form><label>Saved exercise <select data-exercises></select></label>
+  </form>
   <button type="button" data-refresh>Refresh saved exercises</button>
   <button type="button" data-cancel>Cancel remaining dispatch</button>
   <button type="button" data-discard disabled>Cancel promotion review</button>
   <pre role="status" style="white-space:pre-wrap"></pre><div data-comparison></div>`;
   const form = panel.querySelector('form');
+  let exerciseHost;
+  const refreshPresets = [];
   for (let index = 1; index <= 3; index++) {
     const fields = document.createElement('fieldset');
     fields.innerHTML = `<legend>Contestant ${index}${index === 3 ? ' (optional)' : ''}</legend>
@@ -410,9 +414,10 @@ function mountExercises(workspace) {
       <label>Rules of Engagement <select name="roe${index}"><option value="">Use launch default</option><option value="gated">Gated</option><option value="provider-default">Provider default</option><option value="full">Full</option></select></label>`;
     form.querySelector('[data-setup]').append(fields);
     const provider = form.elements[`provider${index}`];
-    const presets = () => setLocalPresets(form.elements[`preset${index}`], provider.value, workspace);
+    const presets = () => setExercisePresets(form.elements[`preset${index}`], provider.value, workspace, exerciseHost);
     if (index === 2) provider.value = 'claude';
     provider.onchange = presets;
+    refreshPresets.push(presets);
     presets();
   }
   const select = panel.querySelector('[data-exercises]');
@@ -423,19 +428,25 @@ function mountExercises(workspace) {
   comparison.style.cssText = 'display:grid;gap:1rem;grid-template-columns:repeat(auto-fit,minmax(min(26ch,100%),1fr));';
   let records = [];
   let editable = null;
+  let readOnly = [];
   let busy = false;
   let approval;
   let snapshots = new Map();
   const request = (action, input = null) => invoke('exercise_tool', { action, input });
   const selected = () => records.find(row => row.id === select.value);
-  const updateRecords = (view) => ({ records, editable } = view);
+  const updateRecords = (view) => {
+    ({ records, editable, readOnly, hostId: exerciseHost } = view);
+    for (const refresh of refreshPresets) refresh();
+  };
   function render() {
     const exercise = selected();
+    const canEdit = editable && !readOnly.includes(exercise?.id);
     const promotion = exercise?.promotionAttempt || exercise?.promotion;
-    cancel.disabled = busy || !editable || !exercise || exercise.state === 'cancelled' || Boolean(promotion);
+    cancel.disabled = busy || !canEdit || !exercise || exercise.state === 'cancelled' || Boolean(promotion);
     discard.disabled = busy || !approval;
-    form.hidden = cancel.hidden = discard.hidden = !editable;
-    panel.querySelector('[data-read-only]').hidden = editable !== false;
+    form.hidden = !editable || Boolean(exercise);
+    cancel.hidden = discard.hidden = !canEdit;
+    panel.querySelector('[data-read-only]').hidden = editable !== false && !readOnly.includes(exercise?.id);
     for (const node of [select, panel.querySelector('[data-refresh]')]) node.disabled = busy;
     for (const node of form.elements) node.disabled = busy || !editable;
     comparison.replaceChildren();
@@ -459,10 +470,10 @@ function mountExercises(workspace) {
         node.onclick = () => run(action, { id: exercise.id, contestantId: item.id, ...extra });
         card.append(node);
       };
-      if (editable && item.state === 'queued' && !promotion && exercise.state !== 'cancelled') button('Launch contestant', 'launch');
-      if (editable && item.state === 'launching') button('Reconcile launch', 'reconcile');
+      if (canEdit && item.state === 'queued' && !promotion && exercise.state !== 'cancelled') button('Launch contestant', 'launch');
+      if (canEdit && item.state === 'launching') button('Reconcile launch', 'reconcile');
       if (item.state === 'launched') button('Inspect changes', 'inspect');
-      if (editable && item.state === 'launched') {
+      if (canEdit && item.state === 'launched') {
         if (!item.markedComplete && !promotion) button('Mark complete', 'complete');
         if (!promotion && !item.evidence?.checking) button('Run verification', 'verify');
         if (item.evidence?.checking) details.textContent += '\n\nPrevious verification outcome is unresolved; the command will not be rerun.';
@@ -486,9 +497,10 @@ function mountExercises(workspace) {
       if (action === 'inspect' || action === 'verify') snapshots.set(input.contestantId, result);
       if (action === 'archive') snapshots.delete(input.contestantId);
       updateRecords(action === 'list' ? result : await request('list'));
-      const current = action === 'create' ? result.id : input?.id || select.value;
+      const current = action === 'create' ? result.id : input?.id ?? (select.options.length ? select.value : null);
       select.replaceChildren(...records.map(record => new Option(`${record.title} · ${record.state}`, record.id)));
-      if (records.some(record => record.id === current)) select.value = current;
+      if (editable) select.add(new Option('New exercise', ''));
+      if ([...select.options].some(option => option.value === current)) select.value = current;
       if (action === 'preview' || action === 'promote') {
         if (result.reviewToken) approval = { token: result.reviewToken, contestantId: input.contestantId };
         status.textContent = `${result.applied ? 'Exact result staged in the target; commit it manually.' : approval ? 'Ready for your explicit promotion approval.' : 'Promotion not available.'}\n${result.target} · ${result.branch} · ${result.headCommit}\n${result.paths} changed path(s) · ${result.patchBytes} bytes`;
@@ -496,7 +508,7 @@ function mountExercises(workspace) {
       else if (action === 'cancelReview') status.textContent = 'Promotion review cancelled. No changes were staged.';
       else if (action === 'archive') status.textContent = 'Inactive, clean, merged loser archived.';
       else if (selected()) status.textContent = `${selected().repository} · base ${selected().baseCommit}`;
-      else status.textContent = 'No saved exercises on the local host.';
+      else status.textContent = records.length ? '' : 'No saved exercises on this host.';
     } catch (error) {
       status.textContent = String(error);
       if (['launch', 'promote', 'archive', 'verify'].includes(action)) {

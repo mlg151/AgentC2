@@ -586,8 +586,10 @@ impl WorkspaceStore {
     /// private exercise records or recovery markers in it or its backup.
     pub fn exercise_records(&self) -> io::Result<Vec<Value>> {
         let _lock = self.acquire_commit_lock()?;
-        self.check_exercise_isolation()?;
-        Ok(self.read_exercise_journal()?.unwrap_or_default())
+        let (_, legacy) = self.exercise_workspace_records()?;
+        let records = self.read_exercise_journal()?.unwrap_or_default();
+        Self::check_exercise_isolation(&legacy, &records)?;
+        Ok(records)
     }
 
     pub fn begin_exercise_dispatch(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
@@ -597,21 +599,22 @@ impl WorkspaceStore {
     }
 
     /// Read the active workspace's v1 exercise history alongside the Rust journal.
-    /// Legacy rows in either workspace generation keep the existing dispatch fence.
-    pub fn exercise_view(&self) -> io::Result<(Vec<Value>, bool)> {
+    /// Both workspace generations reserve the legacy exercise and worktree IDs.
+    pub fn exercise_view(&self) -> io::Result<(Vec<Value>, bool, HashSet<String>)> {
         let _lock = self.acquire_commit_lock()?;
-        let (mut records, legacy_present) = self.exercise_workspace_records()?;
+        let (mut records, reserved) = self.exercise_workspace_records()?;
+        let native = self.read_exercise_journal()?.unwrap_or_default();
+        let editable = Self::check_exercise_isolation(&reserved, &native).is_ok();
         let mut ids = records
             .iter()
             .filter_map(|record| record["id"].as_str().map(str::to_owned))
             .collect::<HashSet<_>>();
         records.extend(
-            self.read_exercise_journal()?
-                .unwrap_or_default()
+            native
                 .into_iter()
                 .filter(|record| ids.insert(record["id"].as_str().unwrap_or_default().to_owned())),
         );
-        Ok((records, !legacy_present))
+        Ok((records, editable, reserved))
     }
 
     /// Insert or compare-and-swap in the Rust-only journal. No fallback to an
@@ -625,10 +628,12 @@ impl WorkspaceStore {
             return Err(invalid_input("Invalid exercise record"));
         }
         let _lock = self.acquire_commit_lock()?;
-        self.check_exercise_isolation()?;
+        let (_, reserved) = self.exercise_workspace_records()?;
         let existing = self.read_exercise_journal()?;
         let first = existing.is_none();
         let mut records = existing.unwrap_or_default();
+        Self::check_exercise_isolation(&reserved, &records)?;
+        Self::check_exercise_isolation(&reserved, std::slice::from_ref(&next))?;
         if records
             .iter()
             .find(|record| record["id"].as_str() == Some(id))
@@ -665,19 +670,28 @@ impl WorkspaceStore {
         Ok(())
     }
 
-    fn check_exercise_isolation(&self) -> io::Result<()> {
-        let (_, legacy_present) = self.exercise_workspace_records()?;
-        if legacy_present {
+    fn check_exercise_isolation(reserved: &HashSet<String>, native: &[Value]) -> io::Result<()> {
+        if native
+            .iter()
+            .flat_map(Self::exercise_ids)
+            .any(|id| reserved.contains(id))
+        {
             return Err(invalid_data(
-                "Exercise changes are unavailable: the workspace or backup contains legacy exercise rows",
+                "Exercise changes are unavailable: legacy exercise rows reserve an overlapping ID",
             ));
         }
         Ok(())
     }
 
-    fn exercise_workspace_records(&self) -> io::Result<(Vec<Value>, bool)> {
+    fn exercise_ids(record: &Value) -> impl Iterator<Item = &str> {
+        std::iter::once(record)
+            .chain(record["contestants"].as_array().into_iter().flatten())
+            .filter_map(|row| row["id"].as_str())
+    }
+
+    fn exercise_workspace_records(&self) -> io::Result<(Vec<Value>, HashSet<String>)> {
         let mut records = Vec::new();
-        let mut legacy_present = false;
+        let mut reserved = HashSet::new();
         for (index, path) in [&self.file, &self.directory.join(BACKUP_FILE)]
             .into_iter()
             .enumerate()
@@ -700,7 +714,7 @@ impl WorkspaceStore {
                 continue;
             };
             let rows = rows.as_array().ok_or_else(unreadable)?;
-            legacy_present |= !rows.is_empty();
+            reserved.extend(rows.iter().flat_map(Self::exercise_ids).map(str::to_owned));
             if index == 0 {
                 let mut ids = HashSet::new();
                 records.extend(
@@ -717,7 +731,7 @@ impl WorkspaceStore {
                 );
             }
         }
-        Ok((records, legacy_present))
+        Ok((records, reserved))
     }
 
     fn read_exercise_journal(&self) -> io::Result<Option<Vec<Value>>> {
@@ -3391,7 +3405,10 @@ mod tests {
             std::fs::read(&backup).unwrap(),
         ];
         assert!(store.exercise_records().unwrap().is_empty());
-        assert_eq!(store.exercise_view().unwrap(), (Vec::new(), true));
+        assert_eq!(
+            store.exercise_view().unwrap(),
+            (Vec::new(), true, HashSet::new())
+        );
         let phases = [
             json!({"contestants":[{"state":"launching","dispatchAttempt":true}]}),
             json!({"contestants":[{"state":"launched","evidence":{"checking":"pending"}}]}),
@@ -3458,7 +3475,10 @@ const old = require(path.join(source, 'exercises.cjs')).createExercises({
             if index == 0 {
                 visible.insert(0, deployed.clone());
             }
-            assert_eq!(store.exercise_view().unwrap(), (visible, false));
+            let (records, editable, reserved) = store.exercise_view().unwrap();
+            assert_eq!(records, visible);
+            assert!(!editable);
+            assert!(reserved.contains(deployed["id"].as_str().unwrap()));
             assert!(
                 store
                     .exercise_records()
@@ -3480,6 +3500,32 @@ const old = require(path.join(source, 'exercises.cjs')).createExercises({
             drop(store);
             std::fs::write(snapshot, &original[index]).unwrap();
         }
+        legacy["exercises"] = json!([deployed]);
+        let deployed_bytes = serde_json::to_vec(&legacy).unwrap();
+        std::fs::write(&primary, &deployed_bytes).unwrap();
+        std::fs::write(&backup, &deployed_bytes).unwrap();
+        let store = WorkspaceStore::open(&primary).unwrap();
+        let (records, editable, reserved) = store.exercise_view().unwrap();
+        assert!(editable);
+        assert_eq!(&records[0], &deployed);
+        assert_eq!(&records[1..], expected.as_slice());
+        assert!(reserved.contains(deployed["id"].as_str().unwrap()));
+        let mut candidate = json!({"version":1,"id":"d".repeat(32),"contestants":[{"id":deployed["contestants"][0]["id"],"state":"queued"}]});
+        let candidate_id = candidate["id"].as_str().unwrap().to_owned();
+        assert!(
+            store
+                .save_exercise(&candidate_id, None, candidate.clone())
+                .is_err()
+        );
+        candidate["contestants"][0]["id"] = json!("8".repeat(32));
+        let mut with_candidate = expected.clone();
+        with_candidate.insert(0, candidate.clone());
+        store.save_exercise(&candidate_id, None, candidate).unwrap();
+        assert_eq!(std::fs::read(&primary).unwrap(), deployed_bytes);
+        assert_eq!(std::fs::read(&backup).unwrap(), deployed_bytes);
+        drop(store);
+        std::fs::write(&primary, &original[0]).unwrap();
+        std::fs::write(&backup, &original[1]).unwrap();
         let store = WorkspaceStore::open(&primary).unwrap();
         let pending = &expected[0];
         let mut acknowledged = pending.clone();
@@ -3491,7 +3537,7 @@ const old = require(path.join(source, 'exercises.cjs')).createExercises({
         assert!(interrupted.is_err());
         drop(store);
         let store = WorkspaceStore::open(&primary).unwrap();
-        assert_eq!(store.exercise_records().unwrap(), expected);
+        assert_eq!(store.exercise_records().unwrap(), with_candidate);
         std::fs::write(&journal, b"torn").unwrap();
         assert!(store.exercise_records().is_err());
         // This removes only the test-owned disposable journal, not a real user's file.

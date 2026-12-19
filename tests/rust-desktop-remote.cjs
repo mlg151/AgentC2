@@ -482,6 +482,7 @@ for label, role, action in json.loads(sys.argv[2]):
         assert.ok(await reviewFault.isEnabled());
         await reviewFault.click();
         await loopReview.getByText('Repeated fixture failure · interrupted', { exact: true }).waitFor();
+        await until('fault review finishes in the paired browser', () => reviewFault.isEnabled());
         await page.screenshot({ path: path.join(evidence, 'production-phone-loop-breaker.png') });
         await allSessions.click();
         await page.locator('.phone-session-row').filter({ hasText: exerciseTitle }).click();
@@ -1871,7 +1872,7 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
       await withPhone(async (connected, rpc, reply) => {
         assert.ok(connected.capabilities.includes('exercise:tool'));
         assert.equal((await rpc('exercise:tool', ['local', 'list', {}])).editable, true);
-        assert.match((await reply('exercise:tool', ['missing', 'create', draft])).error, /local Linux host/);
+        assert.match((await reply('exercise:tool', ['missing', 'create', draft])).error, /enabled Linux session host/);
         const createId = randomUUID();
         const exercise = await rpc('exercise:tool', ['local', 'create', draft], createId);
         assert.deepEqual(await rpc('exercise:tool', ['local', 'create', draft], createId), exercise);
@@ -1919,13 +1920,75 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
         }
       });
       console.log('PASS paired phone creates, launches, verifies, and promotes an isolated Joint Exercise with scoped approval');
+      if (remoteFixture) await withPhone(async (connected, rpc, reply) => {
+        assert.ok(connected.capabilities.includes('exercise:ssh'));
+        const hit = (...args) => run('ssh', ...sshArgs(), args.map(shellWord).join(' '));
+        const repository = remoteFixture.repository;
+        hit('git', '-C', repository, 'add', '--all');
+        hit('git', '-C', repository, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Preserve reviewed fixture OpOrder');
+        assert.equal(hit('git', '-C', repository, 'status', '--porcelain'), '');
+        const originalReadme = hit('cat', path.join(repository, 'README.md'));
+        const definition = { ...draft, title: 'Reviewed SSH exercise', repository,
+          contestants: draft.contestants.map((item) => ({ ...item, presetId: 'phone-ssh-preset' })) };
+        const exercise = await rpc('exercise:tool', ['primary', 'create', definition]);
+        assert.equal(exercise.hostId, 'primary');
+        const inputs = exercise.contestants.map((item) => ({ id: exercise.id, contestantId: item.id }));
+        const launched = [];
+        for (const [index, input] of inputs.entries()) {
+          const result = await rpc('exercise:tool', ['primary', 'launch', input]);
+          const contestant = result.contestants[index];
+          assert.equal(contestant.state, 'launched', contestant.error);
+          launched.push(contestant.name);
+        }
+        const [selected, loser] = inputs;
+        const winnerPane = sshTmux('display-message', '-p', '-t', launched[0], '#{pane_pid}');
+        const sidecar = path.join(directory, 'rust-exercises.json');
+        const dispatched = JSON.parse(readFileSync(sidecar, 'utf8'));
+        const uncertain = dispatched.find((item) => item.id === exercise.id).contestants[0];
+        uncertain.state = 'launching';
+        uncertain.name = '';
+        writeFileSync(sidecar, JSON.stringify(dispatched));
+        const reconciled = await rpc('exercise:tool', ['primary', 'reconcile', selected]);
+        assert.equal(reconciled.contestants[0].name, launched[0]);
+        assert.equal(sshTmux('display-message', '-p', '-t', launched[0], '#{pane_pid}'), winnerPane);
+        const expected = 'Reviewed SSH exercise result';
+        await editSshWorktree(selected.contestantId, expected);
+        await rpc('exercise:tool', ['primary', 'complete', selected]);
+        const verified = await rpc('exercise:tool', ['primary', 'verify', selected]);
+        assert.equal(verified.test.exitCode, 0);
+        assert.match(verified.patch, /Reviewed SSH exercise result/);
+        assert.match((await reply('exercise:tool', ['local', 'preview', selected])).error, /unavailable on the selected route/);
+        const review = await rpc('exercise:tool', ['primary', 'preview', selected]);
+        const applied = await rpc('exercise:tool', ['primary', 'promote', { ...selected, reviewToken: review.reviewToken }]);
+        assert.equal(applied.applied, true);
+        assert.equal(hit('git', '-C', repository, 'status', '--porcelain'), 'M  README.md');
+        assert.equal(hit('cat', path.join(repository, 'README.md')), `${originalReadme}\n${expected}`);
+        for (const name of launched) {
+          const handle = await rpc('terminal:open', [name, 90, 25, 'primary']);
+          await rpc('terminal:ready', [handle]);
+          await rpc('terminal:take', [handle]);
+          await rpc('stop', [name, 'primary']);
+        }
+        const unselected = await rpc('exercise:tool', ['primary', 'inspect', loser]);
+        await rpc('exercise:tool', ['primary', 'archive', { ...loser, headCommit: unselected.headCommit }]);
+        console.log('PASS paired phone launches, reconciles, verifies, promotes, and archives on the Docker SSH exercise host');
+      });
     } else await withPhone(async (_connected, rpc, reply) => {
       const view = await rpc('exercise:tool', ['local', 'list', {}]);
-      assert.equal(view.editable, false);
+      assert.equal(view.editable, true);
+      assert.deepEqual(view.readOnly, [legacyExercises[0].id]);
       assert.deepEqual(view.records, legacyExercises);
       const input = { id: legacyExercises[0].id, contestantId };
       assert.match((await rpc('exercise:tool', ['local', 'inspect', input])).patch, /fixture branch patch/);
       assert.match((await reply('exercise:tool', ['local', 'verify', input])).error, /read-only/);
+      const newExercise = await rpc('exercise:tool', ['local', 'create', {
+        title: 'New exercise after upgrading', repository: legacyExercises[0].repository,
+        baseRef: 'HEAD', prompt: 'Inspect the upgraded fixture', testCommand: '',
+        contestants: Array.from({ length: 2 }, () => ({ provider: 'codex', presetId: 'phone-test-preset', roeProfile: '' })),
+      }]);
+      assert.equal(newExercise.hostId, 'local');
+      assert.ok((await rpc('exercise:tool', ['local', 'list', {}])).records.some((record) => record.id === newExercise.id));
+      assert.deepEqual(JSON.parse(readFileSync(workspacePath, 'utf8')).exercises, legacyExercises);
     });
     await checkPhoneUi(newCookie, transcriptBefore.session.title, terminalName, title, contestantTitle, loopTitle, rustExerciseId);
     await withPhone(async (_connected, rpc) => {

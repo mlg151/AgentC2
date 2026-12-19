@@ -1185,6 +1185,10 @@ async fn serve_inner(
                 bootstrap
                     .capabilities
                     .push(terminals::exercises::RPC.into());
+                bootstrap.capabilities.push("exercise:ssh".into());
+                if cfg!(target_os = "linux") {
+                    bootstrap.capabilities.push("exercise:local".into());
+                }
             }
         }
     }

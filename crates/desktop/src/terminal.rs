@@ -480,15 +480,6 @@ pub(super) fn check_host_preset(
     Ok(())
 }
 
-/// Isolated tools use the local host service; do not borrow an SSH preset.
-pub(super) fn validate_local_preset(
-    workspace: &Option<crate::WorkspaceHandle>,
-    preset_id: Option<&str>,
-    provider: &str,
-) -> Result<(), String> {
-    check_local_preset(&launch_settings(workspace)?, preset_id, provider)
-}
-
 fn check_local_preset(
     settings: &serde_json::Value,
     preset_id: Option<&str>,

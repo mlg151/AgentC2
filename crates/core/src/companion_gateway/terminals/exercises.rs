@@ -9,6 +9,7 @@ pub(in crate::companion_gateway) const RPC: &str = "exercise:tool";
 
 pub struct PhoneExerciseRequest {
     pub device_id: String,
+    pub ssh: Option<(String, u16)>,
     pub action: String,
     pub input: Value,
 }
@@ -29,7 +30,7 @@ impl Terminals {
     }
 
     pub(in crate::companion_gateway) fn supports_exercises(&self) -> bool {
-        cfg!(target_os = "linux") && self.exercise.get().is_some()
+        self.exercise.get().is_some()
     }
 
     async fn exercise_action(
@@ -51,13 +52,14 @@ impl Terminals {
             .map_err(|error| error.to_string())?;
         let route = ConfiguredRoute::enabled(&hosts)
             .into_iter()
-            .find(|route| route.ssh.is_none() && route.id == host)
-            .ok_or("Joint Exercises require an enabled local Linux host")?;
+            .find(|route| route.id == host && (cfg!(target_os = "linux") || route.ssh.is_some()))
+            .ok_or("Joint Exercises need an enabled Linux session host")?;
         let chat_available = chats
             .and_then(|chats| chats.host(Some(&host)).ok())
             .is_some_and(|registry| registry.available());
         let terminals = Arc::clone(self);
         let device_id = authority.device_id.clone();
+        let ssh = route.ssh.clone();
         let access = LaunchAuthorization {
             current: Box::new(move || {
                 let _authorized = authority.check()?;
@@ -71,6 +73,7 @@ impl Terminals {
         let result = handler(
             PhoneExerciseRequest {
                 device_id,
+                ssh,
                 action,
                 input,
             },

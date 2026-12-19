@@ -5,17 +5,19 @@ import type { CompanionClient } from '../companion/client';
 import { Modal } from './Modal';
 
 type Choice = ExerciseInput['contestants'][number];
-type NativeExerciseView = { records: ExerciseRecord[]; editable: boolean };
+type NativeExerciseView = { records: ExerciseRecord[]; editable: boolean; readOnly?: string[] };
 type PromotionPreview = ExercisePromotionPreview & { reviewToken?: string; applied?: boolean; reason?: string };
 const providers: Exclude<Provider, 'terminal'>[] = ['codex', 'claude', 'antigravity', 'opencode'];
 
-export function ExerciseDialog({ settings, hostId, nativeClient, onClose, onLaunched }: { settings: Settings; hostId: string; nativeClient?: CompanionClient; onClose: () => void; onLaunched: () => void }) {
-  const hosts = settings.hosts.filter((host) => host.enabled && (!nativeClient || host.kind === 'local'));
+export function ExerciseDialog({ settings, hostId, nativeClient, nativeHosts, onClose, onLaunched }: { settings: Settings; hostId: string; nativeClient?: CompanionClient; nativeHosts?: Settings['hosts']; onClose: () => void; onLaunched: () => void }) {
+  const hosts = nativeHosts || settings.hosts.filter((host) => host.enabled);
   const [records, setRecords] = useState<ExerciseRecord[]>([]);
   const [editable, setEditable] = useState<boolean | null>(nativeClient ? null : true);
+  const [readOnly, setReadOnly] = useState<string[]>([]);
   const [selectedId, setSelectedId] = useState('');
   const [title, setTitle] = useState('Joint exercise');
-  const [target, setTarget] = useState(nativeClient && !hosts.some((host) => host.id === hostId) ? hosts[0]?.id || '' : hostId);
+  const [target, setTarget] = useState(nativeClient && !hosts.some((host) => host.id === hostId)
+    ? (hosts.find((host) => host.kind === 'local') || hosts[0])?.id || '' : hostId);
   const [repository, setRepository] = useState('');
   const [baseRef, setBaseRef] = useState('HEAD');
   const [prompt, setPrompt] = useState('');
@@ -29,12 +31,14 @@ export function ExerciseDialog({ settings, hostId, nativeClient, onClose, onLaun
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const record = records.find((item) => item.id === selectedId);
+  const canEdit = editable && !readOnly.includes(selectedId);
   const native = <T,>(action: string, input: object = {}) =>
     nativeClient!.request<T>('exercise:tool', record?.hostId || target, action, input);
   async function reload() {
     if (nativeClient) {
       const next = await native<NativeExerciseView>('list');
       setEditable(next.editable);
+      setReadOnly(next.readOnly || []);
       setRecords(next.records);
     } else {
       setRecords(await window.agentHQ!.listExercises());
@@ -46,6 +50,17 @@ export function ExerciseDialog({ settings, hostId, nativeClient, onClose, onLaun
     onClose();
   }
   useEffect(() => { void reload().catch((cause) => setError(String(cause))); }, []);
+  function chooseHost(next: string) {
+    setTarget(next);
+    if (!nativeClient) return;
+    setSelectedId(''); setInspections({}); setPreview(null);
+    void perform(async () => {
+      const view = await nativeClient.request<NativeExerciseView>('exercise:tool', next, 'list', {});
+      setEditable(view.editable);
+      setReadOnly(view.readOnly || []);
+      setRecords(view.records);
+    }, false);
+  }
   useEffect(() => {
     let current = true;
     setCapabilities(null);
@@ -103,9 +118,9 @@ export function ExerciseDialog({ settings, hostId, nativeClient, onClose, onLaun
     <div className="dialog-form exercise-dialog">
       <div className="dialog-heading"><div><h2>Joint Exercises</h2><p>Give the same task to isolated agents, verify their work, then choose a result to promote.</p></div><button className="icon-button" onClick={close} aria-label="Close">×</button></div>
       <label>Exercise<select value={selectedId} onChange={(event) => { setSelectedId(event.target.value); setInspections({}); setPreview(null); }}><option value="">New exercise</option>{records.map((item) => <option value={item.id} key={item.id}>{item.title} · {item.state} · {new Date(item.createdAt).toLocaleString()}</option>)}</select></label>
-      {nativeClient && editable === false ? <p role="status">Saved Electron exercises are available for inspection.</p> : null}
+      {nativeClient && (editable === false || readOnly.includes(selectedId)) ? <p role="status">Saved Electron exercises are available for inspection.</p> : null}
       {!record ? <form className="dialog-form" onSubmit={(event) => void create(event)}>
-        <div className="form-grid"><label>Title<input value={title} maxLength={100} onChange={(event) => setTitle(event.target.value)} required /></label><label>Host<select value={target} onChange={(event) => setTarget(event.target.value)}>{hosts.map((host) => <option key={host.id} value={host.id}>{host.name}</option>)}</select></label></div>
+        <div className="form-grid"><label>Title<input value={title} maxLength={100} onChange={(event) => setTitle(event.target.value)} required /></label><label>Host<select value={target} disabled={busy} onChange={(event) => chooseHost(event.target.value)}>{hosts.map((host) => <option key={host.id} value={host.id}>{host.name}</option>)}</select></label></div>
         <label>Primary Git checkout<input value={repository} onChange={(event) => setRepository(event.target.value)} required placeholder="/home/user/project" /></label>
         <label>Base ref<input value={baseRef} onChange={(event) => setBaseRef(event.target.value)} required maxLength={200} /></label>
         <label>Identical task for every contestant<textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} rows={4} maxLength={12000} required /></label>
@@ -125,13 +140,13 @@ export function ExerciseDialog({ settings, hostId, nativeClient, onClose, onLaun
         <details><summary>Shared task and verification command</summary><pre>{record.prompt}</pre><code>{record.testCommand || 'No command selected'}</code></details>
         <div className="inline-actions">
           {!nativeClient ? <button disabled={busy || !['partial', 'launching'].includes(record.state)} onClick={() => void perform(async () => { await window.agentHQ!.retryExercise(record.id); onLaunched(); })}>Retry failed launches</button> : null}
-          <button disabled={busy || !editable || Boolean(record.promotionAttempt) || !['running', 'partial', 'launching'].includes(record.state)} onClick={() => void perform(() => nativeClient ? native('cancel', { id: record.id }) : window.agentHQ!.cancelExercise(record.id))}>Cancel remaining dispatch</button>
+          <button disabled={busy || !canEdit || Boolean(record.promotionAttempt) || !['running', 'partial', 'launching'].includes(record.state)} onClick={() => void perform(() => nativeClient ? native('cancel', { id: record.id }) : window.agentHQ!.cancelExercise(record.id))}>Cancel remaining dispatch</button>
         </div>
         <div className="exercise-results">{record.contestants.map((item) => {
           const result = inspections[item.id];
           const owned = worktrees.find((tree) => tree.operationId === item.id);
           const evidence = nativeClient && result?.revision === item.evidence?.revision ? item.evidence : result?.evidence;
-          const nativeDispatch = nativeClient && editable && (item.state === 'launching' ||
+          const nativeDispatch = nativeClient && canEdit && (item.state === 'launching' ||
             (item.state === 'queued' && !record.promotion && !record.promotionAttempt && record.state !== 'cancelled'));
           const checking = Boolean(item.evidence && 'checking' in item.evidence);
           const pendingWinner = record.promotionAttempt?.contestantId;
@@ -143,21 +158,21 @@ export function ExerciseDialog({ settings, hostId, nativeClient, onClose, onLaun
               onLaunched();
             })}>{item.state === 'queued' ? 'Launch contestant' : 'Reconcile launch'}</button> : null}
             {item.state === 'launched' ? <>
-              <div className="inline-actions"><button disabled={busy} onClick={() => void inspect(record, item.id, false)}>Inspect diff</button><button disabled={busy || !editable || item.markedComplete} onClick={() => void perform(() => nativeClient ? native('complete', { id: record.id, contestantId: item.id }) : window.agentHQ!.markExerciseComplete(record.id, item.id))}>{item.markedComplete ? 'Marked complete' : 'Mark complete'}</button><button disabled={busy || !editable || checking || Boolean(pendingWinner)} onClick={() => void inspect(record, item.id, true)}>Run verification</button></div>
+              <div className="inline-actions"><button disabled={busy} onClick={() => void inspect(record, item.id, false)}>Inspect diff</button><button disabled={busy || !canEdit || item.markedComplete} onClick={() => void perform(() => nativeClient ? native('complete', { id: record.id, contestantId: item.id }) : window.agentHQ!.markExerciseComplete(record.id, item.id))}>{item.markedComplete ? 'Marked complete' : 'Mark complete'}</button><button disabled={busy || !canEdit || checking || Boolean(pendingWinner)} onClick={() => void inspect(record, item.id, true)}>Run verification</button></div>
               {result ? <><p><code>{result.branch}</code> · {result.patchBytes} patch bytes · {result.active ? 'session active' : 'session stopped'}</p>{result.warnings.map((warning) => <p key={warning} role="alert">{warning}</p>)}{result.untracked.length ? <p>Untracked: {result.untracked.join(', ')}</p> : null}<pre className="exercise-diff">{result.patch || 'No tracked diff'}</pre>{result.patchTruncated ? <small>Diff display truncated. Review full changes in Git.</small> : null}</> : null}
               <p>Verification: {checking ? 'Outcome unresolved' : evidence ? evidence.test ? `${evidence.test.command} · ${evidence.test.timedOut ? 'timed out' : `exit ${evidence.test.exitCode}`} · ${evidence.test.durationMs} ms` : 'Explicit completion; no command selected' : item.evidence ? 'Evidence needs a fresh inspection' : 'Not run'}</p>
               {evidence?.test ? <pre>{evidence.test.output}</pre> : null}
               <p>Cost: unavailable · Elapsed run time: unavailable</p>
-              <button disabled={busy || !editable || !result || !evidence || Boolean(result.warnings.length) || Boolean(record.promotion) || Boolean(pendingWinner && pendingWinner !== item.id)} onClick={() => void perform(async () => {
+              <button disabled={busy || !canEdit || !result || !evidence || Boolean(result.warnings.length) || Boolean(record.promotion) || Boolean(pendingWinner && pendingWinner !== item.id)} onClick={() => void perform(async () => {
                 const next: PromotionPreview = nativeClient ? await native<PromotionPreview>('preview', { id: record.id, contestantId: item.id }) : await window.agentHQ!.previewExercisePromotion(record.id, item.id);
                 setPreview(next.applied ? null : next);
               }, Boolean(nativeClient))}>{pendingWinner === item.id ? 'Reconcile promotion' : 'Preview promotion'}</button>
               {record.promotion && record.promotion.contestantId !== item.id ? <p>Cleanup: {owned ? owned.state === 'archived' ? 'archived' : owned.status.active ? 'session active; stop it separately' : owned.status.dirty ? 'dirty worktree preserved' : owned.status.merged ? 'eligible for archive' : 'unmerged worktree preserved' : 'refreshing ownership'}</p> : null}
-              {record.promotion && record.promotion.contestantId !== item.id && owned?.status.owned && !owned.status.active && owned.status.dirty === false && owned.status.merged === true ? <button disabled={busy || !editable || Boolean(nativeClient && !result?.headCommit)} onClick={() => void archiveLoser(record, item)}>Archive clean loser</button> : null}
+              {record.promotion && record.promotion.contestantId !== item.id && owned?.status.owned && !owned.status.active && owned.status.dirty === false && owned.status.merged === true ? <button disabled={busy || !canEdit || Boolean(nativeClient && !result?.headCommit)} onClick={() => void archiveLoser(record, item)}>Archive clean loser</button> : null}
             </> : null}
           </section>;
         })}</div>
-        {preview ? <section className="exercise-promotion"><h3>Promotion preview</h3><p><code>{preview.branch}</code> at <code>{preview.headCommit}</code> · {preview.paths} files · {preview.patchBytes} bytes</p><p>{preview.reason || 'Applies the reviewed tracked patch to the clean primary checkout. The changes remain staged for your commit.'}</p><button className="button-primary" disabled={busy || !editable || Boolean(record.promotion) || Boolean(nativeClient && !preview.reviewToken)} onClick={() => void perform(async () => {
+        {preview ? <section className="exercise-promotion"><h3>Promotion preview</h3><p><code>{preview.branch}</code> at <code>{preview.headCommit}</code> · {preview.paths} files · {preview.patchBytes} bytes</p><p>{preview.reason || 'Applies the reviewed tracked patch to the clean primary checkout. The changes remain staged for your commit.'}</p><button className="button-primary" disabled={busy || !canEdit || Boolean(record.promotion) || Boolean(nativeClient && !preview.reviewToken)} onClick={() => void perform(async () => {
           if (nativeClient) await native('promote', { id: record.id, contestantId: preview.contestantId, reviewToken: preview.reviewToken });
           else await window.agentHQ!.promoteExercise(record.id, preview.contestantId, preview.revision);
           setPreview(null);
