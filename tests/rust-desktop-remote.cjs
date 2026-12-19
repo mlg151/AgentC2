@@ -695,9 +695,7 @@ for label, role, action in json.loads(sys.argv[2]):
         await get('/api/v1/state', { Cookie: cookie }) === 200);
       assert.equal(await get('/api/v1/state'), 401);
       assert.equal((await health()).bootId, worker.bootId);
-      xdotool('windowsize', '--sync', window, '1000', '1040');
-      await click(window, 'Remote access');
-      await click(window, 'Quit AgentC2', true);
+      shortcut(window, 'ctrl+q');
       await until('updated Rust AppImage exits on request', async () => await offline() && !mappedWindow());
       updaterDesktopPid = undefined;
       console.log('PASS published Electron AppImage downloads and verifies Rust, replaces the installed image, and restarts with the existing pairing and worker');

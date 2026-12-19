@@ -112,7 +112,30 @@ case "mapped", "window-id":
     }
     exit(1)
 case "input":
-    NSRunningApplication(processIdentifier: pid)?.activate(options: [])
+    guard let running = NSRunningApplication(processIdentifier: pid) else { fail("Packaged app exited before keyboard input") }
+    running.activate(options: [])
+    let focusDeadline = Date(timeIntervalSinceNow: 3)
+    while NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+        guard Date() < focusDeadline else { fail("Packaged app did not take keyboard focus") }
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.025))
+    }
+    let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    guard let bounds = windows.first(where: { info in
+        info[kCGWindowOwnerPID as String] as? Int == Int(pid)
+            && info[kCGWindowLayer as String] as? Int == 0
+    })?[kCGWindowBounds as String] as? [String: Double],
+          let x = bounds["X"], let y = bounds["Y"], let width = bounds["Width"] else {
+        fail("Cannot find the packaged app window for terminal focus")
+    }
+    // Focus inside the terminal after the resize has replaced the tmux client.
+    let terminal = CGPoint(x: x + width / 2, y: y + 165)
+    for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+        guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: terminal, mouseButton: .left) else {
+            fail("Cannot create a terminal focus event")
+        }
+        event.postToPid(pid)
+    }
+    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.15))
     let keys: [(CGKeyCode, String)] = [(46, "m"), (0, "a"), (8, "c"), (35, "p"), (17, "t"), (16, "y"), (36, "")]
     for (code, text) in keys {
         for down in [true, false] {
@@ -121,6 +144,7 @@ case "input":
             if !unicode.isEmpty { event.keyboardSetUnicodeString(stringLength: unicode.count, unicodeString: unicode) }
             event.postToPid(pid)
         }
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.025))
     }
 case "resize":
     let app = AXUIElementCreateApplication(pid)
