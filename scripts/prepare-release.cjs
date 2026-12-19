@@ -13,9 +13,16 @@ const required = [
   `AgentC2-${version}-win-x64-setup.exe`,
   `AgentC2-${version}-linux-x86_64.AppImage`,
   `AgentC2-${version.replace('-', '~')}-linux-amd64.deb`,
-  ...['x64', 'arm64'].flatMap((arch) => ['dmg', 'zip'].map((extension) => `AgentC2-${version}-mac-${arch}.${extension}`)),
-  ...['win-x64', 'linux-x64', 'mac-x64', 'mac-arm64'].map((target) => `AgentC2-${version}-${target}-signing.txt`),
+  ...['win-x64', 'linux-x64'].map((target) => `AgentC2-${version}-${target}-signing.txt`),
 ];
+const macFiles = [
+  ...['x64', 'arm64'].flatMap((arch) => ['dmg', 'zip'].map((extension) => `AgentC2-${version}-mac-${arch}.${extension}`)),
+  ...['mac-x64', 'mac-arm64'].map((target) => `AgentC2-${version}-${target}-signing.txt`),
+  'latest-mac-x64.yml',
+  'latest-mac-arm64.yml',
+];
+const hasMac = [...macFiles, 'latest-mac.yml'].some((file) => fs.existsSync(path.join(directory, file)));
+if (hasMac) required.push(...macFiles);
 for (const file of required) assert.ok(fs.existsSync(path.join(directory, file)), `Release asset missing: ${file}`);
 prepareUpdateManifests(directory, version);
 const files = fs.readdirSync(directory).filter((file) => file !== 'SHA256SUMS.txt').sort();

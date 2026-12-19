@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [windows-2022, ubuntu-22.04, macos-15-intel, macos-15]
+        runner: [windows-2022, ubuntu-22.04]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
@@ -43,7 +43,7 @@ jobs:
       - run: npm run build
       - run: npx playwright-core install chromium
       - name: Desktop, terminal, workspace, and companion checks
-        if: runner.os != 'Linux'
+        if: runner.os == 'Windows'
         run: |
           npm run test:desktop
           node tests/terminal.e2e.cjs

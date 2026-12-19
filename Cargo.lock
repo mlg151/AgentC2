@@ -77,7 +77,7 @@ dependencies = [
  "agentc2-core",
  "agentc2-host",
  "dirs",
- "libc",
+ "portable-pty",
  "rusqlite",
  "serde",
  "serde_json",

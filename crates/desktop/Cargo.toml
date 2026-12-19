@@ -15,8 +15,6 @@ path = "src/main.rs"
 required-features = ["preview"]
 
 [dependencies]
-# flock(2) for the preview store's single-owner guard; already in the tree.
-libc = "0.2"
 agentc2-core = { path = "../core", optional = true }
 agentc2-host = { path = "../host", optional = true }
 dirs = { version = "7", optional = true }
@@ -28,6 +26,8 @@ tauri = { version = "2", default-features = false, features = ["wry"], optional 
 
 [dev-dependencies]
 tempfile = "3"
+# Native input must be proven on a real PTY, not a mock.
+portable-pty = "0.9"
 # The gateway backend tests drive a loopback v1 worker socket; the runtime
 # macros and timers are what `#[tokio::test]` needs.
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }

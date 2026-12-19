@@ -29,7 +29,13 @@ pub enum Route<'a> {
 pub struct Attachment {
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     master: Box<dyn MasterPty + Send>,
+    #[cfg(not(windows))]
     input: Box<dyn Write + Send>,
+    #[cfg(windows)]
+    input: Arc<Mutex<Box<dyn Write + Send>>>,
+    // Local only: the exact session the client is bound to, so a resize can be
+    // applied by the detached observer that actually owns the layout.
+    pub(crate) local_session: Option<LocalSession>,
     /// True only for a local tmux attachment, whose client exit code is the
     /// pane's exit evidence. An SSH attachment's client exit code is the ssh
     /// client's own status — a dropped connection must never be claimed as a
@@ -45,12 +51,11 @@ impl Attachment {
         cols: u16,
         rows: u16,
     ) -> PtyResult<Self> {
-        let verified_exit = matches!(route, Route::Local);
-        spawn(
-            attach_command(route, name, home)?,
-            dimensions(cols, rows),
-            verified_exit,
-        )
+        let size = dimensions(cols, rows);
+        match route {
+            Route::Local => open_local(tmux_command(route, home, true, &[])?, name, size),
+            Route::Ssh { .. } => spawn(attach_command(route, name, home)?, size, false),
+        }
     }
 
     /// Whether this attachment's exit code is pane-exit evidence (local tmux
@@ -60,16 +65,90 @@ impl Attachment {
     }
 
     pub fn reader(&self) -> PtyResult<Box<dyn Read + Send>> {
-        Ok(self.master.try_clone_reader()?)
+        let reader = self.master.try_clone_reader()?;
+        #[cfg(windows)]
+        let reader: Box<dyn Read + Send> = Box::new(CursorReader {
+            reader,
+            input: Arc::clone(&self.input),
+            bootstrap: Vec::new(),
+            checking: true,
+        });
+        Ok(reader)
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.input.write_all(bytes)?;
-        self.input.flush()
+        #[cfg(windows)]
+        let mut input = self.input.lock().unwrap();
+        #[cfg(not(windows))]
+        let input = &mut self.input;
+        input.write_all(bytes)?;
+        input.flush()
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> PtyResult<()> {
         Ok(self.master.resize(dimensions(cols, rows))?)
+    }
+
+    /// Size the local session. A client that holds the layout (attached and
+    /// focused) overrides the session size, so the stream releases it
+    /// (`tmux detach-client`) and resizes while no client holds it; the
+    /// replacement client then inherits this size. No-op for an SSH
+    /// attachment, whose layout belongs to the client on the other end.
+    pub(crate) fn resize_session(&self, cols: u16, rows: u16) -> PtyResult<()> {
+        let Some(local) = &self.local_session else {
+            return Ok(());
+        };
+        let size = dimensions(cols, rows);
+        local_output(
+            &local.tmux,
+            &[
+                "resize-window",
+                "-t",
+                &local.target,
+                "-x",
+                &size.cols.to_string(),
+                "-y",
+                &size.rows.to_string(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Release the client so the session layout is free to be set.
+    pub(crate) fn detach_client(&self) -> io::Result<()> {
+        let Some(local) = &self.local_session else {
+            return Ok(());
+        };
+        // `-s` releases this session's clients, including any a person has
+        // attached by hand. `detach-client` has no narrower target (its `-t` is
+        // a client, and this attachment does not track the client's tty), so
+        // the session scope is deliberate; it is the same release `tmux detach`
+        // performs and never touches another session.
+        let list = ["list-clients", "-t", &local.target, "-F", "#{client_name}"];
+        if local_output(&local.tmux, &list)?.trim().is_empty() {
+            return Ok(());
+        }
+        local_output(&local.tmux, &["detach-client", "-s", &local.target])?;
+        Ok(())
+    }
+
+    /// Replace a released local client with a fresh attach to the same session
+    /// and return its reader. The caller keeps its own mirror and subscription;
+    /// only the PTY read source is swapped.
+    pub(crate) fn reattach(&mut self, cols: u16, rows: u16) -> PtyResult<Box<dyn Read + Send>> {
+        let Some(local) = &self.local_session else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Only a local tmux attachment can be released",
+            )
+            .into());
+        };
+        let mut replacement = spawn(local.client(), dimensions(cols, rows), true)?;
+        let reader = replacement.reader()?;
+        replacement.local_session = self.local_session.take();
+        // Drop ends the old client. Its reader retains its own exit probe.
+        *self = replacement;
+        Ok(reader)
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -79,6 +158,64 @@ impl Attachment {
     pub(crate) fn exit_probe(&self) -> impl Fn() -> io::Result<Option<ExitStatus>> + Send + use<> {
         let child = Arc::clone(&self.child);
         move || child.lock().unwrap().try_wait()
+    }
+}
+
+// portable-pty enables PSEUDOCONSOLE_INHERIT_CURSOR. Answer its initial
+// cursor-position query from the background reader, before tmux can start.
+// Consume that bootstrap query too: xterm would otherwise answer it a second
+// time after tmux enters raw mode, and the duplicate report becomes keystrokes.
+#[cfg(any(windows, test))]
+const CURSOR_QUERY: &[u8] = b"\x1b[6n";
+
+#[cfg(any(windows, test))]
+struct CursorReader<R, W> {
+    reader: R,
+    input: Arc<Mutex<W>>,
+    bootstrap: Vec<u8>,
+    checking: bool,
+}
+
+#[cfg(any(windows, test))]
+impl<R: Read, W: Write> Read for CursorReader<R, W> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        while self.checking {
+            let mut chunk = [0; 1024];
+            let count = self.reader.read(&mut chunk)?;
+            if count == 0 {
+                self.checking = false;
+                break;
+            }
+            self.bootstrap.extend_from_slice(&chunk[..count]);
+            if self.bootstrap.len() < CURSOR_QUERY.len()
+                && CURSOR_QUERY.starts_with(&self.bootstrap)
+            {
+                continue;
+            }
+            if self.bootstrap.starts_with(CURSOR_QUERY) {
+                let mut input = self.input.lock().unwrap();
+                input.write_all(b"\x1b[1;1R")?;
+                input.flush()?;
+                drop(input);
+                self.bootstrap.drain(..CURSOR_QUERY.len());
+                if std::env::var_os("AGENTC2_PREVIEW_PTY_DIAGNOSTICS").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+                {
+                    let _ = writeln!(io::stderr().lock(), "preview PTY cursor bootstrap: replied");
+                }
+            }
+            self.checking = false;
+        }
+        if !self.bootstrap.is_empty() {
+            let count = bytes.len().min(self.bootstrap.len());
+            bytes[..count].copy_from_slice(&self.bootstrap[..count]);
+            self.bootstrap.drain(..count);
+            return Ok(count);
+        }
+        self.reader.read(bytes)
     }
 }
 
@@ -107,9 +244,101 @@ fn spawn(command: CommandBuilder, size: PtySize, verified_exit: bool) -> PtyResu
     Ok(Attachment {
         child: Arc::new(Mutex::new(child)),
         master: pair.master,
+        #[cfg(not(windows))]
         input,
+        #[cfg(windows)]
+        input: Arc::new(Mutex::new(input)),
+        local_session: None,
         verified_exit,
     })
+}
+
+pub(crate) struct LocalSession {
+    tmux: CommandBuilder,
+    target: String,
+}
+
+impl LocalSession {
+    fn client(&self) -> CommandBuilder {
+        shell_client(&self.tmux, &["attach-session", "-t", &self.target])
+    }
+}
+
+#[cfg(windows)]
+fn shell_client(tmux: &CommandBuilder, args: &[&str]) -> CommandBuilder {
+    // The Windows launcher already runs tmux via wsl.exe --exec.
+    let mut client = tmux.clone();
+    client.args(args);
+    client
+}
+
+/// Quote each word independently and replace the shell with the client so
+/// the client's exit is also the PTY's EOF.
+#[cfg(not(windows))]
+fn shell_client(tmux: &CommandBuilder, args: &[&str]) -> CommandBuilder {
+    let mut line = String::from("exec");
+    for word in tmux
+        .get_argv()
+        .iter()
+        .map(|arg| arg.to_string_lossy())
+        .chain(args.iter().map(|arg| (*arg).into()))
+    {
+        line.push_str(" '");
+        line.push_str(&word.replace('\'', "'\\''"));
+        line.push('\'');
+    }
+    let mut client = CommandBuilder::new("sh");
+    client.args(["-c", &line]);
+    client.env_remove("TMUX");
+    for key in ["TERM", "PATH", "TMUX_TMPDIR"] {
+        if let Some(value) = tmux.get_env(key) {
+            client.env(key, value);
+        }
+    }
+    if let Some(cwd) = tmux.get_cwd() {
+        client.cwd(cwd);
+    }
+    client
+}
+
+fn local_output(tmux: &CommandBuilder, args: &[&str]) -> io::Result<String> {
+    let (program, prefix) = tmux.get_argv().split_first().unwrap();
+    let mut command = std::process::Command::new(program);
+    command
+        .args(prefix)
+        .args(args)
+        .env_remove("TMUX")
+        .env("TERM", TERM);
+    for key in ["PATH", "TMUX_TMPDIR"] {
+        if let Some(value) = tmux.get_env(key) {
+            command.env(key, value);
+        }
+    }
+    if let Some(home) = tmux.get_cwd() {
+        command.current_dir(home);
+    }
+    let output = command.output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "tmux {} failed: {}",
+            args[0],
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn open_local(tmux: CommandBuilder, name: &str, size: PtySize) -> PtyResult<Attachment> {
+    validate_name(name)?;
+    let target = format!("={name}");
+    // The session must exist before a client is spawned at all, so a missing or
+    // ambiguous name fails here instead of typing into the wrong session.
+    local_output(&tmux, &["has-session", "-t", &target])?;
+    let local = LocalSession { tmux, target };
+    let mut attachment = spawn(local.client(), size, true)?;
+    attachment.local_session = Some(local);
+    Ok(attachment)
 }
 
 // Non-interactive tmux commands share the same environment and process bounds.

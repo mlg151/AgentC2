@@ -2,20 +2,18 @@
 
 ## CI and artifacts
 
-`.github/workflows/desktop.yml` runs for pull requests, pushes to `main`, version tags, and manual dispatch. It uses Node.js 22, `npm ci`, TypeScript/Vite, configuration/gateway/platform checks, and actual Electron/PTY tests before and after packaging. Native runners are Windows 2022 x64, Ubuntu 22.04 x64, macOS 15 Intel x64, and macOS 15 Apple Silicon arm64. `node-pty` rebuilds from source against the locked Electron runtime; its entire module is unpacked from ASAR. No live external SSH account or provider credential is needed by ordinary CI.
+`.github/workflows/desktop.yml` runs for pull requests, pushes to `main`, version tags, and manual dispatch. It uses Node.js 22, `npm ci`, TypeScript/Vite, configuration/gateway/platform checks, and actual Electron/PTY tests before and after packaging. Native CI runners are Windows 2022 x64 and Ubuntu 22.04 x64; macOS CI is deferred for issue #106. `node-pty` rebuilds from source against the locked Electron runtime; its entire module is unpacked from ASAR. No live external SSH account or provider credential is needed by ordinary CI.
 
-An isolated Linux SSH job creates a disposable account on its runner, trusts that runner's exact local host key, and runs the terminal, workspace, and companion suites under Xvfb/Openbox with an isolated D-Bus notification service. It does not use provider CLIs. A release waits for this job and all four native package jobs.
+An isolated Linux SSH job creates a disposable account on its runner, trusts that runner's exact local host key, and runs the terminal, workspace, and companion suites under Xvfb/Openbox with an isolated D-Bus notification service. It does not use provider CLIs. A release waits for this job and both native package jobs.
 
 `npm run test:ci` includes packaging-environment and PTY-protocol regressions. The packaging entry point removes empty optional signing variables before invoking electron-builder and signature reporting; macOS treats an empty `CSC_LINK` as a certificate path, unlike an absent variable. The native smoke uses a terminal emulator to answer VT queries and waits for shell readiness, actual command output, and a successful exit in sequence. Timeouts report the phase and captured fixture output.
 
-Open the successful **Desktop CI and releases** Actions run and download `AgentC2-win-x64`, `AgentC2-linux-x64`, `AgentC2-mac-x64`, or `AgentC2-mac-arm64`. Artifacts are retained for 14 days and contain:
+Open the successful **Desktop CI and releases** Actions run and download `AgentC2-win-x64` or `AgentC2-linux-x64`. macOS DMG/ZIP artifacts are not produced by CI while acceptance is deferred; manual release preparation can still include them. Artifacts are retained for 14 days and contain:
 
 | Target | Package names (`<version>` is `package.json`'s version) |
 | --- | --- |
 | Windows x64 | `AgentC2-<version>-win-x64-setup.exe` |
 | Linux x64 | `AgentC2-<version>-linux-x86_64.AppImage`, `AgentC2-<version>-linux-amd64.deb` |
-| macOS Intel | `AgentC2-<version>-mac-x64.dmg`, `AgentC2-<version>-mac-x64.zip` |
-| macOS Apple Silicon | `AgentC2-<version>-mac-arm64.dmg`, `AgentC2-<version>-mac-arm64.zip` |
 
 Each artifact also contains `AgentC2-<version>-<platform>-<arch>-signing.txt`, reporting whether a publisher signature was verified and, on macOS, whether a stapled notarization ticket was verified. AppImage/Debian filename architectures use the target format's conventional names. Supplementary blockmaps may also be attached. Updater manifests are attached for the in-app update feed.
 
@@ -29,7 +27,7 @@ The workflow runs code from the trusted base revision, never from the PR. It ski
 
 ## Automatic publication
 
-After a merge, the `main` build tests and packages all platforms. Only after **Quality gate** succeeds does **Publish verified release** create `v<package version>` at that exact commit and publish the checked packages, signing reports, checksums, and updater manifests. No personal access token is required.
+After a merge, the `main` build tests and packages Windows, Linux, and Android; macOS CI is deferred. Only after **Quality gate** succeeds does **Publish verified release** create `v<package version>` at that exact commit and publish the checked packages, signing reports, checksums, and updater manifests. No personal access token is required.
 
 A superseded main build does not publish. Existing tags are immutable: publication fails if a version tag points at another commit. Rerunning a successful release does not replace its assets; an incomplete draft can resume uploading. Manual matching version tags remain supported and pass the same quality gate. Releases are serialized, and an older version cannot replace the latest one.
 
@@ -69,6 +67,6 @@ The **Optional desktop SSH QA** workflow is manually dispatched and separate fro
 - Environment secret `AGENTC2_QA_PRIVATE_KEY`: the dedicated unencrypted test key, restricted to that account.
 - Environment secret `AGENTC2_QA_KNOWN_HOSTS`: trusted known-hosts entries for that hostname, obtained through a trusted channel.
 
-Use environment access rules to restrict which refs can use these credentials. The workflow creates a scoped SSH alias, never disables host-key verification, and removes the local credentials afterward. Fixtures use random managed session IDs and clean up only their own sessions. Suites run on all four native runners. The optional provider checkbox additionally runs launch-mode/adapter tests and requires Codex, Claude, Antigravity, and `claude3` installed on the test account; it does not submit prompts.
+Use environment access rules to restrict which refs can use these credentials. The workflow creates a scoped SSH alias, never disables host-key verification, and removes the local credentials afterward. Fixtures use random managed session IDs and clean up only their own sessions. Suites run on Windows and Ubuntu runners; macOS is deferred. The optional provider checkbox additionally runs launch-mode/adapter tests and requires Codex, Claude, Antigravity, and `claude3` installed on the test account; it does not submit prompts.
 
 Locally, set `AGENTC2_HOST` to an explicitly configured test alias, build, and run `npm run test:terminal`, `npm run test:workspace`, and `npm run test:companion`. Linux headless tests need Xvfb, libnotify, a D-Bus session, a notification daemon such as Dunst, and a window manager (for example, `AGENTC2_HOST=qa-host xvfb-run -a dbus-run-session -- bash .github/scripts/test-linux-ssh.sh` after building and installing Playwright Chromium). Set `AGENT_HQ_QA_EXECUTABLE` to a packaged executable to run these suites against that app. Screenshots and isolated app stores go to the OS temporary directory; clipboard contents are restored.

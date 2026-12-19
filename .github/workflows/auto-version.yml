@@ -1,7 +1,11 @@
 name: Assign release version
-
 on:
-  pull_request_target:
+  # pull_request_target never starts on this public repository (every run since
+  # the workflow landed is a startup failure, which is not retryable), while the
+  # same trigger under pull_request does. The job needs no write-by-default
+  # token: the version commit is pushed with the workflow's explicit grant, and
+  # it only reads the PR's base and head through the API.
+  pull_request:
     branches: [main]
     types: [opened, reopened, synchronize]
   workflow_dispatch:
@@ -9,16 +13,13 @@ on:
       pull_request:
         description: Pull request number to version
         required: true
-
 permissions:
   contents: write
   pull-requests: read
   actions: write
-
 concurrency:
   group: version-pr-${{ github.event.pull_request.number || inputs.pull_request }}
   cancel-in-progress: false
-
 jobs:
   version:
     runs-on: ubuntu-22.04

@@ -868,8 +868,23 @@
       "group": "linux-web"
     },
     {
+      "id": "rust-preview-startup",
+      "file": "tests/rust-preview-startup.cjs",
+      "group": "desktop"
+    },
+    {
       "id": "rust-port-gate",
       "file": "tests/rust-port-gate.cjs",
+      "group": "core"
+    },
+    {
+      "id": "rust-preview-resize",
+      "file": "tests/rust-preview-resize.cjs",
+      "group": "core"
+    },
+    {
+      "id": "rust-preview-tunnel-links",
+      "file": "tests/rust-preview-tunnel-links.cjs",
       "group": "core"
     }
   ],
@@ -900,6 +915,8 @@
   "optional": {
     "tests/rust-preview-smoke.sh": "Driven by `scripts/check-rust-packaged.sh`, which the required Linux job runs against the deb it builds. Locally it needs Xvfb, WebKitGTK, xdotool, ImageMagick, and Tesseract, which is why it is not part of a suite group; it uses disposable tmux locally or the explicit loopback SSH fixture.",
     "tests/rust-preview-companion.cjs": "Browser subprocess of the packaged smoke, enabled by `AGENTC2_COMPANION_BUILD` with a companion-only bundle and a local Chromium. Run by the same required Linux job through `scripts/check-rust-packaged.sh`.",
+    "tests/rust-desktop-remote-ui.cjs": "Required in the isolated Linux SSH job before the packaged matrix; uses the built Rust panel and Chromium with stub IPC and captures sanitized screenshots.",
+    "tests/rust-desktop-remote.cjs": "Driven by the required Linux Debian leg in scripts/check-rust-packaged.sh. Needs Xvfb, dbus-run-session, Openbox, X11 utilities, ImageMagick, Tesseract and tmux; uses a disposable desktop home and the package's bundled companion assets.",
     "tests/rust-preview-worktree.py": "AT-SPI subprocess for `AGENTC2_PREVIEW_CHECK_SSH_WORKTREE`; the positive hosted smoke is paused until SSH Git subprocesses can be isolated.",
     "tests/launch-modes.cjs": "Opt-in SSH host with installed provider CLIs; verifies real launch and resume flags.",
     "tests/claude-gated.cjs": "Opt-in installed Claude CLI boundary probe against a local model fixture; no paid calls.",

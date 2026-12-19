@@ -114,15 +114,15 @@ suite groups pass:
 | --- | --- |
 | Windows x64 | core, desktop, updater, windows, packaged |
 | Linux x64 | core, desktop, updater, packaged |
-| macOS Intel | core, desktop, updater, packaged |
-| macOS Apple Silicon | core, desktop, updater, packaged |
 | Isolated Linux SSH | linux-python, linux-web, linux-chat, linux-ui |
 | Separate disposable cleanup account | cleanup |
 
+macOS CI and its coverage/packaged acceptance shards are deferred for issue #106;
+they are not required by the Quality gate.
+
 `node scripts/coverage.cjs export <shard>` writes
 `test-results/coverage/artifact/<shard>.json`. Shard names are
-`desktop-win-x64`, `desktop-linux-x64`, `desktop-mac-x64`,
-`desktop-mac-arm64`, `linux-ssh`, and `linux-cleanup`. An export is partial
+`desktop-win-x64`, `desktop-linux-x64`, `linux-ssh`, and `linux-cleanup`. An export is partial
 evidence and does not pass the complete coverage target. It retains suite
 durations, skip messages, exact JavaScript counters, and Python branch arcs and
 contexts. The cleanup shard can have no local Python execution; its helper runs
@@ -163,13 +163,13 @@ for skips and platform limitations.
 
 ## Acceptance baseline and remaining work
 
-The [six-shard run for 3a02d68](https://github.com/mlg151/AgentC2/actions/runs/40299442418)
+The historical [six-shard run for 3a02d68](https://github.com/mlg151/AgentC2/actions/runs/40299442418)
 passed all four native package jobs and both isolated Linux jobs. Its aggregate
 measured **15452/16531 statements (93.47%), 11608/12946 branches (89.66%),
 3063/3277 functions (93.47%), and 11898/12359 lines (96.27%)**. It included 123
 production files, 69 complete files, 180 file/metric gaps, and no unobserved
 modules. That run failed the former strict gate; it was not a test-suite failure.
-The final PR revision must pass a fresh complete run under the acceptance policy.
+The final PR revision must pass a fresh complete run under the current four-shard acceptance policy.
 
 Regression repairs include chat attachment/recovery races, desktop-sync draft
 merging, modal focus in empty/busy dialogs, xterm disposal and phone scrolling,

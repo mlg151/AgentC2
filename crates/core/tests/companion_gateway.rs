@@ -5,6 +5,7 @@ use agentc2_core::{
     companion_access::AccessState,
     companion_gateway::{
         Bootstrap, CompanionAssets, RemoteControl, RevocationLog, RevocationRegistry, serve,
+        supervise,
     },
     remote_access::RemoteAccessStore,
 };
@@ -98,27 +99,49 @@ impl Fixture {
         path: &str,
         request_headers: &str,
     ) -> String {
-        let mut stream = TcpStream::connect(self.addr).await.unwrap();
-        stream.write_all(format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{request_headers}\r\n").as_bytes()).await.unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).await.unwrap();
-        response
+        request_at(self.addr, host, method, path, request_headers).await
     }
 
     async fn ws(&self, origin: Option<&str>, cookie: Option<&str>) -> Result<Socket, Error> {
-        let mut request = format!("ws://{}/api/v1/socket", self.addr)
-            .into_client_request()
-            .unwrap();
-        let headers = request.headers_mut();
-        headers.insert("host", HOST.parse().unwrap());
-        if let Some(origin) = origin {
-            headers.insert("origin", origin.parse().unwrap());
-        }
-        if let Some(cookie) = cookie {
-            headers.insert("cookie", cookie.parse().unwrap());
-        }
-        connect_async(request).await.map(|(socket, _)| socket)
+        ws(self.addr, origin, cookie).await
     }
+}
+
+async fn request_at(
+    addr: SocketAddr,
+    host: &str,
+    method: &str,
+    path: &str,
+    headers: &str,
+) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{headers}\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    response
+}
+
+async fn ws(addr: SocketAddr, origin: Option<&str>, cookie: Option<&str>) -> Result<Socket, Error> {
+    let mut request = format!("ws://{addr}/api/v1/socket")
+        .into_client_request()
+        .unwrap();
+    let headers = request.headers_mut();
+    headers.insert("host", HOST.parse().unwrap());
+    if let Some(origin) = origin {
+        headers.insert("origin", origin.parse().unwrap());
+    }
+    if let Some(cookie) = cookie {
+        headers.insert("cookie", cookie.parse().unwrap());
+    }
+    connect_async(request).await.map(|(socket, _)| socket)
 }
 
 #[tokio::test]
@@ -390,12 +413,16 @@ async fn logout_requires_origin_and_revokes_only_the_authenticated_device() {
 }
 
 async fn pair(server: &Fixture, origin: &str, path: &str, token: &str) -> String {
+    pair_at(server.addr, origin, path, token).await
+}
+
+async fn pair_at(addr: SocketAddr, origin: &str, path: &str, token: &str) -> String {
     let body = json!({"token": token, "name":"Fixture phone"}).to_string();
     let headers = format!(
         "Origin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
-    server.request("POST", path, &headers).await
+    request_at(addr, HOST, "POST", path, &headers).await
 }
 
 #[tokio::test]
@@ -596,9 +623,8 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let launch = |invitation_dir: Option<std::path::PathBuf>, log_dir: std::path::PathBuf| async move {
+    let launch = |invitation_dir: Option<std::path::PathBuf>, log: RevocationLog| async move {
         let (access, cookie) = access_fixture();
-        let log = RevocationLog::open(&log_dir).unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(serve(
@@ -626,7 +652,7 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
     let token = issue();
     let mut first = launch(
         Some(directory.path().to_path_buf()),
-        directory.path().to_path_buf(),
+        RevocationLog::open(directory.path()).unwrap(),
     )
     .await;
     let path = "/api/v1/pair";
@@ -649,7 +675,7 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
     let token = issue();
     let mut second = launch(
         Some(directory.path().to_path_buf()),
-        directory.path().to_path_buf(),
+        RevocationLog::open(directory.path()).unwrap(),
     )
     .await;
     assert!(second.http(&auth).await.starts_with("HTTP/1.1 200"));
@@ -665,7 +691,7 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
     assert!(RevocationLog::open(directory.path()).is_err());
     second.task.abort();
     assert!((&mut second.task).await.unwrap_err().is_cancelled());
-    {
+    let log = {
         let (access, _) = access_fixture();
         let log = RevocationLog::open(directory.path()).unwrap();
         let list = log.devices(&access, 0).unwrap();
@@ -682,9 +708,26 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
         assert_eq!(list[0]["revoked"], false);
         assert_eq!(list[1]["revoked"], true);
         assert_eq!(list[2]["revoked"], false);
-    }
+        log
+    };
 
-    let mut third = launch(None, directory.path().to_path_buf()).await;
+    // `devices()` reports `revoked` from the in-memory set, so asserting through
+    // it proves nothing. Capture which device was revoked here, and prove the
+    // record is durable further down by reopening the log after its owner drops:
+    // the file is held under an exclusive lock, so it cannot be read while a
+    // listener still owns it (Windows refuses outright).
+    let revoked_id = {
+        let access = access_fixture().0;
+        let rows = log.devices(&access, u64::MAX).unwrap();
+        rows.iter()
+            .find(|row| row["revoked"].as_bool() == Some(true))
+            .and_then(|row| row["id"].as_str())
+            .expect("the offline revoke named a device")
+            .to_owned()
+    };
+    // Keep the exclusive lock from the offline revoke until this listener
+    // takes ownership instead of dropping and immediately reopening it.
+    let mut third = launch(None, log).await;
     assert!(third.http(&auth).await.starts_with("HTTP/1.1 401"));
     let second_auth = format!("Cookie: {second_cookie}\r\nOrigin: {ORIGIN}\r\n");
     assert!(third.http(&second_auth).await.starts_with("HTTP/1.1 200"));
@@ -696,6 +739,25 @@ async fn preview_device_survives_restart_until_revoked_and_cannot_cross_origins(
     );
     third.task.abort();
     assert!((&mut third.task).await.unwrap_err().is_cancelled());
+
+    // With the last owner gone, reopen the log from disk: the revoked device
+    // must still be recorded, proving the revoke was persisted rather than
+    // remembered by the listener that performed it.
+    {
+        let access = access_fixture().0;
+        let reopened = RevocationLog::open(directory.path()).expect("reopen the durable log");
+        assert!(
+            reopened
+                .devices(&access, u64::MAX)
+                .unwrap()
+                .iter()
+                .any(|row| {
+                    row["id"].as_str() == Some(revoked_id.as_str())
+                        && row["revoked"].as_bool() == Some(true)
+                }),
+            "the revoked device is still revoked after reopening the log"
+        );
+    }
 
     let mut saved = json!({"enabled":true,"port":43127,"url":"https://other.ts.net","devices":[],"requests":[]});
     let wrong_origin = AccessState::parse(&to_vec(&saved).unwrap()).unwrap();
@@ -1364,6 +1426,379 @@ async fn rpc(socket: &mut Socket, request: Value) -> Value {
 }
 
 #[tokio::test]
+async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
+    use agentc2_core::workspace_store::WorkspaceStore;
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
+    use tokio::{
+        sync::watch,
+        time::{sleep, timeout},
+    };
+
+    async fn until(control: &RemoteControl, predicate: impl Fn(&Value) -> bool) {
+        timeout(Duration::from_secs(8), async {
+            while !predicate(&control.status()) {
+                sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "Gateway never reached expected status: {}",
+                control.status()
+            )
+        });
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let file = dir.path().join("remote-access.json");
+    let workspace_file = dir.path().join("workspace.json");
+    let mut deployed: Value =
+        from_slice(include_bytes!("../../../tests/fixtures/workspace-v1.json")).unwrap();
+    deployed["settings"]["desktopOnly"] = json!("top-level sentinel");
+    deployed["settings"]["hosts"][0]["desktopOnly"] = json!("nested host sentinel");
+    deployed["settings"]["hosts"][1]["target"] = json!("local target sentinel");
+    deployed["settings"]["cleanup"] = json!([{"hostId": "primary", "provider": "claude", "enabled": true, "days": 30, "desktopOnly": "nested policy sentinel"}]);
+    std::fs::write(&workspace_file, to_vec(&deployed).unwrap()).unwrap();
+    let workspace = Arc::new(WorkspaceStore::open(&workspace_file).unwrap());
+    let blocked = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let old_addr = blocked.local_addr().unwrap();
+    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let next_addr = reservation.local_addr().unwrap();
+    let mut saved: Value = from_slice(include_bytes!(
+        "../../../tests/fixtures/companion-access-v1.json"
+    ))
+    .unwrap();
+    saved["saved"]["port"] = json!(old_addr.port());
+    std::fs::write(&file, to_vec(&saved["saved"]).unwrap()).unwrap();
+    let first_cookie = saved["cookie"].as_str().unwrap();
+    let first_id = saved["saved"]["devices"][0]["id"].as_str().unwrap();
+    let store = Arc::new(RemoteAccessStore::open(&file).unwrap());
+    let (rebind_tx, rebind_rx) = mpsc::unbounded_channel();
+    let control = Arc::new(RemoteControl::new(
+        store,
+        dir.path().to_path_buf(),
+        Arc::default(),
+        rebind_tx,
+    ));
+    let attention = Arc::new(agentc2_core::attention_log::AttentionLog::open(dir.path()).unwrap());
+    seed_shared_store(&attention);
+    let (quit, quit_rx) = watch::channel(false);
+    let assets_ready = Arc::new(AtomicBool::new(false));
+    let ready = assets_ready.clone();
+    let task = tokio::spawn(supervise(
+        control.clone(),
+        rebind_rx,
+        quit_rx,
+        move || {
+            if ready.load(Ordering::Relaxed) {
+                Ok(CompanionAssets::default())
+            } else {
+                Err(std::io::Error::other("fixture asset missing"))
+            }
+        },
+        bootstrap(),
+        workspace.clone(),
+        None,
+        Some(attention.clone()),
+    ));
+
+    until(&control, |status| {
+        status["error"]
+            .as_str()
+            .unwrap()
+            .contains("Could not load companion assets")
+    })
+    .await;
+    let status = control.desktop_status();
+    assert_eq!(status["error"], "");
+    assert_eq!(
+        status["writeBlocked"],
+        "Could not load companion assets: fixture asset missing. Repair the desktop installation."
+    );
+    assets_ready.store(true, Ordering::Relaxed);
+
+    until(&control, |status| {
+        status["running"] == false
+            && status["error"]
+                .as_str()
+                .unwrap()
+                .contains("Could not listen")
+    })
+    .await;
+    let untouched = std::fs::read(&file).unwrap();
+    assert!(
+        control.desktop_status()["writeBlocked"]
+            .as_str()
+            .unwrap()
+            .contains("Could not listen")
+    );
+    assert!(control.pair().is_err());
+    assert!(control.revoke(first_id).is_err());
+    assert!(
+        control
+            .save(&json!({"enabled": false, "port": old_addr.port()}))
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), untouched);
+    drop(blocked);
+    until(&control, |status| {
+        status["running"] == true && status["error"] == ""
+    })
+    .await;
+    assert_eq!(control.desktop_status()["writeBlocked"], Value::Null);
+    assert!(control.status().get("writeBlocked").is_none());
+    assert!(ws(old_addr, None, Some(first_cookie)).await.is_err());
+    assert!(ws(old_addr, Some(ORIGIN), None).await.is_err());
+    let mut first = ws(old_addr, Some(ORIGIN), Some(first_cookie))
+        .await
+        .unwrap();
+    let connected = message(&mut first).await;
+    assert_eq!(connected["event"], "connected");
+    let projected = json!({
+        "hosts": [
+            {"id":"primary","name":"Primary fixture","kind":"ssh","target":"fixture@not-a-real-host","port":2222,"enabled":true,"autoForward":false},
+            {"id":"local","name":"Local fixture","kind":"local","target":"localhost","port":22,"enabled":true,"autoForward":false},
+            {"id":"paused","name":"Disabled fixture","kind":"ssh","target":"disabled.invalid","port":22,"enabled":false,"autoForward":false},
+        ],
+        "presets": [], "notifications": false,
+        "cleanup": [{"hostId":"primary","provider":"claude","enabled":true,"days":30}],
+    });
+    assert_eq!(connected["value"]["settings"], projected);
+    assert_eq!(connected["value"]["attention"], json!([]));
+    let response = request_at(
+        old_addr,
+        HOST,
+        "GET",
+        "/api/v1/state",
+        &format!("Cookie: {first_cookie}\r\n"),
+    )
+    .await;
+    let http_state: Value =
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(http_state["settings"], projected);
+    assert_eq!(http_state["attention"], json!([]));
+    assert_eq!(
+        rpc(
+            &mut first,
+            json!({"id":"inventory", "method":"inventory", "args":[]})
+        )
+        .await["result"]["attention"],
+        json!([])
+    );
+    assert_eq!(attention.load().unwrap().items.len(), 2);
+    assert_eq!(
+        rpc(&mut first, json!({"id":"read","method":"state","args":[]})).await["result"]["settings"],
+        projected
+    );
+    assert!(
+        std::fs::read_to_string(&workspace_file)
+            .unwrap()
+            .contains("nested policy sentinel")
+    );
+
+    let invitation = control.pair().unwrap();
+    let token = invitation.url.split_once("#pair=").unwrap().1;
+    assert!(
+        pair_at(old_addr, "https://wrong.ts.net", "/api/v1/pair", token)
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+    let response = pair_at(old_addr, ORIGIN, "/api/v1/pair", token).await;
+    let cookie = response
+        .lines()
+        .find_map(|line| line.strip_prefix("set-cookie: "))
+        .unwrap();
+    assert!(
+        cookie.starts_with("__Host-agenthq=")
+            && cookie.contains("; HttpOnly; SameSite=Strict;")
+            && cookie.ends_with("; Secure")
+    );
+    let second_cookie = cookie.split_once(';').unwrap().0;
+    assert!(
+        pair_at(old_addr, ORIGIN, "/api/v1/pair", token)
+            .await
+            .starts_with("HTTP/1.1 401")
+    );
+    let mut second = ws(old_addr, Some(ORIGIN), Some(second_cookie))
+        .await
+        .unwrap();
+    assert_eq!(message(&mut second).await["event"], "connected");
+    assert_eq!(control.status()["devices"].as_array().unwrap().len(), 2);
+    assert!(control.status()["devices"][0].get("secretHash").is_none());
+    let status = control.revoke(first_id).unwrap();
+    let frame = timeout(Duration::from_secs(3), first.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(frame, Message::Close(Some(frame)) if u16::from(frame.code) == 4001));
+    let update = timeout(Duration::from_secs(3), message(&mut second))
+        .await
+        .unwrap();
+    assert_eq!(update["event"], "remote:updated");
+    assert_eq!(update["value"], status);
+    assert_eq!(update["value"]["devices"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        rpc(
+            &mut second,
+            json!({"id":"still-authorized", "method":"remote:status", "args":[]})
+        )
+        .await["result"],
+        status
+    );
+
+    let stale_invitation = control.pair().unwrap();
+    drop(reservation);
+    let update =
+        json!({"enabled": true, "port": next_addr.port(), "url": ORIGIN, "transport": "https"});
+    second
+        .send(Message::Text(
+            json!({"id": "rebind", "method": "remote:save", "args": [update]})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let frame = timeout(Duration::from_secs(3), second.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(frame, Message::Close(Some(frame)) if u16::from(frame.code) == 4000));
+    until(&control, |status| {
+        status["running"] == true && status["port"] == next_addr.port()
+    })
+    .await;
+    assert!(TcpStream::connect(old_addr).await.is_err());
+    assert!(
+        ws(next_addr, Some(ORIGIN), Some(first_cookie))
+            .await
+            .is_err()
+    );
+    assert!(
+        ws(next_addr, Some(ORIGIN), Some(second_cookie))
+            .await
+            .is_ok()
+    );
+    let token = stale_invitation.url.split_once("#pair=").unwrap().1;
+    assert!(
+        pair_at(next_addr, ORIGIN, "/api/v1/pair", token)
+            .await
+            .starts_with("HTTP/1.1 401")
+    );
+
+    let mut disabled = update.clone();
+    disabled["enabled"] = false.into();
+    control.save(&disabled).unwrap();
+    until(&control, |status| {
+        status["enabled"] == false && status["running"] == false
+    })
+    .await;
+    timeout(Duration::from_secs(3), async {
+        while TcpStream::connect(next_addr).await.is_ok() {
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let saved = control.save(&update).unwrap();
+    assert_eq!(saved["running"], false);
+    assert!(saved["writeBlocked"].is_string());
+    until(&control, |status| status["running"] == true).await;
+    assert!(
+        ws(next_addr, Some(ORIGIN), Some(second_cookie))
+            .await
+            .is_ok()
+    );
+    quit.send_replace(true);
+    timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(TcpStream::connect(next_addr).await.is_err());
+    assert_eq!(control.status()["running"], false);
+    let recovered = RemoteAccessStore::open(&file).unwrap();
+    assert_eq!(
+        recovered.status(false)["enabled"],
+        true,
+        "Quit must not disable saved access"
+    );
+    assert_eq!(
+        recovered.status(false)["devices"].as_array().unwrap().len(),
+        1
+    );
+    assert!(
+        recovered
+            .ledger_rows()
+            .iter()
+            .any(|row| row.key.ends_with("/rebind") && row.done)
+    );
+
+    let (rebind_tx, rebind_rx) = mpsc::unbounded_channel();
+    let restarted = Arc::new(RemoteControl::new(
+        Arc::new(recovered),
+        dir.path().into(),
+        Arc::default(),
+        rebind_tx,
+    ));
+    let (_quit, quit_rx) = watch::channel(false);
+    let task = tokio::spawn(supervise(
+        restarted.clone(),
+        rebind_rx,
+        quit_rx,
+        || Ok(CompanionAssets::default()),
+        bootstrap(),
+        workspace,
+        None,
+        None,
+    ));
+    until(&restarted, |status| status["running"] == true).await;
+    let mut live = ws(next_addr, Some(ORIGIN), Some(second_cookie))
+        .await
+        .unwrap();
+    assert_eq!(message(&mut live).await["event"], "connected");
+
+    // Emulate a non-cooperating deployed writer replacing the document. The
+    // original connection is retired without a new request or local poll.
+    let mut replacement: Value = from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    replacement["devices"] = json!([]);
+    let bytes = to_vec(&replacement).unwrap();
+    let temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    std::fs::write(temp.path(), &bytes).unwrap();
+    temp.persist(&file).unwrap();
+    let frame = timeout(Duration::from_secs(5), live.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(frame, Message::Close(_)));
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(TcpStream::connect(next_addr).await.is_err());
+    assert!(
+        restarted.desktop_status()["writeBlocked"]
+            .as_str()
+            .unwrap()
+            .contains("changed on disk")
+    );
+    assert_eq!(restarted.desktop_status()["error"], "");
+    assert!(restarted.save(&update).is_err());
+    assert!(restarted.revoke(first_id).is_err());
+    assert!(restarted.pair().is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+}
+
+#[tokio::test]
 async fn production_remote_methods_configure_pair_and_revoke() {
     let dir = tempfile::tempdir().unwrap();
     #[cfg(unix)]
@@ -1402,25 +1837,25 @@ async fn production_remote_methods_configure_pair_and_revoke() {
     control.set_running(true);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let (_workspace_dir, workspace) = cleanup_fixture_store();
+    let (events, _) = tokio::sync::broadcast::channel(16);
+    let cleanup = agentc2_core::companion_gateway::CleanupGateway {
+        service: cleanup_fake_service(workspace.clone(), events.clone()),
+        events,
+    };
     let mut production_bootstrap = bootstrap();
-    production_bootstrap.capabilities = vec![
-        "remote:status".to_owned(),
-        "remote:save".to_owned(),
-        "remote:pair".to_owned(),
-        "remote:revoke".to_owned(),
-        "remote:tailscale".to_owned(),
-    ];
+    production_bootstrap.capabilities = vec!["cleanup:execute".into()]; // Cannot widen dispatch via bootstrap.
     let task = tokio::spawn(serve(
         listener,
         access,
         production_bootstrap,
-        None,
+        Some(workspace),
         None,
         None,
         CompanionAssets::default(),
         None,
         None,
-        None,
+        Some(cleanup),
         None,
         Some(control),
     ));
@@ -1437,9 +1872,40 @@ async fn production_remote_methods_configure_pair_and_revoke() {
             "remote:pair",
             "remote:revoke",
             "remote:tailscale",
-            "session-tools:desktop-only"
+            "session-tools:desktop-only",
+            "metadata:read",
+            "metadata:update"
         ])
     );
+
+    let inventory = rpc(
+        &mut socket,
+        json!({"id":"inventory-read","method":"inventory","args":[]}),
+    )
+    .await;
+    assert!(inventory["result"]["sessions"].is_array());
+    let before = std::fs::read(&store_path).unwrap();
+    for (index, (method, args)) in [
+        ("session:pin", json!(["default/claude:fixture-old", true])),
+        ("acknowledge", json!(["all"])),
+        ("cleanup:preview", json!([{"kind":"all"}])),
+        ("cleanup:execute", json!(["fixture", []])),
+        ("cleanup:state", json!([])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reply = rpc(
+            &mut socket,
+            json!({"id": format!("unsupported-{index}"), "method": method, "args": args}),
+        )
+        .await;
+        assert_eq!(
+            reply["error"], "Unsupported companion operation",
+            "{method}"
+        );
+    }
+    assert_eq!(std::fs::read(&store_path).unwrap(), before);
 
     // remote:status reflects the saved configuration.
     let status = rpc(
@@ -1497,16 +1963,31 @@ async fn production_remote_methods_configure_pair_and_revoke() {
 
     // remote:save applies the new configuration, persists it, and stops the
     // listener so the supervisor restarts it with the saved settings.
-    let saved = rpc(
-        &mut socket,
-        json!({
-            "id": "save-1",
-            "method": "remote:save",
-            "args": [{"enabled": true, "port": 43127, "url": "https://other.qa.ts.net", "transport": "https"}],
-        }),
-    )
-    .await;
-    assert_eq!(saved["result"]["url"], json!("https://other.qa.ts.net"));
+    socket.send(Message::Text(json!({
+        "id": "save-1", "method": "remote:save",
+        "args": [{"enabled": true, "port": 43127, "url": "https://other.qa.ts.net", "transport": "https"}],
+    }).to_string().into())).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            match socket.next().await.unwrap().unwrap() {
+                Message::Close(Some(frame)) => {
+                    assert_eq!(u16::from(frame.code), 4000);
+                    break;
+                }
+                Message::Text(text) => {
+                    let received: Value = serde_json::from_str(&text).unwrap();
+                    assert_eq!(
+                        received["event"], "remote:updated",
+                        "retired generation must not reply to save"
+                    );
+                }
+                Message::Ping(_) => {}
+                other => panic!("Expected close, received {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
     let reloaded = RemoteAccessStore::open(&store_path).unwrap();
     assert_eq!(
         reloaded.status(false)["url"],
@@ -1670,7 +2151,6 @@ fn private_attention_dir() -> tempfile::TempDir {
 
 /// The desktop raises these items into the shared store; the phone must see
 /// them seeded from the store rather than starting empty.
-#[cfg(unix)]
 fn seed_shared_store(log: &std::sync::Arc<agentc2_core::attention_log::AttentionLog>) {
     use agentc2_core::attention_log::Item;
     log.transaction(|state| {

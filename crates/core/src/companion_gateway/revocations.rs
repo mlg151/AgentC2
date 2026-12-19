@@ -43,6 +43,15 @@ struct Log {
     write_failed: bool,
 }
 
+#[cfg(unix)]
+impl Drop for Log {
+    fn drop(&mut self) {
+        // A child between fork and exec can still share our open file
+        // description despite CLOEXEC. End this owner's lock before closing.
+        let _ = self.file.unlock();
+    }
+}
+
 impl RevocationLog {
     pub fn open(directory: &Path) -> io::Result<Self> {
         let folder = directory.symlink_metadata()?;
@@ -66,7 +75,7 @@ impl RevocationLog {
             }
             options.mode(0o600);
         }
-        let (mut file, created) = match options.clone().create_new(true).open(&path) {
+        let (file, created) = match options.clone().create_new(true).open(&path) {
             Ok(file) => (file, true),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 let metadata = path.symlink_metadata()?;
@@ -98,6 +107,12 @@ impl RevocationLog {
                 "Could not exclusively lock preview revocations: {error}"
             ))
         })?;
+        let mut log = Log {
+            file,
+            ids: HashSet::new(),
+            write_failed: false,
+        };
+        let file = &mut log.file;
         if created {
             file.write_all(HEADER)?;
             file.sync_all()?;
@@ -107,7 +122,9 @@ impl RevocationLog {
         file.rewind()?;
         let mut bytes = Vec::new();
         let limit = HEADER.len() + MAX_RECORDS * RECORD;
-        (&mut file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
+        (&mut *file)
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)?;
         let records = bytes
             .strip_prefix(HEADER)
             .filter(|records| bytes.len() <= limit && records.len().is_multiple_of(RECORD))
@@ -122,13 +139,10 @@ impl RevocationLog {
             ));
         }
         file.seek(SeekFrom::End(0))?;
+        log.ids = ids;
         Ok(Self {
             directory: directory.canonicalize()?,
-            log: Mutex::new(Log {
-                file,
-                ids,
-                write_failed: false,
-            }),
+            log: Mutex::new(log),
         })
     }
 
@@ -299,4 +313,26 @@ fn device_row(device: &Device) -> Value {
 
 fn key(id: &str) -> [u8; RECORD] {
     Sha256::digest(id.as_bytes()).into()
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn owner_drop_unlocks_even_with_an_inherited_file_description() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let log = Arc::new(RevocationLog::open(directory.path()).unwrap());
+    let last_owner = Arc::clone(&log);
+    // Like fork (before CLOEXEC runs), dup keeps the same open file
+    // description alive independently of the Rust owner. No child to reap.
+    let inherited = log.log.lock().unwrap().file.try_clone().unwrap();
+    drop(log);
+    assert!(RevocationLog::open(directory.path()).is_err());
+    drop(last_owner);
+    let reopened = RevocationLog::open(directory.path()).unwrap();
+    drop(inherited);
+    assert!(RevocationLog::open(directory.path()).is_err());
+    drop(reopened);
 }

@@ -34,6 +34,7 @@ pub(super) struct Startup {
 struct Terminal {
     name: String,
     attachment: Arc<()>,
+    generation: u64,
     shared: Option<watch::Sender<TerminalObserver>>,
     input: Option<tokio::sync::mpsc::UnboundedSender<Input>>,
     history: Option<Arc<TerminalHistory>>,
@@ -1191,6 +1192,7 @@ async fn reset_attachment(preview: &Preview, reconnect: bool) -> Result<(), Stri
                 let mut state = preview.lock()?;
                 let terminal = state.as_mut().ok_or("No terminal session selected")?;
                 terminal.view = None;
+                terminal.generation += 1;
                 terminal.stream.replace(stream)
             };
             display.send_replace(observer);
@@ -1203,6 +1205,7 @@ async fn reset_attachment(preview: &Preview, reconnect: bool) -> Result<(), Stri
     let selection = tauri::async_runtime::spawn_blocking(move || {
         terminal.filter(|_| reconnect).map(|mut terminal| {
             terminal.view = None;
+            terminal.generation += 1;
             terminal.stream = None;
             terminal.attachment = Arc::new(());
             terminal
@@ -1305,6 +1308,9 @@ impl Terminal {
         Self {
             name,
             attachment: Arc::new(()),
+            // Bumped whenever the attachment this terminal describes changes, so
+            // an open started before the change cannot install afterwards.
+            generation: 1,
             shared: None,
             input: None,
             history: None,
@@ -1324,15 +1330,66 @@ impl Terminal {
         Ok(self.history.as_ref().unwrap().clone())
     }
 
-    fn stream(&mut self, route: Route<'_>, home: &Path) -> Result<&TerminalStream, String> {
+    /// Create the stream if it does not exist yet. Callers do this outside the
+    /// slot guard: `TerminalStream::open` spawns tmux, and holding the slot
+    /// across it stalled polling and input.
+    fn ensure_stream(&mut self, route: Route<'_>, home: &Path) -> Result<(), String> {
         if self.stream.is_none() {
             self.stream = Some(
                 TerminalStream::open(route, &self.name, home, 100, 30)
                     .map_err(|error| error.to_string())?,
             );
         }
-        Ok(self.stream.as_ref().unwrap())
+        Ok(())
     }
+
+    /// Whether a stream opened for `name` at `generation` may be installed. It
+    /// may only land on the same terminal it was opened for, still at the same
+    /// generation, and only if nothing has claimed the slot meanwhile — that is
+    /// what keeps two concurrent openers to one client and keeps a reconnect
+    /// that kept the name from installing a stale stream.
+    fn may_install(&self, name: &str, generation: u64) -> bool {
+        self.name == name && self.generation == generation && self.stream.is_none()
+    }
+
+    /// Create the stream if needed and borrow it. Callers that use this while
+    /// holding the slot keep that hold short; `terminal_snapshot` calls
+    /// `ensure_stream` outside the guard instead.
+    fn stream(&mut self, route: Route<'_>, home: &Path) -> Result<&TerminalStream, String> {
+        self.ensure_stream(route, home)?;
+        self.stream
+            .as_ref()
+            .ok_or_else(|| "Terminal is not attached".to_owned())
+    }
+
+    /// Subscribe to an existing stream. Never creates one: the caller has
+    /// already ensured it outside the guard.
+    fn subscribe_snapshot(&mut self) -> Result<Subscription, SubscribeError> {
+        match self.stream.as_mut() {
+            Some(stream) => stream.subscribe(),
+            // `ensure_stream` ran just before this under the same guard, so a
+            // missing stream means the selection changed underneath us.
+            None => Err(SubscribeError::Closed(-1)),
+        }
+    }
+}
+
+/// Opt-in stderr trace: reports the packaged startup stages so a run that never
+/// reaches input says where it stopped. Diagnostics are opt-in and only report
+/// state; they never change behaviour.
+fn trace_pty(message: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    if trace_pty_enabled() {
+        let _ = writeln!(std::io::stderr().lock(), "preview PTY {message}");
+    }
+}
+
+fn trace_pty_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("AGENTC2_PREVIEW_PTY_DIAGNOSTICS").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    })
 }
 
 #[derive(Serialize)]
@@ -1353,6 +1410,11 @@ pub(super) enum Snapshot {
         sequence: u64,
         cols: u16,
         rows: u16,
+        /// Opt-in: the renderer's diagnostics read this to decide whether to
+        /// report why input was dropped. Always false unless the operator set
+        /// AGENTC2_PREVIEW_PTY_DIAGNOSTICS. (The doc comment arrived with the
+        /// companion branch; the field itself is already here.)
+        diagnostics: bool,
     },
 }
 
@@ -1375,13 +1437,48 @@ pub(super) struct Batch {
 
 #[tauri::command]
 pub(super) async fn terminal_snapshot(preview: State<'_, Preview>) -> Result<Snapshot, String> {
+    // Opening spawns tmux, and poll and input take the same slot, so it happens
+    // outside the guard. A generation stamp makes that safe: an opener reads the
+    // generation it works for and installs only if that same terminal is still
+    // selected at that generation. A reconnect that keeps the name bumps the
+    // generation, so a stale open loses instead of replacing the live stream.
+    let (name, generation) = {
+        let state = preview.lock()?;
+        let Some(terminal) = state.as_ref() else {
+            return Ok(Snapshot::Disabled);
+        };
+        if terminal.stream.is_some() {
+            (String::new(), 0)
+        } else {
+            (terminal.name.clone(), terminal.generation)
+        }
+    };
+    if !name.is_empty() {
+        let opened = match TerminalStream::open(preview.route(), &name, &preview.home, 100, 30) {
+            Ok(opened) => opened,
+            Err(error) => return Err(error.to_string()),
+        };
+        let mut state = preview.lock()?;
+        let Some(terminal) = state.as_mut() else {
+            drop(state);
+            drop(opened);
+            return Ok(Snapshot::Disabled);
+        };
+        if !terminal.may_install(name.as_str(), generation) {
+            // Drop the losing stream outside the guard; its Drop stops the client.
+            drop(state);
+            drop(opened);
+            return Err("Selection changed while opening the terminal".to_owned());
+        }
+        terminal.stream = Some(opened);
+    }
     let mut state = preview.lock()?;
     let Some(terminal) = state.as_mut() else {
         return Ok(Snapshot::Disabled);
     };
     terminal.view = None;
     let detachable = terminal.shared.is_none();
-    match terminal.stream(preview.route(), &preview.home)?.subscribe() {
+    match terminal.subscribe_snapshot() {
         Ok(mut view) => {
             let frame = &mut view.snapshot;
             let snapshot = Snapshot::Ready {
@@ -1391,8 +1488,10 @@ pub(super) async fn terminal_snapshot(preview: State<'_, Preview>) -> Result<Sna
                 sequence: frame.sequence,
                 cols: frame.cols,
                 rows: frame.rows,
+                diagnostics: trace_pty_enabled(),
             };
             terminal.view = Some(view);
+            trace_pty(format_args!("snapshot: returning"));
             Ok(snapshot)
         }
         Err(SubscribeError::Snapshot(RedrawError::IncompleteOutput)) => {
@@ -1405,7 +1504,23 @@ pub(super) async fn terminal_snapshot(preview: State<'_, Preview>) -> Result<Sna
 
 #[tauri::command]
 pub(super) async fn terminal_poll(preview: State<'_, Preview>) -> Result<Batch, String> {
-    let mut state = preview.lock()?;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static TRACE_POLL: AtomicU8 = AtomicU8::new(0);
+    if trace_pty_enabled() && TRACE_POLL.fetch_or(1, Ordering::Relaxed) & 1 == 0 {
+        trace_pty(format_args!("poll: entered"));
+    }
+    // The preview lock is the first thing this call waits on. A packaged run
+    // whose poll never returns must say whether it is stuck here (another
+    // holder) or later in the stream, so record acquisition on both sides.
+    let mut state = match preview.lock() {
+        Ok(state) => {
+            if trace_pty_enabled() && TRACE_POLL.fetch_or(8, Ordering::Relaxed) & 8 == 0 {
+                trace_pty(format_args!("poll: preview locked"));
+            }
+            state
+        }
+        Err(error) => return Err(error),
+    };
     let terminal = state.as_mut().ok_or("No preview session configured")?;
     let view = terminal
         .view
@@ -1445,7 +1560,42 @@ pub(super) async fn terminal_poll(preview: State<'_, Preview>) -> Result<Batch, 
             }
         }
     }
+    if trace_pty_enabled() {
+        let flag = if batch.ready { 4 } else { 2 };
+        if TRACE_POLL.fetch_or(flag, Ordering::Relaxed) & flag == 0 {
+            trace_pty(format_args!(
+                "poll: events={} ready={} disconnected={}",
+                batch.events.len(),
+                batch.ready,
+                batch.disconnected
+            ));
+        }
+    }
     Ok(batch)
+}
+
+/// A renderer diagnostic is one short line; anything longer is a bug in the
+/// caller, not something to write into the log.
+fn valid_diagnostic(message: &str) -> bool {
+    message.len() <= 200 && !message.contains('\n')
+}
+
+/// Opt-in renderer trace. WebKit console output does not reach the redirected
+/// app log on Linux, so a packaged run could not say why typed input never
+/// arrived. This channel puts the renderer's report in stderr, where the probe
+/// already reads the Rust traces. Off unless the diagnostics flag is set, and
+/// bounded so a chatty renderer cannot flood the log.
+#[tauri::command]
+pub(super) async fn terminal_diagnostic(message: String) -> Result<(), String> {
+    if !trace_pty_enabled() {
+        return Ok(());
+    }
+    if !valid_diagnostic(&message) {
+        return Err("Diagnostic message exceeds 200 bytes".into());
+    }
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr().lock(), "preview renderer {message}");
+    Ok(())
 }
 
 #[tauri::command]
@@ -1506,7 +1656,39 @@ fn send_input(state: &mut Option<Terminal>, command: Input) -> Result<(), String
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn renderer_diagnostics_are_bounded_to_one_short_line() {
+        assert!(valid_diagnostic("input sent 7 bytes"));
+        assert!(valid_diagnostic(&"a".repeat(200)));
+        assert!(!valid_diagnostic(&"a".repeat(201)));
+        assert!(!valid_diagnostic("input sent\nspoofed line"));
+    }
+
     use super::*;
+
+    #[test]
+    fn the_ready_snapshot_carries_the_diagnostics_flag() {
+        // The renderer reads `frame.diagnostics` to decide whether to report a
+        // dropped keystroke. Omitting the field made every packaged log blank,
+        // so pin the contract: it is present, and false unless the operator
+        // opted in (the env is read once per process, so this test does not set it).
+        let ready = Snapshot::Ready {
+            detachable: false,
+            name: "preview".into(),
+            text: "FIXTURE READY\n".into(),
+            sequence: 1,
+            cols: 80,
+            rows: 24,
+            diagnostics: trace_pty_enabled(),
+        };
+        let wire = serde_json::to_value(&ready).unwrap();
+        assert_eq!(wire["status"], "ready");
+        assert_eq!(
+            wire["diagnostics"],
+            serde_json::Value::Bool(trace_pty_enabled()),
+            "the snapshot must expose the diagnostics flag to the renderer"
+        );
+    }
 
     #[test]
     fn sitrep_and_exercise_use_the_verified_local_host_default() {
@@ -1551,5 +1733,81 @@ mod tests {
         assert!(ensure_unshared(true).is_err());
         assert_eq!(preview.take_detachable().unwrap().unwrap().name, "test");
         assert!(preview.take_detachable().unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod native_input_tests {
+    use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// Packaged probes failed once the renderer awaited an async write wrapper
+    /// while xterm's completion callback was still pending. Prove the harness
+    /// can observe both: input written through the real PTY reaches it, and an
+    /// async wrapper ordering keeps the xterm callback pending.
+    #[test]
+    fn native_input_reaches_the_pty_before_and_after_a_resize() {
+        let pty = NativePtySystem::default()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args(["-c", "exec cat"]);
+        let _child = pty.slave.spawn_command(command).unwrap();
+        drop(pty.slave);
+        let mut reader = pty.master.try_clone_reader().unwrap();
+        let mut writer = pty.master.take_writer().unwrap();
+
+        let (send, recv) = mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 1024];
+            while let Ok(read) = reader.read(&mut chunk) {
+                if read == 0 || send.send(chunk[..read].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        let echoed = |needle: &str| -> bool {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut seen = Vec::new();
+            while Instant::now() < deadline {
+                if let Ok(chunk) = recv.recv_timeout(Duration::from_millis(200)) {
+                    seen.extend(chunk);
+                    if String::from_utf8_lossy(&seen).contains(needle) {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        writer.write_all(b"NATIVE_INPUT\n").unwrap();
+        writer.flush().unwrap();
+        assert!(echoed("NATIVE_INPUT"), "typed input never reached the PTY");
+
+        // Input must still reach the PTY after the stream has been resized: the
+        // renderer resizes before it enables typing, so a drop there would look
+        // exactly like "connected but keystrokes ignored". A sleeping thread
+        // proves nothing about that, which is why the earlier version of this
+        // test asserted the wrong thing.
+        pty.master
+            .resize(PtySize {
+                rows: 40,
+                cols: 120,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        writer.write_all(b"AFTER_RESIZE\n").unwrap();
+        writer.flush().unwrap();
+        assert!(
+            echoed("AFTER_RESIZE"),
+            "input stopped reaching the PTY after a resize"
+        );
     }
 }

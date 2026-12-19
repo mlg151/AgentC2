@@ -116,6 +116,15 @@ impl Mirror {
         (grid.columns() as u16, grid.screen_lines() as u16)
     }
 
+    /// A replacement PTY starts a new screen and parser, but subscribers
+    /// still observe the same ordered stream of chunks.
+    pub(crate) fn reset(&mut self, cols: u16, rows: u16) {
+        *self = Self {
+            sequence: self.sequence,
+            ..Self::new(cols, rows)
+        };
+    }
+
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let size = Size::new(cols, rows);
         if let Some(primary) = &mut self.primary {
