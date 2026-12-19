@@ -22,11 +22,14 @@ home = Path.home().resolve()
 local = (home.name == "home" and home.parent.name.startswith("agentc2-production-")
          and os.environ.get("TMUX_TMPDIR") == str(home.parent))
 ssh_user = pwd.getpwuid(os.getuid()).pw_name
-ssh = ((ssh_user == "agentc2-qa" and home == Path("/home/agentc2-qa"))
-       or (home.name == "home" and home.parent.name.startswith("agentc2-registry-ssh-")
-           and home.parent.parent == Path(f"/run/user/{os.getuid()}")
-           and os.environ.get("TMUX_TMPDIR") == str(home.parent / "tmux")))
-if not (local or ssh):
+ssh_ci = (ssh_user, home) in {
+    ("agentc2-qa", Path("/home/agentc2-qa")),
+    ("agentc2-package-qa", Path("/home/agentc2-package-qa")),
+}
+ssh_local = (home.name == "home" and home.parent.name.startswith("agentc2-registry-ssh-")
+             and home.parent.parent == Path(f"/run/user/{os.getuid()}")
+             and os.environ.get("TMUX_TMPDIR") == str(home.parent / "tmux"))
+if not (local or ssh_ci or ssh_local):
     raise RuntimeError("Flash probe requires a disposable execution home")
 
 fixture = json.loads(sys.stdin.readline())
