@@ -477,10 +477,25 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: .github/scripts/setup-windows-wsl.ps1
+      - name: Download and verify the deployed Electron NSIS installer
+        if: inputs.macos_candidate
+        shell: pwsh
+        run: |
+          $base = 'https://github.com/mlg151/AgentC2/releases/download/v0.4.19'
+          $name = 'AgentC2-0.4.19-win-x64-setup.exe'
+          $installer = Join-Path $env:RUNNER_TEMP $name
+          $sums = Join-Path $env:RUNNER_TEMP 'agentc2-v0.4.19-SHA256SUMS.txt'
+          Invoke-WebRequest "$base/$name" -OutFile $installer
+          Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile $sums
+          $match = @(Get-Content $sums | Where-Object { $_ -match "^([0-9a-f]{64})  $([regex]::Escape($name))$" })
+          if ($match.Count -ne 1 -or (Get-FileHash $installer -Algorithm SHA256).Hash -ine ($match[0] -split '  ')[0]) {
+            throw 'Published Electron NSIS checksum mismatch'
+          }
+          "LEGACY_INSTALLER=$installer" >> $env:GITHUB_ENV
       - name: Install NSIS and test the Windows PTY over WSL
         if: runner.os == 'Windows'
         shell: pwsh
-        run: .github/scripts/test-rust-nsis.ps1 target/debug/bundle -Candidate:($env:CANDIDATE -eq 'true')
+        run: .github/scripts/test-rust-nsis.ps1 target/debug/bundle -Candidate:($env:CANDIDATE -eq 'true') -LegacyInstaller $env:LEGACY_INSTALLER
       - name: Retain the exact tested Rust packages and hashes
         if: always()
         uses: actions/upload-artifact@v7.0.2
