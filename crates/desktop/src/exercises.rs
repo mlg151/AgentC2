@@ -236,6 +236,7 @@ pub async fn exercise_tool(
             None,
             some("roeProfile"),
             Some(contestant_id.to_owned()),
+            None,
             Some(worktree),
         )
         .await;

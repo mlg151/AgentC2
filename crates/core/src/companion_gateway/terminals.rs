@@ -27,6 +27,7 @@ use crate::{
 
 use super::{
     DeviceAuthority,
+    launch::{LaunchAuthorization, LaunchFuture, LaunchSession, PhoneLaunchRequest},
     observer::{DESKTOP_OWNER, ObservedTerminal, View},
     send_json_error,
 };
@@ -155,6 +156,7 @@ pub struct Terminals {
     probes: Semaphore,
     roster: AsyncMutex<CachedRoster>,
     cleanup_hook: Box<HookCleanup>,
+    create: Box<LaunchSession>,
 }
 
 #[derive(Clone)]
@@ -171,6 +173,10 @@ impl Terminals {
         + Send
         + Sync
         + 'static,
+        create: impl Fn(Option<(String, u16)>, PhoneLaunchRequest, LaunchAuthorization) -> LaunchFuture
+        + Send
+        + Sync
+        + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
             workspace,
@@ -179,6 +185,7 @@ impl Terminals {
             probes: Semaphore::new(8),
             roster: AsyncMutex::default(),
             cleanup_hook: Box::new(cleanup_hook),
+            create: Box::new(create),
         })
     }
 
@@ -226,6 +233,39 @@ impl Terminals {
                 _ => false,
             })
             .map(|host| host.id)
+    }
+
+    pub(super) async fn create(
+        self: &Arc<Self>,
+        request: PhoneLaunchRequest,
+        authority: DeviceAuthority,
+        chat_available: bool,
+    ) -> Result<Option<Value>, String> {
+        drop(authority.check()?);
+        let hosts = self
+            .workspace
+            .configured_hosts()
+            .map_err(|error| error.to_string())?;
+        let route = Self::routes(&hosts)
+            .into_iter()
+            .find(|route| route.id == request.host_id)
+            .ok_or("Launch host is disabled, unavailable, or ambiguous")?;
+        let ssh = route.ssh.clone();
+        let terminals = Arc::clone(self);
+        let access = LaunchAuthorization {
+            current: Box::new(move || {
+                let _authorized = authority.check()?;
+                if terminals.current(&route) {
+                    Ok(())
+                } else {
+                    Err("Launch host changed; review the launch again".into())
+                }
+            }),
+            chat_available,
+        };
+        let name = (self.create)(ssh, request, access).await?;
+        self.roster.lock().await.take();
+        Ok(Some(json!({ "name": name })))
     }
 
     pub async fn desktop_open(

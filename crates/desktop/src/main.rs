@@ -1630,17 +1630,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(WorkspaceHandle::Store(store)) => Some(Arc::clone(store)),
         _ => None,
     };
-    let production_terminals = companion_workspace
-        .as_ref()
-        .filter(|_| production_companion)
-        .map(|store| {
-            agentc2_core::companion_gateway::Terminals::new(
-                Arc::clone(store),
-                home.clone(),
-                |ssh, name| Box::pin(terminal::cleanup_stopped_session_hook_on_host(ssh, name)),
-            )
-        });
-    preview.terminals = production_terminals.clone();
     // Peer-sync (issue #105 finding 1): the reconciliation service is owned by
     // the Tauri builder and shares the desktop's writable store. It keeps its
     // trust state beside the workspace file; opening it does not bind a
@@ -1664,6 +1653,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cleanup_service = companion_workspace
         .as_ref()
         .map(|store| cleanup::build(Arc::clone(store), cleanup_events.clone()));
+    let production_terminals = companion_workspace
+        .as_ref()
+        .zip(cleanup_service.as_ref())
+        .filter(|_| production_companion)
+        .map(|(store, cleanup)| {
+            let launch_store = Arc::clone(store);
+            let launch_cleanup = Arc::clone(cleanup);
+            let launch_home = home.clone();
+            agentc2_core::companion_gateway::Terminals::new(
+                Arc::clone(store),
+                home.clone(),
+                |ssh, name| Box::pin(terminal::cleanup_stopped_session_hook_on_host(ssh, name)),
+                move |ssh, request, access| {
+                    Box::pin(terminal::phone_create(
+                        ssh,
+                        launch_home.clone(),
+                        Arc::clone(&launch_store),
+                        Arc::clone(&launch_cleanup),
+                        request,
+                        access,
+                    ))
+                },
+            )
+        });
+    preview.terminals = production_terminals.clone();
     // The deployed cleanupMonitor: one due catch-up at startup, then one due
     // pass every sixty seconds. A pass that cannot verify the host or the
     // histories records its outcome and moves on; nothing is ever replayed.

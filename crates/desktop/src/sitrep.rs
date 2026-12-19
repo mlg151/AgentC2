@@ -225,6 +225,7 @@ pub async fn sitrep_tool(
         None,
         draft.roe_profile,
         Some(draft.operation_id),
+        None,
         Some(worktree),
     )
     .await?;

@@ -125,6 +125,7 @@ pub struct CreateRequest {
     pub agent_id: Option<String>,
     pub transport: Option<String>,
     pub roe_profile: Option<String>,
+    pub model: Option<String>,
     /// The deployed launch identity: one per dialog operation, so a retry of
     /// the same launch keeps one managed name instead of minting a second.
     pub launch_id: Option<String>,
@@ -150,6 +151,7 @@ pub struct ProviderPlan {
     /// The starting instructions actually launched: the request's, else the
     /// preset's, exactly as the deployed dialog seeds its fields.
     pub instructions: String,
+    pub model: Option<String>,
 }
 
 /// The deployed launch rule set: validation, preset resolution, the ROE
@@ -265,6 +267,16 @@ pub(super) fn provider_plan_with_hook(
     } else {
         request.transport.as_deref().unwrap_or("chat")
     };
+    if request.model.as_ref().is_some_and(|model| {
+        transport != "chat"
+            || model.is_empty()
+            || model.encode_utf16().count() > 200
+            || model
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+    }) {
+        return Err("Invalid launch model for the selected interaction mode".into());
+    }
     launch::validate_roe_launch(provider, transport, preset.as_ref(), &profile)?;
     if request.transport.as_deref() == Some("chat") && transport != "chat" {
         return Err(
@@ -290,6 +302,7 @@ pub(super) fn provider_plan_with_hook(
             roe_profile: profile,
             preset_id: String::new(),
             instructions: instructions.clone(),
+            model: None,
         });
     }
     if transport == "chat" {
@@ -315,6 +328,7 @@ pub(super) fn provider_plan_with_hook(
             roe_profile: profile,
             preset_id: preset.map(|preset| preset.id).unwrap_or_default(),
             instructions: instructions.clone(),
+            model: request.model.clone(),
         });
     }
     let command = launch::agent_command(
@@ -373,6 +387,7 @@ pub(super) fn provider_plan_with_hook(
         },
         preset_id: preset.map(|preset| preset.id).unwrap_or_default(),
         instructions,
+        model: None,
     })
 }
 
@@ -493,6 +508,7 @@ pub async fn create_provider(
     home: &std::path::Path,
     name: &str,
     launch: &ProviderLaunch<'_>,
+    authorize: impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     if !is_managed(name) {
         return Err("Only managed sessions can be created".into());
@@ -502,59 +518,69 @@ pub async fn create_provider(
     // execution host.
     // Retry reconciliation: a previous attempt with this operation identity
     // may already have created the session, or may have died midway. The
-    // presence read distinguishes a confirmed absence from an unknown state;
-    // an unknown state is never a cleanup licence. A session carrying our
-    // ownership marker is reused as-is; a markerless one is cleaned before a
-    // fresh launch, bound to the resolved id.
+    // presence read distinguishes a confirmed absence from an unknown state.
+    // Reconcile a matching launch or refuse the occupied name. Only this call's
+    // newly created session can be removed during rollback.
     let presence = agentc2_core::terminal::session_presence(route, home, name)
         .await
         .map_err(|error| format!("The session could not be reconciled: {error}"))?;
     if let Some(id) = presence {
-        let marker =
-            agentc2_core::terminal::session_option_checked(route, home, &id, "@hq_provider")
+        for (option, expected) in [
+            ("@hq_provider", launch.provider),
+            ("@hq_preset_id", launch.preset_id),
+            ("@hq_cwd", launch.cwd),
+            ("@hq_roe", launch.roe_profile),
+            ("@hq_worktree", launch.worktree.unwrap_or_default()),
+            ("@hq_chat_session_id", ""),
+        ] {
+            let actual = agentc2_core::terminal::session_option_checked(route, home, &id, option)
                 .await
                 .map_err(|error| format!("The session could not be reconciled: {error}"))?;
-        if matches!(
-            marker.as_deref(),
-            Some("codex")
-                | Some("claude")
-                | Some("antigravity")
-                | Some("opencode")
-                | Some("terminal")
-        ) {
-            return Ok(());
+            if actual.as_deref().unwrap_or_default() != expected {
+                return Err(
+                    "A different session already uses this launch identity; refresh sessions"
+                        .into(),
+                );
+            }
         }
-        agentc2_core::terminal::kill_session_by_id(route, home, &id)
-            .await
-            .map_err(|error| format!("The partial session could not be cleaned: {error}"))?;
-    }
-    let wrapper = launch_wrapper_fragment(launch.launch);
-    let setup_window = format!("{name}:setup");
-    let mut steps: Vec<Vec<&str>> = vec![vec![
-        "new-session",
-        "-d",
-        "-s",
-        name,
-        "-n",
-        "setup",
-        "-c",
-        launch.cwd,
-    ]];
-    // The create step runs first; every mutation after it binds to the
-    // session's unique tmux id, because tmux 3.6 rejects the `=` exact-match
-    // prefix for `set-option` and a bare name could resolve to another target.
-    if let Err(error) = agentc2_core::terminal::run_tmux(route, home, &steps[0]).await {
-        // A failed new-session proves nothing about who owns the name — the
-        // duplicate-session error means another attempt or the user holds it.
-        // Only this attempt's own session, once its id resolves below, is
-        // ever cleaned up; never kill by name here.
-        return Err(format!("The session could not be started: {error}"));
-    }
-    let id = agentc2_core::terminal::session_id(route, home, name)
+        let windows = agentc2_core::terminal::run_tmux_output(
+            route,
+            home,
+            &["list-windows", "-t", &id, "-F", "#{window_name}"],
+        )
         .await
-        .map_err(|error| format!("The session could not be identified: {error}"))?
-        .ok_or_else(|| "The created session could not be identified".to_owned())?;
-    steps.extend([
+        .map_err(|error| format!("The session could not be reconciled: {error}"))?;
+        return if windows
+            .split(|byte| *byte == b'\n')
+            .any(|window| window == launch.window.as_bytes())
+        {
+            Ok(())
+        } else {
+            Err("The previous launch could not be confirmed; inspect the session before trying again".into())
+        };
+    }
+    authorize()?;
+    let wrapper = launch_wrapper_fragment(launch.launch);
+    let id = create_tmux_session(
+        route,
+        home,
+        &[
+            "new-session",
+            "-P",
+            "-F",
+            "#{session_id}",
+            "-d",
+            "-s",
+            name,
+            "-n",
+            "setup",
+            "-c",
+            launch.cwd,
+        ],
+    )
+    .await?;
+    let setup_window = format!("{id}:setup");
+    let steps = [
         vec!["set-option", "-t", &id, "@hq_provider", launch.provider],
         vec!["set-option", "-t", &id, "@hq_title", launch.title],
         vec!["set-option", "-t", &id, "@hq_cwd", launch.cwd],
@@ -563,25 +589,8 @@ pub async fn create_provider(
         vec!["set-option", "-t", &id, "mouse", "off"],
         vec!["set-option", "-t", &id, "history-limit", "50000"],
         vec!["set-window-option", "-t", &id, "remain-on-exit", "on"],
-        vec![
-            "new-window",
-            "-t",
-            &id,
-            "-n",
-            launch.window,
-            "-c",
-            launch.cwd,
-            &wrapper,
-        ],
-        vec!["kill-window", "-t", &setup_window],
-    ]);
-    // The isolated session carries its worktree identity, exactly as the
-    // deployed create stamps it; the worktree service reconciles against
-    // these options and never adopts a mismatched name.
-    if let Some(operation_id) = launch.worktree {
-        steps.push(vec!["set-option", "-t", &id, "@hq_worktree", operation_id]);
-    }
-    for step in &steps[1..] {
+    ];
+    for step in &steps {
         if let Err(error) = agentc2_core::terminal::run_tmux(route, home, step).await {
             // Never leave a session the inventory cannot classify, or a
             // half-created pane behind. This attempt demonstrably created
@@ -591,7 +600,71 @@ pub async fn create_provider(
             return Err(format!("The session could not be started: {error}"));
         }
     }
+    agentc2_core::terminal::run_tmux(
+        route,
+        home,
+        &[
+            "new-window",
+            "-t",
+            &id,
+            "-n",
+            launch.window,
+            "-c",
+            launch.cwd,
+            &wrapper,
+        ],
+    )
+    .await
+    .map_err(|_| {
+        "The terminal launch outcome could not be confirmed; refresh sessions".to_owned()
+    })?;
+    if let Some(operation_id) = launch.worktree {
+        mark_launched_worktree(route, home, &id, operation_id).await?;
+    }
+    // With the provider window confirmed, a lost setup-window cleanup reply
+    // cannot change the result of the launch or authorize a second launch.
+    let _ =
+        agentc2_core::terminal::run_tmux(route, home, &["kill-window", "-t", &setup_window]).await;
     Ok(())
+}
+
+async fn create_tmux_session(
+    route: agentc2_core::terminal::Route<'_>,
+    home: &std::path::Path,
+    args: &[&str],
+) -> Result<String, String> {
+    let output = agentc2_core::terminal::run_tmux_output(route, home, args)
+        .await
+        .map_err(|error| format!("The session could not be started: {error}"))?;
+    let text =
+        String::from_utf8(output).map_err(|_| "The created session could not be identified")?;
+    let id = text.trim();
+    if !id.strip_prefix('$').is_some_and(|digits| {
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+    }) {
+        return Err("The created session could not be identified".into());
+    }
+    Ok(id.to_owned())
+}
+
+async fn mark_launched_worktree(
+    route: agentc2_core::terminal::Route<'_>,
+    home: &std::path::Path,
+    id: &str,
+    operation_id: &str,
+) -> Result<(), String> {
+    // Worktree recovery treats this marker as proof of a launch. Wait for a
+    // terminal window or an accepted worker receipt before stamping it.
+    agentc2_core::terminal::run_tmux(
+        route,
+        home,
+        &["set-option", "-t", id, "@hq_worktree", operation_id],
+    )
+    .await
+    .map_err(|_| {
+        "The session was launched, but the worktree could not be confirmed; inspect the session"
+            .into()
+    })
 }
 
 /// The deployed structured-chat create: a placeholder tmux session carrying
@@ -605,9 +678,9 @@ pub async fn create_chat_session(
     home: &std::path::Path,
     name: &str,
     plan: &ProviderPlan,
-    host: crate::chat_connect::ChatHost,
     conversation_id: Option<&str>,
     worktree: Option<&str>,
+    authorize: impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     if !is_managed(name) {
         return Err("Only managed sessions can be created".into());
@@ -616,38 +689,58 @@ pub async fn create_chat_session(
     // launch and another desktop's cleanup must never interleave on the same
     // execution host.
     let chat_session_id = agentc2_core::launch::chat_session_id(name);
-    // An existing placeholder keeps its identity, exactly as deployed: never
-    // re-stamp it, and a different identity means the session changed. A clean
-    // host with no tmux server reads as absent and takes the create path, as
-    // the deployed helper does.
-    let existing =
-        agentc2_core::terminal::session_option(route, home, name, "@hq_chat_session_id").await;
-    if existing.as_deref() == Some(chat_session_id.as_str()) {
-        // Same identity: skip the placeholder, but still submit the command.
-        // The worker's durable receipt answers the retry instead of a launch.
-    } else if existing.is_some() {
-        return Err("Managed session identity changed".into());
-    } else {
+    let command_id = agentc2_core::launch::chat_command_id(name);
+    let host = match route {
+        agentc2_core::terminal::Route::Local => crate::chat_connect::ChatHost::Local,
+        agentc2_core::terminal::Route::Ssh { target, port } => crate::chat_connect::ChatHost::Ssh {
+            target: target.into(),
+            port,
+        },
+    };
+    let existing = agentc2_core::terminal::session_presence(route, home, name)
+        .await
+        .map_err(|error| format!("The session could not be reconciled: {error}"))?;
+    if let Some(id) = existing {
+        for (option, expected) in [
+            ("@hq_chat_session_id", chat_session_id.as_str()),
+            ("@hq_provider", plan.provider.as_str()),
+            ("@hq_preset_id", plan.preset_id.as_str()),
+            ("@hq_worktree", worktree.unwrap_or_default()),
+        ] {
+            let value = agentc2_core::terminal::session_option_checked(route, home, &id, option)
+                .await
+                .map_err(|error| format!("The session could not be reconciled: {error}"))?;
+            if value.as_deref().unwrap_or_default() != expected {
+                return Err("Managed session identity changed; refresh sessions".into());
+            }
+        }
+        return confirm_chat_create(host, &command_id).await;
+    }
+    authorize()?;
+    let id = {
         let wrapper = "printf 'AgentC2 structured chat session. Open Chat to interact.\\n'; while :; do sleep 86400; done";
-        agentc2_core::terminal::run_tmux(
+        let id = create_tmux_session(
             route,
             home,
-            &["new-session", "-d", "-s", name, "-c", &plan.cwd, wrapper],
+            &[
+                "new-session",
+                "-P",
+                "-F",
+                "#{session_id}",
+                "-d",
+                "-s",
+                name,
+                "-c",
+                &plan.cwd,
+                wrapper,
+            ],
         )
-        .await
-        .map_err(|error| format!("The chat session could not be started: {error}"))?;
-        // Stamp through the session's unique id: set-option rejects the `=`
-        // exact-match prefix, and a bare name could drift to another target.
-        let id = agentc2_core::terminal::session_id(route, home, name)
-            .await
-            .map_err(|error| format!("The session could not be identified: {error}"))?
-            .ok_or_else(|| "The created session could not be identified".to_owned())?;
+        .await?;
         for (key, value) in [
             ("provider", plan.provider.as_str()),
             ("title", plan.title.as_str()),
             ("cwd", plan.cwd.as_str()),
             ("preset_id", plan.preset_id.as_str()),
-            ("worktree", worktree.unwrap_or_default()),
             ("roe", plan.roe_profile.as_str()),
             ("chat_session_id", chat_session_id.as_str()),
         ] {
@@ -659,7 +752,8 @@ pub async fn create_chat_session(
             .await
             .map_err(|error| format!("The chat session could not be stamped: {error}"))?;
         }
-    }
+        id
+    };
     // One v1 create command, submitted exactly once. A lost acknowledgement is
     // resolved by receipt lookup, never by resubmission.
     let mut payload = serde_json::json!({
@@ -673,21 +767,47 @@ pub async fn create_chat_session(
     if let Some(conversation_id) = conversation_id {
         payload["providerSessionId"] = serde_json::Value::from(conversation_id);
     }
-    crate::chat_connect::submit_chat_command(
-        host,
+    if let Some(model) = &plan.model {
+        payload["model"] = serde_json::Value::from(model.as_str());
+    }
+    let submitted = crate::chat_connect::submit_chat_command(
+        host.clone(),
         serde_json::json!({
             "protocolVersion": 1,
             "action": "command",
             "command": {
                 "protocolVersion": 1,
-                "commandId": agentc2_core::launch::chat_command_id(name),
+                "commandId": command_id,
                 "operation": "create",
                 "payload": payload,
             },
         }),
     )
-    .await?;
+    .await;
+    if !submitted.as_ref().is_ok_and(|reply| {
+        matches!(
+            reply["state"].as_str(),
+            Some("accepted" | "dispatching" | "completed")
+        )
+    }) {
+        confirm_chat_create(host, &command_id).await?;
+    }
+    if let Some(operation_id) = worktree {
+        mark_launched_worktree(route, home, &id, operation_id).await?;
+    }
     Ok(())
+}
+
+async fn confirm_chat_create(
+    host: crate::chat_connect::ChatHost,
+    command_id: &str,
+) -> Result<(), String> {
+    let receipt = crate::chat_connect::create_receipt_state(host, command_id).await;
+    match receipt.as_ref().map(|state| state.as_deref()) {
+        Ok(Some("accepted" | "dispatching" | "completed")) => Ok(()),
+        Ok(Some("failed")) => Err("The structured chat create failed; inspect the session before retrying".into()),
+        _ => Err("The structured chat launch outcome is unknown; inspect the session before trying again".into()),
+    }
 }
 
 /// The deployed login shell for a plain terminal launch: the account's shell,
@@ -1081,6 +1201,7 @@ mod create_provider_proof {
             scratch.path(),
             name,
             &plan,
+            || Ok(()),
         ));
         // A create that failed must say so; the host reads below only make
         // sense once the session actually exists.
@@ -1263,8 +1384,24 @@ mod create_provider_proof {
                 String::from_utf8_lossy(&output.stdout).trim().to_owned(),
             )
         };
-        tmux(&["new-session", "-d", "-s", name, "sleep", "300"]);
-        tmux(&["set-option", "-t", name, "@hq_provider", "codex"]);
+        tmux(&[
+            "new-session",
+            "-d",
+            "-s",
+            name,
+            "-n",
+            "terminal",
+            "sleep",
+            "300",
+        ]);
+        for (option, value) in [
+            ("@hq_provider", "codex"),
+            ("@hq_preset_id", "codex-full"),
+            ("@hq_cwd", "/tmp"),
+            ("@hq_roe", "full"),
+        ] {
+            assert!(tmux(&["set-option", "-t", name, option, value]).0);
+        }
         let (_, before) = tmux(&["display-message", "-p", "-t", name, "#{pane_id}"]);
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let plan = ProviderLaunch {
@@ -1282,6 +1419,7 @@ mod create_provider_proof {
             scratch.path(),
             name,
             &plan,
+            || Ok(()),
         ));
         assert!(
             result.is_ok(),
@@ -1301,12 +1439,9 @@ mod create_provider_proof {
         }
     }
 
-    /// A live session without the ownership marker is the deployed retry
-    /// cleanup's target, bound to the resolved id: the replacement carries
-    /// the marker and the old pane is gone, never a name resolving to
-    /// another session.
+    /// A name collision with an unmanaged session cannot authorize removal.
     #[test]
-    fn a_markerless_session_is_replaced_by_id() {
+    fn a_markerless_session_keeps_its_pane() {
         let scratch = tempfile::tempdir().unwrap();
         let _serial = super::tmux_env::lock();
         let previous = std::env::var_os("TMUX_TMPDIR");
@@ -1341,21 +1476,11 @@ mod create_provider_proof {
             scratch.path(),
             name,
             &plan,
+            || Ok(()),
         ));
-        assert!(
-            result.is_ok(),
-            "the replacement create must succeed: {result:?}"
-        );
-        let (ok, marker) = tmux(&["show-options", "-qv", "-t", name, "@hq_provider"]);
-        assert!(
-            ok && marker == "codex",
-            "the replacement carries the marker"
-        );
+        assert!(result.unwrap_err().contains("different session"));
         let (_, after) = tmux(&["display-message", "-p", "-t", name, "#{pane_id}"]);
-        assert_ne!(
-            after, before,
-            "the markerless session was replaced, not reused"
-        );
+        assert_eq!(after, before);
         let _ = tmux(&["kill-session", "-t", name]);
         unsafe {
             match previous {

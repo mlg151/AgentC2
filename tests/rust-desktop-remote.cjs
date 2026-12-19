@@ -2,7 +2,7 @@
 // Pass --deb PACKAGE for bundled assets, or BINARY PWA_BUILD for a source check.
 // AGENTC2_LEGACY_DEB optionally supplies a verified v0.4.19 Debian package for rollback rehearsal.
 const assert = require('node:assert/strict');
-const { randomUUID } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const { on } = require('node:events');
 const { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } = require('node:fs');
@@ -40,7 +40,7 @@ async function main() {
     assert.equal(run('dpkg-deb', '--field', legacyDeb, 'Version'), '0.4.19');
   }
   // Missing executables are setup failures, not an unresponsive window.
-  for (const tool of ['openbox', 'xprop', 'xwininfo', 'xdotool', 'import', 'convert', 'tesseract', 'tmux', 'python3', ...(packaged ? ['dpkg-deb'] : [])]) {
+  for (const tool of ['openbox', 'xprop', 'xwininfo', 'xdotool', 'import', 'convert', 'tesseract', 'tmux', 'git', 'python3', ...(packaged ? ['dpkg-deb'] : [])]) {
     const probe = spawnSync(tool, ['--version'], { stdio: 'ignore', timeout: 3000 });
     if (probe.error) throw new Error(`Cannot run Debian production smoke prerequisite: ${tool}`, { cause: probe.error });
   }
@@ -58,6 +58,10 @@ async function main() {
   mkdirSync(home, { mode: 0o700 });
   const bin = path.join(fixture, 'bin');
   mkdirSync(bin);
+  const presetCommand = path.join(bin, 'phone-preset');
+  const presetArgument = 'fixture-private-launch-argument';
+  const presetInstructions = 'fixture-private-initial-instructions';
+  writeFileSync(presetCommand, '#!/bin/sh\nprintf "PRESET READY %s\\n" "$1"\nwhile IFS= read -r line; do printf "%s\\n" "$line"; done\n', { mode: 0o700 });
   writeFileSync(path.join(bin, 'tailscale'), '#!/bin/sh\nprintf \'%s\\n\' \'{"BackendState":"Running","Self":{"DNSName":"fixture.qa.ts.net."}}\'\n', { mode: 0o700 });
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: home, AGENTC2_DATA_DIR: directory,
     XDG_CONFIG_HOME: path.join(fixture, 'config'), XDG_DATA_HOME: path.join(fixture, 'data'), XDG_CACHE_HOME: path.join(fixture, 'cache'),
@@ -69,6 +73,7 @@ async function main() {
   let legacy;
   let legacyDesktop;
   let providerPid;
+  let phoneProviderPid;
   let worker;
   const workerRequest = (action, fields = {}) => new Promise((resolve, reject) => {
     const connection = net.connect(workerSocket).setEncoding('utf8');
@@ -98,6 +103,7 @@ async function main() {
   const receipt = (commandId) => workerRequest('receipt', { commandId });
   const xdotool = (...args) => run('xdotool', ...args);
   const tmux = (...args) => execFileSync('tmux', ['-f', '/dev/null', ...args], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  const git = (...args) => execFileSync('git', args, { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000 }).trim();
   const sshTarget = process.env.AGENTC2_NATIVE_TERMINAL_SSH_TARGET;
   const sshPort = process.env.AGENTC2_NATIVE_TERMINAL_SSH_PORT || '22';
   const shellWord = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
@@ -107,6 +113,11 @@ async function main() {
   const terminalName = `hq-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   const lifecycleName = `hq-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
   let sshTerminalId;
+  let sshLaunch;
+  const launchIdentity = () => randomUUID().replaceAll('-', '');
+  const managedNameFromLaunch = (launchId) => `hq-${createHash('sha256').update(launchId).digest('hex').slice(0, 12)}`;
+  const chatCommandFor = (name) => run('python3', '-c',
+    'import sys, uuid; print(uuid.uuid5(uuid.NAMESPACE_URL, "agentc2-managed:" + sys.argv[1]))', name);
   const production = ['--discover-workspace', '--workspace-writable', '--production-companion'];
   const start = (...flags) => {
     desktop = spawn(binary, flags, { env, stdio: ['ignore', 'ignore', 'inherit'] });
@@ -166,12 +177,16 @@ async function main() {
     });
     const messages = on(socket, 'message', { signal: AbortSignal.timeout(20000) });
     const next = async () => JSON.parse((await messages.next()).value[0]);
-    async function reply(method, args, requestId = randomUUID()) {
-      socket.send(JSON.stringify({ id: requestId, method, args }));
+    async function receive(requestId) {
       for (;;) {
         const answer = await next();
         if (answer.id === requestId) return answer;
       }
+    }
+    function send(method, args, requestId) { socket.send(JSON.stringify({ id: requestId, method, args })); }
+    async function reply(method, args, requestId = randomUUID()) {
+      send(method, args, requestId);
+      return receive(requestId);
     }
     try {
       const connected = await next();
@@ -181,7 +196,7 @@ async function main() {
         assert.equal(answer.error, undefined);
         return answer.result;
       };
-      return await run(connected.value, rpc, reply);
+      return await run(connected.value, rpc, reply, { send, receive });
     } finally {
       await messages.return();
       socket.terminate();
@@ -274,13 +289,25 @@ async function main() {
         await page.screenshot({ path: path.join(evidence, 'production-phone-cleanup.png') });
         await dialog.getByRole('button', { name: 'Close session cleanup' }).click();
         await dialog.waitFor({ state: 'hidden' });
+        await page.getByRole('button', { name: 'New', exact: true }).click();
+        const launchDialog = page.getByRole('dialog', { name: 'New session' });
+        await launchDialog.getByLabel('Launch preset').selectOption('phone-test-preset');
+        assert.equal(await launchDialog.getByLabel('Interaction mode').inputValue(), 'terminal');
+        assert.ok(await launchDialog.getByLabel('Interaction mode').isDisabled());
+        assert.doesNotMatch(await launchDialog.innerText(), /fixture-private-|phone-preset/);
+        await launchDialog.getByLabel('Session name').fill('Started from the phone');
+        await page.screenshot({ path: path.join(evidence, 'production-phone-launch-dialog.png') });
+        await launchDialog.getByRole('button', { name: 'Start session', exact: true }).click();
+        await page.getByRole('heading', { name: 'Started from the phone' }).waitFor();
+        await page.getByLabel('Remote terminal').getByText('PRESET READY', { exact: false }).waitFor();
+        await page.screenshot({ path: path.join(evidence, 'production-phone-launched-terminal.png') });
         assert.equal(await page.locator('vite-error-overlay').count(), 0);
         assert.deepEqual(errors, []);
       } finally {
         await proxy.close();
         await context.close();
       }
-      console.log('PASS packaged production PWA controls live chat and terminals and reviews exact history');
+      console.log('PASS packaged production PWA controls live chat and terminals, reviews history, and starts a saved preset');
     } finally {
       await browser.close();
     }
@@ -361,6 +388,11 @@ async function main() {
     utimesSync(transcript, old, old);
     utimesSync(phoneTranscript, old, old);
     for (const host of workspace.settings.hosts) host.enabled = host.id === 'local';
+    workspace.settings.presets.push({
+      id: 'phone-test-preset', name: 'Phone launch fixture', hostId: 'local', provider: 'codex',
+      command: presetCommand, args: presetArgument, cwd: home, instructions: presetInstructions,
+      roeProfile: 'provider-default', fullPermissions: false, attentionHooks: false,
+    });
     if (sshTarget) Object.assign(workspace.settings.hosts.find((host) => host.id === 'primary'), {
       target: sshTarget, port: Number(sshPort), enabled: true,
     });
@@ -562,6 +594,105 @@ async function main() {
       assert.deepEqual(await rpc('chat:receipt', [handle, uncertain.commandId]), originalReceipt);
       await rpc('chat:close', [handle]);
     });
+    await withPhone(async (connected, rpc, reply, exchange) => {
+      assert.ok(connected.capabilities.includes('create'));
+      const summary = connected.settings.presets.find((item) => item.id === 'phone-test-preset');
+      assert.equal(summary?.requiresTerminal, true);
+      const projected = JSON.stringify(connected.settings.presets);
+      for (const privateValue of [presetCommand, presetArgument, presetInstructions]) assert.ok(!projected.includes(privateValue));
+      const base = { hostId: 'local', provider: 'terminal', title: 'Phone shell', launchId: launchIdentity() };
+      assert.match((await reply('create', [{ ...base, command: 'echo' }])).error, /Invalid session launch/);
+      assert.match((await reply('create', [{ ...base, hostId: 'paused' }])).error, /disabled|unavailable/);
+      assert.match((await reply('create', [{ ...base, cwd: path.join(home, 'missing') }])).error, /working directory does not exist/i);
+      const request = randomUUID();
+      const shell = await rpc('create', [base], request);
+      assert.equal(shell.name, managedNameFromLaunch(base.launchId));
+      const shellId = tmux('list-sessions', '-F', '#{session_id} #{session_name}').split('\n')
+        .find((line) => line.endsWith(` ${shell.name}`))?.split(' ')[0];
+      assert.match(shellId, /^\$\d+$/);
+      assert.equal(tmux('show-options', '-qv', '-t', shellId, '@hq_cwd'), home);
+      assert.deepEqual(await rpc('create', [base], request), shell);
+      assert.deepEqual(await rpc('create', [base]), shell);
+      const shellView = await rpc('terminal:open', [shell.name, 90, 25, 'local']);
+      await rpc('terminal:take', [shellView]);
+      assert.equal((await rpc('stop', [shell.name, 'local'])).name, shell.name);
+      const occupied = { ...base, launchId: launchIdentity() };
+      const occupiedName = managedNameFromLaunch(occupied.launchId);
+      const occupiedId = tmux('new-session', '-P', '-F', '#{session_id}', '-d', '-s', occupiedName, 'sleep 600');
+      assert.match((await reply('create', [occupied])).error, /A different session/);
+      assert.equal(tmux('display-message', '-p', '-t', occupiedId, '#{session_name}'), occupiedName);
+      if (sshTerminalId) {
+        const remote = await rpc('create', [{ ...base, title: 'Phone SSH shell', hostId: 'primary', launchId: launchIdentity() }]);
+        const id = sshTmux('list-sessions', '-F', '#{session_id} #{session_name}').split('\n')
+          .find((line) => line.endsWith(` ${remote.name}`))?.split(' ')[0];
+        assert.match(id, /^\$\d+$/);
+        sshLaunch = { id, name: remote.name };
+        const cwd = sshTmux('show-options', '-qv', '-t', id, '@hq_cwd');
+        assert.ok(cwd.startsWith('/') && cwd !== home);
+        assert.equal(sshTmux('display-message', '-p', '-t', id, '#{pane_current_path}'), cwd);
+        const remoteView = await rpc('terminal:open', [remote.name, 90, 25, 'primary']);
+        await rpc('terminal:take', [remoteView]);
+        assert.equal((await rpc('stop', [remote.name, 'primary'])).name, remote.name);
+      }
+      const chatLaunch = { hostId: 'local', provider: 'codex', transport: 'chat', title: 'Phone structured launch', launchId: launchIdentity(), model: 'fixture-model' };
+      const createRequest = randomUUID();
+      exchange.send('create', [chatLaunch], createRequest);
+      await until('deployed worker is preparing a provider', () => existsSync(path.join(workerRoot, 'sdk-preparing')));
+      assert.ok((await rpc('state', [])).capabilities.includes('create'));
+      writeFileSync(path.join(workerRoot, 'release-sdk'), 'allow fixture preparation');
+      const response = await exchange.receive(createRequest);
+      assert.equal(response.error, undefined);
+      assert.equal(response.result.name, managedNameFromLaunch(chatLaunch.launchId));
+      const createdChat = await until('worker accepts the phone launch', async () =>
+        (await workerRequest('list')).find((row) => row.title === chatLaunch.title));
+      const createReceipt = await until('worker starts the provider fixture', async () => {
+        const current = await receipt(chatCommandFor(response.result.name));
+        return current.state === 'completed' && current;
+      });
+      phoneProviderPid = createReceipt.result.pid;
+      assert.equal(createdChat.model, chatLaunch.model);
+      assert.deepEqual(await rpc('create', [chatLaunch], createRequest), response.result);
+      assert.deepEqual(await rpc('create', [chatLaunch]), response.result);
+      const chatView = await rpc('chat:open', [createdChat.id, 'local']);
+      assert.equal((await rpc('chat:history', [chatView, 0, 50])).session.id, createdChat.id);
+      await rpc('chat:close', [chatView]);
+      const stopped = await submit('stop', {}, createdChat.id);
+      await until('phone fixture provider stopped', async () => (await receipt(stopped.commandId)).state === 'completed');
+      const uncertainLaunch = { ...chatLaunch, launchId: launchIdentity() };
+      const uncertainName = managedNameFromLaunch(uncertainLaunch.launchId);
+      const uncertainId = tmux('new-session', '-P', '-F', '#{session_id}', '-d', '-s', uncertainName, 'sleep 600');
+      const missingCommand = chatCommandFor(uncertainName);
+      tmux('set-option', '-t', uncertainId, '@hq_provider', 'codex');
+      tmux('set-option', '-t', uncertainId, '@hq_chat_session_id', `chat-${missingCommand.replaceAll('-', '')}`);
+      assert.match((await reply('create', [uncertainLaunch])).error, /launch outcome is unknown/);
+      await assert.rejects(receipt(missingCommand), /Command receipt is unavailable/);
+      assert.equal(tmux('display-message', '-p', '-t', uncertainId, '#{session_name}'), uncertainName);
+    });
+    console.log('PASS production companion creates local and SSH shells and launches a deployed worker with replay protection and unresolved-placeholder refusal');
+    const repository = path.join(fixture, 'launch-repository');
+    git('init', '-b', 'main', repository);
+    git('-C', repository, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+      'commit', '--allow-empty', '-m', 'Fixture base');
+    await withPhone(async (_connected, rpc) => {
+      const launchId = launchIdentity();
+      const task = { provider: 'codex', transport: 'terminal', hostId: 'local', presetId: 'phone-test-preset',
+        launchId, title: 'Phone isolated task', cwd: repository,
+        worktree: { operationId: launchId, repository, baseRef: 'HEAD', slug: 'phone-task' } };
+      const launch = await rpc('create', [task]);
+      assert.equal(launch.name, managedNameFromLaunch(launchId));
+      assert.equal(tmux('show-options', '-qv', '-t', launch.name, '@hq_worktree'), launchId);
+      const workdir = tmux('show-options', '-qv', '-t', launch.name, '@hq_cwd');
+      assert.notEqual(workdir, repository);
+      assert.equal(git('-C', workdir, 'rev-parse', 'HEAD'), git('-C', repository, 'rev-parse', 'HEAD'));
+      const handle = await rpc('terminal:open', [launch.name, 90, 25, 'local']);
+      await rpc('terminal:ready', [handle]);
+      await until('the provider starts in its new worktree', async () =>
+        (await rpc('terminal:history', [handle])).text.includes('PRESET READY'));
+      assert.deepEqual(await rpc('create', [task]), launch);
+      await rpc('terminal:take', [handle]);
+      await rpc('stop', [launch.name, 'local']);
+    });
+    console.log('PASS production companion starts and reconciles an isolated local worktree launch');
     await survivors();
     await click(window, 'Pair a device');
     const [linkX, linkY] = await locate(window, 'Pairing link');
@@ -700,16 +831,22 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
           sshTmux('kill-session', '-t', sshTerminalId);
       } catch { /* The fixture session may already have exited. */ }
     }
+    if (sshLaunch) {
+      try {
+        if (sshTmux('display-message', '-p', '-t', sshLaunch.id, '#{session_name}') === sshLaunch.name)
+          sshTmux('kill-session', '-t', sshLaunch.id);
+      } catch { /* The fixture session may already have exited. */ }
+    }
     try {
       const { pid } = await health();
       if (readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').includes(workerRoot)) process.kill(pid, 'SIGTERM');
     } catch { /* No fixture worker left. */ }
     if (legacy?.exitCode === null && legacy.signalCode === null) legacy.kill();
-    if (providerPid) {
+    for (const pid of [providerPid, phoneProviderPid].filter(Boolean)) {
       try {
         // The test launched this Python child with its fixture HOME.
-        const environment = readFileSync(`/proc/${providerPid}/environ`, 'utf8').split('\0');
-        if (environment.includes(`HOME=${home}`)) process.kill(providerPid, 'SIGTERM');
+        const environment = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
+        if (environment.includes(`HOME=${home}`)) process.kill(pid, 'SIGTERM');
       } catch { /* The fixture worker already cleaned up its provider. */ }
     }
     const resolved = realpathSync(fixture);

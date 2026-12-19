@@ -4,7 +4,10 @@ use std::{
 };
 
 use agentc2_core::{
-    companion_gateway::{LiveTerminal, ObservedTerminal, TerminalActionPermit, Terminals},
+    companion_gateway::{
+        LaunchAuthorization, LiveTerminal, ObservedTerminal, PhoneLaunchRequest,
+        TerminalActionPermit, Terminals,
+    },
     terminal::{RetainedHistory, Route, TerminalHistory, TmuxSession, list_sessions},
     terminal_mirror::RedrawError,
     terminal_stream::{
@@ -425,57 +428,31 @@ fn ensure_unshared(shared: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// The saved presets the launch dialog can offer, from the workspace surface
-/// the preview was started with. A snapshot or a live store both expose the
-/// deployed settings section; an invalid entry is skipped, never fatal.
-fn workspace_presets(
+fn launch_settings(
     workspace: &Option<crate::WorkspaceHandle>,
-) -> Vec<agentc2_core::launch::Preset> {
-    let settings = match workspace {
-        Some(crate::WorkspaceHandle::Snapshot(snapshot)) => Some(snapshot.settings.clone()),
-        Some(crate::WorkspaceHandle::Store(store)) => {
-            store.snapshot().map(|snapshot| snapshot.settings).ok()
-        }
-        None => None,
-    };
-    settings
-        .as_ref()
-        .and_then(|settings| settings.get("presets"))
-        .and_then(serde_json::Value::as_array)
-        .map(|presets| {
-            presets
-                .iter()
-                .filter_map(|preset| serde_json::from_value(preset.clone()).ok())
-                .collect()
-        })
-        .unwrap_or_default()
+) -> Result<serde_json::Value, String> {
+    match workspace {
+        Some(crate::WorkspaceHandle::Snapshot(snapshot)) => Ok(snapshot.settings.clone()),
+        Some(crate::WorkspaceHandle::Store(store)) => store
+            .snapshot()
+            .map(|snapshot| snapshot.settings)
+            .map_err(|error| error.to_string()),
+        None => Ok(serde_json::Value::Null),
+    }
 }
 
 /// The deployed fingerprint covers the full preset object from settings,
 /// so the worktree request carries the same raw JSON the deployed create
 /// fingerprints, matched by id and provider exactly like the dialog does.
-fn workspace_preset_raw(
-    workspace: &Option<crate::WorkspaceHandle>,
+fn workspace_preset_raw<'a>(
+    settings: &'a serde_json::Value,
     preset_id: &str,
     provider: &str,
-) -> Option<serde_json::Value> {
-    let settings = match workspace {
-        Some(crate::WorkspaceHandle::Snapshot(snapshot)) => Some(snapshot.settings.clone()),
-        Some(crate::WorkspaceHandle::Store(store)) => {
-            store.snapshot().map(|snapshot| snapshot.settings).ok()
-        }
-        None => None,
-    };
-    settings
-        .as_ref()
-        .and_then(|settings| settings.get("presets"))
-        .and_then(serde_json::Value::as_array)?
-        .iter()
-        .find(|preset| {
-            preset.get("id").and_then(serde_json::Value::as_str) == Some(preset_id)
-                && preset.get("provider").and_then(serde_json::Value::as_str) == Some(provider)
-        })
-        .cloned()
+) -> Option<&'a serde_json::Value> {
+    settings["presets"].as_array()?.iter().find(|preset| {
+        preset.get("id").and_then(serde_json::Value::as_str) == Some(preset_id)
+            && preset.get("provider").and_then(serde_json::Value::as_str) == Some(provider)
+    })
 }
 
 /// Isolated tools use the local host service; do not borrow an SSH preset.
@@ -484,30 +461,27 @@ pub(super) fn validate_local_preset(
     preset_id: Option<&str>,
     provider: &str,
 ) -> Result<(), String> {
+    check_local_preset(&launch_settings(workspace)?, preset_id, provider)
+}
+
+fn check_local_preset(
+    settings: &serde_json::Value,
+    preset_id: Option<&str>,
+    provider: &str,
+) -> Result<(), String> {
     if let Some(preset_id) = preset_id {
-        let preset = workspace_preset_raw(workspace, preset_id, provider)
+        let preset = workspace_preset_raw(settings, preset_id, provider)
             .ok_or("Launch preset is unavailable")?;
-        if let Some(host_id) = preset["hostId"].as_str().filter(|id| !id.is_empty()) {
-            let settings = match workspace {
-                Some(crate::WorkspaceHandle::Snapshot(snapshot)) => snapshot.settings.clone(),
-                Some(crate::WorkspaceHandle::Store(store)) => {
-                    store
-                        .snapshot()
-                        .map_err(|error| error.to_string())?
-                        .settings
-                }
-                None => return Err("Launch preset is unavailable".into()),
-            };
-            if !settings["hosts"]
+        if let Some(host_id) = preset["hostId"].as_str().filter(|id| !id.is_empty())
+            && !settings["hosts"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .any(|host| {
                     host["id"] == host_id && host["kind"] == "local" && host["enabled"] == true
                 })
-            {
-                return Err("Launch preset belongs to a different host".into());
-            }
+        {
+            return Err("Launch preset belongs to a different host".into());
         }
     }
     Ok(())
@@ -524,7 +498,7 @@ fn valid_remote_hook_path(path: &str, name: &str) -> bool {
 
 async fn install_remote_hook(
     preview: &Preview,
-    workspace: &Option<crate::WorkspaceHandle>,
+    preset: Option<&serde_json::Value>,
     request: &super::session_ops::CreateRequest,
     plan: &super::session_ops::ProviderPlan,
     name: &str,
@@ -533,7 +507,7 @@ async fn install_remote_hook(
         "action": "hook_install",
         "name": name,
         "provider": plan.provider.as_str(),
-        "preset": workspace_preset_raw(workspace, &plan.preset_id, &plan.provider),
+        "preset": preset,
         "roeProfile": plan.roe_profile.as_str(),
         "agentId": request.agent_id.as_deref(),
         "hookSource": include_str!("../../../electron/session-hook.py"),
@@ -581,46 +555,9 @@ pub(super) async fn terminal_create(
     transport: Option<String>,
     roe_profile: Option<String>,
     launch_id: Option<String>,
+    model: Option<String>,
     worktree: Option<serde_json::Value>,
 ) -> Result<CreateOutcome, String> {
-    // The deployed createSession coordinates with history cleanup in both
-    // directions: a launch cannot start while a cleanup batch is running,
-    // and the guard releases on every exit path, including an early error.
-    let settings = match workspace.inner() {
-        Some(crate::WorkspaceHandle::Snapshot(snapshot)) => snapshot.settings.clone(),
-        Some(crate::WorkspaceHandle::Store(store)) => {
-            store
-                .snapshot()
-                .map_err(|error| error.to_string())?
-                .settings
-        }
-        None => serde_json::Value::Null,
-    };
-    let (host_id, host_roe) = launch_host(&settings, preview.route())?;
-    let _launch_guard = cleanup
-        .inner()
-        .as_ref()
-        .map(|service| service.begin_launch(host_id.unwrap_or("default")))
-        .transpose()?;
-    let shared = preview
-        .lock()?
-        .as_ref()
-        .is_some_and(|terminal| terminal.shared.is_some());
-    ensure_unshared(shared)?;
-    // The deployed createSession holds the host's history lock for the
-    // whole action. The worktree provision, the session create, and the
-    // confirmation are one serialized unit on the execution host, so a
-    // concurrent launch, archive, or cleanup can never interleave with
-    // them: two callers can never both receive `ready`, and archive can
-    // never remove a directory between prepare and create.
-    // Remote provisioning is not admitted without durable create reconciliation.
-    if worktree.is_some() {
-        super::worktree_ops::require_local(preview.route())?;
-    }
-    let mut _history_lock = Some(super::session_ops::acquire_history_lock(
-        &preview.route(),
-        &preview.home,
-    )?);
     let request = super::session_ops::CreateRequest {
         provider,
         preset_id,
@@ -633,19 +570,121 @@ pub(super) async fn terminal_create(
         agent_id,
         transport,
         roe_profile,
-        launch_id: launch_id.clone(),
+        launch_id,
+        model,
         worktree,
     };
+    launch_session(
+        &preview,
+        workspace.inner(),
+        cleanup.inner().as_deref(),
+        request,
+        None,
+    )
+    .await
+}
+
+pub(super) async fn phone_create(
+    ssh: Option<(String, u16)>,
+    home: PathBuf,
+    store: Arc<agentc2_core::workspace_store::WorkspaceStore>,
+    cleanup: Arc<agentc2_core::cleanup::CleanupService>,
+    request: PhoneLaunchRequest,
+    access: LaunchAuthorization,
+) -> Result<String, String> {
+    let preview = Preview::new(Startup { ssh, name: None }, home);
+    let workspace = Some(crate::WorkspaceHandle::Store(store));
+    let create = super::session_ops::CreateRequest {
+        provider: Some(request.provider),
+        preset_id: request.preset_id,
+        cwd: request.cwd,
+        title: request.title,
+        instructions: request.instructions,
+        conversation_id: request.conversation_id,
+        agent_id: request.agent_id,
+        transport: request.transport,
+        roe_profile: request.roe_profile,
+        launch_id: request.launch_id,
+        model: request.model,
+        worktree: request.worktree,
+        ..Default::default()
+    };
+    launch_session(&preview, &workspace, Some(&cleanup), create, Some(&access))
+        .await
+        .map(|result| result.name)
+}
+
+async fn launch_session(
+    preview: &Preview,
+    workspace: &Option<crate::WorkspaceHandle>,
+    cleanup: Option<&agentc2_core::cleanup::CleanupService>,
+    request: super::session_ops::CreateRequest,
+    phone: Option<&LaunchAuthorization>,
+) -> Result<CreateOutcome, String> {
+    let check = || phone.map_or(Ok(()), LaunchAuthorization::check);
+    check()?;
+    // The deployed createSession coordinates with history cleanup in both
+    // directions: a launch cannot start while a cleanup batch is running,
+    // and the guard releases on every exit path, including an early error.
+    let settings = launch_settings(workspace)?;
+    let (host_id, host_roe) = launch_host(&settings, preview.route())?;
+    let _launch_guard = cleanup
+        .map(|service| service.begin_launch(host_id.unwrap_or("default")))
+        .transpose()?;
+    if let (Some(crate::WorkspaceHandle::Store(store)), Some(conversation_id), Some(provider)) = (
+        workspace,
+        request.conversation_id.as_deref(),
+        request.provider.as_deref(),
+    ) {
+        let key = format!(
+            "{}/{provider}:{conversation_id}",
+            host_id.unwrap_or("default")
+        );
+        let document = store
+            .current_document()
+            .map_err(|error| error.to_string())?;
+        if document["deletedSessions"]
+            .as_array()
+            .is_some_and(|keys| keys.iter().any(|item| item == &key))
+        {
+            return Err("This saved history has been deleted. Start a new session instead.".into());
+        }
+    }
+    let shared = preview
+        .lock()?
+        .as_ref()
+        .is_some_and(|terminal| terminal.shared.is_some());
+    ensure_unshared(shared)?;
+    // The deployed createSession holds the host's history lock for the
+    // whole action. The worktree provision, the session create, and the
+    // confirmation are one serialized unit on the execution host, so a
+    // concurrent launch, archive, or cleanup can never interleave with
+    // them: two callers can never both receive `ready`, and archive can
+    // never remove a directory between prepare and create.
+    // Remote provisioning is not admitted without durable create reconciliation.
+    if request.worktree.is_some() {
+        super::worktree_ops::require_local(preview.route())?;
+        check_local_preset(
+            &settings,
+            request.preset_id.as_deref(),
+            request.provider.as_deref().unwrap_or_default(),
+        )?;
+    }
+    let mut _history_lock = Some(lock_launch_history(preview).await?);
     // One operation identity through retry: the dialog's launch ID fixes the
     // managed name, so a retry reconciles the same session instead of minting
     // a fresh one while a partial launch may still be running.
-    let name = match launch_id.as_deref() {
+    let name = match request.launch_id.as_deref() {
         Some(launch_id) => agentc2_core::launch::managed_name_from_launch_id(launch_id)?,
         None => agentc2_core::launch::new_session_name()?,
     };
     // A plain terminal launch runs the account's login shell, resolved on the
     // host; provider launches never need it.
-    let shell = super::session_ops::login_shell(preview.route(), &preview.home).await;
+    let shell = if matches!(request.provider.as_deref(), None | Some("terminal")) {
+        super::session_ops::login_shell(preview.route(), &preview.home).await
+    } else {
+        String::new()
+    };
     let helper_hook = preview.selected_chat_host().is_some() || cfg!(windows);
     let hook_path = if helper_hook {
         // The helper returns the execution-host path. This placeholder only
@@ -655,7 +694,12 @@ pub(super) async fn terminal_create(
         (cfg!(target_os = "linux") && preview.selected_chat_host().is_none())
             .then(|| super::loop_breaker::hook_path(&preview.home, &name))
     };
-    let presets = workspace_presets(workspace.inner());
+    let presets = settings["presets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|preset| serde_json::from_value(preset.clone()).ok())
+        .collect::<Vec<_>>();
     let plan = super::session_ops::provider_plan_with_hook(
         &request,
         &presets,
@@ -667,6 +711,15 @@ pub(super) async fn terminal_create(
     // home and refuses a directory that does not exist; never fall back to
     // home for a path the user supplied.
     let mut plan = plan;
+    let preset = (!plan.preset_id.is_empty())
+        .then(|| workspace_preset_raw(&settings, &plan.preset_id, &plan.provider))
+        .flatten();
+    if plan.window == "chat" && phone.is_some_and(|access| !access.chat_available) {
+        return Err(
+            "Structured chat is unavailable on this host. Select Terminal in the launch dialog."
+                .into(),
+        );
+    }
     // Isolated launch: provision or reconcile the owned worktree before the
     // session exists. The record fixes the session cwd, and `launched` means
     // an active session already carries it, so no second agent is created.
@@ -682,7 +735,7 @@ pub(super) async fn terminal_create(
             // The managed name is derived from the launch ID; a different
             // operation identity would name a session the record cannot
             // reconcile.
-            if launch_id.as_deref() != Some(operation_id) {
+            if request.launch_id.as_deref() != Some(operation_id) {
                 return Err("Invalid isolated task".into());
             }
             Some(operation_id.to_owned())
@@ -693,9 +746,6 @@ pub(super) async fn terminal_create(
             .worktree
             .as_ref()
             .expect("operation id came from the worktree object");
-        let preset = (!plan.preset_id.is_empty())
-            .then(|| workspace_preset_raw(workspace.inner(), &plan.preset_id, &plan.provider))
-            .flatten();
         // The deployed payload fingerprints the raw title sliced to 100
         // UTF-16 units and the raw instructions sliced to 20000, not the
         // normalized session title, so a retry of the same dialog input
@@ -706,12 +756,13 @@ pub(super) async fn terminal_create(
             request.instructions.as_deref().unwrap_or(""),
             20000,
         );
+        check()?;
         let prepared = super::worktree_ops::prepare_launch(
             operation_id,
             worktree,
             &plan.provider,
             &raw_title,
-            preset.as_ref(),
+            preset,
             &raw_instructions,
             if plan.window == "chat" {
                 "chat"
@@ -722,12 +773,7 @@ pub(super) async fn terminal_create(
         if prepared.get("launched") == Some(&serde_json::Value::Bool(true)) {
             // The managed session already exists and is active: attach to it
             // instead of creating a second agent.
-            let attached = attach_session(&preview, &name, true).await.is_ok();
-            return Ok(CreateOutcome {
-                name,
-                attached,
-                error: None,
-            });
+            return Ok(attach_launched(preview, name, phone.is_none(), false).await);
         }
         plan.cwd = prepared["worktree"]["path"]
             .as_str()
@@ -735,14 +781,16 @@ pub(super) async fn terminal_create(
             .to_owned();
     }
     if plan.cwd.is_empty() {
-        plan.cwd = preview.home.to_string_lossy().into_owned();
+        plan.cwd = launch_home(preview.route(), &preview.home).await?;
     }
     check_workdir(preview.route(), &preview.home, &plan.cwd).await?;
     // Structured chat is offered only when the worker reports support; the
     // refusal names the Terminal fallback, exactly as deployed.
     if plan.window == "chat" {
         let host = preview.chat_host();
-        let reports = crate::chat_connect::chat_worker_capabilities(host.clone(), None)
+        check()?;
+        let prepare = phone.map(|_| plan.provider.clone());
+        let reports = crate::chat_connect::chat_worker_capabilities(host, prepare)
             .await
             .map_err(|error| {
                 format!(
@@ -760,45 +808,18 @@ pub(super) async fn terminal_create(
             &preview.home,
             &name,
             &plan,
-            host.clone(),
             request.conversation_id.as_deref(),
             worktree_operation.as_deref(),
+            check,
         )
         .await?;
         if let Some(operation_id) = &worktree_operation {
-            // A stamped placeholder can exist before the worker command was
-            // delivered. For structured chat the durable receipt decides
-            // whether the create is real: only a settled receipt confirms
-            // the launch, an unknown receipt stays resolvable by retry, and
-            // a failed receipt surfaces the error. The command is never
-            // replayed.
-            let receipt = crate::chat_connect::create_receipt_state(
-                host.clone(),
-                &agentc2_core::launch::chat_command_id(&name),
-            )
-            .await?;
-            match receipt.as_deref() {
-                Some("accepted") | Some("dispatching") | Some("completed") => {}
-                Some("failed") => {
-                    return Err(
-                        "The structured chat create failed; inspect the session before retrying"
-                            .into(),
-                    );
-                }
-                _ => {
-                    return Err("The structured chat create is unresolved; the placeholder stays ready until the worker's journal settles it. Retry to resolve it — the command is never replayed.".into());
-                }
-            }
+            // The worker receipt has confirmed this create.
             super::worktree_ops::confirm(operation_id, &name)?;
         }
         // A created session is reported even when the attach fails: the user
         // must never retry a launch that already exists on the host.
-        let attached = attach_session(&preview, &name, true).await.is_ok();
-        return Ok(CreateOutcome {
-            name,
-            attached,
-            error: None,
-        });
+        return Ok(attach_launched(preview, name, phone.is_none(), false).await);
     }
     if plan.install_hook && helper_hook {
         let presence =
@@ -831,12 +852,9 @@ pub(super) async fn terminal_create(
             // The helper takes the same execution-host lock. Release ours,
             // install under its lock, then recheck before any session mutation.
             _history_lock.take();
-            let remote_path =
-                install_remote_hook(&preview, workspace.inner(), &request, &plan, &name).await?;
-            _history_lock = Some(super::session_ops::acquire_history_lock(
-                &preview.route(),
-                &preview.home,
-            )?);
+            check()?;
+            let remote_path = install_remote_hook(preview, preset, &request, &plan, &name).await?;
+            _history_lock = Some(lock_launch_history(preview).await?);
             if agentc2_core::terminal::session_presence(preview.route(), &preview.home, &name)
                 .await
                 .map_err(|error| error.to_string())?
@@ -860,6 +878,7 @@ pub(super) async fn terminal_create(
             .map_err(|error| error.to_string())?
             .is_none()
     {
+        check()?;
         super::loop_breaker::install_hook(&preview.home, &name)
             .map_err(|error| format!("Could not install the Claude attention hook: {error}"))?;
     }
@@ -873,7 +892,8 @@ pub(super) async fn terminal_create(
         preset_id: &plan.preset_id,
         worktree: worktree_operation.as_deref(),
     };
-    super::session_ops::create_provider(preview.route(), &preview.home, &name, &launch).await?;
+    super::session_ops::create_provider(preview.route(), &preview.home, &name, &launch, check)
+        .await?;
     if let Some(operation_id) = &worktree_operation {
         super::worktree_ops::confirm(operation_id, &name)?;
     }
@@ -881,17 +901,43 @@ pub(super) async fn terminal_create(
     // phone work. Do not pre-seed the attachment: the attach validates against
     // the live inventory. This preview created the session, so the attachment
     // carries the managed flag that authorizes stopping it.
-    match attach_session(&preview, &name, true).await {
-        Ok(_) => Ok(CreateOutcome {
-            name,
-            attached: true,
-            error: None,
-        }),
-        Err(error) => Ok(CreateOutcome {
-            name,
-            attached: false,
-            error: Some(error),
-        }),
+    Ok(attach_launched(preview, name, phone.is_none(), true).await)
+}
+
+async fn lock_launch_history(
+    preview: &Preview,
+) -> Result<agentc2_host::history_lock::HistoryLock, String> {
+    let (ssh, home) = preview.stop_target();
+    tauri::async_runtime::spawn_blocking(move || {
+        let route = ssh
+            .as_ref()
+            .map_or(Route::Local, |(target, port)| Route::Ssh {
+                target,
+                port: *port,
+            });
+        super::session_ops::acquire_history_lock(&route, &home)
+    })
+    .await
+    .map_err(|_| "The host history lock could not be started".to_owned())?
+}
+
+async fn attach_launched(
+    preview: &Preview,
+    name: String,
+    attach: bool,
+    report_error: bool,
+) -> CreateOutcome {
+    let result = if attach {
+        Some(attach_session(preview, &name, true).await)
+    } else {
+        None
+    };
+    let attached = result.as_ref().is_some_and(Result::is_ok);
+    let error = result.filter(|_| report_error).and_then(Result::err);
+    CreateOutcome {
+        name,
+        attached,
+        error,
     }
 }
 
@@ -954,25 +1000,41 @@ fn host_auto_forward(settings: &serde_json::Value, route: Route<'_>) -> bool {
         .is_some_and(|host| host["autoForward"] == true)
 }
 
+async fn launch_home(route: Route<'_>, home: &Path) -> Result<String, String> {
+    if matches!(route, Route::Local) && !cfg!(windows) {
+        return Ok(home.to_string_lossy().into_owned());
+    }
+    let value = agentc2_core::terminal::run_host_command(route, home, &["printenv", "HOME"])
+        .await
+        .map_err(|_| "Could not resolve the execution host's home directory")?;
+    let directory = value.trim_end_matches(['\r', '\n']);
+    if directory.starts_with('/')
+        && directory.len() <= 4096
+        && !directory.chars().any(char::is_control)
+    {
+        Ok(directory.into())
+    } else {
+        Err("Could not resolve the execution host's home directory".into())
+    }
+}
+
 /// The deployed working-directory check: the directory must exist on the host
 /// before anything launches. A missing directory is an error, never a silent
 /// fallback to the home directory.
 async fn check_workdir(route: Route<'_>, home: &Path, cwd: &str) -> Result<(), String> {
     let missing = || "The working directory does not exist".to_owned();
     match route {
-        Route::Local => {
+        Route::Local if !cfg!(windows) => {
             if Path::new(cwd).is_dir() {
                 Ok(())
             } else {
                 Err(missing())
             }
         }
-        Route::Ssh { .. } => {
-            agentc2_core::terminal::run_host_command(route, home, &["test", "-d", cwd])
-                .await
-                .map(|_| ())
-                .map_err(|_| missing())
-        }
+        _ => agentc2_core::terminal::run_host_command(route, home, &["test", "-d", cwd])
+            .await
+            .map(|_| ())
+            .map_err(|_| missing()),
     }
 }
 
@@ -2514,8 +2576,9 @@ print(json.dumps({"ok": True, "result": result}))
             roe_profile: "full".into(),
             preset_id: String::new(),
             instructions: String::new(),
+            model: None,
         };
-        let installed = install_remote_hook(&preview, &None, &request, &plan, name).await;
+        let installed = install_remote_hook(&preview, None, &request, &plan, name).await;
         unsafe {
             match old_path {
                 Some(value) => std::env::set_var("PATH", value),

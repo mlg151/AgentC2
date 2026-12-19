@@ -4,6 +4,7 @@
 mod assets;
 mod chat;
 mod control;
+mod launch;
 mod ledger;
 mod observer;
 mod pairing;
@@ -14,6 +15,7 @@ pub use chat::{
     CHAT_EVENTS, ChatActivity, ChatBackend, Chats, HANDLED as CHAT_HANDLED, POLL_INTERVAL, Push,
 };
 pub use control::{RemoteControl, RevocationRegistry};
+pub use launch::{LaunchAuthorization, PhoneLaunchRequest};
 pub use ledger::PersistedEntry;
 use ledger::RequestLedger;
 use observer::View;
@@ -49,7 +51,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::{
     net::TcpListener,
-    sync::{Semaphore, broadcast, watch},
+    sync::{Semaphore, broadcast, oneshot, watch},
     time::{Instant, interval_at, timeout},
 };
 use uuid::Uuid;
@@ -265,13 +267,14 @@ fn live_bootstrap(
     production: bool,
 ) -> Bootstrap {
     let mut capabilities = bootstrap.capabilities.clone();
+    let supports_launch = capabilities.iter().any(|capability| capability == "create");
     // Reviewed desktop tools have no Rust phone mutation dispatcher. The PWA
     // keeps supported notes and diff actions, but doesn't offer dead controls.
     capabilities.push("session-tools:desktop-only".into());
     let Some(workspace) = workspace else {
         return Bootstrap {
             settings: if production {
-                phone_settings(&bootstrap.settings)
+                phone_settings(&bootstrap.settings, supports_launch)
             } else {
                 bootstrap.settings.clone()
             },
@@ -287,6 +290,7 @@ fn live_bootstrap(
                 .as_ref()
                 .and_then(|doc| doc.get("settings"))
                 .unwrap_or(&bootstrap.settings),
+            supports_launch,
         )
     } else {
         bootstrap.settings.clone()
@@ -303,7 +307,7 @@ fn live_bootstrap(
     }
 }
 
-fn phone_settings(settings: &Value) -> Value {
+fn phone_settings(settings: &Value, supports_launch: bool) -> Value {
     let hosts = settings["hosts"].as_array().into_iter().flatten().map(|host| {
         let local = host["kind"] == "local";
         let target = if local { "localhost" } else { host["target"].as_str().unwrap_or_default().trim() };
@@ -327,9 +331,33 @@ fn phone_settings(settings: &Value) -> Value {
             })
         })
         .collect::<Vec<_>>();
-    // The production listener cannot launch presets or run OpOrders. Never
-    // send their local commands, arguments, instructions, or nested extras.
-    json!({ "hosts": hosts, "presets": [], "notifications": false, "cleanup": cleanup })
+    let mut projected =
+        json!({ "hosts": hosts, "presets": [], "notifications": false, "cleanup": cleanup });
+    if !supports_launch {
+        return projected;
+    }
+    let presets = settings["presets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(launch::preset_summary)
+        .collect::<Vec<_>>();
+    let host_defaults = settings["roe"]["hostDefaults"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(host, profile)| {
+            hosts.iter().any(|row| row["id"] == host.as_str())
+                && matches!(
+                    profile.as_str(),
+                    Some("full" | "gated" | "provider-default")
+                )
+        })
+        .map(|(host, profile)| (host.clone(), profile.clone()))
+        .collect::<serde_json::Map<_, _>>();
+    projected["presets"] = json!(presets);
+    projected["roe"] = json!({"version": 1, "hostDefaults": host_defaults});
+    projected
 }
 
 fn row_key(row: &Value) -> Option<&str> {
@@ -471,6 +499,7 @@ fn save_phone_retention(
     previous: &Value,
     policies: &[Value],
     authority: &DeviceAuthority,
+    supports_launch: bool,
 ) -> Result<Value, String> {
     if policies.len() > 90 {
         return Err("Invalid cleanup policies".into());
@@ -480,7 +509,7 @@ fn save_phone_retention(
             .current_document()
             .map_err(|error| error.to_string())?;
         let settings = &current["settings"];
-        if &phone_settings(settings) != previous {
+        if &phone_settings(settings, supports_launch) != previous {
             return Err("Settings changed on another desktop; reload before saving".into());
         }
         let mut draft = settings.clone();
@@ -518,7 +547,7 @@ fn save_phone_retention(
         workspace
             .save_reviewed_settings(settings, &draft)
             .map_err(|error| error.to_string())?;
-        Ok(phone_settings(&draft))
+        Ok(phone_settings(&draft, supports_launch))
     })
 }
 
@@ -1014,6 +1043,7 @@ async fn serve_inner(
         bootstrap
             .capabilities
             .extend(terminals::LIFECYCLE_RPCS.map(str::to_owned));
+        bootstrap.capabilities.push("create".into());
     }
     let observed = terminal.as_ref();
     for (supported, capability) in [
@@ -1577,6 +1607,7 @@ async fn connection_session(
     let mut requests: u16 = 0;
     let mut view = View::default();
     let mut native_views = TerminalViews::new(&client_id);
+    let mut pending_create: Option<CreateReply> = None;
     let mut health = terminal.and_then(|source| source.health.clone());
     if let Some(health) = &mut health {
         health.mark_unchanged();
@@ -1646,6 +1677,19 @@ async fn connection_session(
             _ = &mut deadline => {
                 close_expired(&mut socket).await;
                 break;
+            }
+            result = async { pending_create.as_mut().expect("create is pending").await }, if pending_create.is_some() => {
+                pending_create = None;
+                let Ok((id, result)) = result else { break; };
+                let sent = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; false }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; false }
+                    _ = &mut deadline => { close_expired(&mut socket).await; false }
+                    sent = send_outcome(&mut socket, &id, result) => sent,
+                };
+                if !sent { break; }
+                continue;
             }
             _ = heartbeat.tick() => {
                 if !alive || now_ms() >= expires_at {
@@ -1934,6 +1978,36 @@ async fn connection_session(
                     sent = native_views.rpc(&mut socket, terminals, request, &authority) => sent,
                 }
             }
+            Ok(request) if live_terminals.is_some() && request.method == "create" => {
+                let authority = DeviceAuthority {
+                    device_id: device_id.clone(),
+                    expires_at,
+                    revocation: revocation.clone(),
+                    stopped: stopped.clone(),
+                    production: production.cloned(),
+                };
+                let id = request.id.clone();
+                let started = if pending_create.is_some() {
+                    Err("A launch is already running on this connection".into())
+                } else {
+                    start_create(
+                        request,
+                        live_terminals.unwrap(),
+                        chats,
+                        workspace,
+                        ledger,
+                        &events_tx,
+                        authority,
+                    )
+                };
+                match started {
+                    Ok(reply) => {
+                        pending_create = Some(reply);
+                        true
+                    }
+                    Err(error) => send_json_error(&mut socket, Some(&id), &error).await,
+                }
+            }
             Ok(request)
                 if live_terminals.is_some()
                     && terminals::LIFECYCLE_RPCS.contains(&request.method.as_str()) =>
@@ -2202,7 +2276,7 @@ async fn connection_session(
                     _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
                     _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
                     _ = &mut deadline => { close_expired(&mut socket).await; break; }
-                    outcome = cleanup_outcome(&request, cleanup, workspace, ledger, &events_tx, authority) => outcome,
+                    outcome = cleanup_outcome(&request, cleanup, workspace, ledger, &events_tx, authority, live_terminals.is_some()) => outcome,
                 };
                 tokio::select! {
                     biased;
@@ -2786,6 +2860,43 @@ impl DeviceAuthority {
     }
 }
 
+type CreateReply = oneshot::Receiver<(String, Result<Option<Value>, String>)>;
+
+fn start_create(
+    request: Request,
+    terminals: &Arc<Terminals>,
+    chats: Option<&ChatGateway>,
+    workspace: Option<&Arc<WorkspaceStore>>,
+    ledger: &Arc<RequestLedger>,
+    events: &broadcast::Sender<(String, Value)>,
+    authority: DeviceAuthority,
+) -> Result<CreateReply, String> {
+    let launch = PhoneLaunchRequest::parse(&request.args)?;
+    let chat_available = chats
+        .is_some_and(|chat| chat.registry.host_id() == launch.host_id && chat.available(workspace));
+    drop(authority.check()?);
+    let device_id = authority.device_id.clone();
+    let terminals = Arc::clone(terminals);
+    let ledger = Arc::clone(ledger);
+    let events = events.clone();
+    let (reply, receive) = oneshot::channel();
+    // Keep a pending receipt before contacting the host and finish recording
+    // the outcome even if the phone disconnects after dispatch.
+    tokio::spawn(async move {
+        let result = ledger
+            .once(&device_id, &request, || {
+                terminals.create(launch, authority, chat_available)
+            })
+            .await;
+        let launched = result.is_ok();
+        let _ = reply.send((request.id, result));
+        if launched {
+            let _ = events.send(("state:updated".into(), Value::Null));
+        }
+    });
+    Ok(receive)
+}
+
 async fn terminal_lifecycle_outcome(
     request: Request,
     terminals: &Arc<Terminals>,
@@ -2828,6 +2939,7 @@ async fn cleanup_outcome(
     ledger: &Arc<RequestLedger>,
     events: &broadcast::Sender<(String, Value)>,
     authority: DeviceAuthority,
+    supports_launch: bool,
 ) -> Result<Option<Value>, String> {
     let cleanup = cleanup.ok_or(
         "Cleanup needs the desktop's cleanup service; start the companion from the desktop workspace.",
@@ -2882,6 +2994,7 @@ async fn cleanup_outcome(
                     &request.args[1],
                     request.args[0].as_array().unwrap(),
                     &authority,
+                    supports_launch,
                 )?;
                 let _ = events.send(("state:updated".into(), Value::Null));
                 Ok(Some(settings))
