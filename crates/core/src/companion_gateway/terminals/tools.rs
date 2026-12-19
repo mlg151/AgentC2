@@ -9,6 +9,15 @@ pub enum TerminalTool {
     ListFlash,
     DecideFlash(Value),
     UploadImage(String),
+    SitRepSource {
+        name: String,
+        operation: String,
+    },
+    SitRepTarget {
+        repository: String,
+        source: Value,
+        patch: String,
+    },
 }
 
 pub(super) type RunTerminalTool =
@@ -195,7 +204,7 @@ impl Terminals {
         }
     }
 
-    async fn host_tool(
+    pub(super) async fn host_tool(
         self: &Arc<Self>,
         route: &ConfiguredRoute,
         tool: TerminalTool,

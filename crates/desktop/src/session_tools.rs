@@ -68,7 +68,7 @@ pub(super) fn upload_companion_image(
 }
 
 pub(super) fn phone_tool(ssh: Option<(String, u16)>, tool: TerminalTool) -> Result<Value, String> {
-    let flash = match tool {
+    let payload = match tool {
         TerminalTool::ListFlash => json!({"action": "flash_list"}),
         TerminalTool::DecideFlash(payload) => payload,
         TerminalTool::UploadImage(png) => {
@@ -77,8 +77,18 @@ pub(super) fn phone_tool(ssh: Option<(String, u16)>, tool: TerminalTool) -> Resu
             })
             .map(Value::String);
         }
+        TerminalTool::SitRepSource { name, operation } => {
+            json!({"action":"sitrep_source_preview", "name":name, "operationId":operation, "testCommand":""})
+        }
+        TerminalTool::SitRepTarget {
+            repository,
+            source,
+            patch,
+        } => {
+            json!({"action":"sitrep_target_preview", "repository":repository, "source":source, "patchBase64":patch})
+        }
     };
-    run_selected_helper(ssh, flash).map_err(|error| error.to_string())
+    run_selected_helper(ssh, payload).map_err(|error| error.to_string())
 }
 
 #[tauri::command]

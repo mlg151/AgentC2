@@ -1080,6 +1080,11 @@ async fn serve_inner(
         bootstrap
             .capabilities
             .extend(worktree_review::RPCS.map(str::to_owned));
+        if cfg!(target_os = "linux") && control.is_some() && workspace.is_some() {
+            bootstrap
+                .capabilities
+                .extend(terminals::sitrep::RPCS.map(str::to_owned));
+        }
     }
     let observed = terminal.as_ref();
     for (supported, capability) in [
@@ -2152,6 +2157,40 @@ async fn connection_session(
                     _ = revocation.changed() => { close_revoked(&mut socket).await; false }
                     _ = stopped.changed() => { close_disabled(&mut socket).await; false }
                     _ = &mut deadline => { close_expired(&mut socket).await; false }
+                    sent = send_outcome(&mut socket, &request.id, outcome) => sent,
+                }
+            }
+            Ok(request)
+                if cfg!(target_os = "linux")
+                    && production.is_some()
+                    && workspace.is_some()
+                    && live_terminals.is_some()
+                    && terminals::sitrep::RPCS.contains(&request.method.as_str()) =>
+            {
+                let terminals = live_terminals.unwrap();
+                let authority = DeviceAuthority {
+                    device_id: device_id.clone(),
+                    expires_at,
+                    revocation: revocation.clone(),
+                    stopped: stopped.clone(),
+                    production: production.cloned(),
+                };
+                let chat_available = terminals
+                    .desktop_host(crate::terminal::Route::Local)
+                    .and_then(|host| chats.and_then(|chats| chats.host(Some(&host)).ok()))
+                    .is_some_and(|registry| registry.available());
+                let outcome = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
+                    _ = &mut deadline => { close_expired(&mut socket).await; break; }
+                    result = terminals::sitrep::outcome(&request, terminals, ledger, &events_tx, authority, chat_available) => result,
+                };
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => false,
+                    _ = stopped.changed() => false,
+                    _ = &mut deadline => false,
                     sent = send_outcome(&mut socket, &request.id, outcome) => sent,
                 }
             }

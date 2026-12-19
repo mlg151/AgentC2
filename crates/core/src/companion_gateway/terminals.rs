@@ -33,6 +33,7 @@ use super::{
     worktree_review::WorktreeRead,
 };
 
+pub(super) mod sitrep;
 mod tools;
 pub use tools::TerminalTool;
 use tools::{FlashCache, RunTerminalTool};
@@ -133,6 +134,7 @@ pub struct Terminals {
     create: Box<LaunchSession>,
     review_worktree: Box<ReviewWorktree>,
     worktree_reads: Arc<Semaphore>,
+    sitrep_reviews: AsyncMutex<HashMap<String, sitrep::Review>>,
     run_tool: Box<RunTerminalTool>,
     tool_slots: Arc<Semaphore>,
     flash: AsyncMutex<FlashCache>,
@@ -176,6 +178,7 @@ impl Terminals {
             create: Box::new(create),
             review_worktree: Box::new(review_worktree),
             worktree_reads: Arc::new(Semaphore::new(4)),
+            sitrep_reviews: AsyncMutex::default(),
             run_tool: Box::new(run_tool),
             tool_slots: Arc::new(Semaphore::new(4)),
             flash: AsyncMutex::default(),
@@ -261,6 +264,17 @@ impl Terminals {
             .into_iter()
             .find(|route| route.id == request.host_id)
             .ok_or("Launch host is disabled, unavailable, or ambiguous")?;
+        self.create_on_route(route, request, authority, chat_available)
+            .await
+    }
+
+    async fn create_on_route(
+        self: &Arc<Self>,
+        route: ConfiguredRoute,
+        request: PhoneLaunchRequest,
+        authority: DeviceAuthority,
+        chat_available: bool,
+    ) -> Result<Option<Value>, String> {
         let ssh = route.ssh.clone();
         let terminals = Arc::clone(self);
         let access = LaunchAuthorization {

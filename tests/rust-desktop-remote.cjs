@@ -406,7 +406,7 @@ for label, role, action in json.loads(sys.argv[2]):
     const policies = [{ hostId: 'local', provider: 'claude', days: 90, enabled: false }];
     assert.deepEqual((await rpc('cleanup:save-retention', [policies, connected.settings])).cleanup, policies);
   });
-  const checkPhoneUi = async (credential, chatTitle, terminalName, historyTitle) => {
+  const checkPhoneUi = async (credential, chatTitle, terminalName, historyTitle, exerciseTitle) => {
     const executablePath = process.env.AGENTC2_PREVIEW_CHROMIUM;
     if (!executablePath) {
       console.log('SKIP production PWA browser smoke (AGENTC2_PREVIEW_CHROMIUM is unset)');
@@ -443,6 +443,17 @@ for label, role, action in json.loads(sys.argv[2]):
         await page.getByText('You control this chat', { exact: true }).waitFor();
         await page.screenshot({ path: path.join(evidence, 'production-phone-chat.png') });
         const allSessions = page.getByRole('button', { name: 'All sessions', exact: true });
+        await allSessions.click();
+        await page.locator('.phone-session-row').filter({ hasText: exerciseTitle }).click();
+        await page.getByRole('button', { name: 'Session tools', exact: true }).click();
+        await page.getByRole('button', { name: 'Send SitRep', exact: true }).click();
+        const handoff = page.getByRole('dialog', { name: 'SitRep handoff' });
+        assert.ok(await handoff.getByRole('combobox', { name: 'Target host', exact: true }).isDisabled());
+        await handoff.getByLabel('What changed', { exact: true }).fill('Reviewed the changed fixture file.');
+        await handoff.getByRole('button', { name: 'Preview SitRep and target' }).click();
+        await handoff.getByText('Ready to send', { exact: true }).waitFor();
+        await page.screenshot({ path: path.join(evidence, 'production-phone-sitrep.png') });
+        await handoff.getByRole('button', { name: 'Cancel', exact: true }).click();
         await allSessions.click();
         if (useSshWorker) {
           await page.locator('.phone-session-row').filter({ hasText: sshChatTitle }).click();
@@ -782,6 +793,7 @@ for label, role, action in json.loads(sys.argv[2]):
     const exerciseBase = git('-C', exerciseRepo, 'rev-parse', 'HEAD');
     const contestantId = launchIdentity();
     const contestantName = managedNameFromLaunch(contestantId);
+    const contestantTitle = 'Deployed exercise contestant';
     const contestantBranch = `exercise-1-${createHash('sha256').update(contestantId).digest('hex').slice(0, 16)}`;
     const worktreeRoot = path.join(home, '.cache', 'agent-hq', 'worktrees');
     const contestantPath = path.join(worktreeRoot, 'paths', createHash('sha256').update(exerciseRepo).digest('hex').slice(0, 16), contestantId);
@@ -791,6 +803,8 @@ for label, role, action in json.loads(sys.argv[2]):
     const contestantPane = tmux('new-session', '-P', '-F', '#{session_id}', '-d', '-s', contestantName, '-c', contestantPath, 'sleep 600');
     tmux('set-option', '-t', contestantPane, '@hq_worktree', contestantId);
     tmux('set-option', '-t', contestantPane, '@hq_provider', 'codex');
+    tmux('set-option', '-t', contestantPane, '@hq_cwd', contestantPath);
+    tmux('set-option', '-t', contestantPane, '@hq_title', contestantTitle);
     const contestantPid = tmux('display-message', '-p', '-t', contestantPane, '#{pane_pid}');
     const records = path.join(worktreeRoot, 'records');
     mkdirSync(records, { mode: 0o700 });
@@ -1260,6 +1274,7 @@ for label, role, action in json.loads(sys.argv[2]):
     git('-C', repository, 'add', 'README.md');
     git('-C', repository, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
       'commit', '-m', 'Fixture base');
+    let sourceWorktree;
     await withPhone(async (connected, rpc) => {
       const launchId = launchIdentity();
       const task = { provider: 'codex', transport: 'terminal', hostId: 'local', presetId: 'phone-test-preset',
@@ -1286,9 +1301,50 @@ for label, role, action in json.loads(sys.argv[2]):
         (await rpc('terminal:history', [handle])).text.includes('PRESET READY'));
       assert.deepEqual(await rpc('create', [task]), launch);
       await rpc('terminal:take', [handle]);
-      await rpc('stop', [launch.name, 'local']);
+      await rpc('terminal:release', [handle]);
+      sourceWorktree = { name: launch.name, operationId: launchId, workdir };
     });
     console.log('PASS production companion starts, reconciles, and reviews an isolated local worktree launch');
+    const sitrepSource = { sourceHostId: 'local', name: sourceWorktree.name, operationId: sourceWorktree.operationId,
+      targetHostId: 'local', repository: '', testCommand: '' };
+    const recipient = { operationId: launchIdentity(), objective: 'Continue the reviewed handoff', summary: 'Review the fixture change',
+      nextSteps: 'Check the received patch', title: 'Phone SitRep recipient', slug: 'phone-handoff', provider: 'codex', presetId: 'phone-test-preset' };
+    const sitrepCommand = randomUUID();
+    let sitrepLaunch;
+    await withPhone(async (connected, rpc, reply) => {
+      assert.ok(connected.capabilities.includes('sitrep:launch'));
+      assert.match((await reply('sitrep:preview', [{ ...sitrepSource, testCommand: 'true' }])).error, /verification commands from the desktop/);
+      assert.match((await reply('sitrep:preview', [{ ...sitrepSource, targetHostId: 'primary' }])).error, /enabled local Linux/);
+      const cancelled = await rpc('sitrep:preview', [sitrepSource]);
+      assert.equal(cancelled.ready, true);
+      assert.match(cancelled.patchPreview, /Local worktree review/);
+      assert.equal(cancelled.patchBase64, undefined);
+      await rpc('sitrep:cancel', []);
+      assert.match((await reply('sitrep:launch', [{ ...recipient, id: cancelled.id }])).error, /approval expired/);
+      const stale = await rpc('sitrep:preview', [sitrepSource]);
+      writeFileSync(path.join(sourceWorktree.workdir, 'README.md'), 'Unreviewed change\n');
+      assert.match((await reply('sitrep:launch', [{ ...recipient, id: stale.id }])).error, /Source changed after SitRep preview/);
+      writeFileSync(path.join(sourceWorktree.workdir, 'README.md'), 'Local worktree review\n');
+      const reviewed = await rpc('sitrep:preview', [sitrepSource]);
+      sitrepLaunch = { ...recipient, id: reviewed.id };
+      const confirmed = await rpc('sitrep:launch', [sitrepLaunch], sitrepCommand);
+      assert.deepEqual(confirmed, { name: managedNameFromLaunch(recipient.operationId), hostId: 'local' });
+      assert.deepEqual(await rpc('sitrep:launch', [sitrepLaunch], sitrepCommand), confirmed);
+      const recipientPath = tmux('show-options', '-qv', '-t', confirmed.name, '@hq_cwd');
+      assert.notEqual(recipientPath, sourceWorktree.workdir);
+      assert.equal(readFileSync(path.join(recipientPath, 'README.md'), 'utf8'), 'Local worktree review\n');
+      assert.equal(readFileSync(path.join(repository, 'README.md'), 'utf8'), 'Local isolated fixture\n');
+      assert.equal(tmux('show-options', '-qv', '-t', sourceWorktree.name, '@hq_worktree'), sourceWorktree.operationId);
+    });
+    await withPhone(async (_connected, rpc) => {
+      for (const unit of [sourceWorktree.name, managedNameFromLaunch(recipient.operationId)]) {
+        const handle = await rpc('terminal:open', [unit, 90, 25, 'local']);
+        await rpc('terminal:ready', [handle]);
+        await rpc('terminal:take', [handle]);
+        await rpc('stop', [unit, 'local']);
+      }
+    });
+    console.log('PASS phone SitRep rejects stale and cancelled reviews and launches an isolated recipient with the exact patch');
     if (remoteFixture) {
       for (const transport of ['terminal', 'chat']) await withPhone(async (_connected, rpc, reply) => {
         const launchId = launchIdentity();
@@ -1387,6 +1443,12 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     const newCookie = paired.headers['set-cookie']?.[0]?.split(';')[0];
     assert.equal(typeof newCookie, 'string');
     assert.equal(await get('/api/v1/state', { Cookie: newCookie }), 200);
+    const legacySitrep = { ...sitrepSource, name: contestantName, operationId: contestantId };
+    const ownedHandoff = await withPhone(async (_connected, rpc) => rpc('sitrep:preview', [legacySitrep]));
+    await withPhone(async (_connected, _rpc, reply) => {
+      assert.match((await reply('sitrep:launch', [{ ...recipient, operationId: launchIdentity(), id: ownedHandoff.id }])).error, /approval expired/);
+    }, newCookie);
+    await withPhone(async (_connected, rpc) => rpc('sitrep:cancel', []));
     assert.equal((await postPair()).statusCode, 401);
 
     const policyRepository = path.join(fixture, 'policy-repository');
@@ -1448,7 +1510,7 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
       assert.deepEqual((await rpc('oporder:save', [row, true])).opOrders, [policy]);
       console.log('PASS phone OpOrder applies only to the reviewed SSH checkout');
     });
-    await checkPhoneUi(newCookie, transcriptBefore.session.title, terminalName, title);
+    await checkPhoneUi(newCookie, transcriptBefore.session.title, terminalName, title, contestantTitle);
     assert.equal(readFileSync(transcript, 'utf8'), history);
     await closeDialog(window); // Hide the consumed link before opening the device list.
     await click(window, 'Remote access');
@@ -1546,6 +1608,7 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     await until('same device reconnects after restart', async () => await get('/api/v1/state', { Cookie: cookie }) === 200);
     assert.equal(await get('/api/v1/state', { Cookie: newCookie }), 401);
     await withPhone(async (_connected, rpc, reply) => {
+      assert.deepEqual(await rpc('sitrep:launch', [sitrepLaunch], sitrepCommand), { name: managedNameFromLaunch(recipient.operationId), hostId: 'local' });
       assert.deepEqual(await rpc('oporder:list', []), [policy]);
       assert.match((await reply('oporder:enroll', [policy, revision])).error, /enrollment has changed/);
       assert.deepEqual((await rpc('oporder:save', [policy, true])).opOrders, []);
