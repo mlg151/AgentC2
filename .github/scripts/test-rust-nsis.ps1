@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$BundleDir)
+param([Parameter(Mandatory)][string]$BundleDir, [switch]$Candidate)
 $ErrorActionPreference = 'Stop'
 
 function Invoke-WSL {
@@ -56,7 +56,9 @@ $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInv
 $install = Join-Path $env:RUNNER_TEMP "rust-nsis-$PID"
 $setup = Start-Process -FilePath $installer -ArgumentList "/S /D=$install" -Wait -PassThru
 if ($setup.ExitCode -ne 0) { throw "NSIS installer exited $($setup.ExitCode): $($packages[0].FullName)" }
-$executable = Join-Path $install 'agentc2-rust-preview.exe'
+$title = if ($Candidate) { 'AgentC2' } else { 'AgentC2 Rust Preview' }
+$binaryName = if ($Candidate) { 'AgentC2.exe' } else { 'agentc2-rust-preview.exe' }
+$executable = Join-Path $install $binaryName
 if (!(Test-Path -LiteralPath $executable -PathType Leaf)) { throw "NSIS did not install $executable" }
 # PE signature offset, then the COFF Machine field (IMAGE_FILE_MACHINE_AMD64).
 $binary = [IO.BinaryReader]::new([IO.File]::OpenRead($executable))
@@ -106,13 +108,13 @@ time.sleep(120)
 
   $deadline = [DateTime]::UtcNow.AddSeconds(40)
   do {
-    if ($app.HasExited) { throw "Installed preview exited $($app.ExitCode) before showing its window" }
+    if ($app.HasExited) { throw "Installed app exited $($app.ExitCode) before showing its window" }
     $app.Refresh()
     $window = $app.MainWindowHandle
-    if ($window -ne [IntPtr]::Zero -and $app.MainWindowTitle -eq 'AgentC2 Rust Preview') { break }
+    if ($window -ne [IntPtr]::Zero -and $app.MainWindowTitle -eq $title) { break }
     Start-Sleep -Milliseconds 200
   } while ([DateTime]::UtcNow -lt $deadline)
-  if ($window -eq [IntPtr]::Zero -or $app.MainWindowTitle -ne 'AgentC2 Rust Preview') { throw "Installed preview window did not map (pid $($app.Id), title '$($app.MainWindowTitle)'; see $evidence)" }
+  if ($window -eq [IntPtr]::Zero -or $app.MainWindowTitle -ne $title) { throw "Installed app window did not map (pid $($app.Id), title '$($app.MainWindowTitle)'; see $evidence)" }
   "Mapped window: $($app.MainWindowTitle) (pid $($app.Id), HWND $window)"
 
   # Wait for the real WSL attachment and initial xterm fit, not just a native frame.

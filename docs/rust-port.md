@@ -6,7 +6,7 @@ The Tauri preview uses the separate `com.agentc2.rust-preview` application ident
 
 ### CI platform deferral
 
-The required Quality gate uses Windows and Linux desktop runners. The `macos_candidate` dispatch input runs optional packaged Rust checks on both Intel and Apple Silicon. These rehearsals retain their DMG and ZIP archives and native runtime evidence alongside the workflow run.
+The required Quality gate uses Windows and Linux desktop runners. The `macos_candidate` dispatch input tests installers with the production app identity on Windows, Intel macOS, and Apple Silicon. These rehearsals retain their NSIS, DMG, and ZIP packages and native runtime evidence alongside the workflow run.
 
 ### Opt in to the deployed companion lifecycle
 

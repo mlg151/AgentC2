@@ -3,6 +3,15 @@ set -euo pipefail
 shopt -s nullglob
 bundle=${1:?Pass the Tauri bundle directory}
 product='AgentC2 Rust Preview'
+binary='agentc2-rust-preview'
+identifier='com.agentc2.rust-preview'
+candidate_version=''
+if [[ ${2:-} == --candidate ]]; then
+  product=AgentC2
+  binary=AgentC2
+  identifier=com.agentc2.desktop
+  candidate_version=$(node -p 'require("./package.json").version')
+fi
 dmgs=("$bundle"/dmg/*.dmg)
 if ((${#dmgs[@]} != 1)) || [[ ! -s ${dmgs[0]:-} ]]; then
   echo "Expected exactly one nonempty DMG under $bundle/dmg" >&2; exit 1
@@ -142,9 +151,12 @@ fi
 for format in dmg zip; do
   app="$fixture/from-$format/$product.app"
   plist="$app/Contents/Info.plist"
-  executable="$app/Contents/MacOS/agentc2-rust-preview"
-  if [[ ! -x $executable || $(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$plist") != 'com.agentc2.rust-preview' ]]; then
-    echo "Invalid preview app unpacked from $format: $app" >&2; exit 1
+  executable="$app/Contents/MacOS/$binary"
+  if [[ ! -x $executable || $(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$plist") != "$identifier" ]]; then
+    echo "Invalid app unpacked from $format: $app" >&2; exit 1
+  fi
+  if [[ -n $candidate_version && $(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$plist") != "$candidate_version" ]]; then
+    echo "Wrong version in $format; expected $candidate_version" >&2; exit 1
   fi
   if [[ $(lipo -archs "$executable") != "$(uname -m)" ]]; then
     echo "Wrong executable architecture in $format; expected $(uname -m)" >&2; exit 1

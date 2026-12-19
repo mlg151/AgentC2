@@ -1,0 +1,11 @@
+{
+  "productName": "AgentC2",
+  "mainBinaryName": "AgentC2",
+  "version": "../../package.json",
+  "identifier": "com.agentc2.desktop",
+  "bundle": {
+    "targets": ["nsis", "app", "dmg"],
+    "category": "DeveloperTool",
+    "shortDescription": "Manage remote agent sessions over SSH"
+  }
+}

@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       macos_candidate:
-        description: Rehearse Rust DMG and ZIP on Intel and Apple Silicon
+        description: Rehearse the Rust NSIS, DMG and ZIP candidates on native runners
         type: boolean
         default: false
 
@@ -436,6 +436,7 @@ jobs:
     timeout-minutes: 50
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
+      CANDIDATE: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_candidate }}
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-node@v7.1.0
@@ -453,7 +454,7 @@ jobs:
           esac
           node -e "if (process.arch !== process.env.TARGET_ARCH) throw Error('Native Node architecture mismatch')"
       - run: npm ci --ignore-scripts
-      - name: Build the Rust preview packages with the pinned toolchain
+      - name: Build the Rust package with the pinned toolchain
         shell: bash
         env:
           BUNDLES: ${{ matrix.bundles }}
@@ -465,7 +466,9 @@ jobs:
           export PATH="$CARGO_HOME/bin:$PATH"
           npm run build:rust-preview
           cd crates/desktop
-          npx tauri build --debug --features preview --bundles "$BUNDLES" -- --locked
+          config=()
+          if [[ "$CANDIDATE" == true ]]; then config=(--config tauri.native-candidate.conf.json); fi
+          npx tauri build --debug --features preview --bundles "$BUNDLES" "${config[@]}" -- --locked
       - name: Provision Ubuntu WSL1
         if: runner.os == 'Windows'
         shell: pwsh
@@ -473,7 +476,7 @@ jobs:
       - name: Install NSIS and test the Windows PTY over WSL
         if: runner.os == 'Windows'
         shell: pwsh
-        run: .github/scripts/test-rust-nsis.ps1 target/debug/bundle
+        run: .github/scripts/test-rust-nsis.ps1 target/debug/bundle -Candidate:($env:CANDIDATE -eq 'true')
       - name: Retain the exact tested Rust packages and hashes
         if: always()
         uses: actions/upload-artifact@v7.0.2
@@ -532,9 +535,9 @@ jobs:
           export PATH="$CARGO_HOME/bin:$PATH"
           npm run build:rust-preview
           cd crates/desktop
-          npx tauri build --debug --features preview --bundles app,dmg -- --locked
+          npx tauri build --debug --features preview --config tauri.native-candidate.conf.json --bundles app,dmg -- --locked
       - name: Run the installed DMG and ZIP terminal checks
-        run: bash .github/scripts/test-rust-macos.sh target/debug/bundle
+        run: bash .github/scripts/test-rust-macos.sh target/debug/bundle --candidate
       - name: Retain the tested archives and hashes
         if: always()
         uses: actions/upload-artifact@v7.0.2
