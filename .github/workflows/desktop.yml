@@ -517,7 +517,13 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
           node -e "if (process.arch !== process.env.TARGET_ARCH) throw Error('Native Node architecture mismatch')"
-          command -v tmux || brew install tmux
+          if ! command -v tmux; then
+            if [[ "$TARGET_ARCH" == x64 ]]; then
+              bash .github/scripts/setup-intel-macos-tmux.sh
+            else
+              brew install tmux
+            fi
+          fi
       - run: npm ci --ignore-scripts
       - name: Build DMG with the pinned Rust toolchain
         run: |
