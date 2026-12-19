@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -19,6 +20,23 @@ assert.throws(() => check(success, { rust: true }), /rust-linux-candidate: missi
 assert.throws(() => check({ ...rustSuccess, [mac]: { result: 'skipped' } }, { rust: true }), /rust-macos-candidate: skipped/);
 assert.throws(() => check(rustSuccess, { rust: true, partial: true }), /every desktop target/);
 assert.throws(() => check({ ...rustSuccess, [linux]: { result: 'failure' } }), /rust-linux-candidate: failure/);
+const runGate = ({ needs, rust, partial }) => spawnSync(process.execPath, [path.resolve(__dirname, '../scripts/quality-gate.cjs')], {
+  encoding: 'utf8',
+  env: {
+    ...process.env,
+    QUALITY_GATE_NEEDS: JSON.stringify(needs),
+    QUALITY_GATE_RUST_RELEASE: String(rust),
+    QUALITY_GATE_RUST_PARTIAL: String(partial),
+  },
+});
+const fullGate = runGate({ needs: rustSuccess, rust: true, partial: false });
+assert.equal(fullGate.status, 0, fullGate.stderr);
+assert.match(fullGate.stdout, /All required jobs succeeded/);
+const partialGate = runGate({ needs: rustSuccess, rust: true, partial: true });
+assert.equal(partialGate.status, 1, partialGate.stdout);
+assert.match(partialGate.stderr, /every desktop target/);
+const legacyGate = runGate({ needs: success, rust: false, partial: false });
+assert.equal(legacyGate.status, 0, legacyGate.stderr);
 validate();
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-inventory-'));
 try {
@@ -28,7 +46,6 @@ try {
 } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 console.log('PASS gate rejects non-success and missing dependencies; inventory rejects unregistered tests');
 // Reproduce the old Windows CI skip without needing a Windows host or WSL.
-const { spawnSync } = require('node:child_process');
 const missingWsl = spawnSync(process.execPath, ['-e', `
   Object.defineProperty(process, 'platform', { value: 'win32' });
   process.env.CI = 'true';
