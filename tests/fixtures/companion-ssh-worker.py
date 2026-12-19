@@ -22,7 +22,10 @@ import uuid
 def isolated_home():
     home = Path.home().resolve()
     user = pwd.getpwuid(os.getuid())
-    ci = user.pw_name == "agentc2-qa" and home == Path("/home/agentc2-qa")
+    ci = (user.pw_name, home) in {
+        ("agentc2-qa", Path("/home/agentc2-qa")),
+        ("agentc2-package-qa", Path("/home/agentc2-package-qa")),
+    }
     runtime = Path(f"/run/user/{os.getuid()}")
     local = (home.name == "home" and home.parent.parent == runtime
              and home.parent.name.startswith("agentc2-registry-ssh-")
