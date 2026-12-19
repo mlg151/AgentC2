@@ -36,7 +36,7 @@ npm run build:rust-preview
 
 rehearsal=$(mktemp -d)
 npx --no-install tauri signer generate --ci --write-keys "$rehearsal/updater.key" >/dev/null
-export TAURI_SIGNING_PRIVATE_KEY_PATH="$rehearsal/updater.key"
+export TAURI_SIGNING_PRIVATE_KEY="$rehearsal/updater.key"
 export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=''
 node - "$rehearsal" <<'CONFIG'
 const fs = require('node:fs');

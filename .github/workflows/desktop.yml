@@ -15,6 +15,11 @@ on:
         description: Rehearse the Rust Linux candidates built in Docker
         type: boolean
         default: false
+      macos_architecture:
+        description: Rehearse a single macOS architecture
+        type: choice
+        options: [disabled, x64, arm64]
+        default: disabled
       macos_package_run:
         description: Optional Actions run ID with retained macOS packages to rehearse
         type: string
@@ -28,7 +33,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: desktop-${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && (inputs.macos_candidate || inputs.linux_candidate || inputs.windows_package_run) && format('-candidate-{0}', github.sha) || '' }}
+  group: desktop-${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && (inputs.macos_candidate || inputs.linux_candidate || inputs.macos_architecture != 'disabled' || inputs.windows_package_run) && format('-candidate-{0}', github.sha) || '' }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
@@ -631,16 +636,12 @@ jobs:
 
   rust-macos-candidate:
     name: Rust macOS candidate (${{ matrix.arch }})
-    if: github.event_name == 'workflow_dispatch' && inputs.macos_candidate
+    if: github.event_name == 'workflow_dispatch' && (inputs.macos_candidate || inputs.macos_architecture != 'disabled')
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-15-intel
-            arch: x64
-          - runner: macos-15
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
+        arch: ${{ fromJSON(inputs.macos_architecture == 'x64' && '["x64"]' || inputs.macos_architecture == 'arm64' && '["arm64"]' || '["x64","arm64"]') }}
+    runs-on: ${{ matrix.arch == 'x64' && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 50
     permissions:
       actions: read
@@ -667,7 +668,7 @@ jobs:
             fi
           fi
       - run: npm ci --ignore-scripts
-      - name: Build DMG with the pinned Rust toolchain
+      - name: Build the macOS app with the pinned Rust toolchain
         if: inputs.macos_package_run == ''
         run: |
           export CARGO_HOME="$RUNNER_TEMP/rust/cargo" RUSTUP_HOME="$RUNNER_TEMP/rust/rustup"
@@ -675,7 +676,24 @@ jobs:
           export PATH="$CARGO_HOME/bin:$PATH"
           npm run build:rust-preview
           cd crates/desktop
-          npx tauri build --debug --features preview --config tauri.native-candidate.conf.json --bundles app,dmg -- --locked
+          npx tauri build --debug --features preview --config tauri.native-candidate.conf.json --bundles app -- --locked
+      - name: Create the read-only DMG from the bundled app
+        if: inputs.macos_package_run == ''
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          stage=$(mktemp -d "$RUNNER_TEMP/agentc2-dmg.XXXXXX")
+          app=target/debug/bundle/macos/AgentC2.app
+          # The same ad hoc signed bundle goes into the DMG and the ZIP.
+          codesign --force --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          ditto "$app" "$stage/AgentC2.app"
+          ln -s /Applications "$stage/Applications"
+          mkdir -p target/debug/bundle/dmg
+          dmg="target/debug/bundle/dmg/AgentC2_${version}_${TARGET_ARCH}.dmg"
+          hdiutil create -srcfolder "$stage" -volname AgentC2 -format UDZO -o "$dmg"
+          hdiutil verify "$dmg"
       - name: Download the retained candidate DMG and ZIP
         if: inputs.macos_package_run != ''
         env:
