@@ -77,7 +77,7 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   assert.equal(rust.all().some((node) => node.type?.name === 'UpdateButton'), false, 'Unsupported update controls must not start update RPCs');
   assert.match(rust.text(rust.tree), /Use the Rust desktop/);
 
-  const supported = phoneComponent('PhoneTools.tsx', { ...scoped, state: { ...scoped.state, capabilities: [...scoped.state.capabilities.filter((method) => method !== 'metadata:read'), 'flash:list', 'flash:decide', 'cleanup:preview', 'cleanup:execute', 'cleanup:state', 'cleanup:save-retention', 'diff:files', 'diff:detail', 'diff:hunk'] } });
+  const supported = phoneComponent('PhoneTools.tsx', { ...scoped, state: { ...scoped.state, capabilities: [...scoped.state.capabilities.filter((method) => method !== 'metadata:read'), 'flash:list', 'flash:decide', 'cleanup:preview', 'cleanup:execute', 'cleanup:state', 'cleanup:save-retention', 'diff:files', 'diff:detail', 'diff:hunk', 'diff:inspect'] } });
   supported.button('Tools').props.onClick(); supported.render();
   assert.equal(supported.button('Flash Traffic').props.disabled, false, 'Advertised Flash routes stay available on the phone');
   assert.equal(supported.button('Clean up history').props.disabled, false, 'Advertised cleanup routes stay available on the phone');
@@ -93,6 +93,8 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   cleanupDialog.props.onClose(); supported.render();
   supported.button('Session tools').props.onClick(); supported.render();
   assert.equal(supported.button('Review diff').props.disabled, false, 'Advertised diff routes stay available on the phone');
+  supported.button('Review diff').props.onClick(); supported.render();
+  assert.equal(typeof supported.component('DiffDrawer').props.inspect, 'function');
   assert.equal(supported.button('Delete session').props.disabled, true, 'Delete stays disabled until its Rust route exists');
   supported.close();
 
@@ -104,15 +106,71 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   restrictedSettings.close();
   const legacySettings = phoneComponent('../components/SettingsDialog.tsx', settingsProps);
   for (const label of ['OpOrders', 'Remote access', 'Desktop sync', 'SPECOPS ranks and workflows']) assert(buttonLabels(legacySettings).includes(label), `${label} remains available to legacy Electron`);
+  for (const [label, component] of [['OpOrders', 'OpOrdersSettings'], ['Desktop sync', 'PeerSyncSettings']]) {
+    legacySettings.button(label).props.onClick(); legacySettings.render();
+    assert.equal(legacySettings.button(label).props.className, 'active');
+    assert(legacySettings.all().some((node) => node.type?.name === component));
+    legacySettings.render({ ...settingsProps, capabilities: ['settings:save'] });
+    assert.equal(legacySettings.button('Hosts').props.className, 'active');
+    assert(!legacySettings.all().some((node) => node.type?.name === component));
+    legacySettings.render(settingsProps);
+  }
   legacySettings.close();
   const remoteSettings = phoneComponent('../components/SettingsDialog.tsx', { ...settingsProps, capabilities: ['settings:save', 'remote:status', 'remote:save', 'remote:pair', 'remote:revoke', 'remote:tailscale'] });
   assert(buttonLabels(remoteSettings).includes('Remote access'));
   remoteSettings.button('Remote access').props.onClick(); remoteSettings.render();
+  assert.equal(remoteSettings.button('Remote access').props.className, 'active');
   assert(remoteSettings.all().some((node) => node.type?.name === 'RemoteAccess'));
   remoteSettings.render({ ...settingsProps, capabilities: ['settings:save'] });
   assert.equal(remoteSettings.all().some((node) => node.type?.name === 'RemoteAccess'), false, 'A capability change cannot leave an unsupported section mounted');
   assert(buttonLabels(remoteSettings).includes('Hosts'));
   remoteSettings.close();
+
+  let finishSettingsSave;
+  const savingSettings = phoneComponent('../components/SettingsDialog.tsx', {
+    ...settingsProps, onSave: () => new Promise((resolve) => { finishSettingsSave = resolve; }),
+  });
+  savingSettings.button('Save settings').props.onClick(); savingSettings.render();
+  assert.equal(savingSettings.button('Saving…').props.disabled, true);
+  finishSettingsSave(); await savingSettings.flush(); savingSettings.close();
+
+  const submitted = [];
+  const recoveredId = 'd'.repeat(32);
+  const originalId = 'a'.repeat(32);
+  const launchSettings = {
+    hosts: [{ id: 'default', name: 'Fixture host', enabled: true }],
+    presets: [
+      { id: 'legacy', name: 'Custom CLI', provider: 'antigravity', command: 'custom-agy', args: '', hostId: 'default', cwd: '/legacy', instructions: '' },
+      { id: 'rust', name: 'Saved Rust preset', provider: 'codex', requiresTerminal: true, hostId: 'default', cwd: '/repo', instructions: 'Draft' },
+    ],
+  };
+  const launch = phoneComponent('../components/CreateDialog.tsx', {
+    resume: null, settings: launchSettings, hostId: '', onClose() {}, onSubmit: (value) => submitted.push(value), busy: false, archiveWorktrees: false,
+  }, { window: { agentHQ: { listWorktrees: async () => [{
+    operationId: recoveredId, state: 'ready', repository: '/repo', path: '/isolated/repo', baseRef: 'main', slug: 'review',
+    title: 'Recovered review', provider: 'codex', presetName: 'Saved Rust preset', transport: 'terminal',
+    status: { owned: true, exists: true, active: false, dirty: false, merged: true },
+    sitrepSource: { hostId: 'default', name: 'source', repository: '/repo' },
+  }] } }, modules: { '../chatClient': { chatCommandId: () => originalId } } });
+  assert.equal(launch.find((node) => node.props?.['aria-label'] === 'Interaction mode').props.value, 'terminal');
+  launch.find((node) => node.type === 'select' && node.props.value === 'legacy').props.onChange({ target: { value: 'rust' } });
+  launch.render();
+  assert.equal(launch.find((node) => node.props?.['aria-label'] === 'Interaction mode').props.disabled, true);
+  launch.find((node) => node.type === 'input' && node.props.type === 'checkbox').props.onChange({ target: { checked: true } });
+  launch.render();
+  await launch.flush();
+  assert(!buttonLabels(launch).includes('Archive clean worktree'));
+  launch.button('Recover SitRep').props.onClick(); launch.render();
+  assert.equal(launch.button('Start session').props.disabled, false);
+  const submit = () => launch.find((node) => node.type === 'form').props.onSubmit({ preventDefault() {} });
+  submit();
+  assert.deepEqual(submitted[0].worktree, { operationId: recoveredId, repository: '/repo', baseRef: 'main', slug: 'review' });
+  assert.equal(submitted[0].recoverSitrep, true);
+  assert.equal(submitted[0].transport, 'terminal');
+  launch.find((node) => node.type === 'select' && node.props.value === 'agent').props.onChange({ target: { value: 'terminal' } });
+  launch.render(); submit();
+  assert.deepEqual(submitted[1], { provider: 'terminal', launchId: recoveredId, cwd: '/repo', title: 'Recovered review', hostId: 'default' });
+  launch.close();
 
   const refresh = () => rust.render({ ...scoped, state: { ...scoped.state, metadata: {} } });
   refresh(); const stale = pending.shift();
