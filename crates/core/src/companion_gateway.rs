@@ -8,6 +8,7 @@ mod ledger;
 mod observer;
 mod pairing;
 mod revocations;
+mod terminals;
 pub use assets::CompanionAssets;
 pub use chat::{
     CHAT_EVENTS, ChatActivity, ChatBackend, Chats, HANDLED as CHAT_HANDLED, POLL_INTERVAL, Push,
@@ -22,6 +23,8 @@ pub use observer::{
 };
 use pairing::Pairing;
 pub use revocations::RevocationLog;
+use terminals::{HostTerminals, TerminalViews};
+pub use terminals::{LiveTerminal, TerminalActionPermit, Terminals};
 
 use std::{
     io,
@@ -111,6 +114,7 @@ struct Gateway {
     connections: Arc<Semaphore>,
     stopped: watch::Receiver<bool>,
     terminal: Option<ObservedTerminal>,
+    live_terminals: Option<Arc<Terminals>>,
     /// The live structured chat registry, shared by every connection. `None`
     /// keeps the read-only refusal of `chat:*` methods.
     chats: Option<ChatGateway>,
@@ -693,7 +697,7 @@ fn observed_inventory(
 
 /// Use the same bounded fields for live chat and cached rows. A cached
 /// terminal's prior controller flags, process details and output stay local.
-fn project_phone_inventory(inventory: &mut Value) {
+fn project_phone_inventory(inventory: &mut Value, live: &std::collections::HashSet<String>) {
     let Some(sessions) = inventory["sessions"].as_array_mut() else {
         return;
     };
@@ -727,8 +731,78 @@ fn project_phone_inventory(inventory: &mut Value) {
                 projected.insert(field.to_owned(), value.clone());
             }
         }
+        if row_key(row).is_some_and(|key| live.contains(key)) {
+            for field in ["canAttach", "exitCode", "outputActivity"] {
+                projected.insert(field.to_owned(), row[field].clone());
+            }
+        }
         *row = Value::Object(projected);
     }
+}
+
+fn apply_terminal_roster(
+    inventory: &mut Value,
+    workspace: &WorkspaceStore,
+    roster: Vec<HostTerminals>,
+) -> std::collections::HashSet<String> {
+    let mut live = std::collections::HashSet::new();
+    let Ok(document) = workspace.document() else {
+        return live;
+    };
+    let deleted = document["deletedSessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<std::collections::HashSet<_>>();
+    let chat_keys = inventory["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["transport"] == "chat")
+        .filter_map(row_key)
+        .map(str::to_owned)
+        .collect::<std::collections::HashSet<_>>();
+    for host in roster {
+        let Some(mut rows) = host.rows else {
+            continue;
+        };
+        let Some(settings) = document["settings"]["hosts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|row| row["id"] == host.host_id && row["enabled"] == true)
+        else {
+            continue;
+        };
+        rows.retain(|row| {
+            row_key(row).is_some_and(|key| !deleted.contains(key) && !chat_keys.contains(key))
+        });
+        let name = settings["name"].as_str().unwrap_or(&host.host_id);
+        for row in &mut rows {
+            row["hostName"] = json!(name);
+        }
+        if workspace
+            .merge_cached_units(&host.host_id, rows.clone(), |row| !cached_terminal_row(row))
+            .is_err()
+        {
+            continue;
+        }
+        if let Some(status) = inventory["hosts"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .find(|row| row["id"] == host.host_id)
+        {
+            status["connected"] = json!(true);
+        }
+        if let Some(sessions) = inventory["sessions"].as_array_mut() {
+            sessions.retain(|row| row["hostId"] != host.host_id || !cached_terminal_row(row));
+            live.extend(rows.iter().filter_map(row_key).map(str::to_owned));
+            sessions.extend(rows);
+        }
+    }
+    live
 }
 
 /// Serves the pairing snapshot until stopped. Logout lasts for this listener's
@@ -773,6 +847,7 @@ pub async fn serve(
         bootstrap,
         workspace,
         terminal,
+        None,
         chat,
         assets,
         revocation_log,
@@ -796,6 +871,7 @@ pub async fn supervise(
     load_assets: impl Fn() -> io::Result<CompanionAssets>,
     bootstrap: Bootstrap,
     workspace: Arc<WorkspaceStore>,
+    terminals: Option<Arc<Terminals>>,
     chat: Option<(Arc<Chats>, ChatRoute)>,
     cleanup: Option<CleanupGateway>,
     attention: Option<Arc<AttentionLog>>,
@@ -831,6 +907,7 @@ pub async fn supervise(
                     bootstrap.clone(),
                     Some(workspace.clone()),
                     None,
+                    terminals.clone(),
                     chat.clone(),
                     assets,
                     None,
@@ -900,6 +977,7 @@ async fn serve_inner(
     mut bootstrap: Bootstrap,
     workspace: Option<Arc<WorkspaceStore>>,
     terminal: Option<ObservedTerminal>,
+    live_terminals: Option<Arc<Terminals>>,
     chat: Option<ChatGateway>,
     assets: CompanionAssets,
     revocation_log: Option<RevocationLog>,
@@ -923,6 +1001,11 @@ async fn serve_inner(
             .capabilities
             .extend(CHAT_METHODS.map(str::to_owned));
     }
+    if live_terminals.is_some() {
+        bootstrap
+            .capabilities
+            .extend(terminals::RPCS.map(str::to_owned));
+    }
     let observed = terminal.as_ref();
     for (supported, capability) in [
         (
@@ -939,7 +1022,7 @@ async fn serve_inner(
         ),
         (
             observed.is_some_and(|source| source.rename.is_some())
-                || (control.is_some() && chat.is_some()),
+                || (control.is_some() && (chat.is_some() || live_terminals.is_some())),
             "session:rename",
         ),
         (
@@ -1072,6 +1155,7 @@ async fn serve_inner(
             connections: Arc::new(Semaphore::new(CONNECTION_LIMIT)),
             stopped,
             terminal,
+            live_terminals,
             chats: chat,
             assets,
             ledger,
@@ -1341,6 +1425,7 @@ async fn upgrade(
                     revocation,
                     gateway.stopped.clone(),
                     gateway.terminal.as_ref(),
+                    gateway.live_terminals.as_deref(),
                     &gateway.acknowledged,
                     gateway.attention_list.clone(),
                     gateway.attention.as_ref(),
@@ -1369,6 +1454,7 @@ async fn connection(
     revocation: watch::Receiver<bool>,
     stopped: watch::Receiver<bool>,
     terminal: Option<&ObservedTerminal>,
+    live_terminals: Option<&Terminals>,
     acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
     attention_list: Arc<Mutex<Value>>,
     attention: Option<&Arc<AttentionLog>>,
@@ -1396,6 +1482,7 @@ async fn connection(
         revocation,
         stopped,
         terminal,
+        live_terminals,
         acknowledged,
         attention_list,
         attention,
@@ -1423,6 +1510,7 @@ async fn connection_session(
     mut revocation: watch::Receiver<bool>,
     mut stopped: watch::Receiver<bool>,
     terminal: Option<&ObservedTerminal>,
+    live_terminals: Option<&Terminals>,
     acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
     attention_list: Arc<Mutex<Value>>,
     attention: Option<&Arc<AttentionLog>>,
@@ -1479,6 +1567,7 @@ async fn connection_session(
     let mut last_window = Instant::now();
     let mut requests: u16 = 0;
     let mut view = View::default();
+    let mut native_views = TerminalViews::new(&client_id);
     let mut health = terminal.and_then(|source| source.health.clone());
     if let Some(health) = &mut health {
         health.mark_unchanged();
@@ -1558,7 +1647,7 @@ async fn connection_session(
                 if !send(&mut socket, Frame::Ping(Default::default())).await { break; }
                 continue;
             }
-            _ = updates.tick(), if view.subscribed() => {
+            _ = updates.tick(), if view.subscribed() || native_views.active() => {
                 if expired(&mut socket, expires_at).await { break; }
                 tokio::select! {
                     biased;
@@ -1574,7 +1663,13 @@ async fn connection_session(
                         close_expired(&mut socket).await;
                         break;
                     }
-                    ok = view.drain(&mut socket, &client_id, terminal) => {
+                    ok = async {
+                        if let Some(terminals) = live_terminals {
+                            native_views.drain(&mut socket, terminals).await
+                        } else {
+                            view.drain(&mut socket, &client_id, terminal).await
+                        }
+                    } => {
                         if !ok {
                             let _ = send(&mut socket, Frame::Close(Some(CloseFrame { code: 4002, reason: "Terminal stream ended; reconnect".into() }))).await;
                             break;
@@ -1740,7 +1835,21 @@ async fn connection_session(
                     }
                 }
                 if production.is_some() {
-                    project_phone_inventory(&mut inventory);
+                    let live = if let (Some(terminals), Some(workspace)) =
+                        (live_terminals, workspace)
+                    {
+                        let rows = tokio::select! {
+                            biased;
+                            _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
+                            _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
+                            _ = &mut deadline => { close_expired(&mut socket).await; break; }
+                            rows = terminals.roster() => rows,
+                        };
+                        apply_terminal_roster(&mut inventory, workspace, rows)
+                    } else {
+                        std::collections::HashSet::new()
+                    };
+                    project_phone_inventory(&mut inventory, &live);
                 }
                 send_json(
                     &mut socket,
@@ -1797,8 +1906,28 @@ async fn connection_session(
                 }
             }
             Ok(request)
+                if live_terminals.is_some()
+                    && terminals::RPCS.contains(&request.method.as_str()) =>
+            {
+                let terminals = live_terminals.unwrap();
+                let authority = DeviceAuthority {
+                    device_id: device_id.clone(),
+                    expires_at,
+                    revocation: revocation.clone(),
+                    stopped: stopped.clone(),
+                    production: production.cloned(),
+                };
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; false }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; false }
+                    _ = &mut deadline => { close_expired(&mut socket).await; false }
+                    sent = native_views.rpc(&mut socket, terminals, request, &authority) => sent,
+                }
+            }
+            Ok(request)
                 if production.is_some()
-                    && chats.is_some()
+                    && (chats.is_some() || live_terminals.is_some())
                     && request.method == "session:rename" =>
             {
                 let authority = DeviceAuthority {
@@ -1808,12 +1937,29 @@ async fn connection_session(
                     stopped: stopped.clone(),
                     production: production.cloned(),
                 };
+                let terminal = request
+                    .args
+                    .first()
+                    .and_then(Value::as_str)
+                    .and_then(|key| native_views.find_session(key))
+                    .cloned();
                 let outcome = tokio::select! {
                     biased;
                     _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
                     _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
                     _ = &mut deadline => { close_expired(&mut socket).await; break; }
-                    result = rename_chat_outcome(chats.unwrap(), workspace, &request, &client_id, &authority) => result,
+                    result = async {
+                        let [Value::String(_), Value::String(title)] = request.args.as_slice() else {
+                            return Err("Invalid session rename".into());
+                        };
+                        if let Some((terminals, source)) = live_terminals.zip(terminal.as_ref()) {
+                            terminals.rename(source, &client_id, title, &authority).await
+                        } else if let Some(chats) = chats {
+                            rename_chat_outcome(chats, workspace, &request, &client_id, &authority).await
+                        } else {
+                            Err("Open the session and take control before renaming it".into())
+                        }
+                    } => result,
                 };
                 if outcome.is_ok() {
                     let _ = events_tx.send(("state:updated".into(), Value::Null));
@@ -2161,7 +2307,7 @@ async fn connection_session(
                             close_expired(&mut socket).await;
                             false
                         }
-                        sent = view.rpc(&mut socket, source, request, expires_at, &client_id) => sent,
+                        sent = view.rpc(&mut socket, source, request, expires_at, &client_id, None) => sent,
                     }
                 }
                 _ => {

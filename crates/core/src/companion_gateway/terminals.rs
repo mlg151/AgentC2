@@ -1,0 +1,623 @@
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, Weak, atomic::Ordering},
+    time::Duration,
+};
+
+use axum::extract::ws::WebSocket;
+use futures_util::{StreamExt, stream};
+use serde_json::{Value, json};
+use tokio::{
+    sync::{Mutex as AsyncMutex, Semaphore, watch},
+    time::Instant,
+};
+
+use crate::{
+    companion_wire::Request,
+    terminal::{
+        LiveTmuxSession, Route, TerminalHistory, TmuxIdentity, list_live_terminals,
+        run_tmux_output, valid_ssh_target,
+    },
+    terminal_stream::{Input, TerminalObserver, TerminalStream},
+    workspace_store::{WorkspaceStore, host_port},
+};
+
+use super::{
+    DeviceAuthority,
+    observer::{DESKTOP_OWNER, ObservedTerminal, View},
+    send_json_error,
+};
+
+pub(super) const RPCS: [&str; 9] = [
+    "terminal:open",
+    "terminal:ready",
+    "terminal:state",
+    "terminal:history",
+    "terminal:take",
+    "terminal:release",
+    "terminal:write",
+    "terminal:resize",
+    "terminal:close",
+];
+const VIEWS_PER_SOCKET: usize = 4;
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct ConfiguredRoute {
+    id: String,
+    ssh: Option<(String, u16)>,
+}
+
+impl ConfiguredRoute {
+    fn from_host(host: &Value) -> Option<Self> {
+        let id = host["id"].as_str()?.to_owned();
+        let ssh = if host["kind"] == "local" {
+            None
+        } else {
+            let target = host["target"].as_str()?;
+            let port = host_port(host.get("port"))?;
+            if !valid_ssh_target(target, port) {
+                return None;
+            }
+            Some((target.into(), port))
+        };
+        Some(Self { id, ssh })
+    }
+
+    fn route(&self) -> Route<'_> {
+        match &self.ssh {
+            Some((target, port)) => Route::Ssh {
+                target,
+                port: *port,
+            },
+            None => Route::Local,
+        }
+    }
+}
+
+/// A live, shared attachment. Its writer owns the actual PTY. Dropping the
+/// last viewer closes the input channel and ends only the attachment client.
+pub struct LiveTerminal {
+    route: ConfiguredRoute,
+    identity: TmuxIdentity,
+    provider: &'static str,
+    source: ObservedTerminal,
+    // TerminalStream closes its display on drop even after the input writer
+    // has taken the PTY. Keep it for the entire shared attachment lifetime.
+    _stream: Mutex<TerminalStream>,
+}
+
+impl LiveTerminal {
+    pub fn observer(&self) -> TerminalObserver {
+        self.source.display.borrow().clone()
+    }
+
+    pub fn history(&self) -> Arc<TerminalHistory> {
+        Arc::clone(&self.source.history)
+    }
+
+    pub fn desktop_has_control(&self) -> bool {
+        self.source.is_owned_by(DESKTOP_OWNER)
+    }
+
+    pub fn desktop_take(&self) -> Result<(), &'static str> {
+        self.source.take_control(DESKTOP_OWNER)
+    }
+
+    pub fn desktop_claim(&self) {
+        self.source.claim_desktop();
+    }
+
+    pub fn desktop_input(&self, command: Input) -> Result<(), &'static str> {
+        self.source.send_input(DESKTOP_OWNER, command)
+    }
+
+    pub fn desktop_release(&self) {
+        self.source.release(DESKTOP_OWNER);
+    }
+
+    pub fn desktop_action(self: &Arc<Self>) -> Result<TerminalActionPermit, &'static str> {
+        self.action(DESKTOP_OWNER)
+    }
+
+    fn action(self: &Arc<Self>, client_id: &str) -> Result<TerminalActionPermit, &'static str> {
+        self.source.begin_action(client_id)?;
+        Ok(TerminalActionPermit(Arc::clone(self)))
+    }
+}
+
+pub struct TerminalActionPermit(Arc<LiveTerminal>);
+
+impl Drop for TerminalActionPermit {
+    fn drop(&mut self) {
+        self.0
+            .source
+            .action_in_flight
+            .store(false, Ordering::Release);
+    }
+}
+
+type OpenSlot = AsyncMutex<Weak<LiveTerminal>>;
+type OpenKey = (ConfiguredRoute, String);
+type CachedRoster = Option<(Instant, Vec<ConfiguredRoute>, Vec<HostTerminals>)>;
+
+/// The native PTYs for a writable desktop and its paired devices. The
+/// registry keeps weak references so a session's last viewer owns teardown.
+pub struct Terminals {
+    workspace: Arc<WorkspaceStore>,
+    home: PathBuf,
+    records: Mutex<HashMap<OpenKey, Arc<OpenSlot>>>,
+    probes: Semaphore,
+    roster: AsyncMutex<CachedRoster>,
+}
+
+#[derive(Clone)]
+pub(super) struct HostTerminals {
+    pub host_id: String,
+    pub rows: Option<Vec<Value>>,
+}
+
+impl Terminals {
+    pub fn new(workspace: Arc<WorkspaceStore>, home: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            workspace,
+            home,
+            records: Mutex::default(),
+            probes: Semaphore::new(8),
+            roster: AsyncMutex::default(),
+        })
+    }
+
+    fn routes(hosts: &[Value]) -> Vec<ConfiguredRoute> {
+        let parsed = hosts
+            .iter()
+            .filter_map(|host| Some((ConfiguredRoute::from_host(host)?, host["enabled"] == true)))
+            .collect::<Vec<_>>();
+        parsed
+            .iter()
+            .filter(|(route, enabled)| {
+                *enabled
+                    && parsed
+                        .iter()
+                        .filter(|(other, _)| other.ssh == route.ssh)
+                        .count()
+                        == 1
+            })
+            .map(|(route, _)| route.clone())
+            .collect()
+    }
+
+    fn current(&self, route: &ConfiguredRoute) -> bool {
+        self.workspace
+            .configured_hosts()
+            .is_ok_and(|hosts| Self::routes(&hosts).contains(route))
+    }
+
+    pub fn available(&self, terminal: &LiveTerminal) -> bool {
+        self.current(&terminal.route)
+    }
+
+    pub fn desktop_host(&self, route: Route<'_>) -> Option<String> {
+        Self::routes(&self.workspace.configured_hosts().ok()?)
+            .into_iter()
+            .find(|host| match (route, host.route()) {
+                (Route::Local, Route::Local) => true,
+                (
+                    Route::Ssh { target, port },
+                    Route::Ssh {
+                        target: other,
+                        port: other_port,
+                    },
+                ) => target == other && port == other_port,
+                _ => false,
+            })
+            .map(|host| host.id)
+    }
+
+    pub async fn desktop_open(
+        &self,
+        host_id: &str,
+        name: &str,
+    ) -> Result<Arc<LiveTerminal>, String> {
+        self.open(host_id, name, 100, 30).await
+    }
+
+    async fn open(
+        &self,
+        host_id: &str,
+        name: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Arc<LiveTerminal>, String> {
+        if name.is_empty()
+            || name.len() > 80
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        {
+            return Err("Invalid terminal session name".into());
+        }
+        let document = self
+            .workspace
+            .current_document()
+            .map_err(|error| error.to_string())?;
+        let key = format!("{host_id}/tmux:{name}");
+        if document["deletedSessions"]
+            .as_array()
+            .is_some_and(|values| values.iter().any(|value| value == &key))
+        {
+            return Err("Terminal history was deleted; refresh the session list".into());
+        }
+        let route = Self::routes(
+            document["settings"]["hosts"]
+                .as_array()
+                .map_or(&[], Vec::as_slice),
+        )
+        .into_iter()
+        .find(|route| route.id == host_id)
+        .ok_or("Terminal host is disabled, unavailable, or ambiguous")?;
+        let slot = {
+            let mut records = self
+                .records
+                .lock()
+                .map_err(|_| "Terminal registry unavailable")?;
+            records.retain(|_, slot| {
+                Arc::strong_count(slot) > 1
+                    || slot
+                        .try_lock()
+                        .map_or(true, |entry| entry.strong_count() > 0)
+            });
+            if records.len() >= 128 && !records.contains_key(&(route.clone(), name.into())) {
+                return Err("Too many active terminal sessions".into());
+            }
+            Arc::clone(records.entry((route.clone(), name.into())).or_default())
+        };
+        let mut existing = slot.lock().await;
+        let _probe = self
+            .probes
+            .acquire()
+            .await
+            .map_err(|_| "Terminal registry unavailable")?;
+        let inventory = list_live_terminals(route.route(), &self.home)
+            .await
+            .map_err(|_| "Could not list sessions on this terminal host")?;
+        let reviewed = inventory
+            .into_iter()
+            .find(|session| {
+                session.row.id == name && session.row.state == "live" && !session.structured_chat
+            })
+            .ok_or("Session is unavailable in the live terminal inventory")?;
+        if !self.current(&route) {
+            return Err("Terminal host changed; refresh the session list".into());
+        }
+        if let Some(active) = existing.upgrade()
+            && active.identity == reviewed.identity
+            && active.observer().status().3.is_none()
+        {
+            return Ok(active);
+        }
+        let history = Arc::new(
+            TerminalHistory::bound(route.route(), &reviewed.identity, &self.home)
+                .map_err(|error| error.to_string())?,
+        );
+        let opening_route = route.clone();
+        let identity = reviewed.identity.clone();
+        let home = self.home.clone();
+        let mut stream = tokio::task::spawn_blocking(move || {
+            TerminalStream::open_bound(opening_route.route(), &identity, &home, cols, rows)
+        })
+        .await
+        .map_err(|_| "Could not start the terminal attachment")?
+        .map_err(|error| error.to_string())?;
+        let display = stream.observer();
+        let ready = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let (_, _, ready, exit_code) = display.status();
+                if ready || exit_code.is_some() {
+                    return ready && exit_code.is_none();
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        if !ready || !self.current(&route) {
+            return Err("The reviewed session did not accept the terminal attachment".into());
+        }
+        let input = stream.bounded_input();
+        let terminal = Arc::new(LiveTerminal {
+            route,
+            identity: reviewed.identity,
+            provider: reviewed.row.provider,
+            source: ObservedTerminal {
+                name: name.into(),
+                host_id: host_id.into(),
+                display: watch::channel(display).1,
+                history,
+                health: None,
+                input: Some(input),
+                managed: reviewed.row.kind == "managed",
+                workspace_host_id: None,
+                stop: None,
+                rename: None,
+                worktree_operation: None,
+                worktree: None,
+                flash: None,
+                image_upload: None,
+                desktop_fallback: false,
+                controller: Mutex::default(),
+                action_in_flight: Default::default(),
+            },
+            _stream: Mutex::new(stream),
+        });
+        *existing = Arc::downgrade(&terminal);
+        Ok(terminal)
+    }
+
+    pub(super) async fn rename(
+        &self,
+        source: &Arc<LiveTerminal>,
+        client_id: &str,
+        title: &str,
+        authority: &DeviceAuthority,
+    ) -> Result<Option<Value>, String> {
+        if title.trim().is_empty()
+            || title.encode_utf16().count() > 100
+            || title.chars().any(char::is_control)
+        {
+            return Err(
+                "Use a session title of 1–100 characters without control characters".into(),
+            );
+        }
+        let _permit = {
+            let _authorized = authority.check()?;
+            if !source.source.managed || !self.available(source) {
+                return Err("Managed terminal is unavailable; refresh sessions".into());
+            }
+            source.action(client_id)?
+        };
+        let title = title.trim();
+        let guarded = source.identity.guard_managed(
+            &source.source.name,
+            source.provider,
+            &[
+                "set-option",
+                "-t",
+                source.identity.target(),
+                "@hq_title",
+                title,
+            ],
+        );
+        let output = run_tmux_output(
+            source.route.route(),
+            &self.home,
+            &guarded.each_ref().map(String::as_str),
+        )
+        .await
+        .map_err(|_| "The title could not be confirmed; refresh sessions before retrying")?;
+        if !output.is_empty() {
+            return Err("Managed terminal changed; refresh sessions before renaming it".into());
+        }
+        self.roster.lock().await.take();
+        Ok(Some(json!(title)))
+    }
+
+    pub(super) async fn roster(&self) -> Vec<HostTerminals> {
+        let Ok(hosts) = self.workspace.configured_hosts() else {
+            return Vec::new();
+        };
+        let routes = Self::routes(&hosts);
+        let mut cached = self.roster.lock().await;
+        if let Some((at, previous, rows)) = &*cached
+            && previous == &routes
+            && at.elapsed() < Duration::from_secs(2)
+        {
+            return rows.clone();
+        }
+        let rows: Vec<_> = stream::iter(routes.iter().cloned().map(|route| async move {
+            let _probe = self.probes.acquire().await.ok();
+            let sessions = list_live_terminals(route.route(), &self.home)
+                .await
+                .ok()
+                .filter(|_| self.current(&route))
+                .map(|sessions| {
+                    sessions
+                        .into_iter()
+                        .filter(|session| !session.structured_chat)
+                        .map(|session| self.row(&route, session))
+                        .collect()
+                });
+            HostTerminals {
+                host_id: route.id,
+                rows: sessions,
+            }
+        }))
+        .buffered(8)
+        .collect()
+        .await;
+        *cached = Some((Instant::now(), routes, rows.clone()));
+        rows
+    }
+
+    fn row(&self, route: &ConfiguredRoute, session: LiveTmuxSession) -> Value {
+        let row = session.row;
+        let mut activity = [0; 5];
+        if let Ok(records) = self.records.lock()
+            && let Some(slot) = records.get(&(route.clone(), row.id.clone()))
+            && let Ok(active) = slot.try_lock()
+            && let Some(active) = active
+                .upgrade()
+                .filter(|active| active.identity == session.identity)
+        {
+            activity = active.observer().activity();
+        }
+        json!({
+            "key": format!("{}/tmux:{}", route.id, row.id), "id": row.id,
+            "provider": row.provider, "transport": "terminal", "kind": row.kind,
+            "state": row.state, "managed": row.kind == "managed", "stale": false,
+            "hostId": route.id, "cwd": row.cwd, "updatedAt": null,
+            "title": if row.title.is_empty() { &row.id } else { &row.title },
+            "exitCode": row.exit_code, "canAttach": row.state == "live", "outputActivity": activity,
+        })
+    }
+}
+
+pub(super) struct TerminalViews {
+    client_id: String,
+    views: Vec<(Arc<LiveTerminal>, View)>,
+}
+
+impl TerminalViews {
+    pub(super) fn new(client_id: &str) -> Self {
+        Self {
+            client_id: client_id.into(),
+            views: Vec::new(),
+        }
+    }
+
+    pub(super) fn active(&self) -> bool {
+        !self.views.is_empty()
+    }
+
+    pub(super) fn find_session(&self, key: &str) -> Option<&Arc<LiveTerminal>> {
+        let (host, name) = key.split_once("/tmux:")?;
+        self.views
+            .iter()
+            .rev()
+            .map(|(source, _)| source)
+            .find(|source| {
+                source.route.id == host
+                    && source.source.name == name
+                    && source.observer().status().3.is_none()
+            })
+    }
+
+    pub(super) async fn drain(&mut self, socket: &mut WebSocket, terminals: &Terminals) -> bool {
+        for (source, view) in &mut self.views {
+            if !terminals.available(source)
+                || !view
+                    .drain(socket, &self.client_id, Some(&source.source))
+                    .await
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) async fn rpc(
+        &mut self,
+        socket: &mut WebSocket,
+        terminals: &Terminals,
+        request: Request,
+        authority: &DeviceAuthority,
+    ) -> bool {
+        if let Err(error) = authority.check().map(drop) {
+            return send_json_error(socket, Some(&request.id), &error).await;
+        }
+        if request.method == "terminal:open" {
+            if self.views.len() >= VIEWS_PER_SOCKET {
+                return send_json_error(
+                    socket,
+                    Some(&request.id),
+                    "Close a terminal before opening another",
+                )
+                .await;
+            }
+            let Some(name) = request.args.first().and_then(Value::as_str) else {
+                return send_json_error(socket, Some(&request.id), "Invalid terminal session name")
+                    .await;
+            };
+            let host = match request.args.get(3) {
+                None | Some(Value::Null) => "default",
+                Some(Value::String(host)) => host.as_str(),
+                _ => {
+                    return send_json_error(socket, Some(&request.id), "Invalid terminal host")
+                        .await;
+                }
+            };
+            let dimension = |index: usize, default: u16, min: u16, max: u16| {
+                request
+                    .args
+                    .get(index)
+                    .and_then(Value::as_f64)
+                    .filter(|value| *value != 0.0)
+                    .map_or(default, |value| {
+                        value.clamp(f64::from(min), f64::from(max)) as u16
+                    })
+            };
+            let source = match terminals
+                .open(
+                    host,
+                    name,
+                    dimension(1, 100, 20, 400),
+                    dimension(2, 30, 3, 150),
+                )
+                .await
+            {
+                Ok(source) => source,
+                Err(error) => return send_json_error(socket, Some(&request.id), &error).await,
+            };
+            if let Err(error) = authority.check().map(drop) {
+                return send_json_error(socket, Some(&request.id), &error).await;
+            }
+            let mut view = View::default();
+            let sent = view
+                .rpc(
+                    socket,
+                    &source.source,
+                    request,
+                    authority.expires_at,
+                    &self.client_id,
+                    Some(authority),
+                )
+                .await;
+            if sent && view.id().is_some() {
+                self.views.push((source, view));
+            }
+            return sent;
+        }
+        let id = request.args.first().and_then(Value::as_str);
+        let Some(index) = self.views.iter().position(|(_, view)| view.id() == id) else {
+            return send_json_error(socket, Some(&request.id), "Terminal view not found").await;
+        };
+        let (source, view) = &mut self.views[index];
+        if !terminals.available(source) {
+            return send_json_error(
+                socket,
+                Some(&request.id),
+                "Terminal host changed; refresh the session list",
+            )
+            .await;
+        }
+        let sent = view
+            .rpc(
+                socket,
+                &source.source,
+                request,
+                authority.expires_at,
+                &self.client_id,
+                Some(authority),
+            )
+            .await;
+        if view.id().is_none() {
+            let (source, _) = self.views.swap_remove(index);
+            if !self
+                .views
+                .iter()
+                .any(|(other, _)| Arc::ptr_eq(other, &source))
+            {
+                source.source.release(&self.client_id);
+            }
+        }
+        sent
+    }
+}
+
+impl Drop for TerminalViews {
+    fn drop(&mut self) {
+        for (source, _) in &self.views {
+            source.source.release(&self.client_id);
+        }
+    }
+}

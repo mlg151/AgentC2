@@ -1,4 +1,8 @@
-use std::sync::{Arc, mpsc::TryRecvError};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::TryRecvError,
+};
 
 use axum::extract::ws::WebSocket;
 use base64::Engine as _;
@@ -6,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use super::{expired, now_ms, send_json, send_json_error};
+use super::{DeviceAuthority, expired, now_ms, send_json, send_json_error};
 use crate::{
     companion_wire::{
         Connection, Controller, Message, Request, TerminalData, TerminalSnapshot, TerminalState,
@@ -27,6 +31,7 @@ pub const PHONE_CONTROLLER_NAME: &str = "This phone";
 const MAX_INPUT_BYTES: usize = 16 * 1024;
 
 const CONTROLLER_ID: &str = "agentc2-preview-desktop";
+pub(super) const DESKTOP_OWNER: &str = "desktop";
 
 /// Explicit allowlist entry. This has no authority to open a new PTY.
 pub struct ObservedTerminal {
@@ -66,11 +71,89 @@ pub struct ObservedTerminal {
     /// Bounded companion PNG uploads, resolved by the desktop without pasting
     /// or submitting terminal input on the phone's behalf.
     pub image_upload: Option<ImageUploadSession>,
-    /// The phone currently holding control, shared by every socket watching
-    /// this session: `terminal:take` records and overwrites, `terminal:release`
-    /// clears, and `None` is the desktop's control. One controller per session,
-    /// the way the deployed terminal registry keys ownership per record.
+    /// Preview terminals return control to their desktop attachment when a
+    /// phone leaves. Registry-owned terminals can have no controller.
+    pub desktop_fallback: bool,
     pub controller: std::sync::Mutex<Option<String>>,
+    pub action_in_flight: AtomicBool,
+}
+
+impl ObservedTerminal {
+    pub(super) fn release(&self, client_id: &str) {
+        if let Ok(mut holder) = self.controller.lock()
+            && holder.as_deref() == Some(client_id)
+        {
+            *holder = None;
+        }
+    }
+
+    pub(super) fn take_control(&self, client_id: &str) -> Result<(), &'static str> {
+        let mut holder = self
+            .controller
+            .lock()
+            .map_err(|_| "Terminal control is unavailable")?;
+        let (_, _, ready, exit_code) = self.display.borrow().status();
+        if self.action_in_flight.load(Ordering::Acquire) {
+            return Err("A managed terminal action is still running");
+        }
+        if exit_code.is_some() {
+            return Err("Terminal has exited");
+        }
+        if !ready {
+            return Err("Terminal is connecting");
+        }
+        *holder = Some(client_id.to_owned());
+        Ok(())
+    }
+
+    pub(super) fn claim_desktop(&self) {
+        if let Ok(mut holder) = self.controller.lock()
+            && holder.is_none()
+        {
+            *holder = Some(DESKTOP_OWNER.into());
+        }
+    }
+
+    pub(super) fn is_owned_by(&self, client_id: &str) -> bool {
+        controller_of(self).permits(client_id)
+    }
+
+    pub(super) fn begin_action(&self, client_id: &str) -> Result<(), &'static str> {
+        let holder = self
+            .controller
+            .lock()
+            .map_err(|_| "Terminal control is unavailable")?;
+        if holder.as_deref() != Some(client_id) {
+            return Err("Take control of this terminal first");
+        }
+        if self.action_in_flight.swap(true, Ordering::AcqRel) {
+            return Err("A managed terminal action is already running");
+        }
+        Ok(())
+    }
+
+    pub(super) fn send_input(&self, client_id: &str, command: Input) -> Result<(), &'static str> {
+        let holder = self
+            .controller
+            .lock()
+            .map_err(|_| "Terminal control is unavailable")?;
+        if holder.as_deref() != Some(client_id) {
+            return Err(if self.desktop_fallback {
+                "Terminal control is unavailable in the read-only preview"
+            } else {
+                "Take control of this session first"
+            });
+        }
+        let (_, _, ready, exit_code) = self.display.borrow().status();
+        if !ready || exit_code.is_some() {
+            return Err("Terminal is disconnected or connecting");
+        }
+        self.input
+            .as_ref()
+            .ok_or("Terminal input is unavailable")?
+            .send(command)
+            .map_err(|_| "Terminal input is unavailable")
+    }
 }
 
 /// A sender that resolves once the desktop has stopped or interrupted the
@@ -318,6 +401,7 @@ fn started_iso() -> String {
 pub(super) enum Control {
     #[default]
     Desktop,
+    Unowned,
     Phone(String),
 }
 
@@ -325,19 +409,22 @@ impl Control {
     /// True only for the phone socket that currently holds control.
     fn permits(&self, client_id: &str) -> bool {
         matches!(self, Control::Phone(holder) if holder == client_id)
+            || matches!(self, Control::Desktop) && client_id == DESKTOP_OWNER
     }
 }
 
 /// The current controller of the shared session, tolerating a poisoned lock
 /// the way every other shared lock here does. `None` is the desktop's control.
 fn controller_of(source: &ObservedTerminal) -> Control {
-    source
-        .controller
-        .lock()
-        .ok()
-        .and_then(|holder| holder.clone())
-        .map(Control::Phone)
-        .unwrap_or_default()
+    match source.controller.lock() {
+        Ok(holder) => match holder.as_deref() {
+            Some(DESKTOP_OWNER) => Control::Desktop,
+            Some(holder) => Control::Phone(holder.to_owned()),
+            None if source.desktop_fallback => Control::Desktop,
+            None => Control::Unowned,
+        },
+        Err(_) => Control::Unowned,
+    }
 }
 
 async fn flash_call(source: &ObservedTerminal, request: Option<Value>) -> Result<Value, String> {
@@ -539,11 +626,16 @@ pub(super) struct View {
     pending_utf8: Vec<u8>,
     connected: bool,
     dimensions: (u16, u16),
+    controller: Option<Control>,
 }
 
 impl View {
     pub(super) fn subscribed(&self) -> bool {
         self.subscription.is_some()
+    }
+
+    pub(super) fn id(&self) -> Option<&str> {
+        self.handle.as_ref().map(|(id, _)| id.as_str())
     }
 
     pub(super) async fn rpc(
@@ -553,7 +645,9 @@ impl View {
         request: Request,
         expires_at: u64,
         client_id: &str,
+        authority: Option<&DeviceAuthority>,
     ) -> bool {
+        let authorize = || authority.map(DeviceAuthority::check).transpose();
         // Lifecycle mutations (`create`, `stop`, `interrupt`, `flash:decide`, `image:upload`) never reach here:
         // the gateway routes them through the deduplication ledger's
         // [`View::lifecycle`] so the outcome is recorded before the frame
@@ -666,6 +760,7 @@ impl View {
                 let (_, _, ready, _) = display.status();
                 self.dimensions = (sub.snapshot.cols, sub.snapshot.rows);
                 self.connected = ready;
+                self.controller = Some(controller_of(source));
                 let frame = TerminalSnapshot {
                     text: std::mem::take(&mut sub.snapshot.text),
                     sequence: sub.snapshot.sequence,
@@ -674,7 +769,7 @@ impl View {
                         self.dimensions,
                         ready,
                         None,
-                        controller_of(source),
+                        self.controller.clone().unwrap_or_default(),
                         client_id,
                     ),
                 };
@@ -738,15 +833,10 @@ impl View {
             // Explicit handoff: the phone becomes the single controller. Control
             // writes still require a connected, live mirror, as deployed.
             "terminal:take" => {
-                if !self.connected {
-                    return send_json_error(socket, Some(&request.id), "Terminal is connecting")
-                        .await;
-                }
-                // One controller per session, shared by every socket: a second
-                // phone takes over, the way the deployed registry overwrites
-                // `record.owner`.
-                if let Ok(mut holder) = source.controller.lock() {
-                    *holder = Some(client_id.to_owned());
+                let result = authorize()
+                    .and_then(|_guard| source.take_control(client_id).map_err(str::to_owned));
+                if let Err(reason) = result {
+                    return send_json_error(socket, Some(&request.id), &reason).await;
                 }
                 let (cols, rows, ready, exit_code) = display.status();
                 send_json(
@@ -809,22 +899,6 @@ impl View {
             // The controller of the shared session may write; everyone else
             // is refused, even another phone that holds its own view.
             "terminal:write" | "terminal:resize" => {
-                if !controller_of(source).permits(client_id) {
-                    return send_json_error(
-                        socket,
-                        Some(&request.id),
-                        "Terminal control is unavailable in the read-only preview",
-                    )
-                    .await;
-                }
-                let Some(input) = source.input.as_ref() else {
-                    return send_json_error(
-                        socket,
-                        Some(&request.id),
-                        "Terminal input is unavailable",
-                    )
-                    .await;
-                };
                 let command = match request.method.as_str() {
                     "terminal:write" => {
                         let Some(data) = request.args.get(1).and_then(Value::as_str) else {
@@ -855,13 +929,11 @@ impl View {
                         Input::Resize(cols as u16, rows as u16)
                     }
                 };
-                if input.send(command).is_err() {
-                    return send_json_error(
-                        socket,
-                        Some(&request.id),
-                        "Terminal input is unavailable",
-                    )
-                    .await;
+                let result = authorize().and_then(|_guard| {
+                    source.send_input(client_id, command).map_err(str::to_owned)
+                });
+                if let Err(reason) = result {
+                    return send_json_error(socket, Some(&request.id), &reason).await;
                 }
                 let reply: Message<'_, ()> = Message::Reply {
                     id: &request.id,
@@ -1042,10 +1114,8 @@ impl View {
                 // and the tmux session are untouched. A controller's view closing
                 // hands control back to the desktop, the way the deployed
                 // registry clears `record.owner` with the last handle.
-                if let Ok(mut holder) = source.controller.lock()
-                    && holder.as_deref() == Some(client_id)
-                {
-                    *holder = None;
+                if source.desktop_fallback {
+                    source.release(client_id);
                 }
                 *self = Self::default();
                 let reply: Message<'_, ()> = Message::Reply {
@@ -1333,16 +1403,15 @@ impl View {
                 Err(TryRecvError::Disconnected) => return false,
                 Err(TryRecvError::Empty) => {
                     let (_, _, ready, exit_code) = display.status();
-                    if exit_code.is_none() && ready != self.connected {
+                    let control = source.map(controller_of).unwrap_or_default();
+                    if exit_code.is_none()
+                        && (ready != self.connected
+                            || source.is_some_and(|source| !source.desktop_fallback)
+                                && self.controller.as_ref() != Some(&control))
+                    {
                         self.connected = ready;
-                        let value = state(
-                            id,
-                            self.dimensions,
-                            ready,
-                            None,
-                            source.map(controller_of).unwrap_or_default(),
-                            client_id,
-                        );
+                        self.controller = Some(control.clone());
+                        let value = state(id, self.dimensions, ready, None, control, client_id);
                         return send_json(
                             socket,
                             Message::Event {
@@ -1370,18 +1439,22 @@ fn state(
     control: Control,
     phone_id: &str,
 ) -> TerminalState {
-    let (controller_id, controller_name) = match &control {
-        Control::Desktop => (CONTROLLER_ID.to_owned(), CONTROLLER_NAME.to_owned()),
-        Control::Phone(holder) => (holder.clone(), PHONE_CONTROLLER_NAME.to_owned()),
+    let controller = match &control {
+        Control::Desktop => Some(Controller {
+            id: CONTROLLER_ID.into(),
+            name: CONTROLLER_NAME.into(),
+        }),
+        Control::Phone(holder) => Some(Controller {
+            id: holder.clone(),
+            name: PHONE_CONTROLLER_NAME.into(),
+        }),
+        Control::Unowned => None,
     };
     TerminalState {
         id: id.into(),
         cols,
         rows,
-        controller: Some(Controller {
-            id: controller_id,
-            name: controller_name,
-        }),
+        controller,
         can_control: control.permits(phone_id),
         exit_code,
         connection: if exit_code.is_some() {

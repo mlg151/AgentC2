@@ -469,7 +469,7 @@ pub fn mount_preview(
         });
         view! {
             <main>
-                <header>
+                <header data-terminal-controls="">
                     <h1>"AgentC2 Rust Preview"</h1>
                     <p role="status" id="status">{status}</p>
                     <button type="button"

@@ -40,6 +40,123 @@ pub struct TmuxSession {
     pub worktree_operation: String,
 }
 
+/// The server, session number, and creation time jointly bind commands even
+/// after a tmux server restart or a same-name session replacement.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct TmuxIdentity {
+    target: String,
+    server: u32,
+    created: u64,
+}
+
+impl TmuxIdentity {
+    pub(crate) fn target(&self) -> &str {
+        &self.target
+    }
+
+    pub(crate) fn guard(&self, args: &[&str]) -> [String; 6] {
+        let args = args
+            .iter()
+            .copied()
+            .chain(["-t", self.target()])
+            .collect::<Vec<_>>();
+        self.guard_command(&args)
+    }
+
+    pub(crate) fn guard_command(&self, args: &[&str]) -> [String; 6] {
+        let condition = format!(
+            "#{{&&:#{{==:#{{pid}},{}}},#{{==:#{{session_created}},{}}}}}",
+            self.server, self.created
+        );
+        let command = args
+            .iter()
+            .map(|arg| crate::launch::shlex_join(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
+        [
+            "if-shell".into(),
+            "-F".into(),
+            "-t".into(),
+            self.target.clone(),
+            condition,
+            command,
+        ]
+    }
+
+    pub(crate) fn guard_managed(&self, name: &str, provider: &str, args: &[&str]) -> [String; 7] {
+        let [verb, format, target_flag, target, identity, command] = self.guard_command(args);
+        let ownership = format!(
+            "#{{&&:#{{==:#{{session_name}},{name}}},#{{&&:#{{==:#{{@hq_provider}},{provider}}},#{{==:#{{@hq_chat_session_id}},}}}}}}"
+        );
+        [
+            verb,
+            format,
+            target_flag,
+            target,
+            format!("#{{&&:{identity},{ownership}}}"),
+            command,
+            "display-message -p 'Managed terminal changed'".into(),
+        ]
+    }
+}
+
+pub(crate) struct LiveTmuxSession {
+    pub row: TmuxSession,
+    pub identity: TmuxIdentity,
+    pub structured_chat: bool,
+}
+
+pub(crate) async fn list_live_terminals(
+    route: Route<'_>,
+    home: &Path,
+) -> io::Result<Vec<LiveTmuxSession>> {
+    let format = format!(
+        "{FORMAT}|#{{session_id}}|#{{pid}}|#{{session_created}}|#{{q:@hq_chat_session_id}}"
+    );
+    let command = tmux_command(route, home, false, &["list-sessions", "-F", &format])?;
+    let (success, bytes, stderr) = timeout(
+        Duration::from_secs(15),
+        read_tmux_output(&command, 1024 * 1024),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux inventory timed out"))??;
+    if !success {
+        return if no_tmux_server(&stderr) {
+            Ok(Vec::new())
+        } else {
+            Err(io::Error::other("tmux inventory unavailable"))
+        };
+    }
+    let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+    Ok(text.lines().filter_map(live_terminal).collect())
+}
+
+fn live_terminal(line: &str) -> Option<LiveTmuxSession> {
+    let fields = split_unescaped(line, 17);
+    let [.., target, server, created, chat] = fields.as_slice() else {
+        return None;
+    };
+    if fields.len() != 17
+        || !target
+            .strip_prefix('$')
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return None;
+    }
+    // The base parser owns the managed/provider classification and bounds.
+    // Slice away the identity fields using the separators the parser found.
+    let end = fields[..13].iter().map(|field| field.len()).sum::<usize>() + 12;
+    Some(LiveTmuxSession {
+        row: session(&line[..end])?,
+        identity: TmuxIdentity {
+            target: (*target).into(),
+            server: server.parse().ok()?,
+            created: created.parse().ok()?,
+        },
+        structured_chat: !chat.is_empty(),
+    })
+}
+
 /// Inventory of AgentC2-managed and provider-owned tmux sessions on an explicit
 /// route. No helper installation, pane capture, or provider invocation.
 pub async fn list_sessions(route: Route<'_>, home: &Path) -> io::Result<Vec<TmuxSession>> {
@@ -197,17 +314,21 @@ pub async fn session_presence(
     // directory was never created. Any other failure — an unreachable
     // host, a permission problem, a tmux crash — is an unknown state,
     // never a cleanup licence.
-    let message = String::from_utf8_lossy(&stderr);
-    if message.contains("no server running")
-        || (message.contains("error connecting to")
-            && message.contains("No such file or directory"))
-    {
+    if no_tmux_server(&stderr) {
         return Ok(None);
     }
+    let message = String::from_utf8_lossy(&stderr);
     Err(io::Error::other(format!(
         "tmux session listing failed: {}",
         message.trim()
     )))
+}
+
+fn no_tmux_server(stderr: &[u8]) -> bool {
+    let message = String::from_utf8_lossy(stderr);
+    message.contains("no server running")
+        || (message.contains("error connecting to")
+            && message.contains("No such file or directory"))
 }
 
 /// Whether a session with this exact name exists right now. Retries and

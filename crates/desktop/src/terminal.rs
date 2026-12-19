@@ -4,7 +4,7 @@ use std::{
 };
 
 use agentc2_core::{
-    companion_gateway::ObservedTerminal,
+    companion_gateway::{LiveTerminal, ObservedTerminal, TerminalActionPermit, Terminals},
     terminal::{RetainedHistory, Route, TerminalHistory, TmuxSession, list_sessions},
     terminal_mirror::RedrawError,
     terminal_stream::{
@@ -23,6 +23,7 @@ pub(super) struct Preview {
     // listing can never overlap a selection change.
     listing: Arc<tokio::sync::RwLock<()>>,
     pub(super) opening_forward: tokio::sync::Mutex<()>,
+    pub(super) terminals: Option<Arc<Terminals>>,
 }
 
 #[derive(Default)]
@@ -38,10 +39,24 @@ struct Terminal {
     input: Option<InputHandle>,
     history: Option<Arc<TerminalHistory>>,
     stream: Option<TerminalStream>,
+    live: Option<DesktopTerminal>,
     view: Option<Subscription>,
     /// True only for a session this preview created, which it may then stop.
     managed: bool,
     forwards: Vec<crate::dev_tunnel::Forward>,
+}
+
+struct DesktopTerminal(Arc<LiveTerminal>);
+
+pub(super) struct ToolScope<'a> {
+    _selection: tokio::sync::RwLockReadGuard<'a, ()>,
+    _control: Option<TerminalActionPermit>,
+}
+
+impl Drop for DesktopTerminal {
+    fn drop(&mut self) {
+        self.0.desktop_release();
+    }
 }
 
 /// The synchronous views of the attachment state that the desktop's
@@ -133,6 +148,7 @@ impl Preview {
             home,
             listing: Arc::new(tokio::sync::RwLock::new(())),
             opening_forward: tokio::sync::Mutex::new(()),
+            terminals: None,
         }
     }
 
@@ -172,7 +188,9 @@ impl Preview {
             worktree: None,
             flash: None,
             image_upload: None,
+            desktop_fallback: true,
             controller: std::sync::Mutex::new(None),
+            action_in_flight: Default::default(),
         })
     }
 
@@ -180,6 +198,19 @@ impl Preview {
         list_sessions(self.route(), &self.home)
             .await
             .map_err(|_| "Could not list sessions on the selected tmux route".into())
+    }
+
+    async fn open_registry_terminal(
+        &self,
+        name: &str,
+    ) -> Result<Option<Arc<LiveTerminal>>, String> {
+        let Some(terminals) = &self.terminals else {
+            return Ok(None);
+        };
+        let Some(host) = terminals.desktop_host(self.route()) else {
+            return Ok(None);
+        };
+        terminals.desktop_open(&host, name).await.map(Some)
     }
 
     /// Route and home for a companion that must act without an attachment.
@@ -216,22 +247,55 @@ impl Preview {
     pub(super) async fn tool_scope(
         &self,
         mutation: bool,
-    ) -> Result<(tokio::sync::RwLockReadGuard<'_, ()>, String), String> {
+    ) -> Result<(ToolScope<'_>, String), String> {
         let selection = self.listing.read().await;
         let state = self.lock()?;
         let terminal = state
             .as_ref()
-            .filter(|terminal| {
-                terminal.view.is_some()
-                    && terminal.stream.as_ref().is_some_and(TerminalStream::ready)
-            })
+            .filter(|terminal| terminal.view.is_some() && terminal.ready())
             .ok_or("Connect to the target terminal first")?;
-        if mutation {
+        let control = if mutation {
             // Shared previews do not expose the phone controller's lease to
             // the desktop tool. Fail closed rather than racing a phone take.
             ensure_unshared(terminal.shared.is_some())?;
+            terminal.mutation_permit()?
+        } else {
+            None
+        };
+        Ok((
+            ToolScope {
+                _selection: selection,
+                _control: control,
+            },
+            terminal.name.clone(),
+        ))
+    }
+
+    async fn action_scope(&self) -> Result<(ToolScope<'_>, String), String> {
+        let selection = self.listing.read().await;
+        let state = self.lock()?;
+        let terminal = state.as_ref().ok_or("No terminal session selected")?;
+        self.ensure_live_route(terminal)?;
+        let control = terminal.mutation_permit()?;
+        Ok((
+            ToolScope {
+                _selection: selection,
+                _control: control,
+            },
+            terminal.name.clone(),
+        ))
+    }
+
+    fn ensure_live_route(&self, terminal: &Terminal) -> Result<(), String> {
+        if let Some(live) = &terminal.live
+            && !self
+                .terminals
+                .as_ref()
+                .is_some_and(|terminals| terminals.available(&live.0))
+        {
+            return Err("Terminal host changed; refresh the session list".into());
         }
-        Ok((selection, terminal.name.clone()))
+        Ok(())
     }
 
     pub(super) fn tool_attachment(&self) -> Result<Arc<String>, String> {
@@ -262,7 +326,7 @@ impl Preview {
             .filter(|terminal| {
                 attachment_matches(terminal, name, attachment)
                     && terminal.view.is_some()
-                    && terminal.stream.as_ref().is_some_and(TerminalStream::ready)
+                    && terminal.ready()
             })
             .ok_or("Terminal changed during image upload; no path was pasted")?;
         ensure_unshared(terminal.shared.is_some())?;
@@ -287,7 +351,7 @@ impl Preview {
             .filter(|terminal| {
                 attachment_matches(terminal, name, attachment)
                     && terminal.view.is_some()
-                    && terminal.stream.as_ref().is_some_and(TerminalStream::ready)
+                    && terminal.ready()
             })
             .ok_or("Terminal changed; no forward was opened")?;
         terminal
@@ -318,7 +382,7 @@ impl Preview {
             .filter(|terminal| {
                 attachment_matches(terminal, name, attachment)
                     && terminal.view.is_some()
-                    && terminal.stream.as_ref().is_some_and(TerminalStream::ready)
+                    && terminal.ready()
             })
             .ok_or("Terminal changed during tunnel setup; no forward was kept")?;
         if !forward.alive() {
@@ -920,14 +984,7 @@ pub(super) async fn terminal_interrupt(
     preview: State<'_, Preview>,
     bridge: State<'_, Option<super::chat_bridge::ChatBridge>>,
 ) -> Result<(), String> {
-    // Read the name in its own scope: a guard held across an await is not Send.
-    let name = {
-        let state = preview.lock()?;
-        match state.as_ref() {
-            Some(terminal) => terminal.name.clone(),
-            None => return Err("No terminal session selected".into()),
-        }
-    };
+    let (_action, name) = preview.action_scope().await?;
     interrupt_session(&preview, &name, bridge.inner().as_ref()).await
 }
 
@@ -1189,14 +1246,7 @@ pub(super) async fn stop_attached(
     workspace: &Option<crate::WorkspaceHandle>,
     bridge: Option<&super::chat_bridge::ChatBridge>,
 ) -> Result<(), String> {
-    // Read the name in its own scope: a guard held across an await is not Send.
-    let name = {
-        let state = preview.lock()?;
-        match state.as_ref() {
-            Some(terminal) => terminal.name.clone(),
-            None => return Err("No terminal session selected".into()),
-        }
-    };
+    let (_action, name) = preview.action_scope().await?;
     let ssh = preview.selected_chat_host();
     let helper_cleanup = ssh.is_some() || cfg!(windows);
     let _history_lock = super::session_ops::acquire_history_lock(&preview.route(), &preview.home)?;
@@ -1290,13 +1340,7 @@ pub(super) async fn terminal_rename(
     preview: State<'_, Preview>,
     title: String,
 ) -> Result<(), String> {
-    let name = {
-        let state = preview.lock()?;
-        match state.as_ref() {
-            Some(terminal) => terminal.name.clone(),
-            None => return Err("No terminal session selected".into()),
-        }
-    };
+    let (_action, name) = preview.action_scope().await?;
     // The deployed rename updates the display title and keeps the session
     // name stable: the session key (inventory id, attachment, resume target)
     // must not change under a rename.
@@ -1410,7 +1454,7 @@ async fn attach_session(
     let already_attached = preview
         .lock()?
         .as_ref()
-        .is_some_and(|terminal| terminal.name == id && terminal.stream.is_some());
+        .is_some_and(|terminal| terminal.name == id && terminal.observer().is_some());
     if already_attached {
         return Ok(with_activity(preview, sessions));
     }
@@ -1423,7 +1467,14 @@ async fn attach_session(
         .is_some_and(|terminal| terminal.name == id && terminal.managed);
     let mut terminal = Terminal::new(id.to_owned());
     terminal.managed = managed || carry;
-    let observer = terminal.stream(preview.route(), &preview.home)?.observer();
+    let live = preview.open_registry_terminal(id).await?;
+    let observer = if let Some(live) = live {
+        let observer = live.observer();
+        terminal.install_live(live);
+        observer
+    } else {
+        terminal.stream(preview.route(), &preview.home)?.observer()
+    };
     if !wait_until_ready(&observer).await {
         let _ = tauri::async_runtime::spawn_blocking(move || drop(terminal)).await;
         return Err("Selected tmux session did not accept the attachment".into());
@@ -1469,9 +1520,8 @@ fn with_activity(preview: &Preview, mut sessions: Vec<TmuxSession>) -> Vec<TmuxS
         && let Some(terminal) = attachment.as_ref()
     {
         let activity = terminal
-            .shared
-            .as_ref()
-            .map_or([0; 5], |shared| shared.borrow().activity());
+            .observer()
+            .map_or([0; 5], |observer| observer.activity());
         for session in sessions.iter_mut().filter(|row| row.id == terminal.name) {
             session.activity = activity;
         }
@@ -1561,6 +1611,7 @@ async fn reset_attachment(preview: &Preview, reconnect: bool) -> Result<(), Stri
         terminal.filter(|_| reconnect).map(|mut terminal| {
             terminal.view = None;
             terminal.stream = None;
+            terminal.live = None;
             terminal.attachment = Arc::new(agentc2_core::launch::new_command_id());
             terminal.forwards.clear();
             terminal
@@ -1667,10 +1718,49 @@ impl Terminal {
             input: None,
             history: None,
             stream: None,
+            live: None,
             view: None,
             managed: false,
             forwards: Vec::new(),
         }
+    }
+
+    fn install_live(&mut self, live: Arc<LiveTerminal>) {
+        live.desktop_claim();
+        self.live = Some(DesktopTerminal(live));
+    }
+
+    fn observer(&self) -> Option<TerminalObserver> {
+        self.live
+            .as_ref()
+            .map(|live| live.0.observer())
+            .or_else(|| self.stream.as_ref().map(TerminalStream::observer))
+    }
+
+    fn ready(&self) -> bool {
+        self.observer().is_some_and(|observer| {
+            let (_, _, ready, exited) = observer.status();
+            ready && exited.is_none()
+        })
+    }
+
+    fn require_control(&self) -> Result<(), String> {
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|terminal| !terminal.0.desktop_has_control())
+        {
+            return Err("Take control of this terminal first".into());
+        }
+        Ok(())
+    }
+
+    fn mutation_permit(&self) -> Result<Option<TerminalActionPermit>, String> {
+        self.live
+            .as_ref()
+            .map(|terminal| terminal.0.desktop_action())
+            .transpose()
+            .map_err(str::to_owned)
     }
 
     fn stop_input(&mut self) -> Result<(), String> {
@@ -1685,6 +1775,9 @@ impl Terminal {
     }
 
     fn history(&mut self, route: Route<'_>, home: &Path) -> Result<Arc<TerminalHistory>, String> {
+        if let Some(live) = &self.live {
+            return Ok(live.0.history());
+        }
         if self.history.is_none() {
             self.history = Some(Arc::new(
                 TerminalHistory::new(route, &self.name, home).map_err(|error| error.to_string())?,
@@ -1712,7 +1805,7 @@ impl Terminal {
     /// what keeps two concurrent openers to one client and keeps a reconnect
     /// that kept the name from installing a stale stream.
     fn may_install(&self, name: &str, attachment: &Arc<String>) -> bool {
-        attachment_matches(self, name, attachment) && self.stream.is_none()
+        attachment_matches(self, name, attachment) && self.observer().is_none()
     }
 
     /// Create the stream if needed and borrow it. Callers that use this while
@@ -1728,8 +1821,8 @@ impl Terminal {
     /// Subscribe to an existing stream. Never creates one: the caller has
     /// already ensured it outside the guard.
     fn subscribe_snapshot(&mut self) -> Result<Subscription, SubscribeError> {
-        match self.stream.as_mut() {
-            Some(stream) => stream.subscribe(),
+        match self.observer() {
+            Some(observer) => observer.subscribe(),
             // `ensure_stream` ran just before this under the same guard, so a
             // missing stream means the selection changed underneath us.
             None => Err(SubscribeError::Closed(-1)),
@@ -1801,6 +1894,8 @@ pub(super) struct Batch {
     /// Output activity for the session sparkline: bytes per ten seconds,
     /// oldest first. A quiet session still reports five zero samples.
     activity: [usize; 5],
+    #[serde(rename = "canControl")]
+    can_control: bool,
 }
 
 #[tauri::command]
@@ -1808,6 +1903,11 @@ pub(super) async fn terminal_snapshot(
     preview: State<'_, Preview>,
     workspace: State<'_, Option<crate::WorkspaceHandle>>,
 ) -> Result<Snapshot, String> {
+    let _selection = if preview.terminals.is_some() {
+        Some(preview.listing.write().await)
+    } else {
+        None
+    };
     let auto_forward = match workspace.inner() {
         Some(crate::WorkspaceHandle::Snapshot(snapshot)) => {
             host_auto_forward(&snapshot.settings, preview.route())
@@ -1826,13 +1926,20 @@ pub(super) async fn terminal_snapshot(
             return Ok(Snapshot::Disabled);
         };
         terminal
-            .stream
+            .observer()
             .is_none()
             .then(|| (terminal.name.clone(), Arc::clone(&terminal.attachment)))
     };
     if let Some((name, attachment)) = unopened {
-        let opened = TerminalStream::open(preview.route(), &name, &preview.home, 100, 30)
-            .map_err(|error| error.to_string())?;
+        let live = preview.open_registry_terminal(&name).await?;
+        let opened = if live.is_none() {
+            Some(
+                TerminalStream::open(preview.route(), &name, &preview.home, 100, 30)
+                    .map_err(|error| error.to_string())?,
+            )
+        } else {
+            None
+        };
         let mut state = preview.lock()?;
         let Some(terminal) = state.as_mut() else {
             drop(state);
@@ -1845,7 +1952,10 @@ pub(super) async fn terminal_snapshot(
             drop(opened);
             return Err("Selection changed while opening the terminal".to_owned());
         }
-        terminal.stream = Some(opened);
+        if let Some(live) = live {
+            terminal.install_live(live);
+        }
+        terminal.stream = opened;
     }
     let mut state = preview.lock()?;
     let Some(terminal) = state.as_mut() else {
@@ -1911,13 +2021,13 @@ pub(super) async fn terminal_poll(preview: State<'_, Preview>) -> Result<Batch, 
         disconnected: false,
         resnapshot: false,
         activity: terminal
-            .shared
-            .as_ref()
-            .map_or([0; 5], |shared| shared.borrow().activity()),
+            .observer()
+            .map_or([0; 5], |observer| observer.activity()),
+        can_control: terminal.require_control().is_ok(),
     };
     // Once the terminal is shared its attachment belongs to the writer thread,
     // so readiness comes from the observer both sides already hold.
-    let ready = terminal.stream.as_ref().is_some_and(TerminalStream::ready);
+    let ready = terminal.ready();
     for _ in 0..16 {
         let event = view.events().try_recv();
         match event {
@@ -1936,9 +2046,8 @@ pub(super) async fn terminal_poll(preview: State<'_, Preview>) -> Result<Batch, 
                 batch.disconnected = true;
                 batch.resnapshot = matches!(event, Err(TryRecvError::Disconnected))
                     && terminal
-                        .stream
-                        .as_ref()
-                        .is_some_and(|stream| stream.observer().status().3.is_none());
+                        .observer()
+                        .is_some_and(|observer| observer.status().3.is_none());
                 terminal.view = None;
                 break;
             }
@@ -1991,7 +2100,11 @@ pub(super) async fn terminal_input(
     if bytes.len() > 16 * 1024 {
         return Err("Terminal input exceeds 16 KiB".into());
     }
-    send_attached_input(&mut *preview.lock()?, &attachment, Input::Write(bytes))
+    let mut state = preview.lock()?;
+    if let Some(terminal) = state.as_ref() {
+        preview.ensure_live_route(terminal)?;
+    }
+    send_attached_input(&mut state, &attachment, Input::Write(bytes))
 }
 
 #[tauri::command]
@@ -2001,11 +2114,32 @@ pub(super) async fn terminal_resize(
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
-    send_attached_input(
-        &mut *preview.lock()?,
-        &attachment,
-        Input::Resize(cols, rows),
-    )
+    let mut state = preview.lock()?;
+    if let Some(terminal) = state.as_ref() {
+        preview.ensure_live_route(terminal)?;
+    }
+    send_attached_input(&mut state, &attachment, Input::Resize(cols, rows))
+}
+
+#[tauri::command]
+pub(super) async fn terminal_take(
+    preview: State<'_, Preview>,
+    attachment: String,
+) -> Result<(), String> {
+    let state = preview.lock()?;
+    let terminal = state
+        .as_ref()
+        .filter(|terminal| terminal.attachment.as_str() == attachment)
+        .and_then(|terminal| terminal.live.as_ref())
+        .ok_or("Terminal attachment changed; refresh before taking control")?;
+    if !preview
+        .terminals
+        .as_ref()
+        .is_some_and(|registry| registry.available(&terminal.0))
+    {
+        return Err("Terminal host changed; refresh before taking control".into());
+    }
+    terminal.0.desktop_take().map_err(str::to_owned)
 }
 
 fn send_attached_input(
@@ -2029,6 +2163,9 @@ fn send_input(state: &mut Option<Terminal>, command: Input) -> Result<(), String
         .as_mut()
         .filter(|terminal| terminal.view.is_some())
         .ok_or("No terminal session selected")?;
+    if let Some(live) = &terminal.live {
+        return live.0.desktop_input(command).map_err(str::to_owned);
+    }
     match &terminal.input {
         Some(input) => input
             .send(command)

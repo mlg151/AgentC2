@@ -700,7 +700,9 @@ fn check_phone_observer(
                 worktree: Some(worktree),
                 flash: Some(flash),
                 image_upload: Some(image_upload),
+                desktop_fallback: true,
                 controller: std::sync::Mutex::new(None),
+                action_in_flight: Default::default(),
             };
             let bootstrap = Bootstrap {
                 settings: json!({}),

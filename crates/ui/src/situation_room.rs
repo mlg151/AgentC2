@@ -1165,7 +1165,7 @@ pub(super) fn situation_room(
                                                     on:click=move |_| close(key_owned.clone())>"Close view"</button>
                                             </span>
                                         </header>
-                                        <div class="pane-toolbar">
+                                        <div class="pane-toolbar" data-terminal-controls="">
                                             <button type="button" disabled=move || !can_attach.get()
                                                 on:click=move |_| selection.set(crate::TerminalAction::Attach(unit_key.clone()))>"Attach"</button>
                                             <button type="button" disabled=move || !can_detach.get()

@@ -620,6 +620,7 @@ async fn production_chat_uses_the_current_enabled_worker_route() {
             capabilities: vec![],
         },
         Arc::clone(&workspace),
+        None,
         Some((chats, ChatRoute::Local)),
         None,
         None,

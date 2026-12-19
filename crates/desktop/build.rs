@@ -17,6 +17,7 @@ fn main() {
             "terminal_input",
             "terminal_diagnostic",
             "terminal_resize",
+            "terminal_take",
             "workspace_snapshot",
             "workspace_export_metadata",
             "workspace_save_settings",

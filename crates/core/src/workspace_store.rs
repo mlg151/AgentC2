@@ -304,6 +304,17 @@ impl WorkspaceStore {
             .map_err(|_| io::Error::other("Workspace store lock poisoned"))
     }
 
+    pub(crate) fn configured_hosts(&self) -> io::Result<Vec<Value>> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Workspace store lock poisoned"))?;
+        Ok(state.document["settings"]["hosts"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default())
+    }
+
     /// The current document serialized the way the deployed store writes it
     /// (two-space indentation), for projection or inspection.
     pub fn bytes(&self) -> io::Result<Vec<u8>> {
@@ -1172,10 +1183,28 @@ impl WorkspaceStore {
     /// edits like any other live session. Identical rows are a no-op: the
     /// file is only written when the inventory actually changed.
     pub fn sync_cached_units(&self, host_id: &str, rows: Vec<Value>) -> io::Result<()> {
+        self.merge_cached_units(host_id, rows, |_| false)
+    }
+
+    /// Keep inventory rows owned by a different source in the same commit.
+    pub(crate) fn merge_cached_units(
+        &self,
+        host_id: &str,
+        mut rows: Vec<Value>,
+        retain: impl Fn(&Value) -> bool,
+    ) -> io::Result<()> {
         if !valid_id(host_id, 80) {
             return Err(invalid_data("Invalid cached theater inventory"));
         }
         self.commit(|document| {
+            let mut units = document
+                .get("cachedUnits")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(previous) = units.get(host_id).and_then(Value::as_array) {
+                rows.extend(previous.iter().filter(|row| retain(row)).cloned());
+            }
             // A tombstoned key must never re-enter the cache: a stale
             // inventory reply (a host answered before the deletion landed)
             // cannot resurrect a deleted session in the live roster.
@@ -1200,11 +1229,6 @@ impl WorkspaceStore {
                     })
                     .collect()
             };
-            let mut units = document
-                .get("cachedUnits")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
             if units.get(host_id).and_then(Value::as_array) == Some(&rows) {
                 return Ok(());
             }

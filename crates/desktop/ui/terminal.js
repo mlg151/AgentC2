@@ -91,6 +91,23 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   const tools = document.createElement('div');
   tools.setAttribute('aria-label', 'Development URLs');
   container.before(tools);
+  const takeControl = document.createElement('button');
+  takeControl.type = 'button';
+  takeControl.hidden = true;
+  takeControl.textContent = 'Take control of terminal';
+  const controls = container.closest('.session-pane')?.querySelector('[data-terminal-controls]')
+    ?? container.closest('main')?.querySelector('[data-terminal-controls]');
+  if (controls) controls.append(takeControl);
+  takeControl.addEventListener('click', async () => {
+    takeControl.disabled = true;
+    try {
+      await invoke('terminal_take', { attachment: frame.attachment });
+    } catch (error) {
+      if (!signal.aborted) setStatus(`Could not take control: ${error}`);
+    } finally {
+      takeControl.disabled = false;
+    }
+  });
   const detected = new Set();
   const decoder = new TextDecoder();
   let carry = '';
@@ -316,8 +333,9 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
     while (!signal.aborted) {
       setStatus('Waiting for tmux…');
       const deadline = performance.now() + 20_000;
+      let connected = false;
       const startup = (promise, stage) => {
-        if (acceptingInput) return promise;
+        if (connected) return promise;
         if (frame.diagnostics) setStatus(`Waiting for tmux… ${stage}`);
         return awaitTerminalStartup(promise, deadline, stage);
       };
@@ -328,6 +346,11 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
       let sequence = frame.sequence;
       while (!signal.aborted) {
         const batch = await startup(invoke('terminal_poll'), 'poll response');
+        const readOnly = batch.canControl === false;
+        if (readOnly && acceptingInput) {
+          stopInput();
+          requestedSize = undefined;
+        }
         if (frame.diagnostics && !acceptingInput) {
           setStatus(`Waiting for tmux… poll resolved: ${batch.events.length} events, ready=${batch.ready}`);
         }
@@ -379,7 +402,14 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
           // The replacement needs a fresh snapshot and attachment generation.
           break;
         }
-        if (batch.ready && !acceptingInput) {
+        connected = batch.ready;
+        const canTake = connected && readOnly;
+        if (canTake && takeControl.hidden) {
+          inputFailed = false;
+          setStatus(`Viewing tmux: ${frame.name}`);
+        }
+        takeControl.hidden = !canTake;
+        if (connected && !readOnly && !acceptingInput) {
           acceptingInput = true;
           term.options.disableStdin = inputFailed;
           if (!inputFailed) {
@@ -393,7 +423,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
           term.focus();
           void resize();
         }
-        if (!acceptingInput && performance.now() >= deadline) throw new Error('Timed out waiting for tmux');
+        if (!connected && performance.now() >= deadline) throw new Error('Timed out waiting for tmux');
         if (!batch.events.length) await delay(20);
       }
       stopInput();
@@ -412,6 +442,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
     stopInput();
     observer.disconnect();
     tools.remove();
+    takeControl.remove();
     if (fitFrame !== undefined) cancelAnimationFrame(fitFrame);
     container.removeEventListener('paste', pasteImage, true);
     // Do not let a write or resize for this view reach the next attachment.

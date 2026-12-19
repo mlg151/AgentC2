@@ -31,6 +31,8 @@ if [[ ${1:-} == --ci ]]; then
   if [[ ${AGENTC2_PREVIEW_SSH_PORT:-} != 22 ]]; then
     echo 'Required Linux SSH probe needs AGENTC2_PREVIEW_SSH_PORT=22 and the disposable agentc2-ci fixture' >&2; exit 1
   fi
+  export AGENTC2_NATIVE_TERMINAL_SSH_TARGET="${AGENTC2_HOST:?Required Linux CI needs its disposable SSH test host}"
+  export AGENTC2_NATIVE_TERMINAL_SSH_PORT="$AGENTC2_PREVIEW_SSH_PORT"
   retained="${RUNNER_TEMP:?Required Linux CI needs RUNNER_TEMP}/rust-tested-packages"
   mkdir -p -- "$retained" || exit 1
   cp -p -- "${debs[0]}" "${appimages[0]}" "$retained/" || exit 1

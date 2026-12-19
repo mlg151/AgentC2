@@ -10,6 +10,7 @@
     "allow-terminal-input",
     "allow-terminal-diagnostic",
     "allow-terminal-resize",
+    "allow-terminal-take",
     "allow-workspace-snapshot",
     "allow-workspace-export-metadata",
     "allow-workspace-save-settings",

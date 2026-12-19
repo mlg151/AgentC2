@@ -1598,6 +1598,7 @@ async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
         workspace.clone(),
         None,
         None,
+        None,
         Some(attention.clone()),
     ));
 
@@ -1848,6 +1849,7 @@ async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
         || Ok(CompanionAssets::default()),
         bootstrap(),
         workspace,
+        None,
         None,
         None,
         None,

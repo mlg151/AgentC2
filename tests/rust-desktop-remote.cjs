@@ -98,6 +98,14 @@ async function main() {
   const receipt = (commandId) => workerRequest('receipt', { commandId });
   const xdotool = (...args) => run('xdotool', ...args);
   const tmux = (...args) => execFileSync('tmux', ['-f', '/dev/null', ...args], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  const sshTarget = process.env.AGENTC2_NATIVE_TERMINAL_SSH_TARGET;
+  const sshPort = process.env.AGENTC2_NATIVE_TERMINAL_SSH_PORT || '22';
+  const shellWord = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
+  const sshTmux = (...args) => run('ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
+    '-o', 'StrictHostKeyChecking=yes', '-p', sshPort, '-T', '--', sshTarget,
+    ['tmux', ...args].map(shellWord).join(' '));
+  const terminalName = `hq-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  let sshTerminalId;
   const production = ['--discover-workspace', '--workspace-writable', '--production-companion'];
   const start = (...flags) => {
     desktop = spawn(binary, flags, { env, stdio: ['ignore', 'ignore', 'inherit'] });
@@ -189,7 +197,7 @@ async function main() {
     const policies = [{ hostId: 'local', provider: 'claude', days: 90, enabled: false }];
     assert.deepEqual((await rpc('cleanup:save-retention', [policies, connected.settings])).cleanup, policies);
   });
-  const checkPhoneUi = async (credential, chatTitle, historyTitle) => {
+  const checkPhoneUi = async (credential, chatTitle, terminalName, historyTitle) => {
     const executablePath = process.env.AGENTC2_PREVIEW_CHROMIUM;
     if (!executablePath) {
       console.log('SKIP production PWA browser smoke (AGENTC2_PREVIEW_CHROMIUM is unset)');
@@ -219,6 +227,28 @@ async function main() {
         await page.getByText('You control this chat', { exact: true }).waitFor();
         await page.screenshot({ path: path.join(evidence, 'production-phone-chat.png') });
         await page.getByRole('button', { name: 'All sessions', exact: true }).click();
+        await page.locator('.phone-session-row').filter({ hasText: terminalName })
+          .filter({ hasText: 'Local fixture' }).click();
+        const terminal = page.getByLabel('Remote terminal');
+        await terminal.getByText('TERMINAL READY', { exact: false }).waitFor();
+        await page.getByRole('button', { name: 'Take control', exact: true }).click();
+        await page.getByText('You control this session', { exact: true }).waitFor();
+        await page.getByRole('textbox', { name: 'Command', exact: true }).fill('PROD PWA');
+        await page.getByRole('button', { name: 'Send', exact: true }).click();
+        try {
+          await terminal.getByText('RECEIVED PROD PWA', { exact: false }).waitFor();
+        } catch (error) {
+          writeFileSync(path.join(evidence, 'production-phone-terminal-failure.png'), await page.screenshot());
+          await withPhone(async (_connected, rpc) => {
+            const handle = await rpc('terminal:open', [terminalName, 90, 25, 'local']);
+            const history = await rpc('terminal:history', [handle]);
+            writeFileSync(path.join(evidence, 'production-phone-terminal-history.txt'), history.text);
+            await rpc('terminal:close', [handle]);
+          });
+          throw error;
+        }
+        await page.screenshot({ path: path.join(evidence, 'production-phone-terminal.png') });
+        await page.getByRole('button', { name: 'All sessions', exact: true }).click();
         await page.getByRole('button', { name: 'Managed only' }).click();
         await page.locator('.phone-session-row').filter({ hasText: historyTitle }).click();
         await page.getByRole('button', { name: 'Session tools', exact: true }).click();
@@ -235,7 +265,7 @@ async function main() {
         await proxy.close();
         await context.close();
       }
-      console.log('PASS packaged production PWA opens shared chat, takes control, and reviews exact history');
+      console.log('PASS packaged production PWA controls live chat and terminals and reviews exact history');
     } finally {
       await browser.close();
     }
@@ -276,6 +306,17 @@ async function main() {
     writeFileSync(state, JSON.stringify({ ...saved, port }), { mode: 0o600 });
     tmux('new-session', '-d', '-s', 'untouched', 'sleep 600');
     const pane = tmux('display-message', '-p', '-t', '=untouched', '#{session_id}:#{pane_pid}');
+    tmux('new-session', '-d', '-s', terminalName,
+      'printf "TERMINAL READY\\n"; while IFS= read -r line; do printf "RECEIVED %s\\n" "$line"; done');
+    const terminalId = tmux('display-message', '-p', '-t', `=${terminalName}`, '#{session_id}');
+    const terminalPid = tmux('display-message', '-p', '-t', terminalId, '#{pane_pid}');
+    tmux('set-option', '-t', terminalId, '@hq_provider', 'terminal');
+    if (sshTarget) {
+      sshTerminalId = sshTmux('new-session', '-P', '-F', '#{session_id}', '-d', '-s', terminalName,
+        'printf "SSH TERMINAL READY\\n"; while IFS= read -r line; do printf "SSH RECEIVED %s\\n" "$line"; done');
+      assert.match(sshTerminalId, /^\$\d+$/);
+      sshTmux('set-option', '-t', sshTerminalId, '@hq_provider', 'terminal');
+    }
     await until('Openbox ready', () => run('xprop', '-root', '_NET_SUPPORTING_WM_CHECK').includes('window id'));
 
     // Materialize a deployed workspace before testing read-only discovery.
@@ -299,6 +340,9 @@ async function main() {
     utimesSync(transcript, old, old);
     utimesSync(phoneTranscript, old, old);
     for (const host of workspace.settings.hosts) host.enabled = host.id === 'local';
+    if (sshTarget) Object.assign(workspace.settings.hosts.find((host) => host.id === 'primary'), {
+      target: sshTarget, port: Number(sshPort), enabled: true,
+    });
     workspace.cachedUnits.local.push({ key: historyKey, id: historyId, kind: 'conversation', provider: 'claude', title, state: 'saved', updatedAt: old.toISOString() });
     workspace.workspace.tabs.push(historyKey);
     workspace.workspace.selectedKey = historyKey;
@@ -378,7 +422,65 @@ async function main() {
       assert.deepEqual(await workerRequest('history', { sessionId }), transcriptBefore);
       assert.deepEqual(await receipt(uncertain.commandId), originalReceipt);
       assert.equal(readFileSync(dispatchLog, 'utf8'), `${uncertain.commandId}\n`);
+      assert.equal(tmux('display-message', '-p', '-t', terminalId, '#{pane_pid}'), terminalPid);
     };
+    await withPhone(async (connected, rpc, reply) => {
+      assert.ok(connected.capabilities.includes('terminal:open'));
+      const rows = (await rpc('inventory', [])).sessions;
+      assert.equal(rows.find((row) => row.id === terminalName && row.hostId === 'local')?.canAttach, true);
+      const open = [terminalName, 90, 25, 'local'];
+      assert.ok((await reply('terminal:open', [terminalName, 90, 25, 'paused'])).error);
+      const handle = await rpc('terminal:open', open);
+      const secondView = await rpc('terminal:open', open);
+      const ready = await rpc('terminal:ready', [handle]);
+      assert.equal(ready.state.controller, null);
+      assert.match(ready.text, /TERMINAL READY/);
+      const terminalKey = `local/tmux:${terminalName}`;
+      assert.match((await reply('session:rename', [terminalKey, 'Denied'])).error, /Take control/);
+      assert.equal((await rpc('terminal:take', [handle])).canControl, true);
+      const newTitle = "Phone's $terminal title";
+      assert.equal(await rpc('session:rename', [terminalKey, newTitle]), newTitle);
+      assert.equal(tmux('show-options', '-qv', '-t', terminalId, '@hq_title'), newTitle);
+      assert.equal(await rpc('session:rename', [terminalKey, terminalName]), terminalName);
+      await rpc('terminal:close', [secondView]);
+      assert.equal((await rpc('terminal:state', [handle])).canControl, true);
+      await rpc('terminal:write', [handle, 'FIRST PHONE\r']);
+      await until('the phone typed into the real tmux pane', async () =>
+        (await rpc('terminal:history', [handle])).text.includes('RECEIVED FIRST PHONE'));
+      await rpc('terminal:resize', [handle, 95, 31]);
+      await until('the phone fitted the active tmux client', () =>
+        tmux('display-message', '-p', '-t', terminalId, '#{window_width}x#{window_height}') === '95x31');
+      await withPhone(async (_state, other, otherReply) => {
+        const observer = await other('terminal:open', open);
+        assert.equal(tmux('list-clients', '-t', terminalId, '-F', '#{client_name}').split('\n').length, 1);
+        assert.ok((await otherReply('terminal:write', [handle, 'WRONG HANDLE\r'])).error);
+        assert.ok((await otherReply('terminal:write', [observer, 'NO CONTROL\r'])).error);
+        assert.equal((await other('terminal:take', [observer])).canControl, true);
+        assert.ok((await reply('terminal:write', [handle, 'OLD OWNER\r'])).error);
+        await other('terminal:write', [observer, 'SECOND PHONE\r']);
+        await until('the second phone typed into the same pane', async () =>
+          (await other('terminal:history', [observer])).text.includes('RECEIVED SECOND PHONE'));
+      });
+      await until('disconnect released the controlling socket', async () =>
+        (await rpc('terminal:state', [handle])).controller === null);
+      const history = (await rpc('terminal:history', [handle])).text;
+      assert.doesNotMatch(history, /WRONG HANDLE|NO CONTROL|OLD OWNER/);
+      await rpc('terminal:close', [handle]);
+      if (sshTerminalId) {
+        assert.equal(rows.find((row) => row.id === terminalName && row.hostId === 'primary')?.canAttach, true);
+        const remote = await rpc('terminal:open', [terminalName, 90, 25, 'primary']);
+        assert.match((await rpc('terminal:ready', [remote])).text, /SSH TERMINAL READY/);
+        await rpc('terminal:take', [remote]);
+        await rpc('terminal:write', [remote, 'TO SSH ONLY\r']);
+        await until('phone writes to the chosen SSH host', async () =>
+          (await rpc('terminal:history', [remote])).text.includes('SSH RECEIVED TO SSH ONLY'));
+        assert.doesNotMatch(tmux('capture-pane', '-p', '-t', terminalId), /TO SSH ONLY/);
+        await rpc('terminal:close', [remote]);
+        console.log('PASS production companion separates same-name local and SSH terminals');
+      }
+    });
+    await until('last phone closes only its tmux client', () => tmux('list-clients', '-t', terminalId) === '');
+    await survivors();
     await withPhone(async (connected, rpc, reply) => {
       assert.ok(connected.capabilities.includes('chat:open'));
       const inventory = await rpc('inventory', []);
@@ -430,7 +532,7 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     assert.equal(typeof newCookie, 'string');
     assert.equal(await get('/api/v1/state', { Cookie: newCookie }), 200);
     assert.equal((await postPair()).statusCode, 401);
-    await checkPhoneUi(newCookie, transcriptBefore.session.title, title);
+    await checkPhoneUi(newCookie, transcriptBefore.session.title, terminalName, title);
     assert.equal(readFileSync(transcript, 'utf8'), history);
     await closeDialog(window); // Hide the consumed link before opening the device list.
     await click(window, 'Remote access');
@@ -487,10 +589,28 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
       await survivors();
       console.log('PASS published Electron 0.4.19 → Rust → Electron 0.4.19 with the same phone credential, live processes, and cleanup tombstone');
     }
-    window = await start(...production);
+    window = await start(...production, '--local-session', terminalName);
     xdotool('windowsize', '--sync', window, '1000', '1040');
     await until('same device reconnects after restart', async () => await get('/api/v1/state', { Cookie: cookie }) === 200);
     assert.equal(await get('/api/v1/state', { Cookie: newCookie }), 401);
+    await until('desktop shares one production terminal client', () =>
+      tmux('list-clients', '-t', terminalId, '-F', '#{client_name}').split('\n').filter(Boolean).length === 1);
+    await withPhone(async (_connected, rpc) => {
+      const handle = await rpc('terminal:open', [terminalName, 90, 25, 'local']);
+      assert.equal((await rpc('terminal:ready', [handle])).state.controller.name, 'This desktop');
+      assert.equal((await rpc('terminal:take', [handle])).canControl, true);
+      try {
+        await click(window, 'Take control of terminal');
+      } catch (error) {
+        writeFileSync(path.join(evidence, 'native-terminal-control-missing.png'), screen(window));
+        throw error;
+      }
+      await until('desktop takes control back from the phone', async () =>
+        (await rpc('terminal:state', [handle])).controller?.name === 'This desktop');
+      assert.equal(tmux('list-clients', '-t', terminalId, '-F', '#{client_name}').split('\n').length, 1);
+    });
+    writeFileSync(path.join(evidence, 'native-terminal-control.png'), screen(window));
+    console.log('PASS shared production terminal handles, I/O, resize, ownership handoff, and non-destructive detach');
     await click(window, 'Remote access');
     await locate(window, 'Gateway running');
     await click(window, 'Enable remote access');
@@ -515,6 +635,12 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     if (legacyDesktop?.exitCode === null && legacyDesktop.signalCode === null) legacyDesktop.kill();
     manager.kill();
     try { tmux('kill-server'); } catch { /* No fixture server left. */ }
+    if (sshTerminalId) {
+      try {
+        if (sshTmux('display-message', '-p', '-t', sshTerminalId, '#{session_name}') === terminalName)
+          sshTmux('kill-session', '-t', sshTerminalId);
+      } catch { /* The fixture session may already have exited. */ }
+    }
     try {
       const { pid } = await health();
       if (readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').includes(workerRoot)) process.kill(pid, 'SIGTERM');
