@@ -2,7 +2,6 @@ use std::{
     io,
     net::{Ipv4Addr, TcpListener},
     process::{Child, Stdio},
-    sync::OnceLock,
     thread,
     time::{Duration, Instant},
 };
@@ -76,8 +75,9 @@ impl<'a> DevUrl<'a> {
     }
 }
 
+#[cfg(any(feature = "development-preview", test))]
 pub(crate) fn observed_urls(text: &str) -> Vec<&str> {
-    static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
+    static PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let pattern = PATTERN.get_or_init(|| {
         regex::Regex::new(r#"(?i)https?://[^\s<>"'`\\\x00-\x1f]+"#)
             .expect("fixed development URL pattern")

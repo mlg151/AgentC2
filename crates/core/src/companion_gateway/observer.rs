@@ -628,6 +628,7 @@ pub(super) struct View {
     connected: bool,
     dimensions: (u16, u16),
     controller: Option<Control>,
+    #[cfg(feature = "development-preview")]
     lifetime: Arc<()>,
 }
 
@@ -640,6 +641,7 @@ impl View {
         self.handle.as_ref().map(|(id, _)| id.as_str())
     }
 
+    #[cfg(feature = "development-preview")]
     pub(super) fn lifetime(&self) -> std::sync::Weak<()> {
         Arc::downgrade(&self.lifetime)
     }

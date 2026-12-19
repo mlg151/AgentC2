@@ -34,6 +34,7 @@ use super::{
 };
 
 pub(super) mod exercises;
+#[cfg(feature = "development-preview")]
 pub(super) mod previews;
 pub(super) mod sitrep;
 mod tools;

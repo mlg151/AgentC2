@@ -42,6 +42,7 @@ finish() {
 trap finish EXIT
 step formatting cargo fmt --all --check
 step workspace-tests cargo test --locked --workspace --quiet
+step development-preview cargo test --locked -p agentc2-core --features development-preview --lib development --quiet
 # The UI crate is `#![cfg(target_arch = "wasm32")]`, so `--workspace` runs none of
 # its tests natively. Its pure-logic integration tests do run on the host, and
 # nothing else executes them.

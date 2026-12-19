@@ -246,9 +246,11 @@ pub(super) struct ChatViews {
 
 struct ChatView {
     chat: Arc<Chats>,
+    #[cfg(feature = "development-preview")]
     lifetime: Arc<()>,
 }
 
+#[cfg(feature = "development-preview")]
 pub(super) struct ChatPreview {
     pub route: ConfiguredRoute,
     pub events: Value,
@@ -256,6 +258,7 @@ pub(super) struct ChatPreview {
     chat: Weak<Chats>,
 }
 
+#[cfg(feature = "development-preview")]
 impl ChatPreview {
     pub fn active(self) -> impl Fn() -> bool + Send + Sync + 'static {
         let Self { lifetime, chat, .. } = self;
@@ -278,6 +281,7 @@ impl ChatViews {
         self.handles.get(handle).map(|view| &view.chat)
     }
 
+    #[cfg(feature = "development-preview")]
     pub(super) async fn preview(&self, key: &str) -> Result<Option<ChatPreview>, String> {
         let Some((host, name)) = key.split_once("/tmux:") else {
             return Ok(None);
@@ -325,6 +329,7 @@ impl ChatViews {
                     handle.clone(),
                     ChatView {
                         chat,
+                        #[cfg(feature = "development-preview")]
                         lifetime: Arc::new(()),
                     },
                 );

@@ -16,7 +16,7 @@ path = "src/main.rs"
 required-features = ["preview"]
 
 [dependencies]
-agentc2-core = { path = "../core", optional = true }
+agentc2-core = { path = "../core", features = ["development-preview"], optional = true }
 agentc2-host = { path = "../host", optional = true }
 dirs = { version = "7", optional = true }
 rusqlite = { version = "0.38", optional = true }

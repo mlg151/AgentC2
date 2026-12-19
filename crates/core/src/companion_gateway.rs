@@ -5,6 +5,7 @@ mod assets;
 mod chat;
 mod chat_hosts;
 mod control;
+#[cfg(feature = "development-preview")]
 mod development;
 mod launch;
 mod ledger;
@@ -129,6 +130,7 @@ struct Gateway {
     stopped: watch::Receiver<bool>,
     terminal: Option<ObservedTerminal>,
     live_terminals: Option<Arc<Terminals>>,
+    #[cfg(feature = "development-preview")]
     development: Option<Arc<development::Development>>,
     /// The live structured chat registry, shared by every connection. `None`
     /// keeps the read-only refusal of `chat:*` methods.
@@ -1128,6 +1130,7 @@ async fn serve_inner(
     if control.is_some() {
         bootstrap.capabilities = REMOTE_METHODS.map(str::to_owned).into();
     }
+    #[cfg(feature = "development-preview")]
     let development = if control.is_some() && live_terminals.is_some() {
         access.configured_origin().and_then(|origin| {
             development::Development::new(&origin, listener_address.port(), stopped.clone())
@@ -1137,6 +1140,7 @@ async fn serve_inner(
     } else {
         None
     };
+    #[cfg(feature = "development-preview")]
     if development.is_some() {
         bootstrap
             .capabilities
@@ -1342,6 +1346,7 @@ async fn serve_inner(
             stopped,
             terminal,
             live_terminals,
+            #[cfg(feature = "development-preview")]
             development,
             chats: chat,
             assets,
@@ -1623,6 +1628,7 @@ async fn upgrade(
                     device_id,
                     &gateway.ledger,
                     gateway.production.as_ref(),
+                    #[cfg(feature = "development-preview")]
                     gateway.development.as_ref(),
                 )
                 .await;
@@ -1653,7 +1659,7 @@ async fn connection(
     device_id: String,
     ledger: &Arc<RequestLedger>,
     production: Option<&Arc<RemoteControl>>,
-    development: Option<&Arc<development::Development>>,
+    #[cfg(feature = "development-preview")] development: Option<&Arc<development::Development>>,
 ) {
     let client_id = format!("web:{}", Uuid::new_v4());
     let (chat_tx, chat_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1679,6 +1685,7 @@ async fn connection(
         device_id,
         ledger,
         production,
+        #[cfg(feature = "development-preview")]
         development,
     )
     .await;
@@ -1707,7 +1714,7 @@ async fn connection_session(
     device_id: String,
     ledger: &Arc<RequestLedger>,
     production: Option<&Arc<RemoteControl>>,
-    development: Option<&Arc<development::Development>>,
+    #[cfg(feature = "development-preview")] development: Option<&Arc<development::Development>>,
 ) {
     let mut events = events_tx.subscribe();
     if *stopped.borrow() {
@@ -2310,6 +2317,7 @@ async fn connection_session(
                     sent = send_outcome(&mut socket, &request.id, outcome) => sent,
                 }
             }
+            #[cfg(feature = "development-preview")]
             Ok(request)
                 if development.is_some()
                     && live_terminals.is_some()

@@ -709,6 +709,7 @@ impl Chats {
         self.read(&host_id, &session_id, after, limit).await
     }
 
+    #[cfg(feature = "development-preview")]
     pub(super) async fn preview_history(
         &self,
         client_id: &str,
