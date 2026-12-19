@@ -194,7 +194,7 @@ jobs:
           # The union of both sides: the gate builds the AppImage (extract-and-run,
           # so hosted runners need no FUSE) and the package that links the
           # appindicator, and the packaged checks need openbox for a real WM.
-          sudo apt-get install -y --no-install-recommends pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libfuse2 xvfb x11-utils xdotool xclip imagemagick tesseract-ocr dbus-x11 openbox
+          sudo apt-get install -y --no-install-recommends pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libfuse2 xvfb x11-utils xdotool xclip imagemagick tesseract-ocr dbus-x11 openbox python3-pyatspi
           export PATH="$CARGO_HOME/bin:$PATH"
           npm run build:rust-preview
           # The deb and AppImage the packaged checks extract. Debug profile
@@ -208,7 +208,7 @@ jobs:
           # the cross-platform type checks; `rust-workspace.cjs` below covers the
           # workspace and desktop IPC tests a second time from the suite runner.
           ./scripts/check-rust-port.sh
-      - name: Verify SSH worktree review fails closed
+      - name: Verify isolated SSH worktree review in the packaged desktop
         timeout-minutes: 5
         env:
           CARGO_HOME: ${{ runner.temp }}/rust/cargo
@@ -229,11 +229,12 @@ jobs:
           test ! -e "$helper"
           test ! -L "$helper"
           sudo install -o root -g agentc2-qa -m 0750 target/debug/agentc2-host "$helper"
+          packages=(target/debug/bundle/deb/*_amd64.deb)
+          test "${#packages[@]}" = 1 && test -s "${packages[0]}"
+          export AGENTC2_WORKTREE_PREVIEW_DEB="$PWD/${packages[0]}"
           mkdir -p test-results
           cargo test --locked -p agentc2-host --test worktree_lifecycle -- --ignored --exact live_ssh_worktree_fixture --nocapture \
             2>&1 | tee test-results/rust-worktree-ssh.log
-      # The positive AGENTC2_PREVIEW_CHECK_SSH_WORKTREE lane stays parked
-      # until the helper has a Git subprocess isolation policy.
       - name: Linux python suites including the Rust contract suite
         env:
           CARGO_HOME: ${{ runner.temp }}/rust/cargo

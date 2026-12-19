@@ -24,6 +24,10 @@ if [[ ${AGENTC2_PREVIEW_CHECK_INVENTORY:-0} == 1 || ${AGENTC2_PREVIEW_CHECK_ATTE
   printf -v session 'hq-%012x' "$$"
 fi
 port=${AGENTC2_PREVIEW_SSH_PORT:-}
+ssh_target=agentc2-ci
+if [[ ${AGENTC2_PREVIEW_CHECK_SSH_WORKTREE:-0} == 1 ]]; then
+  ssh_target=${AGENTC2_NATIVE_TERMINAL_SSH_TARGET:-$ssh_target}
+fi
 # A bare `[[ ]]` under `set -e` would exit with no message, which reads like a crash.
 require() {
   local rule=$1 variable=${2:-}
@@ -52,6 +56,8 @@ while IFS='|' read -r mode rule variable; do
   [[ ${!mode:-0} == 1 ]] || continue
   require "$rule" "$variable"
 done <<'RULES'
+AGENTC2_PREVIEW_CHECK_SSH_WORKTREE|set|AGENTC2_PREVIEW_SSH_PORT
+AGENTC2_PREVIEW_CHECK_SSH_WORKTREE|unset|AGENTC2_COMPANION_BUILD
 AGENTC2_PREVIEW_CHECK_PHONE_EXIT|zero|AGENTC2_PREVIEW_SSH_PORT
 AGENTC2_PREVIEW_CHECK_PHONE_EXIT|set|AGENTC2_COMPANION_BUILD
 AGENTC2_PREVIEW_CHECK_PHONE_RECONNECT|one|AGENTC2_PREVIEW_CHECK_PHONE_EXIT
@@ -105,10 +111,13 @@ if [[ -n $port ]]; then
   [[ $port =~ ^[0-9]{1,5}$ ]] && ((10#$port > 0 && 10#$port <= 65535))
   ssh_fixture=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -p "$port")
   # The opt-in probe is only for the loopback disposable SSH fixture.
-  config=$("${ssh_fixture[@]}" -G agentc2-ci 2>/dev/null)
-  [[ $'\n'$config$'\n' == *$'\nhostname 127.0.0.1\n'* && $'\n'$config$'\n' == *$'\nuser agentc2-qa\n'* ]]
-  if [[ ${AGENTC2_PREVIEW_CHECK_ATTACH:-0} == 1 ]]; then
-    launch=(--ssh-inventory agentc2-ci "$port")
+  config=$("${ssh_fixture[@]}" -G -- "$ssh_target" 2>/dev/null)
+  [[ $'\n'$config$'\n' == *$'\nhostname 127.0.0.1\n'* ]]
+  if [[ $ssh_target == agentc2-ci ]]; then
+    [[ $'\n'$config$'\n' == *$'\nuser agentc2-qa\n'* ]]
+  fi
+  if [[ ${AGENTC2_PREVIEW_CHECK_ATTACH:-0} == 1 || ${AGENTC2_PREVIEW_CHECK_SSH_WORKTREE:-0} == 1 ]]; then
+    launch=(--ssh-inventory "$ssh_target" "$port")
   else
     launch=(--ssh-session agentc2-ci "$port" "$session")
   fi
@@ -152,10 +161,15 @@ trap cleanup EXIT
 mkdir -p "$HOME" "$fixture/tmux-$(id -u)"
 chmod 700 "$fixture/tmux-$(id -u)"
 export TERM=xterm-256color
-pane=$(tmux_cmd new-session -dP -F '#{pane_id}' -s "$session" sh -c \
-  'stty -echo; if [ "$1" = 1 ]; then printf "SCROLLBACK FIXTURE FIRST\n"; printf "\n%.0s" $(seq 1 80); printf "SCROLLBACK FIXTURE SECOND\n"; printf "\n%.0s" $(seq 1 80); fi; printf "FIXTURE READY\n"; IFS= read -r token; printf "RECEIVED %s\n" "$token"; if [ "$3" = 1 ]; then IFS= read -r token; printf "RECEIVED %s\n" "$token"; fi; if [ "$2" = 1 ]; then IFS= read -r token; printf "REATTACHED %s\n" "$token"; IFS= read -r token; printf "RESTORED %s\n" "$token"; fi; exec sleep 90' sh "${AGENTC2_PREVIEW_CHECK_HISTORY:-0}" "${AGENTC2_PREVIEW_CHECK_DETACH:-0}" "${AGENTC2_COMPANION_BUILD:+1}")
-remote_created=1
-tmux_cmd set-option -t "$session" status off
+if [[ ${AGENTC2_PREVIEW_CHECK_SSH_WORKTREE:-0} == 1 ]]; then
+  # The live SSH test owns the deployed worktree and its tmux session.
+  export NO_AT_BRIDGE=0
+else
+  pane=$(tmux_cmd new-session -dP -F '#{pane_id}' -s "$session" sh -c \
+    'stty -echo; if [ "$1" = 1 ]; then printf "SCROLLBACK FIXTURE FIRST\n"; printf "\n%.0s" $(seq 1 80); printf "SCROLLBACK FIXTURE SECOND\n"; printf "\n%.0s" $(seq 1 80); fi; printf "FIXTURE READY\n"; IFS= read -r token; printf "RECEIVED %s\n" "$token"; if [ "$3" = 1 ]; then IFS= read -r token; printf "RECEIVED %s\n" "$token"; fi; if [ "$2" = 1 ]; then IFS= read -r token; printf "REATTACHED %s\n" "$token"; IFS= read -r token; printf "RESTORED %s\n" "$token"; fi; exec sleep 90' sh "${AGENTC2_PREVIEW_CHECK_HISTORY:-0}" "${AGENTC2_PREVIEW_CHECK_DETACH:-0}" "${AGENTC2_COMPANION_BUILD:+1}")
+  remote_created=1
+  tmux_cmd set-option -t "$session" status off
+fi
 if [[ ${AGENTC2_PREVIEW_CHECK_INVENTORY:-0} == 1 || ${AGENTC2_PREVIEW_CHECK_STOP:-0} == 1 ]]; then
   # The deployed stop only acts on a session that carries a provider option.
   tmux_cmd set-option -t "$session" @hq_provider codex
@@ -318,6 +332,11 @@ fi
 AGENTC2_PREVIEW_PTY_DIAGNOSTICS=1 "$executable" "${launch[@]}" >"$evidence/native.log" 2>&1 &
 pid=$!
 window=$(wait_window)
+if [[ ${AGENTC2_PREVIEW_CHECK_SSH_WORKTREE:-0} == 1 ]]; then
+  xdotool windowsize --sync "$window" 1100 1000
+  timeout 150 /usr/bin/python3 "$root/tests/rust-preview-worktree.py" "$window" "$evidence"
+  exit 0
+fi
 
 # Wait for a line the app itself reported. The renderer's diagnostics reach
 # stderr through `terminal_diagnostic`, which the probe redirects into

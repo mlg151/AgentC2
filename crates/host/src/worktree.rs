@@ -61,6 +61,23 @@ const HUNK_APPLY_LIMIT: usize = 10_000;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+use crate::worktree_git::Sandbox;
+
+#[derive(Clone, Copy)]
+enum Program<'a> {
+    Git(Option<&'a Sandbox>),
+    Tmux,
+}
+
+impl Program<'_> {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Git(_) => "git",
+            Self::Tmux => "tmux",
+        }
+    }
+}
+
 /// One subprocess result, distinguishing the failure modes the deployed
 /// `run`/`diff_git` helpers report differently.
 enum Outcome {
@@ -113,15 +130,19 @@ fn spawn_reader<R: Read + Send + 'static>(
 /// Run `program` with `args`, optionally feeding `stdin`, bounded by
 /// `timeout` and by output caps that kill the child when exceeded.
 fn run_capped(
-    program: &str,
+    program: Program<'_>,
     args: &[&OsStr],
     stdin: Option<&[u8]>,
     timeout: Duration,
     stdout_limit: usize,
     stderr_limit: usize,
 ) -> io::Result<Outcome> {
-    let mut command = Command::new(program);
-    if program == "git" {
+    let sandbox = matches!(program, Program::Git(Some(_)));
+    let mut command = match program {
+        Program::Git(Some(sandbox)) => sandbox.command(),
+        _ => Command::new(program.name()),
+    };
+    if matches!(program, Program::Git(_)) {
         command
             .args(["-c", "core.fsmonitor=false"])
             .env("GIT_OPTIONAL_LOCKS", "0")
@@ -201,8 +222,15 @@ fn run_capped(
                     Err(mpsc::RecvTimeoutError::Timeout) => return Ok(Outcome::TimedOut),
                 }
             }
+            // Git can return success and fall back to different content
+            // after a configured filter fails. Never use that as evidence.
+            let code = if sandbox && code.success() && !stderr.is_empty() {
+                1
+            } else {
+                code.code().unwrap_or(-1)
+            };
             return Ok(Outcome::Done {
-                code: code.code().unwrap_or(-1),
+                code,
                 stdout,
                 stderr,
             });
@@ -218,7 +246,7 @@ fn run_capped(
 
 /// The deployed `run`: a missing binary or a timeout never raises; it reads
 /// back as exit code 127/124 with a message on stderr.
-fn run_tolerant(program: &str, args: &[&str], timeout: Duration) -> (i32, Vec<u8>, Vec<u8>) {
+fn run_tolerant(program: Program<'_>, args: &[&str], timeout: Duration) -> (i32, Vec<u8>, Vec<u8>) {
     let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
     match run_capped(program, &args, None, timeout, 2 * 1024 * 1024, STDERR_LIMIT) {
         Ok(Outcome::Done {
@@ -229,25 +257,25 @@ fn run_tolerant(program: &str, args: &[&str], timeout: Duration) -> (i32, Vec<u8
         Ok(Outcome::TimedOut) => (
             124,
             Vec::new(),
-            format!("Command timed out: {program}").into_bytes(),
+            format!("Command timed out: {}", program.name()).into_bytes(),
         ),
         Ok(Outcome::LimitExceeded { .. }) => (
             124,
             Vec::new(),
             b"Repository command output exceeded the size limit".to_vec(),
         ),
-        Err(_) => (
+        Err(error) => (
             127,
             Vec::new(),
-            format!("Command not found: {program}").into_bytes(),
+            format!("Could not run {}: {error}", program.name()).into_bytes(),
         ),
     }
 }
 
 /// The deployed `worktree_git`: trimmed stdout on success, and on failure the
 /// first 500 characters of stderr (or stdout) as the error.
-fn git(args: &[&str], timeout: Duration) -> Result<String, String> {
-    let (code, stdout, stderr) = run_tolerant("git", args, timeout);
+fn git(program: Program<'_>, args: &[&str], timeout: Duration) -> Result<String, String> {
+    let (code, stdout, stderr) = run_tolerant(program, args, timeout);
     if code != 0 {
         let source = if stderr.is_empty() { &stdout } else { &stderr };
         let message = String::from_utf8_lossy(source)
@@ -277,6 +305,7 @@ fn literal_path_arg(path: &[u8]) -> std::ffi::OsString {
 }
 
 fn diff_git(
+    program: Program<'_>,
     worktree: &OsStr,
     args: &[&OsStr],
     data: Option<&[u8]>,
@@ -286,7 +315,7 @@ fn diff_git(
         .into_iter()
         .chain(args.iter().copied())
         .collect();
-    match run_capped("git", &args, data, DIFF_TIMEOUT, limit, STDERR_LIMIT)
+    match run_capped(program, &args, data, DIFF_TIMEOUT, limit, STDERR_LIMIT)
         .map_err(|error| format!("Git diff failed: {error}"))?
     {
         Outcome::Done {
@@ -313,7 +342,7 @@ fn diff_git(
 /// The deployed `tmux_option`: the option value, or "" when tmux disagrees.
 fn tmux_option(name: &str, option: &str) -> String {
     let (code, stdout, _) = run_tolerant(
-        "tmux",
+        Program::Tmux,
         &["show-options", "-qv", "-t", name, option],
         TMUX_TIMEOUT,
     );
@@ -330,11 +359,11 @@ fn tmux_sessions() -> Result<Vec<(String, String)>, String> {
     let unknown =
         || "Tmux session ownership could not be verified; refresh before acting".to_owned();
     let result = run_capped(
-        "tmux",
+        Program::Tmux,
         &[
             OsStr::new("list-sessions"),
             OsStr::new("-F"),
-            OsStr::new("#{session_id}\t#{session_name}"),
+            OsStr::new("#{session_id}|#{session_name}"),
         ],
         None,
         TMUX_TIMEOUT,
@@ -353,7 +382,7 @@ fn tmux_sessions() -> Result<Vec<(String, String)>, String> {
     if code == 0 {
         let mut sessions = Vec::new();
         for line in std::str::from_utf8(&stdout).map_err(|_| unknown())?.lines() {
-            let (id, session_name) = line.split_once('\t').ok_or_else(unknown)?;
+            let (id, session_name) = line.split_once('|').ok_or_else(unknown)?;
             if !id.strip_prefix('$').is_some_and(|digits| {
                 !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
             }) {
@@ -391,7 +420,14 @@ fn archive_session_option_state(id: &str, option: &str) -> Result<Option<String>
 
 fn archive_session_option(id: &str, option: &str) -> Result<String, String> {
     let args = ["show-options", "-qv", "-t", id, option].map(OsStr::new);
-    match run_capped("tmux", &args, None, TMUX_TIMEOUT, 16 * 1024, STDERR_LIMIT) {
+    match run_capped(
+        Program::Tmux,
+        &args,
+        None,
+        TMUX_TIMEOUT,
+        16 * 1024,
+        STDERR_LIMIT,
+    ) {
         Ok(Outcome::Done {
             code: 0, stdout, ..
         }) => String::from_utf8(stdout)
@@ -427,7 +463,7 @@ fn archive_session_option(id: &str, option: &str) -> Result<String, String> {
 }
 
 fn tmux_available() -> bool {
-    let (code, _, _) = run_tolerant("tmux", &["-V"], TMUX_TIMEOUT);
+    let (code, _, _) = run_tolerant(Program::Tmux, &["-V"], TMUX_TIMEOUT);
     code != 127
 }
 
@@ -506,6 +542,7 @@ fn base_commit_text(record: &Value) -> Result<String, String> {
 /// `WORKTREE_ROOT`, which the deployed helper resolves once at import).
 pub struct Service {
     root: PathBuf,
+    sandbox: Option<Sandbox>,
 }
 
 impl Service {
@@ -514,7 +551,22 @@ impl Service {
         // symlinked home directory still yields one stable root.
         Self {
             root: root.canonicalize().unwrap_or(root),
+            sandbox: None,
         }
+    }
+
+    pub(super) fn open_ssh_review(root: PathBuf) -> Result<Self, String> {
+        let mut service = Self::open(root);
+        service.sandbox = Some(
+            Sandbox::review()
+                .map_err(|error| format!("SSH Git isolation is unavailable: {error}"))?,
+        );
+        git(service.git_program(), &["--version"], SHORT_TIMEOUT)?;
+        Ok(service)
+    }
+
+    fn git_program(&self) -> Program<'_> {
+        Program::Git(self.sandbox.as_ref())
     }
 
     pub fn root(&self) -> &Path {
@@ -608,9 +660,10 @@ impl Service {
 
     /// Verify both sides of Git's linked checkout registration. The base
     /// repository's listing can outlive the checkout at the registered path.
-    fn linked_checkout(repository: &str, path: &str, branch: &str) -> Result<bool, String> {
+    fn linked_checkout(&self, repository: &str, path: &str, branch: &str) -> Result<bool, String> {
         let revision = |cwd, field| {
             git(
+                self.git_program(),
                 &["-C", cwd, "rev-parse", "--path-format=absolute", field],
                 STATE_TIMEOUT,
             )
@@ -638,9 +691,13 @@ impl Service {
                 .as_deref()
                 .map(Path::new)
                 != Some(target)
-            || git(&["-C", path, "symbolic-ref", "-q", "HEAD"], STATE_TIMEOUT)
-                .ok()
-                .as_deref()
+            || git(
+                self.git_program(),
+                &["-C", path, "symbolic-ref", "-q", "HEAD"],
+                STATE_TIMEOUT,
+            )
+            .ok()
+            .as_deref()
                 != Some(&format!("refs/heads/{branch}"))
         {
             return Ok(false);
@@ -695,7 +752,7 @@ impl Service {
             .and_then(Value::as_str)
             .unwrap_or("HEAD");
         let path = Path::new(path_text);
-        let active = run_tolerant("tmux", &["has-session", "-t", name], TMUX_TIMEOUT).0 == 0;
+        let active = run_tolerant(Program::Tmux, &["has-session", "-t", name], TMUX_TIMEOUT).0 == 0;
         let token = wt::token(operation_id);
         let repository_digest = wt::sha256_hex(repository.as_bytes());
         let expected = self
@@ -725,6 +782,7 @@ impl Service {
             }));
         }
         let listed = git(
+            self.git_program(),
             &["-C", repository, "worktree", "list", "--porcelain"],
             STATE_TIMEOUT,
         )?;
@@ -745,7 +803,7 @@ impl Service {
         if !owned
             || symlinked
             || !resolves
-            || !Self::linked_checkout(repository, path_text, branch)?
+            || !self.linked_checkout(repository, path_text, branch)?
         {
             return Ok(json!({
                 "exists": true,
@@ -765,6 +823,7 @@ impl Service {
             }));
         }
         let dirty = !git(
+            self.git_program(),
             &[
                 "-C",
                 path_text,
@@ -775,9 +834,13 @@ impl Service {
             STATE_TIMEOUT,
         )?
         .is_empty();
-        let head = git(&["-C", path_text, "rev-parse", "HEAD"], STATE_TIMEOUT)?;
+        let head = git(
+            self.git_program(),
+            &["-C", path_text, "rev-parse", "HEAD"],
+            STATE_TIMEOUT,
+        )?;
         let merged = run_tolerant(
-            "git",
+            self.git_program(),
             &[
                 "-C",
                 repository,
@@ -944,6 +1007,7 @@ impl Service {
             .map_err(|error| format!("Invalid repository or base ref: {error}"))?;
         let repository_text = repository.to_string_lossy().into_owned();
         let root_text = git(
+            self.git_program(),
             &["-C", &repository_text, "rev-parse", "--show-toplevel"],
             DIFF_TIMEOUT,
         )?;
@@ -952,6 +1016,7 @@ impl Service {
             .map_err(|error| format!("Invalid repository or base ref: {error}"))?;
         let root_text = root.to_string_lossy().into_owned();
         if git(
+            self.git_program(),
             &["-C", &root_text, "rev-parse", "--is-bare-repository"],
             DIFF_TIMEOUT,
         )? != "false"
@@ -959,6 +1024,7 @@ impl Service {
             return Err("Choose a non-bare repository".to_owned());
         }
         let primary = git(
+            self.git_program(),
             &["-C", &root_text, "worktree", "list", "--porcelain"],
             DIFF_TIMEOUT,
         )?
@@ -1109,6 +1175,7 @@ impl Service {
             }
         } else {
             let commit = git(
+                self.git_program(),
                 &[
                     "-C",
                     &root_text,
@@ -1129,7 +1196,7 @@ impl Service {
             }
             if derived.path.exists()
                 || run_tolerant(
-                    "git",
+                    self.git_program(),
                     &[
                         "-C",
                         &root_text,
@@ -1189,7 +1256,7 @@ impl Service {
             // Reuse only the exact recorded commit; Git itself rejects a
             // checked-out branch.
             let existing = run_tolerant(
-                "git",
+                self.git_program(),
                 &[
                     "-C",
                     &root_text,
@@ -1205,11 +1272,13 @@ impl Service {
                     return Err("Existing task branch changed; inspect before retrying".to_owned());
                 }
                 git(
+                    self.git_program(),
                     &["-C", &root_text, "worktree", "add", &path_text, &branch],
                     LONG_TIMEOUT,
                 )?;
             } else {
                 git(
+                    self.git_program(),
                     &[
                         "-C",
                         &root_text,
@@ -1245,7 +1314,7 @@ impl Service {
             }
             let base_commit = base_commit_text(&record)?;
             let transferred = run_tolerant(
-                "git",
+                self.git_program(),
                 &[
                     "-C",
                     &path_text,
@@ -1260,7 +1329,7 @@ impl Service {
                 DIFF_TIMEOUT,
             );
             let untracked = run_tolerant(
-                "git",
+                self.git_program(),
                 &[
                     "-C",
                     &path_text,
@@ -1306,6 +1375,7 @@ impl Service {
             if !patch.is_empty() {
                 if status.get("dirty").and_then(Value::as_bool) == Some(true) {
                     let reverse = diff_git(
+                        self.git_program(),
                         OsStr::new(&path_text),
                         &apply_args(&["--reverse", "--check"]),
                         Some(&patch),
@@ -1316,6 +1386,7 @@ impl Service {
                     }
                 } else {
                     let check = diff_git(
+                        self.git_program(),
                         OsStr::new(&path_text),
                         &apply_args(&["--check"]),
                         Some(&patch),
@@ -1325,6 +1396,7 @@ impl Service {
                         return Err("SitRep patch does not apply to the target worktree".to_owned());
                     }
                     let applied = diff_git(
+                        self.git_program(),
                         OsStr::new(&path_text),
                         &apply_args(&[]),
                         Some(&patch),
@@ -1344,7 +1416,7 @@ impl Service {
         if sitrep.is_some() && !patch.is_empty() {
             let base_commit = base_commit_text(&record)?;
             let transferred = run_tolerant(
-                "git",
+                self.git_program(),
                 &[
                     "-C",
                     &path_text,
@@ -1395,7 +1467,7 @@ impl Service {
                 .and_then(Value::as_str)
                 .ok_or("Owned worktree is unavailable".to_owned())?;
             let (code, identity, _) = run_tolerant(
-                "tmux",
+                Program::Tmux,
                 &[
                     "display-message",
                     "-p",
@@ -1510,6 +1582,7 @@ impl Service {
             );
         }
         git(
+            self.git_program(),
             &["-C", repository, "worktree", "remove", path_text],
             LONG_TIMEOUT,
         )?;
@@ -1573,6 +1646,7 @@ impl Service {
             "-z",
         ];
         let staged = diff_git(
+            self.git_program(),
             OsStr::new(path_text),
             &[
                 OsStr::new("diff"),
@@ -1587,6 +1661,7 @@ impl Service {
             wt::DIFF_LIMIT,
         )?;
         let changed = diff_git(
+            self.git_program(),
             OsStr::new(path_text),
             &[
                 OsStr::new("diff"),
@@ -1600,6 +1675,7 @@ impl Service {
             wt::DIFF_LIMIT,
         )?;
         let untracked = diff_git(
+            self.git_program(),
             OsStr::new(path_text),
             &[
                 OsStr::new("ls-files"),
@@ -1665,13 +1741,25 @@ impl Service {
                 let mut args = vec![OsStr::new("diff")];
                 args.extend_from_slice(&options);
                 args.push(file_arg);
-                unstaged_output = diff_git(OsStr::new(path_text), &args, None, wt::DIFF_LIMIT)?;
+                unstaged_output = diff_git(
+                    self.git_program(),
+                    OsStr::new(path_text),
+                    &args,
+                    None,
+                    wt::DIFF_LIMIT,
+                )?;
             }
             if file.staged {
                 let mut args = vec![OsStr::new("diff"), OsStr::new("--cached")];
                 args.extend_from_slice(&options);
                 args.push(file_arg);
-                staged_output = diff_git(OsStr::new(path_text), &args, None, wt::DIFF_LIMIT)?;
+                staged_output = diff_git(
+                    self.git_program(),
+                    OsStr::new(path_text),
+                    &args,
+                    None,
+                    wt::DIFF_LIMIT,
+                )?;
             }
             Ok((staged_output, unstaged_output))
         })();
@@ -1796,7 +1884,13 @@ impl Service {
             OsStr::new("--"),
             file_arg.as_os_str(),
         ];
-        let source = diff_git(OsStr::new(path_text), &args, None, wt::DIFF_LIMIT)?;
+        let source = diff_git(
+            self.git_program(),
+            OsStr::new(path_text),
+            &args,
+            None,
+            wt::DIFF_LIMIT,
+        )?;
         let lines = wt::split_lines_keep_ends(&source);
         let positions: Vec<usize> = lines
             .iter()
@@ -1823,6 +1917,7 @@ impl Service {
         };
         let check: Vec<&OsStr> = check.iter().map(OsStr::new).collect();
         diff_git(
+            self.git_program(),
             OsStr::new(path_text),
             &check,
             Some(&patch),
@@ -1834,6 +1929,7 @@ impl Service {
         }
         let apply: Vec<&OsStr> = apply.iter().map(OsStr::new).collect();
         diff_git(
+            self.git_program(),
             OsStr::new(path_text),
             &apply,
             Some(&patch),
