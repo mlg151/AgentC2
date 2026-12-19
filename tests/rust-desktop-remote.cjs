@@ -1354,8 +1354,8 @@ for label, role, action in json.loads(sys.argv[2]):
       // Git's need to write a new blob without modifying the primary index.
       const stagedText = 'reviewed fixture detail\n'.repeat(9_200);
       const stagedDigest = createHash('sha256').update(stagedText).digest('hex');
-      writeFileSync(path.join(sourceWorktree.workdir, 'DETAILS.md'), stagedText);
-      git('-C', sourceWorktree.workdir, 'add', 'DETAILS.md');
+      writeFileSync(path.join(sourceWorktree.workdir, 'REVIEW-DETAILS.md'), stagedText);
+      git('-C', sourceWorktree.workdir, 'add', 'REVIEW-DETAILS.md');
       const reviewed = await rpc('sitrep:preview', [crossHost]);
       assert.equal(reviewed.ready, true);
       assert.ok(reviewed.patchBytes > 200_000 && reviewed.patchPreviewTruncated);
@@ -1370,7 +1370,7 @@ for label, role, action in json.loads(sys.argv[2]):
       const readSsh = (directory) => run('ssh', ...sshArgs(), ['cat', directory + '/README.md'].map(shellWord).join(' '));
       assert.equal(readSsh(targetPath), 'Local worktree review');
       assert.equal(readSsh(remoteFixture.repository), 'SSH isolated fixture');
-      const remoteDigest = run('ssh', ...sshArgs(), ['sha256sum', targetPath + '/DETAILS.md'].map(shellWord).join(' '));
+      const remoteDigest = run('ssh', ...sshArgs(), ['sha256sum', targetPath + '/REVIEW-DETAILS.md'].map(shellWord).join(' '));
       assert.equal(remoteDigest.split(' ')[0], stagedDigest);
       assert.equal(run('ssh', ...sshArgs(),
         ['git', '-C', remoteFixture.repository, 'status', '--porcelain'].map(shellWord).join(' ')), '');
@@ -1386,7 +1386,7 @@ for label, role, action in json.loads(sys.argv[2]):
       assert.deepEqual(returned, { name: managedNameFromLaunch(inbound.operationId), hostId: 'local' });
       const returnPath = tmux('show-options', '-qv', '-t', returned.name, '@hq_cwd');
       assert.equal(readFileSync(path.join(returnPath, 'README.md'), 'utf8'), 'Local worktree review\n');
-      assert.equal(readFileSync(path.join(returnPath, 'DETAILS.md'), 'utf8'), stagedText);
+      assert.equal(readFileSync(path.join(returnPath, 'REVIEW-DETAILS.md'), 'utf8'), stagedText);
       for (const { name, hostId } of [returned, launched]) {
         const handle = await rpc('terminal:open', [name, 90, 25, hostId]);
         await rpc('terminal:ready', [handle]);
