@@ -3,7 +3,7 @@ use std::{
     future::Future,
     path::PathBuf,
     pin::Pin,
-    sync::{Arc, Mutex, Weak, atomic::Ordering},
+    sync::{Arc, Mutex, OnceLock, Weak, atomic::Ordering},
     time::Duration,
 };
 
@@ -33,8 +33,10 @@ use super::{
     worktree_review::WorktreeRead,
 };
 
+pub(super) mod exercises;
 pub(super) mod sitrep;
 mod tools;
+pub use exercises::PhoneExerciseRequest;
 pub use tools::TerminalTool;
 use tools::{FlashCache, RunTerminalTool};
 
@@ -127,6 +129,7 @@ type ReviewWorktree =
 /// registry keeps weak references so a session's last viewer owns teardown.
 pub struct Terminals {
     workspace: Arc<WorkspaceStore>,
+    exercise: OnceLock<Box<exercises::RunExercise>>,
     home: PathBuf,
     records: Mutex<HashMap<OpenKey, Arc<OpenSlot>>>,
     probes: Semaphore,
@@ -172,6 +175,7 @@ impl Terminals {
     ) -> Arc<Self> {
         Arc::new(Self {
             workspace,
+            exercise: OnceLock::new(),
             home,
             records: Mutex::default(),
             probes: Semaphore::new(8),

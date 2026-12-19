@@ -168,6 +168,7 @@ pub struct WorkspaceStore {
     state: Mutex<State>,
     settings_save_guard: RwLock<Option<SettingsSaveGuard>>,
     pub(crate) loop_action_lock: tokio::sync::Mutex<()>,
+    exercise_dispatch: tokio::sync::Mutex<()>,
 }
 
 impl WorkspaceStore {
@@ -274,6 +275,7 @@ impl WorkspaceStore {
             }),
             settings_save_guard: RwLock::new(None),
             loop_action_lock: tokio::sync::Mutex::new(()),
+            exercise_dispatch: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -586,6 +588,12 @@ impl WorkspaceStore {
         let _lock = self.acquire_commit_lock()?;
         self.check_exercise_isolation()?;
         Ok(self.read_exercise_journal()?.unwrap_or_default())
+    }
+
+    pub fn begin_exercise_dispatch(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+        self.exercise_dispatch
+            .try_lock()
+            .map_err(|_| "Exercise dispatch is in progress".into())
     }
 
     /// Read the active workspace's v1 exercise history alongside the Rust journal.

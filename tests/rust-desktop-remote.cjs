@@ -43,6 +43,7 @@ async function main() {
   const packagePath = realpathSync(assetsArg);
   const legacyEnv = appImageUpgrade ? 'AGENTC2_LEGACY_APPIMAGE' : 'AGENTC2_LEGACY_DEB';
   const legacyPackage = process.env[legacyEnv] && realpathSync(process.env[legacyEnv]);
+  const writableExercises = debian && !installed && !legacyPackage;
   const legacyVersion = process.env.AGENTC2_LEGACY_VERSION || '0.4.19';
   assert.match(legacyVersion, /^0\.4\.\d+$/);
   if (installed) assert.ok(legacyPackage, `The installed upgrade requires ${legacyEnv}.`);
@@ -406,7 +407,7 @@ for label, role, action in json.loads(sys.argv[2]):
     const policies = [{ hostId: 'local', provider: 'claude', days: 90, enabled: false }];
     assert.deepEqual((await rpc('cleanup:save-retention', [policies, connected.settings])).cleanup, policies);
   });
-  const checkPhoneUi = async (credential, chatTitle, terminalName, historyTitle, exerciseTitle, loopTitle) => {
+  const checkPhoneUi = async (credential, chatTitle, terminalName, historyTitle, exerciseTitle, loopTitle, rustExerciseId) => {
     const executablePath = process.env.AGENTC2_PREVIEW_CHROMIUM;
     if (!executablePath) {
       console.log('SKIP production PWA browser smoke (AGENTC2_PREVIEW_CHROMIUM is unset)');
@@ -437,6 +438,15 @@ for label, role, action in json.loads(sys.argv[2]):
         await policies.getByText('Ready to apply', { exact: true }).waitFor();
         await page.screenshot({ path: path.join(evidence, 'production-phone-oporders.png') });
         await policies.getByRole('button', { name: 'Close OpOrders', exact: true }).click();
+        if (rustExerciseId) {
+          await page.getByRole('button', { name: 'Tools', exact: true }).click();
+          await page.getByRole('button', { name: 'Joint Exercises', exact: true }).click();
+          const exercises = page.getByRole('dialog', { name: 'Joint Exercises' });
+          await exercises.locator('select').first().selectOption(rustExerciseId);
+          await exercises.getByText(/Promoted codex into/).waitFor();
+          await page.screenshot({ path: path.join(evidence, 'production-phone-joint-exercise.png') });
+          await exercises.getByRole('button', { name: 'Close', exact: true }).last().click();
+        }
         await page.locator('.phone-session-row').filter({ hasText: chatTitle }).click();
         await page.getByRole('heading', { name: chatTitle }).waitFor();
         await page.getByRole('button', { name: 'Take control', exact: true }).click();
@@ -829,7 +839,8 @@ for label, role, action in json.loads(sys.argv[2]):
       contestants: [{ ...contestant, id: contestantId, provider: 'codex', name: contestantName, slug: 'exercise-1', state: 'launched' },
         { ...contestant, id: launchIdentity(), provider: 'claude', name: '', slug: 'exercise-2', state: 'queued' }],
       state: 'partial', createdAt: Date.now(), promotion: null }];
-    workspace.exercises = legacyExercises;
+    const savedExercises = writableExercises ? [] : legacyExercises;
+    workspace.exercises = savedExercises;
     const historyId = 'disposable-native-history';
     const historyKey = `local/claude:${historyId}`;
     const title = 'Disposable conversation';
@@ -1009,7 +1020,7 @@ while True:
       assert.equal(readFileSync(dispatchLog, 'utf8'), `${uncertain.commandId}\n`);
       assert.equal(tmux('display-message', '-p', '-t', terminalId, '#{pane_pid}'), terminalPid);
       assert.equal(tmux('display-message', '-p', '-t', contestantPane, '#{pane_pid}'), contestantPid);
-      assert.deepEqual(JSON.parse(readFileSync(workspacePath, 'utf8')).exercises, legacyExercises);
+      assert.deepEqual(JSON.parse(readFileSync(workspacePath, 'utf8')).exercises, savedExercises);
       assert.equal(existsSync(exerciseTestMarker), false);
     };
     await withPhone(async (connected, rpc, reply) => {
@@ -1642,7 +1653,81 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
       assert.deepEqual((await rpc('oporder:save', [row, true])).opOrders, [policy]);
       console.log('PASS phone OpOrder applies only to the reviewed SSH checkout');
     });
-    await checkPhoneUi(newCookie, transcriptBefore.session.title, terminalName, title, contestantTitle, loopTitle);
+    let rustExerciseId;
+    let promotionReceipt;
+    let promotionRequest;
+    let promotedResult;
+    if (writableExercises) {
+      const exerciseRepository = path.join(fixture, 'phone-exercise-repository');
+      git('init', '-b', 'main', exerciseRepository);
+      writeFileSync(path.join(exerciseRepository, 'README.md'), 'Original exercise fixture\n');
+      git('-C', exerciseRepository, 'add', 'README.md');
+      git('-C', exerciseRepository, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Fixture');
+      const draft = { title: 'Reviewed phone exercise', repository: exerciseRepository, baseRef: 'HEAD',
+        prompt: 'Review the fixture README', testCommand: 'test -f README.md',
+        contestants: Array.from({ length: 2 }, () => ({ provider: 'codex', presetId: 'phone-test-preset', roeProfile: '' })) };
+      let selected;
+      const launched = [];
+      await withPhone(async (connected, rpc, reply) => {
+        assert.ok(connected.capabilities.includes('exercise:tool'));
+        assert.equal((await rpc('exercise:tool', ['local', 'list', {}])).editable, true);
+        assert.match((await reply('exercise:tool', ['missing', 'create', draft])).error, /local Linux host/);
+        const createId = randomUUID();
+        const exercise = await rpc('exercise:tool', ['local', 'create', draft], createId);
+        assert.deepEqual(await rpc('exercise:tool', ['local', 'create', draft], createId), exercise);
+        rustExerciseId = exercise.id;
+        assert.deepEqual(exercise.contestants.map((item) => item.state), ['queued', 'queued']);
+        for (const [index, contestant] of exercise.contestants.entries()) {
+          const input = { id: exercise.id, contestantId: contestant.id };
+          const row = (await rpc('exercise:tool', ['local', 'launch', input])).contestants[index];
+          assert.equal(row.state, 'launched', row.error);
+          assert.equal(tmux('show-options', '-qv', '-t', row.name, '@hq_worktree'), contestant.id);
+          launched.push(row.name);
+        }
+        selected = { id: exercise.id, contestantId: exercise.contestants[0].id };
+        const checkout = tmux('show-options', '-qv', '-t', launched[0], '@hq_cwd');
+        writeFileSync(path.join(checkout, 'README.md'), 'Reviewed exercise result\n');
+        assert.match((await reply('exercise:tool', ['local', 'verify', selected])).error, /Mark this active contestant complete/);
+        assert.equal((await rpc('exercise:tool', ['local', 'complete', selected])).contestants[0].markedComplete, true);
+        const inspected = await rpc('exercise:tool', ['local', 'verify', selected]);
+        assert.equal(inspected.test.exitCode, 0);
+        assert.match(inspected.patch, /Reviewed exercise result/);
+        const stale = await rpc('exercise:tool', ['local', 'preview', selected]);
+        writeFileSync(path.join(checkout, 'README.md'), 'Changed after preview\n');
+        assert.match((await reply('exercise:tool', ['local', 'promote', { ...selected, reviewToken: stale.reviewToken }])).error, /changed|verif/i);
+        writeFileSync(path.join(checkout, 'README.md'), 'Reviewed exercise result\n');
+        assert.equal(readFileSync(path.join(exerciseRepository, 'README.md'), 'utf8'), 'Original exercise fixture\n');
+        const reviewed = await rpc('exercise:tool', ['local', 'preview', selected]);
+        assert.ok(reviewed.ready && reviewed.reviewToken);
+        promotionRequest = ['local', 'promote', { ...selected, reviewToken: reviewed.reviewToken }];
+      });
+      await withPhone(async (_connected, _rpc, reply) => {
+        assert.match((await reply('exercise:tool', promotionRequest)).error, /approval changed/);
+      }, newCookie);
+      await withPhone(async (_connected, rpc) => {
+        promotionReceipt = randomUUID();
+        promotedResult = await rpc('exercise:tool', promotionRequest, promotionReceipt);
+        assert.equal(promotedResult.applied, true);
+        assert.deepEqual(await rpc('exercise:tool', promotionRequest, promotionReceipt), promotedResult);
+        assert.equal(git('-C', exerciseRepository, 'status', '--porcelain'), 'M  README.md');
+        assert.equal(readFileSync(path.join(exerciseRepository, 'README.md'), 'utf8'), 'Reviewed exercise result\n');
+        for (const name of launched) {
+          const handle = await rpc('terminal:open', [name, 90, 25, 'local']);
+          await rpc('terminal:ready', [handle]);
+          await rpc('terminal:take', [handle]);
+          await rpc('stop', [name, 'local']);
+        }
+      });
+      console.log('PASS paired phone creates, launches, verifies, and promotes an isolated Joint Exercise with scoped approval');
+    } else await withPhone(async (_connected, rpc, reply) => {
+      const view = await rpc('exercise:tool', ['local', 'list', {}]);
+      assert.equal(view.editable, false);
+      assert.deepEqual(view.records, legacyExercises);
+      const input = { id: legacyExercises[0].id, contestantId };
+      assert.match((await rpc('exercise:tool', ['local', 'inspect', input])).patch, /fixture branch patch/);
+      assert.match((await reply('exercise:tool', ['local', 'verify', input])).error, /read-only/);
+    });
+    await checkPhoneUi(newCookie, transcriptBefore.session.title, terminalName, title, contestantTitle, loopTitle, rustExerciseId);
     await withPhone(async (_connected, rpc) => {
       const handle = await rpc('terminal:open', [loopName, 90, 25, 'local']);
       await rpc('terminal:ready', [handle]);
@@ -1687,25 +1772,27 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     writeFileSync(path.join(evidence, 'native-cleanup-results.png'), screen(window));
     shortcut(window, 'Escape');
     await until('cleanup results close', () => !findText(window, 'History provider').length);
-    await click(window, 'Joint Exercises');
-    await locate(window, 'Exercise history is');
-    await click(window, 'Inspect changes');
-    try {
-      await until('reviewed exercise patch', () => {
-        if (findText(window, 'fixture branch patch').length) return true;
-        xdotool('click', '5');
-        return false;
-      });
-    } catch (error) {
-      writeFileSync(path.join(evidence, 'native-deployed-exercise-failure.png'), screen(window));
-      throw error;
+    if (!writableExercises) {
+      await click(window, 'Joint Exercises');
+      await locate(window, 'Exercise history is');
+      await click(window, 'Inspect changes');
+      try {
+        await until('reviewed exercise patch', () => {
+          if (findText(window, 'fixture branch patch').length) return true;
+          xdotool('click', '5');
+          return false;
+        });
+      } catch (error) {
+        writeFileSync(path.join(evidence, 'native-deployed-exercise-failure.png'), screen(window));
+        throw error;
+      }
+      assert.equal(findText(window, 'Launch contestant').length, 0);
+      assert.equal(findText(window, 'Run verification').length, 0);
+      writeFileSync(path.join(evidence, 'native-deployed-exercise.png'), screen(window));
+      await click(window, 'Joint Exercises');
+      await survivors();
+      console.log('PASS saved Electron exercise remains visible with its original live contestant and read-only patch review');
     }
-    assert.equal(findText(window, 'Launch contestant').length, 0);
-    assert.equal(findText(window, 'Run verification').length, 0);
-    writeFileSync(path.join(evidence, 'native-deployed-exercise.png'), screen(window));
-    await click(window, 'Joint Exercises');
-    await survivors();
-    console.log('PASS saved Electron exercise remains visible with its original live contestant and read-only patch review');
     await phoneCleanup(phoneHistoryId, phoneHistoryKey);
     assert.equal(existsSync(phoneTranscript), false);
     assert.equal(existsSync(unrelated), true);
@@ -1750,6 +1837,7 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     await withPhone(async (_connected, rpc, reply) => {
       assert.deepEqual(await rpc('sitrep:launch', [sitrepLaunch], sitrepCommand), { name: managedNameFromLaunch(recipient.operationId), hostId: 'local' });
       assert.deepEqual(await rpc('loop:interrupt', loopRequest, loopReceipt), loopOutcome);
+      if (promotionReceipt) assert.deepEqual(await rpc('exercise:tool', promotionRequest, promotionReceipt), promotedResult);
       assert.equal(readFileSync(loopResult, 'utf8'), 'interrupt\n');
       assert.deepEqual(await rpc('oporder:list', []), [policy]);
       assert.match((await reply('oporder:enroll', [policy, revision])).error, /enrollment has changed/);

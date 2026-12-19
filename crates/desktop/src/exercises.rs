@@ -1,19 +1,43 @@
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use agentc2_core::{cleanup::CleanupService, launch::new_command_id, worktree};
+use agentc2_core::{
+    cleanup::CleanupService,
+    companion_gateway::{LaunchAuthorization, PhoneExerciseRequest},
+    launch::new_command_id,
+    worktree,
+};
 use serde_json::{Value, json};
 
 use crate::{
     WorkspaceHandle,
     cleanup::run_selected_helper,
-    terminal::{Preview, terminal_create, validate_local_preset},
+    session_ops::CreateRequest,
+    terminal::{Preview, Startup, launch_session, validate_local_preset},
 };
 
 #[derive(Default)]
-pub struct ExerciseReview(Mutex<Option<Promotion>>, tokio::sync::Mutex<()>);
+pub struct ExerciseReview(Mutex<HashMap<String, Promotion>>);
+
+impl ExerciseReview {
+    fn take(&self, reviewer: &str) -> Result<Option<Promotion>, String> {
+        Ok(self
+            .0
+            .lock()
+            .map_err(|_| "Promotion review unavailable")?
+            .remove(reviewer))
+    }
+
+    fn save(&self, reviewer: &str, promotion: Promotion) -> Result<(), String> {
+        let mut reviews = self.0.lock().map_err(|_| "Promotion review unavailable")?;
+        reviews.retain(|_, review| review.at.elapsed() < Duration::from_secs(900));
+        reviews.insert(reviewer.into(), promotion);
+        Ok(())
+    }
+}
 
 fn promotion_attempt(record: &Value) -> &Value {
     // Older Rust previews briefly stored uncertain attempts in the v1 success
@@ -85,7 +109,71 @@ pub async fn exercise_tool(
     action: String,
     input: Value,
 ) -> Result<Value, String> {
-    let Some(WorkspaceHandle::Store(store)) = workspace.inner() else {
+    run(
+        ExerciseExecution {
+            preview: &preview,
+            workspace: workspace.inner(),
+            cleanup: cleanup.inner().as_deref(),
+            approval: &approval,
+            reviewer: "desktop",
+            access: None,
+        },
+        &action,
+        input,
+    )
+    .await
+}
+
+pub(super) async fn phone_exercise(
+    store: Arc<agentc2_core::workspace_store::WorkspaceStore>,
+    cleanup: Arc<CleanupService>,
+    home: std::path::PathBuf,
+    approval: Arc<ExerciseReview>,
+    request: PhoneExerciseRequest,
+    access: LaunchAuthorization,
+) -> Result<Value, String> {
+    let preview = Preview::new(Startup::default(), home);
+    let workspace = Some(WorkspaceHandle::Store(store));
+    run(
+        ExerciseExecution {
+            preview: &preview,
+            workspace: &workspace,
+            cleanup: Some(&cleanup),
+            approval: &approval,
+            reviewer: &request.device_id,
+            access: Some(&access),
+        },
+        &request.action,
+        request.input,
+    )
+    .await
+}
+
+struct ExerciseExecution<'a> {
+    preview: &'a Preview,
+    workspace: &'a Option<WorkspaceHandle>,
+    cleanup: Option<&'a CleanupService>,
+    approval: &'a ExerciseReview,
+    reviewer: &'a str,
+    access: Option<&'a LaunchAuthorization>,
+}
+
+async fn run(
+    execution: ExerciseExecution<'_>,
+    action: &str,
+    input: Value,
+) -> Result<Value, String> {
+    let ExerciseExecution {
+        preview,
+        workspace,
+        cleanup,
+        approval,
+        reviewer,
+        access,
+    } = execution;
+    let authorize = || access.map_or(Ok(()), LaunchAuthorization::check);
+    authorize()?;
+    let Some(WorkspaceHandle::Store(store)) = workspace else {
         return Err("Joint Exercises require a writable workspace".into());
     };
     let store = Arc::clone(store);
@@ -95,13 +183,8 @@ pub async fn exercise_tool(
     }
     // Serialize dispatch with reconciliation; an in-flight create may not have
     // written its ownership record yet. Do not wait and then replay a request.
-    let _dispatch = if matches!(action.as_str(), "launch" | "reconcile") {
-        Some(
-            approval
-                .1
-                .try_lock()
-                .map_err(|_| "Exercise dispatch is in progress")?,
-        )
+    let _dispatch = if matches!(action, "launch" | "reconcile") {
+        Some(store.begin_exercise_dispatch()?)
     } else {
         None
     };
@@ -120,10 +203,7 @@ pub async fn exercise_tool(
         return Ok(json!({"records": records, "editable": editable}));
     }
     if action == "cancelReview" {
-        *approval
-            .0
-            .lock()
-            .map_err(|_| "Promotion review unavailable")? = None;
+        approval.take(reviewer)?;
         return Ok(Value::Null);
     }
     if !editable && action != "inspect" {
@@ -149,7 +229,7 @@ pub async fn exercise_tool(
             if !worktree::isolated_launch_allowed(provider, None, None) || (!roe.is_empty() && !matches!(roe, "full" | "gated" | "provider-default")) {
                 return Err("Invalid contestant configuration".to_owned());
             }
-            validate_local_preset(workspace.inner(), (!preset.is_empty()).then_some(preset), provider)?;
+            validate_local_preset(workspace, (!preset.is_empty()).then_some(preset), provider)?;
             Ok(json!({"id":new_command_id().replace('-', ""),"provider":provider,"presetId":preset,"roeProfile":roe,"slug":format!("exercise-{}", index+1),"state":"queued","name":"","error":"","markedComplete":false,"evidence":null}))
         }).collect::<Result<Vec<_>, String>>()?;
         let base =
@@ -157,6 +237,7 @@ pub async fn exercise_tool(
                 .await?;
         let exercise = new_command_id().replace('-', "");
         let record = json!({"version":1,"id":exercise,"hostId":host,"title":title,"repository":base["repository"],"baseCommit":base["baseCommit"],"prompt":prompt,"testCommand":test,"contestants":contestants,"state":"launching","createdAt":time(),"promotion":null});
+        authorize()?;
         store
             .save_exercise(&exercise, None, record.clone())
             .map_err(|error| error.to_string())?;
@@ -178,10 +259,8 @@ pub async fn exercise_tool(
             return Err("Promoted or unresolved exercise cannot be cancelled".into());
         }
         record["state"] = json!("cancelled");
-        *approval
-            .0
-            .lock()
-            .map_err(|_| "Promotion review unavailable")? = None;
+        approval.take(reviewer)?;
+        authorize()?;
         save(old, &record)?;
         return Ok(record);
     }
@@ -206,12 +285,13 @@ pub async fn exercise_tool(
                 .map(str::to_owned)
         };
         validate_local_preset(
-            workspace.inner(),
+            workspace,
             some("presetId").as_deref(),
             contestant["provider"].as_str().unwrap_or_default(),
         )?;
         record["contestants"][row]["state"] = json!("launching");
         record["contestants"][row]["dispatchAttempt"] = json!(true);
+        authorize()?;
         save(old, &record)?;
         let title = format!(
             "{} · {}",
@@ -219,24 +299,23 @@ pub async fn exercise_tool(
             contestant["provider"].as_str().unwrap_or_default()
         );
         let worktree = json!({"operationId":contestant_id,"repository":old["repository"],"baseRef":old["baseCommit"],"slug":contestant["slug"],"expectedWorktreeRevision":"absent","rustExerciseId":exercise});
-        let result = terminal_create(
+        let result = launch_session(
             preview,
             workspace,
             cleanup,
-            String::new(),
-            some("provider"),
-            some("presetId"),
-            None,
-            None,
-            Some(title),
-            old["prompt"].as_str().map(str::to_owned),
-            None,
-            None,
-            None,
-            some("roeProfile"),
-            Some(contestant_id.to_owned()),
-            None,
-            Some(worktree),
+            CreateRequest {
+                provider: some("provider"),
+                preset_id: some("presetId"),
+                title: Some(title),
+                instructions: old["prompt"].as_str().map(str::to_owned),
+                roe_profile: some("roeProfile"),
+                launch_id: Some(contestant_id.to_owned()),
+                worktree: Some(worktree),
+                ..Default::default()
+            },
+            access,
+            || Ok(()),
+            access.is_none(),
         )
         .await;
         let fresh = store
@@ -294,6 +373,7 @@ pub async fn exercise_tool(
             record["contestants"][row]["error"] =
                 json!("No prior dispatch was found. Launch explicitly to continue.");
         }
+        authorize()?;
         save(old, &record)?;
         return Ok(record);
     }
@@ -301,9 +381,10 @@ pub async fn exercise_tool(
         return Err("Contestant has not launched".into());
     }
     let marked = contestant["markedComplete"] == true;
-    match action.as_str() {
+    match action {
         "complete" => {
             record["contestants"][row]["markedComplete"] = json!(true);
+            authorize()?;
             save(old, &record)?;
             Ok(record)
         }
@@ -323,6 +404,7 @@ pub async fn exercise_tool(
                     return Err("Mark this active contestant complete before verification".into());
                 }
                 record["contestants"][row]["evidence"] = json!({"checking":new_command_id()});
+                authorize()?;
                 save(old, &record)?;
             }
             let mut request = inspect(
@@ -337,6 +419,7 @@ pub async fn exercise_tool(
                 request["reportVerificationRejection"] = json!(true);
             }
             if verify {
+                authorize()?;
                 settle_verification(&mut record, row, remote(request).await, save)
             } else {
                 remote(request).await
@@ -345,11 +428,7 @@ pub async fn exercise_tool(
         "preview" | "promote" => {
             // Consume approval before a second preview, including on transport
             // errors. A failed request must never leave a live approval behind.
-            let reviewed = approval
-                .0
-                .lock()
-                .map_err(|_| "Promotion review unavailable")?
-                .take();
+            let reviewed = approval.take(reviewer)?;
             let evidence = &contestant["evidence"];
             let revision = evidence["revision"]
                 .as_str()
@@ -374,11 +453,13 @@ pub async fn exercise_tool(
                 request["expectedBranch"] = json!(branch);
             }
             let mut observed = remote(request.clone()).await?;
+            observed["contestantId"] = json!(contestant_id);
             if !pending.is_null() {
                 if observed["applied"] != true {
                     return Err("Promotion outcome is unresolved; inspect the target. No apply was replayed".into());
                 }
                 if pending["applied"] != true {
+                    authorize()?;
                     record_promotion(&mut record, &observed);
                     save(old, &record)?;
                 }
@@ -390,16 +471,17 @@ pub async fn exercise_tool(
             if action == "preview" {
                 if eligible {
                     let token = new_command_id();
-                    *approval
-                        .0
-                        .lock()
-                        .map_err(|_| "Promotion review unavailable")? = Some(Promotion {
-                        token: token.clone(),
-                        exercise: exercise.into(),
-                        contestant: contestant_id.into(),
-                        target: observed.clone(),
-                        at: Instant::now(),
-                    });
+                    authorize()?;
+                    approval.save(
+                        reviewer,
+                        Promotion {
+                            token: token.clone(),
+                            exercise: exercise.into(),
+                            contestant: contestant_id.into(),
+                            target: observed.clone(),
+                            at: Instant::now(),
+                        },
+                    )?;
                     observed["reviewToken"] = json!(token);
                 }
                 return Ok(observed);
@@ -411,6 +493,7 @@ pub async fn exercise_tool(
                 .as_str()
                 .ok_or("Missing reviewed target branch")?;
             record["promotionAttempt"] = json!({"contestantId":contestant_id,"revision":revision,"at":time(),"status":"unknown","branch":branch});
+            authorize()?;
             save(old, &record)?;
             request["action"] = json!("exercise_promote");
             request["expectedBranch"] = json!(branch);
@@ -437,9 +520,11 @@ pub async fn exercise_tool(
             if observed["active"] != false || observed["headCommit"] != head {
                 return Err("Review the current inactive loser before archiving".into());
             }
-            super::worktree_archive(
-                json!({"operationId":contestant_id,"expectedHeadCommit":head}).to_string(),
+            authorize()?;
+            super::worktree_ops::request(
                 preview,
+                super::worktree_ops::Action::Archive,
+                json!({"operationId":contestant_id,"expectedHeadCommit":head}),
             )
             .await
         }

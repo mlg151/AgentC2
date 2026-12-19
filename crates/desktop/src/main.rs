@@ -526,19 +526,6 @@ fn worktree_payload(payload: &str) -> Result<Value, String> {
         .ok_or_else(|| "Invalid worktree request".to_owned())
 }
 
-// Internal exercise operation; not exposed as a worktree review command.
-async fn worktree_archive(
-    payload: String,
-    preview: tauri::State<'_, Preview>,
-) -> Result<Value, String> {
-    worktree_ops::request(
-        &preview,
-        worktree_ops::Action::Archive,
-        worktree_payload(&payload)?,
-    )
-    .await
-}
-
 #[tauri::command]
 async fn worktree_files(
     payload: String,
@@ -1684,7 +1671,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let launch_store = Arc::clone(store);
             let launch_cleanup = Arc::clone(cleanup);
             let launch_home = home.clone();
-            agentc2_core::companion_gateway::Terminals::new(
+            let terminals = agentc2_core::companion_gateway::Terminals::new(
                 Arc::clone(store),
                 home.clone(),
                 |ssh, name| Box::pin(terminal::cleanup_stopped_session_hook_on_host(ssh, name)),
@@ -1700,7 +1687,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 worktree_ops::phone_review,
                 session_tools::phone_tool,
-            )
+            );
+            let exercise_store = Arc::clone(store);
+            let exercise_cleanup = Arc::clone(cleanup);
+            let exercise_home = home.clone();
+            let exercise_approval = Arc::new(exercises::ExerciseReview::default());
+            terminals.set_exercise_handler(move |request, access| {
+                Box::pin(exercises::phone_exercise(
+                    Arc::clone(&exercise_store),
+                    Arc::clone(&exercise_cleanup),
+                    exercise_home.clone(),
+                    Arc::clone(&exercise_approval),
+                    request,
+                    access,
+                ))
+            });
+            terminals
         });
     preview.terminals = production_terminals.clone();
     // The deployed cleanupMonitor: one due catch-up at startup, then one due

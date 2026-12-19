@@ -111,6 +111,156 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   assert.equal(handoffTools.button('Send SitRep').props.disabled, true);
   handoffTools.close();
 
+  const exerciseState = { ...sitrepState, capabilities: [...sitrepState.capabilities, 'exercise:tool'] };
+  const exerciseTools = phoneComponent('PhoneTools.tsx', { ...props, state: exerciseState });
+  exerciseTools.button('Tools').props.onClick(); exerciseTools.render();
+  assert.equal(exerciseTools.button('Joint Exercises').props.disabled, false);
+  exerciseTools.button('Joint Exercises').props.onClick(); exerciseTools.render();
+  const phoneExercise = exerciseTools.component('ExerciseDialog').props;
+  assert.equal(phoneExercise.nativeClient, props.client);
+  const exerciseId = 'a'.repeat(32), contestantId = 'b'.repeat(32);
+  const loserId = 'c'.repeat(32);
+  const inspection = { revision: 'reviewed', branch: 'contestant', patch: '+Verified', patchBytes: 9, warnings: [], untracked: [], active: true, headCommit: 'base' };
+  let exercise, editable = true;
+  let promotionPending = false;
+  responses.set('listWorktrees', () => [{ operationId: loserId, state: 'launched', status: { owned: true, active: false, dirty: false, merged: true } }]);
+  responses.set('exercise:tool', (host, action, input) => {
+    assert.equal(host, session.hostId);
+    switch (action) {
+      case 'list': return { records: exercise ? [exercise] : [], editable };
+      case 'create':
+        assert.deepEqual(input.contestants.map((choice) => choice.presetId), ['', '']);
+        return exercise = { id: exerciseId, hostId: host, title: input.title, repository: input.repository, state: 'launching',
+          contestants: [{ id: contestantId, provider: 'codex', state: 'queued', markedComplete: false },
+            { id: loserId, provider: 'claude', state: 'launching', markedComplete: true }] };
+      case 'launch':
+        assert.deepEqual(input, { id: exerciseId, contestantId });
+        exercise.contestants[0].state = 'launched';
+        return exercise;
+      case 'reconcile':
+        assert.equal(input.contestantId, loserId);
+        exercise.contestants[1].state = 'launched';
+        return exercise;
+      case 'complete':
+        exercise.contestants[0].markedComplete = true;
+        return exercise;
+      case 'verify':
+        exercise.contestants[0].evidence = { revision: inspection.revision,
+          test: { command: 'test -f README.md', exitCode: 0, timedOut: false, durationMs: 12, output: 'Verified' } };
+        return inspection;
+      case 'inspect': return input.contestantId === loserId ? { ...inspection, active: false } : inspection;
+      case 'preview':
+        if (promotionPending) {
+          exercise.promotionAttempt = undefined;
+          exercise.promotion = { contestantId, branch: 'main', at: Date.now() };
+          return { applied: true };
+        }
+        return { contestantId, branch: 'main', revision: inspection.revision, ready: true, reviewToken: 'approval' };
+      case 'promote':
+        assert.deepEqual(input, { id: exerciseId, contestantId, reviewToken: 'approval' });
+        exercise.promotionAttempt = { contestantId };
+        promotionPending = true;
+        return {};
+      case 'archive':
+        assert.deepEqual(input, { id: exerciseId, contestantId: loserId, headCommit: 'base' });
+        return {};
+      case 'cancel':
+        exercise.state = 'cancelled';
+        return exercise;
+      case 'cancelReview': return null;
+      default: throw new Error(`Unexpected exercise test action ${action}`);
+    }
+  });
+  const exerciseDialog = phoneComponent('../components/ExerciseDialog.tsx', phoneExercise, { window: { agentHQ: api } });
+  await exerciseDialog.flush();
+  exerciseDialog.find((node) => node.props?.placeholder === '/home/user/project').props.onChange({ target: { value: '/fixture' } });
+  exerciseDialog.find((node) => node.type === 'textarea').props.onChange({ target: { value: 'Review the tracked file' } });
+  exerciseDialog.render();
+  assert.equal(exerciseDialog.button('Create exercise').props.disabled, false);
+  exerciseDialog.find((node) => node.type === 'form').props.onSubmit({ preventDefault() {} });
+  exerciseDialog.render();
+  exerciseDialog.component('Modal').props.onClose();
+  assert.equal(calls.at(-1)[2], 'create');
+  await exerciseDialog.flush();
+  for (const label of ['Launch contestant', 'Reconcile launch', 'Mark complete', 'Run verification', 'Preview promotion', 'Promote selected result', 'Reconcile promotion']) {
+    const button = exerciseDialog.button(label);
+    assert.equal(button.props.disabled, false);
+    button.props.onClick(); await exerciseDialog.flush();
+  }
+  assert.match(exerciseDialog.text(exerciseDialog.tree), /Promoted codex into main/);
+  exercise.contestants[0].evidence.test.timedOut = true;
+  exerciseDialog.render();
+  assert.match(exerciseDialog.text(exerciseDialog.tree), /test -f README\.md · timed out/);
+  await exerciseDialog.flush();
+  assert.equal(exerciseDialog.button('Archive clean loser').props.disabled, true);
+  exerciseDialog.all().filter((node) => node.type === 'button' && exerciseDialog.text(node) === 'Inspect diff')[1].props.onClick();
+  await exerciseDialog.flush();
+  assert.equal(exerciseDialog.button('Archive clean loser').props.disabled, false);
+  exerciseDialog.button('Archive clean loser').props.onClick(); await exerciseDialog.flush();
+  exercise.contestants[1].evidence = { checking: 'unfinished' };
+  exerciseDialog.render();
+  assert.match(exerciseDialog.text(exerciseDialog.tree), /Outcome unresolved/);
+  exercise.promotion = undefined;
+  exerciseDialog.render();
+  exerciseDialog.button('Cancel remaining dispatch').props.onClick(); await exerciseDialog.flush();
+  assert.equal(exercise.state, 'cancelled');
+  exerciseDialog.component('Modal').props.onClose(); await exerciseDialog.flush();
+  assert.deepEqual(calls.at(-1), ['exercise:tool', session.hostId, 'cancelReview', {}]);
+  exerciseDialog.close();
+  editable = false;
+  const archivedExercises = phoneComponent('../components/ExerciseDialog.tsx', { ...phoneExercise, hostId: 'other' }, { window: { agentHQ: api } });
+  await archivedExercises.flush();
+  assert.equal(archivedExercises.button('Create exercise').props.disabled, true);
+  archivedExercises.find((node) => node.type === 'select').props.onChange({ target: { value: exerciseId } });
+  archivedExercises.render();
+  assert.equal(archivedExercises.button('Inspect diff').props.disabled, false);
+  assert.equal(archivedExercises.button('Run verification').props.disabled, true);
+  archivedExercises.button('Inspect diff').props.onClick(); await archivedExercises.flush();
+  archivedExercises.close();
+  const missingExerciseHost = phoneComponent('../components/ExerciseDialog.tsx', {
+    ...phoneExercise,
+    settings: { hosts: [], presets: [] },
+    nativeClient: { request: async () => { throw new Error('Exercise host is unavailable'); } },
+  });
+  await missingExerciseHost.flush();
+  assert.match(missingExerciseHost.text(missingExerciseHost.tree), /Exercise host is unavailable/);
+  assert.equal(missingExerciseHost.button('Create exercise').props.disabled, true);
+  missingExerciseHost.close();
+  let legacyRecord;
+  responses.set('exerciseCapabilities', { codex: true, claude: false, antigravity: false, opencode: true });
+  responses.set('listExercises', () => legacyRecord ? [legacyRecord] : []);
+  responses.set('createExercise', (draft) => legacyRecord = { id: exerciseId, hostId: draft.hostId, title: draft.title,
+    state: 'partial', contestants: [{ id: contestantId, provider: 'codex', state: 'launched', markedComplete: false },
+      { id: loserId, provider: 'opencode', state: 'launched' }] });
+  responses.set('inspectExercise', { ...inspection, evidence: { revision: inspection.revision, test: null } });
+  responses.set('previewExercisePromotion', { contestantId, branch: 'main', revision: inspection.revision, ready: true });
+  responses.set('archiveWorktree', undefined);
+  responses.set('promoteExercise', () => { legacyRecord.promotion = { contestantId, branch: 'main', at: Date.now() }; });
+  const legacyExercise = phoneComponent('../components/ExerciseDialog.tsx', { ...phoneExercise, nativeClient: undefined }, { window: { agentHQ: api } });
+  await legacyExercise.flush();
+  assert.equal(legacyExercise.button('Launch exercise').props.disabled, true);
+  // Changing a provider on the form is preserved when capabilities refresh.
+  const providerSelect = legacyExercise.all().find((node) => node.type === 'select' && node.props.value === 'opencode');
+  providerSelect.props.onChange({ target: { value: 'claude' } }); await legacyExercise.flush();
+  await legacyExercise.flush();
+  assert.match(legacyExercise.text(legacyExercise.tree), /claude CLI was not found/);
+  legacyExercise.find((node) => node.props?.placeholder === '/home/user/project').props.onChange({ target: { value: '/fixture' } });
+  legacyExercise.find((node) => node.type === 'textarea').props.onChange({ target: { value: 'Inspect the legacy exercise' } });
+  legacyExercise.render();
+  legacyExercise.find((node) => node.type === 'form').props.onSubmit({ preventDefault() {} });
+  legacyExercise.render();
+  assert.equal(legacyExercise.button('Launching…').props.disabled, true);
+  await legacyExercise.flush();
+  for (const label of ['Retry failed launches', 'Cancel remaining dispatch', 'Mark complete', 'Run verification', 'Preview promotion', 'Promote selected result', 'Archive clean loser']) {
+    const button = legacyExercise.button(label);
+    assert.equal(button.props.disabled, false);
+    button.props.onClick(); await legacyExercise.flush();
+    await legacyExercise.flush();
+  }
+  assert.deepEqual(calls.at(-2), ['archiveWorktree', session.hostId, loserId]);
+  legacyExercise.close();
+  exerciseTools.close();
+
   const supported = phoneComponent('PhoneTools.tsx', { ...scoped, state: { ...scoped.state, capabilities: [...scoped.state.capabilities.filter((method) => method !== 'metadata:read'), 'flash:list', 'flash:decide', 'cleanup:preview', 'cleanup:execute', 'cleanup:state', 'cleanup:save-retention', 'diff:files', 'diff:detail', 'diff:hunk', 'diff:inspect'] } });
   supported.button('Tools').props.onClick(); supported.render();
   assert.equal(supported.button('Flash Traffic').props.disabled, false, 'Advertised Flash routes stay available on the phone');

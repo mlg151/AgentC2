@@ -34,7 +34,9 @@ use pairing::Pairing;
 pub use revocations::RevocationLog;
 pub use routes::ConfiguredRoute;
 use terminals::{HostTerminals, TerminalViews};
-pub use terminals::{LiveTerminal, TerminalActionPermit, TerminalTool, Terminals};
+pub use terminals::{
+    LiveTerminal, PhoneExerciseRequest, TerminalActionPermit, TerminalTool, Terminals,
+};
 pub use worktree_review::WorktreeRead;
 
 use std::{
@@ -1142,6 +1144,14 @@ async fn serve_inner(
             if cfg!(target_os = "linux") {
                 bootstrap.capabilities.push("sitrep:local".into());
             }
+            if live_terminals
+                .as_ref()
+                .is_some_and(|terminals| terminals.supports_exercises())
+            {
+                bootstrap
+                    .capabilities
+                    .push(terminals::exercises::RPC.into());
+            }
         }
     }
     let observed = terminal.as_ref();
@@ -2223,8 +2233,11 @@ async fn connection_session(
             Ok(request)
                 if production.is_some()
                     && workspace.is_some()
-                    && live_terminals.is_some()
-                    && terminals::sitrep::RPCS.contains(&request.method.as_str()) =>
+                    && live_terminals.is_some_and(|terminals| {
+                        terminals::sitrep::RPCS.contains(&request.method.as_str())
+                            || (request.method == terminals::exercises::RPC
+                                && terminals.supports_exercises())
+                    }) =>
             {
                 let terminals = live_terminals.unwrap();
                 let authority = DeviceAuthority {
@@ -2239,7 +2252,13 @@ async fn connection_session(
                     _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
                     _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
                     _ = &mut deadline => { close_expired(&mut socket).await; break; }
-                    result = terminals::sitrep::outcome(&request, terminals, ledger, &events_tx, authority, chats) => result,
+                    result = async {
+                        if request.method == terminals::exercises::RPC {
+                            terminals::exercises::outcome(&request, terminals, ledger, &events_tx, authority, chats).await
+                        } else {
+                            terminals::sitrep::outcome(&request, terminals, ledger, &events_tx, authority, chats).await
+                        }
+                    } => result,
                 };
                 tokio::select! {
                     biased;
