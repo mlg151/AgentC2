@@ -90,7 +90,6 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   term.open(container);
   const tools = document.createElement('div');
   tools.setAttribute('aria-label', 'Development URLs');
-  container.before(tools);
   const takeControl = document.createElement('button');
   takeControl.type = 'button';
   takeControl.hidden = true;
@@ -165,6 +164,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
           button.textContent = `Retry :${port}`;
         } finally { button.disabled = false; }
       };
+      if (!tools.isConnected) container.before(tools);
       tools.append(button, field, openButton);
       if (autoForward === true) {
         void (async () => {
@@ -174,10 +174,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
       }
     }
   }
-  const write = data => {
-    feedUrls(data);
-    return new Promise(resolve => term.write(data, resolve));
-  };
+  const write = data => new Promise(resolve => term.write(data, resolve));
   let acceptingInput = false;
   let inputFailed = false;
   let pendingInput = 0;
@@ -343,6 +340,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
       term.resize(frame.cols, frame.rows);
       requestedSize = `${frame.cols}x${frame.rows}`;
       await startup(write(frame.text), 'snapshot write');
+      if (!signal.aborted) feedUrls(frame.text);
       let sequence = frame.sequence;
       while (!signal.aborted) {
         const batch = await startup(invoke('terminal_poll'), 'poll response');
@@ -368,8 +366,8 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
             sequence = event.sequence;
             const bytes = Uint8Array.from(event.bytes);
             const stage = `output write #${sequence}, ${bytes.length} bytes`;
-            // The first write is where macOS stalls: the callback never runs.
-            // A heartbeat separates a wedged parser from a stopped event loop.
+            // Keep link discovery after xterm consumes the chunk. WKWebView
+            // has stalled on the first output write with scanning in this path.
             const stopHeartbeat = frame.diagnostics && !acceptingInput ? heartbeat(stage, setStatus) : () => 0;
             let beats;
             try {
@@ -377,6 +375,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
             } finally {
               beats = stopHeartbeat();
             }
+            if (!signal.aborted) feedUrls(bytes);
             if (frame.diagnostics && !acceptingInput) {
               setStatus(`Waiting for tmux… xterm callback #${sequence} after ${beats} heartbeat${beats === 1 ? '' : 's'}`);
             }
@@ -435,7 +434,9 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
       if (frame.name !== previous.name || frame.attachment !== previous.attachment) {
         detected.clear();
         tools.replaceChildren();
+        tools.remove();
         carry = '';
+        decoder.decode();
       }
     }
   } finally {
