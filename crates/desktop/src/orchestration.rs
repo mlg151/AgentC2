@@ -471,10 +471,10 @@ fn import_recovery(base: &Path, source: &Path) -> Result<(), String> {
 pub struct Orchestration {
     pub centcom: Mutex<CentcomEngine>,
     pub specops: Mutex<SpecopsEngine>,
-    /// Held for the store's lifetime: an exclusive `flock` on `owner.lock`
-    /// so a second preview instance can never open (or race) the same store
-    /// while one is live. The kernel releases it on drop or process exit,
-    /// so a crash cannot leave a stale ownership claim behind.
+    /// Held for the store's lifetime: an exclusive platform file lock on
+    /// `owner.lock` so a second preview instance can never open (or race) the
+    /// same store while one is live. The kernel releases it on drop or process
+    /// exit, so a crash cannot leave a stale ownership claim behind.
     _owner: std::fs::File,
 }
 
@@ -516,19 +516,19 @@ impl Orchestration {
             std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))
                 .map_err(|error| format!("preview directory permissions: {error}"))?;
         }
-        use std::os::unix::fs::OpenOptionsExt;
-        use std::os::unix::io::AsRawFd;
-        let owner = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .mode(0o600)
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let owner = options
             .open(base.join("owner.lock"))
             .map_err(|error| format!("preview owner lock: {error}"))?;
         // Fail closed while any other live instance owns this store: a
         // staged approval is only durable under a single writer.
-        if unsafe { libc::flock(owner.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if owner.try_lock().is_err() {
             return Err(
                 "another preview instance already owns this store; refusing to share it"
                     .to_string(),
