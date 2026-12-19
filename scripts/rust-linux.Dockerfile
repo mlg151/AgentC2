@@ -1,5 +1,5 @@
 FROM node:22-bookworm-slim AS node22
-FROM rust:1.91.1-slim-bookworm
+FROM ubuntu:22.04
 
 COPY --from=node22 /usr/local/bin/node /usr/local/bin/node
 COPY --from=node22 /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
@@ -11,6 +11,12 @@ RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
       libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev patchelf \
       pkg-config wget xdg-utils \
  && apt-get clean
+
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo
+ENV PATH=/usr/local/cargo/bin:$PATH
+RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
+ | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.91.1 \
+ && rustc --version
 
 ENV APPIMAGE_EXTRACT_AND_RUN=1
 WORKDIR /project
