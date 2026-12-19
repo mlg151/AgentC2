@@ -1,5 +1,6 @@
 // Run under disposable Xvfb + dbus with a 1280x1200x24 screen.
 // Pass --deb PACKAGE for bundled assets, or BINARY PWA_BUILD for a source check.
+// AGENTC2_LEGACY_DEB optionally supplies a verified v0.4.19 Debian package for rollback rehearsal.
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
@@ -29,6 +30,12 @@ async function main() {
   assert.ok(binaryArg && assetsArg && !rest.length && process.env.DISPLAY, 'Use --deb PACKAGE or BINARY PWA_BUILD and a disposable Xvfb display.');
   const packaged = binaryArg === '--deb';
   const packagePath = realpathSync(assetsArg);
+  const legacyDeb = process.env.AGENTC2_LEGACY_DEB;
+  if (legacyDeb) {
+    assert.ok(packaged, 'The rollback rehearsal needs both Debian packages.');
+    assert.equal(run('dpkg-deb', '--field', legacyDeb, 'Package'), 'agentc2');
+    assert.equal(run('dpkg-deb', '--field', legacyDeb, 'Version'), '0.4.19');
+  }
   // Missing executables are setup failures, not an unresponsive window.
   for (const tool of ['openbox', 'xprop', 'xwininfo', 'xdotool', 'import', 'convert', 'tesseract', 'tmux', 'python3', ...(packaged ? ['dpkg-deb'] : [])]) {
     const probe = spawnSync(tool, ['--version'], { stdio: 'ignore', timeout: 3000 });
@@ -57,6 +64,7 @@ async function main() {
   const manager = spawn('openbox', [], { stdio: 'ignore' });
   let desktop;
   let legacy;
+  let legacyDesktop;
   let providerPid;
   let worker;
   const workerRequest = (action, fields = {}) => new Promise((resolve, reject) => {
@@ -151,8 +159,25 @@ async function main() {
     reservation.listen(bindPort, '127.0.0.1', () => { reservation.off('error', reject); resolve(); });
   });
   const freePort = () => new Promise((resolve) => reservation.close(resolve));
+  const legacyRead = async (phase) => {
+    if (!legacyDeb) return;
+    const binary = path.join(fixture, 'electron', 'opt', 'AgentC2', 'agentc2');
+    legacyDesktop = spawn(binary, ['--no-sandbox', '--disable-gpu'], { env, stdio: ['ignore', 'ignore', 'inherit'] });
+    try {
+      await until(`v0.4.19 gateway ${phase}`, async () =>
+        await get('/api/v1/state', { Cookie: cookie }) === 200);
+      assert.equal(await get('/api/v1/state'), 401);
+      assert.equal(await get('/companion.html'), 200);
+    } finally {
+      if (legacyDesktop.exitCode === null && legacyDesktop.signalCode === null) legacyDesktop.kill();
+      await until(`v0.4.19 desktop exits ${phase}`, () =>
+        legacyDesktop.exitCode !== null || legacyDesktop.signalCode !== null);
+      await until(`v0.4.19 listener closes ${phase}`, offline);
+    }
+  };
   try {
     if (packaged) run('dpkg-deb', '-x', packagePath, extracted);
+    if (legacyDeb) run('dpkg-deb', '-x', legacyDeb, path.join(fixture, 'electron'));
     await reserve(0);
     port = reservation.address().port;
     await freePort();
@@ -225,13 +250,18 @@ async function main() {
       assert.equal(desktop.exitCode, 0);
     }
 
+    if (legacyDeb) {
+      await legacyRead('before Rust');
+      assert.equal((await health()).bootId, worker.bootId);
+    }
+    const beforeRustAccess = readFileSync(state, 'utf8');
     await reserve(port);
     let window = await start(...production);
     xdotool('windowsize', '--sync', window, '1000', '1040');
     await click(window, 'Remote access');
     await locate(window, 'Could not listen');
     writeFileSync(path.join(evidence, 'native-remote-bind-conflict.png'), screen(window));
-    assert.equal(readFileSync(state, 'utf8'), original);
+    assert.equal(readFileSync(state, 'utf8'), beforeRustAccess);
     const overlap = spawnSync(binary, production, { env, encoding: 'utf8', timeout: 5000 });
     assert.equal(overlap.status, 1);
     assert.match(overlap.stderr, /another process already owns this workspace file/i);
@@ -320,6 +350,14 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     assert.equal(JSON.parse(readFileSync(state)).enabled, true);
     await survivors();
 
+    if (legacyDeb) {
+      await legacyRead('after Rust');
+      const rolledBack = JSON.parse(readFileSync(workspacePath, 'utf8'));
+      assert.ok(rolledBack.deletedSessions.includes(historyKey));
+      assert.equal(existsSync(transcript), false);
+      await survivors();
+      console.log('PASS published Electron 0.4.19 → Rust → Electron 0.4.19 with the same phone credential, live processes, and cleanup tombstone');
+    }
     window = await start(...production);
     xdotool('windowsize', '--sync', window, '1000', '1040');
     await until('same device reconnects after restart', async () => await get('/api/v1/state', { Cookie: cookie }) === 200);
@@ -345,6 +383,7 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
   } finally {
     if (reservation.listening) await freePort();
     if (desktop && exists()) desktop.kill();
+    if (legacyDesktop?.exitCode === null && legacyDesktop.signalCode === null) legacyDesktop.kill();
     manager.kill();
     try { tmux('kill-server'); } catch { /* No fixture server left. */ }
     try {
