@@ -588,10 +588,11 @@ jobs:
           retention-days: 14
 
   rust-linux-candidate:
-    name: Rust Linux candidate (Docker Ubuntu 22.04)
+    name: Rust Linux candidate (Ubuntu 22.04 build, Ubuntu 26.04 upgrade)
     needs: [release-plan]
     if: (needs.release-plan.outputs.rust == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.macos_architecture != 'disabled')) || (github.event_name == 'workflow_dispatch' && (inputs.linux_candidate || inputs.macos_candidate))
-    runs-on: ubuntu-22.04
+    # Published Electron v0.4.19's node-pty requires GLIBC_2.42.
+    runs-on: ubuntu-26.04
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@v7.0.1

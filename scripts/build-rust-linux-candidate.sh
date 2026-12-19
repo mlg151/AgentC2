@@ -65,6 +65,20 @@ done
 cp -- "$rehearsal/updater.key.pub" /packages/REHEARSAL_UPDATER_KEY.pub
 cd /packages
 printf '%s\n' "$AGENTC2_SOURCE_REVISION" > SOURCE_REVISION.txt
-sha256sum -- AgentC2-* REHEARSAL_UPDATER_KEY.pub SOURCE_REVISION.txt > SHA256SUMS.txt
-chown -- "$(stat -c '%u:%g' .)" AgentC2-* REHEARSAL_UPDATER_KEY.pub SOURCE_REVISION.txt SHA256SUMS.txt
+
+unpacked=$(mktemp -d)
+(cd "$unpacked" && "/packages/AgentC2-$version-linux-x86_64.AppImage" --appimage-extract >/dev/null)
+dpkg-deb -x "AgentC2-$version-linux-amd64.deb" "$unpacked/debian"
+for format in squashfs-root debian; do
+  symbols=$(while IFS= read -r -d '' file; do
+    if readelf --file-header "$file" >/dev/null 2>&1; then
+      readelf --version-info "$file"
+    fi
+  done < <(find "$unpacked/$format" -type f -print0) | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -V | tail -n 1)
+  printf '%s requires symbols through %s\n' "$format" "$symbols"
+  test "$(printf '%s\n' "$symbols" GLIBC_2.35 | sort -V | tail -n 1)" = GLIBC_2.35
+done | tee REHEARSAL_LINUX_ABI.txt
+
+sha256sum -- AgentC2-* REHEARSAL_LINUX_ABI.txt REHEARSAL_UPDATER_KEY.pub SOURCE_REVISION.txt > SHA256SUMS.txt
+chown -- "$(stat -c '%u:%g' .)" AgentC2-* REHEARSAL_LINUX_ABI.txt REHEARSAL_UPDATER_KEY.pub SOURCE_REVISION.txt SHA256SUMS.txt
 BUILDER
