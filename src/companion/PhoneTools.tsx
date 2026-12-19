@@ -2,6 +2,7 @@ import { UpdateButton } from '../components/UpdateButton';
 import { CentcomDialog } from '../components/CentcomDialog';
 import { SpecopsDialog } from '../components/SpecopsDialog';
 import { PhoneHistory } from './PhoneHistory';
+import { PhoneOpOrders } from './PhoneOpOrders';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { SettingsDialog } from '../components/SettingsDialog';
 import { ExerciseDialog } from '../components/ExerciseDialog';
@@ -15,7 +16,7 @@ import { situationFor } from '../workspace';
 import type { CompanionState, DiffArtifact, DiffScope, FlashRequest, Inventory, Session, Settings } from '../types';
 import type { CompanionClient } from './client';
 
-type Panel = 'centcom' | 'specops' | 'history' | 'settings' | 'exercise' | 'flash' | 'cleanup' | 'overwatch' | 'sitrep' | 'diff' | 'delete' | null;
+type Panel = 'centcom' | 'specops' | 'history' | 'settings' | 'oporders' | 'exercise' | 'flash' | 'cleanup' | 'overwatch' | 'sitrep' | 'diff' | 'delete' | null;
 
 /** Phone navigation wraps the same validated workflows as the desktop. */
 export function PhoneTools({ client, state, inventory, selected, connected, onSettings, onSelect, onRefresh }: {
@@ -50,6 +51,7 @@ export function PhoneTools({ client, state, inventory, selected, connected, onSe
   const specopsSupported = supports(['specops:list', 'specops:definition', 'specops:configure', 'specops:launch', 'specops:control', 'github:request']);
   const historySupported = supports(['terminal:search']);
   const settingsSupported = supports(['settings:save']);
+  const opOrdersSupported = capabilities?.includes('oporder:list');
   const overwatchSupported = supports(['terminal:previews']);
   const faultSupported = supports(['fault:interrupt-all', 'fault:reset']);
   const unsupportedTools = !updatesSupported || !centcomSupported || !specopsSupported || !historySupported || !settingsSupported || !overwatchSupported || !faultSupported;
@@ -122,7 +124,9 @@ export function PhoneTools({ client, state, inventory, selected, connected, onSe
   }
   return <section className="phone-tools" aria-label="Companion tools">
     <div className="phone-actions"><button aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>Tools</button>{selected ? <button aria-expanded={sessionTools} onClick={() => setSessionTools(!sessionTools)}>Session tools</button> : null}</div>
-    {expanded ? <div className="phone-tool-grid">{updatesSupported ? <UpdateButton /> : null}<button disabled={!connected || !centcomSupported} onClick={() => open('centcom')}>CENTCOM</button><button disabled={!connected || !specopsSupported} onClick={() => open('specops')}>SPECOPS</button><button disabled={!connected || !historySupported} onClick={() => open('history')}>Search history</button><button disabled={!connected || !settingsSupported} onClick={() => open('settings')}>Settings & remote access</button><button disabled={!connected || desktopOnly} onClick={() => open('exercise')}>Joint Exercises</button><button disabled={!connected || !flashSupported} onClick={() => open('flash')}>Flash Traffic</button><button disabled={!connected || !cleanupSupported} onClick={() => open('cleanup')}>Clean up history</button><button disabled={!connected || !overwatchSupported} onClick={() => open('overwatch')}>Overwatch</button><button disabled={!connected || busy || desktopOnly || !faultSupported} onClick={() => { if (window.confirm('Interrupt all sessions flagged by the loop breaker?')) void perform(() => window.agentHQ!.interruptFaults()); }}>Interrupt faulty sessions</button></div> : null}
+    {expanded ? <div className="phone-tool-grid">{updatesSupported ? <UpdateButton /> : null}<button disabled={!connected || !centcomSupported} onClick={() => open('centcom')}>CENTCOM</button><button disabled={!connected || !specopsSupported} onClick={() => open('specops')}>SPECOPS</button><button disabled={!connected || !historySupported} onClick={() => open('history')}>Search history</button><button disabled={!connected || !settingsSupported} onClick={() => open('settings')}>Settings & remote access</button>
+      {opOrdersSupported ? <button disabled={!connected} onClick={() => open('oporders')}>OpOrders</button> : null}
+      <button disabled={!connected || desktopOnly} onClick={() => open('exercise')}>Joint Exercises</button><button disabled={!connected || !flashSupported} onClick={() => open('flash')}>Flash Traffic</button><button disabled={!connected || !cleanupSupported} onClick={() => open('cleanup')}>Clean up history</button><button disabled={!connected || !overwatchSupported} onClick={() => open('overwatch')}>Overwatch</button><button disabled={!connected || busy || desktopOnly || !faultSupported} onClick={() => { if (window.confirm('Interrupt all sessions flagged by the loop breaker?')) void perform(() => window.agentHQ!.interruptFaults()); }}>Interrupt faulty sessions</button></div> : null}
     {selected && sessionTools ? <div className="phone-session-tools">
       <label>Project<input value={project} disabled={busy || !notesReady} onChange={(event) => { setProject(event.target.value); setDirty((current) => ({ ...current, project: true })); }} maxLength={100} /></label>
       <label>Notes & handoff<textarea value={notes} disabled={busy || !notesReady} onChange={(event) => { setNotes(event.target.value); setDirty((current) => ({ ...current, notes: true })); }} rows={4} maxLength={20000} /></label>
@@ -135,6 +139,7 @@ export function PhoneTools({ client, state, inventory, selected, connected, onSe
     {panel === 'specops' && specopsSupported ? <SpecopsDialog settings={state.settings} onClose={close} /> : null}
     {panel === 'history' && historySupported ? <PhoneHistory sessions={sessions} onSelect={(session) => { onSelect(session); close(); }} onClose={close} /> : null}
     {panel === 'settings' && settingsSupported ? <SettingsDialog settings={state.settings} capabilities={capabilities} onSave={async (value) => { await saveSettings(value); }} onExternalSettings={onSettings} onSpecops={() => open('specops')} onClose={close} /> : null}
+    {panel === 'oporders' && opOrdersSupported ? <PhoneOpOrders client={client} settings={state.settings} onClose={close} /> : null}
     {panel === 'exercise' ? <ExerciseDialog settings={state.settings} hostId={selected?.hostId || ''} onLaunched={onRefresh} onClose={close} /> : null}
     {panel === 'cleanup' ? <SessionCleanupDialog settings={state.settings} target={selected} onSave={saveRetention} onClose={close} /> : null}
     {panel === 'overwatch' && overwatchSupported ? <Overwatch sessions={sessions} situation={situationFor({ tabs: [], selectedKey: null, splitKey: null, metadata: state.metadata })} attention={state.attention} onSelect={(session) => { onSelect(session); close(); }} onClose={close} /> : null}

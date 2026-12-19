@@ -8,6 +8,7 @@ mod control;
 mod launch;
 mod ledger;
 mod observer;
+mod oporders;
 mod pairing;
 mod revocations;
 mod routes;
@@ -28,6 +29,7 @@ pub use observer::{
     FlashSession, ImageUploadSession, ObservedTerminal, RenameSession, StopSession,
     WorktreeRequest, WorktreeSession,
 };
+pub use oporders::OpOrderRequest;
 use pairing::Pairing;
 pub use revocations::RevocationLog;
 use terminals::{HostTerminals, TerminalViews};
@@ -232,8 +234,7 @@ fn live_bootstrap(
 ) -> Bootstrap {
     let mut capabilities = bootstrap.capabilities.clone();
     let supports_launch = capabilities.iter().any(|capability| capability == "create");
-    // Reviewed desktop tools have no Rust phone mutation dispatcher. The PWA
-    // keeps supported notes and diff actions, but doesn't offer dead controls.
+    // SitRep, Exercises and Loop Breaker still use the desktop workflow.
     capabilities.push("session-tools:desktop-only".into());
     let Some(workspace) = workspace else {
         return Bootstrap {
@@ -1052,6 +1053,15 @@ async fn serve_inner(
     }
     if control.is_some() {
         bootstrap.capabilities = REMOTE_METHODS.map(str::to_owned).into();
+    }
+    if workspace.is_some()
+        && control
+            .as_ref()
+            .is_some_and(|control| control.oporders.get().is_some())
+    {
+        bootstrap
+            .capabilities
+            .extend(oporders::RPCS.map(str::to_owned));
     }
     if control.is_some() && chat.is_some() {
         bootstrap
@@ -2142,6 +2152,29 @@ async fn connection_session(
                     _ = revocation.changed() => { close_revoked(&mut socket).await; false }
                     _ = stopped.changed() => { close_disabled(&mut socket).await; false }
                     _ = &mut deadline => { close_expired(&mut socket).await; false }
+                    sent = send_outcome(&mut socket, &request.id, outcome) => sent,
+                }
+            }
+            Ok(request) if oporders::RPCS.contains(&request.method.as_str()) => {
+                let authority = DeviceAuthority {
+                    device_id: device_id.clone(),
+                    expires_at,
+                    revocation: revocation.clone(),
+                    stopped: stopped.clone(),
+                    production: production.cloned(),
+                };
+                let outcome = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
+                    _ = &mut deadline => { close_expired(&mut socket).await; break; }
+                    result = oporders::outcome(&request, workspace, ledger, &events_tx, authority, live_terminals.is_some()) => result,
+                };
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => false,
+                    _ = stopped.changed() => false,
+                    _ = &mut deadline => false,
                     sent = send_outcome(&mut socket, &request.id, outcome) => sent,
                 }
             }

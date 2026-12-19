@@ -8,14 +8,14 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::Duration,
 };
 
 use serde_json::{Value, json};
 use tokio::sync::{OnceCell, broadcast, mpsc, watch};
 
-use super::RequestLedger;
+use super::{OpOrderRequest, RequestLedger, oporders};
 use crate::{
     companion_access::{AccessState, InvitationLink, PendingInvitation},
     remote_access::RemoteAccessStore,
@@ -51,6 +51,7 @@ impl RevocationRegistry {
 }
 
 pub struct RemoteControl {
+    pub(super) oporders: OnceLock<Arc<oporders::Handler>>,
     store: Arc<RemoteAccessStore>,
     invitation_dir: PathBuf,
     revocation: Arc<RevocationRegistry>,
@@ -84,6 +85,7 @@ impl RemoteControl {
     ) -> Self {
         let claim_pending = store.access().enabled();
         Self {
+            oporders: OnceLock::new(),
             store,
             invitation_dir,
             revocation,
@@ -101,6 +103,18 @@ impl RemoteControl {
 
     pub fn store(&self) -> &Arc<RemoteAccessStore> {
         &self.store
+    }
+
+    pub fn attach_oporders(
+        &self,
+        handler: impl Fn(&str, OpOrderRequest, &dyn Fn() -> Result<(), String>) -> Result<Value, String>
+        + Send
+        + Sync
+        + 'static,
+    ) -> std::io::Result<()> {
+        self.oporders
+            .set(Arc::new(handler))
+            .map_err(|_| std::io::Error::other("OpOrder handler is already attached"))
     }
 
     pub fn revocation(&self) -> &Arc<RevocationRegistry> {

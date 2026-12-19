@@ -363,9 +363,9 @@ for label, role, action in json.loads(sys.argv[2]):
     req.end(body);
   });
   const get = async (resource, headers) => (await request(resource, headers)).statusCode;
-  const withPhone = async (run) => {
+  const withPhone = async (run, credential = cookie) => {
     const socket = new WebSocket(`ws://127.0.0.1:${port}/api/v1/socket`, {
-      headers: { Host: new URL(saved.url).host, Origin: saved.url, Cookie: cookie },
+      headers: { Host: new URL(saved.url).host, Origin: saved.url, Cookie: credential },
     });
     const messages = on(socket, 'message', { signal: AbortSignal.timeout(20000) });
     const next = async () => JSON.parse((await messages.next()).value[0]);
@@ -430,6 +430,13 @@ for label, role, action in json.loads(sys.argv[2]):
         assert.equal((await page.goto(url)).status(), 200);
         assert.equal(page.url(), url);
         assert.match(await page.title(), /AgentC2/);
+        await page.getByRole('button', { name: 'Tools', exact: true }).click();
+        await page.getByRole('button', { name: 'OpOrders', exact: true }).click();
+        const policies = page.getByRole('dialog', { name: 'OpOrders' });
+        await policies.getByRole('button', { name: 'Preview remote changes' }).click();
+        await policies.getByText('Ready to apply', { exact: true }).waitFor();
+        await page.screenshot({ path: path.join(evidence, 'production-phone-oporders.png') });
+        await policies.getByRole('button', { name: 'Close OpOrders', exact: true }).click();
         await page.locator('.phone-session-row').filter({ hasText: chatTitle }).click();
         await page.getByRole('heading', { name: chatTitle }).waitFor();
         await page.getByRole('button', { name: 'Take control', exact: true }).click();
@@ -1347,6 +1354,66 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     assert.equal(typeof newCookie, 'string');
     assert.equal(await get('/api/v1/state', { Cookie: newCookie }), 200);
     assert.equal((await postPair()).statusCode, 401);
+
+    const policyRepository = path.join(fixture, 'policy-repository');
+    git('init', '-b', 'main', policyRepository);
+    const policy = { version: 1, id: 'phone-review', hostId: 'local', repository: policyRepository,
+      enabled: false, instructions: 'Reviewed from the fixture phone', overrides: { codex: '', claude: '', antigravity: '' }, mcp: [] };
+    const instructions = path.join(policyRepository, 'AGENTS.md');
+    const approve = (draft) => withPhone(async (connected, rpc) => {
+      assert.ok(connected.capabilities.includes('oporder:enroll'));
+      const preview = await rpc('oporder:preview', [draft]);
+      assert.equal(preview.ready, true);
+      return preview.revision;
+    });
+    const cancelled = await approve(policy);
+    await withPhone(async (_connected, rpc, reply) => {
+      await rpc('oporder:cancel', []);
+      assert.match((await reply('oporder:enroll', [policy, cancelled])).error, /approval expired or was cancelled/);
+    });
+    const stale = await approve(policy);
+    await withPhone(async (_connected, _rpc, reply) => {
+      const changed = { ...policy, instructions: 'Changed after review' };
+      assert.match((await reply('oporder:enroll', [changed, stale])).error, /approval expired or was cancelled/);
+    });
+    const revision = await approve(policy);
+    await withPhone(async (_connected, _rpc, reply) => {
+      assert.match((await reply('oporder:enroll', [policy, revision])).error, /approval expired or was cancelled/);
+    }, newCookie);
+    assert.equal(existsSync(instructions), false);
+    await withPhone(async (_connected, rpc, reply) => {
+      const command = randomUUID();
+      const enrolled = await rpc('oporder:enroll', [policy, revision], command);
+      const [order] = enrolled.opOrders;
+      assert.deepEqual(order, { ...policy, enabled: true });
+      const presets = JSON.stringify(enrolled.presets);
+      for (const privateValue of [presetCommand, presetArgument, presetInstructions]) assert.ok(!presets.includes(privateValue));
+      const originalInstructions = readFileSync(instructions, 'utf8');
+      assert.match(originalInstructions, /Reviewed from the fixture phone/);
+      assert.deepEqual(await rpc('oporder:enroll', [policy, revision], command), enrolled);
+      assert.equal(readFileSync(instructions, 'utf8'), originalInstructions);
+      writeFileSync(instructions, originalInstructions.replace(policy.instructions, 'An operator changed this section'));
+      const conflict = await rpc('oporder:preview', [policy]);
+      assert.equal(conflict.ready, false);
+      assert.ok(conflict.changes.some((entry) => entry.path === 'AGENTS.md' && entry.status === 'conflict'));
+      assert.match((await reply('oporder:enroll', [policy, conflict.revision])).error, /approval expired or was cancelled/);
+      assert.match(readFileSync(instructions, 'utf8'), /An operator changed this section/);
+      writeFileSync(instructions, originalInstructions);
+      assert.match((await reply('oporder:save', [policy, false])).error, /changed; reload/);
+      assert.deepEqual((await rpc('oporder:save', [order, false])).opOrders, [policy]);
+    });
+    if (remoteFixture) await withPhone(async (_connected, rpc) => {
+      const remotePolicy = { ...policy, id: 'phone-ssh-review', hostId: 'primary', repository: remoteFixture.repository };
+      const preview = await rpc('oporder:preview', [remotePolicy]);
+      assert.equal(preview.ready, true);
+      const enrolled = await rpc('oporder:enroll', [remotePolicy, preview.revision]);
+      const row = enrolled.opOrders.find((entry) => entry.id === remotePolicy.id);
+      assert.deepEqual(row, { ...remotePolicy, enabled: true });
+      const remoteInstructions = run('ssh', ...sshArgs(), `cat ${shellWord(`${remoteFixture.repository}/AGENTS.md`)}`);
+      assert.match(remoteInstructions, /Reviewed from the fixture phone/);
+      assert.deepEqual((await rpc('oporder:save', [row, true])).opOrders, [policy]);
+      console.log('PASS phone OpOrder applies only to the reviewed SSH checkout');
+    });
     await checkPhoneUi(newCookie, transcriptBefore.session.title, terminalName, title);
     assert.equal(readFileSync(transcript, 'utf8'), history);
     await closeDialog(window); // Hide the consumed link before opening the device list.
@@ -1425,6 +1492,13 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     xdotool('windowsize', '--sync', window, '1000', '1040');
     await until('same device reconnects after restart', async () => await get('/api/v1/state', { Cookie: cookie }) === 200);
     assert.equal(await get('/api/v1/state', { Cookie: newCookie }), 401);
+    await withPhone(async (_connected, rpc, reply) => {
+      assert.deepEqual(await rpc('oporder:list', []), [policy]);
+      assert.match((await reply('oporder:enroll', [policy, revision])).error, /enrollment has changed/);
+      assert.deepEqual((await rpc('oporder:save', [policy, true])).opOrders, []);
+      assert.match(readFileSync(instructions, 'utf8'), /Reviewed from the fixture phone/);
+    });
+    console.log('PASS phone OpOrder approval, cancellation, request replay, pause, restart, and removal');
     await until('desktop shares one production terminal client', () =>
       tmux('list-clients', '-t', terminalId, '-F', '#{client_name}').split('\n').filter(Boolean).length === 1);
     await withPhone(async (_connected, rpc) => {

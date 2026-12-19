@@ -1936,6 +1936,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )),
                 Some(workspace),
             ) => {
+                let reviews = Arc::clone(app.state::<Arc<oporders::OpOrders>>().inner());
+                let oporder_store = Arc::clone(&workspace);
+                let oporder_cleanup = cleanup_service.clone();
+                control.attach_oporders(move |device, request, authorize| {
+                    reviews.phone_action(
+                        &oporder_store,
+                        oporder_cleanup.as_deref(),
+                        device,
+                        request,
+                        authorize,
+                    )
+                })?;
                 // An unpackaged source launch can use the same built asset folder.
                 let assets = std::env::var_os("AGENTC2_COMPANION_BUILD").map_or_else(
                     || {

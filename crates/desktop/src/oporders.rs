@@ -5,14 +5,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use agentc2_core::{cleanup::CleanupService, terminal::Route, workspace_store::WorkspaceStore};
+use agentc2_core::{
+    cleanup::CleanupService, companion_gateway::OpOrderRequest, terminal::Route,
+    workspace_store::WorkspaceStore,
+};
 use serde_json::{Value, json};
 
 use crate::{WorkspaceHandle, cleanup::run_oporder_helper};
 
 #[derive(Default)]
 pub struct OpOrders {
-    review: Mutex<Option<Review>>,
+    review: Mutex<HashMap<String, Review>>,
     connection: Mutex<Connection>,
 }
 
@@ -164,6 +167,45 @@ fn orders(document: &Value) -> impl Iterator<Item = &Value> {
         .flatten()
 }
 
+fn phone_order(order: &Value) -> Value {
+    fn text(value: &Value) -> &str {
+        value.as_str().unwrap_or_default()
+    }
+    let mcp: Vec<_> = order["mcp"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|server| {
+            json!({
+                "name": server["name"],
+                "transport": server["transport"],
+                "providers": server["providers"].as_array().cloned().unwrap_or_else(|| {
+                    vec![json!("codex"), json!("claude"), json!("antigravity"), json!("opencode")]
+                }),
+                "command": text(&server["command"]),
+                "args": server["args"].as_array().cloned().unwrap_or_default(),
+                "url": text(&server["url"]),
+                "env": server["env"].as_array().cloned().unwrap_or_default(),
+                "headers": server["headers"].as_object().cloned().unwrap_or_default(),
+            })
+        })
+        .collect();
+    json!({
+        "version": 1,
+        "id": order["id"],
+        "hostId": order["hostId"],
+        "repository": order["repository"],
+        "enabled": order["enabled"] == true,
+        "instructions": text(&order["instructions"]),
+        "overrides": {
+            "codex": text(&order["overrides"]["codex"]),
+            "claude": text(&order["overrides"]["claude"]),
+            "antigravity": text(&order["overrides"]["antigravity"]),
+        },
+        "mcp": mcp,
+    })
+}
+
 struct Review {
     settings: Value,
     order: Value,
@@ -172,7 +214,7 @@ struct Review {
 }
 
 impl OpOrders {
-    fn dispatch_gate(&self) -> io::Result<MutexGuard<'_, Option<Review>>> {
+    fn dispatch_gate(&self) -> io::Result<MutexGuard<'_, HashMap<String, Review>>> {
         self.review
             .lock()
             .map_err(|_| io::Error::other("OpOrder review is unavailable"))
@@ -181,11 +223,23 @@ impl OpOrders {
     fn preview(
         &self,
         document: &Value,
+        order: Value,
+        run: impl FnOnce(Value) -> io::Result<Value>,
+    ) -> io::Result<Value> {
+        self.preview_for("", document, order, &|| Ok(()), run)
+    }
+
+    fn preview_for(
+        &self,
+        owner: &str,
+        document: &Value,
         mut order: Value,
+        authorize: &dyn Fn() -> Result<(), String>,
         run: impl FnOnce(Value) -> io::Result<Value>,
     ) -> io::Result<Value> {
         let mut slot = self.dispatch_gate()?;
-        *slot = None;
+        authorize().map_err(io::Error::other)?;
+        slot.retain(|key, review| key != owner && review.expires > Instant::now());
         if !order.is_object() {
             return Err(io::Error::other("Invalid OpOrder"));
         }
@@ -197,18 +251,22 @@ impl OpOrders {
                 .as_str()
                 .filter(|value| valid_revision(value))
                 .ok_or_else(|| io::Error::other("Host returned an invalid OpOrder preview"))?;
-            *slot = Some(Review {
-                settings: document["settings"].clone(),
-                order,
-                revision: revision.to_owned(),
-                expires: Instant::now() + Duration::from_secs(300),
-            });
+            authorize().map_err(io::Error::other)?;
+            slot.insert(
+                owner.to_owned(),
+                Review {
+                    settings: document["settings"].clone(),
+                    order,
+                    revision: revision.to_owned(),
+                    expires: Instant::now() + Duration::from_secs(300),
+                },
+            );
         }
         Ok(result)
     }
 
     fn cancel(&self) -> io::Result<()> {
-        *self.dispatch_gate()? = None;
+        self.dispatch_gate()?.remove("");
         Ok(())
     }
 
@@ -218,9 +276,29 @@ impl OpOrders {
         revision: &str,
         run: impl Fn(&Value, Value) -> io::Result<Value>,
     ) -> io::Result<Value> {
+        self.apply_for("", store, revision, None, &|| Ok(()), run)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_for(
+        &self,
+        owner: &str,
+        store: &WorkspaceStore,
+        revision: &str,
+        mut expected: Option<Value>,
+        authorize: &dyn Fn() -> Result<(), String>,
+        run: impl Fn(&Value, Value) -> io::Result<Value>,
+    ) -> io::Result<Value> {
         let mut slot = self.dispatch_gate()?;
+        authorize().map_err(io::Error::other)?;
+        if let Some(order) = &mut expected {
+            if !order.is_object() || !valid_revision(revision) {
+                return Err(io::Error::other("Preview this OpOrder before enrollment"));
+            }
+            order["enabled"] = json!(true);
+        }
         // Consumption happens before every possible error, including recovery.
-        let reviewed = slot.take();
+        let reviewed = slot.remove(owner);
         let document = store.current_document()?;
         let records = store.oporder_apply_records()?;
         let mut matching = records
@@ -233,19 +311,27 @@ impl OpOrders {
             ));
         }
         if let Some(record) = exact {
-            if reviewed
+            if expected
                 .as_ref()
-                .is_some_and(|review| review.order != record["order"])
+                .is_some_and(|order| order != &record["order"])
+                || reviewed
+                    .as_ref()
+                    .is_some_and(|review| review.order != record["order"])
             {
                 return Err(io::Error::other(
                     "OpOrder recovery revision belongs to a different order",
                 ));
             }
             // A durable intent is authority to read, never authority to sync again.
+            authorize().map_err(io::Error::other)?;
             return self.recover_apply(store, &record, &run);
         }
         let review = reviewed
-            .filter(|review| review.revision == revision && review.expires > Instant::now())
+            .filter(|review| {
+                review.revision == revision
+                    && review.expires > Instant::now()
+                    && expected.as_ref().is_none_or(|order| &review.order == order)
+            })
             .ok_or_else(|| {
                 io::Error::other("OpOrder approval expired or was cancelled; preview again")
             })?;
@@ -273,6 +359,7 @@ impl OpOrders {
                 "OpOrder apply is unresolved at revision {pending}; recover that exact revision without replay"
             )));
         }
+        authorize().map_err(io::Error::other)?;
         let record = store.begin_oporder_apply(
             existing.as_ref(),
             &review.settings,
@@ -331,6 +418,11 @@ impl OpOrders {
         let order = &record["order"];
         let next = WorkspaceStore::settings_with_oporder(&record["settings"], order.clone())?;
         let document = store.current_document()?;
+        if record["committed"] == true && document["settings"] != next {
+            return Err(io::Error::other(
+                "The recovered OpOrder enrollment has changed",
+            ));
+        }
         // Check the route's settings before contacting the host. A changed host
         // configuration must not turn recovery into a read of a different host.
         if document["settings"] != record["settings"] && document["settings"] != next {
@@ -426,19 +518,103 @@ impl OpOrders {
     }
 
     fn pause(&self, store: &WorkspaceStore, id: &Value) -> io::Result<Value> {
-        let mut review = self.dispatch_gate()?;
+        self.change_enrollment(store, id, None, false, &|| Ok(()))
+    }
+
+    pub(super) fn phone_action(
+        &self,
+        store: &WorkspaceStore,
+        cleanup: Option<&CleanupService>,
+        device: &str,
+        action: OpOrderRequest,
+        authorize: &dyn Fn() -> Result<(), String>,
+    ) -> Result<Value, String> {
+        let writes_settings = matches!(
+            action,
+            OpOrderRequest::Enroll { .. } | OpOrderRequest::Save { .. }
+        );
+        let run = || -> io::Result<Value> {
+            match action {
+                OpOrderRequest::List => {
+                    authorize().map_err(io::Error::other)?;
+                    let document = store.current_document()?;
+                    Ok(Value::Array(orders(&document).map(phone_order).collect()))
+                }
+                OpOrderRequest::Preview(order) => {
+                    let document = store.current_document()?;
+                    self.preview_for(device, &document, order, authorize, |payload| {
+                        run_oporder_helper(&document, payload)
+                    })
+                }
+                OpOrderRequest::Enroll { order, revision } => self.apply_for(
+                    device,
+                    store,
+                    &revision,
+                    Some(order),
+                    authorize,
+                    run_oporder_helper,
+                ),
+                OpOrderRequest::Save { previous, remove } => self.change_enrollment(
+                    store,
+                    &previous["id"],
+                    Some(&previous),
+                    remove,
+                    authorize,
+                ),
+                OpOrderRequest::Cancel => {
+                    let mut reviews = self.dispatch_gate()?;
+                    authorize().map_err(io::Error::other)?;
+                    reviews.remove(device);
+                    Ok(Value::Null)
+                }
+            }
+        };
+        let run = || run().map_err(|error| error.to_string());
+        match (writes_settings, cleanup) {
+            (true, Some(cleanup)) => cleanup.with_settings_gate(run),
+            _ => run(),
+        }
+    }
+
+    fn change_enrollment(
+        &self,
+        store: &WorkspaceStore,
+        id: &Value,
+        previous: Option<&Value>,
+        remove: bool,
+        authorize: &dyn Fn() -> Result<(), String>,
+    ) -> io::Result<Value> {
+        let mut reviews = self.dispatch_gate()?;
         let document = store.current_document()?;
-        let mut order = orders(&document)
-            .find(|order| &order["id"] == id)
-            .cloned()
+        let mut settings = document["settings"].clone();
+        let saved = settings["opOrders"]
+            .as_array_mut()
             .ok_or_else(|| io::Error::other("Unknown OpOrder"))?;
-        let id = id.as_str().unwrap_or_default();
-        order["enabled"] = json!(false);
-        let settings = &document["settings"];
-        let next = WorkspaceStore::settings_with_oporder(settings, order.clone())?;
-        store.save_oporder_state(settings, Some(&next), &order, None)?;
-        *review = None;
-        if let Ok(mut connection) = self.connection.lock() {
+        let index = saved
+            .iter()
+            .position(|order| &order["id"] == id)
+            .ok_or_else(|| io::Error::other("Unknown OpOrder"))?;
+        if previous.is_some_and(|previous| previous != &phone_order(&saved[index])) {
+            return Err(io::Error::other("OpOrder changed; reload before saving"));
+        }
+        let order = if remove {
+            saved.remove(index)
+        } else {
+            saved[index]["enabled"] = json!(false);
+            saved[index].clone()
+        };
+        if store.oporder_apply_records()?.iter().any(|record| {
+            record["id"] == order["id"]
+                && (record["state"] != "applied" || record["committed"] != true)
+        }) {
+            return Err(io::Error::other(
+                "Recover the unresolved OpOrder apply before changing its enrollment",
+            ));
+        }
+        authorize().map_err(io::Error::other)?;
+        store.save_oporder_state(&document["settings"], Some(&settings), &order, None)?;
+        reviews.clear();
+        if let (Some(id), Ok(mut connection)) = (order["id"].as_str(), self.connection.lock()) {
             connection.synced.remove(id);
         }
         Ok(Value::Null)
@@ -652,6 +828,63 @@ pub async fn oporder_tool(
 mod tests {
     use super::*;
     use std::{cell::Cell, fs, process::Command};
+
+    #[test]
+    fn phone_changes_only_the_reviewed_enrollment_on_the_current_workspace() {
+        let fixture = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::open(&fixture.path().join("workspace.json")).unwrap();
+        let document = store.current_document().unwrap();
+        let policy = json!({
+            "version": 1, "id": "fixture", "hostId": "default", "repository": "/tmp/example",
+            "enabled": true, "privateExtension": "workspace only", "mcp": [{
+                "name": "fixture", "transport": "stdio", "command": "fixture", "env": ["TOKEN_NAME"],
+                "privateExtension": "workspace only"
+            }]
+        });
+        let settings =
+            WorkspaceStore::settings_with_oporder(&document["settings"], policy).unwrap();
+        store.save_settings(&settings).unwrap();
+        let orders = OpOrders::default();
+        let list = || {
+            orders
+                .phone_action(&store, None, "phone", OpOrderRequest::List, &|| Ok(()))
+                .unwrap()
+        };
+        let previous = list()[0].clone();
+        assert!(previous.get("privateExtension").is_none());
+        assert!(previous["mcp"][0].get("privateExtension").is_none());
+        assert_eq!(previous["mcp"][0]["env"], json!(["TOKEN_NAME"]));
+        let save = |previous, remove, authorized: bool| {
+            orders.phone_action(
+                &store,
+                None,
+                "phone",
+                OpOrderRequest::Save { previous, remove },
+                &|| {
+                    if authorized {
+                        Ok(())
+                    } else {
+                        Err("Device revoked".into())
+                    }
+                },
+            )
+        };
+        assert_eq!(
+            save(previous.clone(), false, false).unwrap_err(),
+            "Device revoked"
+        );
+        assert_eq!(list()[0]["enabled"], true);
+        save(previous.clone(), false, true).unwrap();
+        let paused = list()[0].clone();
+        assert_eq!(paused["enabled"], false);
+        assert_eq!(
+            store.current_document().unwrap()["settings"]["opOrders"][0]["privateExtension"],
+            "workspace only"
+        );
+        assert!(save(previous, true, true).unwrap_err().contains("changed"));
+        save(paused, true, true).unwrap();
+        assert_eq!(list(), json!([]));
+    }
 
     #[test]
     fn local_oporder_reconnect_reports_owned_drift_and_pause_fences_reviews() {
