@@ -33,6 +33,11 @@ bounded() {
     if (run.error || run.signal) console.error(`${command}: ${run.error?.code ?? run.signal}`);
     process.exitCode = run.status ?? 1;' "$@"
 }
+stop_app() {
+  kill -KILL "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  pid=''
+}
 cleanup() {
   local status=$? id
   if [[ -n $pid ]]; then
@@ -41,8 +46,7 @@ cleanup() {
       # screen-recording permission.
       bounded 10 screencapture -x -l "$id" "$evidence/$format-failure.png" 2>"$evidence/$format-capture.log" || true
     fi
-    kill -KILL "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
+    stop_app
   fi
   bounded 10 "${server[@]}" kill-server 2>/dev/null || true
   if ((mounted)); then bounded 20 hdiutil detach "$mount" || return 1; fi
@@ -125,7 +129,11 @@ default:
 }
 SWIFT
 echo 'Checking desktop input permissions'
-bounded 15 "$fixture/window-probe" preflight
+can_drive=1
+if ! bounded 15 "$fixture/window-probe" preflight >"$evidence/input-permissions.log" 2>&1; then
+  can_drive=0
+  cat "$evidence/input-permissions.log" >&2
+fi
 {
   if [[ $(tput -T xterm-256color smcup 2>/dev/null) == *$'\033[?1049h'* ]]; then echo 'smcup marker=yes'; else echo 'smcup marker=no'; fi
   if [[ $(tput -T xterm-256color smkx 2>/dev/null) == *$'\033[?1h\033='* ]]; then echo 'smkx marker=yes'; else echo 'smkx marker=no'; fi
@@ -175,6 +183,12 @@ for format in dmg zip; do
   done
   if [[ ! $before =~ $dimensions ]]; then
     echo "$format preview did not attach one macOS tmux client (pid/width/height: '$before')" >&2; exit 1
+  fi
+  printf 'PASS %s preview mapped and attached a native tmux client on %s (%s)\n' "$format" "$(uname -m)" "$before" | tee "$evidence/$format-launch.txt"
+  if ((!can_drive)); then
+    stop_app
+    "${server[@]}" kill-session -t "=$session"
+    continue
   fi
   client_pid=${BASH_REMATCH[1]} cols=${BASH_REMATCH[2]} rows=${BASH_REMATCH[3]}
   # 100x30 is the attachment seed, but may also be the initial fit on this
@@ -227,8 +241,11 @@ for format in dmg zip; do
     echo "$format native keyboard input did not reach the macOS tmux pane; see $evidence/$format-pane.txt" >&2; exit 1
   fi
   printf 'PASS %s preview mapped, typed into tmux, and resized the PTY on %s\n' "$format" "$(uname -m)"
-  kill -KILL "$pid"
-  wait "$pid" 2>/dev/null || true
-  pid=''
+  stop_app
   "${server[@]}" kill-session -t "=$session"
 done
+
+if ((!can_drive)); then
+  echo 'Native keyboard and resize checks require desktop input permissions' >&2
+  exit 1
+fi

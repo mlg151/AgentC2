@@ -6,6 +6,11 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      macos_candidate:
+        description: Rehearse Rust DMG and ZIP on Intel and Apple Silicon
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -483,6 +488,60 @@ jobs:
         with:
           name: Rust-Packaged-QA-${{ matrix.platform }}-${{ matrix.arch }}
           path: test-results/rust-*/
+          retention-days: 14
+
+  rust-macos-candidate:
+    name: Rust macOS candidate (${{ matrix.arch }})
+    if: github.event_name == 'workflow_dispatch' && inputs.macos_candidate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            arch: x64
+          - runner: macos-15
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+          architecture: ${{ matrix.arch }}
+      - name: Verify native runner architecture and install tmux
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          node -e "if (process.arch !== process.env.TARGET_ARCH) throw Error('Native Node architecture mismatch')"
+          command -v tmux || brew install tmux
+      - run: npm ci --ignore-scripts
+      - name: Build DMG with the pinned Rust toolchain
+        run: |
+          export CARGO_HOME="$RUNNER_TEMP/rust/cargo" RUSTUP_HOME="$RUNNER_TEMP/rust/rustup"
+          ./scripts/setup-rust-preview.sh
+          export PATH="$CARGO_HOME/bin:$PATH"
+          npm run build:rust-preview
+          cd crates/desktop
+          npx tauri build --debug --features preview --bundles app,dmg -- --locked
+      - name: Run the installed DMG and ZIP terminal checks
+        run: .github/scripts/test-rust-macos.sh target/debug/bundle
+      - name: Retain the tested archives and hashes
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Rust-Mac-Candidate-${{ matrix.arch }}
+          path: ${{ runner.temp }}/rust-tested-packages/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload packaged runtime diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Rust-Mac-Candidate-QA-${{ matrix.arch }}
+          path: test-results/rust-macos/
           retention-days: 14
 
   coverage:
