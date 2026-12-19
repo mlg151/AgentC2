@@ -696,7 +696,10 @@ for label, role, action in json.loads(sys.argv[2]):
       assert.equal(await get('/api/v1/state'), 401);
       assert.equal((await health()).bootId, worker.bootId);
       if (process.env.AGENTC2_PREVIEW_REQUIRE_UPDATES === '1') {
-        nativeControls(window, [['Updates', 'PUSH_BUTTON', 'click'], ['Close', 'PUSH_BUTTON', 'click']]);
+        await click(window, 'Updates');
+        await locate(window, 'Application updates');
+        writeFileSync(path.join(evidence, 'native-signed-updates.png'), screen(window));
+        shortcut(window, 'Escape');
         console.log('PASS installed Rust AppImage exposes the native signed update dialog');
       }
       shortcut(window, 'ctrl+q');
@@ -1424,14 +1427,23 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     });
     writeFileSync(path.join(evidence, 'native-terminal-control.png'), screen(window));
     console.log('PASS shared production terminal handles, I/O, resize, ownership handoff, and non-destructive detach');
-    await click(window, 'Remote access');
+    if (appImageUpgrade) nativeControls(window, [['Remote access', 'PUSH_BUTTON', 'click']]);
+    else await click(window, 'Remote access');
     await locate(window, 'Gateway running');
-    await click(window, 'Enable remote access');
-    await click(window, 'Apply remote access');
+    if (appImageUpgrade) {
+      nativeControls(window, [
+        ['Enable remote access', 'CHECK_BOX', 'click'],
+        ['Apply remote access', 'PUSH_BUTTON', 'click'],
+      ]);
+    } else {
+      await click(window, 'Enable remote access');
+      await click(window, 'Apply remote access');
+    }
     await until('native disable retires the gateway', offline);
     assert.equal(JSON.parse(readFileSync(state)).enabled, false);
     await survivors();
-    await click(window, 'Quit AgentC2', true);
+    if (appImageUpgrade) shortcut(window, 'ctrl+q');
+    else await click(window, 'Quit AgentC2', true);
     await until('restarted desktop quits', () => !exists());
     assert.equal(desktop.exitCode, 0);
     await survivors();
