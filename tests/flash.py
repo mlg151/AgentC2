@@ -94,6 +94,19 @@ class Flash(unittest.TestCase):
         result = subprocess.run(["python3", str(self.hook), "claude", "hook"], input=json.dumps(payload), text=True, capture_output=True, timeout=5)
         self.assertEqual(result.stdout, "", "Oversized action must fall through to native prompt")
 
+    def test_terminal_generation_is_rechecked_before_recording_a_decision(self):
+        process, request_id = self.request()
+        self.scope["run"] = lambda args, **_: types.SimpleNamespace(
+            returncode=0, stdout=f"$2|123|456|{self.name}|claude||0\n" if args[1] == "display-message" else "")
+        decision = {"name": self.name, "id": request_id, "decision": "deny",
+                    "expectedTerminal": {"target": "$2", "server": 123, "created": 455}}
+        with self.assertRaisesRegex(ValueError, "Managed terminal changed"):
+            self.scope["flash_decide"](decision)
+        self.assertEqual(self.scope["flash_list"]({})[0]["state"], "pending")
+        decision["expectedTerminal"]["created"] = 456
+        self.scope["flash_decide"](decision)
+        self.assertEqual(json.loads(process.communicate(timeout=5)[0])["hookSpecificOutput"]["decision"]["behavior"], "deny")
+
 
 if __name__ == "__main__":
     unittest.main()

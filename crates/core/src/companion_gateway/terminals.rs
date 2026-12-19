@@ -33,6 +33,10 @@ use super::{
     worktree_review::WorktreeRead,
 };
 
+mod tools;
+pub use tools::TerminalTool;
+use tools::{FlashCache, RunTerminalTool};
+
 pub(super) const RPCS: [&str; 9] = [
     "terminal:open",
     "terminal:ready",
@@ -44,7 +48,7 @@ pub(super) const RPCS: [&str; 9] = [
     "terminal:resize",
     "terminal:close",
 ];
-pub(super) const LIFECYCLE_RPCS: [&str; 2] = ["stop", "interrupt"];
+pub(super) const LIFECYCLE_RPCS: [&str; 4] = ["stop", "interrupt", "flash:decide", "image:upload"];
 const VIEWS_PER_SOCKET: usize = 4;
 
 /// A live, shared attachment. Its writer owns the actual PTY. Dropping the
@@ -129,6 +133,9 @@ pub struct Terminals {
     create: Box<LaunchSession>,
     review_worktree: Box<ReviewWorktree>,
     worktree_reads: Arc<Semaphore>,
+    run_tool: Box<RunTerminalTool>,
+    tool_slots: Arc<Semaphore>,
+    flash: AsyncMutex<FlashCache>,
 }
 
 #[derive(Clone)]
@@ -154,6 +161,10 @@ impl Terminals {
         + Send
         + Sync
         + 'static,
+        run_tool: impl Fn(Option<(String, u16)>, TerminalTool) -> Result<Value, String>
+        + Send
+        + Sync
+        + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
             workspace,
@@ -165,6 +176,9 @@ impl Terminals {
             create: Box::new(create),
             review_worktree: Box::new(review_worktree),
             worktree_reads: Arc::new(Semaphore::new(4)),
+            run_tool: Box::new(run_tool),
+            tool_slots: Arc::new(Semaphore::new(4)),
+            flash: AsyncMutex::default(),
         })
     }
 
@@ -456,12 +470,18 @@ impl Terminals {
     }
 
     pub(super) async fn lifecycle(
-        &self,
+        self: &Arc<Self>,
         source: &Arc<LiveTerminal>,
         client_id: &str,
-        operation: &str,
+        request: &Request,
         authority: &DeviceAuthority,
     ) -> Result<Option<Value>, String> {
+        let operation = request.method.as_str();
+        if matches!(operation, "flash:decide" | "image:upload") {
+            return self
+                .tool_action(source, client_id, request, authority)
+                .await;
+        }
         let args = match operation {
             "stop" => vec!["kill-session", "-t", source.identity.target()],
             "interrupt" => vec!["send-keys", "-t", source.identity.target(), "C-c"],
@@ -607,6 +627,33 @@ impl TerminalViews {
                     && source.source.name == name
                     && source.observer().status().3.is_none()
             })
+    }
+
+    pub(super) fn mutation_target(
+        &self,
+        request: &Request,
+    ) -> Result<Option<Arc<LiveTerminal>>, &'static str> {
+        let target = match (request.method.as_str(), request.args.as_slice()) {
+            ("image:upload", [Value::String(id), Value::String(_)]) => self
+                .views
+                .iter()
+                .find(|(_, view)| view.id() == Some(id.as_str()))
+                .map(|(source, _)| source),
+            ("image:upload", _) => return Err("Invalid terminal image upload"),
+            ("flash:decide", [decision]) => {
+                let host = decision["hostId"]
+                    .as_str()
+                    .ok_or("Invalid Flash Traffic host")?;
+                let name = decision["name"]
+                    .as_str()
+                    .ok_or("Invalid Flash Traffic terminal")?;
+                self.find(host, name)
+            }
+            ("flash:decide", _) => return Err("Invalid Flash Traffic decision"),
+            (_, [Value::String(name), Value::String(host)]) => self.find(host, name),
+            _ => return Err("Invalid terminal action"),
+        };
+        Ok(target.cloned())
     }
 
     pub(super) async fn drain(&mut self, socket: &mut WebSocket, terminals: &Terminals) -> bool {

@@ -225,7 +225,7 @@ pub type ImageUploadSession = tokio::sync::mpsc::UnboundedSender<(
 )>;
 
 /// The deployed `TMUX_NAME`: a managed session name and nothing else.
-fn valid_session_name(value: &str) -> bool {
+pub(super) fn valid_session_name(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.starts_with(b"hq-")
         && bytes.len() == 15
@@ -247,7 +247,7 @@ const MAX_COMPANION_PNG_B64: usize = 1_048_576;
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const PNG_IEND: [u8; 12] = [0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
 
-fn decode_companion_png(encoded: &str) -> Result<String, String> {
+pub(super) fn decode_companion_png(encoded: &str) -> Result<String, String> {
     let invalid = || "Select a PNG image no larger than 768 KiB".to_owned();
     if encoded.is_empty()
         || encoded.len() > MAX_COMPANION_PNG_B64

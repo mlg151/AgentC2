@@ -57,6 +57,18 @@ def flash_unit(name):
             and (HOOK_ROOT / name / "hook.py").is_file())
 
 
+def flash_matches_terminal(name, expected):
+    if not isinstance(expected, dict):
+        return False
+    target, server, created = (expected.get(field) for field in ("target", "server", "created"))
+    if (not isinstance(target, str) or not re.fullmatch(r"\$[0-9]{1,10}", target)
+            or type(server) is not int or server <= 0 or type(created) is not int or created <= 0):
+        return False
+    fields = "#{session_id}|#{pid}|#{session_created}|#{session_name}|#{@hq_provider}|#{@hq_chat_session_id}|#{pane_dead}"
+    result = run(["tmux", "display-message", "-p", "-t", target, fields], timeout=3)
+    return result.returncode == 0 and result.stdout.rstrip("\n").split("|") == [target, str(server), str(created), name, "claude", "", "0"]
+
+
 def flash_save(stream, value):
     stream.seek(0)
     stream.truncate()
@@ -125,6 +137,10 @@ def flash_decide(payload):
             raise ValueError("Permission request already has a different decision")
         if value.get("state") != "pending" or not flash_unit(name):
             raise ValueError("Permission request expired or is no longer live")
+        # Rust's live companion supplies the generation bound to its shared
+        # terminal view. Older desktops and the preview keep their v1 call.
+        if "expectedTerminal" in payload and not flash_matches_terminal(name, payload["expectedTerminal"]):
+            raise ValueError("Managed terminal changed; refresh permission requests")
         value["decision"] = decision
         value["state"] = "submitted"
         value["submittedAt"] = time.time()

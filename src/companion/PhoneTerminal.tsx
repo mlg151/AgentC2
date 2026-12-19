@@ -118,12 +118,15 @@ export function PhoneTerminal({ client, session, connected, onResume, onRefresh,
     } catch (cause) { showError(cause); } finally { setBusy(false); }
   }
   async function upload(file: File) {
-    if (!handle.current || !canControl || !imageSupported) return;
+    const target = handle.current;
+    if (!target || !canControl || !imageSupported) return;
     setBusy(true); setError('');
     try {
       const png = await imagePayload(file);
-      const path = await client.request<string>('image:upload', handle.current, png);
-      setDraft((value) => `${value}${value ? ' ' : ''}${JSON.stringify(path)}`);
+      if (handle.current !== target || !writable.current) return;
+      const path = await client.request<string>('image:upload', target, png);
+      if (handle.current !== target || !writable.current) return;
+      setDraft((value) => `${value}${value ? ' ' : ''}'${path.replaceAll("'", "'\\''")}'`);
     } catch (cause) { showError(cause); } finally { setBusy(false); }
   }
   const matches: number[] = [];

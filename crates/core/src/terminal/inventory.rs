@@ -42,7 +42,7 @@ pub struct TmuxSession {
 
 /// The server, session number, and creation time jointly bind commands even
 /// after a tmux server restart or a same-name session replacement.
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize)]
 pub(crate) struct TmuxIdentity {
     target: String,
     server: u32,

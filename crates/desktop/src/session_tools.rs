@@ -1,3 +1,4 @@
+use agentc2_core::companion_gateway::TerminalTool;
 use serde_json::{Value, json};
 
 use crate::{cleanup::run_selected_helper, terminal::Preview};
@@ -64,6 +65,20 @@ pub(super) fn upload_companion_image(
         .filter(|path| valid_upload_path(path))
         .ok_or("Invalid upload result; no path was returned")?;
     Ok(path.to_owned())
+}
+
+pub(super) fn phone_tool(ssh: Option<(String, u16)>, tool: TerminalTool) -> Result<Value, String> {
+    let flash = match tool {
+        TerminalTool::ListFlash => json!({"action": "flash_list"}),
+        TerminalTool::DecideFlash(payload) => payload,
+        TerminalTool::UploadImage(png) => {
+            return upload_companion_image(png, |png| {
+                crate::cleanup::upload_selected_image(ssh, png).map_err(|error| error.to_string())
+            })
+            .map(Value::String);
+        }
+    };
+    run_selected_helper(ssh, flash).map_err(|error| error.to_string())
 }
 
 #[tauri::command]

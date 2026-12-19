@@ -31,7 +31,7 @@ pub use observer::{
 use pairing::Pairing;
 pub use revocations::RevocationLog;
 use terminals::{HostTerminals, TerminalViews};
-pub use terminals::{LiveTerminal, TerminalActionPermit, Terminals};
+pub use terminals::{LiveTerminal, TerminalActionPermit, TerminalTool, Terminals};
 pub use worktree_review::WorktreeRead;
 
 use std::{
@@ -1066,6 +1066,7 @@ async fn serve_inner(
             .capabilities
             .extend(terminals::LIFECYCLE_RPCS.map(str::to_owned));
         bootstrap.capabilities.push("create".into());
+        bootstrap.capabilities.push("flash:list".into());
         bootstrap
             .capabilities
             .extend(worktree_review::RPCS.map(str::to_owned));
@@ -2019,7 +2020,8 @@ async fn connection_session(
             }
             Ok(request)
                 if live_terminals.is_some()
-                    && worktree_review::RPCS.contains(&request.method.as_str()) =>
+                    && (worktree_review::RPCS.contains(&request.method.as_str())
+                        || request.method == "flash:list") =>
             {
                 let authority = DeviceAuthority {
                     device_id: device_id.clone(),
@@ -2028,7 +2030,14 @@ async fn connection_session(
                     stopped: stopped.clone(),
                     production: production.cloned(),
                 };
-                let read = live_terminals.unwrap().review(&request, authority);
+                let terminals = live_terminals.unwrap();
+                let read = async {
+                    if request.method == "flash:list" {
+                        terminals.flash_list(&request, &authority).await
+                    } else {
+                        terminals.review(&request, authority).await
+                    }
+                };
                 let result = tokio::select! {
                     biased;
                     _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
@@ -2056,13 +2065,10 @@ async fn connection_session(
                     production: production.cloned(),
                 };
                 let id = request.id.clone();
-                let source = match request.args.as_slice() {
-                    [Value::String(name), Value::String(host)] => {
-                        native_views.find(host, name).cloned()
-                    }
-                    _ => {
-                        if !send_json_error(&mut socket, Some(&id), "Invalid terminal action").await
-                        {
+                let source = match native_views.mutation_target(&request) {
+                    Ok(source) => source,
+                    Err(error) => {
+                        if !send_json_error(&mut socket, Some(&id), error).await {
                             break;
                         }
                         continue;
@@ -2847,6 +2853,7 @@ async fn handle_chat_request(
     }
 }
 
+#[derive(Clone)]
 struct DeviceAuthority {
     device_id: String,
     expires_at: u64,
@@ -2967,11 +2974,11 @@ async fn terminal_lifecycle_outcome(
                 let source =
                     source.ok_or("Open the terminal and take control before changing it")?;
                 terminals
-                    .lifecycle(&source, &client_id, &request.method, &authority)
+                    .lifecycle(&source, &client_id, &request, &authority)
                     .await
             })
             .await;
-        if result.is_ok() {
+        if result.is_ok() && matches!(request.method.as_str(), "stop" | "interrupt") {
             let _ = events.send(("state:updated".into(), Value::Null));
         }
         result

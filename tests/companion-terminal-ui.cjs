@@ -11,12 +11,13 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   }
   class ResizeObserver { observe() {} disconnect() {} }
   const state = { id: 'handle', canControl: true, controller: { name: 'Phone', id: 'phone' }, connection: 'connected', exitCode: null, cols: 100, rows: 30 };
+  let uploadPath = '/tmp/phone image.png';
   const client = { on: (name, callback) => { listeners.set(name, callback); return () => listeners.delete(name); }, request: async (name, ...args) => {
     calls.push([name, ...args]);
     if (name === 'terminal:open') return 'handle';
     if (name === 'terminal:ready') return { text: 'Phone fixture', sequence: 0, state };
     if (name === 'terminal:take') return { ...state, canControl: true };
-    if (name === 'image:upload') { if (uploadFailure) throw uploadFailure; return '/tmp/phone image.png'; }
+    if (name === 'image:upload') { if (uploadFailure) throw uploadFailure; return uploadPath; }
     if (name === 'tunnel:open') return 'https://desktop.ts.net:8443/handoff/once';
   } };
   const props = { client, session: { id: 'hq-111111111111', key: 'host/tmux:hq-111111111111', title: 'Phone fixture', hostId: 'host', hostName: 'Host', provider: 'codex', canAttach: true }, connected: true, onResume() {}, onRefresh() {} };
@@ -31,8 +32,10 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   await view.flush();
   const image = () => view.find((node) => node.type === 'input' && node.props.type === 'file');
   assert.equal(image().props.disabled, false);
-  image().props.onChange({ target: { files: [{}], value: 'chosen' } }); await view.flush(); assert.ok(calls.some(([method, id, data]) => method === 'image:upload' && id === 'handle' && data === 'PNGDATA')); assert.equal(view.find((node) => node.type === 'textarea').props.value, '"/tmp/phone image.png"');
-  image().props.onChange({ target: { files: [{}], value: 'chosen' } }); await view.flush(); assert.match(view.find((node) => node.type === 'textarea').props.value, /" "/);
+  image().props.onChange({ target: { files: [{}], value: 'chosen' } }); await view.flush(); assert.ok(calls.some(([method, id, data]) => method === 'image:upload' && id === 'handle' && data === 'PNGDATA')); assert.equal(view.find((node) => node.type === 'textarea').props.value, "'/tmp/phone image.png'");
+  uploadPath = "/tmp/O'Neil image.png";
+  image().props.onChange({ target: { files: [{}], value: 'chosen' } }); await view.flush();
+  assert.equal(view.find((node) => node.type === 'textarea').props.value, String.raw`'/tmp/phone image.png' '/tmp/O'\''Neil image.png'`);
   image().props.onChange({ target: { files: [], value: '' } });
   uploadFailure = new Error('Upload interrupted'); image().props.onChange({ target: { files: [{}], value: 'chosen' } }); await view.flush(); assert.match(view.text(view.tree), /Upload interrupted/);
   view.button('Paste text').props.onClick(); await view.flush(); assert.match(view.find((node) => node.type === 'textarea').props.value, /phone clipboard$/);

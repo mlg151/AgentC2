@@ -7,7 +7,7 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   const inventory = { sessions: [session], faults: [{ sessionKey: session.key, id: 'fault', label: 'Loop', detail: 'Repeated', status: 'review' }] };
   function request(name, ...args) { calls.push([name, ...args]); const response = responses.get(name); return response instanceof Error ? Promise.reject(response) : Promise.resolve(typeof response === 'function' ? response(...args) : response); }
   const api = new Proxy({}, { get: (_, name) => (...args) => request(name, ...args) });
-  const props = { client: { request }, state, inventory, selected: session, connected: true, onSettings: (value) => settingsApplied.push(value), onSelect: (value) => selected.push(value), onRefresh: () => calls.push(['refresh']) };
+  const props = { client: { request }, state, inventory, selected: session, connected: true, onSettings: (value) => settingsApplied.push(value), onSelect: (value) => selected.push(value), onRefresh: async () => { calls.push(['refresh']); return inventory; } };
   const view = phoneComponent('PhoneTools.tsx', props, { window: { agentHQ: api, confirm: () => true } });
   async function click(label) { const button = view.button(label); button.props.onClick(); await view.flush(); }
   async function open(label, name) { await click('Tools'); await click(label); return view.component(name); }
@@ -41,7 +41,12 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   const item = { id: 'request', hostId: session.hostId, name: session.id };
   responses.set('flash:list', [item]); responses.set('listFlashTraffic', [item]); dialog = await open('Flash Traffic', 'FlashTraffic'); await view.flush(); dialog = view.component('FlashTraffic'); assert.deepEqual(dialog.props.requests, [item]); dialog.props.onSelect('request'); view.render();
   dialog = view.component('FlashTraffic'); dialog.props.onDecide('allow'); await view.flush(); assert.deepEqual(calls.find(([name]) => name === 'decideFlashTraffic'), ['decideFlashTraffic', { hostId: session.hostId, name: session.id, id: 'request', decision: 'allow' }]);
-  view.component('FlashTraffic').props.onJump(); view.render(); assert.equal(selected.pop(), session);
+  view.render({ ...props, inventory: { ...inventory, sessions: [] } });
+  const refreshes = calls.filter(([name]) => name === 'refresh').length;
+  view.component('FlashTraffic').props.onJump(); await view.flush();
+  assert.equal(calls.filter(([name]) => name === 'refresh').length, refreshes + 1);
+  assert.equal(selected.pop(), session);
+  view.render(props);
   responses.set('flash:list', []); await open('Flash Traffic', 'FlashTraffic'); await view.flush(); view.component('FlashTraffic').props.onDecide('deny'); view.component('FlashTraffic').props.onJump();
   responses.set('flash:list', new Error('Queue offline')); [...view.intervals.values()][0](); await view.flush(); assert.match(view.text(view.tree), /Queue offline/);
   view.component('FlashTraffic').props.onClose(); view.render();

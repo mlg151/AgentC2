@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const { createHash, randomUUID } = require('node:crypto');
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const { on } = require('node:events');
-const { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } = require('node:fs');
+const { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } = require('node:fs');
 const http = require('node:http');
 const net = require('node:net');
 const os = require('node:os');
@@ -133,6 +133,35 @@ async function main() {
   const sshArgs = () => ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
     '-o', 'StrictHostKeyChecking=yes', '-p', sshPort, '-T', '--', sshTarget];
   const sshTmux = (...args) => run('ssh', ...sshArgs(), ['tmux', ...args].map(shellWord).join(' '));
+  const png = readFileSync(path.join(__dirname, '..', 'assets', 'app-icon.png'));
+  const imageData = png.toString('base64');
+  const flashProbes = new Set();
+  const closeFlash = async (child) => {
+    child.stdin.end();
+    await until('disposable Flash fixture stops', () => child.exitCode !== null || child.signalCode !== null);
+    flashProbes.delete(child);
+    assert.equal(child.exitCode, 0);
+  };
+  const startFlash = async (name, host = 'local') => {
+    const script = readFileSync(path.join(__dirname, 'fixtures', 'companion-flash.py'), 'utf8');
+    const options = { env, stdio: ['pipe', 'pipe', 'inherit'] };
+    const child = host === 'local' ? spawn('python3', ['-u', '-c', script], options)
+      : spawn('ssh', [...sshArgs(), ['python3', '-u', '-c', script].map(shellWord).join(' ')], options);
+    flashProbes.add(child);
+    child.stdin.on('error', (error) => console.error(error.message));
+    let received = '';
+    const messages = [];
+    child.stdout.setEncoding('utf8').on('data', (chunk) => {
+      const lines = (received + chunk).split('\n');
+      received = lines.pop();
+      messages.push(...lines);
+    });
+    child.stdin.write(JSON.stringify({ name, source: readFileSync(path.join(__dirname, '..', 'electron', 'session-hook.py'), 'utf8') }) + '\n');
+    const next = (label) => until(label, () => messages.length && JSON.parse(messages.shift()));
+    return { ...await next('provider hook records its permission request'),
+      decision: async () => (await next('provider hook receives its decision')).decision,
+      close: () => closeFlash(child) };
+  };
   const sshWorkerFrames = [];
   const nextSshWorkerFrame = (label) => until(label, () =>
     sshWorkerFrames.length > 0 && JSON.parse(sshWorkerFrames.shift()));
@@ -371,6 +400,16 @@ assert delete.get_action_iface().do_action(0), 'Delete selected histories'
         await page.getByRole('button', { name: 'Take control', exact: true }).click();
         await page.getByText('You control this session', { exact: true }).waitFor();
         assert.ok(await stop.isEnabled() && await interrupt.isEnabled());
+        await page.getByLabel('Upload image').setInputFiles({ name: 'fixture.png', mimeType: 'image/png', buffer: png });
+        const composer = page.getByRole('textbox', { name: 'Command', exact: true });
+        const draftImage = await until('the uploaded image path appears in the phone composer', async () => {
+          const draft = await composer.inputValue();
+          return /^'\/[^']*\/agentc2-[a-f0-9]{32}\.png'$/.test(draft) && draft;
+        });
+        assert.ok(existsSync(draftImage.slice(1, -1)));
+        assert.doesNotMatch(await terminal.innerText(), /uploads\/agentc2-/);
+        await page.screenshot({ path: path.join(evidence, 'production-phone-image-draft.png') });
+        await composer.fill('');
         await stop.scrollIntoViewIfNeeded();
         await page.screenshot({ path: path.join(evidence, 'production-phone-terminal-controls.png') });
         const confirmation = page.waitForEvent('dialog');
@@ -396,6 +435,38 @@ assert delete.get_action_iface().do_action(0), 'Delete selected histories'
         }
         await page.screenshot({ path: path.join(evidence, 'production-phone-terminal.png') });
         await page.getByRole('button', { name: 'All sessions', exact: true }).click();
+        const flash = await startFlash(managedNameFromLaunch(launchIdentity()));
+        try {
+          const openFlash = async () => {
+            await page.getByRole('button', { name: 'Tools', exact: true }).click();
+            await page.getByRole('button', { name: 'Flash Traffic', exact: true }).click();
+          };
+          await openFlash();
+          const queue = page.getByLabel('Flash Traffic permission queue');
+          await queue.getByRole('option').filter({ hasText: 'Read · pending' }).click();
+          await queue.getByRole('button', { name: /^Jump/ }).click();
+          try {
+            await page.getByRole('heading', { name: 'Flash Traffic fixture' }).waitFor();
+          } catch (error) {
+            await page.screenshot({ path: path.join(evidence, 'production-phone-flash-jump-failure.png') });
+            throw error;
+          }
+          await page.getByRole('button', { name: 'Take control', exact: true }).click();
+          await page.getByText('You control this session', { exact: true }).waitFor();
+          await openFlash();
+          const action = queue.getByLabel('Exact requested action');
+          await action.waitFor();
+          assert.match(await action.textContent(), /Reviewed document\.txt/);
+          await page.screenshot({ path: path.join(evidence, 'production-phone-flash-traffic.png') });
+          await queue.getByRole('button', { name: /^Deny/ }).click();
+          assert.equal(await flash.decision(), 'deny');
+          await queue.getByRole('option').filter({ hasText: 'Read · resolved' }).waitFor();
+          assert.ok(await queue.getByRole('button', { name: /^Deny/ }).isDisabled());
+          await queue.getByRole('button', { name: 'Close Flash Traffic' }).click();
+          await allSessions.click();
+        } finally {
+          await flash.close();
+        }
         await page.getByRole('button', { name: 'Managed only' }).click();
         await page.locator('.phone-session-row').filter({ hasText: historyTitle }).click();
         await page.getByRole('button', { name: 'Session tools', exact: true }).click();
@@ -669,6 +740,7 @@ assert delete.get_action_iface().do_action(0), 'Delete selected histories'
     };
     await withPhone(async (connected, rpc, reply) => {
       assert.ok(connected.capabilities.includes('terminal:open'));
+      assert.ok(connected.capabilities.includes('image:upload'));
       const rows = (await rpc('inventory', [])).sessions;
       assert.equal(rows.find((row) => row.id === terminalName && row.hostId === 'local')?.canAttach, true);
       const open = [terminalName, 90, 25, 'local'];
@@ -680,7 +752,15 @@ assert delete.get_action_iface().do_action(0), 'Delete selected histories'
       assert.match(ready.text, /TERMINAL READY/);
       const terminalKey = `local/tmux:${terminalName}`;
       assert.match((await reply('session:rename', [terminalKey, 'Denied'])).error, /Take control/);
+      assert.match((await reply('image:upload', [handle, imageData])).error, /Take control/);
       assert.equal((await rpc('terminal:take', [handle])).canControl, true);
+      assert.match((await reply('image:upload', [handle, 'invalid'])).error, /PNG/);
+      const uploadId = randomUUID();
+      const upload = await rpc('image:upload', [handle, imageData], uploadId);
+      assert.deepEqual(readFileSync(upload), png);
+      assert.equal(statSync(upload).mode & 0o777, 0o600);
+      assert.equal(await rpc('image:upload', [handle, imageData], uploadId), upload);
+      assert.doesNotMatch((await rpc('terminal:history', [handle])).text, /uploads\/agentc2-/);
       const newTitle = "Phone's $terminal title";
       assert.equal(await rpc('session:rename', [terminalKey, newTitle]), newTitle);
       assert.equal(tmux('show-options', '-qv', '-t', terminalId, '@hq_title'), newTitle);
@@ -714,6 +794,11 @@ assert delete.get_action_iface().do_action(0), 'Delete selected histories'
         const remote = await rpc('terminal:open', [terminalName, 90, 25, 'primary']);
         assert.match((await rpc('terminal:ready', [remote])).text, /SSH TERMINAL READY/);
         await rpc('terminal:take', [remote]);
+        if (useSshWorker) {
+          const uploaded = await rpc('image:upload', [remote, imageData]);
+          assert.ok(!uploaded.startsWith(`${home}/`));
+          assert.equal(run('ssh', ...sshArgs(), ['base64', '-w0', uploaded].map(shellWord).join(' ')), imageData);
+        }
         await rpc('terminal:write', [remote, 'TO SSH ONLY\r']);
         await until('phone writes to the chosen SSH host', async () =>
           (await rpc('terminal:history', [remote])).text.includes('SSH RECEIVED TO SSH ONLY'));
@@ -724,6 +809,60 @@ assert delete.get_action_iface().do_action(0), 'Delete selected histories'
     });
     await until('last phone closes only its tmux client', () => tmux('list-clients', '-t', terminalId) === '');
     await survivors();
+    const flashName = managedNameFromLaunch(launchIdentity());
+    const localFlash = await startFlash(flashName);
+    const remoteFlash = useSshWorker ? await startFlash(flashName, 'primary') : null;
+    try {
+      await withPhone(async (connected, rpc, reply) => {
+        assert.ok(connected.capabilities.includes('flash:list') && connected.capabilities.includes('flash:decide'));
+        const queue = await until('permission requests from the configured hosts', async () => {
+          const rows = (await rpc('flash:list', [])).filter((row) => row.name === flashName);
+          return rows.length === (remoteFlash ? 2 : 1) && rows;
+        });
+        assert.equal(queue.find((row) => row.hostId === 'local')?.id, localFlash.id);
+        assert.equal(queue.find((row) => row.hostId === 'primary')?.id, remoteFlash?.id);
+        assert.ok(queue.every((row) => row.connected && row.state === 'pending'
+          && JSON.parse(row.action).file_path === '/fixture/Reviewed document.txt'));
+        const decision = { hostId: 'local', name: flashName, id: localFlash.id, decision: 'allow' };
+        assert.match((await reply('flash:decide', [decision])).error, /Open the terminal/);
+        const handle = await rpc('terminal:open', [flashName, 90, 25, 'local']);
+        await rpc('terminal:ready', [handle]);
+        assert.match((await reply('flash:decide', [decision])).error, /Take control/);
+        await rpc('terminal:take', [handle]);
+        if (remoteFlash) {
+          const remote = await rpc('terminal:open', [flashName, 90, 25, 'primary']);
+          await rpc('terminal:ready', [remote]);
+          await rpc('terminal:take', [remote]);
+          assert.ok((await reply('flash:decide', [{ ...decision, hostId: 'primary' }])).error);
+          const result = await rpc('flash:decide', [{ ...decision, hostId: 'primary', id: remoteFlash.id, decision: 'deny' }]);
+          assert.equal(result.decision, 'deny');
+          assert.equal(await remoteFlash.decision(), 'deny');
+          await rpc('terminal:close', [remote]);
+        }
+        // Keep the original hook alive while a same-name tmux session appears.
+        tmux('rename-session', '-t', localFlash.target, `${flashName}-old`);
+        const replacement = tmux('new-session', '-d', '-s', flashName, '-P', '-F', '#{session_id}', 'sleep 60');
+        try {
+          tmux('set-option', '-t', replacement, '@hq_provider', 'claude');
+          assert.match((await reply('flash:decide', [decision])).error, /Managed terminal changed/);
+        } finally {
+          tmux('kill-session', '-t', replacement);
+          tmux('rename-session', '-t', localFlash.target, flashName);
+        }
+        assert.equal((await rpc('flash:list', [])).find((row) => row.id === localFlash.id)?.state, 'pending');
+        const requestId = randomUUID();
+        const allowed = await rpc('flash:decide', [decision], requestId);
+        assert.equal(allowed.decision, 'allow');
+        assert.equal(await localFlash.decision(), 'allow');
+        await rpc('terminal:close', [handle]);
+        assert.deepEqual(await rpc('flash:decide', [decision], requestId), allowed);
+        assert.match((await reply('flash:decide', [{ ...decision, decision: 'deny' }], requestId)).error, /already used/);
+      });
+      console.log('PASS production companion lists Flash Traffic before attach and records scoped decisions without replay');
+    } finally {
+      if (remoteFlash) await remoteFlash.close();
+      await localFlash.close();
+    }
     const actionArgs = [lifecycleName, 'local'];
     const stoppedRequest = randomUUID();
     const stopResult = { name: lifecycleName, action: 'stop' };
@@ -1161,6 +1300,7 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     console.log(`PASS ${packaged ? 'Debian package' : 'source binary'}: opt-in, overlap, bind recovery, native pair/revoke, background/restore, Quit, restart, disable, disposable cleanup, and v1 worker, history, and receipt continuity. Evidence: ${evidence}`);
   } finally {
     if (reservation.listening) await freePort();
+    for (const child of flashProbes) await closeFlash(child).catch((error) => console.error(error));
     if (desktop && exists()) desktop.kill();
     if (legacyDesktop?.exitCode === null && legacyDesktop.signalCode === null) legacyDesktop.kill();
     manager.kill();

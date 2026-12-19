@@ -20,7 +20,7 @@ type Panel = 'centcom' | 'specops' | 'history' | 'settings' | 'exercise' | 'flas
 /** Phone navigation wraps the same validated workflows as the desktop. */
 export function PhoneTools({ client, state, inventory, selected, connected, onSettings, onSelect, onRefresh }: {
   client: CompanionClient; state: CompanionState; inventory: Inventory | null; selected: Session | null; connected: boolean;
-  onSettings: (settings: Settings) => void; onSelect: (session: Session | null) => void; onRefresh: () => void;
+  onSettings: (settings: Settings) => void; onSelect: (session: Session | null) => void; onRefresh: () => Promise<Inventory | null>;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [sessionTools, setSessionTools] = useState(false);
@@ -106,6 +106,20 @@ export function PhoneTools({ client, state, inventory, selected, connected, onSe
   }
   function open(value: Panel) { setExpanded(false); setMessage(''); setPanel(value); }
   const sessions = inventory?.sessions || [];
+  const selectedFlash = flash.find((item) => item.id === flashId) || flash[0];
+  async function jumpToFlash() {
+    if (!selectedFlash || busy) return;
+    const matches = (session: Session) => session.hostId === selectedFlash.hostId && session.id === selectedFlash.name && session.canAttach && !session.stale;
+    setBusy(true); setMessage('');
+    try {
+      const session = sessions.find(matches) ?? (await onRefresh())?.sessions.find(matches);
+      if (!session) { setMessage('The requesting terminal is unavailable. Refresh Flash Traffic and try again.'); return; }
+      onSelect(session);
+      close();
+    } finally {
+      setBusy(false);
+    }
+  }
   return <section className="phone-tools" aria-label="Companion tools">
     <div className="phone-actions"><button aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>Tools</button>{selected ? <button aria-expanded={sessionTools} onClick={() => setSessionTools(!sessionTools)}>Session tools</button> : null}</div>
     {expanded ? <div className="phone-tool-grid">{updatesSupported ? <UpdateButton /> : null}<button disabled={!connected || !centcomSupported} onClick={() => open('centcom')}>CENTCOM</button><button disabled={!connected || !specopsSupported} onClick={() => open('specops')}>SPECOPS</button><button disabled={!connected || !historySupported} onClick={() => open('history')}>Search history</button><button disabled={!connected || !settingsSupported} onClick={() => open('settings')}>Settings & remote access</button><button disabled={!connected || desktopOnly} onClick={() => open('exercise')}>Joint Exercises</button><button disabled={!connected || !flashSupported} onClick={() => open('flash')}>Flash Traffic</button><button disabled={!connected || !cleanupSupported} onClick={() => open('cleanup')}>Clean up history</button><button disabled={!connected || !overwatchSupported} onClick={() => open('overwatch')}>Overwatch</button><button disabled={!connected || busy || desktopOnly || !faultSupported} onClick={() => { if (window.confirm('Interrupt all sessions flagged by the loop breaker?')) void perform(() => window.agentHQ!.interruptFaults()); }}>Interrupt faulty sessions</button></div> : null}
@@ -124,7 +138,7 @@ export function PhoneTools({ client, state, inventory, selected, connected, onSe
     {panel === 'exercise' ? <ExerciseDialog settings={state.settings} hostId={selected?.hostId || ''} onLaunched={onRefresh} onClose={close} /> : null}
     {panel === 'cleanup' ? <SessionCleanupDialog settings={state.settings} target={selected} onSave={saveRetention} onClose={close} /> : null}
     {panel === 'overwatch' && overwatchSupported ? <Overwatch sessions={sessions} situation={situationFor({ tabs: [], selectedKey: null, splitKey: null, metadata: state.metadata })} attention={state.attention} onSelect={(session) => { onSelect(session); close(); }} onClose={close} /> : null}
-    {panel === 'flash' ? <FlashTraffic requests={flash} selectedId={flashId} busy={busy} error={message} onSelect={setFlashId} onDecide={(decision) => { const item = flash.find((value) => value.id === flashId) || flash[0]; if (item) void perform(async () => { await window.agentHQ!.decideFlashTraffic({ hostId: item.hostId, name: item.name, id: item.id, decision }); setFlash(await window.agentHQ!.listFlashTraffic()); }); }} onJump={() => { const item = flash.find((value) => value.id === flashId) || flash[0]; const session = sessions.find((value) => value.hostId === item?.hostId && value.id === item?.name); if (session) { onSelect(session); close(); } }} onClose={close} /> : null}
+    {panel === 'flash' ? <FlashTraffic requests={flash} selectedId={flashId} busy={busy} error={message} onSelect={setFlashId} onDecide={(decision) => { if (selectedFlash) void perform(async () => { await window.agentHQ!.decideFlashTraffic({ hostId: selectedFlash.hostId, name: selectedFlash.name, id: selectedFlash.id, decision }); setFlash(await window.agentHQ!.listFlashTraffic()); }); }} onJump={() => void jumpToFlash()} onClose={close} /> : null}
     {panel === 'sitrep' && selected ? <SitRepDialog source={selected} settings={state.settings} initialSummary={notes} onLaunched={async () => { onRefresh(); close(); }} onClose={close} /> : null}
     {panel === 'diff' && selected?.worktreeOperation && diffSupported ? <div className="phone-diff"><DiffDrawer key={`${selected.key}/${selected.worktreeOperation}`} session={selected} visible={connected} onClose={close} readOnly={!supports(['diff:hunk'])} inspect={inspectSupported ? inspectDiff : undefined} /></div> : null}
     {panel === 'delete' && selected && deleteSupported ? <DeleteSessionDialog session={selected} onClose={close} onDeleted={() => { onSelect(null); close(); onRefresh(); }} /> : null}

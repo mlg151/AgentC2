@@ -51,7 +51,16 @@ export default function Companion() {
   // rows keep attachment-only status and destructive controls stay gated by
   // `managed`/`canStop` below.
   const visibleKeys = useMemo(() => new Set((inventory?.sessions || []).map((session) => session.key)), [inventory]);
-  const refresh = useCallback(() => { void client.request<Inventory>('inventory').then(setInventory).catch((cause) => setError(String(cause))); }, [client]);
+  const refresh = useCallback(async () => {
+    try {
+      const next = await client.request<Inventory>('inventory');
+      setInventory(next);
+      return next;
+    } catch (cause) {
+      setError(String(cause));
+      return null;
+    }
+  }, [client]);
   // The acknowledge reply carries the updated inbox; applying it keeps the
   // phone's view in step with the single store without waiting for a refresh.
   const acknowledge = useCallback((id: string) => { void client.request<Inventory>('acknowledge', id).then(setInventory).catch((cause) => setError(String(cause))); }, [client]);
@@ -187,7 +196,11 @@ export default function Companion() {
     {alert && !inbox ? <div className="phone-alert" role="status"><div><strong>{alert.kind === 'input' ? 'Input needed' : alert.kind === 'failed' ? 'Session failed' : 'Completed'}{alert.confidence === 'inferred' ? ' · inferred' : ''}</strong><span>{alert.title}</span></div><button onClick={() => { setInbox(true); setAlert(null); }}>Review</button><button aria-label="Dismiss alert" onClick={() => setAlert(null)}>×</button></div> : null}
     {error ? <p role="alert" className="phone-error">{error}<button aria-label="Dismiss error" onClick={() => setError('')}>×</button></p> : null}
     <nav className="phone-nav" aria-label="Companion navigation"><button className={!inbox ? 'active' : ''} onClick={() => { setInbox(false); setSelectedKey(null); }}><TerminalSquare size={17} />Sessions</button><button className={inbox ? 'active' : ''} onClick={() => setInbox(true)}><Bell size={17} />Attention <b>{unread.length}</b></button><button disabled={!connected} onClick={() => { setCreateError(''); setDialog(null); }}><Plus size={17} />New</button></nav>
-    {state ? <PhoneTools client={client} state={state} inventory={inventory} selected={selected || null} connected={connected} onSettings={(settings) => setState((current) => ({ ...current!, settings }))} onSelect={(session) => { setInbox(false); setSelectedKey(session?.key || null); }} onRefresh={refresh} /> : null}
+    {state ? <PhoneTools client={client} state={state} inventory={inventory} selected={selected || null} connected={connected} onSettings={(settings) => setState((current) => ({ ...current!, settings }))} onSelect={(session) => {
+      if (session) setKnown((current) => ({ ...current, [session.key]: session }));
+      setInbox(false);
+      setSelectedKey(session?.key || null);
+    }} onRefresh={refresh} /> : null}
     <main className="phone-main">
       {inbox ? <section><div className="phone-section-heading"><h1>Attention inbox</h1><button disabled={!connected} onClick={() => acknowledge('all')}>Acknowledge all</button></div><p className="phone-muted">Review completion, failures, and input requests.</p><label className="checkbox-label"><input type="checkbox" checked={showAcknowledged} onChange={(e) => setShowAcknowledged(e.target.checked)} /> Show acknowledged</label>{attention.length ? attention.slice().reverse().map((item) => <article className="phone-attention" key={item.id}><div className="phone-section-heading"><strong>{item.title}</strong><span className={item.confidence === 'inferred' ? 'phone-inferred' : ''}>{item.confidence}</span></div><p>{item.detail}</p><small>{item.provider} · {item.kind} · {new Date(item.createdAt).toLocaleString()}</small><div className="phone-actions"><button onClick={() => { setSelectedKey(item.sessionKey); setInbox(false); }}>Open session</button><button disabled={!connected || item.acknowledged} onClick={() => acknowledge(item.id)}>{item.acknowledged ? 'Acknowledged' : 'Acknowledge'}</button></div></article>) : <div className="phone-empty">No attention items.</div>}</section> : selected ? <><div className="phone-detail-actions"><button className="phone-back" onClick={() => setSelectedKey(null)}><ArrowLeft size={16} />All sessions</button>{pinButton(selected)}</div>{selected.managed && (!state?.capabilities || state.capabilities.includes('session:rename')) ? <PhoneRename key={selected.key} session={selected} connected={connected} client={client} onRefresh={refresh} /> : null}{selected.transport === 'chat' ? <PhoneChat key={`${selected.key}/${generation}`} client={client} session={selected} connected={connected} onResume={() => { setCreateError(''); setDialog(selected); }} onRefresh={refresh} capabilities={state?.capabilities} /> : <PhoneTerminal key={`${selected.key}/${generation}`} client={client} session={selected} connected={connected} capabilities={state?.capabilities} onResume={() => { setCreateError(''); setDialog(selected); }} onRefresh={refresh} />}{selectedNotes ? <section className="phone-notes"><h2>Notes & handoff</h2><pre>{selectedNotes}</pre></section> : null}</> : selectedKey ? <div className="phone-empty">Session unavailable. Refresh the session list.<button onClick={() => { setSelectedKey(null); refresh(); }}>Back to sessions</button></div> : <section>
         <div className="phone-section-heading"><h1>Sessions</h1><button aria-label="Refresh sessions" disabled={!connected} onClick={refresh}><RefreshCw size={17} /></button></div>
