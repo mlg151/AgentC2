@@ -32,6 +32,7 @@ pub use observer::{
 pub use oporders::OpOrderRequest;
 use pairing::Pairing;
 pub use revocations::RevocationLog;
+pub use routes::ConfiguredRoute;
 use terminals::{HostTerminals, TerminalViews};
 pub use terminals::{LiveTerminal, TerminalActionPermit, TerminalTool, Terminals};
 pub use worktree_review::WorktreeRead;

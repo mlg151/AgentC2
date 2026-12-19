@@ -428,7 +428,7 @@ fn ensure_unshared(shared: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn launch_settings(
+pub(super) fn launch_settings(
     workspace: &Option<crate::WorkspaceHandle>,
 ) -> Result<serde_json::Value, String> {
     match workspace {
@@ -453,6 +453,24 @@ fn workspace_preset_raw<'a>(
         preset.get("id").and_then(serde_json::Value::as_str) == Some(preset_id)
             && preset.get("provider").and_then(serde_json::Value::as_str) == Some(provider)
     })
+}
+
+pub(super) fn check_host_preset(
+    settings: &serde_json::Value,
+    host_id: Option<&str>,
+    preset_id: Option<&str>,
+    provider: &str,
+) -> Result<(), String> {
+    if let Some(preset_id) = preset_id {
+        let preset = workspace_preset_raw(settings, preset_id, provider)
+            .ok_or("Launch preset is unavailable")?;
+        if let Some(preset_host) = preset["hostId"].as_str().filter(|id| !id.is_empty())
+            && Some(preset_host) != host_id
+        {
+            return Err("Launch preset belongs to a different host".into());
+        }
+    }
+    Ok(())
 }
 
 /// Isolated tools use the local host service; do not borrow an SSH preset.
@@ -580,6 +598,8 @@ pub(super) async fn terminal_create(
         cleanup.inner().as_deref(),
         request,
         None,
+        || Ok(()),
+        true,
     )
     .await
 }
@@ -609,19 +629,32 @@ pub(super) async fn phone_create(
         worktree: request.worktree,
         ..Default::default()
     };
-    launch_session(&preview, &workspace, Some(&cleanup), create, Some(&access))
-        .await
-        .map(|result| result.name)
+    launch_session(
+        &preview,
+        &workspace,
+        Some(&cleanup),
+        create,
+        Some(&access),
+        || Ok(()),
+        false,
+    )
+    .await
+    .map(|result| result.name)
 }
 
-async fn launch_session(
+pub(super) async fn launch_session(
     preview: &Preview,
     workspace: &Option<crate::WorkspaceHandle>,
     cleanup: Option<&agentc2_core::cleanup::CleanupService>,
     request: super::session_ops::CreateRequest,
     phone: Option<&LaunchAuthorization>,
+    validate_review: impl Fn() -> Result<(), String> + Send + Sync,
+    attach: bool,
 ) -> Result<CreateOutcome, String> {
-    let check = || phone.map_or(Ok(()), LaunchAuthorization::check);
+    let check = || {
+        validate_review()?;
+        phone.map_or(Ok(()), LaunchAuthorization::check)
+    };
     check()?;
     // The deployed createSession coordinates with history cleanup in both
     // directions: a launch cannot start while a cleanup batch is running,
@@ -668,15 +701,7 @@ async fn launch_session(
     if request.worktree.is_some() {
         let provider = request.provider.as_deref().unwrap_or_default();
         if remote_worktree.is_some() {
-            if let Some(preset_id) = request.preset_id.as_deref() {
-                let preset = workspace_preset_raw(&settings, preset_id, provider)
-                    .ok_or("Launch preset is unavailable")?;
-                if let Some(preset_host) = preset["hostId"].as_str().filter(|id| !id.is_empty())
-                    && Some(preset_host) != host_id
-                {
-                    return Err("Launch preset belongs to a different host".into());
-                }
-            }
+            check_host_preset(&settings, host_id, request.preset_id.as_deref(), provider)?;
         } else {
             check_local_preset(&settings, request.preset_id.as_deref(), provider)?;
         }
@@ -848,7 +873,7 @@ async fn launch_session(
         if prepared.get("launched") == Some(&serde_json::Value::Bool(true)) {
             // The managed session already exists and is active: attach to it
             // instead of creating a second agent.
-            return Ok(attach_launched(preview, name, phone.is_none(), false).await);
+            return Ok(attach_launched(preview, name, attach, false).await);
         }
         plan.cwd = prepared["worktree"]["path"]
             .as_str()
@@ -892,7 +917,7 @@ async fn launch_session(
         }
         // A created session is reported even when the attach fails: the user
         // must never retry a launch that already exists on the host.
-        return Ok(attach_launched(preview, name, phone.is_none(), false).await);
+        return Ok(attach_launched(preview, name, attach, false).await);
     }
     if plan.install_hook && helper_hook && remote_worktree.is_none() {
         let presence =
@@ -981,7 +1006,7 @@ async fn launch_session(
     // phone work. Do not pre-seed the attachment: the attach validates against
     // the live inventory. This preview created the session, so the attachment
     // carries the managed flag that authorizes stopping it.
-    Ok(attach_launched(preview, name, phone.is_none(), true).await)
+    Ok(attach_launched(preview, name, attach, true).await)
 }
 
 async fn verify_chat_launch(

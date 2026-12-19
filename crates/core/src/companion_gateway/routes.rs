@@ -6,7 +6,7 @@ use crate::{
 };
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub(super) struct ConfiguredRoute {
+pub struct ConfiguredRoute {
     pub id: String,
     pub ssh: Option<(String, u16)>,
 }

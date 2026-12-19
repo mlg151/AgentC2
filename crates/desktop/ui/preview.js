@@ -105,11 +105,12 @@ function mountSitRep(workspace) {
   const panel = document.createElement('details');
   panel.id = 'sitrep-handoff';
   panel.innerHTML = `<summary>SitRep handoff</summary><form>
-    <p>Share a reviewed patch from the attached owned worktree with a new local recipient.</p>
+    <p>Send a reviewed patch from the attached worktree to an isolated recipient.</p>
     <label>Objective <input name="objective" maxlength="2000" required></label>
     <label>Summary of changes <textarea name="summary" rows="3" maxlength="4000" required></textarea></label>
     <label>Next steps <input name="nextSteps" maxlength="2000"></label>
-    <label>Primary target checkout <input name="repository" placeholder="Same repository when blank" maxlength="4096"></label>
+    <label>Target host <select name="targetHostId"><option value="">Source host</option></select></label>
+    <label>Primary target checkout <input name="repository" placeholder="Source repository when blank" maxlength="4096"></label>
     <label>Recipient <select name="provider"><option>codex</option><option>claude</option><option>antigravity</option><option>opencode</option></select></label>
     <label>Recipient preset <select name="presetId"></select></label>
     <label>Rules of Engagement <select name="roeProfile"><option value="">Use launch default</option><option value="gated">Gated</option><option value="provider-default">Provider default</option><option value="full">Full</option></select></label>
@@ -130,15 +131,46 @@ function mountSitRep(workspace) {
   let reviewed;
   let launched = false;
   let busy = false;
+  let sourceHostId;
   const update = () => {
     for (const field of form.querySelectorAll('[name]')) field.disabled = busy;
     submit.disabled = busy || launched;
     cancel.disabled = busy;
     launch.disabled = busy || !reviewed;
   };
-  const presets = () => setLocalPresets(form.elements.presetId, form.elements.provider.value, workspace);
+  const presets = () => {
+    const target = form.elements.targetHostId.value || sourceHostId;
+    const select = form.elements.presetId;
+    const previous = select.value;
+    const saved = workspace?.settings?.presets?.filter(preset =>
+      preset.provider === form.elements.provider.value && (!preset.hostId || preset.hostId === target)) || [];
+    select.replaceChildren(new Option('Default provider command', ''), ...saved.map(preset => new Option(preset.name, preset.id)));
+    if (saved.some(preset => preset.id === previous)) select.value = previous;
+  };
   presets();
   form.elements.provider.onchange = presets;
+  form.elements.targetHostId.onchange = () => {
+    const changedHost = Boolean(form.elements.targetHostId.value);
+    form.elements.repository.value = '';
+    form.elements.repository.required = changedHost;
+    form.elements.repository.placeholder = changedHost ? '/home/user/project' : 'Source repository when blank';
+    presets();
+  };
+  panel.ontoggle = async () => {
+    if (!panel.open || busy) return;
+    try {
+      const { sourceHostId: source, hosts } = await invoke('sitrep_tool', { action: 'targets', input: null });
+      sourceHostId = source;
+      const select = form.elements.targetHostId;
+      const selected = select.value;
+      select.replaceChildren(new Option('Source host', ''), ...hosts
+        .filter(host => host.id !== source)
+        .map(host => new Option(host.name || host.id, host.id)));
+      if (Array.from(select.options).some(option => option.value === selected)) select.value = selected;
+      else if (selected) select.onchange();
+      presets();
+    } catch (error) { status.textContent = String(error); }
+  };
   form.oninput = () => { reviewed = undefined; update(); };
   async function run(action, input) {
     if (busy) return;
@@ -155,7 +187,7 @@ function mountSitRep(workspace) {
       } else if (action === 'launch') {
         if (result.launched === false) status.textContent = String(result.error);
         else {
-          status.textContent = `Recipient created: ${result.name}${result.attached ? '' : ' (attach from the session list)'}`;
+          status.textContent = `Recipient created: ${result.name}${result.attached ? '' : ` on ${result.hostId} (attach from the session list)`}`;
           operationId = crypto.randomUUID().replaceAll('-', '');
         }
         launched = false;

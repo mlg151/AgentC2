@@ -25,7 +25,11 @@ async function main() {
       const origin = 'https://desktop-fixture.example.ts.net';
       const device = { id: 'fixture-phone', name: 'Fixture phone', createdAt: '2026-01-01T00:00:00Z', expiresAt: Date.now() + 45 * 86400000 };
       const status = { enabled: true, running: true, port: 43127, url: '', transport: 'https', error: '', writeBlocked: null, devices: [device] };
-      const settings = { hosts: [{ id: 'local', name: 'Fixture host', enabled: true }], cleanup: [] };
+      const settings = {
+        hosts: [{ id: 'local', name: 'Fixture host', enabled: true }, { id: 'ssh', name: 'SSH fixture', enabled: true }],
+        presets: [{ id: 'ssh-codex', name: 'SSH Codex fixture', hostId: 'ssh', provider: 'codex' }],
+        cleanup: [],
+      };
       const history = { key: 'local/claude:fixture-history', id: 'fixture-history', kind: 'conversation', provider: 'claude', title: 'Fixture conversation' };
       const chat = { id: 'chat-00000000000000000000000000000001', provider: 'codex', title: 'Fixture live chat', state: 'idle', managedName: 'hq-000000000001' };
       let tailscale = Promise.withResolvers();
@@ -91,11 +95,56 @@ async function main() {
           case 'chat_live_close': return { closed: true };
           case 'terminal_snapshot': return { status: 'disabled' };
           case 'terminal_inventory': return [];
+          case 'sitrep_tool':
+            if (args.action === 'targets') return { sourceHostId: 'local', hosts: settings.hosts };
+            if (args.action === 'preview') {
+              window.__test.sitrepDraft = args.input;
+              return {
+                ready: true, reviewToken: 'reviewed-fixture',
+                source: { name: 'hq-000000000001', branch: 'task/fixture', baseCommit: 'f'.repeat(40) },
+                target: { ready: true, repository: args.input.repository },
+                patchBytes: 18, patchPreview: '+Reviewed fixture',
+              };
+            }
+            if (args.action === 'launch') {
+              window.__test.sitrepApproval = args.input;
+              return { attached: false, hostId: 'ssh', name: 'hq-000000000002' };
+            }
+            return null;
           default: return null;
         }
       } };
     });
     await page.goto(`${origin}/`);
+    const sitrep = page.locator('#sitrep-handoff');
+    await sitrep.getByText('SitRep handoff', { exact: true }).click();
+    await sitrep.getByLabel('Target host').selectOption('ssh');
+    const targetCheckout = sitrep.getByLabel('Primary target checkout');
+    assert.equal(await targetCheckout.getAttribute('required'), '');
+    await targetCheckout.fill('/fixture/recipient');
+    await sitrep.getByLabel('Recipient preset').selectOption('ssh-codex');
+    await sitrep.getByLabel('Objective').fill('Continue the handoff');
+    await sitrep.getByLabel('Summary of changes').fill('Reviewed fixture changes');
+    await sitrep.getByLabel('Task slug').fill('fixture-handoff');
+    await sitrep.getByRole('button', { name: 'Preview SitRep' }).click();
+    await sitrep.getByText(/Ready for your review/).waitFor();
+    const draft = await page.evaluate(() => window.__test.sitrepDraft);
+    assert.equal(draft.targetHostId, 'ssh');
+    assert.equal(draft.presetId, 'ssh-codex');
+    assert.equal(draft.repository, '/fixture/recipient');
+    await sitrep.screenshot({ path: path.join(output, 'desktop-sitrep-ssh-review.png') });
+    await sitrep.getByLabel('Target host').selectOption('');
+    assert.equal(await targetCheckout.inputValue(), '');
+    const launchSitrep = sitrep.getByRole('button', { name: 'Launch reviewed handoff' });
+    assert.ok(await launchSitrep.isDisabled());
+    await sitrep.getByLabel('Target host').selectOption('ssh');
+    await targetCheckout.fill('/fixture/recipient');
+    await sitrep.getByRole('button', { name: 'Preview SitRep' }).click();
+    await launchSitrep.click();
+    assert.equal(await page.evaluate(() => window.__test.sitrepApproval), 'reviewed-fixture');
+    await sitrep.getByText(/Recipient created: hq-000000000002 on ssh/).waitFor();
+    await sitrep.getByText('SitRep handoff', { exact: true }).click();
+
     await page.getByRole('button', { name: 'Session cleanup', exact: true }).click();
     const cleanup = page.getByRole('dialog', { name: 'Session cleanup' });
     await cleanup.getByText('Fixture conversation', { exact: true }).waitFor();
