@@ -1924,54 +1924,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })
     .build(context)?;
     let (quit, quit_rx) = tokio::sync::watch::channel(false);
-    let supervisor = match (production, companion_workspace) {
-        (
-            Some((
-                DesktopRemote {
-                    control: Ok(control),
-                    ..
-                },
-                rebind,
-            )),
-            Some(workspace),
-        ) => {
-            // An unpackaged source launch can use the same built asset folder.
-            let assets = std::env::var_os("AGENTC2_COMPANION_BUILD")
-                .map(PathBuf::from)
-                .or_else(|| {
-                    app.path()
-                        .resource_dir()
-                        .ok()
-                        .map(|path| path.join("companion"))
-                });
-            let bootstrap = Bootstrap {
-                settings: json!({"hosts": [], "presets": []}),
-                metadata: json!(phone_metadata),
-                attention: json!([]),
-                capabilities: vec![], // The production listener supplies its own allowlist.
-            };
-            Some(async_runtime::spawn(supervise(
-                control,
-                rebind,
-                quit_rx,
-                move || {
-                    CompanionAssets::load(assets.as_deref().ok_or_else(|| {
-                        std::io::Error::other("Companion resource directory unavailable")
-                    })?)
-                },
-                bootstrap,
-                workspace,
-                production_terminals,
-                production_chats,
-                cleanup_service.map(|service| CleanupGateway {
-                    service,
-                    events: cleanup_events,
-                }),
-                attention_log,
-            )))
-        }
-        _ => None,
-    };
+    let supervisor =
+        match (production, companion_workspace) {
+            (
+                Some((
+                    DesktopRemote {
+                        control: Ok(control),
+                        ..
+                    },
+                    rebind,
+                )),
+                Some(workspace),
+            ) => {
+                // An unpackaged source launch can use the same built asset folder.
+                let assets = std::env::var_os("AGENTC2_COMPANION_BUILD").map_or_else(
+                    || {
+                        app.path()
+                            .resource_dir()
+                            .map(|path| path.join("companion"))
+                            .map_err(std::io::Error::other)
+                    },
+                    |path| Ok(PathBuf::from(path)),
+                );
+                let bootstrap = Bootstrap {
+                    settings: json!({"hosts": [], "presets": []}),
+                    metadata: json!(phone_metadata),
+                    attention: json!([]),
+                    capabilities: vec![], // The production listener supplies its own allowlist.
+                };
+                Some(async_runtime::spawn(supervise(
+                    control,
+                    rebind,
+                    quit_rx,
+                    move || {
+                        CompanionAssets::load(assets.as_deref().map_err(|error| {
+                            std::io::Error::new(error.kind(), error.to_string())
+                        })?)
+                    },
+                    bootstrap,
+                    workspace,
+                    production_terminals,
+                    production_chats,
+                    cleanup_service.map(|service| CleanupGateway {
+                        service,
+                        events: cleanup_events,
+                    }),
+                    attention_log,
+                )))
+            }
+            _ => None,
+        };
     let exit = app.run_return(|_app, _event| {
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Reopen { .. } = _event

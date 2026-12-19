@@ -37,7 +37,8 @@ else
   ditto -c -k --keepParent "$bundle/macos/$product.app" "$zip"
   (cd "$retained" && shasum -a 256 "${dmg##*/}" "${zip##*/}" >SHA256SUMS.txt)
 fi
-fixture=$(mktemp -d /tmp/agentc2-macos.XXXXXX)
+# Use the actual temporary directory so Tauri can verify the starting executable path.
+fixture=$(mktemp -d /private/tmp/agentc2-macos.XXXXXX)
 mount="$fixture/mounted"
 pid=''
 mounted=0
@@ -71,7 +72,7 @@ cleanup() {
   fi
   bounded 10 "${server[@]}" kill-server 2>/dev/null || true
   if ((mounted)); then bounded 20 hdiutil detach "$mount" || return 1; fi
-  if [[ $fixture == /tmp/agentc2-macos.* ]]; then rm -rf -- "$fixture"; fi
+  if [[ $fixture == /private/tmp/agentc2-macos.* ]]; then rm -rf -- "$fixture"; fi
 }
 trap cleanup EXIT
 
