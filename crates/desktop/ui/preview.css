@@ -282,3 +282,16 @@ main.situation-room.fullscreen .room-body { grid-template-columns: minmax(0, 1fr
 .diff-content { display: flex; flex-direction: column; gap: 0.4rem; min-width: 0; }
 .diff-content pre { overflow-x: auto; margin: 0; }
 .diff-hunk-actions { display: flex; gap: 0.4rem; }
+
+/* Local follow-up prompts stay compact above the existing composer. */
+.chat-queue { padding: 7px 12px; border-top: 1px solid #2a3b50; background: #0d1825; }
+.chat-queue-heading { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 5px; color: #9fb6c8; font-size: 10px; text-transform: uppercase; letter-spacing: .06em; }
+.chat-queue-heading strong { color: #d7e6ef; }
+.chat-queue ol { display: flex; flex-direction: column; gap: 4px; max-height: 132px; overflow: auto; margin: 0; padding: 0; list-style: none; }
+.chat-queue-item { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 6px; padding: 4px 6px; border: 1px solid #263b50; border-radius: 5px; background: #111f2e; }
+.chat-queue-item[data-status="review"] { border-color: #6b5735; }
+.chat-queue-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #dce8f0; }
+.chat-queue small { color: #d7b77e; font-size: 9px; white-space: nowrap; }
+.chat-queue-actions { display: flex; gap: 3px; }
+.chat-queue-actions button { min-width: 26px; min-height: 24px; padding: 2px 5px; }
+@media (max-width: 600px) { .chat-queue-item { grid-template-columns: minmax(0, 1fr) auto; } .chat-queue-actions { grid-column: 1 / -1; justify-content: flex-end; } }

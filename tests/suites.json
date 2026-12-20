@@ -886,6 +886,11 @@
       "id": "rust-preview-tunnel-links",
       "file": "tests/rust-preview-tunnel-links.cjs",
       "group": "core"
+    },
+    {
+      "id": "prompt-queue.e2e",
+      "file": "tests/prompt-queue.e2e.cjs",
+      "group": "linux-web"
     }
   ],
   "nested": {

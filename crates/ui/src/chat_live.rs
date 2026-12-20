@@ -343,6 +343,18 @@ fn reconcile(
     }
 }
 
+/// Validate the UUID shape used by persisted queue entries and v1 commands.
+pub fn valid_command_id(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+            }
+        })
+}
+
 /// A fresh v4 command ID. The gateway validates the UUID shape before
 /// dispatch, so every action carries a protocol-shaped ID from birth.
 pub fn new_command_id() -> String {
@@ -500,6 +512,61 @@ pub fn pending_commands(page: &Value) -> Vec<Value> {
         .as_array()
         .cloned()
         .unwrap_or_default()
+}
+
+/// One locally persisted prompt awaiting a later idle turn.
+pub fn queued_prompt(command_id: &str, text: &str) -> Value {
+    json!({"commandId": command_id, "text": text, "status": "queued"})
+}
+
+/// The existing v1 send command; queueing never introduces a new wire operation.
+pub fn prompt_command(session_id: &str, entry: &Value) -> Value {
+    send_command(
+        entry["commandId"].as_str().unwrap_or_default(),
+        session_id,
+        entry["text"].as_str().unwrap_or_default(),
+    )
+}
+
+pub fn move_prompt(queue: &mut Vec<Value>, from: usize, to: usize) -> bool {
+    if from == to || from >= queue.len() || to >= queue.len() {
+        return false;
+    }
+    let entry = queue.remove(from);
+    queue.insert(to, entry);
+    true
+}
+
+pub fn cancel_prompt(queue: &mut Vec<Value>, command_id: &str) -> bool {
+    let previous = queue.len();
+    queue.retain(|entry| entry["commandId"].as_str() != Some(command_id));
+    queue.len() != previous
+}
+
+/// Only the oldest ready entry dispatches, and only after the session is idle.
+pub fn next_queued_prompt(queue: &[Value], session_state: &str) -> Option<Value> {
+    let entry = queue.first()?;
+    (session_state == "idle" && entry["status"].as_str() == Some("queued"))
+        .then(|| entry.clone())
+}
+
+/// Apply a receipt without losing an unsettled prompt or replaying it.
+pub fn settle_queued_prompt(queue: &mut Vec<Value>, command_id: &str, receipt_state: &str) {
+    if matches!(receipt_state, "completed" | "failed") {
+        queue.retain(|entry| entry["commandId"].as_str() != Some(command_id));
+        return;
+    }
+    let status = if matches!(receipt_state, "accepted" | "dispatching") {
+        "dispatching"
+    } else {
+        "review"
+    };
+    for entry in queue
+        .iter_mut()
+        .filter(|entry| entry["commandId"].as_str() == Some(command_id))
+    {
+        entry["status"] = json!(status);
+    }
 }
 
 #[cfg(test)]
@@ -936,5 +1003,56 @@ mod tests {
         let commands = pending_commands(&page);
         assert_eq!(commands.len(), 1);
         assert_eq!(pending_requests(&json!({})).len(), 0);
+    }
+
+    #[test]
+    fn prompt_queue_reorders_cancels_and_waits_for_idle() {
+        let first = queued_prompt("11111111-1111-4111-8111-111111111111", "first");
+        let second = queued_prompt("22222222-2222-4222-8222-222222222222", "second");
+        let third = queued_prompt("33333333-3333-4333-8333-333333333333", "third");
+        let mut queue = vec![first, second, third];
+        assert!(move_prompt(&mut queue, 2, 0));
+        assert_eq!(queue[0]["text"], "third");
+        let cancel_id = queue[1]["commandId"].as_str().unwrap().to_owned();
+        assert!(cancel_prompt(&mut queue, &cancel_id));
+        assert_eq!(queue.len(), 2);
+        assert!(next_queued_prompt(&queue, "running").is_none());
+        assert_eq!(next_queued_prompt(&queue, "idle").unwrap()["text"], "third");
+        queue[0]["status"] = json!("dispatching");
+        assert!(next_queued_prompt(&queue, "idle").is_none());
+        assert!(!move_prompt(&mut queue, 0, 9));
+    }
+
+    #[test]
+    fn queued_prompts_reuse_the_existing_send_shape() {
+        let entry = queued_prompt("44444444-4444-4444-8444-444444444444", "follow up");
+        let command = prompt_command("chat-0123456789abcdef0123456789abcdef", &entry);
+        assert_eq!(command["operation"], "send");
+        assert_eq!(command["commandId"], entry["commandId"]);
+        assert_eq!(command["payload"]["text"], "follow up");
+    }
+
+    #[test]
+    fn queued_prompt_receipts_keep_unsettled_entries_out_of_auto_dispatch() {
+        let first = "55555555-5555-4555-8555-555555555555";
+        let second = "66666666-6666-4666-8666-666666666666";
+        let mut queue = vec![queued_prompt(first, "first"), queued_prompt(second, "second")];
+        for state in ["accepted", "dispatching"] {
+            queue[0]["status"] = json!("queued");
+            settle_queued_prompt(&mut queue, first, state);
+            assert_eq!(queue[0]["status"], "dispatching");
+            assert!(next_queued_prompt(&queue, "idle").is_none());
+        }
+        settle_queued_prompt(&mut queue, first, "unknown");
+        assert_eq!(queue[0]["status"], "review");
+        assert!(next_queued_prompt(&queue, "idle").is_none());
+        settle_queued_prompt(&mut queue, first, "completed");
+        assert_eq!(queue.len(), 1);
+        assert_eq!(next_queued_prompt(&queue, "idle").unwrap()["commandId"], second);
+
+        settle_queued_prompt(&mut queue, second, "accepted");
+        assert_eq!(queue[0]["status"], "dispatching");
+        settle_queued_prompt(&mut queue, second, "failed");
+        assert!(queue.is_empty());
     }
 }

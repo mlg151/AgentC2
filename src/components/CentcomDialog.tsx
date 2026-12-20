@@ -171,6 +171,7 @@ export function CentcomDialog({ settings, onClose }: { settings: Settings; onClo
               {state?.session?.chatSessionId ? (
                 <Suspense fallback={<div className="chat-empty">Connecting to CENTCOM chat…</div>}>
                   <ChatView
+                    key={`${state.session.hostId}/${state.session.chatSessionId}`}
                     api={desktopChatApi}
                     sessionId={state.session.chatSessionId}
                     hostId={state.session.hostId}

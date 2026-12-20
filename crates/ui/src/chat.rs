@@ -103,6 +103,7 @@ struct QuestionDraft {
 #[derive(Default, Clone)]
 struct Open {
     handle: String,
+    host_id: String,
     session_id: String,
     title: String,
     // The session view the last page carried: state, capabilities, the active
@@ -119,11 +120,97 @@ struct Open {
     controller: Option<String>,
     pending: Vec<Value>,
     settling: Vec<Value>,
+    queue: Vec<Value>,
     busy: bool,
     error: Option<String>,
     // The last submit whose outcome is uncertain: the same command ID can be
     // retried (the journal deduplicates) but never a new one.
     uncertain: Option<Value>,
+}
+
+fn queue_storage() -> Option<js_sys::Object> {
+    let global = js_sys::global().dyn_into::<js_sys::Object>().ok()?;
+    js_sys::Reflect::get(global.as_ref(), &JsValue::from_str("localStorage"))
+        .ok()?
+        .dyn_into::<js_sys::Object>()
+        .ok()
+}
+
+fn queue_key(host_id: &str, session_id: &str) -> String {
+    format!("agentc2.prompt-queue.v1.{host_id}.{session_id}")
+}
+
+/// Read only well-formed local entries. An in-flight entry from a previous view
+/// needs explicit review; its command ID is retained for deduplicated retry.
+fn load_queue(host_id: &str, session_id: &str) -> Vec<Value> {
+    let Some(storage) = queue_storage() else {
+        return Vec::new();
+    };
+    let Ok(get) = js_sys::Reflect::get(storage.as_ref(), &JsValue::from_str("getItem"))
+        .and_then(|value| value.dyn_into::<Function>().map_err(|_| JsValue::NULL))
+    else {
+        return Vec::new();
+    };
+    let Ok(raw) = get
+        .call1(storage.as_ref(), &JsValue::from_str(&queue_key(host_id, session_id)))
+        .and_then(|value| value.as_string().ok_or(JsValue::NULL))
+    else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let command_id = entry["commandId"].as_str()?;
+            if !chat_live::valid_command_id(command_id) {
+                return None;
+            }
+            let text = entry["text"].as_str()?;
+            if text.trim().is_empty() || text.encode_utf16().count() > 200_000 {
+                return None;
+            }
+            let status = entry["status"].as_str()?;
+            if !matches!(status, "queued" | "dispatching" | "review") {
+                return None;
+            }
+            Some(json!({
+                "commandId": command_id,
+                "text": text,
+                "status": if status == "dispatching" { "review" } else { status },
+            }))
+        })
+        .collect()
+}
+
+fn save_queue(open: &Open) {
+    let Some(storage) = queue_storage() else {
+        return;
+    };
+    let Ok(set) = js_sys::Reflect::get(storage.as_ref(), &JsValue::from_str("setItem"))
+        .and_then(|value| value.dyn_into::<Function>().map_err(|_| JsValue::NULL))
+    else {
+        return;
+    };
+    let Ok(body) = serde_json::to_string(&open.queue) else {
+        return;
+    };
+    let _ = set.call2(
+        storage.as_ref(),
+        &JsValue::from_str(&queue_key(&open.host_id, &open.session_id)),
+        &JsValue::from_str(&body),
+    );
+}
+
+fn settle_queue(open: &mut Open, command_id: &str, receipt_state: &str) {
+    if !open.queue.iter().any(|entry| entry["commandId"].as_str() == Some(command_id)) {
+        return;
+    }
+    chat_live::settle_queued_prompt(&mut open.queue, command_id, receipt_state);
+    save_queue(open);
 }
 
 #[derive(Default)]
@@ -421,8 +508,24 @@ fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value)
     let Some(handle) = handle else {
         return;
     };
+    let command_id = command["commandId"].as_str().unwrap_or_default().to_owned();
+    let queued = state.with_untracked(|live| {
+        live.open.as_ref().is_some_and(|open| {
+            open.queue
+                .iter()
+                .any(|entry| entry["commandId"].as_str() == Some(command_id.as_str()))
+        })
+    });
     state.update(|live| {
         if let Some(open) = live.open.as_mut() {
+            if queued {
+                for entry in &mut open.queue {
+                    if entry["commandId"].as_str() == Some(command_id.as_str()) {
+                        entry["status"] = json!("dispatching");
+                    }
+                }
+                save_queue(open);
+            }
             open.busy = true;
         }
     });
@@ -446,6 +549,13 @@ fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value)
             open.busy = false;
             match result {
                 Ok(receipt) => {
+                    if queued {
+                        settle_queue(
+                            open,
+                            &command_id,
+                            receipt["state"].as_str().unwrap_or("unknown"),
+                        );
+                    }
                     open.uncertain = match receipt["state"].as_str() {
                         // Only a settled receipt resolves the action; accepted and
                         // dispatching still owe an outcome, so the panel keeps the
@@ -454,10 +564,38 @@ fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value)
                         _ => Some(json!({"command": command, "error": Value::Null})),
                     }
                 }
-                Err(error) => open.uncertain = Some(json!({"command": command, "error": error})),
+                Err(error) => {
+                    if queued {
+                        settle_queue(open, &command_id, "unknown");
+                    }
+                    open.uncertain = Some(json!({"command": command, "error": error}));
+                }
             }
         });
     });
+}
+
+/// Dispatch the oldest ready prompt through the existing v1 submit path.
+fn maybe_dispatch_queue(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
+    let command = state.with_untracked(|live| {
+        let open = live.open.as_ref()?;
+        if open.busy
+            || !open.can_control
+            || open.connection != "connected"
+            || open.uncertain.is_some()
+            || !open.settling.is_empty()
+        {
+            return None;
+        }
+        let entry = chat_live::next_queued_prompt(
+            &open.queue,
+            open.session["state"].as_str().unwrap_or("unknown"),
+        )?;
+        Some(chat_live::prompt_command(&open.session_id, &entry))
+    });
+    if let Some(command) = command {
+        submit(state, rpc, generation, command);
+    }
 }
 
 /// Open one session: take a handle, read its first page, and start the push
@@ -469,6 +607,7 @@ fn live_open(state: RwSignal<Live>, rpc: LiveChat, session: LiveSession) {
         }
         live.open = Some(Open {
             handle: String::new(),
+            host_id: session.host_id.clone(),
             session_id: session.id.clone(),
             title: session.title.clone(),
             session: json!({}),
@@ -480,6 +619,7 @@ fn live_open(state: RwSignal<Live>, rpc: LiveChat, session: LiveSession) {
             controller: None,
             pending: Vec::new(),
             settling: Vec::new(),
+            queue: load_queue(&session.host_id, &session.id),
             busy: true,
             error: None,
             uncertain: None,
@@ -487,10 +627,9 @@ fn live_open(state: RwSignal<Live>, rpc: LiveChat, session: LiveSession) {
         live.generation += 1;
     });
     let generation = state.with_untracked(|live| live.generation);
-    let (open_rpc, ready, drain, close) = (
+    let (open_rpc, ready, close) = (
         rpc.open.clone(),
         rpc.ready.clone(),
-        rpc.drain.clone(),
         rpc.close.clone(),
     );
     spawn_local(async move {
@@ -546,14 +685,16 @@ fn live_open(state: RwSignal<Live>, rpc: LiveChat, session: LiveSession) {
             }
         });
         if state.with_untracked(|live| live.open.is_some()) {
-            start_drain(state, drain, generation);
+            start_drain(state, rpc.clone(), generation);
+            maybe_dispatch_queue(state, rpc.clone(), generation);
         }
     });
 }
 
 /// The push drain: poll the registry's pushes at the deployed 750 ms rhythm
 /// and apply them until the view closes or its generation moves on.
-fn start_drain(state: RwSignal<Live>, drain: Function, generation: u64) {
+fn start_drain(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
+    let drain = rpc.drain.clone();
     // One interval per open view, torn down with `clearInterval` when the view
     // closes or its generation moves on; the preview has no timer dependency,
     // so the timer functions are reached through `js_sys`.
@@ -570,7 +711,8 @@ fn start_drain(state: RwSignal<Live>, drain: Function, generation: u64) {
             }
             return;
         }
-        let (drain, state, handle) = (drain.clone(), state, handle.unwrap());
+        let (drain, state, handle, dispatch_rpc) =
+            (drain.clone(), state, handle.unwrap(), rpc.clone());
         spawn_local(async move {
             let pushed = call_rpc(&drain, &[]).await.unwrap_or_default();
             state.update(|live| {
@@ -597,6 +739,7 @@ fn start_drain(state: RwSignal<Live>, drain: Function, generation: u64) {
                     }
                 }
             });
+            maybe_dispatch_queue(state, dispatch_rpc, current);
         });
     });
     let Ok(self_fn) = closure.into_js_value().dyn_into::<js_sys::Function>() else {
@@ -647,6 +790,7 @@ fn live_take(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
                 Err(error) => open.error = Some(error),
             }
         });
+        maybe_dispatch_queue(state, rpc.clone(), generation);
     });
 }
 
@@ -801,23 +945,22 @@ fn live_receipt(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
                 return;
             };
             match result {
-                // Only a settled receipt clears the uncertainty; accepted and
-                // dispatching still owe an outcome, and an unknown one stays
-                // visible. None of them is ever retried automatically.
-                Ok(receipt)
+                Ok(receipt) => {
+                    settle_queue(open, &command_id, receipt["state"].as_str().unwrap_or("unknown"));
+                    // Only a settled receipt clears the uncertainty; accepted and
+                    // dispatching still owe an outcome, and an unknown one stays
+                    // visible. None of them is ever retried automatically.
                     if matches!(
                         receipt["state"].as_str(),
                         Some("completed") | Some("failed")
-                    ) =>
-                {
-                    open.uncertain = None
-                }
-                _ => {
-                    if let Some(uncertain) = open.uncertain.as_mut() {
+                    ) {
+                        open.uncertain = None
+                    } else if let Some(uncertain) = open.uncertain.as_mut() {
                         uncertain["error"] =
                             json!("The action is still uncertain; review the conversation and provider history before repeating it.");
                     }
                 }
+                Err(_) => settle_queue(open, &command_id, "unknown"),
             }
         });
     });
@@ -970,6 +1113,7 @@ fn live_transcript(
         controller,
         pending,
         settling,
+        queue,
         busy,
         error,
         uncertain,
@@ -1184,19 +1328,104 @@ fn live_transcript(
         }
     }
     let request_cards = request_cards;
+    let mut queue_items: Vec<AnyView> = Vec::new();
+    for (index, entry) in queue.iter().enumerate() {
+        let command_id = entry["commandId"].as_str().unwrap_or_default().to_owned();
+        let text = entry["text"].as_str().unwrap_or_default().to_owned();
+        let status = entry["status"].as_str().unwrap_or("queued").to_owned();
+        let queued = status == "queued";
+        let review = status == "review";
+        let up = {
+            move |_| {
+                state.update(|live| {
+                    if let Some(open) = live.open.as_mut() {
+                        if chat_live::move_prompt(&mut open.queue, index, index - 1) {
+                            save_queue(open);
+                        }
+                    }
+                });
+            }
+        };
+        let down = {
+            move |_| {
+                state.update(|live| {
+                    if let Some(open) = live.open.as_mut() {
+                        if chat_live::move_prompt(&mut open.queue, index, index + 1) {
+                            save_queue(open);
+                        }
+                    }
+                });
+            }
+        };
+        let cancel_id = command_id.clone();
+        let cancel = move |_| {
+            state.update(|live| {
+                if let Some(open) = live.open.as_mut() {
+                    if chat_live::cancel_prompt(&mut open.queue, &cancel_id) {
+                        save_queue(open);
+                    }
+                }
+            });
+        };
+        let retry_entry = entry.clone();
+        let retry_id = session_id.clone();
+        let rpc_retry_queue = rpc.clone();
+        let retry = move |_| {
+            submit(
+                state,
+                rpc_retry_queue.clone(),
+                generation,
+                chat_live::prompt_command(&retry_id, &retry_entry),
+            );
+        };
+        queue_items.push(view! {
+            <li class="chat-queue-item" data-status=status.clone()>
+                <span class="chat-queue-text" title=text.clone()>{text.clone()}</span>
+                {if review { view! { <small>"Review needed"</small> }.into_any() } else if status == "dispatching" { view! { <small>"Sending…"</small> }.into_any() } else { view! { <span></span> }.into_any() }}
+                <div class="chat-queue-actions">
+                    <button type="button" aria-label=format!("Move queued prompt {} up", index + 1) disabled=busy || !queued || index == 0 on:click=up>"↑"</button>
+                    <button type="button" aria-label=format!("Move queued prompt {} down", index + 1) disabled=busy || !queued || index + 1 == queue.len() on:click=down>"↓"</button>
+                    {review.then(move || view! {
+                        <button type="button" disabled=busy || !writable on:click=retry>"Retry"</button>
+                    })}
+                    <button type="button" aria-label=format!("Cancel queued prompt {}", index + 1) disabled=busy || status == "dispatching" on:click=cancel>"×"</button>
+                </div>
+            </li>
+        }.into_any());
+    }
     let composer_ref = NodeRef::<html::Textarea>::new();
     let model_ref = NodeRef::<html::Input>::new();
     let rpc_send = rpc.clone();
+    let composer_idle = session_state == "idle";
+    let composer_queue = writable && !busy && (active || session_state == "starting");
     let send_draft = move || {
         let text = composer_ref
             .get_untracked()
             .map(|field| field.value())
-            .unwrap_or_default();
-        draft.set(text.trim().to_string());
-        if draft.get_untracked().is_empty() || busy {
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        draft.set(text.clone());
+        if text.is_empty() || busy {
             return;
         }
-        live_send(state, rpc_send.clone(), generation, &draft.get_untracked());
+        if composer_idle {
+            live_send(state, rpc_send.clone(), generation, &text);
+        } else if composer_queue {
+            let command_id = chat_live::new_command_id();
+            state.update(|live| {
+                if let Some(open) = live.open.as_mut() {
+                    open.queue
+                        .push(chat_live::queued_prompt(&command_id, &text));
+                    save_queue(open);
+                }
+            });
+            draft.set(String::new());
+            if let Some(field) = composer_ref.get_untracked() {
+                field.set_value("");
+            }
+            maybe_dispatch_queue(state, rpc_send.clone(), generation);
+        }
     };
     let steer_turn = if steering { active_turn.clone() } else { None };
     let rpc_steer = rpc.clone();
@@ -1215,7 +1444,7 @@ fn live_transcript(
     let rpc_receipt = rpc.clone();
     let rpc_retry = rpc.clone();
     let rpc_model = rpc.clone();
-    let sendable = writable && session_state == "idle" && !busy;
+    let sendable = writable && !busy && (session_state == "idle" || active || session_state == "starting");
     let stoppable = can_control && can_stop && session_state != "stopped" && !busy;
     let interruptable = can_control && active && interrupt_capable && !busy;
     let takeable = !can_control && connection == "connected" && !busy;
@@ -1297,6 +1526,12 @@ fn live_transcript(
                 }>"Load earlier managed messages"</button>
             })}
             {truncated.then(|| view! { <p>"Earlier history was pruned."</p> })}
+            {(!queue_items.is_empty()).then(move || view! {
+                <div class="chat-queue" aria-label="Queued prompts">
+                    <div class="chat-queue-heading"><strong>"Up next"</strong><span>{format!("{} queued", queue_items.len())}</span></div>
+                    <ol>{queue_items}</ol>
+                </div>
+            })}
             <form class="chat-composer" on:submit=move |event| {
                 event.prevent_default();
                 send_draft();
@@ -1327,7 +1562,7 @@ fn live_transcript(
                                 live_steer(state, rpc_steer.clone(), generation, text.trim(), &turn_id);
                             }>"Send to active turn"</button>
                     })}
-                    <button type="submit" disabled=!sendable>"Send"</button>
+                    <button type="submit" disabled=!sendable>{if active || session_state == "starting" { "Queue" } else { "Send" }}</button>
                 </div>
             </form>
             <form on:submit=move |event| {

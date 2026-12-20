@@ -1,10 +1,11 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import Markdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { ArrowDown, Check, ChevronDown, Circle, Link2Off, LockKeyhole, Send, Square, X, Zap } from 'lucide-react';
+import { ArrowDown, ArrowUp, Check, ChevronDown, Circle, Link2Off, LockKeyhole, Send, Square, X, Zap } from 'lucide-react';
 import type { ChatAnswer, ChatApi, ChatClientState, ChatCommand, ChatPage, ChatPendingRequest, ChatReceipt, ChatSession, ChatUpdate } from '../chatTypes';
 import { chatCommandId, chatLink } from '../chatClient';
 import { emptyChatTimeline, reduceChatTimeline, type ChatItem } from '../chatTimeline';
+import { applyReceiptToQueue, loadPromptQueue, queuedPromptCommand, savePromptQueue, type QueuedPrompt } from '../promptQueue';
 import './chat.css';
 import { ChatModelSelector } from './ChatModelSelector';
 
@@ -45,6 +46,7 @@ export function ChatView({ api, sessionId, hostId, enabled = true, connected = t
   const [pendingCommands, setPendingCommands] = useState<ChatReceipt[]>([]);
   const [pending, setPending] = useState<{ command: ChatCommand; phase: 'submitting' | 'checking' | 'uncertain'; receipt?: ChatReceipt } | null>(null);
   const [draft, setDraft] = useState('');
+  const [queue, setQueue] = useState<QueuedPrompt[]>(() => loadPromptQueue(hostId, sessionId));
   const [error, setError] = useState('');
   const [receiptError, setReceiptError] = useState('');
   const [wanted, setWanted] = useState(true);
@@ -57,6 +59,7 @@ export function ChatView({ api, sessionId, hostId, enabled = true, connected = t
   const [receiptAttempt, setReceiptAttempt] = useState(0);
   const handle = useRef<string | null>(null);
   const generation = useRef(0);
+  const autoDispatch = useRef<string | null>(null);
   const cursor = useRef(0);
   const viewport = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
@@ -64,6 +67,13 @@ export function ChatView({ api, sessionId, hostId, enabled = true, connected = t
   const preserve = useRef<{ height: number; top: number } | null>(null);
   const canControl = connected && wanted && control?.canControl && control.connection === 'connected';
   const writable = Boolean(canControl && session && !['starting', 'unknown', 'stopped', 'failed'].includes(session.state));
+  const active = session?.state === 'running' || session?.state === 'waiting';
+  const queuing = writable && ['starting', 'running', 'waiting'].includes(session?.state || '') && !pending;
+  const canQueue = queuing && Boolean(draft.trim());
+  const sendable = writable && session?.state === 'idle' && !pending && Boolean(draft.trim());
+  const queueLocked = Boolean(pending && queue.some((entry) => entry.commandId === pending.command.commandId));
+
+  useEffect(() => savePromptQueue(hostId, sessionId, queue), [hostId, sessionId, queue]);
 
   const apply = useCallback((page: ChatPage) => {
     cursor.current = Math.max(cursor.current, page.cursor);
@@ -113,10 +123,13 @@ export function ChatView({ api, sessionId, hostId, enabled = true, connected = t
         const receipt = await api.receipt(id, command.commandId);
         if (cancelled) return;
         setReceiptError('');
+        const queued = queue.some((entry) => entry.commandId === command.commandId);
+        setQueue((current) => applyReceiptToQueue(current, command.commandId, receipt.state));
         if (receipt.state === 'accepted' || receipt.state === 'dispatching') timer = setTimeout(() => void check(), 750);
-        else if (receipt.state === 'completed') { setPending(null); onRefresh?.(); }
-        else {
-          if (command.operation === 'send') setDraft((current) => current || command.payload.text);
+        else if (receipt.state === 'completed') {
+          setPending(null); onRefresh?.();
+        } else {
+          if (command.operation === 'send' && !queued) setDraft((current) => current || command.payload.text);
           setError(receipt.error || 'The provider did not confirm this action. Inspect the conversation before repeating it.');
           setPending(receipt.state === 'unknown' ? { command, receipt, phase: 'uncertain' } : null);
         }
@@ -124,7 +137,7 @@ export function ChatView({ api, sessionId, hostId, enabled = true, connected = t
     }
     void check();
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [api, pending?.command.commandId, pending?.phase === 'submitting', pending?.receipt?.state, connected, control?.id, control?.connection, receiptAttempt, onRefresh]);
+  }, [api, pending?.command.commandId, pending?.phase === 'submitting', pending?.receipt?.state, connected, control?.id, control?.connection, receiptAttempt, onRefresh, queue]);
 
   useLayoutEffect(() => {
     const node = viewport.current!;
@@ -145,17 +158,39 @@ export function ChatView({ api, sessionId, hostId, enabled = true, connected = t
   async function submit(command: ChatCommand, retry = false) {
     if (!handle.current || !canControl || (pending && !retry && command.operation !== 'stop')) return;
     const epoch = generation.current;
+    const queued = queue.some((entry) => entry.commandId === command.commandId);
+    if (queued) setQueue((current) => current.map((entry) => entry.commandId === command.commandId ? { ...entry, status: 'dispatching' } : entry));
     setPending({ command, phase: 'submitting' }); setError(''); setReceiptError('');
     try {
       const receipt = await api.submit(handle.current, command);
+      if (queued) setQueue((current) => applyReceiptToQueue(current, command.commandId, receipt.state));
       setPending((current) => current?.command.commandId === command.commandId ? { command, phase: receipt.state === 'unknown' ? 'uncertain' : 'checking', ...(receipt.state === 'unknown' ? { receipt } : {}) } : current);
       if (epoch !== generation.current) return;
       if (command.operation === 'send' || command.operation === 'steer') setDraft((current) => current === command.payload.text ? '' : current);
     } catch (cause) {
+      if (queued) setQueue((current) => applyReceiptToQueue(current, command.commandId, 'unknown'));
       setPending((current) => current?.command.commandId === command.commandId ? { ...current, phase: 'uncertain' } : current);
       if (epoch === generation.current) setReceiptError(`Action outcome may be unknown. ${String(cause)}`);
     }
   }
+
+  function queueDraft() {
+    if (!canQueue) return;
+    setQueue((current) => [...current, { commandId: chatCommandId(), text: draft, status: 'queued' }]);
+    setDraft('');
+  }
+
+  function submitDraft() {
+    if (sendable) void submit({ protocolVersion: 1, commandId: chatCommandId(), operation: 'send', sessionId, payload: { text: draft } });
+    else if (canQueue) queueDraft();
+  }
+
+  useEffect(() => {
+    const entry = queue[0];
+    if (!entry || entry.status !== 'queued' || session?.state !== 'idle' || !writable || pending || autoDispatch.current) return;
+    autoDispatch.current = entry.commandId;
+    void submit(queuedPromptCommand(sessionId, entry)).finally(() => { autoDispatch.current = null; });
+  }, [api, sessionId, session?.state, writable, pending, queue, connected, control?.connection]);
 
   const respond = useCallback((request: ChatPendingRequest, response: { decision: 'allow' | 'deny' } | { answers: ChatAnswer[] }) => {
     void submit({ protocolVersion: 1, commandId: chatCommandId(), sessionId, operation: 'respond', payload: { requestId: request.requestId, turnId: request.turnId, itemId: request.itemId, ...response } });
@@ -195,8 +230,6 @@ export function ChatView({ api, sessionId, hostId, enabled = true, connected = t
     } finally { if (epoch === generation.current) setPruning(false); }
   }
 
-  const active = session?.state === 'running' || session?.state === 'waiting';
-  const sendable = writable && session?.state === 'idle' && !pending && Boolean(draft.trim());
   const unknown = pendingCommands.filter((receipt) => receipt.state === 'unknown');
   return <div className="structured-chat" aria-label="Structured agent chat">
     <div className="chat-controls"><span className="chat-live-state" role="status">{!wanted ? 'Detached' : !connected || control?.connection === 'reconnecting' ? 'Reconnecting' : connecting ? 'Connecting…' : session?.state || 'Waiting for chat'}</span><span className="chat-controller">{control?.canControl ? 'You control this chat' : control?.controller ? `${control.controller.name} has control` : 'Read only'}</span><div className="chat-control-buttons">{!wanted || (!connecting && !control && connected) ? <button onClick={() => { setWanted(true); setAttempt((value) => value + 1); }}>Attach chat</button> : null}{wanted && !control?.canControl ? <button disabled={!connected || !control || control.connection !== 'connected' || taking} onClick={() => void takeControl()}>Take control</button> : null}<button disabled={!canControl || !active || !session?.capabilities.interrupt || Boolean(pending)} onClick={() => void submit({ protocolVersion: 1, commandId: chatCommandId(), operation: 'interrupt', sessionId, payload: {} })}><Zap size={14} />Interrupt</button><button disabled={!control || !wanted} onClick={() => { setWanted(false); setControl(null); }}><Link2Off size={14} />Detach</button><button className="danger" disabled={!canControl || !session || session.canStop === false || session.state === 'stopped' || (Boolean(pending) && pending?.phase !== 'uncertain')} onClick={() => { if (window.confirm(`Stop “${session?.title}”? This ends its managed remote process.`)) void submit({ protocolVersion: 1, commandId: chatCommandId(), operation: 'stop', sessionId, payload: {} }); }}><Square size={13} />Stop</button></div></div>
@@ -211,7 +244,8 @@ export function ChatView({ api, sessionId, hostId, enabled = true, connected = t
     {!following ? <button className="chat-latest" onClick={() => { follow.current = true; setFollowing(true); if (viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight; }}><ArrowDown size={14} />Latest</button> : null}
     {requests.length ? <div className="chat-pending" aria-label="Pending agent requests">{requests.map((request) => <RequestCard key={request.requestId} request={request} disabled={!writable || Boolean(pending)} onRespond={respond} />)}</div> : null}
     <ChatModelSelector key={sessionId} model={session?.model || null} disabled={!writable || session?.state !== 'idle' || Boolean(pending) || requests.length > 0} onChange={(model) => void submit({ protocolVersion: 1, commandId: chatCommandId(), sessionId, operation: 'model', payload: { model } })} />
-    <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); if (sendable) void submit({ protocolVersion: 1, commandId: chatCommandId(), operation: 'send', sessionId, payload: { text: draft } }); }}><label className="sr-only" htmlFor={`chat-draft-${sessionId}`}>Message to agent</label><textarea id={`chat-draft-${sessionId}`} aria-label="Message to agent" rows={3} maxLength={200000} value={draft} disabled={!writable} placeholder={!wanted ? 'Attach this chat to continue' : !canControl ? 'Take control to send a message' : session?.state === 'unknown' ? 'Inspect the uncertain session before resuming' : 'Message your agent…'} onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing && sendable) { event.preventDefault(); void submit({ protocolVersion: 1, commandId: chatCommandId(), operation: 'send', sessionId, payload: { text: draft } }); } }} /><div className="chat-composer-footer"><span>Text messages · Ctrl/⌘ + Enter to send</span><div>{session?.capabilities.steering && session.state === 'running' && session.activeTurnId ? <button type="button" disabled={!writable || Boolean(pending) || !draft.trim()} onClick={() => void submit({ protocolVersion: 1, commandId: chatCommandId(), operation: 'steer', sessionId, payload: { text: draft, expectedTurnId: session.activeTurnId! } })}>Send to active turn</button> : null}<button className="button-primary" type="submit" disabled={!sendable}><Send size={15} />{pending?.command.operation === 'send' ? 'Sending…' : 'Send'}</button></div></div></form>
+    {queue.length ? <div className="chat-queue" aria-label="Queued prompts"><div className="chat-queue-heading"><strong>Up next</strong><span>{queue.length} queued</span></div><ol>{queue.map((entry, index) => <li key={entry.commandId} data-status={entry.status}><span className="chat-queue-text" title={entry.text}>{entry.text}</span>{entry.status !== 'queued' ? <small>{entry.status === 'dispatching' ? 'Sending…' : 'Review needed'}</small> : null}<div className="chat-queue-actions"><button type="button" aria-label={`Move queued prompt ${index + 1} up`} disabled={queueLocked || entry.status !== 'queued' || index === 0} onClick={() => setQueue((current) => { const next = [...current]; const [item] = next.splice(index, 1); next.splice(index - 1, 0, item); return next; })}><ArrowUp size={13} /></button><button type="button" aria-label={`Move queued prompt ${index + 1} down`} disabled={queueLocked || entry.status !== 'queued' || index === queue.length - 1} onClick={() => setQueue((current) => { const next = [...current]; const [item] = next.splice(index, 1); next.splice(index + 1, 0, item); return next; })}><ArrowDown size={13} /></button>{entry.status === 'review' ? <button type="button" disabled={!canControl || !connected || (queueLocked && pending?.phase !== 'uncertain')} onClick={() => void submit(queuedPromptCommand(sessionId, entry), true)}>Retry</button> : null}<button type="button" aria-label={`Cancel queued prompt ${index + 1}`} disabled={queueLocked || entry.status === 'dispatching'} onClick={() => { if (entry.status === 'review' && !window.confirm('Remove this prompt without retrying its uncertain send?')) return; setQueue((current) => current.filter((item) => item.commandId !== entry.commandId)); }}><X size={13} /></button></div></li>)}</ol></div> : null}
+    <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); submitDraft(); }}><label className="sr-only" htmlFor={`chat-draft-${sessionId}`}>Message to agent</label><textarea id={`chat-draft-${sessionId}`} aria-label="Message to agent" rows={3} maxLength={200000} value={draft} disabled={!writable} placeholder={!wanted ? 'Attach this chat to continue' : !canControl ? 'Take control to send a message' : session?.state === 'unknown' ? 'Inspect the uncertain session before resuming' : 'Message your agent…'} onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing && (sendable || canQueue)) { event.preventDefault(); submitDraft(); } }} /><div className="chat-composer-footer"><span>{queuing ? 'Ctrl/⌘ + Enter to queue · sends when idle' : 'Text messages · Ctrl/⌘ + Enter to send'}</span><div>{session?.capabilities.steering && session.state === 'running' && session.activeTurnId ? <button type="button" disabled={!writable || Boolean(pending) || !draft.trim()} onClick={() => void submit({ protocolVersion: 1, commandId: chatCommandId(), operation: 'steer', sessionId, payload: { text: draft, expectedTurnId: session.activeTurnId! } })}>Send to active turn</button> : null}<button className="button-primary" type="submit" disabled={!sendable && !canQueue}><Send size={15} />{pending?.command.operation === 'send' ? 'Sending…' : queuing ? 'Queue' : 'Send'}</button></div></div></form>
     <div className="chat-usage" aria-label="Chat usage"><span>{session?.provider || 'Agent'} · {session?.model || 'Provider default'} · {session?.capabilities.version || 'Version unavailable'}</span><span>Tokens {timeline.usage?.totalTokens == null ? 'unknown' : timeline.usage.totalTokens.toLocaleString()}</span><span>Est. cost {timeline.usage?.costUsd == null ? 'unknown' : `$${timeline.usage.costUsd.toFixed(4)}`}</span><span>Context {timeline.usage?.contextUsedTokens == null || !timeline.usage.contextCapacityTokens ? 'unknown' : `${Math.round(timeline.usage.contextUsedTokens / timeline.usage.contextCapacityTokens * 100)}%`}</span></div>
     {session?.capabilities.reason ? <p className="chat-capability-note">{session.capabilities.reason}</p> : null}
     <details className="chat-storage"><summary>Transcript storage</summary><p>Messages and tool/request content stay on the Host until you remove them. Native provider history is separate. Session identities and command receipts remain after removal to prevent duplicate retries.</p><button disabled={!canControl || pruning || Boolean(pending) || !session || !['stopped', 'failed'].includes(session.state) || pendingCommands.some((command) => command.state === 'accepted' || command.state === 'dispatching')} onClick={() => void pruneTranscript()}>{pruning ? 'Removing transcript…' : 'Remove managed transcript'}</button>{session && !['stopped', 'failed'].includes(session.state) ? <small>Stop this session before removing its managed transcript. Uncertain sessions require inspection first.</small> : null}</details>
