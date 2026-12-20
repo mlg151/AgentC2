@@ -156,7 +156,7 @@ export function SessionPane({ session, visible, primary, focused, slot, callsign
           <button type="button" aria-label="Reload preview" disabled={!canPreview || previewBusy || !previewSrc} onClick={() => void showPreview()}>Reload</button>
         </form>
         {devUrls.length ? <div className="dev-preview-detected" aria-label="Detected development URLs">{devUrls.map((item) => <button type="button" key={item.url} disabled={!canPreview || previewBusy} onClick={() => { setPreviewUrl(item.url); setPreviewPort(String(item.port)); void showPreview(item.url); }}>{item.url}</button>)}</div> : <p className="dev-preview-empty">No development URLs detected. Enter a remote loopback port or URL.</p>}
-        {previewSrc ? <iframe key={previewReload} src={previewSrc} title="Remote development preview" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" referrerPolicy="no-referrer" /> : <div className="dev-preview-placeholder">Choose a detected URL or load a remote development port.</div>}
+        {previewSrc ? <iframe key={previewReload} src={previewSrc} title="Remote development preview" sandbox="allow-scripts allow-forms allow-popups" referrerPolicy="no-referrer" /> : <div className="dev-preview-placeholder">Choose a detected URL or load a remote development port.</div>}
       </section> : null}
     </div>
     {diffOpen && session.worktreeOperation ? <DiffDrawer session={session} visible={visible} onClose={onToggleDiff} /> : null}

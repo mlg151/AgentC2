@@ -95,6 +95,7 @@ const { preview } = require('vite');
     assert.equal(await page.evaluate(() => window.qa.openTerminalCalls), 1, 'Toggling preview must preserve the attached session');
     await pane.getByRole('button', { name: 'Preview', exact: true }).click();
     await pane.locator('.dev-preview iframe').waitFor();
+    assert.equal(await pane.locator('.dev-preview iframe').getAttribute('sandbox'), 'allow-scripts allow-forms allow-popups');
     await page.setViewportSize({ width: 1000, height: 800 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'Preview split must not overflow a narrow layout');
     assert.equal(await pane.locator('.session-content.has-preview').evaluate((element) => getComputedStyle(element).flexDirection), 'column');
