@@ -24,7 +24,7 @@ const commands = {
   terminalPreviews: 'terminal:previews', searchHistory: 'terminal:search', renameSession: 'session:rename', acknowledge: 'attention:ack', inventory: 'inventory', health: 'health', create: 'create',
   chatCapabilities: 'chat:capabilities', openChat: 'chat:open', readyChat: 'chat:ready', chatHistory: 'chat:history', takeChat: 'chat:take', submitChat: 'chat:submit',
   chatReceipt: 'chat:receipt', pruneChat: 'chat:prune', closeChat: 'chat:close', listWorktrees: 'worktrees:list', archiveWorktree: 'worktrees:archive',
-  diffFiles: 'diff:files', diffDetail: 'diff:detail', diffHunk: 'diff:hunk', interrupt: 'interrupt', stop: 'stop', deleteSession: 'session:delete',
+  diffFiles: 'diff:files', diffDetail: 'diff:detail', diffHunk: 'diff:hunk', listCheckpoints: 'checkpoints:list', createCheckpoint: 'checkpoints:create', restoreCheckpoint: 'checkpoints:restore', interrupt: 'interrupt', stop: 'stop', deleteSession: 'session:delete',
   openTerminal: 'terminal:open', terminalHistory: 'terminal:history', readyTerminal: 'terminal:ready', terminalState: 'terminal:state', takeTerminal: 'terminal:take',
   remoteStatus: 'remote:status', saveRemote: 'remote:save', pairRemote: 'remote:pair', revokeRemote: 'remote:revoke', tailscaleStatus: 'remote:tailscale',
   writeTerminal: 'terminal:write', resizeTerminal: 'terminal:resize', closeTerminal: 'terminal:close', scrollTerminal: 'terminal:scroll',
