@@ -2,7 +2,8 @@ const assert = require('node:assert/strict');
 const { phoneComponent } = require('./fixtures/phone-component.cjs');
 (async () => {
   const calls = [];
-  const api = { openTerminal: async () => new Promise(() => {}), closeTerminal: async () => {}, devUrls: async () => [], onTerminalExit: () => () => {}, onDevUrls: () => () => {} };
+  let terminalExit;
+  const api = { openTerminal: async () => new Promise(() => {}), closeTerminal: async () => {}, devUrls: async () => [], onTerminalExit: (callback) => { terminalExit = callback; return () => {}; }, onDevUrls: () => () => {} };
   const base = { session: { key: 'host/tmux:hq-111111111111', id: 'hq-111111111111', title: 'Alpha', hostId: 'host', hostName: 'Host', provider: 'terminal', kind: 'managed', cwd: '/project' }, visible: true, primary: true, focused: true, slot: 'anchor', callsign: '01', diffOpen: false, onToggleDiff() {}, onFocus: () => calls.push('focus'), onAnchor: () => calls.push('anchor'), onCycle: (value) => calls.push(value), onResume() {}, onRefresh() {}, onDeleteHistory() {}, onDeleteSession() {}, onCloseView: () => calls.push('close') };
   const environment = { window: { agentHQ: api }, modules: { '../workspace': { isManagedSession: (session) => session.kind === 'managed' } } };
   function pane(patch = {}) { return phoneComponent('../components/SessionPane.tsx', { ...base, ...patch, session: { ...base.session, ...patch.session } }, environment); }
@@ -30,5 +31,25 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
     await view.flush(); view.close();
   }
   api.openTerminal = async () => 'terminal-handle'; view = pane({ session: { canAttach: true } }); await view.flush(); assert.equal(view.all().some((node) => node.type === 'h2'), false); assert.equal(view.component('TerminalView').props.terminalId, 'terminal-handle'); view.close();
-  console.log('PASS desktop pane anchor/target controls, callbacks, callsigns, and every detached/attaching placeholder');
+  let resolvePreview;
+  api.openDevUrl = () => new Promise((resolve) => { resolvePreview = resolve; });
+  view = pane({ session: { canAttach: true } }); await view.flush();
+  view.button('Preview').props.onClick(); view.render();
+  assert.match(view.text(view.tree), /Forwarded from this session/);
+  view.find((node) => node.type === 'input' && node.props?.['aria-label'] === 'Preview URL').props.onChange({ target: { value: 'http://localhost:3000' } }); view.render();
+  view.find((node) => node.type === 'form' && node.props?.className === 'dev-preview-controls').props.onSubmit({ preventDefault() {} });
+  terminalExit('terminal-handle', 1); view.render();
+  assert.match(view.text(view.tree), /Attach to forward a development URL/);
+  view.find((node) => node.type === 'form' && node.props?.className === 'dev-preview-controls').props.onSubmit({ preventDefault() {} });
+  resolvePreview('http://127.0.0.1:3000/'); await view.flush(); await view.flush(); view.close();
+  api.openDevUrl = async () => { throw new Error('Preview refused'); };
+  view = pane({ session: { transport: 'chat', chatSessionId: 'chat-id', provider: 'codex', canAttach: true } }); await view.flush();
+  view.button('Preview').props.onClick(); view.render();
+  assert.match(view.text(view.tree), /No development URLs detected/);
+  view.find((node) => node.type === 'input' && node.props?.['aria-label'] === 'Preview URL').props.onChange({ target: { value: 'http://localhost:3000' } }); view.render();
+  view.find((node) => node.type === 'form' && node.props?.className === 'dev-preview-controls').props.onSubmit({ preventDefault() {} });
+  await view.flush(); await view.flush();
+  assert.match(view.text(view.tree), /Preview refused/); assert.equal(view.button('Load').props.disabled, false); view.close();
+  view = pane({ session: { transport: 'chat', provider: 'codex', canAttach: true } }); await view.flush(); view.close();
+  console.log('PASS desktop pane anchor/target controls, callbacks, callsigns, preview states, and every detached/attaching placeholder');
 })().catch((error) => { console.error(error); process.exitCode = 1; });
