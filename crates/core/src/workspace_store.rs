@@ -12,10 +12,10 @@
 //! unknown fields inside a metadata entry — survive a round trip verbatim
 //! instead of being silently dropped (the deployed constructor reconstructs
 //! known sections and would drop them). Validation is strict wherever the
-//! deployed rules are strict, so a file the deployed app would reject is never
-//! rewritten as if it were valid. Where the deployed loader is lenient (it
-//! coerces or drops instead of failing), this store fails loudly instead, so
-//! corrupted data surfaces instead of disappearing.
+//! deployed rules are strict. Startup repairs duplicate callsigns written by
+//! early Rust builds, then validates the entire document before writing it.
+//! Where the deployed loader coerces or drops invalid data, this store fails
+//! loudly so corrupted data surfaces instead of disappearing.
 //!
 //! Single-writer boundary: one process owns the file at a time.
 //! [`WorkspaceStore::open`] takes an exclusive OS lock on `workspace.json.lock`
@@ -61,7 +61,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::workspace_snapshot::{
     WorkspaceSnapshot, read_workspace_with_limit, valid_id, valid_text,
@@ -179,8 +179,8 @@ impl WorkspaceStore {
     /// with every file untouched; a corrupt main file with a valid
     /// `workspace.json.bak` recovers from the backup instead. A main file
     /// that parses but breaks the deployed rules is refused the way the
-    /// deployed loader refuses it — every file stays untouched, because
-    /// falling back to an older generation would discard the user's file.
+    /// deployed loader refuses it, except for the duplicate-callsign repair.
+    /// A validation failure never falls back to an older generation.
     pub fn open(path: &Path) -> io::Result<Self> {
         let directory = path
             .parent()
@@ -193,13 +193,22 @@ impl WorkspaceStore {
         let backup = directory.join(BACKUP_FILE);
         let (mut document, recovered) = match read_workspace_with_limit(&file, MAX_WRITABLE_BYTES) {
             Ok(bytes) => match parse_json_lossy(&bytes) {
-                Ok(document) => match validate_document(&document) {
+                Ok(mut document) => match validate_document(&document) {
                     Ok(()) => (document, false),
-                    // A file that parses but breaks the deployed rules is
-                    // refused the way the deployed loader refuses it: falling
-                    // back to an older generation would discard the user's
-                    // file, so every file stays untouched here.
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        if !repair_duplicate_callsigns(&mut document) {
+                            return Err(error);
+                        }
+                        validate_document(&document)?;
+                        let _commit_lock = CommitLockGuard::acquire(&file)?;
+                        if read_workspace_with_limit(&file, MAX_WRITABLE_BYTES)? != bytes {
+                            return Err(io::Error::other(
+                                "Workspace changed during callsign repair",
+                            ));
+                        }
+                        write_atomic(&directory, &file, &serialize(&document)?)?;
+                        (document, false)
+                    }
                 },
                 // Corruption (a torn write): the last good generation is the
                 // safe recovery.
@@ -1159,18 +1168,21 @@ impl WorkspaceStore {
                     // than a callsign a peer projected in the meantime. Keep the
                     // live value for any session the snapshot does not mention, so
                     // a layout save cannot republish a rollback as a local edit.
-                    let live = document
-                        .get("workspace")
-                        .and_then(|workspace| workspace.get("situation"))
-                        .and_then(|situation| situation.get("callsigns"))
+                    let mut live = document
+                        .pointer("/workspace/situation/callsigns")
                         .and_then(Value::as_object)
                         .cloned()
                         .unwrap_or_default();
-                    for (key, value) in live {
-                        if !deleted.contains(key.as_str()) && !callsigns.contains_key(&key) {
-                            callsigns.insert(key, value);
-                        }
-                    }
+                    live.retain(|key, _| {
+                        !deleted.contains(key.as_str()) && !callsigns.contains_key(key)
+                    });
+                    let reserved = live
+                        .values()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                    resolve_callsign_collisions(callsigns, reserved);
+                    callsigns.append(&mut live);
                 }
             }
             let metadata = next
@@ -1241,6 +1253,7 @@ impl WorkspaceStore {
                 return Err(invalid_input("Session metadata limit reached"));
             }
             normalize_layout(&mut next)?;
+            validate_workspace(&next)?;
             document["workspace"] = next;
             Ok(())
         })
@@ -1383,6 +1396,10 @@ impl WorkspaceStore {
             document["cleanupState"] = state;
             Ok(())
         })
+    }
+
+    fn acquire_commit_lock(&self) -> io::Result<CommitLockGuard> {
+        CommitLockGuard::acquire(&self.file)
     }
 
     fn commit(&self, mutate: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Result<()> {
@@ -1588,24 +1605,23 @@ impl Drop for CommitLockGuard {
     }
 }
 
-impl WorkspaceStore {
+impl CommitLockGuard {
     /// Take the cross-process commit mutex: an O_EXCL sidecar file the
     /// deployed Electron writer takes the same way. A lock older than
     /// `COMMIT_LOCK_STALE` belongs to a crashed writer and is stolen; a live
     /// one is waited out for `COMMIT_LOCK_WAIT` and then refused rather than
     /// written over.
-    fn acquire_commit_lock(&self) -> io::Result<CommitLockGuard> {
-        let lock = self.file.with_file_name(format!(
+    fn acquire(file: &Path) -> io::Result<Self> {
+        let lock = file.with_file_name(format!(
             "{}{COMMIT_LOCK_SUFFIX}",
-            self.file
-                .file_name()
+            file.file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("workspace")
         ));
         let deadline = Instant::now() + COMMIT_LOCK_WAIT;
         loop {
             match OpenOptions::new().write(true).create_new(true).open(&lock) {
-                Ok(_) => return Ok(CommitLockGuard(lock)),
+                Ok(_) => return Ok(Self(lock)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     let stale = std::fs::metadata(&lock)
                         .ok()
@@ -2438,6 +2454,49 @@ fn days_in_month(year: u32, month: u32) -> u32 {
     }
 }
 
+/// The deployed callsign range is 01 through 99.
+pub(crate) fn is_callsign(value: &str) -> bool {
+    matches!(
+        value.as_bytes(),
+        [b'0', b'1'..=b'9'] | [b'1'..=b'9', b'0'..=b'9']
+    )
+}
+
+fn resolve_callsign_collisions(
+    callsigns: &mut Map<String, Value>,
+    mut used: HashSet<String>,
+) -> bool {
+    let mut conflicts = Vec::new();
+    callsigns.retain(|key, value| {
+        if used.insert(value.as_str().expect("validated callsign").to_owned()) {
+            return true;
+        }
+        conflicts.push(key.clone());
+        false
+    });
+    let changed = !conflicts.is_empty();
+    let available = (1..=99)
+        .map(|number| format!("{number:02}"))
+        .filter(|value| !used.contains(value));
+    for (key, value) in conflicts.into_iter().zip(available) {
+        callsigns.insert(key, Value::String(value));
+    }
+    changed
+}
+
+fn repair_duplicate_callsigns(document: &mut Value) -> bool {
+    let Some(callsigns) = document
+        .pointer_mut("/workspace/situation/callsigns")
+        .and_then(Value::as_object_mut)
+    else {
+        return false;
+    };
+    callsigns
+        .iter()
+        .all(|(key, value)| valid_session_pin(key) && value.as_str().is_some_and(is_callsign))
+        && resolve_callsign_collisions(callsigns, HashSet::new())
+}
+
 /// The deployed top-level document rules: every known section must be present
 /// and valid; unknown sections are preserved, never validated.
 fn validate_document(document: &Value) -> io::Result<()> {
@@ -3035,13 +3094,8 @@ pub(crate) fn validate_workspace(workspace: &Value) -> io::Result<()> {
             if !valid_session_pin(key) {
                 return Err(invalid_data("Invalid session pin"));
             }
-            let bytes = callsign.as_str().map(str::as_bytes).unwrap_or_default();
-            let valid = bytes.len() == 2
-                && matches!(
-                    (bytes[0], bytes[1]),
-                    (b'0', b'1'..=b'9') | (b'1'..=b'9', b'0'..=b'9')
-                );
-            if !valid || !used.insert(callsign.as_str().unwrap_or_default()) {
+            let value = callsign.as_str().unwrap_or_default();
+            if !is_callsign(value) || !used.insert(value) {
                 return Err(invalid_data("Callsigns must be unique from 01 to 99"));
             }
         }
@@ -4157,6 +4211,57 @@ const old = require(path.join(source, 'exercises.cjs')).createExercises({
         assert_eq!(
             store.document().unwrap()["workspace"]["situation"]["callsigns"][&path],
             json!("43")
+        );
+    }
+
+    #[test]
+    fn a_stale_layout_cannot_reuse_an_offline_or_projected_callsign() {
+        let (dir, store) = test_store();
+        let offline = "primary/tmux:offline";
+        let new_session = "primary/tmux:new-session";
+        let other = "primary/tmux:other";
+        store
+            .commit_transaction(|document| {
+                document["workspace"]["situation"]["callsigns"] = json!({offline: "01"});
+                Ok(())
+            })
+            .unwrap();
+        let mut stale = store.document().unwrap()["workspace"].clone();
+        stale["situation"]["callsigns"] = json!({new_session: "01", other: "02"});
+        store.save_workspace(&stale).unwrap();
+        drop(store);
+
+        let reopened = WorkspaceStore::open(&dir.path().join("workspace.json")).unwrap();
+        assert_eq!(
+            reopened.document().unwrap()["workspace"]["situation"]["callsigns"],
+            json!({offline: "01", other: "02", new_session: "03"})
+        );
+    }
+
+    #[test]
+    fn opening_an_early_rust_workspace_repairs_only_duplicate_callsigns() {
+        let (dir, store) = test_store();
+        let path = dir.path().join("workspace.json");
+        let mut document = store.document().unwrap();
+        drop(store);
+        document["workspace"]["situation"]["callsigns"] = json!({
+            "primary/tmux:alpha": "07", "primary/tmux:bravo": "07", "remote/tmux:charlie": "01"
+        });
+        document["unknownUserData"] = json!({"preserve": true});
+        let mut invalid = document.clone();
+        invalid["settings"] = Value::Null;
+        let invalid_bytes = serialize(&invalid).unwrap();
+        std::fs::write(&path, &invalid_bytes).unwrap();
+        assert!(WorkspaceStore::open(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), invalid_bytes);
+
+        std::fs::write(&path, serialize(&document).unwrap()).unwrap();
+        let reopened = WorkspaceStore::open(&path).unwrap();
+        document["workspace"]["situation"]["callsigns"]["primary/tmux:bravo"] = json!("02");
+        assert_eq!(reopened.document().unwrap(), document);
+        assert_eq!(
+            parse_document(&std::fs::read(&path).unwrap()).unwrap(),
+            document
         );
     }
 

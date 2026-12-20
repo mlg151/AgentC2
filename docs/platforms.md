@@ -17,6 +17,8 @@ Linux targets GNOME and KDE Plasma with X11 or XWayland available. Native Waylan
 
 Quit the installed desktop before running the native installer for your architecture. Leave tmux sessions and workers running. The Rust candidate starts with the existing `agentc2` workspace and remote access settings, so a previously paired phone can reconnect. To roll back, quit Rust, restore the verified Electron package for the same platform, and reopen the existing workspace. See the [release rehearsal and updater setup](releases.md#rust-v050-cutover).
 
+The installed Rust desktop opens the Situation Room. It restores the saved panes and opens the focused session on its configured host. The focused pane owns the live terminal. The second pane shows a read-only snapshot. The Settings dialog edits the same workspace hosts and presets as the previous desktop.
+
 Rust Linux installers target glibc 2.35 and use WebKitGTK 4.1. The published Electron v0.4.19 and v0.4.20 Linux packages require glibc 2.42 for their native PTY module. Use a compatible Linux system when rehearsing either direction with those Electron packages.
 
 ## Linux installation

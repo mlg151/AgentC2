@@ -1033,7 +1033,7 @@ pub(super) fn workspace_panel(
                     }>
                     <h3 id="settings-heading">"Workspace settings"</h3>
                     <p>"Hosts, notifications, and presets edit the deployed settings section; saving commits it to the workspace file."</p>
-                    <h4>"Hosts"</h4>
+                    <h4>"SSH hosts"</h4>
                     <ol>{host_rows}</ol>
                     <button type="button" disabled=section_busy
                         on:click=add_host>"Add host"</button>

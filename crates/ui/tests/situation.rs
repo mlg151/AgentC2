@@ -132,36 +132,23 @@ fn close_view_rehomes_the_slots_without_stopping_anything() {
 
 #[test]
 fn callsigns_assign_01_to_99_in_key_order_and_skip_non_managed() {
-    let mut first = unit("host/tmux:zulu", "zulu");
-    first.callsign = Some(String::from("05"));
     let mut external = unit("host/tmux:outsider", "outsider");
     external.kind = String::from("external");
     external.managed = false;
     let units = vec![
         unit("host/tmux:bravo", "bravo"),
-        first,
+        unit("host/tmux:zulu", "zulu"),
         external,
         unit("host/tmux:alpha", "alpha"),
     ];
-    let callsigns = assign_callsigns(&units).expect("assignment changed");
-    // Managed sorted by key: alpha 01, bravo 02; the existing 05 stays;
-    // the external session never receives one.
-    assert_eq!(callsigns["host/tmux:alpha"], "01");
-    assert_eq!(callsigns["host/tmux:bravo"], "02");
-    assert_eq!(callsigns["host/tmux:zulu"], "05");
-    assert!(!callsigns.contains_key("host/tmux:outsider"));
-    // A stable roster is a no-op, so the UI never writes.
-    let stable: Vec<RosterUnit> = units
-        .iter()
-        .map(|unit| {
-            let mut unit = unit.clone();
-            if let Some(value) = callsigns.get(&unit.key) {
-                unit.callsign = Some(value.clone());
-            }
-            unit
-        })
-        .collect();
-    assert_eq!(assign_callsigns(&stable), None);
+    let saved = callsigns(&[("other/tmux:offline", "01"), ("host/tmux:zulu", "05")]);
+    let assigned = assign_callsigns(&units, &saved).expect("assignment changed");
+    assert_eq!(assigned["other/tmux:offline"], "01");
+    assert_eq!(assigned["host/tmux:alpha"], "02");
+    assert_eq!(assigned["host/tmux:bravo"], "03");
+    assert_eq!(assigned["host/tmux:zulu"], "05");
+    assert!(!assigned.contains_key("host/tmux:outsider"));
+    assert_eq!(assign_callsigns(&units, &assigned), None);
 }
 
 #[test]

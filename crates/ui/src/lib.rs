@@ -76,7 +76,7 @@ fn crypto_launch_entropy() -> Option<String> {
 fn submit_create(
     create: &Function,
     request: JsValue,
-    selection: RwSignal<TerminalAction>,
+    on_created: Callback<(String, Option<String>)>,
     status: RwSignal<String>,
 ) {
     let Ok(reply) = create.call1(&JsValue::UNDEFINED, &request) else {
@@ -97,7 +97,10 @@ fn submit_create(
                     .and_then(|attached| attached.as_bool())
                     .unwrap_or(true);
                 if let Some(name) = name {
-                    selection.set(TerminalAction::Attach(name.clone()));
+                    let key = js_sys::Reflect::get(&value, &JsValue::from_str("key"))
+                        .ok()
+                        .and_then(|key| key.as_string());
+                    on_created.run((name.clone(), key));
                     if !attached {
                         let error = js_sys::Reflect::get(&value, &JsValue::from_str("error"))
                             .ok()
@@ -382,52 +385,14 @@ pub fn mount_preview(
         let drawer = worktree_drawer::WorktreeDrawer::new(worktree, selection, inventory);
         // The review button moves its capture; the drawer view keeps a handle.
         let drawer_view = drawer.clone();
-        let create_open = RwSignal::new(false);
-        let create_cwd = RwSignal::new(String::new());
-        let create_provider = RwSignal::new(String::from("terminal"));
-        let create_transport = RwSignal::new(String::from("terminal"));
-        let create_roe = RwSignal::new(String::new());
-        let create_title = RwSignal::new(String::new());
-        let create_instructions = RwSignal::new(String::new());
-        let create_conversation = RwSignal::new(String::new());
-        let create_preset = RwSignal::new(String::new());
-        // One identity per dialog opening: every retry of the same launch
-        // reuses it, so the backend can reconcile instead of relaunching.
-        let create_launch_id = RwSignal::new(String::new());
-        let regenerate_launch_id = move || create_launch_id.set(next_launch_id());
-        // The deployed isolated-task input: the checkbox, the base ref (HEAD
-        // by default), and the task slug (sanitized like the deployed
-        // dialog). The repository is the working-directory field.
-        let create_isolate = RwSignal::new(false);
-        let create_base_ref = RwSignal::new(String::from("HEAD"));
-        let create_slug = RwSignal::new(String::from("task"));
-        // The deployed dialog lists the host's worktree records so an
-        // existing task can be recovered or archived from the dialog.
-        let worktree_records = RwSignal::new(Vec::<serde_json::Value>::new());
-        // The visible retry notice and the in-flight gate the deployed dialog
-        // uses while a record operation runs.
-        let create_worktree_notice = RwSignal::new(String::new());
-        let worktree_busy = RwSignal::new(false);
-
-        // The worker's capability verdicts, fetched when the dialog opens. A
-        // failed fetch leaves every provider without structured chat, which
-        // is the safe side: the backend gate stays authoritative either way.
-        let capabilities = RwSignal::new(Vec::<CapabilityReport>::new());
-        let chat_supported = move |provider: &str| {
-            capabilities.with(|reports| {
-                reports
-                    .iter()
-                    .any(|report| report.provider == provider && report.status == "supported")
-            })
-        };
-        let fetch_capabilities = move || {
-            spawn_local(load_capability_reports(
-                load_capabilities.clone(),
-                capabilities,
-                create_provider,
-                create_transport,
-            ));
-        };
+        let (toggle_launch, launch_form) = launch_form(
+            workspace_signal,
+            worktree,
+            create_session,
+            load_capabilities,
+            Callback::new(move |(name, _)| selection.set(TerminalAction::Attach(name))),
+            status,
+        );
 
         let show_sidebar = move || {
             has_snapshot
@@ -505,16 +470,7 @@ pub fn mount_preview(
                         }
                     }>"Reconnect terminal"</button>
                     <button type="button" aria-label="Create a managed terminal session"
-                        on:click=move |_| {
-                            // Inline rather than a modal prompt: a blocking
-                            // dialog cannot be driven by keyboard automation.
-                            let showing = create_open.get();
-                            create_open.set(!showing);
-                            if !showing {
-                                fetch_capabilities();
-                                regenerate_launch_id();
-                            }
-                        }>"Create session"</button>
+                        on:click=move |_| toggle_launch.run(())>"Create session"</button>
                     <button type="button" hidden=move || !can_detach.get()
                         aria-label="Rename the managed session"
                         on:click=move |_| {
@@ -548,365 +504,7 @@ pub fn mount_preview(
                         }>"Interrupt session"</button>
                     {host_resources::resources_dialog(load_resources)}
                 </header>
-                <div class="create-session" hidden=move || !create_open.get()>
-                    {let create = create_session.clone(); view! {
-                    <select aria-label="Launch preset"
-                        on:change=move |event| {
-                            let preset_id = event_target_value(&event);
-                            create_preset.set(preset_id.clone());
-                            // The deployed dialog seeds provider, cwd, and
-                            // instructions from the selected preset; explicit
-                            // user edits after the change still win at submit.
-                            if let Some(preset) = workspace_signal.as_ref().and_then(|signal| {
-                                signal.with(|workspace| {
-                                    workspace
-                                        .launch_presets()
-                                        .into_iter()
-                                        .find(|preset| preset.id == preset_id)
-                                })
-                            })
-                            {
-                                if preset.provider != "terminal" {
-                                    create_provider.set(preset.provider);
-                                }
-                                create_cwd.set(preset.cwd);
-                                create_instructions.set(preset.instructions);
-                            }
-                        }
-                    >
-                        <option value="">"Preset (none)"</option>
-                        {move || workspace_signal
-                            .as_ref()
-                            .map(|signal| signal.with(|workspace| workspace.launch_presets()))
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|preset| {
-                                view! { <option value=preset.id.clone()>{preset.label}</option> }
-                            })
-                            .collect_view()}
-                    </select>
-                    <select aria-label="Launch provider"
-                        on:change=move |event| {
-                            let provider = event_target_value(&event);
-                            // A terminal launch never offers structured chat.
-                            if provider == "terminal" {
-                                create_transport.set(String::from("terminal"));
-                            }
-                            create_provider.set(provider);
-                        }
-                    >
-                        <option value="terminal">"Terminal (plain shell)"</option>
-                        <option value="codex">"Codex"</option>
-                        <option value="claude">"Claude"</option>
-                        <option value="antigravity">"Antigravity"</option>
-                        <option value="opencode">"OpenCode"</option>
-                    </select>
-                    <select aria-label="Launch transport"
-                        disabled=move || create_provider.get() == "terminal"
-                        on:change=move |event| create_transport.set(event_target_value(&event))
-                    >
-                        <option value="terminal">"Terminal"</option>
-                        <option value="chat"
-                            disabled=move || {
-                                create_provider.get() == "terminal"
-                                    || !chat_supported(&create_provider.get())
-                            }
-                        >"Structured chat"</option>
-                    </select>
-                    <select aria-label="Permissions profile"
-                        on:change=move |event| create_roe.set(event_target_value(&event))
-                    >
-                        <option value="">"Permissions: preset default"</option>
-                        <option value="full">"Full permissions"</option>
-                        <option value="gated">"Gated"</option>
-                    </select>
-                    <input type="text" aria-label="Session title" maxlength="100"
-                        placeholder="Title (optional)"
-                        on:input=move |event| create_title.set(event_target_value(&event)) />
-                    <input type="text" aria-label="Starting instructions" maxlength="20000"
-                        placeholder="Starting instructions (optional)"
-                        on:input=move |event| create_instructions.set(event_target_value(&event)) />
-                    <input type="text" aria-label="Conversation ID to resume" maxlength="100"
-                        placeholder="Resume conversation ID (optional)"
-                        on:input=move |event| create_conversation.set(event_target_value(&event)) />
-                    <input type="text" class="create-session-cwd" maxlength="4096"
-                        aria-label="Working directory for the new session"
-                        placeholder="Working directory, then Enter (for example /tmp)"
-                        on:input=move |event| create_cwd.set(event_target_value(&event))
-                        on:keydown=move |event: leptos::ev::KeyboardEvent| {
-                            if event.key() != "Enter" || !create_open.get_untracked()
-                                 || (create_isolate.get_untracked() && !worktree_ui::isolated_launch_ready(
-                                     &create_cwd.get_untracked(), &create_base_ref.get_untracked(), &create_slug.get_untracked(),
-                                 )) {
-                                return;
-                            }
-                            event.prevent_default();
-                            create_open.set(false);
-                            submit_create(&create, create_request(
-                                &create_provider.get_untracked(),
-                                &create_transport.get_untracked(),
-                                &create_roe.get_untracked(),
-                                &create_title.get_untracked(),
-                                &create_instructions.get_untracked(),
-                                &create_conversation.get_untracked(),
-                                &create_cwd.get_untracked(),
-                                &create_preset.get_untracked(),
-                                &create_launch_id.get_untracked(),
-                                create_isolate.get_untracked().then(|| {
-                                    (
-                                        create_cwd.get_untracked(),
-                                        create_base_ref.get_untracked(),
-                                        create_slug.get_untracked(),
-                                    )
-                                }),
-                            ), selection, status);
-                        } />
-                    <label class="checkbox-label">
-                        <input type="checkbox" aria-label="Isolate this task in a Git worktree"
-                            checked=move || create_isolate.get()
-                            on:change=move |event| {
-                                let checked = event_target_checked(&event);
-                                create_isolate.set(checked);
-                                create_worktree_notice.set(String::new());
-                                worktree_records.set(Vec::new());
-                                if checked && let Some(api) = worktree.get_untracked() {
-                                    let records = worktree_records;
-                                    let notice = create_worktree_notice;
-                                    spawn_local(async move {
-                                        match api.call(0, &serde_json::json!({})).await {
-                                            Ok(value) => {
-                                                records.set(value.as_array().cloned().unwrap_or_default());
-                                            }
-                                            Err(error) => {
-                                                records.set(Vec::new());
-                                                notice.set(error);
-                                            }
-                                        }
-                                    });
-                                }
-                            } />
-                        "Isolate this task in a Git worktree"
-                    </label>
-                    {move || create_isolate.get().then(|| view! {
-                        <input type="text" aria-label="Base ref" maxlength="200"
-                            placeholder="Base ref (for example HEAD)"
-                            prop:value=move || create_base_ref.get()
-                            on:input=move |event| create_base_ref.set(event_target_value(&event)) />
-                        <input type="text" aria-label="Task slug" maxlength="40"
-                            placeholder="Task slug"
-                            prop:value=move || create_slug.get()
-                            on:input=move |event| create_slug.set(worktree_ui::sanitize_slug(&event_target_value(&event))) />
-                        <div class="worktree-records" aria-label="Existing worktrees">
-                            {move || worktree_records.get().into_iter().filter_map(|record| {
-                                let operation_id = record
-                                    .get("operationId")
-                                    .and_then(serde_json::Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_owned();
-                                if operation_id.is_empty() {
-                                    return None;
-                                }
-                                let field = |key: &str| {
-                                    record
-                                        .get(key)
-                                        .and_then(serde_json::Value::as_str)
-                                        .unwrap_or_default()
-                                        .to_owned()
-                                };
-                                let branch = field("branch");
-                                let state = field("state");
-                                let path = field("path");
-                                let repository = field("repository");
-                                let base_ref = field("baseRef");
-                                let slug = field("slug");
-                                let title = field("title");
-                                let provider = field("provider");
-                                let transport = field("transport");
-                                let preset_name = field("presetName");
-                                let sitrep_source = worktree_ui::has_retained_sitrep(&record);
-                                let has_instructions = record
-                                    .get("hasInstructions")
-                                    .and_then(serde_json::Value::as_bool)
-                                    .unwrap_or(false);
-                                let status = record.get("status");
-                                let status_field = |key: &str| status.and_then(|status| status.get(key));
-                                let reviewed_head = status_field("headCommit").cloned();
-                                let owned = status_field("owned")
-                                    .and_then(serde_json::Value::as_bool)
-                                    .unwrap_or(false);
-                                let writable = worktree.get().is_some_and(|api| !api.read_only);
-                                let retry = if writable || !sitrep_source {
-                                    worktree_ui::retry_action(&state, sitrep_source)
-                                } else {
-                                    None
-                                };
-                                let archive = writable && worktree.get().is_some_and(|api| api.archive.is_some()) && worktree_ui::archive_enabled(
-                                    owned,
-                                    status_field("exists")
-                                        .and_then(serde_json::Value::as_bool)
-                                        .unwrap_or(false),
-                                    status_field("active")
-                                        .and_then(serde_json::Value::as_bool)
-                                        .unwrap_or(false),
-                                    status_field("dirty").unwrap_or(&serde_json::Value::Null),
-                                    status_field("merged").unwrap_or(&serde_json::Value::Null),
-                                );
-                                Some(view! {
-                                    <div class="worktree-row">
-                                        <span>
-                                            <code>{branch}</code>
-                                            <small>{state}{" · "}{path}</small>
-                                        </span>
-                                        {retry.map(|(label, disabled)| view! {
-                                            <button type="button"
-                                                disabled=move || worktree_busy.get() || disabled
-                                                on:click={
-                                                    let operation_id = operation_id.clone();
-                                                    let repository = repository.clone();
-                                                    let base_ref = base_ref.clone();
-                                                    let slug = slug.clone();
-                                                    let title = title.clone();
-                                                    let provider = provider.clone();
-                                                    let transport = transport.clone();
-                                                    let preset_name = preset_name.clone();
-                                                    move |_| {
-                                                        // The deployed retry: the
-                                                        // dialog takes over the
-                                                        // record's full identity —
-                                                        // operation, transport,
-                                                        // provider, matched preset,
-                                                        // repository, base ref,
-                                                        // slug, and title. Retained
-                                                        // SitRep records are disabled
-                                                        // above because their saved
-                                                        // provenance is insufficient.
-                                                        create_isolate.set(true);
-                                                        create_launch_id.set(operation_id.clone());
-                                                        create_transport.set(
-                                                            if transport.is_empty() {
-                                                                String::from("terminal")
-                                                            } else {
-                                                                transport.clone()
-                                                            },
-                                                        );
-                                                        create_cwd.set(repository.clone());
-                                                        create_base_ref.set(
-                                                            if base_ref.is_empty() {
-                                                                String::from("HEAD")
-                                                            } else {
-                                                                base_ref.clone()
-                                                            },
-                                                        );
-                                                        create_slug.set(
-                                                            worktree_ui::sanitize_slug(
-                                                                if slug.is_empty() {
-                                                                    "task"
-                                                                } else {
-                                                                    &slug
-                                                                },
-                                                            ),
-                                                        );
-                                                        create_title.set(title.clone());
-                                                        if !provider.is_empty() && provider != "terminal" {
-                                                            create_provider.set(provider.clone());
-                                                        }
-                                                        create_preset.set(
-                                                            workspace_signal
-                                                                .as_ref()
-                                                                .and_then(|signal| signal.with(|workspace| {
-                                                                    workspace
-                                                                        .launch_presets()
-                                                                        .into_iter()
-                                                                        .find(|preset| {
-                                                                            preset.label == preset_name
-                                                                                && preset.provider == provider
-                                                                        })
-                                                                        .map(|preset| preset.id)
-                                                                }))
-                                                                .unwrap_or_default(),
-                                                        );
-                                                        create_instructions.set(String::new());
-                                                        create_worktree_notice.set(
-                                                            worktree_ui::retry_notice(
-                                                                sitrep_source,
-                                                                has_instructions,
-                                                            )
-                                                            .to_owned(),
-                                                        );
-                                                    }
-                                                }>{label}</button>
-                                        })}
-                                        <button type="button"
-                                            disabled=move || worktree_busy.get() || !archive
-                                            on:click={
-                                                let operation_id = operation_id.clone();
-                                                move |_| {
-                                                    // Archive only touches a record that is
-                                                    // owned, inactive, clean, and merged;
-                                                    // the service refuses anything else.
-                                                    let Some(api) = worktree.get_untracked() else {
-                                                        return;
-                                                    };
-                                                    worktree_busy.set(true);
-                                                    let records = worktree_records;
-                                                    let notice = create_worktree_notice;
-                                                    let payload = serde_json::json!({"operationId": operation_id, "expectedHeadCommit": reviewed_head});
-                                                    spawn_local(async move {
-                                                        notice.set(String::new());
-                                                        if let Err(error) = api.call(1, &payload).await {
-                                                            notice.set(error);
-                                                        }
-                                                        match api.call(0, &serde_json::json!({})).await {
-                                                            Ok(value) => records.set(value.as_array().cloned().unwrap_or_default()),
-                                                            Err(_) => records.set(Vec::new()),
-                                                        }
-                                                        worktree_busy.set(false);
-                                                    });
-                                                }
-                                            }>"Archive"</button>
-                                    </div>
-                                })
-                            }).collect_view()}
-                        </div>
-                        {move || (!create_worktree_notice.get().is_empty()).then(|| view! {
-                            <p role="alert">{create_worktree_notice}</p>
-                        })}
-                    })}}}
-                    <button type="button" on:click={
-                        let create = create_session.clone();
-                        move |_| {
-                            // The command returns the new name; selecting it is what
-                            // makes the terminal effect open the view.
-                            create_open.set(false);
-                            submit_create(&create, create_request(
-                                &create_provider.get_untracked(),
-                                &create_transport.get_untracked(),
-                                &create_roe.get_untracked(),
-                                &create_title.get_untracked(),
-                                &create_instructions.get_untracked(),
-                                &create_conversation.get_untracked(),
-                                &create_cwd.get_untracked(),
-                                &create_preset.get_untracked(),
-                                &create_launch_id.get_untracked(),
-                                create_isolate.get_untracked().then(|| {
-                                    (
-                                        create_cwd.get_untracked(),
-                                        create_base_ref.get_untracked(),
-                                        create_slug.get_untracked(),
-                                    )
-                                }),
-                            ), selection, status);
-                        }
-                    }
-                    disabled=move || {
-                        create_isolate.get()
-                            && !worktree_ui::isolated_launch_ready(
-                                &create_cwd.get(),
-                                &create_base_ref.get(),
-                                &create_slug.get(),
-                            )
-                    }>"Start"</button>
-                </div>
+                {launch_form}
                 <div class="preview-content" class:with-workspace=show_sidebar>
                     <aside id="workspace" aria-label="Workspace and session inventory" hidden=move || !show_sidebar()>
                         {inventory_panel(inventory, can_attach, can_detach, Callback::new(move |id| {
@@ -956,11 +554,436 @@ pub fn mount_preview(
     Ok(())
 }
 
+fn launch_form(
+    workspace_signal: Option<RwSignal<Workspace>>,
+    worktree: RwSignal<Option<WorktreeApi>>,
+    create_session: Function,
+    load_capabilities: Function,
+    on_created: Callback<(String, Option<String>)>,
+    status: RwSignal<String>,
+) -> (Callback<()>, impl IntoView) {
+    let create_open = RwSignal::new(false);
+    let create_cwd = RwSignal::new(String::new());
+    let create_provider = RwSignal::new(String::from("terminal"));
+    let create_transport = RwSignal::new(String::from("terminal"));
+    let create_roe = RwSignal::new(String::new());
+    let create_title = RwSignal::new(String::new());
+    let create_instructions = RwSignal::new(String::new());
+    let create_conversation = RwSignal::new(String::new());
+    let create_preset = RwSignal::new(String::new());
+    // One identity per dialog opening: every retry of the same launch
+    // reuses it, so the backend can reconcile instead of relaunching.
+    let create_launch_id = RwSignal::new(String::new());
+    let regenerate_launch_id = move || create_launch_id.set(next_launch_id());
+    // The deployed isolated-task input: the checkbox, the base ref (HEAD
+    // by default), and the task slug (sanitized like the deployed
+    // dialog). The repository is the working-directory field.
+    let create_isolate = RwSignal::new(false);
+    let create_base_ref = RwSignal::new(String::from("HEAD"));
+    let create_slug = RwSignal::new(String::from("task"));
+    // The deployed dialog lists the host's worktree records so an
+    // existing task can be recovered or archived from the dialog.
+    let worktree_records = RwSignal::new(Vec::<serde_json::Value>::new());
+    // The visible retry notice and the in-flight gate the deployed dialog
+    // uses while a record operation runs.
+    let create_worktree_notice = RwSignal::new(String::new());
+    let worktree_busy = RwSignal::new(false);
+
+    // The worker's capability verdicts, fetched when the dialog opens. A
+    // failed fetch leaves every provider without structured chat, which
+    // is the safe side: the backend gate stays authoritative either way.
+    let capabilities = RwSignal::new(Vec::<CapabilityReport>::new());
+    let chat_supported = move |provider: &str| {
+        capabilities.with(|reports| {
+            reports
+                .iter()
+                .any(|report| report.provider == provider && report.status == "supported")
+        })
+    };
+    let fetch_capabilities = move || {
+        spawn_local(load_capability_reports(
+            load_capabilities.clone(),
+            capabilities,
+            create_provider,
+            create_transport,
+        ));
+    };
+    let toggle = Callback::new(move |_| {
+        let showing = create_open.get_untracked();
+        create_open.set(!showing);
+        if !showing {
+            fetch_capabilities();
+            regenerate_launch_id();
+        }
+    });
+    let form = view! {
+        <div class="create-session" hidden=move || !create_open.get()>
+            {let create = create_session.clone(); view! {
+            <select aria-label="Launch preset"
+                on:change=move |event| {
+                    let preset_id = event_target_value(&event);
+                    create_preset.set(preset_id.clone());
+                    // The deployed dialog seeds provider, cwd, and
+                    // instructions from the selected preset; explicit
+                    // user edits after the change still win at submit.
+                    if let Some(preset) = workspace_signal.as_ref().and_then(|signal| {
+                        signal.with(|workspace| {
+                            workspace
+                                .launch_presets()
+                                .into_iter()
+                                .find(|preset| preset.id == preset_id)
+                        })
+                    })
+                    {
+                        if preset.provider != "terminal" {
+                            create_provider.set(preset.provider);
+                        }
+                        create_cwd.set(preset.cwd);
+                        create_instructions.set(preset.instructions);
+                    }
+                }
+            >
+                <option value="">"Preset (none)"</option>
+                {move || workspace_signal
+                    .as_ref()
+                    .map(|signal| signal.with(|workspace| workspace.launch_presets()))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|preset| {
+                        view! { <option value=preset.id.clone()>{preset.label}</option> }
+                    })
+                    .collect_view()}
+            </select>
+            <select aria-label="Launch provider"
+                on:change=move |event| {
+                    let provider = event_target_value(&event);
+                    // A terminal launch never offers structured chat.
+                    if provider == "terminal" {
+                        create_transport.set(String::from("terminal"));
+                    }
+                    create_provider.set(provider);
+                }
+            >
+                <option value="terminal">"Terminal (plain shell)"</option>
+                <option value="codex">"Codex"</option>
+                <option value="claude">"Claude"</option>
+                <option value="antigravity">"Antigravity"</option>
+                <option value="opencode">"OpenCode"</option>
+            </select>
+            <select aria-label="Launch transport"
+                disabled=move || create_provider.get() == "terminal"
+                on:change=move |event| create_transport.set(event_target_value(&event))
+            >
+                <option value="terminal">"Terminal"</option>
+                <option value="chat"
+                    disabled=move || {
+                        create_provider.get() == "terminal"
+                            || !chat_supported(&create_provider.get())
+                    }
+                >"Structured chat"</option>
+            </select>
+            <select aria-label="Permissions profile"
+                on:change=move |event| create_roe.set(event_target_value(&event))
+            >
+                <option value="">"Permissions: preset default"</option>
+                <option value="full">"Full permissions"</option>
+                <option value="gated">"Gated"</option>
+            </select>
+            <input type="text" aria-label="Session title" maxlength="100"
+                placeholder="Title (optional)"
+                on:input=move |event| create_title.set(event_target_value(&event)) />
+            <input type="text" aria-label="Starting instructions" maxlength="20000"
+                placeholder="Starting instructions (optional)"
+                on:input=move |event| create_instructions.set(event_target_value(&event)) />
+            <input type="text" aria-label="Conversation ID to resume" maxlength="100"
+                placeholder="Resume conversation ID (optional)"
+                on:input=move |event| create_conversation.set(event_target_value(&event)) />
+            <input type="text" class="create-session-cwd" maxlength="4096"
+                aria-label="Working directory for the new session"
+                placeholder="Working directory, then Enter (for example /tmp)"
+                on:input=move |event| create_cwd.set(event_target_value(&event))
+                on:keydown=move |event: leptos::ev::KeyboardEvent| {
+                    if event.key() != "Enter" || !create_open.get_untracked()
+                         || (create_isolate.get_untracked() && !worktree_ui::isolated_launch_ready(
+                             &create_cwd.get_untracked(), &create_base_ref.get_untracked(), &create_slug.get_untracked(),
+                         )) {
+                        return;
+                    }
+                    event.prevent_default();
+                    create_open.set(false);
+                    submit_create(&create, create_request(
+                        &create_provider.get_untracked(),
+                        &create_transport.get_untracked(),
+                        &create_roe.get_untracked(),
+                        &create_title.get_untracked(),
+                        &create_instructions.get_untracked(),
+                        &create_conversation.get_untracked(),
+                        &create_cwd.get_untracked(),
+                        &create_preset.get_untracked(),
+                        &create_launch_id.get_untracked(),
+                        create_isolate.get_untracked().then(|| {
+                            (
+                                create_cwd.get_untracked(),
+                                create_base_ref.get_untracked(),
+                                create_slug.get_untracked(),
+                            )
+                        }),
+                    ), on_created, status);
+                } />
+            <label class="checkbox-label">
+                <input type="checkbox" aria-label="Isolate this task in a Git worktree"
+                    checked=move || create_isolate.get()
+                    on:change=move |event| {
+                        let checked = event_target_checked(&event);
+                        create_isolate.set(checked);
+                        create_worktree_notice.set(String::new());
+                        worktree_records.set(Vec::new());
+                        if checked && let Some(api) = worktree.get_untracked() {
+                            let records = worktree_records;
+                            let notice = create_worktree_notice;
+                            spawn_local(async move {
+                                match api.call(0, &serde_json::json!({})).await {
+                                    Ok(value) => {
+                                        records.set(value.as_array().cloned().unwrap_or_default());
+                                    }
+                                    Err(error) => {
+                                        records.set(Vec::new());
+                                        notice.set(error);
+                                    }
+                                }
+                            });
+                        }
+                    } />
+                "Isolate this task in a Git worktree"
+            </label>
+            {move || create_isolate.get().then(|| view! {
+                <input type="text" aria-label="Base ref" maxlength="200"
+                    placeholder="Base ref (for example HEAD)"
+                    prop:value=move || create_base_ref.get()
+                    on:input=move |event| create_base_ref.set(event_target_value(&event)) />
+                <input type="text" aria-label="Task slug" maxlength="40"
+                    placeholder="Task slug"
+                    prop:value=move || create_slug.get()
+                    on:input=move |event| create_slug.set(worktree_ui::sanitize_slug(&event_target_value(&event))) />
+                <div class="worktree-records" aria-label="Existing worktrees">
+                    {move || worktree_records.get().into_iter().filter_map(|record| {
+                        let operation_id = record
+                            .get("operationId")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        if operation_id.is_empty() {
+                            return None;
+                        }
+                        let field = |key: &str| {
+                            record
+                                .get(key)
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned()
+                        };
+                        let branch = field("branch");
+                        let state = field("state");
+                        let path = field("path");
+                        let repository = field("repository");
+                        let base_ref = field("baseRef");
+                        let slug = field("slug");
+                        let title = field("title");
+                        let provider = field("provider");
+                        let transport = field("transport");
+                        let preset_name = field("presetName");
+                        let sitrep_source = worktree_ui::has_retained_sitrep(&record);
+                        let has_instructions = record
+                            .get("hasInstructions")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        let status = record.get("status");
+                        let status_field = |key: &str| status.and_then(|status| status.get(key));
+                        let reviewed_head = status_field("headCommit").cloned();
+                        let owned = status_field("owned")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        let writable = worktree.get().is_some_and(|api| !api.read_only);
+                        let retry = if writable || !sitrep_source {
+                            worktree_ui::retry_action(&state, sitrep_source)
+                        } else {
+                            None
+                        };
+                        let archive = writable && worktree.get().is_some_and(|api| api.archive.is_some()) && worktree_ui::archive_enabled(
+                            owned,
+                            status_field("exists")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false),
+                            status_field("active")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false),
+                            status_field("dirty").unwrap_or(&serde_json::Value::Null),
+                            status_field("merged").unwrap_or(&serde_json::Value::Null),
+                        );
+                        Some(view! {
+                            <div class="worktree-row">
+                                <span>
+                                    <code>{branch}</code>
+                                    <small>{state}{" · "}{path}</small>
+                                </span>
+                                {retry.map(|(label, disabled)| view! {
+                                    <button type="button"
+                                        disabled=move || worktree_busy.get() || disabled
+                                        on:click={
+                                            let operation_id = operation_id.clone();
+                                            let repository = repository.clone();
+                                            let base_ref = base_ref.clone();
+                                            let slug = slug.clone();
+                                            let title = title.clone();
+                                            let provider = provider.clone();
+                                            let transport = transport.clone();
+                                            let preset_name = preset_name.clone();
+                                            move |_| {
+                                                // The deployed retry: the
+                                                // dialog takes over the
+                                                // record's full identity —
+                                                // operation, transport,
+                                                // provider, matched preset,
+                                                // repository, base ref,
+                                                // slug, and title. Retained
+                                                // SitRep records are disabled
+                                                // above because their saved
+                                                // provenance is insufficient.
+                                                create_isolate.set(true);
+                                                create_launch_id.set(operation_id.clone());
+                                                create_transport.set(
+                                                    if transport.is_empty() {
+                                                        String::from("terminal")
+                                                    } else {
+                                                        transport.clone()
+                                                    },
+                                                );
+                                                create_cwd.set(repository.clone());
+                                                create_base_ref.set(
+                                                    if base_ref.is_empty() {
+                                                        String::from("HEAD")
+                                                    } else {
+                                                        base_ref.clone()
+                                                    },
+                                                );
+                                                create_slug.set(
+                                                    worktree_ui::sanitize_slug(
+                                                        if slug.is_empty() {
+                                                            "task"
+                                                        } else {
+                                                            &slug
+                                                        },
+                                                    ),
+                                                );
+                                                create_title.set(title.clone());
+                                                if !provider.is_empty() && provider != "terminal" {
+                                                    create_provider.set(provider.clone());
+                                                }
+                                                create_preset.set(
+                                                    workspace_signal
+                                                        .as_ref()
+                                                        .and_then(|signal| signal.with(|workspace| {
+                                                            workspace
+                                                                .launch_presets()
+                                                                .into_iter()
+                                                                .find(|preset| {
+                                                                    preset.label == preset_name
+                                                                        && preset.provider == provider
+                                                                })
+                                                                .map(|preset| preset.id)
+                                                        }))
+                                                        .unwrap_or_default(),
+                                                );
+                                                create_instructions.set(String::new());
+                                                create_worktree_notice.set(
+                                                    worktree_ui::retry_notice(
+                                                        sitrep_source,
+                                                        has_instructions,
+                                                    )
+                                                    .to_owned(),
+                                                );
+                                            }
+                                        }>{label}</button>
+                                })}
+                                <button type="button"
+                                    disabled=move || worktree_busy.get() || !archive
+                                    on:click={
+                                        let operation_id = operation_id.clone();
+                                        move |_| {
+                                            // Archive only touches a record that is
+                                            // owned, inactive, clean, and merged;
+                                            // the service refuses anything else.
+                                            let Some(api) = worktree.get_untracked() else {
+                                                return;
+                                            };
+                                            worktree_busy.set(true);
+                                            let records = worktree_records;
+                                            let notice = create_worktree_notice;
+                                            let payload = serde_json::json!({"operationId": operation_id, "expectedHeadCommit": reviewed_head});
+                                            spawn_local(async move {
+                                                notice.set(String::new());
+                                                if let Err(error) = api.call(1, &payload).await {
+                                                    notice.set(error);
+                                                }
+                                                match api.call(0, &serde_json::json!({})).await {
+                                                    Ok(value) => records.set(value.as_array().cloned().unwrap_or_default()),
+                                                    Err(_) => records.set(Vec::new()),
+                                                }
+                                                worktree_busy.set(false);
+                                            });
+                                        }
+                                    }>"Archive"</button>
+                            </div>
+                        })
+                    }).collect_view()}
+                </div>
+                {move || (!create_worktree_notice.get().is_empty()).then(|| view! {
+                    <p role="alert">{create_worktree_notice}</p>
+                })}
+            })}}}
+            <button type="button" on:click={
+                let create = create_session.clone();
+                move |_| {
+                    // The command returns the new name; selecting it is what
+                    // makes the terminal effect open the view.
+                    create_open.set(false);
+                    submit_create(&create, create_request(
+                        &create_provider.get_untracked(),
+                        &create_transport.get_untracked(),
+                        &create_roe.get_untracked(),
+                        &create_title.get_untracked(),
+                        &create_instructions.get_untracked(),
+                        &create_conversation.get_untracked(),
+                        &create_cwd.get_untracked(),
+                        &create_preset.get_untracked(),
+                        &create_launch_id.get_untracked(),
+                        create_isolate.get_untracked().then(|| {
+                            (
+                                create_cwd.get_untracked(),
+                                create_base_ref.get_untracked(),
+                                create_slug.get_untracked(),
+                            )
+                        }),
+                    ), on_created, status);
+                }
+            }
+            disabled=move || {
+                create_isolate.get()
+                    && !worktree_ui::isolated_launch_ready(
+                        &create_cwd.get(),
+                        &create_base_ref.get(),
+                        &create_slug.get(),
+                    )
+            }>"Start"</button>
+        </div>
+    };
+    (toggle, form)
+}
+
 /// Mount the production Situation Room: the deployed desktop experience
 /// (header, ORBAT roster, A/B panes, Overwatch, Quick Switcher, command
-/// mode, remapping). The preview shell above stays the default surface so
-/// the packaged-preview fixtures keep their labels; the desktop selects this
-/// mount with `window.__AGENTC2_SITUATION`.
+/// mode, remapping). The installed launcher selects this mount while explicit
+/// terminal and diagnostic launches can still use the preview.
 #[wasm_bindgen]
 #[expect(
     clippy::too_many_arguments,
@@ -972,15 +995,21 @@ pub fn mount_situation_room(
     load_previews: Function,
     save_layout: Function,
     create_session: Function,
+    load_capabilities: Function,
+    export_metadata: Function,
+    reload_workspace: Function,
+    save_settings: Function,
     undock_overwatch: Function,
     history: Function,
     initial_session: String,
     snapshots_json: String,
+    live_chat: JsValue,
     worktree_api: JsValue,
 ) -> Result<(), JsValue> {
     // The worktree surface is optional here the same way it is in the
     // preview: a build without it keeps the drawer unavailable.
     let worktree = WorktreeApi::from_js(&worktree_api);
+    let live_chat = LiveChat::from_js(&live_chat);
     let (workspace, _chat, _inbox): (Option<Workspace>, Option<ChatSnapshot>, Option<Inbox>) =
         serde_json::from_str(&snapshots_json)
             .map_err(|_| JsValue::from_str("Invalid preview snapshots"))?;
@@ -1002,20 +1031,22 @@ pub fn mount_situation_room(
         let can_attach = RwSignal::new(false);
         let can_detach = RwSignal::new(false);
         let can_reconnect = RwSignal::new(false);
-        // A legacy layout (selectedKey/splitKey, no tabs) still seeds the
-        // room, and a restored anchor owns the live attachment on cold start.
-        let restored = workspace.get();
-        let restored_anchor = restored
-            .situation()
-            .and_then(|value| serde_json::from_value::<situation::Situation>(value.clone()).ok())
-            .and_then(|situation| situation.anchor_key);
+        let (mut initial_tabs, mut initial_situation, selected) =
+            situation_room::restored_layout(&workspace.get_untracked());
         let selection = RwSignal::new(if !initial_session.is_empty() {
+            (initial_tabs, initial_situation) = situation::open_in_pane(
+                &initial_tabs,
+                &initial_situation,
+                &initial_session,
+                initial_situation.focused_pane,
+            );
             TerminalAction::Attach(initial_session)
-        } else if let Some(anchor) = restored_anchor {
-            TerminalAction::Attach(anchor)
+        } else if let Some(selected) = selected {
+            TerminalAction::Attach(selected)
         } else {
             TerminalAction::Open
         });
+        refresh_inventory(inventory, &load_inventory);
 
         // The same terminal effect the preview shell uses: the focused pane
         // hosts the one live xterm attachment.
@@ -1062,23 +1093,17 @@ pub fn mount_situation_room(
             load_previews,
             save_layout: save_layout.clone(),
             create_session,
+            load_capabilities,
+            export_metadata,
+            reload_workspace,
+            save_settings,
+            live_chat,
             undock_overwatch,
             history,
             worktree,
         };
-        let mut initial_tabs = restored.tabs().to_vec();
-        if initial_tabs.is_empty() {
-            if let Some(selected) = restored.selected_key() {
-                initial_tabs.push(selected.to_owned());
-            }
-            if let Some(split) = restored.split_key()
-                && !initial_tabs.iter().any(|tab| tab == split)
-            {
-                initial_tabs.push(split.to_owned());
-            }
-        }
         let room = situation_room::Room {
-            situation: RwSignal::new(situation::Situation::default()),
+            situation: RwSignal::new(initial_situation),
             tabs: RwSignal::new(initial_tabs),
             dirty: RwSignal::new(false),
             query: RwSignal::new(String::new()),
@@ -1097,10 +1122,6 @@ pub fn mount_situation_room(
             mode_generation: RwSignal::new(0),
             status,
             fullscreen: RwSignal::new(false),
-            panels_open: RwSignal::new(false),
-            creating: RwSignal::new(false),
-            create_name: RwSignal::new(String::new()),
-            create_busy: RwSignal::new(false),
             now: RwSignal::new(0),
             previews: RwSignal::new(std::collections::BTreeMap::new()),
         };

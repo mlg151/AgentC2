@@ -1034,8 +1034,14 @@ while True:
     let window = await start(...(installed ? [] : production));
     if (installed) assert.match(run('xprop', '-id', window, 'WM_CLASS'), /"agentc2-rust"/);
     xdotool('windowsize', '--sync', window, '1000', '1040');
-    await click(window, 'Remote access');
-    await locate(window, 'Could not listen');
+    try {
+      if (installed) nativeControls(window, [['Remote access', 'PUSH_BUTTON', 'click']]);
+      else await click(window, 'Remote access');
+      await locate(window, 'Could not listen');
+    } catch (error) {
+      writeFileSync(path.join(evidence, 'native-remote-bind-failed.png'), screen(window));
+      throw error;
+    }
     writeFileSync(path.join(evidence, 'native-remote-bind-conflict.png'), screen(window));
     assert.equal(readFileSync(state, 'utf8'), beforeRustAccess);
     const overlap = spawnSync(binary, production, { env, encoding: 'utf8', timeout: appImageUpgrade ? 15000 : 5000 });
@@ -2048,10 +2054,11 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     shortcut(window, 'Escape');
     await until('cleanup results close', () => !findText(window, 'History provider').length);
     if (!writableExercises) {
-      await click(window, 'Joint Exercises');
-      await locate(window, 'Exercise history is');
-      await click(window, 'Inspect changes');
       try {
+        if (installed) await click(window, 'Session tools');
+        await click(window, 'Joint Exercises');
+        await locate(window, 'Exercise history is');
+        await click(window, 'Inspect changes');
         await until('reviewed exercise patch', () => {
           if (findText(window, 'fixture branch patch').length) return true;
           xdotool('click', '5');

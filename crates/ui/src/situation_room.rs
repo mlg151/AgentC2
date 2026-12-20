@@ -43,6 +43,11 @@ pub(super) struct Bridge {
     pub load_previews: Function,
     pub save_layout: Function,
     pub create_session: Function,
+    pub load_capabilities: Function,
+    pub export_metadata: Function,
+    pub reload_workspace: Function,
+    pub save_settings: Function,
+    pub live_chat: Option<crate::LiveChat>,
     pub undock_overwatch: Function,
     pub history: Function,
     /// The worktree RPC surface, when the build publishes one.
@@ -70,10 +75,6 @@ pub(super) struct Room {
     pub mode_generation: RwSignal<u64>,
     pub status: RwSignal<String>,
     pub fullscreen: RwSignal<bool>,
-    pub panels_open: RwSignal<bool>,
-    pub creating: RwSignal<bool>,
-    pub create_name: RwSignal<String>,
-    pub create_busy: RwSignal<bool>,
     pub now: RwSignal<i64>,
     pub previews: RwSignal<BTreeMap<String, PreviewRow>>,
 }
@@ -194,6 +195,25 @@ fn situation_from(value: Option<&Value>) -> Situation {
     situation
 }
 
+pub(super) fn restored_layout(workspace: &Workspace) -> (Vec<String>, Situation, Option<String>) {
+    let mut tabs = workspace.tabs().to_vec();
+    let mut situation = situation_from(workspace.situation());
+    if situation.anchor_key.is_none() && situation.target_key.is_none() {
+        situation.anchor_key = workspace.selected_key().map(str::to_owned);
+        situation.target_key = workspace.split_key().map(str::to_owned);
+        for key in [&situation.anchor_key, &situation.target_key]
+            .into_iter()
+            .flatten()
+        {
+            if !tabs.contains(key) {
+                tabs.push(key.clone());
+            }
+        }
+    }
+    let (situation, selected, _) = situation::resolve_slots(&tabs, &situation);
+    (tabs, situation, selected)
+}
+
 /// Wire shape of the JSON string preview.js forwards for every keydown.
 #[derive(serde::Deserialize, Default)]
 struct KeyEventJson {
@@ -223,15 +243,6 @@ struct KeyEventJson {
 /// attribute (the macro tokenizer chokes on inline `|page|` pipes).
 fn step_page_signal(sig: RwSignal<usize>, pages: usize, delta: i32) {
     sig.update(|page| *page = overwatch::step_page(*page, pages, delta));
-}
-
-/// The workspace key (`host/session`) maps to the tmux inventory key the
-/// capture commands accept.
-fn inventory_key(unit_key: &str) -> String {
-    let suffix = unit_key
-        .rsplit_once('/')
-        .map_or(unit_key, |(_, suffix)| suffix);
-    format!("tmux:{suffix}")
 }
 
 /// The deployed grid order over managed units.
@@ -293,10 +304,6 @@ pub(super) fn situation_room(
         mode_generation,
         status,
         fullscreen,
-        panels_open,
-        creating,
-        create_name,
-        create_busy,
         now,
         previews,
     } = room;
@@ -330,8 +337,16 @@ pub(super) fn situation_room(
         if dirty.get_untracked() {
             return;
         }
-        tabs.set(workspace.tabs().to_vec());
-        situation.set(situation_from(workspace.situation()));
+        let (restored_tabs, mut restored, _) = restored_layout(&workspace);
+        if workspace.situation().is_none() {
+            restored.mission_started_at = situation.get_untracked().mission_started_at;
+        }
+        if tabs.get_untracked() != restored_tabs {
+            tabs.set(restored_tabs);
+        }
+        if situation.get_untracked() != restored {
+            situation.set(restored);
+        }
     });
 
     // The merged roster: live inventory rows over the cached workspace
@@ -394,15 +409,10 @@ pub(super) fn situation_room(
     // Auto-assign callsigns to managed sessions, as the deployed inventory
     // sync does; the assignment persists with the next layout save.
     Effect::new(move |_| {
-        let mut units_now = units.get();
-        // Saved callsigns survive reassignment; only missing ones get numbers.
-        let existing = situation.get_untracked().callsigns.clone();
-        for unit in &mut units_now {
-            if unit.callsign.is_none() {
-                unit.callsign = existing.get(&unit.key).cloned();
-            }
-        }
-        if let Some(callsigns) = situation::assign_callsigns(&units_now) {
+        let units = units.get();
+        if let Some(callsigns) = situation
+            .with_untracked(|current| situation::assign_callsigns(&units, &current.callsigns))
+        {
             situation.update(|situation| situation.callsigns = callsigns);
             dirty.set(true);
         }
@@ -545,6 +555,30 @@ pub(super) fn situation_room(
         }
     };
 
+    let settings = NodeRef::<html::Dialog>::new();
+    let open_settings = move || {
+        if let Some(dialog) = settings.get() {
+            let _ = dialog.show_modal();
+        }
+    };
+    let live_chat = NodeRef::<html::Dialog>::new();
+    let load_inventory = bridge.load_inventory.clone();
+    let (toggle_launch, launch_form) = crate::launch_form(
+        Some(workspace),
+        RwSignal::new(bridge.worktree.clone()),
+        bridge.create_session.clone(),
+        bridge.load_capabilities.clone(),
+        Callback::new({
+            let load_inventory = load_inventory.clone();
+            move |(name, key): (String, Option<String>)| {
+                let key = key.unwrap_or(name);
+                open_unit(key, situation.get_untracked().focused_pane);
+                refresh_inventory(inventory, &load_inventory);
+            }
+        }),
+        status,
+    );
+
     // The keyboard actions the preview serves. Unavailable ones report why,
     // exactly as the deployed command handler does.
     let execute = {
@@ -585,7 +619,7 @@ pub(super) fn situation_room(
                     situation.update(|situation| situation.zen = !situation.zen);
                     dirty.set(true);
                 }
-                "newUnit" => creating.set(true),
+                "newUnit" => toggle_launch.run(()),
                 "urgent" => {
                     let next =
                         situation::next_urgent(&units.get_untracked(), &situation.get_untracked());
@@ -776,7 +810,7 @@ pub(super) fn situation_room(
                     let ordered = managed_sorted(&units.get_untracked());
                     let (visible, _, _) =
                         overwatch::page(&ordered, overwatch_page.get_untracked(), size);
-                    keys.extend(visible.iter().map(|unit| inventory_key(&unit.key)));
+                    keys.extend(visible.iter().map(|unit| unit.key.clone()));
                 } else {
                     // The non-focused pane shows a read-only preview.
                     let current = situation.get_untracked();
@@ -785,7 +819,7 @@ pub(super) fn situation_room(
                         Pane::Target => current.anchor_key.as_deref(),
                     };
                     if let Some(unit) = unit_for(&units.get_untracked(), other) {
-                        keys.push(inventory_key(&unit.key));
+                        keys.push(unit.key.clone());
                     }
                 }
                 keys.dedup();
@@ -889,13 +923,11 @@ pub(super) fn situation_room(
                         execute(command);
                     }
                 }
-                QuickKind::Panels => panels_open.set(true),
+                QuickKind::Panels => open_settings(),
             }
         }
     };
 
-    let load_inventory = bridge.load_inventory.clone();
-    let create_session = bridge.create_session.clone();
     let undock_overwatch = bridge.undock_overwatch.clone();
 
     view! {
@@ -938,43 +970,16 @@ pub(super) fn situation_room(
                 <span class="mission-clock" title="Mission elapsed">
                     {move || situation::elapsed_clock(situation.get().mission_started_at, now.get())}
                 </span>
-                <button type="button" on:click=move |_| creating.set(true)>"Create session"</button>
-                <button type="button" aria-label="Toggle the workspace panels"
-                    on:click=move |_| panels_open.update(|open| *open = !*open)>"Panels"</button>
+                <button type="button" class="new-session" on:click=move |_| toggle_launch.run(())>"Create session"</button>
+                <button type="button" on:click=move |_| overwatch_open.set(true)>"Overwatch"</button>
+                <button type="button" on:click=move |_| open_settings()>"Settings"</button>
+                {bridge.live_chat.is_some().then(|| view! {
+                    <button type="button" on:click=move |_| {
+                        if let Some(dialog) = live_chat.get() { let _ = dialog.show_modal(); }
+                    }>"Live chat"</button>
+                })}
             </header>
-            <section class="create-session" hidden=move || !creating.get()>
-                <label>"Create session"
-                    <input aria-label="New tmux session name" maxlength="80"
-                        placeholder="tmux session name" prop:value=move || create_name.get()
-                        on:input=move |event| create_name.set(event_target_value(&event)) />
-                </label>
-                <button type="button" disabled=move || create_busy.get()
-                    on:click=move |_| {
-                        let name = create_name.get();
-                        if name.trim().is_empty() || create_busy.get() { return; }
-                        create_busy.set(true);
-                        status.set("Starting the managed session…".to_owned());
-                        spawn_local({
-                            let create_session = create_session.clone();
-                            async move {
-                                let outcome = create_session.call1(&JsValue::UNDEFINED, &JsValue::from_str(&name));
-                                let result = match outcome {
-                                    Ok(reply) => JsFuture::from(Promise::resolve(&reply)).await,
-                                    Err(error) => Err(error),
-                                };
-                                create_busy.set(false);
-                                match result {
-                                    Ok(_) => {
-                                        status.set("Managed session started.".to_owned());
-                                        selection.set(crate::TerminalAction::Attach(name));
-                                    }
-                                    Err(error) => status.set(format!("Could not create the session: {error:?}")),
-                                }
-                            }
-                        });
-                    }>"Start"</button>
-                <p role="status" class="create-status">{move || status.get()}</p>
-            </section>
+            {launch_form}
             <div class="room-body">
                 <aside class="orbat-rail" hidden=move || situation.get().roster_collapsed>
                     <div class="rail-heading">
@@ -1047,7 +1052,7 @@ pub(super) fn situation_room(
                                         let pin_pinned = unit.pinned;
                                         view! {
                                             <li class="roster-unit" class:stale=unit.stale>
-                                                <button type="button" class="unit-button" title=title
+                                                <button type="button" class="unit-button" title=title aria-label=unit.title.clone()
                                                     on:click=move |_| open(unit.key.clone(), situation.get_untracked().focused_pane)>
                                                     <span class="callsign">{callsign}</span>
                                                     <span class="provider-mark" aria-label=unit.provider.clone()>{provider}</span>
@@ -1057,18 +1062,16 @@ pub(super) fn situation_room(
                                                     {(!spark.is_empty()).then(|| view! {
                                                         <span class="sparkline" aria-label="Output activity">{spark}</span>
                                                     })}
-                                                    {view! {
-                                                        <button type="button" class="pin-mark"
-                                                            title=if pin_pinned { "Unpin this unit" } else { "Pin this unit" }
-                                                            aria-pressed=pin_pinned
-                                                            on:click=move |_| {
-                                                            workspace.update(|workspace| {
-                                                                workspace.set_pinned(&pin_key, !pin_pinned);
-                                                            });
-                                                            dirty.set(true);
-                                                        }>{if pin_pinned { "★" } else { "☆" }}</button>
-                                                    }}
                                                 </button>
+                                                <button type="button" class="pin-mark"
+                                                    aria-label=if pin_pinned { "Unpin this unit" } else { "Pin this unit" }
+                                                    aria-pressed=pin_pinned
+                                                    on:click=move |_| {
+                                                        workspace.update(|workspace| {
+                                                            workspace.set_pinned(&pin_key, !pin_pinned);
+                                                        });
+                                                        dirty.set(true);
+                                                    }>{if pin_pinned { "★" } else { "☆" }}</button>
                                             </li>
                                         }
                                     }).collect::<Vec<_>>();
@@ -1089,8 +1092,6 @@ pub(super) fn situation_room(
                         }}
                     </div>
                     <div class="roster-nav">
-                        <button type="button" on:click=move |_| panels_open.set(true)>"Attention inbox"</button>
-                        <button type="button" on:click=move |_| panels_open.set(true)>"Settings"</button>
                         <button type="button" on:click=move |_| {
                             situation.update(|situation| situation.urgent_first = !situation.urgent_first);
                             dirty.set(true);
@@ -1106,123 +1107,118 @@ pub(super) fn situation_room(
                 </aside>
                 <section class="room-main">
                     <div class="pane-grid" aria-label="Situation Room panes">
-                        {move || {
-                            let current = situation.get();
-                            let units_now = units.get();
-                            let previews_now = previews.get();
-                            let clock = now.get();
-                            let mut nodes: Vec<AnyView> = Vec::new();
-                            for pane in [Pane::Anchor, Pane::Target] {
-                                let Some(key) = slot_key(&current, pane) else { continue };
-                                let Some(unit) = unit_for(&units_now, Some(key)) else { continue };
-                                let focused = current.focused_pane == pane;
-                                let hidden = current.zen && !focused;
-                                let letter = match pane { Pane::Anchor => "A", Pane::Target => "B" };
-                                let callsign = unit.callsign.clone().unwrap_or_else(|| "--".to_owned());
-                                let (code, label, tone, _) = situation::unit_state(unit, false);
-                                let unit_key = unit.key.clone();
-                                let key_owned = key.to_owned();
-                                let cycle = cycle_target;
-                                let close = close_view;
-                                let pane_view = view! {
+                        <For
+                            each=move || {
+                                let layout = situation.get();
+                                [Pane::Anchor, Pane::Target].into_iter().map(|pane| {
+                                    let letter = if pane == Pane::Anchor { "A" } else { "B" };
+                                    let focused = layout.focused_pane == pane;
+                                    (letter, pane, slot_key(&layout, pane).map(str::to_owned), focused, layout.zen && !focused)
+                                }).collect::<Vec<_>>()
+                            }
+                            key=|(letter, _, key, focused, hidden)| (*letter, key.clone(), *focused, *hidden)
+                            children=move |(letter, pane, key, focused, hidden)| {
+                                let Some(key) = key else {
+                                    return view! {
+                                        <section class="session-pane" class:hidden=hidden aria-label=format!("Pane {letter}")>
+                                            <header class="pane-header"><span class="pane-letter">{letter}</span>
+                                                <span class="pane-slot">{if pane == Pane::Anchor { "PINNED ANCHOR" } else { "CYCLING TARGET" }}</span>
+                                            </header>
+                                            <p class="pane-empty">"Select a session from the roster."</p>
+                                        </section>
+                                    }.into_any();
+                                };
+                                let unit_key = key.clone();
+                                let unit = Memo::new(move |_| {
+                                    units.with(|rows| unit_for(rows, Some(&unit_key)).cloned())
+                                });
+                                let title = move || unit.with(|row| row.as_ref().map(|row| row.title.clone()).unwrap_or_default());
+                                let attach_key = key.clone();
+                                let close_key = key.clone();
+                                view! {
                                     <section class="session-pane" class:focused=focused class:hidden=hidden
-                                        aria-label=format!("Pane {letter}: {}", unit.title)>
+                                        aria-label=move || format!("Pane {letter}: {}", title())>
                                         <header class="pane-header">
                                             <span class="pane-letter">{letter}</span>
-                                            <span class="pane-slot">
-                                                {if pane == Pane::Anchor { "PINNED ANCHOR" } else { "CYCLING TARGET" }}
-                                            </span>
-                                            <span class="pane-callsign">{callsign}</span>
-                                            <span class="provider-mark" aria-label=unit.provider.clone()>{provider_mark(&unit.provider)}</span>
-                                            <strong class="state-code" data-tone=tone title=label>{code}</strong>
-                                            <span class="pane-title">{unit.title.clone()}</span>
-                                            <span class="pane-host">{unit.host.clone()}</span>
+                                            <span class="pane-slot">{if pane == Pane::Anchor { "PINNED ANCHOR" } else { "CYCLING TARGET" }}</span>
+                                            <span class="pane-title">{title}</span>
+                                            <span class="pane-host">{move || unit.with(|row| row.as_ref().map(|row| row.host.clone()).unwrap_or_default())}</span>
                                             <span class="pane-actions">
-                                                {if pane == Pane::Target {
-                                                    view! {
-                                                        <button type="button" aria-label="Cycle Pane B backward"
-                                                            on:click=move |_| cycle(-1)>"‹"</button>
-                                                        <button type="button" aria-label="Cycle Pane B forward"
-                                                            on:click=move |_| cycle(1)>"›"</button>
-                                                    }.into_any()
-                                                } else {
-                                                    view! {
-                                                        <button type="button" title="Unpin the anchor"
-                                                            on:click=move |_| {
-                                                                let next = situation::unpin_anchor(&situation.get_untracked());
-                                                                situation.set(next);
-                                                                dirty.set(true);
-                                                            }>"Unpin anchor"</button>
-                                                    }.into_any()
-                                                }}
-                                                <button type="button" title="Swap the target into the pinned anchor"
-                                                    on:click=move |_| {
+                                                {(!focused).then(|| view! {
+                                                    <button type="button" on:click=move |_| focus_pane(pane)>"Focus pane"</button>
+                                                })}
+                                                {(pane == Pane::Anchor).then(|| view! {
+                                                    <button type="button" on:click=move |_| {
+                                                        let next = situation::unpin_anchor(&situation.get_untracked());
+                                                        situation.set(next);
+                                                        dirty.set(true);
+                                                        focus_pane(situation.get_untracked().focused_pane);
+                                                    }>"Unpin anchor"</button>
+                                                })}
+                                                {(pane == Pane::Target).then(|| view! {
+                                                    <button type="button" aria-label="Cycle Pane B backward"
+                                                        on:click=move |_| cycle_target(-1)>"‹"</button>
+                                                    <button type="button" aria-label="Cycle Pane B forward"
+                                                        on:click=move |_| cycle_target(1)>"›"</button>
+                                                    <button type="button" on:click=move |_| {
                                                         let next = situation::promote_target(&situation.get_untracked());
                                                         situation.set(next);
                                                         dirty.set(true);
+                                                        focus_pane(Pane::Anchor);
                                                     }>"Pin to A"</button>
+                                                })}
                                                 <button type="button" title="Close this view without stopping the session"
-                                                    on:click=move |_| close(key_owned.clone())>"Close view"</button>
+                                                    on:click=move |_| close_view(close_key.clone())>"Close view"</button>
                                             </span>
                                         </header>
-                                        <div class="pane-toolbar" data-terminal-controls="">
-                                            <button type="button" disabled=move || !can_attach.get()
-                                                on:click=move |_| selection.set(crate::TerminalAction::Attach(unit_key.clone()))>"Attach"</button>
-                                            <button type="button" disabled=move || !can_detach.get()
-                                                on:click=move |_| selection.set(crate::TerminalAction::Detach)>"Detach terminal"</button>
-                                            <button type="button" disabled=move || !can_reconnect.get()
-                                                on:click=move |_| selection.set(crate::TerminalAction::Reconnect)>"Reconnect terminal"</button>
-                                            <button type="button"
-                                                on:click=move |_| fullscreen.update(|value| *value = !*value)>
-                                                {move || if fullscreen.get() { "Exit fullscreen" } else { "Fullscreen" }}
-                                            </button>
-                                        </div>
+                                        {focused.then(|| view! {
+                                            <div class="pane-toolbar" data-terminal-controls="">
+                                                <button type="button" disabled=move || !can_attach.get()
+                                                    on:click=move |_| selection.set(crate::TerminalAction::Attach(attach_key.clone()))>"Attach"</button>
+                                                <button type="button" disabled=move || !can_detach.get()
+                                                    on:click=move |_| selection.set(crate::TerminalAction::Detach)>"Detach terminal"</button>
+                                                <button type="button" disabled=move || !can_reconnect.get()
+                                                    on:click=move |_| selection.set(crate::TerminalAction::Reconnect)>"Reconnect terminal"</button>
+                                                <button type="button" on:click=move |_| fullscreen.update(|value| *value = !*value)>
+                                                    {move || if fullscreen.get() { "Exit fullscreen" } else { "Fullscreen" }}
+                                                </button>
+                                            </div>
+                                        })}
                                         <div class="pane-body">
                                             {focused.then(|| view! {
                                                 <div id="terminal" class="pane-terminal" aria-label="tmux terminal" node_ref=terminal></div>
                                             })}
-                                            {(!focused).then(|| {
-                                                let row = previews_now.get(inventory_key(key).as_str()).cloned();
-                                                let text = row.as_ref().and_then(|row| row.text.clone());
-                                                let error = row.as_ref().and_then(|row| row.error.clone());
-                                                let sampled = row.map(|row| row.sampled_at);
-                                                let preview_state = overwatch::snapshot_state(sampled, unit.stale, error.is_some(), clock);
-                                                let preview = match (text, error) {
-                                                    (Some(text), _) => view! { <pre class="preview-text">{text}</pre> }.into_any(),
-                                                    (None, Some(error)) => view! { <p class="preview-error">{error}</p> }.into_any(),
-                                                    (None, None) => match preview_state {
-                                                        SnapshotState::Waiting => view! {
-                                                            <p class="preview-note">"Waiting for snapshot…"</p>
-                                                        }.into_any(),
-                                                        SnapshotState::Unavailable => view! {
-                                                            <p class="preview-error">"Snapshot unavailable"</p>
-                                                        }.into_any(),
-                                                        SnapshotState::Stale => view! {
-                                                            <p class="preview-note">"Last known snapshot is stale"</p>
-                                                        }.into_any(),
-                                                        SnapshotState::Available { .. } => view! {
-                                                            <p class="preview-note">"Snapshot pending"</p>
-                                                        }.into_any(),
-                                                    },
-                                                };
-                                                view! {
-                                                    <div class="pane-preview" aria-label="Read-only preview">
-                                                        <p class="preview-note">"Read-only preview · focus this pane to attach"</p>
-                                                        {preview}
-                                                    </div>
-                                                }
+                                            {(!focused).then(|| view! {
+                                                <div class="pane-preview" aria-label="Read-only preview">
+                                                    <p class="preview-note">"Read-only preview"</p>
+                                                    {move || {
+                                                        let row = previews.with(|rows| rows.get(&key).cloned());
+                                                        if let Some(text) = row.as_ref().and_then(|row| row.text.clone()) {
+                                                            return view! { <pre class="preview-text">{text}</pre> }.into_any();
+                                                        }
+                                                        if let Some(error) = row.as_ref().and_then(|row| row.error.clone()) {
+                                                            return view! { <p class="preview-error">{error}</p> }.into_any();
+                                                        }
+                                                        let stale = unit.with(|row| row.as_ref().is_some_and(|row| row.stale));
+                                                        let sample = row.map(|row| row.sampled_at);
+                                                        let note = match overwatch::snapshot_state(sample, stale, false, now.get()) {
+                                                            SnapshotState::Unavailable => "Snapshot unavailable",
+                                                            SnapshotState::Stale => "Last known snapshot is stale",
+                                                            _ => "Waiting for snapshot…",
+                                                        };
+                                                        view! { <p class="preview-note">{note}</p> }.into_any()
+                                                    }}
+                                                </div>
                                             })}
                                         </div>
                                         <footer class="pane-status">
-                                            <span role="status">{move || terminal_status.get()}</span>
-                                            <span class="pane-spark">{sparkline(&unit.activity)}</span>
+                                            {focused.then(|| view! { <span role="status">{move || terminal_status.get()}</span> })}
+                                            <span class="pane-spark">{move || unit.with(|row| row.as_ref().map(|row| sparkline(&row.activity)).unwrap_or_default())}</span>
                                         </footer>
                                     </section>
-                                };
-                                nodes.push(pane_view.into_any());
+                                }.into_any()
                             }
-                            nodes
-                        }}
+                        />
                     </div>
                     {move || overwatch_open.get().then(|| {
                         let ordered = managed_sorted(&units.get());
@@ -1260,7 +1256,7 @@ pub(super) fn situation_room(
                                         let hint = overwatch::HINTS[index];
                                         let callsign = unit.callsign.clone().unwrap_or_else(|| "--".to_owned());
                                         let (code, label, tone, _) = situation::unit_state(unit, false);
-                                        let row = preview_map.get(inventory_key(&unit.key).as_str());
+                                        let row = preview_map.get(&unit.key);
                                         let text = row.and_then(|row| row.text.clone());
                                         let error = row.and_then(|row| row.error.clone());
                                         let sampled = row.map(|row| row.sampled_at);
@@ -1374,6 +1370,16 @@ pub(super) fn situation_room(
                 {move || format!("COMMAND MODE: {}_", mode.get().prefix().unwrap_or_default())}
             </p>
             <p class="room-status" role="status">{move || status.get()}</p>
+            <dialog class="room-dialog room-settings" aria-label="Settings" node_ref=settings>
+                <form method="dialog"><button type="submit">"Close settings"</button></form>
+                {crate::workspace_panel(workspace, bridge.export_metadata, bridge.reload_workspace, bridge.save_settings, bridge.save_layout)}
+            </dialog>
+            {bridge.live_chat.map(|rpc| view! {
+                <dialog class="room-dialog" aria-label="Live chat" node_ref=live_chat>
+                    <form method="dialog"><button type="submit">"Close live chat"</button></form>
+                    {crate::chat::live_panel(rpc)}
+                </dialog>
+            })}
             {keyboard_help(situation, dirty, help_open)}
         </main>
     }

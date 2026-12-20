@@ -20,7 +20,9 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::workspace_snapshot::valid_id;
-use crate::workspace_store::{valid_session_pin, validate_settings, validate_workspace};
+use crate::workspace_store::{
+    is_callsign, valid_session_pin, validate_settings, validate_workspace,
+};
 
 /// The shared entity kinds, in the deployed order. `cleanup` is keyed by
 /// `hostId/provider` and never carries an entity-id check; `deleted` and `ack`
@@ -343,18 +345,6 @@ fn local_entries(local: &HashSet<String>, object: &Value) -> Vec<(String, Value)
         .into_iter()
         .filter(|(id, _)| is_local_session(local, id))
         .collect()
-}
-
-/// The deployed callsign rule `^(0[1-9]|[1-9][0-9])$`: two digits, `01`-`09`
-/// or `10`-`99`.
-fn is_callsign(value: &str) -> bool {
-    let Ok([first, second]) = <[u8; 2]>::try_from(value.as_bytes()) else {
-        return false;
-    };
-    matches!(
-        (first, second),
-        (b'0', b'1'..=b'9') | (b'1'..=b'9', b'0'..=b'9')
-    )
 }
 
 /// `project` — materialize the combined configuration from the records. Invalid

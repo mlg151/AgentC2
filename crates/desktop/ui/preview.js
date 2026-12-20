@@ -86,8 +86,14 @@ function appendSessionTool(panel) {
   if (!main) return;
   let shelf = main.querySelector('.session-tool-shelf');
   if (!shelf) {
-    shelf = document.createElement('section');
+    const room = main.classList.contains('situation-room');
+    shelf = document.createElement(room ? 'details' : 'section');
     shelf.className = 'session-tool-shelf';
+    if (room) {
+      const label = document.createElement('summary');
+      label.textContent = 'Session tools';
+      shelf.append(label);
+    }
     shelf.setAttribute('aria-label', 'Session tools');
     main.append(shelf);
   }
@@ -681,21 +687,41 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     startup.remove();
     return;
   }
+  // The live chat surface: one invoke wrapper per gateway chat RPC plus the
+  // push drain. Tauri maps these camelCase keys to the commands' parameters.
+  const liveChat = {
+    capabilities: () => invoke('chat_live_capabilities').then(JSON.stringify),
+    list: () => invoke('chat_live_list').then(JSON.stringify),
+    open: (sessionId, hostId) => invoke('chat_live_open', { sessionId, hostId }).then(JSON.stringify),
+    ready: (handle, after) => invoke('chat_live_ready', { handle, after: after ?? null }).then(JSON.stringify),
+    history: (handle, after, limit) => invoke('chat_live_history', { handle, after, limit }).then(JSON.stringify),
+    submit: (handle, command) => invoke('chat_live_submit', { handle, command: JSON.parse(command) }).then(JSON.stringify),
+    take: (handle) => invoke('chat_live_take', { handle }).then(JSON.stringify),
+    close: (handle) => invoke('chat_live_close', { handle }).then(JSON.stringify),
+    receipt: (handle, commandId) => invoke('chat_live_receipt', { handle, commandId }).then(JSON.stringify),
+    prune: (handle) => invoke('chat_live_prune', { handle }).then(JSON.stringify),
+    rename: (handle, title) => invoke('chat_live_rename', { handle, title }).then(JSON.stringify),
+    drain: () => invoke('chat_live_drain').then(JSON.stringify),
+  };
   if (window.__AGENTC2_SITUATION) {
-    // The production Situation Room surface, selected with --situation-room.
     const initial = typeof window.__AGENTC2_INITIAL_SESSION === 'string'
       ? window.__AGENTC2_INITIAL_SESSION
       : '';
     try {
       mount_situation_room(startTerminal,
-      () => invoke('terminal_inventory').then(JSON.stringify),
+      () => invoke('terminal_inventory', { qualify: true }).then(JSON.stringify),
       (keys) => invoke('terminal_previews', { keys }).then(JSON.stringify),
-      (layout) => invoke('workspace_save_layout', { layout: JSON.parse(layout) }),
-      (cwd) => invoke('terminal_create', { cwd }),
+      (layout) => invoke('workspace_save_layout', { layout: typeof layout === 'string' ? JSON.parse(layout) : layout }),
+      (request) => invoke('terminal_create', request),
+      () => chatEntryPoints.capabilities(),
+      (key, field, value) => invoke('workspace_export_metadata', { key, edit: { [field]: value } }),
+      () => invoke('workspace_snapshot').then(JSON.stringify),
+      (payload) => invoke('workspace_save_settings', payload),
       () => invoke('overwatch_undock'),
       () => invoke('terminal_history').then(JSON.stringify),
       initial,
       snapshots,
+      liveChat,
       window.agentc2Worktree);
     } catch (error) {
       if (startup) startup.textContent = 'MOUNT-ERR: ' + error;
@@ -711,6 +737,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     loadRemoteAccess();
     loadUpdates();
     loadCleanup(workspace);
+    void establishChatWorker();
     // The same shared-snapshot poll keeps the room synced with edits from
     // another device while the room itself is not mid-save.
     let lastWorkspaceJson = JSON.stringify(workspace);
@@ -747,22 +774,6 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     startup.remove();
     return;
   }
-  // The live chat surface: one invoke wrapper per gateway chat RPC plus the
-  // push drain. Tauri maps these camelCase keys to the commands' parameters.
-  const liveChat = {
-    capabilities: () => invoke('chat_live_capabilities').then(JSON.stringify),
-    list: () => invoke('chat_live_list').then(JSON.stringify),
-    open: (sessionId, hostId) => invoke('chat_live_open', { sessionId, hostId }).then(JSON.stringify),
-    ready: (handle, after) => invoke('chat_live_ready', { handle, after: after ?? null }).then(JSON.stringify),
-    history: (handle, after, limit) => invoke('chat_live_history', { handle, after, limit }).then(JSON.stringify),
-    submit: (handle, command) => invoke('chat_live_submit', { handle, command: JSON.parse(command) }).then(JSON.stringify),
-    take: (handle) => invoke('chat_live_take', { handle }).then(JSON.stringify),
-    close: (handle) => invoke('chat_live_close', { handle }).then(JSON.stringify),
-    receipt: (handle, commandId) => invoke('chat_live_receipt', { handle, commandId }).then(JSON.stringify),
-    prune: (handle) => invoke('chat_live_prune', { handle }).then(JSON.stringify),
-    rename: (handle, title) => invoke('chat_live_rename', { handle, title }).then(JSON.stringify),
-    drain: () => invoke('chat_live_drain').then(JSON.stringify),
-  };
   mount_preview(startTerminal, () => invoke('terminal_inventory').then(JSON.stringify),
     (sessionId, after) => invoke('chat_history', { sessionId, after }).then(JSON.stringify),
     offset => invoke('chat_snapshot', { offset }).then(JSON.stringify),
@@ -820,6 +831,8 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
 window._agentc2_open_session_tool = id => {
   const panel = document.getElementById(({ handoff: 'sitrep-handoff', exercise: 'joint-exercises', faultStop: 'loop-breaker' })[id]);
   if (!panel) return false;
+  const shelf = panel.closest('details.session-tool-shelf');
+  if (shelf) shelf.open = true;
   panel.open = true;
   panel.querySelector('summary').focus();
   panel.scrollIntoView({ block: 'nearest' });
