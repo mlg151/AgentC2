@@ -107,7 +107,7 @@ export function createCompanionApi(client: Pick<CompanionClient, 'request' | 'on
     closeTerminal: (id) => client.request('terminal:close', id),
     scrollTerminal: (id, direction, lines) => client.request('terminal:scroll', id, direction, lines),
     devUrls: (sessionKey) => client.request('tunnel:list', sessionKey),
-    openDevUrl: (id, url) => client.request('tunnel:open', id, url),
+    openDevUrl: (id, url, external) => client.request('tunnel:open', id, url, external),
     // Selection/layout belong to this phone; shared notes use metadata:update.
     saveWorkspace: async (workspace) => workspace,
     readClipboard: () => readPhoneClipboard(),
