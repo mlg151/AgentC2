@@ -53,6 +53,9 @@ async function routing() {
   await assert.rejects(f.invoke('clipboard:for-terminal', 'handle'), /Observer cannot paste/); f.failPath = undefined;
   assert.equal(await f.invoke('tunnel:open', 'handle', 'http://localhost:3000'), 'http://127.0.0.1:32123/fixture');
   assert.deepEqual(f.calls.at(-1), ['shell.openExternal', 'http://127.0.0.1:32123/fixture']);
+  const externalOpens = f.calls.filter(([method]) => method === 'shell.openExternal').length;
+  assert.equal(await f.invoke('tunnel:open', 'handle', 'http://localhost:3000', false), 'http://127.0.0.1:32123/fixture');
+  assert.equal(f.calls.filter(([method]) => method === 'shell.openExternal').length, externalOpens, 'Embedded previews must not open a second browser window');
   assert.deepEqual(f.invoke('remote:tailscale'), { installed: true });
   for (const [choice, result] of [[undefined, null], [0, 'copy'], [1, 'paste'], [3, 'latest']]) { f.menuChoice = choice; assert.equal(await f.invoke('terminal:menu', true), result); }
   assert.equal(f.invoke('state:get').peerEpoch, 0);

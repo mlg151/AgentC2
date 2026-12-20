@@ -26,6 +26,17 @@ export function SessionPane({ session, visible, primary, focused, slot, callsign
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [devUrls, setDevUrls] = useState<DevUrl[]>([]);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewUrl, setPreviewUrl] = useState('');
+  const [previewPort, setPreviewPort] = useState('3000');
+  const [previewSrc, setPreviewSrc] = useState('');
+  const [previewReload, setPreviewReload] = useState(0);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const previewTarget = isChat ? session.key : terminalId;
+  const previewTargetRef = useRef<string | null>(null);
+  const previewRequest = useRef(0);
+  previewTargetRef.current = previewTarget;
+  const canPreview = Boolean(previewTarget) && !session.stale && Boolean(window.agentHQ);
   const idRef = useRef<string | null>(null);
   useEffect(() => {
     if (isChat || !wanted || !session.canAttach || !window.agentHQ) return;
@@ -60,7 +71,34 @@ export function SessionPane({ session, visible, primary, focused, slot, callsign
     const off = window.agentHQ?.onDevUrls((key, urls) => { if (key === session.key && !cancelled) setDevUrls(urls); });
     return () => { cancelled = true; off?.(); };
   }, [session.key]);
+  useEffect(() => {
+    previewRequest.current += 1;
+    setPreviewBusy(false); setPreviewSrc(''); setPreviewReload(0);
+  }, [previewTarget]);
   const showError = useCallback((cause: unknown) => setError(String(cause)), []);
+  async function showPreview(raw = previewUrl) {
+    const target = previewTarget;
+    if (!target || !window.agentHQ || previewBusy) return;
+    const request = ++previewRequest.current;
+    setPreviewBusy(true); setError('');
+    try {
+      const mapped = await window.agentHQ.openDevUrl(target, raw, false);
+      if (previewRequest.current !== request || previewTargetRef.current !== target) return;
+      setPreviewUrl(raw); setPreviewSrc(mapped); setPreviewReload((value) => value + 1); setPreviewOpen(true);
+    } catch (cause) {
+      if (previewRequest.current === request && previewTargetRef.current === target) showError(cause);
+    } finally {
+      if (previewRequest.current === request) setPreviewBusy(false);
+    }
+  }
+  function editPreviewUrl(value: string) {
+    setPreviewUrl(value);
+    const port = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):(\d{1,5})(?=[/?#]|$)/i.exec(value)?.[1];
+    if (port) setPreviewPort(port);
+  }
+  function editPreviewPort(value: string) {
+    setPreviewPort(value); setPreviewUrl(value ? `http://localhost:${value}` : '');
+  }
   async function rename(event: React.FormEvent) {
     event.preventDefault();
     if (!window.agentHQ || busy) return;
@@ -88,6 +126,7 @@ export function SessionPane({ session, visible, primary, focused, slot, callsign
       {isManagedSession(session) ? <button className="toolbar-button danger" disabled={session.stale || session.missing || busy} onClick={() => onDeleteSession(session)}><Trash2 size={14} />Delete session</button> : null}
       {session.worktreeOperation ? <button className="toolbar-button" aria-pressed={diffOpen} onClick={onToggleDiff}>{diffOpen ? 'Hide diff' : 'Diff'}</button> : null}
       {devUrls.map((item) => <button key={item.url} className="toolbar-button" title={`${item.url}${item.error ? ` — ${item.error}` : ''}`} disabled={(!isChat && !terminalId) || session.stale || item.status === 'opening'} onClick={() => void window.agentHQ?.openDevUrl(isChat ? session.key : terminalId!, item.url).catch(showError)}><ExternalLink size={13} />{item.status === 'ready' ? 'Open' : item.status === 'opening' ? 'Opening' : item.status === 'failed' ? 'Retry' : 'Tunnel'} :{item.port}</button>)}
+      <button className="toolbar-button" aria-pressed={previewOpen} disabled={!canPreview} onClick={() => setPreviewOpen((value) => !value)}><ExternalLink size={13} />{previewOpen ? 'Hide preview' : 'Preview'}</button>
     </div>
     {renameOpen ? <form className="rename-form" onSubmit={(event) => void rename(event)} onKeyDown={(event) => { if (event.key === 'Escape' && !busy) { event.stopPropagation(); setRenameOpen(false); } }}>
       <label className="rename-form-label">New name<input autoFocus className="rename-input" value={renameInput} maxLength={100} disabled={busy} onChange={(event) => setRenameInput(event.target.value)} aria-label="Session name" /></label>
@@ -101,10 +140,25 @@ export function SessionPane({ session, visible, primary, focused, slot, callsign
       <small title={session.telemetry?.sampledAt || ''}>{session.telemetry?.source || 'No provider measurement'}{session.telemetry?.status === 'stale' ? ' · last sample is stale' : ''}</small>
     </div> : null}
     {error ? <p role="alert" className="pane-error">{error}</p> : null}
-    {isChat ? <Suspense fallback={<div className="chat-empty" role="status">Loading chat…</div>}><ChatView key={`${session.hostId}/${session.chatSessionId || session.id}`} api={desktopChatApi} sessionId={session.chatSessionId || session.id} hostId={session.hostId} enabled={visible} connected={!session.stale} onRefresh={onRefresh} /></Suspense> : <div className={`terminal-panel${terminalId ? ' is-attached' : ''}`}>
-      <TerminalView terminalId={terminalId} visible={visible && Boolean(terminalId)} focused={focused} />
-      {!terminalId ? <div className="terminal-empty"><TerminalSquare size={30} /><h2>{connecting ? session.provider === 'terminal' ? 'Attaching to terminal…' : 'Attaching to chat…' : session.missing ? 'Session unavailable' : session.stale ? 'Host unavailable' : session.kind === 'unmanaged' ? 'Unmanaged process' : session.canResume ? 'Conversation saved' : 'Session ready'}</h2><p>{session.missing ? 'This session is no longer in the host’s inventory. Its notes remain saved; close the view or refresh to check again.' : session.stale ? 'The last known session state is shown. Reconnect the host to continue.' : session.kind === 'unmanaged' ? 'This process was started outside tmux. Find its saved conversation and resume a managed copy.' : session.canResume ? 'Resume this conversation with a launch preset.' : 'Attach to continue. Remote sessions stay available after disconnecting.'}</p></div> : null}
-    </div>}
+    <div className={`session-content${previewOpen ? ' has-preview' : ''}`}>
+      <div className="session-primary">
+        {isChat ? <Suspense fallback={<div className="chat-empty" role="status">Loading chat…</div>}><ChatView key={`${session.hostId}/${session.chatSessionId || session.id}`} api={desktopChatApi} sessionId={session.chatSessionId || session.id} hostId={session.hostId} enabled={visible} connected={!session.stale} onRefresh={onRefresh} /></Suspense> : <div className={`terminal-panel${terminalId ? ' is-attached' : ''}`}>
+          <TerminalView terminalId={terminalId} visible={visible && Boolean(terminalId)} focused={focused} />
+          {!terminalId ? <div className="terminal-empty"><TerminalSquare size={30} /><h2>{connecting ? session.provider === 'terminal' ? 'Attaching to terminal…' : 'Attaching to chat…' : session.missing ? 'Session unavailable' : session.stale ? 'Host unavailable' : session.kind === 'unmanaged' ? 'Unmanaged process' : session.canResume ? 'Conversation saved' : 'Session ready'}</h2><p>{session.missing ? 'This session is no longer in the host’s inventory. Its notes remain saved; close the view or refresh to check again.' : session.stale ? 'The last known session state is shown. Reconnect the host to continue.' : session.kind === 'unmanaged' ? 'This process was started outside tmux. Find its saved conversation and resume a managed copy.' : session.canResume ? 'Resume this conversation with a launch preset.' : 'Attach to continue. Remote sessions stay available after disconnecting.'}</p></div> : null}
+        </div>}
+      </div>
+      {previewOpen ? <section className="dev-preview" aria-label="Development preview">
+        <div className="dev-preview-heading"><strong>Live preview</strong><span>{previewTarget ? 'Forwarded from this session' : 'Attach to forward a development URL'}</span></div>
+        <form className="dev-preview-controls" onSubmit={(event) => { event.preventDefault(); void showPreview(); }}>
+          <label>Port<input aria-label="Remote development port" type="number" min="1" max="65535" value={previewPort} disabled={!canPreview || previewBusy} onChange={(event) => editPreviewPort(event.target.value)} /></label>
+          <input aria-label="Preview URL" value={previewUrl} disabled={!canPreview || previewBusy} placeholder="http://localhost:3000" onChange={(event) => editPreviewUrl(event.target.value)} />
+          <button type="submit" disabled={!canPreview || previewBusy || !previewUrl}>Load</button>
+          <button type="button" aria-label="Reload preview" disabled={!canPreview || previewBusy || !previewSrc} onClick={() => void showPreview()}>Reload</button>
+        </form>
+        {devUrls.length ? <div className="dev-preview-detected" aria-label="Detected development URLs">{devUrls.map((item) => <button type="button" key={item.url} disabled={!canPreview || previewBusy} onClick={() => { setPreviewUrl(item.url); setPreviewPort(String(item.port)); void showPreview(item.url); }}>{item.url}</button>)}</div> : <p className="dev-preview-empty">No development URLs detected. Enter a remote loopback port or URL.</p>}
+        {previewSrc ? <iframe key={previewReload} src={previewSrc} title="Remote development preview" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" referrerPolicy="no-referrer" /> : <div className="dev-preview-placeholder">Choose a detected URL or load a remote development port.</div>}
+      </section> : null}
+    </div>
     {diffOpen && session.worktreeOperation ? <DiffDrawer session={session} visible={visible} onClose={onToggleDiff} /> : null}
     <div className="detail-footer"><span>ID <code>{session.id}</code></span><ElapsedBadge startedAt={session.startedAt} /><span>{session.presetName || session.provider}</span></div>
   </section>;

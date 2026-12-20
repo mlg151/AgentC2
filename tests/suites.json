@@ -858,6 +858,11 @@
       "group": "linux-web"
     },
     {
+      "id": "preview-pane.e2e",
+      "file": "tests/preview-pane.e2e.cjs",
+      "group": "linux-web"
+    },
+    {
       "id": "gateway-parity",
       "file": "tests/gateway-parity.cjs",
       "group": "linux-web"
