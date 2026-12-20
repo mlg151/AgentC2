@@ -768,8 +768,19 @@ for label, role, action in json.loads(sys.argv[2]):
       assert.equal(await get('/api/v1/state'), 401);
       assert.equal((await health()).bootId, worker.bootId);
       if (process.env.AGENTC2_PREVIEW_REQUIRE_UPDATES === '1') {
-        await click(window, 'Updates');
-        await locate(window, 'Application updates');
+        // The toolbar can reflow as the restored terminals and other tools
+        // load. Invoke the installed button by identity and verify the modal
+        // and its action in this restarted process, independent of OCR.
+        try {
+          nativeControls(window, [
+            ['Updates', 'PUSH_BUTTON', 'click'],
+            ['Application updates', 'DIALOG', 'visible'],
+            ['Check for updates', 'PUSH_BUTTON', 'visible'],
+          ]);
+        } catch (error) {
+          writeFileSync(path.join(evidence, 'native-signed-updates-failure.png'), screen(window));
+          throw error;
+        }
         writeFileSync(path.join(evidence, 'native-signed-updates.png'), screen(window));
         shortcut(window, 'Escape');
         console.log('PASS installed Rust AppImage exposes the native signed update dialog');
