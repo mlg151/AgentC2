@@ -2,7 +2,7 @@
 
 ## Race / Compare
 
-Open **Race / Compare** from the desktop header to launch two or three agents from one prompt through the same durable worktree, verification, and promotion flow. **Compare diff & tests** loads every launched racer's patch side by side; **Choose winner** uses the existing reviewed promotion checks. Archive a clean loser only after confirmation. Active, dirty, and unmerged work is preserved.
+Open **Joint Exercises**, then choose **Race / Compare** to launch two or three agents from one prompt through the same durable worktree, verification, and promotion flow. **Compare diff & tests** loads every launched racer's patch side by side; **Choose winner** uses the existing reviewed promotion checks. Archive a clean loser only after confirmation. Active, dirty, and unmerged work is preserved.
 
 ![Race launch and comparison](screenshots/race-compare-launch.png)
 

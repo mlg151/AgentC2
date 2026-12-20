@@ -9,7 +9,7 @@ type NativeExerciseView = { records: ExerciseRecord[]; editable: boolean; readOn
 type PromotionPreview = ExercisePromotionPreview & { reviewToken?: string; applied?: boolean; reason?: string };
 const providers: Exclude<Provider, 'terminal'>[] = ['codex', 'claude', 'antigravity', 'opencode'];
 
-export function ExerciseDialog({ settings, hostId, nativeClient, nativeHosts, onClose, onLaunched, race = false }: { settings: Settings; hostId: string; nativeClient?: CompanionClient; nativeHosts?: Settings['hosts']; onClose: () => void; onLaunched: () => void; race?: boolean }) {
+export function ExerciseDialog({ settings, hostId, nativeClient, nativeHosts, onClose, onLaunched, onModeChange, race = false }: { settings: Settings; hostId: string; nativeClient?: CompanionClient; nativeHosts?: Settings['hosts']; onClose: () => void; onLaunched: () => void; onModeChange?: (race: boolean) => void; race?: boolean }) {
   const hosts = nativeHosts || settings.hosts.filter((host) => host.enabled);
   const [records, setRecords] = useState<ExerciseRecord[]>([]);
   const [editable, setEditable] = useState<boolean | null>(nativeClient ? null : true);
@@ -127,7 +127,7 @@ export function ExerciseDialog({ settings, hostId, nativeClient, nativeHosts, on
   const titleText = race ? 'Race / Compare' : 'Joint Exercises';
   return <Modal title={titleText} onClose={close} wide>
     <div className="dialog-form exercise-dialog">
-      <div className="dialog-heading"><div><h2>{titleText}</h2><p>{race ? 'Launch 2–3 agents on one prompt in separate worktrees, compare diffs and tests, then choose a winner.' : 'Give the same task to isolated agents, verify their work, then choose a result to promote.'}</p></div><button className="icon-button" onClick={close} aria-label="Close">×</button></div>
+      <div className="dialog-heading"><div><h2>{titleText}</h2><p>{race ? 'Launch 2–3 agents on one prompt in separate worktrees, compare diffs and tests, then choose a winner.' : 'Give the same task to isolated agents, verify their work, then choose a result to promote.'}</p></div>{onModeChange ? <button className="button-secondary" onClick={() => onModeChange(!race)}>{race ? 'Joint Exercises' : 'Race / Compare'}</button> : null}<button className="icon-button" onClick={close} aria-label="Close">×</button></div>
       <label>{race ? 'Race' : 'Exercise'}<select value={selectedId} onChange={(event) => { setSelectedId(event.target.value); setInspections({}); setPreview(null); }}><option value="">New exercise</option>{records.map((item) => <option value={item.id} key={item.id}>{item.title} · {item.state} · {new Date(item.createdAt).toLocaleString()}</option>)}</select></label>
       {nativeClient && (editable === false || readOnly.includes(selectedId)) ? <p role="status">Saved Electron exercises are available for inspection.</p> : null}
       {!record ? <form className="dialog-form" onSubmit={(event) => void create(event)}>
