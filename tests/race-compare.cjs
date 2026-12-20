@@ -28,7 +28,7 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   } };
   const view = phoneComponent('../components/ExerciseDialog.tsx', {
     settings: { hosts: [{ id: 'default', name: 'Fixture', enabled: true }], presets: [] }, hostId: 'default', nativeClient: client,
-    onClose() {}, onLaunched() {}, race: true,
+    onClose() {}, onLaunched() {}, race: true, onModeChange() {},
   }, { window: { agentHQ: { listWorktrees: async () => [{ operationId: loserId, state: 'launched', status: { owned: true, active: false, dirty: false, merged: true } }] }, confirm: () => true } });
   await view.flush();
   assert.equal(view.component('Modal').props.title, 'Race / Compare');
@@ -53,5 +53,72 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   archive.props.onClick(); await view.flush();
   assert.ok(calls.some(([action, input]) => action === 'archive' && input.contestantId === loserId));
   view.close();
-  console.log('PASS race compare, shared inspection, winner selection, and confirmed loser archive');
+
+  record.promotion = null;
+  record.promotionAttempt = { contestantId: winnerId };
+  const fallback = phoneComponent('../components/ExerciseDialog.tsx', {
+    settings: { hosts: [{ id: 'default', name: 'Fixture', enabled: true }], presets: [] }, hostId: 'default',
+    onClose() {}, onLaunched() {}, race: true,
+  }, { window: { agentHQ: {
+    listExercises: async () => [record], exerciseCapabilities: async () => ({}), listWorktrees: async () => [],
+    inspectExercise: async (_id, id) => inspection(id, `${id}-revision`, id === winnerId ? '+winner' : '+loser'),
+  } } });
+  await fallback.flush(); await fallback.flush();
+  assert.ok(fallback.button('Launch race'));
+  fallback.find((node) => node.type === 'select' && node.props.value === '').props.onChange({ target: { value: raceId } });
+  fallback.render();
+  fallback.button('Compare diff & tests').props.onClick(); await fallback.flush(); await fallback.flush();
+  assert.match(fallback.text(fallback.tree), /\+winner/);
+  assert.match(fallback.text(fallback.tree), /\+loser/);
+  assert.ok(fallback.button('Reconcile winner'));
+  fallback.close();
+
+  const normal = phoneComponent('../components/ExerciseDialog.tsx', {
+    settings: { hosts: [{ id: 'default', name: 'Fixture', enabled: true }], presets: [] }, hostId: 'default', nativeClient: client,
+    onClose() {}, onLaunched() {}, onModeChange() {},
+  }, { window: { agentHQ: { listWorktrees: async () => [] } } });
+  await normal.flush();
+  assert.ok(normal.button('Race / Compare'));
+  normal.close();
+
+  let commandActions, sharedState;
+  const room = { anchorKey: null, targetKey: null, focusedPane: 'anchor', callsigns: {}, shortcuts: {}, rosterCollapsed: false, zen: false, ligatures: false };
+  const state = { settings: { hosts: [{ id: 'alpha', name: 'Alpha', enabled: true }], presets: [] }, workspace: { tabs: [], selectedKey: null, splitKey: null, metadata: {} }, attention: [], metadata: {} };
+  const inventory = { sessions: [], attention: [], internalSessionKeys: [], hosts: [{ id: 'alpha', name: 'Alpha', connected: true }], missions: [], faults: [] };
+  const agentHQ = {
+    getState: async () => state, inventory: async () => inventory, saveWorkspace: async () => {}, listFlashTraffic: async () => [],
+    onSharedState: (callback) => { sharedState = callback; return () => {}; }, onSessionsDeleted: () => () => {}, onSessionPinned: () => () => {}, onInventory: () => () => {}, onAttentionOpen: () => () => {},
+  };
+  const app = phoneComponent('../App.tsx', {}, {
+    window: { agentHQ },
+    modules: {
+      './useCommandKeys': { useCommandKeys: (input) => { commandActions = input.actions; return { prefix: null, status: '' }; } },
+      './commands': { commandBinding: () => 'F1' },
+      './workspace': {
+        situationFor: () => room, isManagedSession: () => false, openInPane: (workspace) => workspace, projectFor: () => '',
+        updateSituation: (workspace) => workspace, closeWorkspaceTab: (workspace) => workspace, assignCallsigns: (workspace) => workspace,
+        emptyMetadata: {}, unitState: () => ({}),
+      },
+    },
+  });
+  await app.flush(); await app.flush();
+  commandActions.exercise.run(); app.render();
+  let dialogs = app.all().filter((node) => node.type?.name === 'ExerciseDialog');
+  assert.equal(dialogs.length, 1); assert.equal(dialogs[0].props.race, undefined);
+  dialogs[0].props.onModeChange(true); app.render();
+  dialogs = app.all().filter((node) => node.type?.name === 'ExerciseDialog');
+  assert.equal(dialogs.length, 1); assert.equal(dialogs[0].props.race, true);
+  dialogs[0].props.onModeChange(false); app.render();
+  dialogs = app.all().filter((node) => node.type?.name === 'ExerciseDialog');
+  assert.equal(dialogs.length, 1); assert.equal(dialogs[0].props.race, undefined);
+  sharedState({ ...state, settings: { ...state.settings, hosts: [] } }); app.render();
+  app.all().find((node) => node.type?.name === 'ExerciseDialog').props.onModeChange(true); app.render();
+  sharedState({ ...state, settings: { ...state.settings, hosts: [{ id: 'alpha', name: 'Alpha', enabled: true }] } });
+  app.all().find((node) => node.type?.name === 'SituationHeader').props.onHostFilter('alpha'); app.render();
+  dialogs = app.all().filter((node) => node.type?.name === 'ExerciseDialog');
+  assert.equal(dialogs[0].props.race, true); assert.equal(dialogs[0].props.hostId, 'alpha');
+  dialogs[0].props.onModeChange(false); app.render();
+  assert.equal(app.all().find((node) => node.type?.name === 'ExerciseDialog').props.hostId, 'alpha');
+  app.close();
+  console.log('PASS race compare, shared inspection, winner selection, confirmed loser archive, and App mode routing');
 })().catch((error) => { console.error(error); process.exitCode = 1; });
