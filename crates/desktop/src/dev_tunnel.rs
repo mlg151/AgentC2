@@ -14,6 +14,7 @@ async fn resolve_dev_url(
     let dev = DevUrl::parse(url)?;
     let _forward = preview.opening_forward.lock().await;
     let (_selection, current) = preview.tool_scope(false).await?;
+    let preview = preview.for_attachment()?;
     if name != current {
         return Err("Selected terminal changed; no forward was opened".into());
     }

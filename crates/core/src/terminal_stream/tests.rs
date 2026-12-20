@@ -69,6 +69,25 @@ fn subscribers_get_a_snapshot_then_ordered_chunks_or_disconnect() {
 }
 
 #[test]
+fn conpty_repaint_does_not_unlock_input_until_tmux_starts() {
+    let mut output = Output::new(100, 30);
+    output.feed(b"\x1b[2J\x1b[m\x1b[H\x1b]0;ssh.exe\x07\x1b[?25h\x1b[25l\x1b[K\r\n");
+    output.feed(b"\x1b[H\x1b[?25h\x1b[25l\x1b[22;0;0");
+    assert!(output.startup_tail.is_some());
+    output.feed(b"t\x1b[K\r\nAC2QA_READY");
+    assert_eq!(output.connected_once, cfg!(windows));
+    assert_eq!(output.startup_tail.is_none(), cfg!(windows));
+    assert!(
+        output
+            .subscribe()
+            .unwrap()
+            .snapshot
+            .text
+            .contains("AC2QA_READY")
+    );
+}
+
+#[test]
 fn banners_do_not_signal_readiness_and_each_marker_can_span_reads() {
     for marker in STARTUP_MARKERS {
         let mut output = Output::new(80, 24);
@@ -204,4 +223,25 @@ fn an_unverified_exit_carries_its_code_without_claiming_a_failure() {
     output.close(0);
     assert_eq!(output.exit_code, Some(255));
     assert!(!output.exit_verified);
+}
+
+#[test]
+fn desktop_starts_at_the_live_viewport_without_replaying_history() {
+    let observer = TerminalObserver(Arc::new(Mutex::new(Output::new(80, 24))));
+    let mut output = observer.0.lock().unwrap();
+    for _ in 0..2000 {
+        output.feed(b"old scrollback row\r\n");
+    }
+    output.feed(b"live prompt");
+    drop(output);
+    let desktop = observer.subscribe_viewport().unwrap();
+    let full = observer.subscribe().unwrap();
+    assert_eq!(desktop.snapshot.sequence, full.snapshot.sequence);
+    assert!(desktop.snapshot.text.contains("live prompt"));
+    assert!(desktop.snapshot.text.matches("old scrollback row").count() <= 23);
+    assert!(full.snapshot.text.matches("old scrollback row").count() > 100);
+    observer.0.lock().unwrap().feed(b" next");
+    assert!(
+        matches!(desktop.events().try_recv(), Ok(Event::Output { sequence, .. }) if sequence == desktop.snapshot.sequence + 1)
+    );
 }

@@ -49,10 +49,12 @@ async function awaitTerminalStartup(promise, deadline, stage) {
   }
 }
 
-async function snapshot(signal, setCanDetach) {
-  const deadline = performance.now() + 10_000;
+async function snapshot(signal, setCanDetach, call = invoke) {
+  // A reconnect may need a remote probe and a PTY handshake, each
+  // independently bounded by the backend.
+  const deadline = performance.now() + (call === invoke ? 10_000 : 35_000);
   do {
-    const frame = await awaitTerminalStartup(invoke('terminal_snapshot'), deadline, 'snapshot response');
+    const frame = await awaitTerminalStartup(call('terminal_snapshot'), deadline, 'snapshot response');
     if (signal.aborted) return;
     setCanDetach(frame.detachable === true, frame.detachable === true || frame.status === 'closed');
     if (frame.status === 'closed') throw new Error(`tmux connection closed (client exit ${frame.code})`);
@@ -63,10 +65,10 @@ async function snapshot(signal, setCanDetach) {
   throw new Error('Timed out waiting for a terminal snapshot');
 }
 
-async function openTerminal(container, setStatus, setCanAttach, setCanDetach, signal, issue) {
+async function openTerminal(container, setStatus, setCanAttach, setCanDetach, signal, issue, call = invoke) {
   const setSwitchable = (detachable, reconnectable) => { setCanAttach(detachable); setCanDetach(detachable, reconnectable); };
   setStatus('Opening terminal…');
-  let frame = await snapshot(signal, setSwitchable);
+  let frame = await snapshot(signal, setSwitchable, call);
   if (signal.aborted) return;
   if (frame.status === 'disabled') {
     setStatus(issue ?? 'No session selected. List tmux sessions to attach.');
@@ -78,7 +80,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   // tunnel so a forwarded port works from the app, and anything else is denied
   // rather than opening a second webview. Detection is left to the addon so the
   // shipped `linkHandler` keeps its click-through behavior.
-  const openTunnel = (uri) => tunnelLink(invoke, frame.name, uri, setStatus, frame.attachment);
+  const openTunnel = (uri) => tunnelLink(call, frame.name, uri, setStatus, frame.attachment);
   const term = new Terminal({ disableStdin: true, theme: { background: '#101719', foreground: '#e3f1ee' } });
   const fit = new FitAddon();
   term.loadAddon(fit);
@@ -100,7 +102,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   takeControl.addEventListener('click', async () => {
     takeControl.disabled = true;
     try {
-      await invoke('terminal_take', { attachment: frame.attachment });
+      await call('terminal_take', { attachment: frame.attachment });
     } catch (error) {
       if (!signal.aborted) setStatus(`Could not take control: ${error}`);
     } finally {
@@ -135,7 +137,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
         if (openButton.disabled) return;
         openButton.disabled = true;
         try {
-          const mapped = await invoke('terminal_open_dev_url', { name, attachment, url });
+          const mapped = await call('terminal_open_dev_url', { name, attachment, url });
           if (signal.aborted) return;
           field.value = mapped;
           field.hidden = false;
@@ -152,7 +154,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
         field.hidden = true;
         openButton.hidden = true;
         try {
-          field.value = await invoke('terminal_dev_url', { name, attachment, url });
+          field.value = await call('terminal_dev_url', { name, attachment, url });
           if (signal.aborted) return;
           field.hidden = false;
           openButton.hidden = false;
@@ -196,7 +198,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   const diagnostics = frame.diagnostics;
   const noteInput = diagnostics
     ? (reason) => {
-        try { void invoke('terminal_diagnostic', { message: `input ${reason}` }).catch(() => {}); } catch { /* ignore */ }
+        try { void call('terminal_diagnostic', { message: `input ${reason}` }).catch(() => {}); } catch { /* ignore */ }
       }
     : () => {};
   const noteRendererError = ({ error, lineno, colno }) => {
@@ -230,7 +232,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
     inputQueue = inputQueue.then(async () => {
       for (let offset = 0; offset < bytes.length && epoch === inputEpoch && acceptingInput && !inputFailed && !signal.aborted; offset += INPUT_CHUNK) {
         try {
-          await invoke('terminal_input', { attachment, bytes: Array.from(bytes.subarray(offset, offset + INPUT_CHUNK)) });
+          await call('terminal_input', { attachment, bytes: Array.from(bytes.subarray(offset, offset + INPUT_CHUNK)) });
           noteInput(`sent ${bytes.length} bytes`);
         } catch (error) {
           noteInput(`rejected: ${error}`);
@@ -272,7 +274,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
     if (key === requestedSize) return;
     requestedSize = key;
     const { attachment } = frame;
-    resizing = invoke('terminal_resize', { attachment, cols, rows }).catch(error => {
+    resizing = call('terminal_resize', { attachment, cols, rows }).catch(error => {
       requestedSize = undefined;
       if (!signal.aborted) setStatus(`Resize failed: ${error}`);
     }).finally(() => {
@@ -320,7 +322,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
       await inputQueue;
       if (signal.aborted || !acceptingInput) return;
       if (frame.attachment !== attachment) throw new Error('Terminal attachment changed; no image was uploaded');
-      await invoke('terminal_paste_image', { name, attachment, png: encoded, bracketed: term.modes.bracketedPasteMode });
+      await call('terminal_paste_image', { name, attachment, png: encoded, bracketed: term.modes.bracketedPasteMode });
       if (!signal.aborted) setStatus('Image path inserted. Review it before submitting.');
     } catch (error) { if (!signal.aborted) setStatus(`Image paste stopped: ${error}`); }
     finally { uploadingImage = false; }
@@ -343,6 +345,9 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
         if (frame.diagnostics) setStatus(`Waiting for tmux… ${stage}`);
         return awaitTerminalStartup(promise, deadline, stage);
       };
+      // Keep a partial startup repaint out of view. xterm still measures
+      // its cells and applies the snapshot and first ordered batch.
+      if (term.element) term.element.style.visibility = 'hidden';
       term.reset();
       term.resize(frame.cols, frame.rows);
       requestedSize = `${frame.cols}x${frame.rows}`;
@@ -350,7 +355,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
       if (!signal.aborted) feedUrls(frame.text);
       let sequence = frame.sequence;
       while (!signal.aborted) {
-        const batch = await startup(invoke('terminal_poll'), 'poll response');
+        const batch = await startup(call('terminal_poll', { attachment: frame.attachment }), 'poll response');
         const readOnly = batch.canControl === false;
         if (readOnly && acceptingInput) {
           stopInput();
@@ -400,13 +405,17 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
           inputFailed = false;
           setStatus('Connection lost. Reconnecting terminal…');
           try {
-            await invoke('terminal_reconnect');
+            await call('terminal_reconnect');
           } catch (error) {
             setStatus(`Could not reconnect: ${error}`);
             break;
           }
           // The replacement needs a fresh snapshot and attachment generation.
           break;
+        }
+        if (!connected && batch.ready && term.element) {
+          term.scrollToBottom();
+          term.element.style.visibility = '';
         }
         connected = batch.ready;
         const canTake = connected && readOnly;
@@ -426,7 +435,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
             // view connected.
             noteInput(`connected ${frame.name} ${frame.sequence}`);
           }
-          term.focus();
+          if (!container.dataset?.pane || container.id === 'terminal') term.focus();
           void resize();
         }
         if (!connected && performance.now() >= deadline) throw new Error('Timed out waiting for tmux');
@@ -437,7 +446,8 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
       if (signal.aborted) break;
       requestedSize = undefined;
       const previous = { name: frame.name, attachment: frame.attachment };
-      frame = await snapshot(signal, setSwitchable);
+      frame = await snapshot(signal, setSwitchable, call);
+      if (signal.aborted) break;
       if (frame.name !== previous.name || frame.attachment !== previous.attachment) {
         detected.clear();
         tools.replaceChildren();
@@ -461,9 +471,9 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   }
 }
 
-let active;
-export async function startTerminal(container, setStatus, setCanAttach, setCanDetach, id, setRows) {
-  const previous = active;
+const preview = {};
+export async function startTerminal(container, setStatus, setCanAttach, setCanDetach, id, setRows, slot = preview, call = invoke) {
+  const previous = slot.active;
   previous?.controller.abort();
   const controller = new AbortController();
   const run = async () => {
@@ -474,32 +484,81 @@ export async function startTerminal(container, setStatus, setCanAttach, setCanDe
       const reconnect = id === true;
       setStatus(reconnect ? 'Reconnecting terminal…' : 'Detaching terminal…');
       try {
-        await invoke(reconnect ? 'terminal_reconnect' : 'terminal_detach');
+        await call(reconnect ? 'terminal_reconnect' : 'terminal_detach');
       } catch (error) {
         issue = `Could not ${reconnect ? 'reconnect' : 'detach'}: ${error}`;
       }
     } else if (id !== undefined) {
       setStatus('Checking tmux session…');
+      setCanAttach(false);
+      setCanDetach(false, false);
       try {
-        // The attach returns the rows it already listed, so the roster's
-        // activity samples are read after the attachment without a second call.
-        const rows = await invoke('terminal_attach', { id });
+        // The single-host preview returns rows. The installed fleet has a
+        // separate inventory so a selection never replaces the other hosts.
+        const rows = await call('terminal_attach', { id });
+        if (controller.signal.aborted) return;
         if (rows) setRows(JSON.stringify(rows));
       } catch (error) {
+        if (controller.signal.aborted) return;
         // A failed attach must not fall through to the backend's current
         // attachment, which may be a different session under this pane.
         setStatus(`Could not attach: ${error}`);
         setCanAttach(true);
-        setCanDetach(true, true);
+        setCanDetach(false, false);
         return;
       }
     }
     try {
-      await openTerminal(container, setStatus, setCanAttach, setCanDetach, controller.signal, issue);
+      await openTerminal(container, setStatus, setCanAttach, setCanDetach, controller.signal, issue, call);
     } catch (error) {
-      if (!controller.signal.aborted) setStatus(issue ?? `Terminal unavailable: ${error}`);
+      if (!controller.signal.aborted) {
+        setCanAttach(true);
+        setStatus(issue ?? `Terminal unavailable: ${error}`);
+      }
     }
   };
-  active = { controller, done: run() };
-  await active.done;
+  slot.active = { controller, done: run() };
+  await slot.active.done;
+}
+
+
+// A keyed room pane owns one xterm and one native client. A promotion can
+// replace both keys together. Drain both previous clients before reattaching.
+const releases = new Set();
+export function mountRoomTerminal(container, setStatus, setCanAttach, setCanDetach, key) {
+  const pane = container.dataset.pane;
+  if (pane !== 'A' && pane !== 'B') throw new Error('Invalid terminal pane');
+  const slot = {};
+  let closed = false;
+  const call = async (command, args = {}) => {
+    const snapshot = command === 'terminal_snapshot';
+    const result = await invoke(command, { ...args, pane, ...(snapshot ? { expectedKey: key } : {}) });
+    if (snapshot && result.name && result.name !== key.split('/tmux:').at(-1)) {
+      throw new Error('The terminal does not match this pane');
+    }
+    return result;
+  };
+  const launch = async id => {
+    await Promise.resolve();
+    await Promise.all(releases);
+    if (!closed) await startTerminal(container, setStatus, setCanAttach, setCanDetach, id, () => {}, slot, call);
+  };
+  void launch(key);
+  return action => {
+    if (closed) return;
+    if (action === 'close') {
+      closed = true;
+      if (!slot.active) return;
+      slot.active.controller.abort();
+      const release = slot.active.done.catch(() => {}).then(() => call('terminal_detach'))
+        .catch(error => console.warn('Could not detach terminal pane', error));
+      releases.add(release);
+      void release.finally(() => releases.delete(release));
+    } else if (action === 'focus') {
+      void call('terminal_focus').catch(error => { if (!closed) setStatus(String(error)); });
+      container.querySelector('.xterm-helper-textarea')?.focus({ preventScroll: true });
+    } else if (action === 'attach') void launch(key);
+    else if (action === 'detach') void launch(null);
+    else if (action === 'reconnect') void launch(true);
+  };
 }

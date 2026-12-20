@@ -21,11 +21,11 @@ p { margin: 0.25rem 0 0; color: #a9c8c2; }
 .preview-content.with-workspace > [aria-label="Development URLs"] { grid-column: 2; }
 .preview-content.with-workspace > #terminal { grid-column: 2; }
 #terminal { overflow: hidden; min-width: 0; min-height: 0; }
-#terminal .xterm { height: 100%; }
+:is(#terminal, .pane-terminal) .xterm { height: 100%; }
 /* xterm paints its viewport black; the canvas stops short of it, so the gap
    showed as a dark rule along the bottom edge. */
-#terminal .xterm .xterm-viewport { background: transparent; }
-#terminal .xterm .xterm-screen { position: static; }
+:is(#terminal, .pane-terminal) .xterm .xterm-viewport { background: transparent; }
+:is(#terminal, .pane-terminal) .xterm .xterm-screen { position: static; }
 #workspace { overflow: auto; align-self: start; max-height: 100%; padding: 0.75rem; border: 1px solid #365752; border-radius: 0.4rem; overflow-wrap: anywhere; }
 #workspace section + section { margin-top: 0.9rem; padding-top: 0.9rem; border-top: 1px solid #24383a; }
 #workspace ul { list-style: none; margin: 0.4rem 0 0; padding: 0; }
@@ -153,6 +153,7 @@ main.situation-room { box-sizing: border-box; height: 100dvh; display: flex; fle
 .pane-actions button, .pane-toolbar button { background: #101719; color: inherit; border: 1px solid #365752; border-radius: 0.3rem; padding: 0.15rem 0.45rem; font: inherit; font-size: 0.75rem; cursor: pointer; }
 .pane-toolbar { display: flex; gap: 0.3rem; padding: 0.3rem 0.5rem; border-bottom: 1px solid #24383a; }
 .pane-body { min-height: 0; flex: 1; display: grid; position: relative; }
+.session-pane button[hidden] { display: none; }
 .pane-terminal { position: absolute; inset: 0; overflow: hidden; }
 .pane-preview { overflow: auto; padding: 0.5rem; }
 .pane-preview pre { margin: 0.5rem 0 0; white-space: pre-wrap; font-size: 0.75rem; color: #c9ded9; }

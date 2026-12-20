@@ -19,9 +19,7 @@ use serde_json::{Value, json};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
-use super::situation::{
-    self, CachedRow, GroupBy, LiveRow, Pane, RosterFilter, RosterUnit, Situation,
-};
+use super::situation::{self, GroupBy, LiveRow, Pane, RosterFilter, RosterUnit, Situation};
 use super::workspace::{Inventory, Session, Workspace, refresh_inventory};
 use crate::commands::{self, CommandDef, CommandMode, KeyEvent, ModeEvent};
 use crate::overwatch::{self, SnapshotState};
@@ -61,7 +59,6 @@ pub(super) struct Room {
     pub dirty: RwSignal<bool>,
     pub query: RwSignal<String>,
     pub provider: RwSignal<String>,
-    pub state: RwSignal<String>,
     pub pinned_only: RwSignal<bool>,
     pub host: RwSignal<String>,
     pub overwatch_open: RwSignal<bool>,
@@ -268,29 +265,21 @@ fn grid_size(grid: usize) -> usize {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the room is built from explicit signals at the mount boundary"
-)]
 pub(super) fn situation_room(
     workspace: RwSignal<Workspace>,
     inventory: RwSignal<Inventory>,
-    terminal: NodeRef<html::Div>,
+    start_terminal: Function,
     selection: RwSignal<crate::TerminalAction>,
-    can_attach: RwSignal<bool>,
-    can_detach: RwSignal<bool>,
-    can_reconnect: RwSignal<bool>,
-    terminal_status: RwSignal<String>,
     bridge: Bridge,
     room: Room,
 ) -> impl IntoView {
+    let mount_terminal = StoredValue::new_local(start_terminal);
     let Room {
         situation,
         tabs,
         dirty,
         query,
         provider,
-        state,
         pinned_only,
         host,
         overwatch_open,
@@ -349,11 +338,21 @@ pub(super) fn situation_room(
         }
     });
 
-    // The merged roster: live inventory rows over the cached workspace
-    // units, with metadata pins/projects attached.
+    let host_label = move |id: &str| {
+        workspace.with(|snapshot| {
+            snapshot
+                .hosts()
+                .iter()
+                .find(|host| host.id() == id)
+                .map(|host| host.name().to_owned())
+                .unwrap_or_else(|| id.to_owned())
+        })
+    };
+
+    // Only live rows may appear in ORBAT, cycling and Overwatch.
     let units = Memo::new(move |_| {
         let live: Vec<LiveRow> = match inventory.get() {
-            Inventory::Ready(sessions) => sessions
+            Inventory::Ready(sessions, _) => sessions
                 .iter()
                 .map(|session: &Session| LiveRow {
                     id: session.id().to_owned(),
@@ -369,29 +368,19 @@ pub(super) fn situation_room(
                 .collect(),
             _ => Vec::new(),
         };
-        let cached: Vec<CachedRow> = workspace
-            .get()
+        let snapshot = workspace.get();
+        let titles = snapshot
             .hosts()
             .iter()
-            .flat_map(|host| {
-                host.units().iter().map(|unit| CachedRow {
-                    key: unit.key().to_owned(),
-                    id: unit.id().to_owned(),
-                    provider: unit.provider().to_owned(),
-                    kind: unit.kind().to_owned(),
-                    title: unit.title().to_owned(),
-                    state: unit.state().to_owned(),
-                    stale: host.stale(),
-                })
-            })
+            .flat_map(|host| host.units())
+            .map(|unit| (unit.key().to_owned(), unit.title().to_owned()))
             .collect();
-        let metadata: BTreeMap<String, (bool, String)> = workspace
-            .get()
+        let metadata: BTreeMap<String, (bool, String)> = snapshot
             .metadata()
             .iter()
             .map(|(key, entry)| (key.clone(), (entry.pinned, entry.project.clone())))
             .collect();
-        situation::merge_roster(&live, &cached, &metadata)
+        situation::merge_roster(&live, &titles, &metadata)
     });
 
     // The deployed roster view: managed units, filtered, sorted, grouped.
@@ -399,7 +388,6 @@ pub(super) fn situation_room(
         let filter = RosterFilter {
             query: &query.get(),
             provider: &provider.get(),
-            state: &state.get(),
             pinned_only: pinned_only.get(),
             host: &host.get(),
         };
@@ -474,8 +462,7 @@ pub(super) fn situation_room(
         });
     });
 
-    // Open a unit in a pane, exactly as the deployed openInPane does, then
-    // focus it: the live attachment follows the focused pane.
+    // Each occupied slot owns its viewer. Focus only selects the keyboard and tools.
     let open_unit = {
         move |key: String, pane: Pane| {
             let (next_tabs, next) = situation::open_in_pane(
@@ -484,15 +471,11 @@ pub(super) fn situation_room(
                 &key,
                 pane,
             );
-            let (next, _, _) = situation::resolve_slots(&next_tabs, &next);
-            let owns_attachment = next.focused_pane == pane;
+            let (next, selected, _) = situation::resolve_slots(&next_tabs, &next);
             tabs.set(next_tabs);
             situation.set(next);
             dirty.set(true);
-            // Only the pane that owns the live attachment replaces it, and
-            // it is selected by the host-verified workspace key so a
-            // same-named session on another host can never take it.
-            if owns_attachment {
+            if selected.as_deref() == Some(key.as_str()) {
                 selection.set(crate::TerminalAction::Attach(key.clone()));
             }
             status.set(format!("Opened {key}"));
@@ -515,42 +498,44 @@ pub(super) fn situation_room(
 
     let focus_pane = {
         move |pane: Pane| {
-            let key = slot_key(&situation.get_untracked(), pane).map(str::to_owned);
+            let Some(key) = slot_key(&situation.get_untracked(), pane).map(str::to_owned) else {
+                return;
+            };
+            if unit_for(&units.get_untracked(), Some(&key)).is_none() {
+                return;
+            }
             situation.update(|situation| situation.focused_pane = pane);
             dirty.set(true);
-            let roster_now = units.get_untracked();
-            match key
-                .as_deref()
-                .and_then(|key| roster_now.iter().find(|unit| unit.key == key))
-            {
-                Some(unit) => selection.set(crate::TerminalAction::Attach(unit.key.clone())),
-                None => selection.set(crate::TerminalAction::Open),
-            }
+            selection.set(crate::TerminalAction::Attach(key));
+        }
+    };
+
+    let promote = move || {
+        let current = situation.get_untracked();
+        if unit_for(&units.get_untracked(), current.target_key.as_deref()).is_some() {
+            situation.set(situation::promote_target(&current));
+            focus_pane(Pane::Anchor);
         }
     };
 
     let close_view = {
         move |key: String| {
-            let (next_tabs, next) =
-                situation::close_tab(&tabs.get_untracked(), &situation.get_untracked(), &key);
+            let current = situation.get_untracked();
+            let (next_tabs, mut next) = situation::close_tab(&tabs.get_untracked(), &current, &key);
+            let roster_now = units.get_untracked();
+            if unit_for(&roster_now, next.anchor_key.as_deref()).is_none() {
+                next.anchor_key = None;
+            }
+            let (next, selected, _) = situation::resolve_slots(&next_tabs, &next);
+            let unchanged = current.focused_pane == next.focused_pane
+                && slot_key(&current, current.focused_pane) == selected.as_deref();
             tabs.set(next_tabs);
             situation.set(next);
             dirty.set(true);
-            // The attachment follows the tabs: re-point it at the surviving
-            // focused slot so closing a view never leaves a dead terminal
-            // attached under the new layout.
-            let focused = slot_key(
-                &situation.get_untracked(),
-                situation.get_untracked().focused_pane,
-            )
-            .map(str::to_owned);
-            let roster_now = units.get_untracked();
-            match focused
-                .as_deref()
-                .and_then(|key| roster_now.iter().find(|unit| unit.key == key))
-            {
-                Some(unit) => selection.set(crate::TerminalAction::Attach(unit.key.clone())),
-                None => selection.set(crate::TerminalAction::Open),
+            if !unchanged {
+                selection.set(
+                    selected.map_or(crate::TerminalAction::Detach, crate::TerminalAction::Attach),
+                );
             }
         }
     };
@@ -610,11 +595,7 @@ pub(super) fn situation_room(
                 "cyclePrevious" => cycle_target(-1),
                 "focusAnchor" => focus_pane(Pane::Anchor),
                 "focusTarget" => focus_pane(Pane::Target),
-                "promote" => {
-                    let next = situation::promote_target(&situation.get_untracked());
-                    situation.set(next);
-                    dirty.set(true);
-                }
+                "promote" => promote(),
                 "zen" => {
                     situation.update(|situation| situation.zen = !situation.zen);
                     dirty.set(true);
@@ -794,16 +775,24 @@ pub(super) fn situation_room(
         hook.forget();
     });
 
-    // Preview polling: the visible Overwatch page (when open) plus the
-    // non-focused pane's unit, refreshed every five seconds. The capture is
-    // read-only: it never takes control or resizes a terminal.
+    let roster_loader = bridge.load_inventory.clone();
+    spawn_local(async move {
+        loop {
+            sleep_ms(20_000).await;
+            super::workspace::poll_inventory(inventory, &roster_loader).await;
+        }
+    });
+
+    // Only Overwatch needs periodic read-only captures. Both panes stream.
     let load_previews = bridge.load_previews.clone();
     Effect::new(move |_| {
         let load = load_previews.clone();
         spawn_local(async move {
             let mut last = String::new();
+            let mut previous = Vec::new();
+            let mut next_poll = 0;
             loop {
-                sleep_ms(5000).await;
+                sleep_ms(300).await;
                 let mut keys: Vec<String> = Vec::new();
                 if overwatch_open.get_untracked() {
                     let size = grid_size(overwatch_grid.get_untracked());
@@ -811,22 +800,19 @@ pub(super) fn situation_room(
                     let (visible, _, _) =
                         overwatch::page(&ordered, overwatch_page.get_untracked(), size);
                     keys.extend(visible.iter().map(|unit| unit.key.clone()));
-                } else {
-                    // The non-focused pane shows a read-only preview.
-                    let current = situation.get_untracked();
-                    let other = match current.focused_pane {
-                        Pane::Anchor => current.target_key.as_deref(),
-                        Pane::Target => current.anchor_key.as_deref(),
-                    };
-                    if let Some(unit) = unit_for(&units.get_untracked(), other) {
-                        keys.push(unit.key.clone());
-                    }
                 }
                 keys.dedup();
                 keys.truncate(overwatch::GRID_LARGE);
-                if keys.is_empty() {
+                if keys != previous {
+                    previous.clone_from(&keys);
+                    last.clear();
+                    next_poll = 0;
+                    previews.set(BTreeMap::new());
+                }
+                if keys.is_empty() || now_ms() < next_poll {
                     continue;
                 }
+                next_poll = now_ms() + 5000;
                 let keys_js = js_sys::Array::new();
                 for key in &keys {
                     keys_js.push(&JsValue::from_str(key));
@@ -944,7 +930,11 @@ pub(super) fn situation_room(
                     {move || {
                         let snapshot = workspace.get();
                         let hosts = snapshot.hosts();
-                        let reachable = hosts.iter().filter(|host| !host.stale()).count();
+                        let reachable = inventory.with(|listing| match listing {
+                            Inventory::Ready(_, Some(ids)) => ids.len(),
+                            Inventory::Ready(_, None) => hosts.iter().filter(|host| !host.stale()).count(),
+                            _ => 0,
+                        });
                         format!("{reachable}/{} THEATERS", hosts.len())
                     }}
                 </span>
@@ -1004,12 +994,6 @@ pub(super) fn situation_room(
                             <option value="opencode">"OpenCode"</option>
                             <option value="terminal">"Terminal"</option>
                         </select>
-                        <select aria-label="State filter" prop:value=move || state.get()
-                            on:change=move |event| state.set(event_target_value(&event))>
-                            <option value="all">"All states"</option>
-                            <option value="live">"Live"</option>
-                            <option value="saved">"Saved"</option>
-                        </select>
                         <button type="button" class="pinned-toggle" aria-pressed=move || pinned_only.get().to_string()
                             on:click=move |_| pinned_only.update(|value| *value = !*value)>"Pinned only"</button>
                     </div>
@@ -1018,9 +1002,23 @@ pub(super) fn situation_room(
                             let (groups, _total, remaining) = roster.get();
                             let collapsed_groups = situation.get().collapsed_groups.clone();
                             let mut nodes: Vec<AnyView> = Vec::new();
+                            if groups.is_empty() {
+                                let message = inventory.with(|value| match value {
+                                    Inventory::Failed => "Could not list live sessions. Refresh to retry.",
+                                    Inventory::Idle | Inventory::Loading => "Checking live sessions…",
+                                    Inventory::Ready(_, Some(hosts)) if hosts.is_empty() => "No hosts reached. Check settings or refresh.",
+                                    Inventory::Ready(..) if units.with(Vec::is_empty) => "No active sessions.",
+                                    Inventory::Ready(..) => "No active sessions match these filters.",
+                                });
+                                nodes.push(view! { <p role="status" class="roster-more">{message}</p> }.into_any());
+                            }
                             for group in groups {
                                 let collapsed = collapsed_groups.contains(&group.name);
                                 let toggle_name = group.name.clone();
+                                let label = workspace.with(|snapshot| {
+                                    snapshot.hosts().iter().find(|host| host.id() == group.name)
+                                        .map_or_else(|| group.name.clone(), |host| host.name().to_owned())
+                                });
                                 let group_units = group.units.clone();
                                 let open = open_unit;
                                 let heading = view! {
@@ -1038,7 +1036,7 @@ pub(super) fn situation_room(
                                             });
                                             dirty.set(true);
                                         }
-                                    >{format!("{} {} ({})", if collapsed { "▸" } else { "▾" }, group.name, group.units.len())}</button>
+                                    >{format!("{} {} ({})", if collapsed { "▸" } else { "▾" }, label, group.units.len())}</button>
                                 };
                                 let list = (!collapsed).then(|| {
                                     let items = group_units.iter().map(|unit| {
@@ -1047,7 +1045,7 @@ pub(super) fn situation_room(
                                         let callsign = unit.callsign.clone().unwrap_or_else(|| "--".to_owned());
                                         let provider = provider_mark(&unit.provider);
                                         let spark = sparkline(&unit.activity);
-                                        let title = format!("{} · {} · {}", unit.title, unit.host, label);
+                                        let title = format!("{} · {} · {}", unit.title, host_label(&unit.host), label);
                                         let pin_key = unit.key.clone();
                                         let pin_pinned = unit.pinned;
                                         view! {
@@ -1058,7 +1056,7 @@ pub(super) fn situation_room(
                                                     <span class="provider-mark" aria-label=unit.provider.clone()>{provider}</span>
                                                     <span class="unit-state" data-tone=tone title=label>{code}</span>
                                                     <span class="unit-title">{unit.title.clone()}</span>
-                                                    <span class="unit-host">{unit.host.clone()}</span>
+                                                    <span class="unit-host">{host_label(&unit.host)}</span>
                                                     {(!spark.is_empty()).then(|| view! {
                                                         <span class="sparkline" aria-label="Output activity">{spark}</span>
                                                     })}
@@ -1112,17 +1110,27 @@ pub(super) fn situation_room(
                                 let layout = situation.get();
                                 [Pane::Anchor, Pane::Target].into_iter().map(|pane| {
                                     let letter = if pane == Pane::Anchor { "A" } else { "B" };
-                                    let focused = layout.focused_pane == pane;
-                                    (letter, pane, slot_key(&layout, pane).map(str::to_owned), focused, layout.zen && !focused)
+                                    let key = slot_key(&layout, pane)
+                                        .filter(|key| units.with(|rows| unit_for(rows, Some(key)).is_some()))
+                                        .map(str::to_owned);
+                                    (letter, pane, key)
                                 }).collect::<Vec<_>>()
                             }
-                            key=|(letter, _, key, focused, hidden)| (*letter, key.clone(), *focused, *hidden)
-                            children=move |(letter, pane, key, focused, hidden)| {
+                            key=|(letter, _, key)| (*letter, key.clone())
+                            children=move |(letter, pane, key)| {
+                                let focused = Memo::new(move |_| situation.with(|layout| layout.focused_pane == pane));
+                                let hidden = move || situation.with(|layout| layout.zen && layout.focused_pane != pane);
                                 let Some(key) = key else {
                                     return view! {
                                         <section class="session-pane" class:hidden=hidden aria-label=format!("Pane {letter}")>
                                             <header class="pane-header"><span class="pane-letter">{letter}</span>
                                                 <span class="pane-slot">{if pane == Pane::Anchor { "PINNED ANCHOR" } else { "CYCLING TARGET" }}</span>
+                                                {(pane == Pane::Target).then(|| view! {
+                                                    <span class="pane-actions">
+                                                        <button type="button" aria-label="Cycle Pane B backward" on:click=move |_| cycle_target(-1)>"‹"</button>
+                                                        <button type="button" aria-label="Cycle Pane B forward" on:click=move |_| cycle_target(1)>"›"</button>
+                                                    </span>
+                                                })}
                                             </header>
                                             <p class="pane-empty">"Select a session from the roster."</p>
                                         </section>
@@ -1133,23 +1141,66 @@ pub(super) fn situation_room(
                                     units.with(|rows| unit_for(rows, Some(&unit_key)).cloned())
                                 });
                                 let title = move || unit.with(|row| row.as_ref().map(|row| row.title.clone()).unwrap_or_default());
-                                let attach_key = key.clone();
+                                let terminal = NodeRef::<html::Div>::new();
+                                let can_attach = RwSignal::new(false);
+                                let can_detach = RwSignal::new(false);
+                                let can_reconnect = RwSignal::new(false);
+                                let terminal_status = RwSignal::new(String::from("Connecting…"));
+                                let control = RwSignal::new_local(None::<Function>);
+                                let command = move |action: &str| {
+                                    if let Some(call) = control.get_untracked() {
+                                        let _ = call.call1(&JsValue::UNDEFINED, &action.into());
+                                    }
+                                };
                                 let close_key = key.clone();
+                                let mount_key = key.clone();
+                                Effect::new(move |_| {
+                                    let Some(container) = terminal.get() else { return; };
+                                    let message = Closure::<dyn FnMut(String)>::new(move |value| { terminal_status.try_set(value); });
+                                    let attach = Closure::<dyn FnMut(bool)>::new(move |value| { can_attach.try_set(value); });
+                                    let detach = Closure::<dyn FnMut(bool, bool)>::new(move |a, b| {
+                                        can_detach.try_set(a);
+                                        can_reconnect.try_set(b);
+                                    });
+                                    match mount_terminal.with_value(|mount| mount.call5(
+                                        &JsValue::UNDEFINED, container.as_ref(), &message.into_js_value(),
+                                        &attach.into_js_value(), &detach.into_js_value(), &JsValue::from_str(&mount_key),
+                                    )) {
+                                        Ok(value) => control.set(value.dyn_into::<Function>().ok()),
+                                        Err(_) => terminal_status.set("Could not initialize terminal".into()),
+                                    }
+                                });
+                                on_cleanup(move || {
+                                    if let Some(Some(call)) = control.try_get_untracked() {
+                                        let _ = call.call1(&JsValue::UNDEFINED, &"close".into());
+                                    }
+                                });
+                                Effect::new(move |_| {
+                                    if control.get().is_some() && focused.get() {
+                                        command("focus");
+                                    }
+                                });
+                                let activate = move || {
+                                    if !focused.get_untracked() { focus_pane(pane); }
+                                };
                                 view! {
-                                    <section class="session-pane" class:focused=focused class:hidden=hidden
+                                    <section class="session-pane" class:focused=move || focused.get() class:hidden=hidden
+                                        on:pointerdown=move |_| activate() on:focusin=move |_| activate()
                                         aria-label=move || format!("Pane {letter}: {}", title())>
                                         <header class="pane-header">
                                             <span class="pane-letter">{letter}</span>
                                             <span class="pane-slot">{if pane == Pane::Anchor { "PINNED ANCHOR" } else { "CYCLING TARGET" }}</span>
                                             <span class="pane-title">{title}</span>
-                                            <span class="pane-host">{move || unit.with(|row| row.as_ref().map(|row| row.host.clone()).unwrap_or_default())}</span>
+                                            <span class="pane-host">{move || unit.with(|row| row.as_ref().map(|row| host_label(&row.host)).unwrap_or_default())}</span>
                                             <span class="pane-actions">
-                                                {(!focused).then(|| view! {
-                                                    <button type="button" on:click=move |_| focus_pane(pane)>"Focus pane"</button>
-                                                })}
+                                                <button type="button" hidden=move || focused.get() on:click=move |_| command("focus")>"Focus pane"</button>
                                                 {(pane == Pane::Anchor).then(|| view! {
                                                     <button type="button" on:click=move |_| {
-                                                        let next = situation::unpin_anchor(&situation.get_untracked());
+                                                        let mut current = situation.get_untracked();
+                                                        if unit_for(&units.get_untracked(), current.target_key.as_deref()).is_none() {
+                                                            current.target_key = None;
+                                                        }
+                                                        let next = situation::unpin_anchor(&current);
                                                         situation.set(next);
                                                         dirty.set(true);
                                                         focus_pane(situation.get_untracked().focused_pane);
@@ -1160,59 +1211,29 @@ pub(super) fn situation_room(
                                                         on:click=move |_| cycle_target(-1)>"‹"</button>
                                                     <button type="button" aria-label="Cycle Pane B forward"
                                                         on:click=move |_| cycle_target(1)>"›"</button>
-                                                    <button type="button" on:click=move |_| {
-                                                        let next = situation::promote_target(&situation.get_untracked());
-                                                        situation.set(next);
-                                                        dirty.set(true);
-                                                        focus_pane(Pane::Anchor);
-                                                    }>"Pin to A"</button>
+                                                    <button type="button" on:click=move |_| promote()>"Pin to A"</button>
                                                 })}
                                                 <button type="button" title="Close this view without stopping the session"
                                                     on:click=move |_| close_view(close_key.clone())>"Close view"</button>
                                             </span>
                                         </header>
-                                        {focused.then(|| view! {
-                                            <div class="pane-toolbar" data-terminal-controls="">
-                                                <button type="button" disabled=move || !can_attach.get()
-                                                    on:click=move |_| selection.set(crate::TerminalAction::Attach(attach_key.clone()))>"Attach"</button>
-                                                <button type="button" disabled=move || !can_detach.get()
-                                                    on:click=move |_| selection.set(crate::TerminalAction::Detach)>"Detach terminal"</button>
-                                                <button type="button" disabled=move || !can_reconnect.get()
-                                                    on:click=move |_| selection.set(crate::TerminalAction::Reconnect)>"Reconnect terminal"</button>
-                                                <button type="button" on:click=move |_| fullscreen.update(|value| *value = !*value)>
-                                                    {move || if fullscreen.get() { "Exit fullscreen" } else { "Fullscreen" }}
-                                                </button>
-                                            </div>
-                                        })}
+                                        <div class="pane-toolbar" data-terminal-controls="">
+                                            <button type="button" disabled=move || !can_attach.get()
+                                                on:click=move |_| command("attach")>"Attach"</button>
+                                            <button type="button" disabled=move || !can_detach.get()
+                                                on:click=move |_| command("detach")>"Detach terminal"</button>
+                                            <button type="button" disabled=move || !can_reconnect.get()
+                                                on:click=move |_| command("reconnect")>"Reconnect terminal"</button>
+                                            <button type="button" on:click=move |_| fullscreen.update(|value| *value = !*value)>
+                                                {move || if fullscreen.get() { "Exit fullscreen" } else { "Fullscreen" }}
+                                            </button>
+                                        </div>
                                         <div class="pane-body">
-                                            {focused.then(|| view! {
-                                                <div id="terminal" class="pane-terminal" aria-label="tmux terminal" node_ref=terminal></div>
-                                            })}
-                                            {(!focused).then(|| view! {
-                                                <div class="pane-preview" aria-label="Read-only preview">
-                                                    <p class="preview-note">"Read-only preview"</p>
-                                                    {move || {
-                                                        let row = previews.with(|rows| rows.get(&key).cloned());
-                                                        if let Some(text) = row.as_ref().and_then(|row| row.text.clone()) {
-                                                            return view! { <pre class="preview-text">{text}</pre> }.into_any();
-                                                        }
-                                                        if let Some(error) = row.as_ref().and_then(|row| row.error.clone()) {
-                                                            return view! { <p class="preview-error">{error}</p> }.into_any();
-                                                        }
-                                                        let stale = unit.with(|row| row.as_ref().is_some_and(|row| row.stale));
-                                                        let sample = row.map(|row| row.sampled_at);
-                                                        let note = match overwatch::snapshot_state(sample, stale, false, now.get()) {
-                                                            SnapshotState::Unavailable => "Snapshot unavailable",
-                                                            SnapshotState::Stale => "Last known snapshot is stale",
-                                                            _ => "Waiting for snapshot…",
-                                                        };
-                                                        view! { <p class="preview-note">{note}</p> }.into_any()
-                                                    }}
-                                                </div>
-                                            })}
+                                            <div id=move || if focused.get() { "terminal" } else { "terminal-other" }
+                                                class="pane-terminal" data-pane=letter aria-label=format!("Pane {letter} terminal") node_ref=terminal></div>
                                         </div>
                                         <footer class="pane-status">
-                                            {focused.then(|| view! { <span role="status">{move || terminal_status.get()}</span> })}
+                                            <span role="status">{move || terminal_status.get()}</span>
                                             <span class="pane-spark">{move || unit.with(|row| row.as_ref().map(|row| sparkline(&row.activity)).unwrap_or_default())}</span>
                                         </footer>
                                     </section>
@@ -1274,7 +1295,7 @@ pub(super) fn situation_room(
                                                         <strong class="state-code" data-tone=tone>{code}</strong>
                                                     </header>
                                                     <p class="card-title">{unit.title.clone()}</p>
-                                                    <p class="card-host">{unit.host.clone()}</p>
+                                                    <p class="card-host">{host_label(&unit.host)}</p>
                                                     {match preview_state {
                                                         SnapshotState::Available { age_ms } => view! {
                                                             <pre class="card-preview">{text.unwrap_or_default()}</pre>
@@ -1369,7 +1390,18 @@ pub(super) fn situation_room(
             <p class="command-status" role="status" hidden=move || !mode.get().armed()>
                 {move || format!("COMMAND MODE: {}_", mode.get().prefix().unwrap_or_default())}
             </p>
-            <p class="room-status" role="status">{move || status.get()}</p>
+            <p class="room-status" role="status">{move || {
+                let message = status.get();
+                if !message.is_empty() {
+                    return message;
+                }
+                inventory.with(|listing| match listing {
+                    Inventory::Idle | Inventory::Loading => "Checking live sessions…".to_owned(),
+                    Inventory::Failed => "Could not load the roster. Refresh to retry.".to_owned(),
+                    Inventory::Ready(_, Some(hosts)) if hosts.is_empty() => "No hosts reached.".to_owned(),
+                    Inventory::Ready(..) => "Roster ready.".to_owned(),
+                })
+            }}</p>
             <dialog class="room-dialog room-settings" aria-label="Settings" node_ref=settings>
                 <form method="dialog"><button type="submit">"Close settings"</button></form>
                 {crate::workspace_panel(workspace, bridge.export_metadata, bridge.reload_workspace, bridge.save_settings, bridge.save_layout)}

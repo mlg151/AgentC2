@@ -768,8 +768,34 @@ for label, role, action in json.loads(sys.argv[2]):
       assert.equal(await get('/api/v1/state'), 401);
       assert.equal((await health()).bootId, worker.bootId);
       if (process.env.AGENTC2_PREVIEW_REQUIRE_UPDATES === '1') {
-        await click(window, 'Updates');
-        await locate(window, 'Application updates');
+        // This window was started by Electron's updater, outside the test's
+        // launch environment. Its toolbar buttons arrive asynchronously and
+        // may wrap to another line. Use the visible window, not the old PID
+        // or an accessibility bridge inherited from the legacy updater.
+        try {
+          xdotool('windowactivate', '--sync', window);
+          let lastButton;
+          await until('visible Application updates dialog after restart', () => {
+            if (findText(window, 'Application updates').length) return true;
+            // Some WebKit font layouts split the heading across OCR blocks.
+            // The installed version and update action also identify this modal.
+            if (findText(window, `Installed version: ${version}`).length &&
+                findText(window, 'Check for updates').length) return true;
+            // Only the toolbar button can open the dialog. Never click
+            // "Check for updates" or another action inside the dialog.
+            const button = findText(window, 'Updates').find(([, y]) => y < 145);
+            if (button && lastButton && button[0] === lastButton[0] && button[1] === lastButton[1]) {
+              xdotool('mousemove', '--window', window, ...button, 'click', '1');
+              lastButton = undefined;
+            } else {
+              lastButton = button;
+            }
+            return false;
+          });
+        } catch (error) {
+          writeFileSync(path.join(evidence, 'native-signed-updates-failure.png'), screen(window));
+          throw error;
+        }
         writeFileSync(path.join(evidence, 'native-signed-updates.png'), screen(window));
         shortcut(window, 'Escape');
         console.log('PASS installed Rust AppImage exposes the native signed update dialog');

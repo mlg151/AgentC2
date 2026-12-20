@@ -91,7 +91,7 @@ pub(super) async fn request(
     action: Action,
     payload: Value,
 ) -> Result<Value, String> {
-    let (ssh, home) = preview.stop_target();
+    let (ssh, home) = preview.for_attachment()?.stop_target();
     if ssh.is_some() && matches!(action, Action::Archive | Action::Hunk) {
         return Err("SSH worktree review is read-only".to_owned());
     }

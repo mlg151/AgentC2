@@ -87,6 +87,15 @@ impl TmuxIdentity {
         ]
     }
 
+    pub(crate) fn guard_managed_attachment(&self, name: &str, provider: &str) -> [String; 7] {
+        // if-shell's target scopes the check only. An untargeted attach
+        // would silently choose tmux's most recently used session.
+        let mut guarded =
+            self.guard_managed(name, provider, &["attach-session", "-t", self.target()]);
+        guarded[4] = format!("#{{&&:#{{==:#{{pane_dead}},0}},{}}}", guarded[4]);
+        guarded
+    }
+
     pub(crate) fn guard_managed(&self, name: &str, provider: &str, args: &[&str]) -> [String; 7] {
         let [verb, format, target_flag, target, identity, command] = self.guard_command(args);
         let ownership = format!(
@@ -680,6 +689,20 @@ fn session(line: &str) -> Option<TmuxSession> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_attachment_targets_the_session_it_checked() {
+        let identity = TmuxIdentity {
+            target: "$27".into(),
+            server: 123,
+            created: 456,
+        };
+        let args = identity.guard_managed_attachment("hq-012345abcdef", "codex");
+        assert_eq!(args[3], "$27");
+        assert!(args[4].contains("pane_dead"));
+        assert!(args[4].contains("hq-012345abcdef"));
+        assert_eq!(args[5], "attach-session -t '$27'");
+    }
 
     #[test]
     fn the_q_format_escaping_round_trips_titles_with_spaces() {
