@@ -216,6 +216,14 @@ impl Preview {
         terminals.desktop_open(&host, name).await.map(Some)
     }
 
+    fn inventory_host(&self) -> Option<String> {
+        match &self.terminals {
+            Some(terminals) => terminals.desktop_host(self.route()),
+            None if self.ssh.is_none() => Some("local".into()),
+            None => None,
+        }
+    }
+
     /// Route and home for a companion that must act without an attachment.
     pub(super) fn stop_target(&self) -> (Option<(String, u16)>, PathBuf) {
         (self.ssh.clone(), self.home.clone())
@@ -1074,6 +1082,9 @@ async fn attach_launched(
     let attached = result.as_ref().is_some_and(Result::is_ok);
     let error = result.filter(|_| report_error).and_then(Result::err);
     CreateOutcome {
+        key: preview
+            .inventory_host()
+            .map(|host| format!("{host}/tmux:{name}")),
         name,
         attached,
         error,
@@ -1086,6 +1097,7 @@ async fn attach_launched(
 #[derive(Serialize)]
 pub struct CreateOutcome {
     pub name: String,
+    pub key: Option<String>,
     pub attached: bool,
     pub error: Option<String>,
 }
@@ -1572,6 +1584,7 @@ pub(super) async fn terminal_inventory(
     preview: State<'_, Preview>,
     workspace: State<'_, Option<crate::WorkspaceHandle>>,
     oporders: State<'_, Arc<crate::oporders::OpOrders>>,
+    qualify: Option<bool>,
 ) -> Result<Vec<TmuxSession>, String> {
     let _listing = preview
         .listing
@@ -1589,7 +1602,19 @@ pub(super) async fn terminal_inventory(
                 .observe_local(Arc::clone(store), sessions.is_ok());
         }
     }
-    Ok(with_activity(&preview, sessions?))
+    let mut sessions = with_activity(&preview, sessions?);
+    if qualify == Some(true)
+        && let Some(host) = preview.inventory_host()
+    {
+        qualify_inventory(&mut sessions, &host);
+    }
+    Ok(sessions)
+}
+
+fn qualify_inventory(sessions: &mut [TmuxSession], host: &str) {
+    for row in sessions {
+        row.key = format!("{host}/{}", row.key);
+    }
 }
 
 #[tauri::command]
@@ -1597,21 +1622,16 @@ pub(super) async fn terminal_attach(
     preview: State<'_, Preview>,
     id: String,
 ) -> Result<Vec<TmuxSession>, String> {
-    attach_session(
-        &preview,
-        attachment_name(&id, preview.ssh.is_some())?,
-        false,
-    )
-    .await
+    attach_session(&preview, &id, false).await
 }
 
-fn attachment_name(id: &str, ssh: bool) -> Result<&str, String> {
-    // The preview does not yet bind saved workspace host IDs to SSH routes.
-    // Require a selection from the live inventory on SSH, even for a saved
-    // `local/` anchor whose suffix happens to match a remote session name.
+fn attachment_name<'a>(id: &'a str, host: Option<&str>) -> Result<&'a str, String> {
+    // A saved key can select a terminal only on the configured route.
     match id.split_once('/') {
-        Some(("local", name)) if !ssh => Ok(name),
-        Some(_) => Err("The selected workspace host is not bound to this preview route".into()),
+        Some((requested, name)) if Some(requested) == host => {
+            Ok(name.strip_prefix("tmux:").unwrap_or(name))
+        }
+        Some(_) => Err("The selected session belongs to a different or unavailable host".into()),
         None => Ok(id),
     }
 }
@@ -1620,14 +1640,18 @@ fn attachment_name(id: &str, ssh: bool) -> Result<&str, String> {
 #[test]
 fn refuse_same_named_anchors_from_unbound_hosts() {
     let name = "hq-123456789abc";
-    assert_eq!(attachment_name(name, true).unwrap(), name);
+    assert_eq!(attachment_name(name, None).unwrap(), name);
     assert_eq!(
-        attachment_name(&format!("local/{name}"), false).unwrap(),
+        attachment_name(&format!("local/{name}"), Some("local")).unwrap(),
         name
     );
-    assert!(attachment_name(&format!("local/{name}"), true).is_err());
-    assert!(attachment_name(&format!("other-host/{name}"), true).is_err());
-    assert!(attachment_name(&format!("other-host/{name}"), false).is_err());
+    assert_eq!(
+        attachment_name(&format!("primary/tmux:{name}"), Some("primary")).unwrap(),
+        name
+    );
+    assert!(attachment_name(&format!("local/{name}"), Some("primary")).is_err());
+    assert!(attachment_name(&format!("other-host/{name}"), None).is_err());
+    assert!(attachment_name(&format!("other-host/{name}"), Some("local")).is_err());
 }
 
 /// Attach to a live session. `managed` marks an attachment this preview
@@ -1635,16 +1659,18 @@ fn refuse_same_named_anchors_from_unbound_hosts() {
 /// this preview already manages keeps that authority.
 async fn attach_session(
     preview: &Preview,
-    id: &str,
+    selection: &str,
     managed: bool,
 ) -> Result<Vec<TmuxSession>, String> {
-    if id.is_empty() || id.len() > 80 {
-        return Err("Invalid tmux session name".into());
-    }
     // A selection change waits for an in-flight listing instead of refusing:
     // the attach is the user's action, and a refresh started by that same
     // action must not bounce it.
     let _listing = preview.listing.write().await;
+    let host = preview.inventory_host();
+    let id = attachment_name(selection, host.as_deref())?;
+    if id.is_empty() || id.len() > 80 {
+        return Err("Invalid tmux session name".into());
+    }
     ensure_unshared(
         preview
             .lock()?
@@ -1652,12 +1678,20 @@ async fn attach_session(
             .is_some_and(|terminal| terminal.shared.is_some()),
     )?;
     // Never authorize an attachment from a cached workspace row or a caller-supplied route.
-    let sessions = preview.inventory().await?;
+    let mut sessions = preview.inventory().await?;
     if !sessions
         .iter()
         .any(|session| session.id == id && session.state == "live")
     {
         return Err("Session is not available in the live inventory for this route".into());
+    }
+    if selection.contains('/')
+        && let Some(host) = &host
+    {
+        qualify_inventory(&mut sessions, host);
+    }
+    if preview.inventory_host() != host {
+        return Err("The terminal host changed; refresh the roster".into());
     }
     // A matching name is not enough: the attachment is opened lazily by the
     // first snapshot, so a name left behind by a create or a failed attach must
@@ -1678,7 +1712,10 @@ async fn attach_session(
         .is_some_and(|terminal| terminal.name == id && terminal.managed);
     let mut terminal = Terminal::new(id.to_owned());
     terminal.managed = managed || carry;
-    let live = preview.open_registry_terminal(id).await?;
+    let live = match (&preview.terminals, host.as_deref()) {
+        (Some(terminals), Some(host)) => Some(terminals.desktop_open(host, id).await?),
+        _ => None,
+    };
     let observer = if let Some(live) = live {
         let observer = live.observer();
         terminal.install_live(live);
@@ -1878,8 +1915,25 @@ pub(super) async fn terminal_previews(
 ) -> Result<Vec<PreviewRow>, String> {
     let mut rows = Vec::new();
     let mut requested = Vec::new();
+    let host = preview.inventory_host();
     for key in keys.into_iter().take(16) {
-        let name = key.strip_prefix("tmux:").unwrap_or(key.as_str()).to_owned();
+        let name = match attachment_name(&key, host.as_deref()) {
+            Ok(name) => if key.contains('/') {
+                name
+            } else {
+                name.strip_prefix("tmux:").unwrap_or(name)
+            }
+            .to_owned(),
+            Err(error) => {
+                rows.push(PreviewRow {
+                    key,
+                    sampled_at: sampled_at(),
+                    text: None,
+                    error: Some(error),
+                });
+                continue;
+            }
+        };
         if name.is_empty() || name.len() > 80 {
             rows.push(PreviewRow {
                 key,

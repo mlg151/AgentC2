@@ -1441,12 +1441,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let context = tauri::generate_context!();
     let installed_desktop = context.config().identifier == "com.agentc2.desktop";
+    let installed_workspace = installed_desktop && args.is_empty();
     let desktop_title = if installed_desktop {
         "AgentC2"
     } else {
         "AgentC2 Rust Preview"
     };
-    let mut session_args = if installed_desktop && args.is_empty() {
+    let mut session_args = if installed_workspace {
         &[
             "--discover-workspace",
             "--workspace-writable",
@@ -1517,15 +1518,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("--companion-invitation requires --companion".into());
     }
     let attention = attention_args(&mut session_args)?;
-    // `--situation-room` selects the production Situation Room surface; the
-    // preview shell stays the default so its fixtures keep their labels.
-    let situation_room = session_args.first() == Some(&"--situation-room");
-    if situation_room {
+    let explicit_room = session_args.first() == Some(&"--situation-room");
+    if explicit_room {
         session_args = &session_args[1..];
     }
+    let situation_room = installed_workspace || explicit_room;
     // `--orchestration` selects the issue #103 CENTCOM/SPECOPS control surface.
     let (orchestration_surface, orchestration_recovery) = orchestration_args(&mut session_args)?;
-    let startup = parse_session(session_args)?;
+    let mut startup = parse_session(session_args)?;
     if share_health
         && (!cfg!(target_os = "linux")
             || companion.is_none()
@@ -1564,6 +1564,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         (workspace, None)
     };
+    if installed_workspace && let Some(WorkspaceHandle::Store(store)) = workspace.as_ref() {
+        startup.ssh = workspace_source::startup_ssh(&store.snapshot()?);
+    }
     let chat = chat.map(ChatSnapshot::load).transpose()?;
     let home = std::env::home_dir().ok_or("No home directory")?;
     // The Situation Room attaches the startup session itself; the preview
@@ -1904,8 +1907,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .on_new_window(|_, _| NewWindowResponse::Deny)
                 .on_download(|_, _| false);
         if situation_room {
+            let (width, height) = app.primary_monitor()?.map_or((1280.0, 760.0), |monitor| {
+                let size = monitor.size().to_logical::<f64>(monitor.scale_factor());
+                (
+                    (size.width * 0.94).min(1440.0),
+                    (size.height * 0.88).min(900.0),
+                )
+            });
             builder = builder
-                .inner_size(1440.0, 900.0)
+                .inner_size(width, height)
                 .initialization_script("window.__AGENTC2_SITUATION = true;");
             if let Some(name) = initial_session {
                 builder = builder.initialization_script(format!(

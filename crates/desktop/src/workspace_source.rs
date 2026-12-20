@@ -5,8 +5,59 @@ use std::{
 
 use agentc2_core::workspace_snapshot::WorkspaceSnapshot;
 use agentc2_core::workspace_store::{
-    discover, discover_deployed, discover_deployed_writable, discover_writable,
+    discover, discover_deployed, discover_deployed_writable, discover_writable, host_port,
 };
+
+/// Restore the selected execution host from saved settings. The layout yields
+/// a host ID only. The SSH target and port always come from the enabled host.
+pub(super) fn startup_ssh(workspace: &WorkspaceSnapshot) -> Option<(String, u16)> {
+    let focused = if workspace.situation["focusedPane"] == "target" {
+        &workspace.situation["targetKey"]
+    } else {
+        &workspace.situation["anchorKey"]
+    };
+    let selected_host = focused
+        .as_str()
+        .or(workspace.selected_key.as_deref())
+        .and_then(|key| key.split_once('/'))
+        .map(|(host, _)| host);
+    let mut enabled = workspace.settings["hosts"]
+        .as_array()?
+        .iter()
+        .filter(|host| host["enabled"] == true);
+    let host = selected_host
+        .and_then(|id| enabled.clone().find(|host| host["id"] == id))
+        .or_else(|| enabled.next())?;
+    if host["kind"] == "local" {
+        return None;
+    }
+    let target = host["target"].as_str()?;
+    let port = host_port(host.get("port"))?;
+    agentc2_core::terminal::valid_ssh_target(target, port).then(|| (target.to_owned(), port))
+}
+
+#[cfg(test)]
+#[test]
+fn startup_ssh_uses_enabled_settings_for_the_restored_pane() {
+    use serde_json::json;
+
+    let mut snapshot =
+        WorkspaceSnapshot::parse(include_bytes!("../../../tests/fixtures/workspace-v1.json"))
+            .unwrap();
+    assert_eq!(
+        startup_ssh(&snapshot),
+        Some(("fixture@not-a-real-host".into(), 2222))
+    );
+    snapshot.situation = json!({"focusedPane":"target","targetKey":"local/tmux:plain-terminal"});
+    assert_eq!(startup_ssh(&snapshot), None);
+
+    snapshot.situation = json!(null);
+    snapshot.settings["hosts"][0]["enabled"] = json!(false);
+    assert_eq!(startup_ssh(&snapshot), None);
+    snapshot.settings["hosts"][0]["enabled"] = json!(true);
+    snapshot.settings["hosts"][0]["target"] = json!("-oProxyCommand=unexpected");
+    assert_eq!(startup_ssh(&snapshot), None);
+}
 
 pub(super) enum WorkspaceSource<'a> {
     Copy(&'a Path),

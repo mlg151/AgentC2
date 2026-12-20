@@ -537,8 +537,8 @@ pub fn merge_roster(
         })
         .collect();
     for row in live {
-        // The workspace key is `{host}/{inventory key}`; a cached unit
-        // matches when its suffix is this row's key.
+        // Production rows carry the complete workspace key. The explicit
+        // terminal preview also accepts its older unqualified inventory rows.
         let matched = units.iter_mut().find(|unit| {
             unit.key == row.key
                 || unit
@@ -570,7 +570,11 @@ pub fn merge_roster(
                 provider: row.provider.clone(),
                 kind: row.kind.clone(),
                 state: row.state.clone(),
-                host: String::new(),
+                host: row
+                    .key
+                    .split_once('/')
+                    .map_or("", |(host, _)| host)
+                    .to_owned(),
                 managed: row.kind == "managed",
                 stale: false,
                 missing: false,

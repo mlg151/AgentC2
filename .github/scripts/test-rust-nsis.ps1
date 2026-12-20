@@ -17,6 +17,86 @@ function Invoke-Installer([string]$path, [string]$options) {
   if ($setup.ExitCode -ne 0) { throw "NSIS exited $($setup.ExitCode): $path" }
 }
 
+function Save-DesktopScreenshot([string]$path) {
+  Add-Type -AssemblyName System.Drawing
+  $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+  $image = [System.Drawing.Bitmap]::new($bounds.Width, $bounds.Height)
+  try {
+    $graphics = [System.Drawing.Graphics]::FromImage($image)
+    try {
+      $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+      $image.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+    } finally { $graphics.Dispose() }
+  } finally { $image.Dispose() }
+}
+
+function Wait-WorkspaceElement([IntPtr]$window, [string]$name) {
+  $condition = [System.Windows.Automation.PropertyCondition]::new(
+    [System.Windows.Automation.AutomationElement]::NameProperty, $name)
+  $deadline = [DateTime]::UtcNow.AddSeconds(20)
+  do {
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($window)
+    $element = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+    if ($element -and !$element.Current.IsOffscreen) { return $element }
+    Start-Sleep -Milliseconds 250
+  } while ([DateTime]::UtcNow -lt $deadline)
+  throw "Normal AgentC2 startup never showed '$name'"
+}
+
+function Assert-InstalledWorkspace([string]$executable, [string]$evidence) {
+  Add-Type -AssemblyName UIAutomationClient
+  Add-Type -AssemblyName UIAutomationTypes
+  $profile = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP "rust-nsis-workspace-$PID")
+  Copy-Item -LiteralPath 'tests/fixtures/workspace-v1.json' -Destination (Join-Path $profile 'workspace.json')
+  $originalProfile = $env:AGENTC2_DATA_DIR
+  $originalWebView = $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
+  $workspaceApp = $null
+  try {
+    $env:AGENTC2_DATA_DIR = $profile.FullName
+    $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--force-renderer-accessibility'
+    # Launch exactly as the installed shortcut does. The explicit PTY probe
+    # below exercises a separate entry point.
+    $workspaceApp = Start-Process -FilePath $executable -PassThru
+    $deadline = [DateTime]::UtcNow.AddSeconds(40)
+    do {
+      if ($workspaceApp.HasExited) { throw "AgentC2 exited $($workspaceApp.ExitCode) during normal startup" }
+      $workspaceApp.Refresh()
+      $window = $workspaceApp.MainWindowHandle
+      if ($window -ne [IntPtr]::Zero -and $workspaceApp.MainWindowTitle -eq 'AgentC2') { break }
+      Start-Sleep -Milliseconds 200
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if ($window -eq [IntPtr]::Zero -or $workspaceApp.MainWindowTitle -ne 'AgentC2') {
+      throw 'No AgentC2 window opened on normal startup'
+    }
+    $null = Wait-WorkspaceElement $window 'ORBAT ROSTER'
+    $null = Wait-WorkspaceElement $window 'Managed fixture'
+    Save-DesktopScreenshot (Join-Path $evidence 'normal-startup.png')
+    $settings = Wait-WorkspaceElement $window 'Settings'
+    $settings.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $null = Wait-WorkspaceElement $window 'SSH hosts'
+    Save-DesktopScreenshot (Join-Path $evidence 'normal-startup-settings.png')
+    $close = Wait-WorkspaceElement $window 'Close settings'
+    $close.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $create = Wait-WorkspaceElement $window 'Create session'
+    $create.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $null = Wait-WorkspaceElement $window 'Launch provider'
+    Save-DesktopScreenshot (Join-Path $evidence 'normal-startup-launch.png')
+    'PASS Windows NSIS opens the Situation Room, host settings, and provider launch with no launch arguments'
+  } catch {
+    if ($workspaceApp -and !$workspaceApp.HasExited) {
+      try { Save-DesktopScreenshot (Join-Path $evidence 'normal-startup-failed.png') } catch { Write-Warning $_ }
+    }
+    throw
+  } finally {
+    $env:AGENTC2_DATA_DIR = $originalProfile
+    $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $originalWebView
+    if ($workspaceApp -and !$workspaceApp.HasExited) {
+      $null = $workspaceApp.CloseMainWindow()
+      if (!$workspaceApp.WaitForExit(10000)) { Stop-Process -InputObject $workspaceApp -Force }
+    }
+  }
+}
+
 if ((Parse-ClientSize @()).Success -or (Parse-ClientSize @('123 80 24', '124 80 24')).Success -or
     (Parse-ClientSize @('banner')).Success -or (Parse-ClientSize @('123 80 24')).Groups['cols'].Value -ne '80') {
   throw 'WSL client size parser self-check failed'
@@ -73,7 +153,7 @@ if ($LegacyInstaller) {
   if ((Test-Path -LiteralPath $legacyAsar) -or (Test-Path $legacyKey)) {
     throw 'Rust upgrade did not retire the Electron installer registration and binaries'
   }
-  'PASS Rust NSIS replaced the registered Electron 0.4.19 installation in place' | Tee-Object -FilePath (Join-Path $evidence 'installer-transition.txt')
+  'PASS Rust NSIS replaced the registered Electron 0.4.20 installation in place' | Tee-Object -FilePath (Join-Path $evidence 'installer-transition.txt')
 } else {
   Invoke-Installer $installer "/S /D=$install"
 }
@@ -88,6 +168,8 @@ try {
   $binary.BaseStream.Position = $binary.ReadUInt32()
   if ($binary.ReadUInt32() -ne 0x4550 -or $binary.ReadUInt16() -ne 0x8664) { throw "Expected an x64 Windows executable: $executable" }
 } finally { $binary.Dispose() }
+
+if ($Candidate) { Assert-InstalledWorkspace $executable $evidence.FullName }
 
 $session = "nsis-$PID"
 $fixture = Invoke-WSL mktemp /tmp/agentc2-nsis.XXXXXXXX
@@ -156,13 +238,7 @@ time.sleep(120)
     # Record what the window actually showed before failing, so the next run
     # says why instead of only "no client".
     try {
-      Add-Type -AssemblyName System.Drawing
-      $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-      $shot = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
-      $graphics = [System.Drawing.Graphics]::FromImage($shot)
-      $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
-      $shot.Save((Join-Path $evidence 'attach-failed.png'), [System.Drawing.Imaging.ImageFormat]::Png)
-      $graphics.Dispose(); $shot.Dispose()
+      Save-DesktopScreenshot (Join-Path $evidence 'attach-failed.png')
     } catch { "Screenshot unavailable: $_" | Out-File (Join-Path $evidence 'attach-failed-error.txt') }
     "exited=$($app.HasExited) title=$($app.MainWindowTitle) raw=[$($rawBefore -join ';')]" | Out-File (Join-Path $evidence 'attach-failed-state.txt')
     # Record whether this runner's WSL gives the packaged preview a terminal
@@ -235,7 +311,7 @@ time.sleep(120)
         (Invoke-WSL tmux display-message -p -t $paneId '#{session_name}') -ne $session) {
       throw 'Rollback did not restore the same Electron executable and keep the live tmux session'
     }
-    'PASS Electron 0.4.19 rollback restored the original executable with the same WSL tmux pane' |
+    'PASS Electron 0.4.20 rollback restored the original executable with the same WSL tmux pane' |
       Tee-Object -FilePath (Join-Path $evidence 'installer-transition.txt') -Append
   }
 } finally {
