@@ -191,6 +191,11 @@
       "group": "linux-web"
     },
     {
+      "id": "checkpoints.ui.e2e",
+      "file": "tests/checkpoints.ui.e2e.cjs",
+      "group": "linux-web"
+    },
+    {
       "id": "main-contract",
       "file": "tests/main-contract.cjs",
       "group": "core"
@@ -548,6 +553,11 @@
     {
       "id": "worktree-diff-python",
       "file": "tests/worktree-diff.py",
+      "group": "linux-python"
+    },
+    {
+      "id": "worktree-checkpoints-python",
+      "file": "tests/worktree-checkpoints.py",
       "group": "linux-python"
     },
     {
