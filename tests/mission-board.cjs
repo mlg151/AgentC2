@@ -27,6 +27,9 @@ assert.equal(missionCard.column, 'in-progress');
 assert.equal(board.missionStatus(missionCard, attention).code, 'ENG');
 assert.equal(liveCard.column, 'in-progress');
 assert.equal(board.missionStatus(liveCard, attention).code, 'LIVE');
+const mergedLive = board.missionCards(settings, { ...inventory, sessions: [liveUnit], missions: [] }, [], [{ operationId: liveUnit.worktreeOperation, hostId: 'alpha', repository: '/srv/project', state: 'ready', status: { owned: true, merged: true } }]).find((card) => card.session === liveUnit);
+assert.equal(mergedLive.column, 'in-progress');
+assert.equal(board.missionStatus(mergedLive, attention).code, 'LIVE');
 assert.equal(attentionCard.column, 'needs-review');
 assert.equal(board.missionStatus(attentionCard, attention).code, 'ATTENTION');
 const input = board.opOrderCreateInput(order, orderCard.worktree);
@@ -36,7 +39,33 @@ assert.deepEqual(input.worktree, { operationId: operation, repository: '/srv/pro
 assert.equal(input.instructions, order.instructions);
 assert.equal(board.worktreeCreateInput({ ...liveCard, worktree: { operationId: 'b'.repeat(32), provider: 'codex', state: 'ready', repository: '/srv/project', status: {} } }).worktree.operationId, 'b'.repeat(32));
 assert.equal(board.worktreeCreateInput({ ...liveCard, worktree: { operationId: 'b'.repeat(32), provider: 'codex', state: 'ready', hasInstructions: true, status: {} } }), null);
-const completed = board.missionCards(settings, { ...inventory, missions: [{ ...mission, state: 'completed' }] }, [], []).find((card) => card.kind === 'specops');
+const completed = board.missionCards(settings, { ...inventory, sessions: [], missions: [{ ...mission, state: 'completed' }] }, [], []).find((card) => card.kind === 'specops');
 assert.equal(completed.column, 'done');
 assert.equal(board.missionStatus(completed, []).code, 'DONE');
-console.log('PASS mission board OpOrder/SPECOPS/worktree projection, column transitions, launch inputs, and LIVE/ENG/ATTENTION/DONE signals');
+
+const firstStage = unit('alpha/tmux:hq-stage-1', mission.id, { title: 'Implement stage', state: 'exited', exitCode: 0, activity: 'idle', specops: { id: mission.id, state: 'running', breadcrumb: 'implement' } });
+const secondStage = unit('alpha/tmux:hq-stage-2', mission.id, { title: 'Review stage', transport: 'chat', chatState: 'running', activity: 'engaged', specops: { id: mission.id, state: 'running', breadcrumb: 'review' } });
+const stageAttention = [{ ...attention[0], sessionKey: secondStage.key }];
+const projectedStages = board.missionCards(settings, { ...inventory, sessions: [firstStage, secondStage], missions: [mission], attention: stageAttention }, stageAttention, []);
+const stageCards = projectedStages.filter((card) => card.kind === 'specops');
+assert.equal(stageCards.length, 2);
+assert.equal(projectedStages.filter((card) => card.session === secondStage).length, 1);
+const firstStageCard = stageCards.find((card) => card.session === firstStage);
+const secondStageCard = stageCards.find((card) => card.session === secondStage);
+assert.equal(firstStageCard.column, 'done');
+assert.equal(secondStageCard.column, 'needs-review');
+assert.equal(secondStageCard.title, 'Review stage');
+assert.notEqual(firstStageCard.id, secondStageCard.id);
+assert.equal(board.missionStatus(secondStageCard, stageAttention).code, 'ATTENTION');
+
+for (const state of ['completed', 'cancelled']) {
+  const terminalLive = board.missionCards(settings, { ...inventory, sessions: [missionUnit], missions: [{ ...mission, state }] }, [], []).find((card) => card.kind === 'specops');
+  assert.notEqual(terminalLive.column, 'done');
+  assert.equal(board.missionStatus(terminalLive, []).code, 'ENG');
+}
+const exitedAttentionUnit = unit('alpha/tmux:hq-terminal-attention', mission.id, { state: 'exited', exitCode: 0, activity: 'idle', specops: { id: mission.id, state: 'completed', breadcrumb: 'review' } });
+const terminalAttention = [{ ...attention[0], sessionKey: exitedAttentionUnit.key }];
+const terminalAttentionCard = board.missionCards(settings, { ...inventory, sessions: [exitedAttentionUnit], missions: [{ ...mission, state: 'completed' }], attention: terminalAttention }, terminalAttention, []).find((card) => card.kind === 'specops');
+assert.equal(terminalAttentionCard.column, 'needs-review');
+assert.equal(board.missionStatus(terminalAttentionCard, terminalAttention).code, 'ATTENTION');
+console.log('PASS mission board OpOrder/SPECOPS/worktree projection, multi-stage preservation, terminal live/attention overrides, column transitions, launch inputs, and status signals');

@@ -32,27 +32,37 @@ function attentionNeeded(sessionKey: string | undefined, attention: AttentionIte
 }
 
 function sessionColumn(session: Session, worktree: BoardWorktree | undefined, attention: AttentionItem[]): MissionColumn {
+  const state = unitState(session, attention);
+  const active = session.state !== 'exited' || state.code !== 'STBY';
+  if (attentionNeeded(session.key, attention) || session.activity === 'halted' || session.activity === 'fault' || ['HALT', 'FAULT', 'UNKNOWN'].includes(state.code)) return 'needs-review';
+  if (active) return 'in-progress';
   if (worktree?.status?.merged || session.state === 'exited' && session.exitCode === 0) return 'done';
-  if (attentionNeeded(session.key, attention) || session.activity === 'halted' || session.activity === 'fault') return 'needs-review';
   return 'in-progress';
 }
 
 function missionColumn(mission: SpecopsRun, session: Session | undefined, worktree: BoardWorktree | undefined, attention: AttentionItem[]): MissionColumn {
-  if (['completed', 'cancelled'].includes(mission.state)) return 'done';
-  if (mission.state === 'halted' || /review/.test(mission.stage) || mission.canResume || mission.canRetry || session && attentionNeeded(session.key, attention)) return 'needs-review';
+  const terminal = ['completed', 'cancelled'].includes(mission.state);
+  const missionAttention = mission.state === 'halted' || Boolean(mission.error);
+  const review = /review/.test(mission.stage) || mission.canResume || mission.canRetry;
+  if (missionAttention || !terminal && review) return 'needs-review';
+  if (session) {
+    const column = sessionColumn(session, worktree, attention);
+    if (column !== 'done') return column;
+  }
+  if (terminal) return 'done';
   if (session) return sessionColumn(session, worktree, attention);
   if (worktree?.status?.merged) return 'done';
   return 'in-progress';
 }
 
 function worktreeColumn(worktree: BoardWorktree, session: Session | undefined, attention: AttentionItem[]): MissionColumn {
-  if (worktree.status?.merged) return 'done';
   if (session) return sessionColumn(session, worktree, attention);
+  if (worktree.status?.merged) return 'done';
   return worktree.status?.active ? 'in-progress' : 'backlog';
 }
 
-function findSession(sessions: Session[], hostId: string, operationId: string, missionId?: string) {
-  return sessions.find((session) => isManagedSession(session) && session.hostId === hostId && (session.worktreeOperation === operationId || missionId && session.specops?.id === missionId));
+function findSessions(sessions: Session[], hostId: string, operationId: string, missionId?: string) {
+  return sessions.filter((session) => isManagedSession(session) && session.hostId === hostId && (session.worktreeOperation === operationId || missionId && session.specops?.id === missionId));
 }
 
 function findWorktree(worktrees: BoardWorktree[], hostId: string, operationId: string) {
@@ -60,28 +70,42 @@ function findWorktree(worktrees: BoardWorktree[], hostId: string, operationId: s
 }
 
 export function missionCards(settings: Settings, inventory: Inventory | null, attention: AttentionItem[], worktrees: BoardWorktree[] = []): MissionCard[] {
-  const sessions = inventory?.sessions || [], missions = inventory?.missions || [], cards: MissionCard[] = [], claimed = new Set<string>();
+  const sessions = inventory?.sessions || [], missions = inventory?.missions || [], cards: MissionCard[] = [], claimed = new Set<string>(), claimedSessions = new Set<string>();
   for (const order of settings.opOrders || []) {
     const operationId = opOrderOperationId(order.id);
-    const session = findSession(sessions, order.hostId, operationId), worktree = findWorktree(worktrees, order.hostId, operationId);
-    const card: MissionCard = { id: `oporder:${order.id}`, kind: 'oporder', title: `OpOrder · ${order.repository.split('/').filter(Boolean).at(-1) || order.id}`, hostId: order.hostId, repository: order.repository, operationId, order, session, worktree, column: session ? sessionColumn(session, worktree, attention) : worktree ? worktreeColumn(worktree, session, attention) : 'backlog' };
-    cards.push(card); claimed.add(operationId);
+    const orderSessions = findSessions(sessions, order.hostId, operationId);
+    const sessionCards: (Session | undefined)[] = orderSessions.length ? orderSessions : [undefined];
+    const orderWorktree = findWorktree(worktrees, order.hostId, operationId);
+    for (const session of sessionCards) {
+      const worktree = session ? findWorktree(worktrees, session.hostId, session.worktreeOperation || operationId) || orderWorktree : orderWorktree;
+      cards.push({ id: `oporder:${order.id}${session ? `:${session.key}` : ''}`, kind: 'oporder', title: session?.title || `OpOrder · ${order.repository.split('/').filter(Boolean).at(-1) || order.id}`, hostId: order.hostId, repository: order.repository, operationId, order, session, worktree, column: session ? sessionColumn(session, worktree, attention) : worktree ? worktreeColumn(worktree, undefined, attention) : 'backlog' });
+      if (session) { claimedSessions.add(session.key); if (session.worktreeOperation) claimed.add(session.worktreeOperation); }
+    }
+    claimed.add(operationId);
   }
   for (const mission of missions) {
-    const session = findSession(sessions, mission.hostId, mission.id, mission.id), worktree = findWorktree(worktrees, mission.hostId, mission.id);
-    cards.push({ id: `specops:${mission.id}`, kind: 'specops', title: `${mission.workflow.name} · ${mission.repo}`, hostId: mission.hostId, repository: mission.repo, operationId: mission.id, mission, session, worktree, column: missionColumn(mission, session, worktree, attention) });
+    const missionSessions = findSessions(sessions, mission.hostId, mission.id, mission.id);
+    const sessionCards: (Session | undefined)[] = missionSessions.length ? missionSessions : [undefined];
+    const missionWorktree = findWorktree(worktrees, mission.hostId, mission.id);
+    for (const session of sessionCards) {
+      const worktree = session ? findWorktree(worktrees, session.hostId, session.worktreeOperation || mission.id) || missionWorktree : missionWorktree;
+      cards.push({ id: `specops:${mission.id}${session ? `:${session.key}` : ''}`, kind: 'specops', title: session?.title || `${mission.workflow.name} · ${mission.repo}`, hostId: mission.hostId, repository: mission.repo, operationId: mission.id, mission, session, worktree, column: missionColumn(mission, session, worktree, attention) });
+      if (session) { claimedSessions.add(session.key); if (session.worktreeOperation) claimed.add(session.worktreeOperation); }
+    }
     claimed.add(mission.id);
   }
   for (const session of sessions.filter(isManagedSession)) {
+    if (claimedSessions.has(session.key)) continue;
     const operationId = session.worktreeOperation || session.specops?.id;
-    if (!operationId || claimed.has(operationId)) continue;
+    if (!operationId) continue;
     const worktree = findWorktree(worktrees, session.hostId, operationId);
-    cards.push({ id: `worktree:${session.hostId}:${operationId}`, kind: 'worktree', title: session.title, hostId: session.hostId, repository: session.repository || session.cwd, operationId, session, worktree, column: sessionColumn(session, worktree, attention) });
+    cards.push({ id: `worktree:${session.hostId}:${operationId}:${session.key}`, kind: 'worktree', title: session.title, hostId: session.hostId, repository: session.repository || session.cwd, operationId, session, worktree, column: sessionColumn(session, worktree, attention) });
+    claimedSessions.add(session.key);
     claimed.add(operationId);
   }
   for (const worktree of worktrees) {
     if (claimed.has(worktree.operationId) || worktree.state === 'archived') continue;
-    const session = findSession(sessions, worktree.hostId || '', worktree.operationId);
+    const session = findSessions(sessions, worktree.hostId || '', worktree.operationId)[0];
     cards.push({ id: `worktree:${worktree.hostId || 'unknown'}:${worktree.operationId}`, kind: 'worktree', title: worktree.title || worktree.branch || worktree.operationId, hostId: worktree.hostId || session?.hostId || '', repository: worktree.repository || session?.cwd || '', operationId: worktree.operationId, session, worktree, column: worktreeColumn(worktree, session, attention) });
     claimed.add(worktree.operationId);
   }
@@ -110,11 +134,19 @@ export function worktreeCreateInput(card: MissionCard): CreateInput | null {
 }
 
 export function missionStatus(card: MissionCard, attention: AttentionItem[]): { code: string; tone: string; label: string } {
-  if (card.mission && ['completed', 'cancelled'].includes(card.mission.state)) return { code: 'DONE', tone: 'standby', label: `Mission ${card.mission.state}` };
-  if (card.mission && (card.mission.state === 'halted' || card.mission.error)) return { code: 'ATTENTION', tone: 'halt', label: card.mission.error || 'Mission needs attention' };
+  const terminal = Boolean(card.mission && ['completed', 'cancelled'].includes(card.mission.state));
+  const missionAttention = Boolean(card.mission && (card.mission.state === 'halted' || card.mission.error));
   if (card.session) {
     const state = unitState(card.session, attention), needed = attentionNeeded(card.session.key, attention);
-    return { code: needed ? 'ATTENTION' : state.code, tone: needed ? 'halt' : state.tone, label: state.label };
+    if (needed) return { code: 'ATTENTION', tone: 'halt', label: state.label };
+    if (missionAttention) return { code: 'ATTENTION', tone: 'halt', label: card.mission!.error || 'Mission needs attention' };
+    if (card.session.state !== 'exited' || state.code !== 'STBY') return { code: state.code, tone: state.tone, label: state.label };
+  }
+  if (missionAttention) return { code: 'ATTENTION', tone: 'halt', label: card.mission!.error || 'Mission needs attention' };
+  if (terminal) return { code: 'DONE', tone: 'standby', label: `Mission ${card.mission!.state}` };
+  if (card.session) {
+    const state = unitState(card.session, attention);
+    return { code: state.code, tone: state.tone, label: state.label };
   }
   if (card.mission) {
     if (card.mission.state === 'running') return { code: 'ENG', tone: 'nominal', label: `SPECOPS stage ${card.mission.stage}` };
