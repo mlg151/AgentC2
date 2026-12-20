@@ -768,15 +768,30 @@ for label, role, action in json.loads(sys.argv[2]):
       assert.equal(await get('/api/v1/state'), 401);
       assert.equal((await health()).bootId, worker.bootId);
       if (process.env.AGENTC2_PREVIEW_REQUIRE_UPDATES === '1') {
-        // The toolbar can reflow as the restored terminals and other tools
-        // load. Invoke the installed button by identity and verify the modal
-        // and its action in this restarted process, independent of OCR.
+        // This window was started by Electron's updater, outside the test's
+        // launch environment. Its toolbar buttons arrive asynchronously and
+        // may wrap to another line. Use the visible window, not the old PID
+        // or an accessibility bridge inherited from the legacy updater.
         try {
-          nativeControls(window, [
-            ['Updates', 'PUSH_BUTTON', 'click'],
-            ['Application updates', 'DIALOG', 'visible'],
-            ['Check for updates', 'PUSH_BUTTON', 'visible'],
-          ]);
+          xdotool('windowactivate', '--sync', window);
+          let lastButton;
+          await until('visible Application updates dialog after restart', () => {
+            if (findText(window, 'Application updates').length) return true;
+            // Some WebKit font layouts split the heading across OCR blocks.
+            // The installed version and update action also identify this modal.
+            if (findText(window, `Installed version: ${version}`).length &&
+                findText(window, 'Check for updates').length) return true;
+            // Only the toolbar button can open the dialog. Never click
+            // "Check for updates" or another action inside the dialog.
+            const button = findText(window, 'Updates').find(([, y]) => y < 145);
+            if (button && lastButton && button[0] === lastButton[0] && button[1] === lastButton[1]) {
+              xdotool('mousemove', '--window', window, ...button, 'click', '1');
+              lastButton = undefined;
+            } else {
+              lastButton = button;
+            }
+            return false;
+          });
         } catch (error) {
           writeFileSync(path.join(evidence, 'native-signed-updates-failure.png'), screen(window));
           throw error;

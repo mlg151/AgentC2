@@ -1390,7 +1390,18 @@ pub(super) fn situation_room(
             <p class="command-status" role="status" hidden=move || !mode.get().armed()>
                 {move || format!("COMMAND MODE: {}_", mode.get().prefix().unwrap_or_default())}
             </p>
-            <p class="room-status" role="status">{move || status.get()}</p>
+            <p class="room-status" role="status">{move || {
+                let message = status.get();
+                if !message.is_empty() {
+                    return message;
+                }
+                inventory.with(|listing| match listing {
+                    Inventory::Idle | Inventory::Loading => "Checking live sessions…".to_owned(),
+                    Inventory::Failed => "Could not load the roster. Refresh to retry.".to_owned(),
+                    Inventory::Ready(_, Some(hosts)) if hosts.is_empty() => "No hosts reached.".to_owned(),
+                    Inventory::Ready(..) => "Roster ready.".to_owned(),
+                })
+            }}</p>
             <dialog class="room-dialog room-settings" aria-label="Settings" node_ref=settings>
                 <form method="dialog"><button type="submit">"Close settings"</button></form>
                 {crate::workspace_panel(workspace, bridge.export_metadata, bridge.reload_workspace, bridge.save_settings, bridge.save_layout)}

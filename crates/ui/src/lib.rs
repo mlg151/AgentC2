@@ -1025,7 +1025,7 @@ pub fn mount_situation_room(
         .into_js_value(),
     );
     mount_to_body(move || {
-        let status = RwSignal::new(String::from("Loading situation room…"));
+        let status = RwSignal::new(String::new());
         let inventory = RwSignal::new(Inventory::Idle);
         let (mut initial_tabs, mut initial_situation, selected) =
             situation_room::restored_layout(&workspace.get_untracked());
