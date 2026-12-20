@@ -969,7 +969,11 @@ def main():
     elif action == "inventory":
         result = inventory(payload)
     elif action == "github":
-        result = github_request(payload)
+        if payload.get("operation") == "pr_create":
+            with cleanup_lock():
+                result = review_action({**payload, "operation": "pr"})
+        else:
+            result = github_request(payload)
     elif action == "chat":
         result = chat_remote(payload)
     elif action == "health":

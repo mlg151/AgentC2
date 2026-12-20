@@ -24,9 +24,10 @@ class ReviewActions(unittest.TestCase):
         self.record = {"operationId": "a" * 32, "name": "hq-111111111111", "path": "/fixture/worktree", "repository": "/fixture/repo", "branch": "agentc2/review-fixture"}
         self.scope["diff_unit"] = lambda _payload: self.record
         self.scope["worktree_save"] = Mock()
-        self.scope["github_request"] = Mock(return_value={"number": 7, "url": "https://github.com/owner/repo/pull/7", "state": "OPEN", "statusCheckRollup": []})
+        self.scope["github_request"] = Mock(return_value={"number": 7, "url": "https://github.com/owner/repo/pull/7", "state": "OPEN", "headRefOid": "c" * 40, "headCommit": "c" * 40, "statusCheckRollup": []})
         self.calls = []
         self.head = "c" * 40
+        self.scope["remote_branch_head"] = Mock(return_value=self.head)
         def git(_record, args, *_positional, **_kwargs):
             self.calls.append(args)
             if args[0] == "diff":
@@ -80,8 +81,46 @@ class ReviewActions(unittest.TestCase):
         self.assertNotIn(["commit", "-m", "Review fixture"], self.calls, "A stale pre-commit HEAD must not commit")
         self.scope["github_request"].assert_not_called()
 
+    def test_push_rejects_remote_divergence(self):
+        self.scope["remote_branch_head"].return_value = "d" * 40
+        with self.assertRaisesRegex(ValueError, "Published branch changed"):
+            self.request("push", headCommit=self.head)
+
+    def test_pr_rejects_unverified_result_before_saving(self):
+        self.scope["github_request"].return_value = {**self.scope["github_request"].return_value, "headRefOid": "d" * 40}
+        with self.assertRaisesRegex(ValueError, "Published branch changed"):
+            self.request("pr", headCommit=self.head, title="Review fixture")
+        self.scope["worktree_save"].assert_not_called()
+
 
 class GithubPrCreate(unittest.TestCase):
+    def setUp(self):
+        self.operation_id = "a" * 32
+        self.name = "hq-111111111111"
+        self.record = {"operationId": self.operation_id, "name": self.name, "path": "/fixture/worktree", "branch": "feature/review", "state": "launched"}
+        self.local_head = "a" * 40
+        self.remote_head = "a" * 40
+        github.diff_unit = Mock(return_value=self.record)
+
+    def payload(self, repository, **overrides):
+        self.record["path"] = repository
+        github.diff_unit = Mock(return_value=self.record)
+        return {"repo": "owner/repo", "operation": "pr_create", "repository": repository, "branch": self.record["branch"], "base": "", "title": "Review fixture", "body": "Reviewed", "headCommit": "a" * 40, "name": self.name, "operationId": self.operation_id, **overrides}
+
+    def reply(self, args, **_kwargs):
+        if args[0] == "git" and "get-url" in args:
+            return subprocess.CompletedProcess(args, 0, "git@github.com:owner/repo.git\n", "")
+        if args[0] == "git" and "rev-parse" in args:
+            return subprocess.CompletedProcess(args, 0, self.local_head + "\n" + self.local_head + "\n", "")
+        if args[1:3] == ["api", "repos/owner/repo"]:
+            return subprocess.CompletedProcess(args, 0, json.dumps({"default_branch": "main"}), "")
+        if args[1:3] == ["pr", "create"]:
+            return subprocess.CompletedProcess(args, 0, json.dumps({"number": 7, "url": "https://github.com/owner/repo/pull/7"}), "")
+        if args[1:3] == ["pr", "view"]:
+            value = {"number": 7, "url": "https://github.com/owner/repo/pull/7", "state": "OPEN", "isDraft": False, "headRefOid": self.remote_head, "headRefName": "feature/review", "baseRefName": "main", "statusCheckRollup": []}
+            return subprocess.CompletedProcess(args, 0, json.dumps(value), "")
+        raise AssertionError(args)
+
     @patch.object(github.subprocess, "run")
     def test_pr_create_validates_origin_and_uses_argv(self, run):
         calls = []
@@ -97,12 +136,16 @@ class GithubPrCreate(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 0, json.dumps({"default_branch": "main"}), "")
             if args[1:3] == ["pr", "create"]:
                 return subprocess.CompletedProcess(args, 0, json.dumps({"number": 7, "url": "https://github.com/owner/repo/pull/7"}), "")
+            if args[1:3] == ["pr", "view"]:
+                return subprocess.CompletedProcess(args, 0, json.dumps({"number": 7, "url": "https://github.com/owner/repo/pull/7", "state": "OPEN", "isDraft": False, "headRefOid": "a" * 40, "headRefName": "feature/review", "baseRefName": "main", "statusCheckRollup": []}), "")
             raise AssertionError(args)
         run.side_effect = execute
-        with tempfile.TemporaryDirectory() as repository:
-            result = github.github_request({"repo": "owner/repo", "operation": "pr_create", "repository": repository, "branch": "feature/review", "base": "", "title": "Review fixture", "body": "Reviewed", "headCommit": "a" * 40})
+        with tempfile.TemporaryDirectory() as repository, patch.object(github, "remote_branch_head", side_effect=["a" * 40, "a" * 40]):
+            result = github.github_request(self.payload(repository))
         self.assertEqual(result["url"], "https://github.com/owner/repo/pull/7")
         self.assertEqual(result["repo"], "owner/repo")
+        self.assertEqual(result["headRefOid"], "a" * 40)
+        self.assertEqual(result["headCommit"], "a" * 40)
         create = next(args for args in calls if args[1:3] == ["pr", "create"])
         self.assertIn("main", create)
         self.assertIn("feature/review", create)
@@ -113,8 +156,8 @@ class GithubPrCreate(unittest.TestCase):
         run.return_value = subprocess.CompletedProcess([], 0, "git@github.com:other/project.git\n", "")
         with tempfile.TemporaryDirectory() as repository:
             with self.assertRaisesRegex(ValueError, "origin"):
-                github.github_request({"repo": "owner/repo", "operation": "pr_create", "repository": repository, "branch": "feature/review", "title": "Review", "body": "Reviewed", "headCommit": "a" * 40})
-        self.assertFalse(any(args[1:3] == ["pr", "create"] for args, _ in run.call_args_list))
+                github.github_request(self.payload(repository))
+        self.assertFalse(any(call.args[0][1:3] == ["pr", "create"] for call in run.call_args_list))
 
     @patch.object(github.subprocess, "run")
     def test_pr_create_rejects_an_unreviewed_head_before_gh_mutation(self, run):
@@ -127,8 +170,50 @@ class GithubPrCreate(unittest.TestCase):
         run.side_effect = execute
         with tempfile.TemporaryDirectory() as repository:
             with self.assertRaisesRegex(ValueError, "checkout and pull request head"):
-                github.github_request({"repo": "owner/repo", "operation": "pr_create", "repository": repository, "branch": "feature/review", "title": "Review", "body": "Reviewed", "headCommit": "a" * 40})
-        self.assertFalse(any(args[1:3] == ["pr", "create"] for args, _ in run.call_args_list))
+                github.github_request(self.payload(repository))
+        self.assertFalse(any(call.args[0][1:3] == ["pr", "create"] for call in run.call_args_list))
+
+    @patch.object(github.subprocess, "run")
+    def test_pr_create_rejects_missing_or_forged_ownership(self, run):
+        with tempfile.TemporaryDirectory() as repository:
+            valid = self.payload(repository)
+            missing = {**valid}
+            missing.pop("name")
+            missing.pop("operationId")
+            with self.assertRaisesRegex(ValueError, "managed worktree identity"):
+                github.github_request(missing)
+            github.diff_unit.side_effect = ValueError("no owned worktree")
+            with self.assertRaisesRegex(ValueError, "no owned worktree"):
+                github.github_request(valid)
+        run.assert_not_called()
+
+    @patch.object(github.subprocess, "run")
+    def test_pr_create_rejects_remote_divergence_before_mutation(self, run):
+        self.remote_head = "b" * 40
+        run.side_effect = self.reply
+        with tempfile.TemporaryDirectory() as repository, patch.object(github, "remote_branch_head", return_value="b" * 40):
+            with self.assertRaisesRegex(ValueError, "Published branch does not match"):
+                github.github_request(self.payload(repository))
+        self.assertFalse(any(call.args[0][1:3] == ["pr", "create"] for call in run.call_args_list))
+
+    @patch.object(github.subprocess, "run")
+    def test_pr_create_rejects_concurrent_remote_change_after_mutation(self, run):
+        self.remote_head = "b" * 40
+        run.side_effect = self.reply
+        with tempfile.TemporaryDirectory() as repository, patch.object(github, "remote_branch_head", side_effect=["a" * 40, "b" * 40]):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                github.github_request(self.payload(repository))
+        self.assertTrue(any(call.args[0][1:3] == ["pr", "create"] for call in run.call_args_list), run.call_args_list)
+
+    @patch.object(github.subprocess, "run")
+    def test_remote_branch_head_reads_the_exact_published_ref(self, run):
+        ref = "refs/heads/feature/review"
+        run.return_value = subprocess.CompletedProcess([], 0, "a" * 40 + "\t" + ref + "\n", "")
+        self.assertEqual(github.remote_branch_head("/fixture", "feature/review"), "a" * 40)
+        self.assertEqual(run.call_args[0][0][-2:], ["origin", ref])
+        run.return_value = subprocess.CompletedProcess([], 0, "", "")
+        with self.assertRaisesRegex(ValueError, "missing or ambiguous"):
+            github.remote_branch_head("/fixture", "feature/review")
 
 
 if __name__ == "__main__":

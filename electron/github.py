@@ -6,6 +6,24 @@ import re
 import subprocess
 
 
+def remote_branch_head(repository_path, branch):
+    """Return the actual OID published at origin's exact branch ref."""
+    ref = "refs/heads/" + branch
+    try:
+        result = subprocess.run(["git", "-C", repository_path, "ls-remote", "origin", ref], capture_output=True, text=True, timeout=15)
+    except subprocess.TimeoutExpired:
+        raise ValueError("Could not verify the published branch; inspect it before retrying") from None
+    if result.returncode:
+        raise ValueError("Could not verify the published branch")
+    lines = result.stdout.splitlines()
+    if len(lines) != 1:
+        raise ValueError("Published branch is missing or ambiguous")
+    fields = lines[0].split("\t")
+    if len(fields) != 2 or fields[1] != ref or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", fields[0]):
+        raise ValueError("Git returned an invalid published branch")
+    return fields[0]
+
+
 def github_request(payload):
     repo = payload.get("repo", "")
     if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or any(part.startswith(".") for part in repo.split("/")):
@@ -70,8 +88,15 @@ def github_request(payload):
             pr["isDraft"] = False
         return pr
     if operation == "pr_create":
+        if not isinstance(payload.get("name"), str) or not payload.get("name") or not isinstance(payload.get("operationId"), str) or not payload.get("operationId"):
+            raise ValueError("PR creation requires managed worktree identity")
+        record = diff_unit(payload)
         repository_path = payload.get("repository")
         branch = payload.get("branch")
+        if record["path"] != repository_path or record["branch"] != branch:
+            raise ValueError("Pull request context does not match the owned worktree")
+        repository_path = record["path"]
+        branch = record["branch"]
         base = payload.get("base") or ""
         title = payload.get("title")
         body = payload.get("body")
@@ -98,12 +123,18 @@ def github_request(payload):
             raise ValueError("The reviewed commit must be the checkout and pull request head")
         metadata = gh("api", "repos/" + repo)
         base = base or metadata["default_branch"]
+        if remote_branch_head(repository_path, branch) != head_commit:
+            raise ValueError("Published branch does not match the reviewed commit")
         created = gh("pr", "create", "--repo", repo, "--base", base, "--head", branch, "--title", title.strip(), "--body", body, "--json", "url,number")
         number_value = created.get("number")
         url = created.get("url")
         if not isinstance(number_value, int) or not isinstance(url, str) or url != f"https://github.com/{repo}/pull/{number_value}":
             raise ValueError("GitHub returned an invalid pull request")
-        return {"number": number_value, "url": url, "repo": repo, "state": "OPEN", "isDraft": False, "headRefOid": head_commit, "headRefName": branch, "baseRefName": base, "statusCheckRollup": []}
+        published = gh("pr", "view", str(number_value), "--repo", repo, "--json", "number,url,state,isDraft,headRefOid,headRefName,baseRefName,statusCheckRollup")
+        published_head = remote_branch_head(repository_path, branch)
+        if (published_head != head_commit or published.get("headRefOid") != published_head or published.get("headRefName") != branch or published.get("number") != number_value or published.get("url") != url or published.get("state") != "OPEN" or published.get("isDraft") is not False or published.get("baseRefName") != base):
+            raise ValueError("Pull request or published branch changed; review before retrying")
+        return {**published, "repo": repo, "headRefOid": published_head, "headCommit": published_head}
     if operation in ("close", "close_preflight"):
         issue_number = number(payload.get("number"))
         evidence = payload.get("evidence")

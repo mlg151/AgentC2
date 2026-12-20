@@ -223,6 +223,16 @@ async function permissionsAndDiffs() {
       assert.equal(Object.hasOwn(payload, 'fileId'), action !== 'diff_files');
       assert.equal(Object.hasOwn(payload, 'revision'), action === 'diff_hunk');
     }
+    const prCreate = { hostId: 'default', name, operationId, operation: 'pr_create', headCommit: 'e'.repeat(40), title: 'Review fixture', body: 'Reviewed fixture' };
+    assert.throws(() => service.github(prCreate), /managed worktree review/);
+    assert.throws(() => service.github(prCreate, observer), /Take control/);
+    assert.throws(() => service.github({ ...prCreate, name: '' }, desktop), /Invalid worktree diff request/);
+    assert.deepEqual(await service.github(prCreate, desktop), { accepted: true });
+    const publishedRequest = fixture.calls.at(-1).payload;
+    assert.equal(publishedRequest.action, 'diff_review');
+    assert.equal(publishedRequest.name, name);
+    assert.equal(publishedRequest.operationId, operationId);
+    assert.equal(publishedRequest.operation, 'pr');
     for (const key of [null, 'x'.repeat(301)]) assert.throws(() => service.devUrls(key), /Invalid session key/);
     for (const key of [null, 'default/tmux:external']) assert.throws(() => service.resetFault(key), /Invalid fault target/);
     service.terminals.sessions.clear();

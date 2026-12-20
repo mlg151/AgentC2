@@ -712,7 +712,13 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
     }
     return { matches, searched: selected.length, total: sessions.length, truncated, errors };
   }
-  const github = (input) => runRemote({ ...input, action: 'github' }, getHost(input?.hostId).id);
+  const github = (input, client) => {
+    if (input?.operation === 'pr_create') {
+      if (!client) throw new Error('PR creation requires a managed worktree review');
+      return diffRequest(client, { ...input, operation: 'pr' }, 'diff_hunk');
+    }
+    return runRemote({ ...input, action: 'github' }, getHost(input?.hostId).id);
+  };
   const specops = createSpecops({ directory: specopsDirectory || path.join(directory, 'specops'), runRemote, createSession: create, chats, getHost, emit: (...args) => events.emit(...args) });
   const centcom = createCentcom({
     directory: centcomDirectory || path.join(directory, 'centcom'),

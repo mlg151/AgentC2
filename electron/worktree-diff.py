@@ -238,7 +238,10 @@ def review_action(payload):
         return {"changed": True, "headCommit": head}
     if operation == "push":
         diff_git(record, ["push", "--set-upstream", "origin", record["branch"]], limit=10_000)
-        return {"changed": True, "pushed": True, "headCommit": head}
+        published = remote_branch_head(record["path"], record["branch"])
+        if published != head:
+            raise ValueError("Published branch changed during push; inspect it before retrying")
+        return {"changed": True, "pushed": True, "headCommit": published}
     title = payload.get("title")
     body = payload.get("body") or title
     base = payload.get("base") or ""
@@ -251,8 +254,11 @@ def review_action(payload):
     if not match:
         raise ValueError("The worktree origin must be a GitHub repository")
     repo = match[1]
-    result = github_request({"repo": repo, "operation": "pr_create", "repository": record["path"], "branch": record["branch"], "base": base, "title": title.strip(), "body": body, "headCommit": head})
-    result = {**result, "repo": repo}
-    record["pullRequest"] = {**result, "headCommit": head, "headRefName": record["branch"]}
+    result = github_request({"repo": repo, "operation": "pr_create", "repository": record["path"], "branch": record["branch"], "base": base, "title": title.strip(), "body": body, "headCommit": head, "name": record["name"], "operationId": record["operationId"]})
+    published = result.get("headRefOid")
+    if not isinstance(published, str) or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", published) or published != head:
+        raise ValueError("Published branch changed; review before recording the pull request")
+    result = {**result, "repo": repo, "headRefOid": published, "headCommit": published}
+    record["pullRequest"] = {**result, "headRefName": record["branch"]}
     worktree_save(record)
     return result
