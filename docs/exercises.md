@@ -1,5 +1,11 @@
 # Joint Exercises
 
+## Race / Compare
+
+Open **Race / Compare** from the desktop header to launch two or three agents from one prompt through the same durable worktree, verification, and promotion flow. **Compare diff & tests** loads every launched racer's patch side by side; **Choose winner** uses the existing reviewed promotion checks. Archive a clean loser only after confirmation. Active, dirty, and unmerged work is preserved.
+
+![Race launch and comparison](screenshots/race-compare-launch.png)
+
 Open **Joint Exercises** with Command mode (`Ctrl+Space`, then `B`). Select one SSH host, the primary Git checkout, a base ref, a shared task, two or three contestants, and an optional verification command. Each contestant can use its own provider preset and Rules of Engagement profile. The selected provider binaries must be installed on the host; launch failures remain visible and can be retried.
 
 ![Joint Exercise side-by-side comparison](screenshots/exercise-review.png)

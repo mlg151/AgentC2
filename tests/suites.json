@@ -416,6 +416,11 @@
       "group": "core"
     },
     {
+      "id": "race-compare",
+      "file": "tests/race-compare.cjs",
+      "group": "core"
+    },
+    {
       "id": "cleanup",
       "file": "tests/cleanup.cjs",
       "group": "core"

@@ -95,6 +95,8 @@ async function closeDialog(page) { await page.keyboard.press('Escape'); await pa
     await dialog.getByRole('button', { name: 'Save settings', exact: true }).click(); await dialog.waitFor({ state: 'hidden' });
     await page.getByRole('button', { name: 'Session cleanup', exact: true }).click(); await dialog.getByRole('heading', { name: 'Session cleanup', exact: true }).waitFor(); await closeDialog(page);
     await command(page, 'c'); await dialog.getByText('CENTCOM COMMAND CONSOLE', { exact: true }).waitFor(); await closeDialog(page);
+    await page.getByRole('button', { name: 'Race / Compare', exact: true }).click(); await dialog.getByRole('heading', { name: 'Race / Compare', exact: true }).waitFor();
+    await page.screenshot({ path: path.join(screenshots, 'race-compare-launch.png') }); await closeDialog(page);
     await command(page, 'b'); await dialog.getByRole('heading', { name: 'Joint Exercises', exact: true }).waitFor(); await closeDialog(page);
     await page.getByRole('button', { name: 'SPECOPS', exact: true }).click(); await dialog.getByRole('heading', { name: 'SPECOPS / GitHub', exact: true }).waitFor(); await closeDialog(page);
     await page.keyboard.press('F1'); await dialog.getByRole('textbox', { name: 'Shortcut Inspect next confirmed urgent unit' }).fill('Alt+Shift+U');
