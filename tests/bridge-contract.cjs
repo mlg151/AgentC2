@@ -20,7 +20,7 @@ const commands = {
   listExercises: 'exercise:list', exerciseCapabilities: 'exercise:capabilities', createExercise: 'exercise:create', retryExercise: 'exercise:retry', cancelExercise: 'exercise:cancel',
   markExerciseComplete: 'exercise:complete', inspectExercise: 'exercise:inspect', previewExercisePromotion: 'exercise:preview', promoteExercise: 'exercise:promote',
   listFlashTraffic: 'flash:list', decideFlashTraffic: 'flash:decide', interruptFaults: 'fault:interrupt-all', resetFault: 'fault:reset',
-  updateSessionMetadata: 'metadata:update', saveWorkspace: 'workspace:save', setSessionPinned: 'session:pin', previewCleanup: 'cleanup:preview', executeCleanup: 'cleanup:execute', cleanupState: 'cleanup:state',
+  updateSessionMetadata: 'metadata:update', saveWorkspace: 'workspace:save', setSessionPinned: 'session:pin', previewCleanup: 'cleanup:preview', executeCleanup: 'cleanup:execute', cleanupState: 'cleanup:state', scheduledRuns: 'scheduled:runs',
   terminalPreviews: 'terminal:previews', searchHistory: 'terminal:search', renameSession: 'session:rename', acknowledge: 'attention:ack', inventory: 'inventory', health: 'health', create: 'create',
   chatCapabilities: 'chat:capabilities', openChat: 'chat:open', readyChat: 'chat:ready', chatHistory: 'chat:history', takeChat: 'chat:take', submitChat: 'chat:submit',
   chatReceipt: 'chat:receipt', pruneChat: 'chat:prune', closeChat: 'chat:close', listWorktrees: 'worktrees:list', archiveWorktree: 'worktrees:archive',

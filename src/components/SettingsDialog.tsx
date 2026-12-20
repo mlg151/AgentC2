@@ -6,7 +6,7 @@ import { RemoteAccess } from './RemoteAccess';
 import { PeerSyncSettings } from './PeerSyncSettings';
 import { OpOrdersSettings } from './OpOrdersSettings';
 
-export function SettingsDialog({ settings, onSave, onExternalSettings, onSpecops, onClose, capabilities }: { settings: Settings; onSave: (value: Settings) => Promise<void>; onExternalSettings: (value: Settings) => void; onSpecops?: () => void; onClose: () => void; capabilities?: string[] }) {
+export function SettingsDialog({ settings, onSave, onExternalSettings, onSpecops, onScheduledJobs, onClose, capabilities }: { settings: Settings; onSave: (value: Settings) => Promise<void>; onExternalSettings: (value: Settings) => void; onSpecops?: () => void; onScheduledJobs?: () => void; onClose: () => void; capabilities?: string[] }) {
   const [draft, setDraft] = useState(() => structuredClone(settings));
   const [section, setSection] = useState<'hosts' | 'presets' | 'oporders' | 'remote' | 'peers'>('hosts');
   const supported = (methods: string[]) => capabilities === undefined || methods.every((method) => capabilities.includes(method));
@@ -55,6 +55,6 @@ export function SettingsDialog({ settings, onSave, onExternalSettings, onSpecops
     </div>
     {!['oporders', 'peers', 'remote'].includes(activeSection) ? <label className="checkbox-label"><input type="checkbox" checked={draft.notifications} onChange={(e) => setDraft({ ...draft, notifications: e.target.checked })} /> Desktop notifications for new attention items</label> : null}
     {error ? <p role="alert" className="form-error">{error}</p> : null}
-    <div className="dialog-actions">{onSpecops && specopsSupported ? <button className="button-secondary" onClick={onSpecops}>SPECOPS ranks and workflows</button> : null}<button className="button-secondary" disabled={busy} onClick={onClose}>{['oporders', 'peers', 'remote'].includes(activeSection) ? 'Close' : 'Cancel'}</button>{!['oporders', 'peers', 'remote'].includes(activeSection) ? <button className="button-primary" disabled={busy} onClick={() => void save()}>{busy ? 'Saving…' : 'Save settings'}</button> : null}</div>
+    <div className="dialog-actions">{onScheduledJobs ? <button className="button-secondary" onClick={onScheduledJobs}>Scheduled jobs</button> : null}{onSpecops && specopsSupported ? <button className="button-secondary" onClick={onSpecops}>SPECOPS ranks and workflows</button> : null}<button className="button-secondary" disabled={busy} onClick={onClose}>{['oporders', 'peers', 'remote'].includes(activeSection) ? 'Close' : 'Cancel'}</button>{!['oporders', 'peers', 'remote'].includes(activeSection) ? <button className="button-primary" disabled={busy} onClick={() => void save()}>{busy ? 'Saving…' : 'Save settings'}</button> : null}</div>
   </Modal>;
 }

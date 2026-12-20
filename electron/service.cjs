@@ -23,6 +23,7 @@ const { assertDispatchScope } = require('./centcom-dispatch.cjs');
 const { fingerprint } = require('./centcom-contract.cjs');
 const { Chats } = require('./chat.cjs');
 const { commanderFacade, routeCommanderCommands } = require('./commander.cjs');
+const { createScheduledJobs } = require('./scheduled-jobs.cjs');
 
 function createService({ directory, home, specopsDirectory, centcomDirectory }) {
   const events = new EventEmitter();
@@ -43,6 +44,7 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
   for (const fault of loopBreaker.faults()) if (['pending', 'attempted'].includes(fault.status)) loopBreaker.record(fault.sessionKey, 'unknown', 'Application restarted before the interrupt result was recorded');
   const cleanup = createCleanup({ store, events, inventory, runRemote, hostId: (id) => getHost(id).id });
   const exercises = createExercises({ store, getHost, runRemote, createSession, beginLaunch: (hostId) => cleanup.beginLaunch(hostId), emit: (...args) => events.emit(...args) });
+  const scheduledJobs = createScheduledJobs({ store, events, create: (input) => create(input), inventory: () => inventory(), getHost });
   let inventoryFlight, healthFlight;
   const opOrderSynced = new Map();
   const opOrderAttempts = new Map();
@@ -119,6 +121,7 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
       for (const session of sessions) if (session.key.startsWith(`${session.hostId}/tmux:`)) session.outputActivity = terminals.activity(session.id, session.hostId);
       attention.resolveRequests(sessions.filter((s) => !s.stale).flatMap((s) => s.resolvedRequestIds || []));
       attention.update(sessions.filter((s) => !s.stale));
+      scheduledJobs.observe(sessions.filter((s) => !s.stale));
       const raised = loopBreaker.observe(sessions.filter((s) => !s.stale));
       for (const fault of raised) {
         const item = { id: crypto.randomUUID(), sessionKey: fault.sessionKey, hostId: fault.sessionKey.split('/')[0], title: sessions.find((s) => s.key === fault.sessionKey)?.title || fault.sessionKey, provider: 'claude', createdAt: fault.at, acknowledged: false, signature: `loop:${fault.id}`, kind: 'failed', confidence: 'confirmed', detail: `${fault.detail}. ${fault.label}. Review the fault before resuming.` };
@@ -742,6 +745,6 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
   routeCommanderCommands(chats, centcom);
   events.on('commander:chat-evidence', (record, chatEvents) => { void centcom.observeChat(record, chatEvents).catch((error) => console.error('CENTCOM chat observation failed:', error.message)); });
   events.on('inventory:updated', (snapshot) => { void centcom.observe(snapshot)?.catch((error) => console.error('CENTCOM observation failed:', error.message)); });
-  return { centcom, specops, github, store, events, terminals, chats, tunnels, cleanup, exercises, inventory, health, create, worktrees, flashQueue, flashDecide, archiveWorktree, diffRequest, previewSitrep, launchSitrep, action, deleteSession, interruptFaults, resetFault, renameSession, loopBreaker, uploadClipboardImage, uploadCompanionImage, devUrls, openDevUrl, saveSettings, previewOpOrder, enrollOpOrder, saveWorkspace, updateMetadata, setSessionPinned, acknowledge, terminalPreviews, searchHistory, hostId: (id) => getHost(id).id };
+  return { centcom, specops, github, store, events, terminals, chats, tunnels, cleanup, exercises, scheduledJobs, inventory, health, create, worktrees, flashQueue, flashDecide, archiveWorktree, diffRequest, previewSitrep, launchSitrep, action, deleteSession, interruptFaults, resetFault, renameSession, loopBreaker, uploadClipboardImage, uploadCompanionImage, devUrls, openDevUrl, saveSettings, previewOpOrder, enrollOpOrder, saveWorkspace, updateMetadata, setSessionPinned, acknowledge, terminalPreviews, searchHistory, hostId: (id) => getHost(id).id };
 }
 module.exports = { createService };

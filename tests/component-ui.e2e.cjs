@@ -263,6 +263,42 @@ async function projectOrders(page) {
   await page.getByRole('button', { name: 'Remove', exact: true }).click(); await page.getByText('Create an OpOrder to enroll a project.', { exact: true }).waitFor(); assert.deepEqual(current.opOrders, []); await close(page);
 }
 
+async function scheduledJobs(page) {
+  let saved;
+  const key = 'alpha/tmux:hq-0123456789ab';
+  const run = { id: 'run-1', jobId: 'job-1', jobName: 'Nightly audit', hostId: 'alpha', provider: 'codex', sessionKey: key, status: 'completed', exitCode: 0, startedAt: '2026-01-01T00:00:00.000Z', finishedAt: '2026-01-01T00:00:01.250Z', durationMs: 1250, error: '' };
+  handlers.set('scheduledRuns', async () => [run]);
+  handlers.set('saveSettings', async (input) => { saved = validateSettings(input); });
+  handlers.set('openOutput', async () => {});
+  const config = settings(); config.scheduledJobs = [];
+  await mount(page, 'scheduled', { settings: config, sessions: [{ key, hostId: 'alpha', provider: 'codex', title: 'Nightly audit' }] });
+  await page.getByRole('heading', { name: 'Execution history', exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Add scheduled job', exact: true }).click();
+  await page.getByLabel('Job name', { exact: true }).fill('Nightly audit');
+  await page.getByLabel(/^Host/).selectOption('beta');
+  await page.getByLabel(/^Preset/).selectOption('claude');
+  await page.getByLabel(/^Schedule type/).selectOption('cron');
+  await page.getByLabel(/^Cron expression/).fill('15 3 * * *');
+  await page.getByLabel('Prompt', { exact: true }).fill('Audit dependencies and report failures.');
+  await page.getByRole('button', { name: 'Save schedules', exact: true }).click();
+  await page.getByRole('status').filter({ hasText: 'Schedules saved' }).waitFor();
+  assert.equal(saved.scheduledJobs[0].hostId, 'beta'); assert.equal(saved.scheduledJobs[0].presetId, 'claude'); assert.equal(saved.scheduledJobs[0].schedule.expression, '15 3 * * *'); assert.equal(saved.scheduledJobs[0].prompt, 'Audit dependencies and report failures.');
+  await page.getByLabel(/^Schedule type/).selectOption('interval');
+  await page.getByLabel(/^Interval minutes/).fill('30');
+  await page.getByRole('button', { name: 'Save schedules', exact: true }).click();
+  await page.getByRole('status').filter({ hasText: 'Schedules saved' }).waitFor();
+  assert.deepEqual(saved.scheduledJobs[0].schedule, { type: 'interval', minutes: 30 });
+  await page.getByRole('button', { name: 'Open session output', exact: true }).click();
+  assert.deepEqual(last('openOutput'), ['openOutput', key]);
+  await page.screenshot({ path: path.join(directory, 'scheduled-jobs.png') });
+  await page.setViewportSize({ width: 960, height: 800 });
+  await page.screenshot({ path: path.join(directory, 'scheduled-jobs-narrow.png') });
+  const dimensions = await page.evaluate(() => ({ viewport: innerWidth, scroll: document.documentElement.scrollWidth, dialog: document.querySelector('.create-dialog')?.scrollWidth || 0 }));
+  assert.ok(dimensions.scroll <= dimensions.viewport, `Scheduled jobs overflow the narrow viewport: ${JSON.stringify(dimensions)}`);
+  await close(page);
+  await page.setViewportSize({ width: 1440, height: 1000 });
+}
+
 (async () => {
   try {
     fs.mkdirSync(directory, { recursive: true });
@@ -276,9 +312,9 @@ async function projectOrders(page) {
     await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/component-ui.html`);
     assert.equal(await page.title(), 'AgentC2 Component QA'); await page.getByRole('button', { name: 'Fixture focus anchor', exact: true }).waitFor();
     assert.equal(await page.locator('vite-error-overlay').count(), 0);
-    await history(page); await configuration(page); await remoteAccess(page); await peerSettings(page); await projectOrders(page); await commander(page); await commanderDraft(page);
+    await history(page); await configuration(page); await scheduledJobs(page); await remoteAccess(page); await peerSettings(page); await projectOrders(page); await commander(page); await commanderDraft(page);
     await page.setViewportSize({ width: 960, height: 800 }); await mount(page, 'settings', { settings: settings() }); await page.screenshot({ path: path.join(directory, 'settings-narrow.png') }); await close(page);
     assert.deepEqual(errors, []);
-    console.log('PASS rendered history/search cancellation, settings persistence/error recovery, pairing/revocation, exact CENTCOM decisions/configuration/reset confirmation, focus restoration, and narrow layout');
+    console.log('PASS rendered history/search cancellation, scheduled job editing/history/narrow layout, settings persistence/error recovery, pairing/revocation, exact CENTCOM decisions/configuration/reset confirmation, focus restoration, and narrow layout');
   } finally { await browser?.close(); await server?.close(); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

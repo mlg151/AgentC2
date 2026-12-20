@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
+const { validateScheduledJob, validateScheduledState } = require('./scheduled-jobs.cjs');
 
 const PROVIDERS = ['codex', 'claude', 'antigravity', 'opencode'];
 const ROE_PROFILES = ['', 'full', 'gated', 'provider-default'];
@@ -21,6 +22,7 @@ function defaults() {
     notifications: false,
     roe: { version: 1, hostDefaults: {} },
     opOrders: [],
+    scheduledJobs: [],
   };
 }
 function validateSettings(input) {
@@ -112,7 +114,16 @@ function validateSettings(input) {
     });
     return { version: 1, id: order.id, hostId: order.hostId, repository, enabled: Boolean(order.enabled), instructions, overrides: { codex: text(overrides.codex || '', 20000), claude: text(overrides.claude || '', 20000), antigravity: text(overrides.antigravity || '', 20000) }, mcp: servers };
   });
-  return { hosts, presets, notifications: Boolean(input.notifications), cleanup: policies, roe: { version: 1, hostDefaults }, opOrders: validatedOrders };
+  const scheduledJobs = input.scheduledJobs || [];
+  if (!Array.isArray(scheduledJobs) || scheduledJobs.length > 50) throw new Error('Invalid scheduled jobs');
+  const jobIds = new Set();
+  const validatedJobs = scheduledJobs.map((job) => {
+    const validated = validateScheduledJob(job, hosts, presets);
+    if (jobIds.has(validated.id)) throw new Error('Scheduled job IDs must be unique');
+    jobIds.add(validated.id);
+    return validated;
+  });
+  return { hosts, presets, notifications: Boolean(input.notifications), cleanup: policies, roe: { version: 1, hostDefaults }, opOrders: validatedOrders, scheduledJobs: validatedJobs };
 }
 function resolveRoeProfile(settings, hostId, preset, override) {
   if (override !== undefined && !ROE_PROFILES.slice(1).includes(override)) throw new Error('Invalid Rules of Engagement override');
@@ -197,11 +208,11 @@ class Store extends EventEmitter {
     super();
     this.file = path.join(directory, 'workspace.json');
     fs.mkdirSync(directory, { recursive: true });
-    this.data = { settings: defaults(), workspace: validateWorkspace({ tabs: [], selectedKey: null, splitKey: null, metadata: {} }), attention: [], attentionCursors: {}, deletedSessions: [], cleanupState: { lastRuns: {}, results: [] }, cachedUnits: {}, exercises: [], flashResolved: [], loopState: {}, opOrderConflicts: {} };
+    this.data = { settings: defaults(), workspace: validateWorkspace({ tabs: [], selectedKey: null, splitKey: null, metadata: {} }), attention: [], attentionCursors: {}, deletedSessions: [], cleanupState: { lastRuns: {}, results: [] }, scheduledState: { nextRuns: {}, runs: [] }, cachedUnits: {}, exercises: [], flashResolved: [], loopState: {}, opOrderConflicts: {} };
     if (fs.existsSync(this.file)) {
       // Do not silently overwrite an unreadable user's configuration.
       const saved = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-      this.data = { ...this.data, settings: validateSettings(saved.settings), workspace: validateWorkspace(saved.workspace), attention: Array.isArray(saved.attention) ? saved.attention.slice(-500) : [], attentionCursors: saved.attentionCursors || {}, deletedSessions: Array.isArray(saved.deletedSessions) ? saved.deletedSessions.slice(-10000).map((key) => text(key, 300)) : [], cleanupState: validateCleanupState(saved.cleanupState || this.data.cleanupState), cachedUnits: validateCachedUnits(saved.cachedUnits || {}), exercises: Array.isArray(saved.exercises) ? saved.exercises.filter((item) => item?.version === 1 && /^[a-f0-9]{32}$/.test(item.id) && Array.isArray(item.contestants)).slice(0, 50) : [], flashResolved: Array.isArray(saved.flashResolved) ? saved.flashResolved.filter((id) => /^[a-f0-9]{32}$/.test(id)).slice(-1000) : [], loopState: saved.loopState && typeof saved.loopState === 'object' && !Array.isArray(saved.loopState) ? Object.fromEntries(Object.entries(saved.loopState).filter(([key, value]) => /^[A-Za-z0-9_-]{1,80}\/tmux:hq-[a-f0-9]{12}$/.test(key) && value && typeof value === 'object').slice(-500)) : {}, opOrderConflicts: saved.opOrderConflicts && typeof saved.opOrderConflicts === 'object' && !Array.isArray(saved.opOrderConflicts) ? Object.fromEntries(Object.entries(saved.opOrderConflicts).filter(([id, item]) => ID.test(id) && item?.id === id && ID.test(item.hostId || '') && typeof item.detail === 'string' && item.detail.length <= 300 && Number.isFinite(Date.parse(item.at || ''))).slice(-50)) : {} };
+      this.data = { ...this.data, settings: validateSettings(saved.settings), workspace: validateWorkspace(saved.workspace), attention: Array.isArray(saved.attention) ? saved.attention.slice(-500) : [], attentionCursors: saved.attentionCursors || {}, deletedSessions: Array.isArray(saved.deletedSessions) ? saved.deletedSessions.slice(-10000).map((key) => text(key, 300)) : [], cleanupState: validateCleanupState(saved.cleanupState || this.data.cleanupState), scheduledState: validateScheduledState(saved.scheduledState || this.data.scheduledState), cachedUnits: validateCachedUnits(saved.cachedUnits || {}), exercises: Array.isArray(saved.exercises) ? saved.exercises.filter((item) => item?.version === 1 && /^[a-f0-9]{32}$/.test(item.id) && Array.isArray(item.contestants)).slice(0, 50) : [], flashResolved: Array.isArray(saved.flashResolved) ? saved.flashResolved.filter((id) => /^[a-f0-9]{32}$/.test(id)).slice(-1000) : [], loopState: saved.loopState && typeof saved.loopState === 'object' && !Array.isArray(saved.loopState) ? Object.fromEntries(Object.entries(saved.loopState).filter(([key, value]) => /^[A-Za-z0-9_-]{1,80}\/tmux:hq-[a-f0-9]{12}$/.test(key) && value && typeof value === 'object').slice(-500)) : {}, opOrderConflicts: saved.opOrderConflicts && typeof saved.opOrderConflicts === 'object' && !Array.isArray(saved.opOrderConflicts) ? Object.fromEntries(Object.entries(saved.opOrderConflicts).filter(([id, item]) => ID.test(id) && item?.id === id && ID.test(item.hostId || '') && typeof item.detail === 'string' && item.detail.length <= 300 && Number.isFinite(Date.parse(item.at || ''))).slice(-50)) : {} };
       this.data.openCodePresetMigrated = saved.openCodePresetMigrated === true;
       this.identity = this.fileIdentity();
       if (!this.data.openCodePresetMigrated) {

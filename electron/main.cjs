@@ -11,7 +11,7 @@ const { assertWindowSender } = require('./window-sender.cjs');
 
 const desktopHandlers = new Map();
 const desktop = { id: 'desktop', name: 'Desktop' };
-let mainWindow, overwatchWindow, service, gateway, peerSync, tray, monitor, healthMonitor, cleanupMonitor;
+let mainWindow, overwatchWindow, service, gateway, peerSync, tray, monitor, healthMonitor, cleanupMonitor, scheduledMonitor;
 let peerEpoch = 0;
 let quitting = false;
 let startupError = '';
@@ -237,6 +237,7 @@ app.whenReady().then(async () => {
   handle('cleanup:preview', (input) => service.cleanup.preview(input));
   handle('cleanup:execute', (token, keys) => service.cleanup.execute(token, keys));
   handle('cleanup:state', () => service.cleanup.state());
+  handle('scheduled:runs', () => service.scheduledJobs.runs());
   handle('terminal:previews', (keys) => service.terminalPreviews(keys));
   handle('terminal:search', (query, keys) => service.searchHistory(query, keys));
   handle('attention:ack', (id) => service.acknowledge(id));
@@ -299,6 +300,8 @@ app.whenReady().then(async () => {
     monitor = setInterval(() => { void service.inventory().catch(() => {}); }, 15000);
     healthMonitor = setInterval(() => { void service.health().catch(() => {}); }, 5000);
     cleanupMonitor = setInterval(() => { void service.cleanup.runDue().catch(() => {}); }, 60000);
+    scheduledMonitor = setInterval(() => { void service.scheduledJobs.runDue().catch(() => {}); }, 60000);
+    void service.scheduledJobs.runDue().catch(() => {});
     void service.cleanup.runDue().catch(() => {});
     powerMonitor.on('resume', () => { void service.inventory().catch(() => {}); void service.health().catch(() => {}); });
     powerMonitor.on('suspend', () => { for (const record of [...gateway.sockets.values()]) gateway.drop(record, 4004, 'Desktop sleeping'); });
@@ -310,7 +313,7 @@ app.on('before-quit', () => {
   quitting = true;
   closeOverwatchWindow();
   peerSync?.close();
-  clearInterval(monitor); clearInterval(healthMonitor); clearInterval(cleanupMonitor);
+  clearInterval(monitor); clearInterval(healthMonitor); clearInterval(cleanupMonitor); clearInterval(scheduledMonitor);
   service?.specops.dispose(); service?.centcom.dispose(); void gateway?.dispose(); service?.terminals.closeAll(); service?.chats.closeAll(); tray?.destroy(); tray = null;
   service?.tunnels.closeAll();
 });

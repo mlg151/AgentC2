@@ -4,7 +4,7 @@ const { loadCommonJs } = require('./load-commonjs.cjs');
 
 async function mainFixture(options = {}) {
   const state = { calls: [], windows: [], menus: [], notifications: [], trays: [], timers: [], handlers: new Map(), png: null, ...options };
-  const background = new Set(['service.inventory', 'service.health', 'service.cleanup.runDue', 'peer.start', 'gateway.start', 'gateway.configure']);
+  const background = new Set(['service.inventory', 'service.health', 'service.cleanup.runDue', 'service.scheduledJobs.runDue', 'peer.start', 'gateway.start', 'gateway.configure']);
   function record(name, args) {
     state.calls.push([name, ...args]);
     if (state.failPath === name) throw state.failure;
@@ -25,7 +25,7 @@ async function mainFixture(options = {}) {
   }
   const data = { workspace: { metadata: {} }, settings: { notifications: true }, attention: [{ id: 'old' }] };
   state.record = {};
-  const service = methods('service', { events: new EventEmitter(), store: { data }, ...Object.fromEntries(['terminals', 'chats', 'cleanup', 'specops', 'centcom', 'exercises', 'tunnels'].map((key) => [key, methods('service.' + key, { handles: new Map() })])) });
+  const service = methods('service', { events: new EventEmitter(), store: { data }, ...Object.fromEntries(['terminals', 'chats', 'cleanup', 'scheduledJobs', 'specops', 'centcom', 'exercises', 'tunnels'].map((key) => [key, methods('service.' + key, { handles: new Map() })])) });
   state.service = service;
   const peer = methods('peer', new EventEmitter());
   const gateway = methods('gateway', { data: { enabled: Boolean(options.remoteEnabled) }, sockets: new Map([[1, 'socket-one'], [2, 'socket-two']]) });

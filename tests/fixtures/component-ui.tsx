@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 import { HistorySearch } from '../../src/components/HistorySearch';
 import { SettingsDialog } from '../../src/components/SettingsDialog';
+import { ScheduledJobsDialog } from '../../src/components/ScheduledJobsDialog';
 import { ProviderMark } from '../../src/components/ProviderMark';
 import { DeleteSessionDialog } from '../../src/components/DeleteSessionDialog';
 import { Modal } from '../../src/components/Modal';
@@ -36,13 +37,13 @@ function FocusFixture({ onClose, empty = false, restoreFocus, wide = false, disa
 function KeyboardFixture(props) { return <KeyboardHelp {...props} onSave={(value) => window.invokeBridge('saveShortcuts', value)} />; }
 function DeleteFixture(props) { return <DeleteSessionDialog {...props} onDeleted={() => { window.invokeBridge('deleted'); window.qaUnmount(); }} />; }
 function ModelFixture(props) { return <ChatModelSelector {...props} onChange={(value) => window.invokeBridge('modelChange', value)} />; }
-const components = { history: HistorySearch, settings: SettingsDialog, centcom: CentcomDialog, peers: PeerSyncSettings, modal: FocusFixture, keyboard: KeyboardFixture, model: ModelFixture, provider: ProviderMark, delete: DeleteFixture };
+const components = { history: HistorySearch, settings: SettingsDialog, scheduled: ScheduledJobsDialog, centcom: CentcomDialog, peers: PeerSyncSettings, modal: FocusFixture, keyboard: KeyboardFixture, model: ModelFixture, provider: ProviderMark, delete: DeleteFixture };
 window.qaMount = (name, props = {}) => {
   const close = () => { window.invokeBridge('closed'); root.render(<p>Dialog closed</p>); };
   const Component = components[name];
   // The public fixture mount is a commit boundary for the next DOM action.
   // Without it, requestSubmit can still target the previously enabled form.
-  flushSync(() => root.render(<Component key={crypto.randomUUID()} onClose={close} onSave={(settings) => window.invokeBridge('saveSettings', settings)} onExternalSettings={(settings) => window.invokeBridge('externalSettings', settings)} onSpecops={props.specops === false ? undefined : () => window.invokeBridge('specops')} {...props} />));
+  flushSync(() => root.render(<Component key={crypto.randomUUID()} onClose={close} onSave={(settings) => window.invokeBridge('saveSettings', settings)} onExternalSettings={(settings) => window.invokeBridge('externalSettings', settings)} onOpenOutput={(key) => window.invokeBridge('openOutput', key)} onSpecops={props.specops === false ? undefined : () => window.invokeBridge('specops')} {...props} />));
 };
 window.qaEmit = (name, detail) => window.dispatchEvent(new CustomEvent(name, { detail }));
 window.qaUnmount = () => root.render(<p>Dialog unmounted</p>);

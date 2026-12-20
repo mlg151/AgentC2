@@ -4,6 +4,7 @@ import { SessionList, type ProviderFilter, type StateFilter } from './components
 import { SessionPane } from './components/SessionPane';
 import { CreateDialog } from './components/CreateDialog';
 import { SettingsDialog } from './components/SettingsDialog';
+import { ScheduledJobsDialog } from './components/ScheduledJobsDialog';
 import { SitRepDialog } from './components/SitRepDialog';
 import { SpecopsDialog } from './components/SpecopsDialog';
 import { CentcomDialog } from './components/CentcomDialog';
@@ -49,6 +50,7 @@ export default function App() {
   const [inbox, setInbox] = useState(false);
   const [showAcknowledged, setShowAcknowledged] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showScheduledJobs, setShowScheduledJobs] = useState(false);
   const [sitrepSource, setSitrepSource] = useState<Session | null>(null);
   const [showSpecops, setShowSpecops] = useState(false);
   const [showCentcom, setShowCentcom] = useState(false);
@@ -361,7 +363,8 @@ export default function App() {
     <footer className="statusbar"><span><span className={`connection-dot${inventory?.hosts.some((h) => !h.connected) || error ? ' offline' : ''}`} />{inventory ? `${inventory.hosts.filter((h) => h.connected).length}/${inventory.hosts.length} hosts connected` : 'Connecting…'}</span><span>{managedSessions.length.toLocaleString()} managed · {managedSessions.filter((s) => s.state === 'live' && !s.stale).length} live</span><span className="command-feedback" role="status" aria-live="polite">{commandKeys.prefix !== null ? `COMMAND: ${commandKeys.prefix || "_"} · Esc cancels` : commandKeys.status}</span><span className="status-fill" /><button className="text-button" onClick={() => setShowFlash((value) => !value)}>FLASH TRAFFIC {flashPending.filter((item) => item.state === 'pending').length}</button><button className="text-button" onClick={() => setShowKeyboardHelp(true)}><kbd>{commandBinding('commandMode', situation.shortcuts) || 'F1'}</kbd> COMMANDS</button><button className="text-button" onClick={() => cycleTarget(1)}><kbd>{commandBinding('cycleNext', situation.shortcuts)}</kbd> CYCLE B</button><button className="text-button" onClick={() => showOverwatchView()}><kbd>{commandBinding('overwatch', situation.shortcuts)}</kbd> OVERWATCH</button></footer>
     {error ? <div className="error-banner" role="alert"><span>{error}</span><button aria-label="Dismiss error" onClick={() => setError('')}><X size={15} /></button></div> : null}
     {settings && dialog !== undefined ? <CreateDialog resume={dialog} settings={settings} hostId={hostFilter === 'all' ? settings.hosts.find((h) => h.enabled)?.id || '' : hostFilter} onClose={closeCreate} onSubmit={(input) => void create(input)} busy={busy} error={createError} /> : null}
-    {settings && showSettings ? <SettingsDialog onSpecops={() => { setShowSettings(false); setShowSpecops(true); }} settings={settings} onSave={saveSettings} onExternalSettings={(updated) => { setSettings(updated); void refresh(); }} onClose={closeSettings} /> : null}
+    {settings && showSettings ? <SettingsDialog onSpecops={() => { setShowSettings(false); setShowSpecops(true); }} onScheduledJobs={() => { setShowSettings(false); setShowScheduledJobs(true); }} settings={settings} onSave={saveSettings} onExternalSettings={(updated) => { setSettings(updated); void refresh(); }} onClose={closeSettings} /> : null}
+    {settings && showScheduledJobs ? <ScheduledJobsDialog settings={settings} sessions={sessions} onSave={saveSettings} onOpenOutput={(key) => { const session = known[key]; if (session) openSession(session); }} onClose={() => setShowScheduledJobs(false)} /> : null}
     {settings && sitrepSource ? <SitRepDialog source={sitrepSource} settings={settings} initialSummary={workspace.metadata[sitrepSource.key]?.notes || ''} onLaunched={async (name, hostId) => { if (!window.agentHQ) throw new Error('Desktop bridge unavailable'); for (let attempt = 0; attempt < 6; attempt++) { const next = await window.agentHQ.inventory(); acceptInventory(next); const unit = next.sessions.find((item) => item.id === name && item.hostId === hostId); if (unit) { openSession(unit); return; } await new Promise((resolve) => setTimeout(resolve, 350)); } throw new Error('Recipient launched but has not appeared in inventory; refresh to find it.'); }} onClose={() => setSitrepSource(null)} /> : null}
     {settings && showSpecops ? <SpecopsDialog settings={settings} onClose={() => setShowSpecops(false)} /> : null}
     {settings && showCentcom ? <CentcomDialog settings={settings} onClose={() => setShowCentcom(false)} /> : null}

@@ -471,6 +471,11 @@
       "group": "core"
     },
     {
+      "id": "scheduled-jobs",
+      "file": "tests/scheduled-jobs.cjs",
+      "group": "core"
+    },
+    {
       "id": "productivity",
       "file": "tests/productivity.cjs",
       "group": "core"

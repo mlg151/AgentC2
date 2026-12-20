@@ -99,6 +99,7 @@ contextBridge.exposeInMainWorld('agentHQ', {
   previewCleanup: (input) => ipcRenderer.invoke('cleanup:preview', input),
   executeCleanup: (token, keys) => ipcRenderer.invoke('cleanup:execute', token, keys),
   cleanupState: () => ipcRenderer.invoke('cleanup:state'),
+  scheduledRuns: () => ipcRenderer.invoke('scheduled:runs'),
   terminalPreviews: (keys) => ipcRenderer.invoke('terminal:previews', keys),
   searchHistory: (query, keys) => ipcRenderer.invoke('terminal:search', query, keys),
   onSessionsDeleted: (callback) => {
