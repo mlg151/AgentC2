@@ -18,6 +18,7 @@ pub async fn loop_tool(
         return Err("Loop Breaker requires a writable workspace".into());
     };
     let (_selection, name) = preview.tool_scope(true).await?;
+    let preview = preview.for_attachment()?;
     let attachment = preview.tool_attachment()?;
     let generation = preview.tool_generation()?;
     act(

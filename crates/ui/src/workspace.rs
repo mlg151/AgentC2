@@ -12,7 +12,7 @@ pub(super) enum Inventory {
     Idle,
     Loading,
     Failed,
-    Ready(Vec<Session>),
+    Ready(Vec<Session>, Option<Vec<String>>),
 }
 
 #[derive(Deserialize, Clone)]
@@ -25,6 +25,7 @@ pub(super) struct Session {
     kind: String,
     provider: String,
     state: String,
+    #[serde(default)]
     attached: bool,
     exit_code: Option<u8>,
     /// The saved display title (`@hq_title`); empty when never renamed.
@@ -32,12 +33,12 @@ pub(super) struct Session {
     title: String,
     /// Output bytes per ten seconds, oldest first; only the attached session
     /// reports samples.
-    #[serde(default)]
+    #[serde(default, alias = "outputActivity")]
     activity: Vec<usize>,
     /// The isolated worktree operation this session carries (`@hq_worktree`);
     /// empty for a plain launch.
     #[serde(default)]
-    worktree_operation: String,
+    worktree_operation: Option<String>,
 }
 
 impl Session {
@@ -62,7 +63,7 @@ impl Session {
     }
 
     pub(super) fn worktree_operation(&self) -> &str {
-        &self.worktree_operation
+        self.worktree_operation.as_deref().unwrap_or_default()
     }
 
     pub(super) fn kind(&self) -> &str {
@@ -107,21 +108,57 @@ impl Session {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Listing {
+    Host(Vec<Session>),
+    Fleet {
+        sessions: Vec<Session>,
+        reachable: Vec<String>,
+    },
+}
+
+async fn load_listing(load: &Function) -> Inventory {
+    let Ok(promise) = load.call0(&JsValue::UNDEFINED) else {
+        return Inventory::Failed;
+    };
+    let result = JsFuture::from(Promise::resolve(&promise))
+        .await
+        .ok()
+        .and_then(|reply| serde_json::from_str(&reply.as_string()?).ok());
+    match result {
+        Some(Listing::Host(rows)) => Inventory::Ready(rows, None),
+        Some(Listing::Fleet {
+            sessions,
+            reachable,
+        }) => Inventory::Ready(sessions, Some(reachable)),
+        None => Inventory::Failed,
+    }
+}
+
+/// Poll only the installed fleet. Keep the previous verified list during a
+/// background read, and let explicit refreshes supersede it.
+pub(super) async fn poll_inventory(inventory: RwSignal<Inventory>, load: &Function) {
+    if inventory
+        .with_untracked(|state| matches!(state, Inventory::Ready(_, Some(_)) | Inventory::Failed))
+    {
+        let updated = load_listing(load).await;
+        if !inventory.with_untracked(|state| matches!(state, Inventory::Loading)) {
+            inventory.set(updated);
+        }
+    }
+}
+
 pub(super) fn refresh_inventory(inventory: RwSignal<Inventory>, load: &Function) {
     if inventory.with_untracked(|state| matches!(state, Inventory::Loading)) {
         return;
     }
-    inventory.set(Inventory::Loading);
-    let Ok(promise) = load.call0(&JsValue::UNDEFINED) else {
-        inventory.set(Inventory::Failed);
-        return;
-    };
+    if !inventory.with_untracked(|state| matches!(state, Inventory::Ready(_, Some(_)))) {
+        inventory.set(Inventory::Loading);
+    }
+    let load = load.clone();
     spawn_local(async move {
-        let result = JsFuture::from(Promise::resolve(&promise))
-            .await
-            .ok()
-            .and_then(|reply| serde_json::from_str(&reply.as_string()?).ok());
-        inventory.set(result.map_or(Inventory::Failed, Inventory::Ready));
+        inventory.set(load_listing(&load).await);
     });
 }
 
@@ -137,7 +174,7 @@ pub(super) fn inventory_panel(
             return;
         }
         let selection = inventory.with_untracked(|state| {
-            let Inventory::Ready(sessions) = state else {
+            let Inventory::Ready(sessions, _) = state else {
                 return None;
             };
             query.with_untracked(|query| {
@@ -167,7 +204,7 @@ pub(super) fn inventory_panel(
                     Inventory::Idle => return None,
                     Inventory::Loading => return Some(view! { <p role="status">"Listing sessions…"</p> }.into_any()),
                     Inventory::Failed => return Some(view! { <p role="alert">"Could not list sessions on the selected tmux route."</p> }.into_any()),
-                    Inventory::Ready(sessions) => sessions,
+                    Inventory::Ready(sessions, _) => sessions,
                 };
                 let matching = query.with(|query| sessions.iter().filter(|session| session.matches(query)).collect::<Vec<_>>());
                 let message = if sessions.is_empty() { "No recognized sessions." }

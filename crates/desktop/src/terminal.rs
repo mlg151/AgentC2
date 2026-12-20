@@ -5,7 +5,7 @@ use std::{
 
 use agentc2_core::{
     companion_gateway::{
-        LaunchAuthorization, LiveTerminal, ObservedTerminal, PhoneLaunchRequest,
+        ConfiguredRoute, LaunchAuthorization, LiveTerminal, ObservedTerminal, PhoneLaunchRequest,
         TerminalActionPermit, Terminals,
     },
     terminal::{RetainedHistory, Route, TerminalHistory, TmuxSession, list_sessions},
@@ -18,14 +18,26 @@ use serde::Serialize;
 use tauri::State;
 use tokio::sync::watch;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(super) enum TerminalPane {
+    A,
+    B,
+}
+
+#[derive(Clone)]
 pub(super) struct Preview {
+    secondary: Arc<Mutex<Option<Terminal>>>,
+    focus_b: Arc<std::sync::atomic::AtomicBool>,
+    // None is the focused pane for commands such as history and session tools.
+    pane: Option<TerminalPane>,
     terminal: Arc<Mutex<Option<Terminal>>>,
     ssh: Option<(String, u16)>,
     pub(super) home: PathBuf,
     // Readers share; attach, detach, and reconnect take it exclusively so a
     // listing can never overlap a selection change.
     listing: Arc<tokio::sync::RwLock<()>>,
-    pub(super) opening_forward: tokio::sync::Mutex<()>,
+    secondary_listing: Arc<tokio::sync::RwLock<()>>,
+    pub(super) opening_forward: Arc<tokio::sync::Mutex<()>>,
     pub(super) terminals: Option<Arc<Terminals>>,
 }
 
@@ -37,6 +49,7 @@ pub(super) struct Startup {
 
 struct Terminal {
     name: String,
+    binding: Option<ConfiguredRoute>,
     attachment: Arc<String>,
     shared: Option<watch::Sender<TerminalObserver>>,
     input: Option<InputHandle>,
@@ -52,6 +65,7 @@ struct Terminal {
 struct DesktopTerminal(Arc<LiveTerminal>);
 
 pub(super) struct ToolScope<'a> {
+    _other: tokio::sync::RwLockReadGuard<'a, ()>,
     _selection: tokio::sync::RwLockReadGuard<'a, ()>,
     _control: Option<TerminalActionPermit>,
 }
@@ -69,33 +83,44 @@ impl Drop for DesktopTerminal {
 /// taken when the guard was installed.
 #[derive(Clone)]
 pub(super) struct GuardView {
+    secondary: Arc<Mutex<Option<Terminal>>>,
+    focus_b: Arc<std::sync::atomic::AtomicBool>,
     route: Option<(String, u16)>,
     slot: Arc<Mutex<Option<Terminal>>>,
     listing: Arc<tokio::sync::RwLock<()>>,
+    secondary_listing: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl GuardView {
-    /// The startup SSH route, if the preview starts on one; `None` for a
-    /// local route.
-    pub(super) fn route(&self) -> Option<&(String, u16)> {
-        self.route.as_ref()
+    /// Read ownership and the actual route together, including a reconnect
+    /// between PTYs. Contention must defer host changes.
+    pub(super) fn ownership(&self) -> (Option<bool>, Option<(String, u16)>) {
+        self.slot_ownership(&self.slot)
     }
 
-    /// Whether a terminal session is attached: `Some(true)`/`Some(false)`
-    /// when the live slot could be read, `None` when it is contended or
-    /// poisoned and the answer is unknown. Callers fail closed on `None`.
-    pub(super) fn attached(&self) -> Option<bool> {
-        match self.slot.try_lock() {
-            Ok(slot) => Some(slot.is_some()),
-            Err(_) => None,
-        }
+    pub(super) fn secondary_ownership(&self) -> (Option<bool>, Option<(String, u16)>) {
+        self.slot_ownership(&self.secondary)
+    }
+
+    fn slot_ownership(
+        &self,
+        slot: &Mutex<Option<Terminal>>,
+    ) -> (Option<bool>, Option<(String, u16)>) {
+        let Ok(slot) = slot.try_lock() else {
+            return (None, None);
+        };
+        let route = slot
+            .as_ref()
+            .and_then(|terminal| terminal.binding.as_ref())
+            .map_or_else(|| self.route.clone(), |binding| binding.ssh.clone());
+        (Some(slot.is_some()), route)
     }
 
     /// Whether a terminal selection change is in flight. Contention is treated
     /// as busy (including a brief reader), so settings saves fail closed rather
     /// than racing a tab that is about to open or close.
     pub(super) fn opening(&self) -> bool {
-        self.listing.try_write().is_err()
+        self.listing.try_write().is_err() || self.secondary_listing.try_write().is_err()
     }
 
     /// Run an action only while the exact attached generation is current. The
@@ -107,8 +132,12 @@ impl GuardView {
         attachment: &Arc<String>,
         action: impl FnOnce() -> T,
     ) -> Result<T, String> {
-        let slot = self
-            .slot
+        let slot = if self.focus_b.load(std::sync::atomic::Ordering::Acquire) {
+            &self.secondary
+        } else {
+            &self.slot
+        };
+        let slot = slot
             .lock()
             .map_err(|_| "Terminal attachment state is unavailable".to_owned())?;
         if !slot
@@ -129,10 +158,41 @@ impl GuardView {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         drop(terminal);
+        let other = self
+            .secondary
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        drop(other);
     }
 }
 
 impl Preview {
+    // Never queue an already-connected pane's snapshot behind another
+    // pane's network handshake. Callers freeze the pane before awaiting.
+    fn pane_listing(&self) -> &tokio::sync::RwLock<()> {
+        match self.selected_pane() {
+            TerminalPane::A => &self.listing,
+            TerminalPane::B => &self.secondary_listing,
+        }
+    }
+
+    fn selected_pane(&self) -> TerminalPane {
+        self.pane.unwrap_or_else(|| {
+            if self.focus_b.load(std::sync::atomic::Ordering::Acquire) {
+                TerminalPane::B
+            } else {
+                TerminalPane::A
+            }
+        })
+    }
+
+    fn in_pane(&self, pane: Option<TerminalPane>) -> Self {
+        let mut view = self.clone();
+        view.pane = Some(pane.unwrap_or_else(|| self.selected_pane()));
+        view
+    }
+
     /// The guard views for the peer-sync apply guard: the slot is shared by
     /// Arc, so the guard reads live attachment state without holding the
     /// preview itself.
@@ -140,17 +200,24 @@ impl Preview {
         GuardView {
             route: self.ssh.clone(),
             slot: Arc::clone(&self.terminal),
+            secondary: Arc::clone(&self.secondary),
+            focus_b: Arc::clone(&self.focus_b),
             listing: Arc::clone(&self.listing),
+            secondary_listing: Arc::clone(&self.secondary_listing),
         }
     }
 
     pub(super) fn new(startup: Startup, home: PathBuf) -> Self {
         Self {
             terminal: Arc::new(Mutex::new(startup.name.map(Terminal::new))),
+            secondary: Arc::default(),
+            focus_b: Arc::default(),
+            pane: None,
             ssh: startup.ssh,
             home,
-            listing: Arc::new(tokio::sync::RwLock::new(())),
-            opening_forward: tokio::sync::Mutex::new(()),
+            listing: Arc::default(),
+            secondary_listing: Arc::default(),
+            opening_forward: Arc::default(),
             terminals: None,
         }
     }
@@ -195,6 +262,40 @@ impl Preview {
             controller: std::sync::Mutex::new(None),
             action_in_flight: Default::default(),
         })
+    }
+
+    /// A scoped view shares the attachment slot, controller and locks. The
+    /// startup host stays fixed for chat and new launches.
+    fn for_key(&self, key: &str) -> Result<Self, String> {
+        let mut view = self.clone();
+        if let (Some(registry), Some((host, _))) = (&self.terminals, key.split_once('/')) {
+            view.ssh = registry
+                .desktop_route(host)
+                .ok_or("The selected session belongs to a different or unavailable host")?
+                .ssh;
+        }
+        Ok(view)
+    }
+
+    pub(super) fn for_attachment(&self) -> Result<Self, String> {
+        let mut view = self.in_pane(None);
+        let binding = view
+            .lock()?
+            .as_ref()
+            .and_then(|terminal| terminal.binding.clone());
+        if let Some(binding) = binding.as_ref() {
+            if self
+                .terminals
+                .as_ref()
+                .and_then(|registry| registry.desktop_route(&binding.id))
+                .as_ref()
+                != Some(binding)
+            {
+                return Err("Terminal host changed; refresh the session list".into());
+            }
+            view.ssh.clone_from(&binding.ssh);
+        }
+        Ok(view)
     }
 
     async fn inventory(&self) -> Result<Vec<TmuxSession>, String> {
@@ -260,6 +361,7 @@ impl Preview {
         mutation: bool,
     ) -> Result<(ToolScope<'_>, String), String> {
         let selection = self.listing.read().await;
+        let other = self.secondary_listing.read().await;
         let state = self.lock()?;
         let terminal = state
             .as_ref()
@@ -276,6 +378,7 @@ impl Preview {
         Ok((
             ToolScope {
                 _selection: selection,
+                _other: other,
                 _control: control,
             },
             terminal.name.clone(),
@@ -284,6 +387,7 @@ impl Preview {
 
     async fn action_scope(&self) -> Result<(ToolScope<'_>, String), String> {
         let selection = self.listing.read().await;
+        let other = self.secondary_listing.read().await;
         let state = self.lock()?;
         let terminal = state.as_ref().ok_or("No terminal session selected")?;
         self.ensure_live_route(terminal)?;
@@ -291,6 +395,7 @@ impl Preview {
         Ok((
             ToolScope {
                 _selection: selection,
+                _other: other,
                 _control: control,
             },
             terminal.name.clone(),
@@ -426,9 +531,12 @@ impl Preview {
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Option<Terminal>>, String> {
-        self.terminal
-            .lock()
-            .map_err(|_| "Terminal preview is unavailable".into())
+        match self.selected_pane() {
+            TerminalPane::A => &self.terminal,
+            TerminalPane::B => &self.secondary,
+        }
+        .lock()
+        .map_err(|_| "Terminal preview is unavailable".into())
     }
 }
 
@@ -1198,14 +1306,22 @@ pub(super) async fn terminal_interrupt(
     bridge: State<'_, Option<super::chat_bridge::ChatBridge>>,
 ) -> Result<(), String> {
     let (_action, name) = preview.action_scope().await?;
-    interrupt_session(&preview, &name, bridge.inner().as_ref()).await
+    let bound = preview.for_attachment()?;
+    // The chat bridge belongs to the startup host. Never dispatch a
+    // replacement placeholder through a different host's worker.
+    let bridge = bridge.inner().as_ref().filter(|_| bound.ssh == preview.ssh);
+    interrupt_session(&bound, &name, bridge).await
 }
 
 /// The deployed stop forgets the session from the workspace: tab, metadata,
 /// and selection entries referencing it are removed so the persisted state
 /// matches the confirmed end state. Provider history (journal, receipts) is
 /// retained, exactly as `Store.forgetSessions` does.
-fn forget_stopped_session(workspace: &Option<crate::WorkspaceHandle>, name: &str) {
+fn forget_stopped_session(
+    workspace: &Option<crate::WorkspaceHandle>,
+    host: Option<&str>,
+    name: &str,
+) {
     let Some(crate::WorkspaceHandle::Store(store)) = workspace else {
         return;
     };
@@ -1213,8 +1329,10 @@ fn forget_stopped_session(workspace: &Option<crate::WorkspaceHandle>, name: &str
         return;
     };
     let references = |key: &str| {
-        key.rsplit_once(':')
-            .is_some_and(|(_, session)| session == name)
+        host.is_none_or(|id| key.split_once('/').is_some_and(|(prefix, _)| prefix == id))
+            && key
+                .rsplit_once(':')
+                .is_some_and(|(_, session)| session == name)
     };
     if let Some(tabs) = document
         .get_mut("tabs")
@@ -1469,6 +1587,9 @@ pub(super) async fn stop_attached(
     bridge: Option<&super::chat_bridge::ChatBridge>,
 ) -> Result<(), String> {
     let (_action, name) = preview.action_scope().await?;
+    let bound = preview.for_attachment()?;
+    let bridge = bridge.filter(|_| bound.ssh == preview.ssh);
+    let preview = bound;
     let ssh = preview.selected_chat_host();
     let helper_cleanup = ssh.is_some() || cfg!(windows);
     let _history_lock = super::session_ops::acquire_history_lock(&preview.route(), &preview.home)?;
@@ -1489,7 +1610,7 @@ pub(super) async fn stop_attached(
                 drop(_history_lock);
             }
             cleanup_stopped_session_hook(ssh.clone(), &preview.home, &name).await?;
-            forget_stopped_session(workspace, &name);
+            forget_stopped_session(workspace, preview.inventory_host().as_deref(), &name);
             return Ok(());
         }
     };
@@ -1550,7 +1671,7 @@ pub(super) async fn stop_attached(
     // Cleanup precedes finalization so a cleanup failure remains retryable.
     cleanup_stopped_session_hook(ssh.clone(), &preview.home, &name).await?;
     let previous = preview.lock()?.take();
-    forget_stopped_session(workspace, &name);
+    forget_stopped_session(workspace, preview.inventory_host().as_deref(), &name);
     if let Some(previous) = previous {
         let _ = tauri::async_runtime::spawn_blocking(move || drop(previous)).await;
     }
@@ -1564,6 +1685,7 @@ pub(super) async fn terminal_rename(
     title: String,
 ) -> Result<(), String> {
     let (_action, name) = preview.action_scope().await?;
+    let preview = preview.for_attachment()?;
     // The deployed rename updates the display title and keeps the session
     // name stable: the session key (inventory id, attachment, resume target)
     // must not change under a rename.
@@ -1585,30 +1707,40 @@ pub(super) async fn terminal_inventory(
     workspace: State<'_, Option<crate::WorkspaceHandle>>,
     oporders: State<'_, Arc<crate::oporders::OpOrders>>,
     qualify: Option<bool>,
-) -> Result<Vec<TmuxSession>, String> {
-    let _listing = preview
-        .listing
-        .try_read()
-        .map_err(|_| "Session refresh already running")?;
-    let sessions = preview.inventory().await;
-    if let Some(crate::WorkspaceHandle::Store(store)) = workspace.inner() {
-        if let Some((target, port)) = preview.selected_chat_host() {
-            oporders
-                .inner()
-                .observe_ssh(Arc::clone(store), sessions.is_ok(), target, port);
-        } else if cfg!(target_os = "linux") {
-            oporders
-                .inner()
-                .observe_local(Arc::clone(store), sessions.is_ok());
+) -> Result<serde_json::Value, String> {
+    let observe = |connected| {
+        if let Some(crate::WorkspaceHandle::Store(store)) = workspace.inner() {
+            if let Some((target, port)) = preview.selected_chat_host() {
+                oporders
+                    .inner()
+                    .observe_ssh(Arc::clone(store), connected, target, port);
+            } else if cfg!(target_os = "linux") {
+                oporders.inner().observe_local(Arc::clone(store), connected);
+            }
         }
+    };
+    if qualify == Some(true)
+        && let Some(registry) = &preview.terminals
+    {
+        let (reachable, sessions) = registry.desktop_inventory().await?;
+        observe(
+            preview
+                .inventory_host()
+                .is_some_and(|host| reachable.contains(&host)),
+        );
+        return Ok(serde_json::json!({ "reachable": reachable, "sessions": sessions }));
     }
+    let _listing = preview.listing.read().await;
+    let _other = preview.secondary_listing.read().await;
+    let sessions = preview.inventory().await;
+    observe(sessions.is_ok());
     let mut sessions = with_activity(&preview, sessions?);
     if qualify == Some(true)
         && let Some(host) = preview.inventory_host()
     {
         qualify_inventory(&mut sessions, &host);
     }
-    Ok(sessions)
+    Ok(serde_json::json!(sessions))
 }
 
 fn qualify_inventory(sessions: &mut [TmuxSession], host: &str) {
@@ -1618,11 +1750,28 @@ fn qualify_inventory(sessions: &mut [TmuxSession], host: &str) {
 }
 
 #[tauri::command]
+pub(super) async fn terminal_focus(
+    preview: State<'_, Preview>,
+    pane: TerminalPane,
+) -> Result<(), String> {
+    let _selection = preview.listing.write().await;
+    preview.focus_b.store(
+        pane == TerminalPane::B,
+        std::sync::atomic::Ordering::Release,
+    );
+    Ok(())
+}
+
+#[tauri::command]
 pub(super) async fn terminal_attach(
     preview: State<'_, Preview>,
     id: String,
-) -> Result<Vec<TmuxSession>, String> {
-    attach_session(&preview, &id, false).await
+    pane: Option<TerminalPane>,
+) -> Result<Option<Vec<TmuxSession>>, String> {
+    let view = preview.in_pane(pane).for_key(&id)?;
+    let rows = attach_session(&view, &id, false).await?;
+    // A single host's attach reply must not replace the fleet inventory.
+    Ok(view.terminals.is_none().then_some(rows))
 }
 
 fn attachment_name<'a>(id: &'a str, host: Option<&str>) -> Result<&'a str, String> {
@@ -1654,6 +1803,35 @@ fn refuse_same_named_anchors_from_unbound_hosts() {
     assert!(attachment_name(&format!("other-host/{name}"), Some("local")).is_err());
 }
 
+#[cfg(test)]
+#[test]
+fn peer_guard_follows_the_attached_route_even_during_reconnect() {
+    let preview = Preview::new(
+        Startup {
+            name: Some("same-name".into()),
+            ssh: Some(("first.invalid".into(), 22)),
+        },
+        ".".into(),
+    );
+    let guard = preview.guard_view();
+    assert_eq!(guard.ownership(), (Some(true), preview.ssh.clone()));
+    let second = ConfiguredRoute {
+        id: "secondary".into(),
+        ssh: Some(("second.invalid".into(), 2222)),
+    };
+    {
+        let mut slot = preview.lock().unwrap();
+        slot.as_mut().unwrap().binding = Some(second.clone());
+        assert_eq!(guard.ownership(), (None, None));
+    }
+    assert_eq!(guard.ownership(), (Some(true), second.ssh));
+    // With no registry to revalidate a binding we must never fall back to
+    // the same name on the original host.
+    assert!(preview.for_attachment().is_err());
+    drop(preview.take_detachable().unwrap());
+    assert_eq!(guard.ownership().0, Some(false));
+}
+
 /// Attach to a live session. `managed` marks an attachment this preview
 /// created, which is what authorizes stopping it; re-attaching to a session
 /// this preview already manages keeps that authority.
@@ -1665,9 +1843,17 @@ async fn attach_session(
     // A selection change waits for an in-flight listing instead of refusing:
     // the attach is the user's action, and a refresh started by that same
     // action must not bounce it.
-    let _listing = preview.listing.write().await;
+    let preview = &preview.in_pane(None);
+    let _listing = preview.pane_listing().write().await;
     let host = preview.inventory_host();
     let id = attachment_name(selection, host.as_deref())?;
+    let same_target = |terminal: &Terminal| {
+        terminal.name == id
+            && terminal
+                .binding
+                .as_ref()
+                .is_none_or(|route| Some(&route.id) == host.as_ref() && route.ssh == preview.ssh)
+    };
     if id.is_empty() || id.len() > 80 {
         return Err("Invalid tmux session name".into());
     }
@@ -1678,10 +1864,18 @@ async fn attach_session(
             .is_some_and(|terminal| terminal.shared.is_some()),
     )?;
     // Never authorize an attachment from a cached workspace row or a caller-supplied route.
-    let mut sessions = preview.inventory().await?;
-    if !sessions
-        .iter()
-        .any(|session| session.id == id && session.state == "live")
+    // The production registry performs its own fresh, generation-bound
+    // probe immediately before opening. Avoid another SSH round trip.
+    let registry = preview.terminals.is_some() && host.is_some();
+    let mut sessions = if registry {
+        Vec::new()
+    } else {
+        preview.inventory().await?
+    };
+    if !registry
+        && !sessions
+            .iter()
+            .any(|session| session.id == id && session.state == "live")
     {
         return Err("Session is not available in the live inventory for this route".into());
     }
@@ -1699,8 +1893,8 @@ async fn attach_session(
     let already_attached = preview
         .lock()?
         .as_ref()
-        .is_some_and(|terminal| terminal.name == id && terminal.observer().is_some());
-    if already_attached {
+        .is_some_and(|terminal| same_target(terminal) && terminal.ready());
+    if already_attached && !registry {
         return Ok(with_activity(preview, sessions));
     }
     // A session this preview created keeps its managed flag across a detach
@@ -1709,14 +1903,40 @@ async fn attach_session(
     let carry = preview
         .lock()?
         .as_ref()
-        .is_some_and(|terminal| terminal.name == id && terminal.managed);
+        .is_some_and(|terminal| same_target(terminal) && terminal.managed);
     let mut terminal = Terminal::new(id.to_owned());
     terminal.managed = managed || carry;
     let live = match (&preview.terminals, host.as_deref()) {
-        (Some(terminals), Some(host)) => Some(terminals.desktop_open(host, id).await?),
+        (Some(terminals), Some(host)) => {
+            // Both slots normally have the same size. Starting the next
+            // client at that size avoids forcing a full TUI reflow twice.
+            let (cols, rows) = preview
+                .lock()?
+                .as_ref()
+                .and_then(Terminal::observer)
+                .map(|display| {
+                    let (cols, rows, _, _) = display.status();
+                    (cols, rows)
+                })
+                .unwrap_or((100, 30));
+            Some(terminals.desktop_open_sized(host, id, cols, rows).await?)
+        }
         _ => None,
     };
     let observer = if let Some(live) = live {
+        if live.configured_route().ssh != preview.ssh {
+            return Err("The terminal host changed; refresh the roster".into());
+        }
+        // Reuse a still-current viewer without releasing its controller.
+        if already_attached
+            && preview
+                .lock()?
+                .as_ref()
+                .and_then(|t| t.live.as_ref())
+                .is_some_and(|current| Arc::ptr_eq(&current.0, &live))
+        {
+            return Ok(sessions);
+        }
         let observer = live.observer();
         terminal.install_live(live);
         observer
@@ -1792,17 +2012,26 @@ async fn wait_until_ready(observer: &TerminalObserver) -> bool {
 }
 
 #[tauri::command]
-pub(super) async fn terminal_detach(preview: State<'_, Preview>) -> Result<(), String> {
+pub(super) async fn terminal_detach(
+    preview: State<'_, Preview>,
+    pane: Option<TerminalPane>,
+) -> Result<(), String> {
+    let preview = preview.in_pane(pane);
     reset_attachment(&preview, false).await
 }
 
 #[tauri::command]
-pub(super) async fn terminal_reconnect(preview: State<'_, Preview>) -> Result<(), String> {
+pub(super) async fn terminal_reconnect(
+    preview: State<'_, Preview>,
+    pane: Option<TerminalPane>,
+) -> Result<(), String> {
+    let preview = preview.in_pane(pane);
     reset_attachment(&preview, true).await
 }
 
 async fn reset_attachment(preview: &Preview, reconnect: bool) -> Result<(), String> {
-    let _selection = preview.listing.write().await;
+    let preview = &preview.in_pane(None);
+    let _selection = preview.pane_listing().write().await;
     if reconnect {
         let shared = preview.lock()?.as_ref().and_then(|terminal| {
             terminal
@@ -1875,6 +2104,9 @@ async fn reset_attachment(preview: &Preview, reconnect: bool) -> Result<(), Stri
 pub(super) async fn terminal_history(
     preview: State<'_, Preview>,
 ) -> Result<RetainedHistory, String> {
+    let _selection = preview.listing.read().await;
+    let _other = preview.secondary_listing.read().await;
+    let preview = preview.for_attachment()?;
     let history = {
         let mut state = preview.lock()?;
         let terminal = state.as_mut().ok_or("No terminal session selected")?;
@@ -1915,8 +2147,11 @@ pub(super) async fn terminal_previews(
 ) -> Result<Vec<PreviewRow>, String> {
     let mut rows = Vec::new();
     let mut requested = Vec::new();
-    let host = preview.inventory_host();
     for key in keys.into_iter().take(16) {
+        let Ok(view) = preview.for_key(&key) else {
+            continue;
+        };
+        let host = view.inventory_host();
         let name = match attachment_name(&key, host.as_deref()) {
             Ok(name) => if key.contains('/') {
                 name
@@ -1943,11 +2178,11 @@ pub(super) async fn terminal_previews(
             });
             continue;
         }
-        requested.push((key, name));
+        requested.push((key, name, view));
     }
-    for (key, name) in requested {
+    for (key, name, preview) in requested {
         let sampled_at = sampled_at();
-        let row = match TerminalHistory::new(preview.route(), &name, &preview.home) {
+        let row = match TerminalHistory::preview(preview.route(), &name, &preview.home) {
             Ok(history) => match history.capture().await {
                 Ok(capture) => PreviewRow {
                     key,
@@ -1978,6 +2213,7 @@ impl Terminal {
     fn new(name: String) -> Self {
         Self {
             name,
+            binding: None,
             attachment: Arc::new(agentc2_core::launch::new_command_id()),
             shared: None,
             input: None,
@@ -1991,6 +2227,7 @@ impl Terminal {
     }
 
     fn install_live(&mut self, live: Arc<LiveTerminal>) {
+        self.binding = Some(live.configured_route().clone());
         live.desktop_claim();
         self.live = Some(DesktopTerminal(live));
     }
@@ -2087,7 +2324,7 @@ impl Terminal {
     /// already ensured it outside the guard.
     fn subscribe_snapshot(&mut self) -> Result<Subscription, SubscribeError> {
         match self.observer() {
-            Some(observer) => observer.subscribe(),
+            Some(observer) => observer.subscribe_viewport(),
             // `ensure_stream` ran just before this under the same guard, so a
             // missing stream means the selection changed underneath us.
             None => Err(SubscribeError::Closed(-1)),
@@ -2167,12 +2404,25 @@ pub(super) struct Batch {
 pub(super) async fn terminal_snapshot(
     preview: State<'_, Preview>,
     workspace: State<'_, Option<crate::WorkspaceHandle>>,
+    pane: Option<TerminalPane>,
+    expected_key: Option<String>,
 ) -> Result<Snapshot, String> {
+    let preview = preview.in_pane(pane);
     let _selection = if preview.terminals.is_some() {
-        Some(preview.listing.write().await)
+        Some(preview.pane_listing().write().await)
     } else {
         None
     };
+    let preview = preview.for_attachment()?;
+    if let Some(expected) = expected_key.as_deref() {
+        let state = preview.lock()?;
+        if let Some(session) = state.as_ref() {
+            let host = session.binding.as_ref().map(|binding| binding.id.as_str());
+            if attachment_name(expected, host)? != session.name {
+                return Err("The pane changed before its snapshot was ready".into());
+            }
+        }
+    }
     let auto_forward = match workspace.inner() {
         Some(crate::WorkspaceHandle::Snapshot(snapshot)) => {
             host_auto_forward(&snapshot.settings, preview.route())
@@ -2255,7 +2505,12 @@ pub(super) async fn terminal_snapshot(
 }
 
 #[tauri::command]
-pub(super) async fn terminal_poll(preview: State<'_, Preview>) -> Result<Batch, String> {
+pub(super) async fn terminal_poll(
+    preview: State<'_, Preview>,
+    pane: Option<TerminalPane>,
+    attachment: Option<String>,
+) -> Result<Batch, String> {
+    let preview = preview.in_pane(pane);
     use std::sync::atomic::{AtomicU8, Ordering};
     static TRACE_POLL: AtomicU8 = AtomicU8::new(0);
     if trace_pty_enabled() && TRACE_POLL.fetch_or(1, Ordering::Relaxed) & 1 == 0 {
@@ -2274,6 +2529,12 @@ pub(super) async fn terminal_poll(preview: State<'_, Preview>) -> Result<Batch, 
         Err(error) => return Err(error),
     };
     let terminal = state.as_mut().ok_or("No preview session configured")?;
+    if attachment
+        .as_deref()
+        .is_some_and(|token| token != terminal.attachment.as_str())
+    {
+        return Err("Terminal attachment changed before polling".into());
+    }
     let view = terminal
         .view
         .as_ref()
@@ -2361,7 +2622,9 @@ pub(super) async fn terminal_input(
     preview: State<'_, Preview>,
     attachment: String,
     bytes: Vec<u8>,
+    pane: Option<TerminalPane>,
 ) -> Result<(), String> {
+    let preview = preview.in_pane(pane);
     if bytes.len() > 16 * 1024 {
         return Err("Terminal input exceeds 16 KiB".into());
     }
@@ -2378,7 +2641,9 @@ pub(super) async fn terminal_resize(
     attachment: String,
     cols: u16,
     rows: u16,
+    pane: Option<TerminalPane>,
 ) -> Result<(), String> {
+    let preview = preview.in_pane(pane);
     let mut state = preview.lock()?;
     if let Some(terminal) = state.as_ref() {
         preview.ensure_live_route(terminal)?;
@@ -2390,7 +2655,9 @@ pub(super) async fn terminal_resize(
 pub(super) async fn terminal_take(
     preview: State<'_, Preview>,
     attachment: String,
+    pane: Option<TerminalPane>,
 ) -> Result<(), String> {
+    let preview = preview.in_pane(pane);
     let state = preview.lock()?;
     let terminal = state
         .as_ref()
@@ -3061,6 +3328,29 @@ print(json.dumps({"ok": True, "result": {"name": result_name, "action": "cleanup
     }
 
     #[test]
+    fn room_slots_keep_separate_clients_across_focus_changes() {
+        let preview = Preview::new(Startup::default(), ".".into());
+        let a = preview.in_pane(Some(TerminalPane::A));
+        let b = preview.in_pane(Some(TerminalPane::B));
+        *a.lock().unwrap() = Some(Terminal::new("alpha".into()));
+        *b.lock().unwrap() = Some(Terminal::new("beta".into()));
+        let first = a.lock().unwrap().as_ref().unwrap().attachment.clone();
+        let second = b.lock().unwrap().as_ref().unwrap().attachment.clone();
+        let guard = preview.guard_view();
+        assert!(guard.with_attachment("alpha", &first, || ()).is_ok());
+        assert!(guard.with_attachment("beta", &second, || ()).is_err());
+        preview
+            .focus_b
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(guard.with_attachment("beta", &second, || ()).is_ok());
+        assert!(guard.with_attachment("alpha", &first, || ()).is_err());
+        assert_eq!(a.lock().unwrap().as_ref().unwrap().name, "alpha");
+        assert_eq!(b.lock().unwrap().as_ref().unwrap().name, "beta");
+        guard.close_forwards();
+        assert!(a.lock().unwrap().is_none() && b.lock().unwrap().is_none());
+    }
+
+    #[test]
     fn companion_attachment_guard_fences_same_name_reconnect() {
         let preview = Preview::new(
             Startup {
@@ -3094,7 +3384,17 @@ print(json.dumps({"ok": True, "result": {"name": result_name, "action": "cleanup
         assert!(!view.opening());
         let listing = preview.listing.write().await;
         assert!(view.opening());
+        let a = preview.in_pane(Some(TerminalPane::A));
+        let b = preview.in_pane(Some(TerminalPane::B));
+        assert!(a.pane_listing().try_write().is_err());
+        let second = b
+            .pane_listing()
+            .try_write()
+            .expect("B can snapshot while A opens");
         drop(listing);
+        assert!(view.opening());
+        assert!(a.pane_listing().try_write().is_ok());
+        drop(second);
         assert!(!view.opening());
     }
 

@@ -1,5 +1,5 @@
 import init, { mount_preview, mount_situation_room, mount_overwatch, mount_orchestration } from './.generated/agentc2_ui.js';
-import { invoke, startTerminal } from './terminal.js';
+import { invoke, startTerminal, mountRoomTerminal } from './terminal.js';
 
 const startup = document.querySelector('#startup');
 if (typeof window.__AGENTC2_DESKTOP_TITLE === 'string') document.title = window.__AGENTC2_DESKTOP_TITLE;
@@ -708,7 +708,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
       ? window.__AGENTC2_INITIAL_SESSION
       : '';
     try {
-      mount_situation_room(startTerminal,
+      mount_situation_room(mountRoomTerminal,
       () => invoke('terminal_inventory', { qualify: true }).then(JSON.stringify),
       (keys) => invoke('terminal_previews', { keys }).then(JSON.stringify),
       (layout) => invoke('workspace_save_layout', { layout: typeof layout === 'string' ? JSON.parse(layout) : layout }),

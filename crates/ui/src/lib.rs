@@ -408,7 +408,7 @@ pub fn mount_preview(
                 Closure::<dyn FnMut(bool)>::new(move |allowed| can_attach.set(allowed));
             let set_rows = Closure::<dyn FnMut(String)>::new(move |rows: String| {
                 if let Ok(sessions) = serde_json::from_str::<Vec<Session>>(&rows) {
-                    inventory.set(Inventory::Ready(sessions));
+                    inventory.set(Inventory::Ready(sessions, None));
                 }
             });
             let set_can_detach = Closure::<dyn FnMut(bool, bool)>::new(move |detach, reconnect| {
@@ -1026,11 +1026,7 @@ pub fn mount_situation_room(
     );
     mount_to_body(move || {
         let status = RwSignal::new(String::from("Loading situation room…"));
-        let terminal = NodeRef::<html::Div>::new();
         let inventory = RwSignal::new(Inventory::Idle);
-        let can_attach = RwSignal::new(false);
-        let can_detach = RwSignal::new(false);
-        let can_reconnect = RwSignal::new(false);
         let (mut initial_tabs, mut initial_situation, selected) =
             situation_room::restored_layout(&workspace.get_untracked());
         let selection = RwSignal::new(if !initial_session.is_empty() {
@@ -1047,46 +1043,6 @@ pub fn mount_situation_room(
             TerminalAction::Open
         });
         refresh_inventory(inventory, &load_inventory);
-
-        // The same terminal effect the preview shell uses: the focused pane
-        // hosts the one live xterm attachment.
-        Effect::new(move |_| {
-            let Some(container) = terminal.get() else {
-                return;
-            };
-            let set_status = Closure::<dyn FnMut(String)>::new(move |message| status.set(message));
-            let set_can_attach =
-                Closure::<dyn FnMut(bool)>::new(move |allowed| can_attach.set(allowed));
-            let set_rows = Closure::<dyn FnMut(String)>::new(move |rows: String| {
-                if let Ok(sessions) = serde_json::from_str::<Vec<Session>>(&rows) {
-                    inventory.set(Inventory::Ready(sessions));
-                }
-            });
-            let set_can_detach = Closure::<dyn FnMut(bool, bool)>::new(move |detach, reconnect| {
-                can_detach.set(detach);
-                can_reconnect.set(reconnect);
-            });
-            let selected = selection.with(|action| match action {
-                TerminalAction::Open => JsValue::UNDEFINED,
-                TerminalAction::Detach => JsValue::NULL,
-                TerminalAction::Reconnect => JsValue::TRUE,
-                TerminalAction::Attach(id) => JsValue::from_str(id),
-            });
-            if start_terminal
-                .call6(
-                    &JsValue::UNDEFINED,
-                    container.as_ref(),
-                    &set_status.into_js_value(),
-                    &set_can_attach.into_js_value(),
-                    &set_can_detach.into_js_value(),
-                    &selected,
-                    &set_rows.into_js_value(),
-                )
-                .is_err()
-            {
-                status.set("Could not initialize xterm".into());
-            }
-        });
 
         let bridge = situation_room::Bridge {
             load_inventory: load_inventory.clone(),
@@ -1108,7 +1064,6 @@ pub fn mount_situation_room(
             dirty: RwSignal::new(false),
             query: RwSignal::new(String::new()),
             provider: RwSignal::new(String::from("all")),
-            state: RwSignal::new(String::from("all")),
             pinned_only: RwSignal::new(false),
             host: RwSignal::new(String::new()),
             overwatch_open: RwSignal::new(false),
@@ -1128,12 +1083,8 @@ pub fn mount_situation_room(
         situation_room::situation_room(
             workspace,
             inventory,
-            terminal,
+            start_terminal,
             selection,
-            can_attach,
-            can_detach,
-            can_reconnect,
-            status,
             bridge,
             room,
         )

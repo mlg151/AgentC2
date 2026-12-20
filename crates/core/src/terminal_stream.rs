@@ -20,8 +20,16 @@ use crate::terminal_mirror::{Mirror, Redraw, RedrawError};
 const CHUNK_BYTES: usize = 4096;
 const QUEUE_CAPACITY: usize = 64;
 const MAX_SUBSCRIBERS: usize = 16;
-const STARTUP_MARKERS: [&[u8]; 2] = [b"\x1b[?1049h", b"\x1b[?1h\x1b="];
-const STARTUP_TAIL: usize = 7; // longest marker minus one
+const STARTUP_MARKERS: &[&[u8]] = &[
+    b"\x1b[?1049h",
+    b"\x1b[?1h\x1b=",
+    // Windows ConPTY can consume both smcup and smkx, repainting the
+    // screen itself. tmux's xterm title-stack push survives that repaint.
+    // Do not accept the console's initial clear, title or cursor query.
+    #[cfg(windows)]
+    b"\x1b[22;0;0t",
+];
+const STARTUP_TAIL: usize = b"\x1b[22;0;0t".len() - 1;
 
 /// One instruction for the thread that owns the PTY attachment.
 #[derive(Debug)]
@@ -159,6 +167,10 @@ impl Output {
     }
 
     fn subscribe(&mut self) -> Result<Subscription, SubscribeError> {
+        self.subscribe_display(true)
+    }
+
+    fn subscribe_display(&mut self, history: bool) -> Result<Subscription, SubscribeError> {
         if let Some(code) = self.exit_code {
             return Err(SubscribeError::Closed(code));
         }
@@ -167,7 +179,12 @@ impl Output {
         if self.subscribers.len() == MAX_SUBSCRIBERS {
             return Err(SubscribeError::AtCapacity);
         }
-        let snapshot = self.mirror.redraw().map_err(SubscribeError::Snapshot)?;
+        let snapshot = if history {
+            self.mirror.redraw()
+        } else {
+            self.mirror.viewport()
+        }
+        .map_err(SubscribeError::Snapshot)?;
         let (send, events) = sync_channel(QUEUE_CAPACITY);
         let lease = Arc::new(());
         self.subscribers.push((Arc::downgrade(&lease), send));
@@ -267,7 +284,7 @@ impl Output {
                     } else {
                         "waiting"
                     },
-                    found.map_or("-", |index| if index == 0 { "smcup" } else { "smkx" }),
+                    found.map_or("-", |index| ["smcup", "smkx", "title-stack"][index]),
                     self.startup_tail.as_ref().map_or(0, Vec::len),
                 );
             }
@@ -328,6 +345,12 @@ pub struct TerminalObserver(Arc<Mutex<Output>>);
 impl TerminalObserver {
     pub fn subscribe(&self) -> Result<Subscription, SubscribeError> {
         self.0.lock().unwrap().subscribe()
+    }
+
+    /// Start the desktop at the current screen and sequence. The separate
+    /// history command and companion subscriptions retain scrollback.
+    pub fn subscribe_viewport(&self) -> Result<Subscription, SubscribeError> {
+        self.0.lock().unwrap().subscribe_display(false)
     }
 
     /// Subscribe to future closure; use status for the current state.
