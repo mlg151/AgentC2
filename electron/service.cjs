@@ -23,7 +23,7 @@ const { assertDispatchScope } = require('./centcom-dispatch.cjs');
 const { fingerprint } = require('./centcom-contract.cjs');
 const { Chats } = require('./chat.cjs');
 const { commanderFacade, routeCommanderCommands } = require('./commander.cjs');
-const { createScheduledJobs } = require('./scheduled-jobs.cjs');
+const { createScheduledJobs, managedNameForLaunch } = require('./scheduled-jobs.cjs');
 
 function createService({ directory, home, specopsDirectory, centcomDirectory }) {
   const events = new EventEmitter();
@@ -121,7 +121,7 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
       for (const session of sessions) if (session.key.startsWith(`${session.hostId}/tmux:`)) session.outputActivity = terminals.activity(session.id, session.hostId);
       attention.resolveRequests(sessions.filter((s) => !s.stale).flatMap((s) => s.resolvedRequestIds || []));
       attention.update(sessions.filter((s) => !s.stale));
-      scheduledJobs.observe(sessions.filter((s) => !s.stale));
+      scheduledJobs.observe(sessions);
       const raised = loopBreaker.observe(sessions.filter((s) => !s.stale));
       for (const fault of raised) {
         const item = { id: crypto.randomUUID(), sessionKey: fault.sessionKey, hostId: fault.sessionKey.split('/')[0], title: sessions.find((s) => s.key === fault.sessionKey)?.title || fault.sessionKey, provider: 'claude', createdAt: fault.at, acknowledged: false, signature: `loop:${fault.id}`, kind: 'failed', confidence: 'confirmed', detail: `${fault.detail}. ${fault.label}. Review the fault before resuming.` };
@@ -360,7 +360,7 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
     if (isolated && (isTerminal || input.conversationId || input.agentId || !/^[a-f0-9]{32}$/.test(isolated.operationId || '') || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(isolated.slug || '') || typeof isolated.repository !== 'string' || isolated.repository.length > 4096 || typeof isolated.baseRef !== 'string' || isolated.baseRef.length > 200)) throw new Error('Invalid isolated task');
     const payload = {
       action: isolated ? 'worktree_launch' : 'create', provider, transport,
-      ...(!isolated && transport === 'chat' ? { managedName: `hq-${crypto.createHash('sha256').update(input.launchId || crypto.randomUUID()).digest('hex').slice(0, 12)}` } : {}),
+      ...(!isolated && transport === 'chat' ? { managedName: managedNameForLaunch(input.launchId || crypto.randomUUID()) } : {}),
       ...(transport === 'chat' ? { sourceDigest: chatDigest, chatFiles, allowUpgrade: true } : {}),
       ...(input.model ? { model: String(input.model).slice(0, 200) } : {}),
       cwd: String(input.cwd || '').slice(0, 4096), title: String(input.title || '').slice(0, 100),

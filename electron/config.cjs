@@ -251,7 +251,9 @@ class Store extends EventEmitter {
     // the O_EXCL commit lock serializes writers across processes, and sections
     // this patch does not touch are reloaded from disk instead of trusted from
     // a cache that may be stale — a completed Rust save must not be clobbered
-    // by this process's older view.
+    // by this process's older view. Functional patches reload every saved
+    // section so their mutations can be applied to the latest state.
+    const functional = typeof patch === 'function';
     this.acquireCommitLock();
     try {
       const data = { ...this.data };
@@ -265,14 +267,20 @@ class Store extends EventEmitter {
         try {
           const saved = JSON.parse(fs.readFileSync(this.file, 'utf8'));
           for (const key of Object.keys(saved)) {
-            if (!Object.hasOwn(patch, key)) data[key] = saved[key];
+            if (functional || !Object.hasOwn(patch, key)) data[key] = saved[key];
           }
         } catch {
           // An unreadable main file keeps the cached data (the deployed
           // behavior) instead of failing the update.
         }
       }
-      const next = { ...data, ...patch };
+      const changes = functional ? patch(data) : patch;
+      if (functional && changes == null) {
+        this.data = data;
+        this.identity = current;
+        return;
+      }
+      const next = { ...data, ...changes };
       const temporary = this.file + '.tmp';
       fs.writeFileSync(temporary, JSON.stringify(next, null, 2), { mode: 0o600 });
       fs.renameSync(temporary, this.file);

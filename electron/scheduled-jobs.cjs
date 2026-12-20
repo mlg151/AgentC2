@@ -61,16 +61,26 @@ function nextSchedule(input, after = new Date()) {
   const { parsed } = parseCron(schedule.expression);
   const [minutes, hours, days, months, weekdays] = parsed;
   const dayRestricted = !days.wildcard, weekdayRestricted = !weekdays.wildcard;
-  let candidate = new Date(Math.floor(date.getTime() / MINUTE) * MINUTE + MINUTE);
-  // A yearly cron can be nearly a year away; bound the search to one leap year.
-  for (let index = 0; index < 527040; index++) {
-    const dayMatches = days.values.has(candidate.getUTCDate());
-    const weekdayMatches = weekdays.values.has(candidate.getUTCDay());
+  const start = new Date(Math.floor(date.getTime() / MINUTE) * MINUTE + MINUTE);
+  const firstDay = Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate());
+  const allowedHours = [...hours.values].sort((a, b) => a - b);
+  const allowedMinutes = [...minutes.values].sort((a, b) => a - b);
+  // Search calendar days, not every minute: valid leap-day schedules can be
+  // eight years away across a non-leap century. One 400-year Gregorian cycle
+  // is sufficient to distinguish a rare valid date from an impossible one.
+  for (let index = 0; index <= 146097; index++) {
+    const day = new Date(firstDay + index * 86400000);
+    if (!months.values.has(day.getUTCMonth() + 1)) continue;
+    const dayMatches = days.values.has(day.getUTCDate());
+    const weekdayMatches = weekdays.values.has(day.getUTCDay());
     const calendarDay = dayRestricted && weekdayRestricted ? dayMatches || weekdayMatches : dayMatches && weekdayMatches;
-    if (minutes.values.has(candidate.getUTCMinutes()) && hours.values.has(candidate.getUTCHours()) && months.values.has(candidate.getUTCMonth() + 1) && calendarDay) return candidate;
-    candidate = new Date(candidate.getTime() + MINUTE);
+    if (!calendarDay) continue;
+    for (const hour of allowedHours) for (const minute of allowedMinutes) {
+      const candidate = new Date(Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate(), hour, minute));
+      if (candidate.getTime() >= start.getTime()) return candidate;
+    }
   }
-  throw new Error('Cron expression has no occurrence in the next year');
+  throw new Error('Cron expression has no occurrence in the next 400 years');
 }
 function validateScheduledJob(job, hosts, presets) {
   if (!job || typeof job !== 'object' || Array.isArray(job) || !ID.test(job.id)) throw new Error('Invalid scheduled job');
@@ -82,16 +92,20 @@ function validateScheduledJob(job, hosts, presets) {
 function validDate(value) { return typeof value === 'string' && Number.isFinite(Date.parse(value)); }
 function validateScheduledState(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || !value.nextRuns || typeof value.nextRuns !== 'object' || Array.isArray(value.nextRuns) || !Array.isArray(value.runs) || value.runs.length > 200) throw new Error('Invalid saved scheduled job state');
-  const nextRuns = {};
+  const entries = [];
   for (const [id, at] of Object.entries(value.nextRuns).slice(0, 50)) {
     if (!ID.test(id) || !validDate(at)) throw new Error('Invalid scheduled job run timestamp');
-    nextRuns[id] = at;
+    entries.push([id, at]);
   }
   const runs = value.runs.map((run) => {
-    if (!run || typeof run !== 'object' || !ID.test(run.id) || !ID.test(run.jobId) || !ID.test(run.hostId) || !PROVIDERS.includes(run.provider) || !['running', 'completed', 'failed'].includes(run.status) || !validDate(run.startedAt) || (run.finishedAt !== null && !validDate(run.finishedAt)) || (run.exitCode !== null && (!Number.isInteger(run.exitCode) || run.exitCode < 0 || run.exitCode > 255)) || (run.durationMs !== null && (!Number.isSafeInteger(run.durationMs) || run.durationMs < 0)) || (run.sessionKey !== null && (typeof run.sessionKey !== 'string' || run.sessionKey.length > 300))) throw new Error('Invalid saved scheduled job run');
-    return { id: run.id, jobId: run.jobId, jobName: text(run.jobName, 100), hostId: run.hostId, provider: run.provider, sessionKey: run.sessionKey, status: run.status, exitCode: run.exitCode, startedAt: run.startedAt, finishedAt: run.finishedAt, durationMs: run.durationMs, error: text(run.error || '', 500) };
+    if (!run || typeof run !== 'object' || Array.isArray(run) || !ID.test(run.id) || !ID.test(run.jobId) || !ID.test(run.hostId) || !PROVIDERS.includes(run.provider) || !['running', 'unknown', 'uncertain', 'completed', 'failed'].includes(run.status) || !validDate(run.startedAt) || (run.finishedAt !== null && !validDate(run.finishedAt)) || (run.exitCode !== null && (!Number.isInteger(run.exitCode) || run.exitCode < 0 || run.exitCode > 255)) || (run.durationMs !== null && (!Number.isSafeInteger(run.durationMs) || run.durationMs < 0)) || (run.sessionKey !== null && (typeof run.sessionKey !== 'string' || run.sessionKey.length > 300)) || (run.launchId !== undefined && !/^[a-f0-9]{32}$/.test(run.launchId)) || (run.retryBlocked !== undefined && typeof run.retryBlocked !== 'boolean')) throw new Error('Invalid saved scheduled job run');
+    return { id: run.id, jobId: run.jobId, jobName: text(run.jobName, 100), hostId: run.hostId, provider: run.provider, sessionKey: run.sessionKey, status: run.status, exitCode: run.exitCode, startedAt: run.startedAt, finishedAt: run.finishedAt, durationMs: run.durationMs, error: text(run.error || '', 500), ...(run.launchId === undefined ? {} : { launchId: run.launchId }), ...(run.retryBlocked ? { retryBlocked: true } : {}) };
   });
-  return { nextRuns, runs };
+  // Object.fromEntries creates own data properties, including for __proto__.
+  return { nextRuns: Object.fromEntries(entries), runs };
+}
+function managedNameForLaunch(launchId) {
+  return `hq-${crypto.createHash('sha256').update(launchId).digest('hex').slice(0, 12)}`;
 }
 
 function createScheduledJobs({ store, events, create, inventory, getHost, now = Date.now }) {
@@ -99,96 +113,168 @@ function createScheduledJobs({ store, events, create, inventory, getHost, now = 
   const signatures = new Map((store.data.settings.scheduledJobs || []).map((job) => [job.id, JSON.stringify([job.enabled, job.hostId, job.presetId, job.prompt, job.schedule])]));
   let tick = null;
   const state = () => store.data.scheduledState;
-  function saveState(next) {
-    store.save('scheduledState', next);
-    events.emit('scheduled:updated', next.runs);
+  const active = (run) => ['running', 'unknown', 'uncertain'].includes(run.status) || run.retryBlocked === true;
+  function updateState(mutator) {
+    let result = null;
+    store.update((data) => {
+      const current = validateScheduledState(data.scheduledState || { nextRuns: {}, runs: [] });
+      const next = mutator(current, data);
+      if (next === null) return null;
+      result = validateScheduledState(next);
+      return { scheduledState: result };
+    });
+    if (!result) return state();
+    events.emit('scheduled:updated', result.runs);
     events.emit('state:updated');
+    return result;
   }
-  function saveRuns(runs) { saveState({ ...state(), runs: runs.slice(0, 200) }); }
-  function updateRun(id, patch) {
-    saveRuns(state().runs.map((run) => run.id === id ? { ...run, ...patch } : run));
+  function updateRun(id, patch, recover = false) {
+    updateState((current) => {
+      let found = false;
+      const runs = current.runs.map((run) => {
+        const eligible = ['running', 'unknown', 'uncertain'].includes(run.status) || (recover && run.status === 'failed' && run.retryBlocked);
+        if (run.id !== id || !eligible) return run;
+        found = true;
+        const recovered = run.status === 'failed' && run.retryBlocked;
+        return { ...run, ...(recovered ? { status: 'running', retryBlocked: undefined, error: '', finishedAt: null, durationMs: null } : {}), ...patch };
+      });
+      return found ? { ...current, runs } : null;
+    });
+    return state().runs.find((run) => run.id === id) || null;
   }
   function notifyOutcome(run, status, error = '') {
-    if (run.sessionKey && store.data.attention.some((item) => item.sessionKey === run.sessionKey && item.kind === status)) return;
-    const item = { id: crypto.randomUUID(), sessionKey: run.sessionKey || `${run.hostId}/tmux:${run.id}`, hostId: run.hostId, title: run.jobName, provider: run.provider, createdAt: run.finishedAt || new Date(now()).toISOString(), acknowledged: false, signature: `scheduled:${run.id}:${status}`, kind: status, confidence: 'confirmed', detail: status === 'completed' ? 'Scheduled job completed. Review the result in the session output.' : `Scheduled job failed: ${error || 'the provider reported a failure'}` };
-    store.save('attention', [item, ...store.data.attention].slice(-500));
+    const kind = status === 'uncertain' ? 'unknown' : status;
+    const signature = `scheduled:${run.id}:${status}`;
+    const item = { id: crypto.randomUUID(), sessionKey: run.sessionKey || `${run.hostId}/tmux:${run.id}`, hostId: run.hostId, title: run.jobName, provider: run.provider, createdAt: run.finishedAt || new Date(now()).toISOString(), acknowledged: false, signature, kind, confidence: ['unknown', 'uncertain'].includes(status) ? 'unknown' : run.retryBlocked ? 'inferred' : 'confirmed', detail: status === 'completed' ? 'Scheduled job completed. Review the result in the session output.' : status === 'uncertain' ? `Scheduled job delivery is uncertain: ${error || 'inspect the session inventory'}. Automatic retry is blocked.` : `Scheduled job failed: ${error || 'the provider reported a failure'}${run.retryBlocked ? ' Automatic retry is blocked until the session is reconciled.' : ''}` };
+    let inserted = false;
+    store.update((data) => {
+      const attention = Array.isArray(data.attention) ? data.attention : [];
+      if (attention.some((old) => old.signature === signature || (run.sessionKey && old.sessionKey === run.sessionKey && old.kind === kind))) return null;
+      inserted = true;
+      return { attention: [item, ...attention].slice(0, 500) };
+    });
+    if (!inserted) return;
     events.emit('state:updated');
     void inventory().catch(() => {});
   }
-  async function runJob(job) {
+  function newRun(job, startedMs) {
+    const preset = store.data.settings.presets.find((item) => item.id === job.presetId);
+    return { id: crypto.randomUUID(), jobId: job.id, jobName: job.name, hostId: job.hostId, provider: preset?.provider || 'codex', sessionKey: null, status: 'running', exitCode: null, startedAt: new Date(startedMs).toISOString(), finishedAt: null, durationMs: null, error: '', launchId: crypto.randomBytes(16).toString('hex') };
+  }
+  function finishLaunch(run, status, cause) {
+    const finishedMs = now(), error = String(cause?.message || cause).slice(0, 500);
+    const updated = updateRun(run.id, { status, exitCode: null, finishedAt: new Date(finishedMs).toISOString(), durationMs: Math.max(0, finishedMs - Date.parse(run.startedAt)), error, retryBlocked: status === 'uncertain' ? true : undefined }, true);
+    if (updated) notifyOutcome(updated, status, error);
+  }
+  async function runJob(job, run) {
     if (flights.has(job.id)) return;
     flights.add(job.id);
-    const startedMs = now();
-    const preset = store.data.settings.presets.find((item) => item.id === job.presetId);
-    const run = { id: crypto.randomUUID(), jobId: job.id, jobName: job.name, hostId: job.hostId, provider: preset?.provider || 'codex', sessionKey: null, status: 'running', exitCode: null, startedAt: new Date(startedMs).toISOString(), finishedAt: null, durationMs: null, error: '' };
-    saveRuns([run, ...state().runs.filter((item) => item.id !== run.id)]);
     try {
-      if (!preset) throw new Error('Launch preset is unavailable');
-      getHost(job.hostId);
-      const created = await create({ provider: preset.provider, presetId: job.presetId, hostId: job.hostId, cwd: preset.cwd, title: `${job.name} · ${run.startedAt}`, instructions: job.prompt, launchId: crypto.randomBytes(16).toString('hex') });
-      if (!created?.name || !/^hq-[a-f0-9]{12}$/.test(created.name)) throw new Error('Remote launch did not return a managed session');
-      updateRun(run.id, { sessionKey: `${job.hostId}/tmux:${created.name}` });
-    } catch (cause) {
-      const finishedMs = now(), error = String(cause?.message || cause).slice(0, 500), finishedAt = new Date(finishedMs).toISOString();
-      updateRun(run.id, { status: 'failed', exitCode: null, finishedAt, durationMs: Math.max(0, finishedMs - startedMs), error });
-      notifyOutcome({ ...run, status: 'failed', finishedAt, error }, 'failed', error);
+      let preset;
+      try {
+        const latest = store.data.settings.scheduledJobs.find((item) => item.id === job.id);
+        if (!latest?.enabled) throw new Error('Scheduled job is disabled');
+        preset = store.data.settings.presets.find((item) => item.id === job.presetId);
+        if (!preset) throw new Error('Launch preset is unavailable');
+        getHost(job.hostId);
+      } catch (cause) { finishLaunch(run, 'failed', cause); return; }
+      try {
+        const created = await create({ provider: preset.provider, presetId: job.presetId, hostId: job.hostId, cwd: preset.cwd, title: `${job.name} · ${run.startedAt}`, instructions: job.prompt, launchId: run.launchId });
+        if (!created?.name || !/^hq-[a-f0-9]{12}$/.test(created.name)) throw new Error('Remote launch did not return a managed session');
+        updateRun(run.id, { sessionKey: `${job.hostId}/tmux:${created.name}` }, true);
+      } catch (cause) {
+        const uncertain = cause?.uncertain === true || !cause?.beforeMutation;
+        finishLaunch(run, uncertain ? 'uncertain' : 'failed', cause);
+      }
     } finally { flights.delete(job.id); }
   }
   async function runDue() {
     if (tick) return tick;
     tick = (async () => {
+      // Reconcile schedules first, then claim each due run in the same locked
+      // update that advances nextRuns. Other Store instances therefore cannot
+      // launch a duplicate while this process is awaiting the remote create.
+      updateState((current, data) => {
+        const jobs = data.settings.scheduledJobs || [];
+        const nextRuns = Object.assign(Object.create(null), current.nextRuns);
+        const ids = new Set(jobs.map((job) => job.id));
+        let changed = false;
+        for (const id of Object.keys(nextRuns)) if (!ids.has(id) || !jobs.find((job) => job.id === id)?.enabled) { delete nextRuns[id]; changed = true; }
+        for (const job of jobs) {
+          const signature = JSON.stringify([job.enabled, job.hostId, job.presetId, job.prompt, job.schedule]);
+          if (signatures.get(job.id) !== signature) {
+            signatures.set(job.id, signature);
+            if (Object.hasOwn(nextRuns, job.id)) { delete nextRuns[job.id]; changed = true; }
+          }
+          if (job.enabled && !Object.hasOwn(nextRuns, job.id)) { nextRuns[job.id] = nextSchedule(job.schedule, new Date(now())).toISOString(); changed = true; }
+        }
+        return changed ? { ...current, nextRuns: Object.fromEntries(Object.entries(nextRuns)) } : null;
+      });
       const jobs = store.data.settings.scheduledJobs || [];
-      const nextRuns = { ...state().nextRuns };
-      const ids = new Set(jobs.map((job) => job.id));
-      let changed = false;
-      for (const id of Object.keys(nextRuns)) if (!ids.has(id) || !jobs.find((job) => job.id === id)?.enabled) { delete nextRuns[id]; changed = true; }
       for (const job of jobs) {
-        const signature = JSON.stringify([job.enabled, job.hostId, job.presetId, job.prompt, job.schedule]);
-        if (signatures.get(job.id) !== signature) { signatures.set(job.id, signature); if (nextRuns[job.id]) { delete nextRuns[job.id]; changed = true; } }
-        if (job.enabled && !nextRuns[job.id]) { nextRuns[job.id] = nextSchedule(job.schedule, new Date(now())).toISOString(); changed = true; }
-      }
-      if (changed) saveState({ ...state(), nextRuns });
-      const current = state();
-      const active = new Set(current.runs.filter((run) => run.status === 'running').map((run) => run.jobId));
-      const due = jobs.filter((job) => job.enabled && nextRuns[job.id] && Date.parse(nextRuns[job.id]) <= now() && !active.has(job.id));
-      for (const job of due) {
-        const latest = store.data.settings.scheduledJobs.find((item) => item.id === job.id);
-        if (!latest?.enabled) continue;
-        nextRuns[job.id] = nextSchedule(latest.schedule, new Date(now())).toISOString();
-        saveState({ ...state(), nextRuns });
-        await runJob(latest);
+        let claimed = null;
+        const dueMs = now();
+        updateState((current, data) => {
+          const latest = data.settings.scheduledJobs.find((item) => item.id === job.id);
+          const nextRuns = Object.assign(Object.create(null), current.nextRuns);
+          if (!latest?.enabled || !Object.hasOwn(nextRuns, latest.id) || Date.parse(nextRuns[latest.id]) > dueMs || current.runs.some((run) => run.jobId === latest.id && active(run))) return null;
+          const run = newRun(latest, dueMs);
+          nextRuns[latest.id] = nextSchedule(latest.schedule, new Date(dueMs)).toISOString();
+          claimed = { job: latest, run };
+          return { nextRuns: Object.fromEntries(Object.entries(nextRuns)), runs: [run, ...current.runs].slice(0, 200) };
+        });
+        if (claimed) await runJob(claimed.job, claimed.run);
       }
     })().finally(() => { tick = null; });
     return tick;
   }
-  function observe(sessions) {
-    let changed = false;
-    const finished = [];
-    const runs = state().runs.map((run) => {
-      if (run.status !== 'running' || !run.sessionKey) return run;
-      const session = sessions.find((item) => item.key === run.sessionKey);
-      if (!session) return run;
-      let outcome = null;
-      if (session.exitCode !== undefined && session.exitCode !== null) outcome = { status: Number(session.exitCode) === 0 ? 'completed' : 'failed', exitCode: Number(session.exitCode) };
-      else {
-        if (session.transport === 'chat') {
-          const event = [...(session.events || [])].reverse().find((item) => ['completed', 'failed'].includes(item.kind));
-          if (event) outcome = { status: event.kind === 'completed' ? 'completed' : 'failed', exitCode: event.kind === 'completed' ? 0 : 1 };
+  function observe(sessions = []) {
+    const finished = [], currentMs = now(), fresh = sessions.filter((session) => !session.stale);
+    updateState((current) => {
+      let changed = false;
+      const runs = current.runs.map((run) => {
+        if (!active(run) && !(run.status === 'failed' && run.retryBlocked)) return run;
+        if (run.status === 'failed' && !run.retryBlocked) return run;
+        if (flights.has(run.jobId) && ['running', 'unknown'].includes(run.status)) return run;
+        const expectedName = run.launchId ? managedNameForLaunch(run.launchId) : null;
+        const expectedKey = expectedName ? `${run.hostId}/tmux:${expectedName}` : null;
+        let session = run.sessionKey ? fresh.find((item) => item.key === run.sessionKey) : expectedKey ? fresh.find((item) => item.key === expectedKey || item.id === expectedName) : null;
+        if (!session && ((run.sessionKey && sessions.some((item) => item.key === run.sessionKey && item.stale)) || (expectedName && sessions.some((item) => item.stale && (item.key === expectedKey || item.id === expectedName))))) return run;
+        if (!session && ['uncertain', 'failed'].includes(run.status)) return run;
+        if (!session) {
+          const failed = { ...run, status: 'failed', exitCode: null, finishedAt: new Date(currentMs).toISOString(), durationMs: Math.max(0, currentMs - Date.parse(run.startedAt)), error: 'Scheduled run has no session in the latest inventory; inspect before retrying', retryBlocked: true };
+          finished.push(failed); changed = true;
+          return failed;
         }
-        if (!outcome && session.state === 'exited') outcome = { status: 'failed', exitCode: null, error: 'Session exited without a confirmed status' };
-      }
-      if (!outcome) return run;
-      const finishedMs = now(); changed = true;
-      const finishedRun = { ...run, ...outcome, finishedAt: new Date(finishedMs).toISOString(), durationMs: Math.max(0, finishedMs - Date.parse(run.startedAt)) };
-      finished.push(finishedRun);
-      return finishedRun;
+        let currentRun = run;
+        if (!run.sessionKey || run.status === 'failed' || run.status === 'uncertain' || (run.status === 'unknown' && session.state !== 'exited')) {
+          currentRun = { ...run, sessionKey: session.key, status: 'running', retryBlocked: undefined, error: '', finishedAt: null, durationMs: null };
+          changed = true;
+        }
+        let outcome = null;
+        if (session.exitCode !== undefined && session.exitCode !== null) outcome = { status: Number(session.exitCode) === 0 ? 'completed' : 'failed', exitCode: Number(session.exitCode) };
+        else {
+          if (session.transport === 'chat') {
+            const event = [...(session.events || [])].reverse().find((item) => ['completed', 'failed'].includes(item.kind));
+            if (event) outcome = { status: event.kind === 'completed' ? 'completed' : 'failed', exitCode: event.kind === 'completed' ? 0 : 1 };
+          }
+          if (!outcome && session.state === 'exited') outcome = { status: 'unknown', exitCode: null, error: 'Session exited without a confirmed status' };
+        }
+        if (!outcome) return currentRun;
+        if (outcome.status === 'unknown') {
+          if (currentRun === run && run.status === 'unknown' && run.error === outcome.error) return run;
+          changed = true;
+          return { ...currentRun, ...outcome, finishedAt: null, durationMs: null, retryBlocked: undefined };
+        }
+        const finishedRun = { ...currentRun, ...outcome, finishedAt: new Date(currentMs).toISOString(), durationMs: Math.max(0, currentMs - Date.parse(currentRun.startedAt)), error: outcome.status === 'failed' ? outcome.error || (currentRun.status === 'unknown' ? 'Provider reported a failed turn' : currentRun.error) || 'Provider reported a failed turn' : '', retryBlocked: undefined };
+        finished.push(finishedRun); changed = true;
+        return finishedRun;
+      });
+      return changed ? { ...current, runs } : null;
     });
-    if (changed) {
-      saveRuns(runs);
-      for (const run of finished) notifyOutcome(run, run.status, run.error);
-    }
+    for (const run of finished) notifyOutcome(run, run.status, run.error);
   }
   return { runDue, observe, runs: () => state().runs, state };
 }
 
-module.exports = { createScheduledJobs, nextSchedule, validateSchedule, validateScheduledJob, validateScheduledState };
+module.exports = { createScheduledJobs, managedNameForLaunch, nextSchedule, validateSchedule, validateScheduledJob, validateScheduledState };
