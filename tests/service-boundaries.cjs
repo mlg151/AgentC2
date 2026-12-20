@@ -211,6 +211,22 @@ async function permissionsAndDiffs() {
     assert.deepEqual(await service.flashDecide(desktop, input), { accepted: true }); await service.flashQueue();
     for (const operation of [null, '', 'g'.repeat(32)]) assert.throws(() => service.archiveWorktree('default', operation), /Invalid worktree operation ID/);
     assert.deepEqual(await service.archiveWorktree('default', operationId), { accepted: true });
+    const checkpoint = { hostId: 'default', name, operationId }, checkpointId = 'e'.repeat(32);
+    const checkpointCallCount = fixture.calls.length;
+    for (const value of [null, {}, { ...checkpoint, name: '' }, { ...checkpoint, operationId: '' }]) assert.throws(() => service.checkpointRequest(value, 'checkpoint_list'), /Invalid worktree checkpoint request/);
+    assert.throws(() => service.checkpointRequest(checkpoint, 'unknown'), /Invalid worktree checkpoint request/);
+    for (const summary of [null, 'x'.repeat(201)]) assert.throws(() => service.checkpointRequest({ ...checkpoint, summary }, 'checkpoint_create'), /Invalid checkpoint summary/);
+    for (const id of [null, 'bad']) assert.throws(() => service.checkpointRequest({ ...checkpoint, checkpointId: id }, 'checkpoint_restore'), /Invalid checkpoint ID/);
+    assert.equal(fixture.calls.length, checkpointCallCount, 'Rejected checkpoints must not spawn remote work');
+    for (const [action, input, expected] of [
+      ['checkpoint_list', checkpoint, { action: 'checkpoint_list', name, operationId }],
+      ['checkpoint_create', checkpoint, { action: 'checkpoint_create', name, operationId, summary: 'Manual checkpoint' }],
+      ['checkpoint_create', { ...checkpoint, summary: 'Before agent turn' }, { action: 'checkpoint_create', name, operationId, summary: 'Before agent turn' }],
+      ['checkpoint_restore', { ...checkpoint, checkpointId }, { action: 'checkpoint_restore', name, operationId, checkpointId }],
+    ]) {
+      assert.deepEqual(await service.checkpointRequest(input, action), { accepted: true });
+      assert.deepEqual(fixture.calls.at(-1).payload, expected);
+    }
     const diff = { hostId: 'default', name, operationId, fileId, revision: 'c'.repeat(64), hunkId: 'd'.repeat(64), operation: 'stage' };
     for (const value of [null, {}, { ...diff, name: '' }, { ...diff, operationId: '' }]) assert.throws(() => adapters.diffRequest(desktop, value, 'diff_files'), /Invalid worktree diff request/);
     assert.throws(() => adapters.diffRequest(desktop, diff, 'unknown'), /Invalid worktree diff request/);

@@ -146,6 +146,7 @@ export type DiffHunkInput = DiffScope & (
   { operation: 'push' | 'pr'; headCommit: string; base?: string; title?: string; body?: string }
 );
 export interface DiffReviewResult { changed?: boolean; pushed?: boolean; headCommit?: string; number?: number; url?: string; repo?: string; statusCheckRollup?: PullRequest['statusCheckRollup'] }
+export interface WorktreeCheckpoint { id: string; operationId: string; createdAt: string; summary: string; commit: string }
 export interface DiffFile { id: string; path: string; staged: boolean; unstaged: boolean; untracked: boolean }
 export interface DiffHunk { id: string; text: string; actionable: boolean }
 export interface DiffDetail { revision: string; staged: DiffHunk[]; unstaged: DiffHunk[]; summary: string; binary: boolean; large: boolean }
@@ -372,6 +373,9 @@ export interface AgentHQApi {
   diffFiles(input: DiffScope): Promise<DiffFile[]>;
   diffDetail(input: DiffScope & { fileId: string }): Promise<DiffDetail>;
   diffHunk(input: DiffHunkInput): Promise<DiffReviewResult>;
+  listCheckpoints?(input: DiffScope): Promise<WorktreeCheckpoint[]>;
+  createCheckpoint?(input: DiffScope & { summary: string }): Promise<WorktreeCheckpoint>;
+  restoreCheckpoint?(input: DiffScope & { checkpointId: string }): Promise<{ restored: string; safetyCheckpoint: string; changed: true }>;
   interrupt(name: string, hostId?: string): Promise<void>;
   interruptFaults(): Promise<{ sessionKey: string; status: string; result?: string }[]>;
   resetFault(key: string): Promise<boolean>;

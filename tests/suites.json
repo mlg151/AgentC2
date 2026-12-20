@@ -191,6 +191,11 @@
       "group": "linux-web"
     },
     {
+      "id": "checkpoints.ui.e2e",
+      "file": "tests/checkpoints.ui.e2e.cjs",
+      "group": "linux-web"
+    },
+    {
       "id": "main-contract",
       "file": "tests/main-contract.cjs",
       "group": "core"
@@ -559,6 +564,11 @@
       "id": "worktree-review.e2e",
       "file": "tests/worktree-review.e2e.cjs",
       "group": "linux-ui"
+    },
+    {
+      "id": "worktree-checkpoints-python",
+      "file": "tests/worktree-checkpoints.py",
+      "group": "linux-python"
     },
     {
       "id": "provider-telemetry-python",
