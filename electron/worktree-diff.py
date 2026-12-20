@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import re
 import selectors
 import stat
 import subprocess
@@ -146,10 +147,12 @@ def diff_file(record, file):
             raw = b"".join(lines[start:end])
             hunks.append({"id": hashlib.sha256(number.to_bytes(4, "big") + raw).hexdigest(), "text": raw.decode("utf-8", "replace"), "actionable": not mode and not binary})
         return header, hunks, binary, mode
-    staged_header, staged_hunks, staged_binary, _ = parse(staged)
+    staged_header, staged_hunks, staged_binary, staged_mode = parse(staged)
+    for hunk in staged_hunks:
+        hunk["actionable"] = hunk["actionable"] and not staged_mode
     unstaged_header, unstaged_hunks, unstaged_binary, mode = parse(unstaged)
     summary = (unstaged_header or staged_header).decode("utf-8", "replace")[:4000]
-    return {"revision": revision, "staged": staged_hunks, "unstaged": unstaged_hunks, "summary": summary, "binary": staged_binary or unstaged_binary, "large": False, "header": unstaged_header, "mode": mode}
+    return {"revision": revision, "staged": staged_hunks, "unstaged": unstaged_hunks, "summary": summary, "binary": staged_binary or unstaged_binary, "large": False, "header": unstaged_header, "stagedHeader": staged_header, "mode": mode}
 
 
 def diff_detail(payload):
@@ -158,40 +161,98 @@ def diff_detail(payload):
     if not file:
         raise ValueError("Changed file is unavailable; refresh the diff")
     result = diff_file(record, file)
-    return {key: value for key, value in result.items() if key not in ("header", "mode")}
+    return {key: value for key, value in result.items() if key not in ("header", "stagedHeader", "mode")}
 
 
 def diff_hunk_action(payload):
     action = payload.get("operation")
-    if action not in ("stage", "revert"):
+    if action not in ("stage", "unstage", "revert"):
         raise ValueError("Invalid hunk action")
     record = diff_unit(payload)
     file = next((item for item in diff_paths(record) if item["id"] == payload.get("fileId")), None)
-    if not file or not file["unstaged"]:
-        raise ValueError("Unstaged file is unavailable; refresh the diff")
+    staged = action == "unstage"
+    if not file or not file["staged" if staged else "unstaged"]:
+        raise ValueError(("Staged" if staged else "Unstaged") + " file is unavailable; refresh the diff")
     detail = diff_file(record, file)
     if detail["large"] or detail["binary"] or detail["revision"] != payload.get("revision"):
         raise ValueError("The diff changed; refresh before acting")
-    selected = next((item for item in detail["unstaged"] if item["id"] == payload.get("hunkId")), None)
+    hunks = detail["staged" if staged else "unstaged"]
+    selected = next((item for item in hunks if item["id"] == payload.get("hunkId")), None)
     if not selected or not selected["actionable"]:
         raise ValueError("This hunk cannot be changed here")
     # Recompute raw bytes instead of accepting a patch supplied by the renderer.
     option = ["--no-ext-diff", "--no-textconv", "--no-renames", "--unified=3", "--", file["raw"]]
-    source = diff_git(record, ["diff", *option])
+    source_args = ["diff", "--cached", *option] if staged else ["diff", *option]
+    source = diff_git(record, source_args)
     lines = source.splitlines(keepends=True)
     positions = [index for index, line in enumerate(lines) if line.startswith(b"@@ ")]
+    header = detail["stagedHeader" if staged else "header"]
     for number, start in enumerate(positions):
         end = positions[number + 1] if number + 1 < len(positions) else len(lines)
         raw = b"".join(lines[start:end])
         if hashlib.sha256(number.to_bytes(4, "big") + raw).hexdigest() == selected["id"]:
-            patch = detail["header"] + raw
+            patch = header + raw
             break
     else:
         raise ValueError("Hunk changed; refresh before acting")
     if diff_file(record, file)["revision"] != payload["revision"]:
         raise ValueError("The diff changed; refresh before acting")
-    args = ["apply", "--cached", "--check"] if action == "stage" else ["apply", "--reverse", "--check"]
+    if staged:
+        args = ["apply", "--cached", "--reverse", "--check"]
+    else:
+        args = ["apply", "--cached", "--check"] if action == "stage" else ["apply", "--reverse", "--check"]
     diff_git(record, args, patch, limit=10_000)
-    args = ["apply", "--cached"] if action == "stage" else ["apply", "--reverse"]
+    if staged:
+        args = ["apply", "--cached", "--reverse"]
+    else:
+        args = ["apply", "--cached"] if action == "stage" else ["apply", "--reverse"]
     diff_git(record, args, patch, limit=10_000)
     return {"changed": True}
+
+
+def review_action(payload):
+    """Commit, push, or open a PR for the same owned worktree reviewed above."""
+    operation = payload.get("operation")
+    if operation not in ("commit", "push", "pr"):
+        raise ValueError("Invalid worktree review action")
+    reviewed = payload.get("headCommit")
+    if not isinstance(reviewed, str) or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", reviewed):
+        raise ValueError("A full reviewed HEAD commit is required")
+    record = diff_unit(payload)
+    if operation == "commit":
+        message = payload.get("message")
+        if not isinstance(message, str) or not message.strip() or len(message) > 4000 or "\0" in message:
+            raise ValueError("Enter a commit message between 1 and 4000 characters")
+        staged = diff_git(record, ["diff", "--cached", "--name-only", "-z"], limit=DIFF_LIMIT)
+        if not staged.strip(b"\0"):
+            raise ValueError("Stage at least one hunk before committing")
+    # Check the exact pre-mutation HEAD, including immediately before commit.
+    head = diff_git(record, ["rev-parse", "HEAD"], limit=1000).decode("ascii").strip()
+    if not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", head) or head != reviewed:
+        raise ValueError("Worktree HEAD changed; review the commit before continuing")
+    if operation == "commit":
+        diff_git(record, ["commit", "-m", message], limit=10_000)
+        head = diff_git(record, ["rev-parse", "HEAD"], limit=1000).decode("ascii").strip()
+        if not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", head):
+            raise ValueError("Git did not return a full commit")
+        return {"changed": True, "headCommit": head}
+    if operation == "push":
+        diff_git(record, ["push", "--set-upstream", "origin", record["branch"]], limit=10_000)
+        return {"changed": True, "pushed": True, "headCommit": head}
+    title = payload.get("title")
+    body = payload.get("body") or title
+    base = payload.get("base") or ""
+    if not isinstance(title, str) or not title.strip() or len(title) > 250 or "\0" in title:
+        raise ValueError("Enter a pull request title between 1 and 250 characters")
+    if not isinstance(body, str) or len(body) > 20000 or "\0" in body or not isinstance(base, str) or len(base) > 250 or "\0" in base:
+        raise ValueError("Invalid pull request body or base branch")
+    origin = diff_git(record, ["remote", "get-url", "origin"], limit=4000).decode("utf-8", "replace").strip().removesuffix(".git")
+    match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+/[^/]+)", origin)
+    if not match:
+        raise ValueError("The worktree origin must be a GitHub repository")
+    repo = match[1]
+    result = github_request({"repo": repo, "operation": "pr_create", "repository": record["path"], "branch": record["branch"], "base": base, "title": title.strip(), "body": body, "headCommit": head})
+    result = {**result, "repo": repo}
+    record["pullRequest"] = {**result, "headCommit": head, "headRefName": record["branch"]}
+    worktree_save(record)
+    return result

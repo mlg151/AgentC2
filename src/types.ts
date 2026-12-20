@@ -3,6 +3,18 @@ export type { ChatProvider, ChatSessionState, ChatCommandState, ChatCapabilities
 export type Provider = 'codex' | 'claude' | 'antigravity' | 'opencode' | 'terminal';
 export interface ProviderTelemetry { status: 'reported' | 'stale' | 'unknown' | 'unsupported'; sampledAt: string | null; source: string | null; context: { usedTokens: number; capacityTokens: number; percent: number } | null; totalTokens: number | null; tokensPerMinute: number | null; costUsd: number | null; costBasis: string | null }
 
+export interface PullRequest {
+  number: number;
+  url: string;
+  repo: string;
+  headCommit?: string;
+  headRefName?: string;
+  baseRefName?: string;
+  state?: string;
+  isDraft?: boolean;
+  statusCheckRollup?: { name?: string; state?: string; status?: string; conclusion?: string }[];
+}
+
 export interface Session {
   specops?: { id: string; state: string; breadcrumb: string };
   key: string;
@@ -42,6 +54,7 @@ export interface Session {
   branch?: string | null;
   repository?: string | null;
   worktreeOperation?: string;
+  pullRequest?: PullRequest;
   outputActivity?: number[];
   activity?: 'engaged' | 'idle' | 'halted' | 'fault';
   contextPercent?: number | null;
@@ -127,6 +140,12 @@ export interface CreateInput {
 
 export interface WorktreeRecord { transport?: 'chat' | 'terminal'; operationId: string; repository?: string; baseRef?: string; baseCommit?: string; branch?: string; path?: string; name?: string; provider?: Provider; slug?: string; title?: string; presetName?: string; hasInstructions?: boolean; sitrepSource?: { version: 1; hostId: string; operationId: string; name: string; repository: string; revision: string }; state: string; status: { exists?: boolean; active?: boolean; owned: boolean; dirty?: boolean | null; merged?: boolean | null } }
 export interface DiffScope { hostId: string; name: string; operationId: string }
+export type DiffHunkInput = DiffScope & (
+  { fileId: string; revision: string; hunkId: string; operation: 'stage' | 'unstage' | 'revert' } |
+  { operation: 'commit'; message: string; headCommit: string } |
+  { operation: 'push' | 'pr'; headCommit: string; base?: string; title?: string; body?: string }
+);
+export interface DiffReviewResult { changed?: boolean; pushed?: boolean; headCommit?: string; number?: number; url?: string; repo?: string; statusCheckRollup?: PullRequest['statusCheckRollup'] }
 export interface DiffFile { id: string; path: string; staged: boolean; unstaged: boolean; untracked: boolean }
 export interface DiffHunk { id: string; text: string; actionable: boolean }
 export interface DiffDetail { revision: string; staged: DiffHunk[]; unstaged: DiffHunk[]; summary: string; binary: boolean; large: boolean }
@@ -352,7 +371,7 @@ export interface AgentHQApi {
   archiveWorktree(hostId: string, operationId: string): Promise<WorktreeRecord>;
   diffFiles(input: DiffScope): Promise<DiffFile[]>;
   diffDetail(input: DiffScope & { fileId: string }): Promise<DiffDetail>;
-  diffHunk(input: DiffScope & { fileId: string; revision: string; hunkId: string; operation: 'stage' | 'revert' }): Promise<{ changed: true }>;
+  diffHunk(input: DiffHunkInput): Promise<DiffReviewResult>;
   interrupt(name: string, hostId?: string): Promise<void>;
   interruptFaults(): Promise<{ sessionKey: string; status: string; result?: string }[]>;
   resetFault(key: string): Promise<boolean>;

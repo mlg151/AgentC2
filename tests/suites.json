@@ -551,6 +551,16 @@
       "group": "linux-python"
     },
     {
+      "id": "worktree-review-python",
+      "file": "tests/worktree-review.py",
+      "group": "linux-python"
+    },
+    {
+      "id": "worktree-review.e2e",
+      "file": "tests/worktree-review.e2e.cjs",
+      "group": "linux-ui"
+    },
+    {
       "id": "provider-telemetry-python",
       "file": "tests/provider-telemetry.py",
       "group": "linux-python"

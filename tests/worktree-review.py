@@ -1,0 +1,135 @@
+"""Mocked Git/GitHub boundaries for the unified worktree review flow."""
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+from helpers.python_sources import exec_sources
+
+root = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("diff_fixtures", Path(__file__).with_name("worktree-diff.py"))
+fixtures = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fixtures)
+spec = importlib.util.spec_from_file_location("github", root / "electron/github.py")
+github = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(github)
+
+
+class ReviewActions(unittest.TestCase):
+    def setUp(self):
+        self.scope = {"__name__": "review_fixture"}
+        exec_sources(self.scope, root / "electron/worktree-diff.py")
+        self.record = {"operationId": "a" * 32, "name": "hq-111111111111", "path": "/fixture/worktree", "repository": "/fixture/repo", "branch": "agentc2/review-fixture"}
+        self.scope["diff_unit"] = lambda _payload: self.record
+        self.scope["worktree_save"] = Mock()
+        self.scope["github_request"] = Mock(return_value={"number": 7, "url": "https://github.com/owner/repo/pull/7", "state": "OPEN", "statusCheckRollup": []})
+        self.calls = []
+        self.head = "c" * 40
+        def git(_record, args, *_positional, **_kwargs):
+            self.calls.append(args)
+            if args[0] == "diff":
+                return b"changes.txt\0"
+            if args[0] == "rev-parse":
+                return self.head.encode() + b"\n"
+            if args[0] == "remote":
+                return b"git@github.com:owner/repo.git\n"
+            return b""
+        self.scope["diff_git"] = git
+
+    def request(self, operation, **values):
+        return self.scope["review_action"]({**self.record, "operation": operation, **values})
+
+    def test_commit_push_and_pr_use_owned_record_and_mocked_boundaries(self):
+        committed = self.request("commit", message="Review fixture changes", headCommit=self.head)
+        self.assertEqual(committed["headCommit"], self.head)
+        self.assertIn(["commit", "-m", "Review fixture changes"], self.calls)
+        pushed = self.request("push", headCommit=self.head)
+        self.assertTrue(pushed["pushed"])
+        self.assertIn(["push", "--set-upstream", "origin", self.record["branch"]], self.calls)
+        opened = self.request("pr", headCommit=self.head, title="Review fixture", body="Reviewed fixture", base="main")
+        self.assertEqual(opened["url"], "https://github.com/owner/repo/pull/7")
+        self.assertEqual(opened["repo"], "owner/repo", "The drawer needs the repository to record the new PR")
+        self.assertEqual(self.scope["github_request"].call_args[0][0]["operation"], "pr_create")
+        self.assertEqual(self.scope["worktree_save"].call_count, 1)
+        self.assertEqual(self.record["pullRequest"]["repo"], "owner/repo")
+        before = len(self.calls)
+        with self.assertRaisesRegex(ValueError, "HEAD changed"):
+            self.request("push", headCommit="d" * 40)
+        self.assertEqual(len(self.calls), before + 1, "A stale HEAD is rejected before any push")
+
+    def test_empty_staged_diff_and_invalid_messages_do_not_commit(self):
+        self.scope["diff_git"] = lambda _record, args, *_args, **_kwargs: b"" if args[0] == "diff" else b""
+        with self.assertRaisesRegex(ValueError, "Stage at least one hunk"):
+            self.request("commit", message="No staged changes", headCommit=self.head)
+        with self.assertRaisesRegex(ValueError, "commit message"):
+            self.request("commit", message="", headCommit=self.head)
+
+    def test_review_actions_require_a_full_matching_reviewed_head(self):
+        for operation, values in (("commit", {"message": "Review fixture"}), ("push", {}), ("pr", {"title": "Review fixture"})):
+            for head in (None, "", "a" * 39, "a" * 41, "A" * 40):
+                with self.subTest(operation=operation, head=head):
+                    self.calls.clear()
+                    with self.assertRaisesRegex(ValueError, "full reviewed HEAD"):
+                        self.request(operation, headCommit=head, **values)
+                    self.assertEqual(self.calls, [], "Invalid evidence must not reach Git")
+        self.calls.clear()
+        with self.assertRaisesRegex(ValueError, "HEAD changed"):
+            self.request("commit", message="Review fixture", headCommit="d" * 40)
+        self.assertNotIn(["commit", "-m", "Review fixture"], self.calls, "A stale pre-commit HEAD must not commit")
+        self.scope["github_request"].assert_not_called()
+
+
+class GithubPrCreate(unittest.TestCase):
+    @patch.object(github.subprocess, "run")
+    def test_pr_create_validates_origin_and_uses_argv(self, run):
+        calls = []
+        def execute(args, **_kwargs):
+            calls.append(args)
+            if args[0] == "git" and "get-url" in args:
+                return subprocess.CompletedProcess(args, 0, "git@github.com:owner/repo.git\n", "")
+            if args[0] == "git" and "rev-parse" in args:
+                return subprocess.CompletedProcess(args, 0, "a" * 40 + "\n" + "a" * 40 + "\n", "")
+            if args[0] == "git":
+                return subprocess.CompletedProcess(args, 0, "", "")
+            if args[1:3] == ["api", "repos/owner/repo"]:
+                return subprocess.CompletedProcess(args, 0, json.dumps({"default_branch": "main"}), "")
+            if args[1:3] == ["pr", "create"]:
+                return subprocess.CompletedProcess(args, 0, json.dumps({"number": 7, "url": "https://github.com/owner/repo/pull/7"}), "")
+            raise AssertionError(args)
+        run.side_effect = execute
+        with tempfile.TemporaryDirectory() as repository:
+            result = github.github_request({"repo": "owner/repo", "operation": "pr_create", "repository": repository, "branch": "feature/review", "base": "", "title": "Review fixture", "body": "Reviewed", "headCommit": "a" * 40})
+        self.assertEqual(result["url"], "https://github.com/owner/repo/pull/7")
+        self.assertEqual(result["repo"], "owner/repo")
+        create = next(args for args in calls if args[1:3] == ["pr", "create"])
+        self.assertIn("main", create)
+        self.assertIn("feature/review", create)
+        self.assertNotIn("shell", create)
+
+    @patch.object(github.subprocess, "run")
+    def test_pr_create_rejects_wrong_origin_before_gh_mutation(self, run):
+        run.return_value = subprocess.CompletedProcess([], 0, "git@github.com:other/project.git\n", "")
+        with tempfile.TemporaryDirectory() as repository:
+            with self.assertRaisesRegex(ValueError, "origin"):
+                github.github_request({"repo": "owner/repo", "operation": "pr_create", "repository": repository, "branch": "feature/review", "title": "Review", "body": "Reviewed", "headCommit": "a" * 40})
+        self.assertFalse(any(args[1:3] == ["pr", "create"] for args, _ in run.call_args_list))
+
+    @patch.object(github.subprocess, "run")
+    def test_pr_create_rejects_an_unreviewed_head_before_gh_mutation(self, run):
+        def execute(args, **_kwargs):
+            if args[0] == "git" and "get-url" in args:
+                return subprocess.CompletedProcess(args, 0, "git@github.com:owner/repo.git\n", "")
+            if args[0] == "git" and "rev-parse" in args:
+                return subprocess.CompletedProcess(args, 0, "b" * 40 + "\n" + "b" * 40 + "\n", "")
+            raise AssertionError(args)
+        run.side_effect = execute
+        with tempfile.TemporaryDirectory() as repository:
+            with self.assertRaisesRegex(ValueError, "checkout and pull request head"):
+                github.github_request({"repo": "owner/repo", "operation": "pr_create", "repository": repository, "branch": "feature/review", "title": "Review", "body": "Reviewed", "headCommit": "a" * 40})
+        self.assertFalse(any(args[1:3] == ["pr", "create"] for args, _ in run.call_args_list))
+
+
+if __name__ == "__main__":
+    unittest.main()

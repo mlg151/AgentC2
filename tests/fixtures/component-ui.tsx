@@ -10,6 +10,8 @@ import { KeyboardHelp } from '../../src/components/KeyboardHelp';
 import { ChatModelSelector } from '../../src/components/ChatModelSelector';
 import { PeerSyncSettings } from '../../src/components/PeerSyncSettings';
 import { CentcomDialog } from '../../src/components/CentcomDialog';
+import { DiffDrawer } from '../../src/components/DiffDrawer';
+import { SessionPane } from '../../src/components/SessionPane';
 import '../../src/styles.css';
 
 // Render production components with a controlled IPC boundary. No SSH,
@@ -36,7 +38,7 @@ function FocusFixture({ onClose, empty = false, restoreFocus, wide = false, disa
 function KeyboardFixture(props) { return <KeyboardHelp {...props} onSave={(value) => window.invokeBridge('saveShortcuts', value)} />; }
 function DeleteFixture(props) { return <DeleteSessionDialog {...props} onDeleted={() => { window.invokeBridge('deleted'); window.qaUnmount(); }} />; }
 function ModelFixture(props) { return <ChatModelSelector {...props} onChange={(value) => window.invokeBridge('modelChange', value)} />; }
-const components = { history: HistorySearch, settings: SettingsDialog, centcom: CentcomDialog, peers: PeerSyncSettings, modal: FocusFixture, keyboard: KeyboardFixture, model: ModelFixture, provider: ProviderMark, delete: DeleteFixture };
+const components = { history: HistorySearch, settings: SettingsDialog, centcom: CentcomDialog, peers: PeerSyncSettings, modal: FocusFixture, keyboard: KeyboardFixture, model: ModelFixture, provider: ProviderMark, delete: DeleteFixture, diff: DiffDrawer, session: SessionPane };
 window.qaMount = (name, props = {}) => {
   const close = () => { window.invokeBridge('closed'); root.render(<p>Dialog closed</p>); };
   const Component = components[name];

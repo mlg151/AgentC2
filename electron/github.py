@@ -69,6 +69,41 @@ def github_request(payload):
                 gh("pr", "ready", pr_number, "--repo", repo, json_output=False)
             pr["isDraft"] = False
         return pr
+    if operation == "pr_create":
+        repository_path = payload.get("repository")
+        branch = payload.get("branch")
+        base = payload.get("base") or ""
+        title = payload.get("title")
+        body = payload.get("body")
+        head_commit = payload.get("headCommit")
+        if not isinstance(repository_path, str) or not Path(repository_path).is_absolute():
+            raise ValueError("Choose an absolute repository path")
+        if not isinstance(branch, str) or not branch or branch.startswith("-") or len(branch) > 250 or "\0" in branch:
+            raise ValueError("Invalid pull request head branch")
+        if not isinstance(base, str) or len(base) > 250 or base.startswith("-") or "\0" in base:
+            raise ValueError("Invalid pull request base branch")
+        if not isinstance(title, str) or not title.strip() or len(title) > 250 or "\0" in title:
+            raise ValueError("Invalid pull request title")
+        if not isinstance(body, str) or len(body) > 20000 or "\0" in body:
+            raise ValueError("Invalid pull request body")
+        if not isinstance(head_commit, str) or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", head_commit):
+            raise ValueError("A full local commit is required")
+        origin = subprocess.run(["git", "-C", repository_path, "remote", "get-url", "origin"], capture_output=True, text=True, timeout=10)
+        remote = origin.stdout.strip().removesuffix(".git")
+        match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+/[^/]+)", remote)
+        if origin.returncode or not match or match[1].lower() != repo.lower():
+            raise ValueError("Selected checkout origin must match the GitHub repository")
+        checked = subprocess.run(["git", "-C", repository_path, "rev-parse", "HEAD", branch + "^{commit}"], capture_output=True, text=True, timeout=10)
+        if checked.returncode or checked.stdout.splitlines() != [head_commit, head_commit]:
+            raise ValueError("The reviewed commit must be the checkout and pull request head")
+        metadata = gh("api", "repos/" + repo)
+        base = base or metadata["default_branch"]
+        created = gh("pr", "create", "--repo", repo, "--base", base, "--head", branch, "--title", title.strip(), "--body", body, "--json", "url,number")
+        number_value = created.get("number")
+        url = created.get("url")
+        if not isinstance(number_value, int) or not isinstance(url, str) or url != f"https://github.com/{repo}/pull/{number_value}":
+            raise ValueError("GitHub returned an invalid pull request")
+        return {"number": number_value, "url": url, "repo": repo, "state": "OPEN", "isDraft": False, "headRefOid": head_commit, "headRefName": branch, "baseRefName": base, "statusCheckRollup": []}
     if operation in ("close", "close_preflight"):
         issue_number = number(payload.get("number"))
         evidence = payload.get("evidence")

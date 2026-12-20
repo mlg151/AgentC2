@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { Anchor, ChevronLeft, ChevronRight, ExternalLink, Link2Off, Play, Square, TerminalSquare, Trash2, Zap } from 'lucide-react';
 import { TerminalView } from './TerminalView';
 import { DiffDrawer } from './DiffDrawer';
-import type { DevUrl, Session } from '../types';
+import type { DevUrl, PullRequest, Session } from '../types';
 import { elapsedClock } from '../readiness';
 import { desktopChatApi } from '../chatClient';
 import { isManagedSession } from '../workspace';
@@ -13,6 +13,15 @@ function ElapsedBadge({ startedAt }: { startedAt?: string | null }) {
   const [now, setNow] = useState(Date.now());
   useEffect(() => { const timer = window.setInterval(() => setNow(Date.now()), 1000); return () => window.clearInterval(timer); }, []);
   return <span title={startedAt ? `Managed tmux session started ${new Date(startedAt).toLocaleString()}` : 'Start time unavailable'}>Unit elapsed {elapsedClock(startedAt, now)}</span>;
+}
+
+function pullRequestCi(pullRequest: PullRequest) {
+  const checks = pullRequest.statusCheckRollup || [];
+  if (!checks.length) return { label: 'CI wait', description: 'CI pending', className: 'pending' };
+  const states = checks.map((check) => String(check.state || (check.status === 'COMPLETED' ? check.conclusion : check.status) || '').toUpperCase());
+  if (states.some((state) => ['FAILURE', 'ERROR', 'TIMED_OUT', 'CANCELLED'].includes(state))) return { label: 'CI fail', description: 'CI failing', className: 'failing' };
+  if (states.every((state) => ['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(state))) return { label: 'CI pass', description: 'CI passing', className: 'passing' };
+  return { label: 'CI run', description: 'CI running', className: 'running' };
 }
 
 export function SessionPane({ session, visible, primary, focused, slot, callsign, diffOpen, onToggleDiff, onFocus, onAnchor, onCycle, onResume, onRefresh, onDeleteHistory, onDeleteSession, onCloseView }: { session: Session; visible: boolean; primary: boolean; focused: boolean; slot: 'anchor' | 'target'; callsign?: string; diffOpen: boolean; onToggleDiff: () => void; onFocus: () => void; onAnchor: () => void; onCycle: (direction: number) => void; onResume: (s: Session) => void; onRefresh: () => void; onDeleteHistory: (session: Session) => void; onDeleteSession: (session: Session) => void; onCloseView: () => void }) {
@@ -26,6 +35,22 @@ export function SessionPane({ session, visible, primary, focused, slot, callsign
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [devUrls, setDevUrls] = useState<DevUrl[]>([]);
+  const [reviewPullRequest, setReviewPullRequest] = useState<PullRequest | undefined>(session.pullRequest);
+  useEffect(() => { setReviewPullRequest(session.pullRequest); }, [session.pullRequest]);
+  useEffect(() => {
+    const pullRequest = reviewPullRequest;
+    if (!pullRequest?.repo || !pullRequest.number || !window.agentHQ?.githubRequest) return;
+    let cancelled = false;
+    async function load() {
+      try {
+        const result = await window.agentHQ!.githubRequest({ hostId: session.hostId, repo: pullRequest!.repo, operation: 'pr', number: pullRequest!.number });
+        if (!cancelled) setReviewPullRequest({ ...pullRequest, ...result, repo: pullRequest!.repo, url: typeof result.url === 'string' ? result.url : pullRequest!.url } as PullRequest);
+      } catch { /* The saved PR link remains available while GitHub is unreachable. */ }
+    }
+    void load();
+    const timer = window.setInterval(() => void load(), 30000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [session.key, session.hostId, reviewPullRequest?.repo, reviewPullRequest?.number]);
   const idRef = useRef<string | null>(null);
   useEffect(() => {
     if (isChat || !wanted || !session.canAttach || !window.agentHQ) return;
@@ -74,9 +99,10 @@ export function SessionPane({ session, visible, primary, focused, slot, callsign
     try { await window.agentHQ?.stop(session.id, session.hostId); setWanted(false); onRefresh(); }
     catch (cause) { showError(cause); } finally { setBusy(false); }
   }
+  const ci = reviewPullRequest ? pullRequestCi(reviewPullRequest) : null;
   return <section data-session-key={session.key} data-viewport={slot} onFocusCapture={onFocus} onPointerDownCapture={onFocus} style={{ order: primary ? 0 : 1 }} className={`session-pane${focused ? ' is-focused' : ''}${visible ? '' : ' pane-hidden'}`} aria-label={`Session ${session.title}`}>
     <div className="viewport-heading"><span className="viewport-letter">{primary ? 'A' : 'B'}</span><strong>{primary ? 'PINNED ANCHOR' : 'CYCLING TARGET'}</strong><span className="viewport-callsign">{callsign || '—'}</span><div className="viewport-actions"><button onClick={onCloseView}>Close view</button>{!primary ? <><button aria-label="Previous target unit" title="Previous target unit" onClick={() => onCycle(-1)}><ChevronLeft size={14} /></button><button aria-label="Next target unit" title="Next target unit" onClick={() => onCycle(1)}><ChevronRight size={14} /></button></> : null}<button onClick={onAnchor} title={primary ? 'Release the pinned anchor' : 'Swap this target into Pane A'}><Anchor size={13} />{primary ? 'Unpin anchor' : 'Pin to A'}</button></div></div>
-    <div className="pane-heading"><div><strong title={session.title}>{session.title}</strong><small>{session.hostName} · {session.provider} · {session.cwd || 'Working directory unavailable'}</small></div><span className={session.stale ? 'danger-text' : ''}>{session.missing ? 'Session unavailable' : session.stale ? 'Host unavailable' : session.state === 'exited' ? `Exited (${session.exitCode ?? '?'})` : terminalId ? 'Attached' : session.kind}</span></div>
+    <div className="pane-heading"><div><strong title={session.title}>{session.title}</strong><small>{session.hostName} · {session.provider} · {session.cwd || 'Working directory unavailable'}</small>{reviewPullRequest ? <span className="session-pr"><a href={reviewPullRequest.url} title={reviewPullRequest.url} aria-label={`Open pull request ${reviewPullRequest.number}`} target="_blank" rel="noreferrer">PR #{reviewPullRequest.number}</a>{ci ? <span className={`ci-badge ci-${ci.className}`} title={ci.description} aria-label={ci.description}>{ci.label}</span> : null}</span> : null}</div><span className={session.stale ? 'danger-text' : ''}>{session.missing ? 'Session unavailable' : session.stale ? 'Host unavailable' : session.state === 'exited' ? `Exited (${session.exitCode ?? '?'})` : terminalId ? 'Attached' : session.kind}</span></div>
     <div className="toolbar">
       {session.canAttach && !isChat ? <button className="button-primary" disabled={busy || Boolean(terminalId) || connecting || session.stale} onClick={() => { setWanted(true); setAttempt((a) => a + 1); }}><TerminalSquare size={15} />{connecting ? 'Attaching…' : 'Attach'}</button> : null}
       {session.canResume ? <button className="button-primary" disabled={session.stale || busy} onClick={() => onResume(session)}><Play size={15} />Resume</button> : null}
@@ -105,7 +131,7 @@ export function SessionPane({ session, visible, primary, focused, slot, callsign
       <TerminalView terminalId={terminalId} visible={visible && Boolean(terminalId)} focused={focused} />
       {!terminalId ? <div className="terminal-empty"><TerminalSquare size={30} /><h2>{connecting ? session.provider === 'terminal' ? 'Attaching to terminal…' : 'Attaching to chat…' : session.missing ? 'Session unavailable' : session.stale ? 'Host unavailable' : session.kind === 'unmanaged' ? 'Unmanaged process' : session.canResume ? 'Conversation saved' : 'Session ready'}</h2><p>{session.missing ? 'This session is no longer in the host’s inventory. Its notes remain saved; close the view or refresh to check again.' : session.stale ? 'The last known session state is shown. Reconnect the host to continue.' : session.kind === 'unmanaged' ? 'This process was started outside tmux. Find its saved conversation and resume a managed copy.' : session.canResume ? 'Resume this conversation with a launch preset.' : 'Attach to continue. Remote sessions stay available after disconnecting.'}</p></div> : null}
     </div>}
-    {diffOpen && session.worktreeOperation ? <DiffDrawer session={session} visible={visible} onClose={onToggleDiff} /> : null}
+    {diffOpen && session.worktreeOperation ? <DiffDrawer session={session} visible={visible} onClose={onToggleDiff} onPullRequest={setReviewPullRequest} /> : null}
     <div className="detail-footer"><span>ID <code>{session.id}</code></span><ElapsedBadge startedAt={session.startedAt} /><span>{session.presetName || session.provider}</span></div>
   </section>;
 }

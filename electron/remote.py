@@ -471,6 +471,16 @@ def inventory(payload=None):
             lines = info.stdout.strip().splitlines()
             repositories[cwd] = {"repository": lines[0], "branch": lines[1], "headCommit": lines[2]} if info.returncode == 0 and len(lines) == 3 else {"repository": None, "branch": None, "headCommit": None}
         session.update(repositories.get(cwd, {}))
+    for session in sessions:
+        operation = session.get("worktreeOperation")
+        if not operation:
+            continue
+        try:
+            record = worktree_load(operation)
+        except (OSError, ValueError, KeyError):
+            continue
+        if record and record.get("pullRequest"):
+            session["pullRequest"] = record["pullRequest"]
     return {"host": socket.gethostname(), "user": getpass.getuser(), "sessions": sessions}
 
 
@@ -1013,6 +1023,9 @@ def main():
     elif action == "diff_hunk":
         with cleanup_lock():
             result = diff_hunk_action(payload)
+    elif action == "diff_review":
+        with cleanup_lock():
+            result = review_action(payload)
     elif action == "cleanup_preview":
         result = cleanup_preview(payload)
     elif action == "cleanup_delete":

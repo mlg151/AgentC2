@@ -416,12 +416,19 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
     return runRemote({ action: 'worktree_archive', operationId }, hostId);
   }
   function diffRequest(client, input, action) {
+    const review = action === 'diff_hunk' && ['commit', 'push', 'pr'].includes(input?.operation);
     if (!input || !TMUX_NAME.test(input.name || '') || !/^[a-f0-9]{32}$/.test(input.operationId || '') || !['diff_files', 'diff_detail', 'diff_hunk'].includes(action)) throw new Error('Invalid worktree diff request');
-    if (action !== 'diff_files' && !/^[a-f0-9]{64}$/.test(input.fileId || '')) throw new Error('Invalid changed file');
-    if (action === 'diff_hunk' && (!/^[a-f0-9]{64}$/.test(input.revision || '') || !/^[a-f0-9]{64}$/.test(input.hunkId || '') || !['stage', 'revert'].includes(input.operation))) throw new Error('Invalid hunk action');
+    if (action === 'diff_hunk' && !review && (!/^[a-f0-9]{64}$/.test(input.revision || '') || !/^[a-f0-9]{64}$/.test(input.hunkId || '') || !['stage', 'unstage', 'revert'].includes(input.operation))) throw new Error('Invalid hunk action');
+    if (review) {
+      const valid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(input.headCommit || '') && (input.operation === 'commit'
+        ? typeof input.message === 'string' && input.message.trim().length > 0 && input.message.length <= 4000 && !input.message.includes('\0')
+        : input.operation === 'push' || (typeof input.title === 'string' && input.title.trim().length > 0 && input.title.length <= 250 && !input.title.includes('\0') && (input.body === undefined || (typeof input.body === 'string' && input.body.length <= 20000 && !input.body.includes('\0'))) && (input.base === undefined || (typeof input.base === 'string' && input.base.length <= 250 && !input.base.includes('\0')))));
+      if (!valid) throw new Error('Invalid worktree review request');
+    }
+    if (action !== 'diff_files' && !review && !/^[a-f0-9]{64}$/.test(input.fileId || '')) throw new Error('Invalid changed file');
     const hostId = getHost(input.hostId).id;
     if (action === 'diff_hunk') assertManagedOwner(client, input.name, hostId);
-    return runRemote({ action, name: input.name, operationId: input.operationId, ...(action === 'diff_files' ? {} : { fileId: input.fileId }), ...(action === 'diff_hunk' ? { revision: input.revision, hunkId: input.hunkId, operation: input.operation } : {}) }, hostId);
+    return runRemote({ action: review ? 'diff_review' : action, name: input.name, operationId: input.operationId, ...(review ? { operation: input.operation, message: input.message, headCommit: input.headCommit, base: input.base, title: input.title, body: input.body } : action !== 'diff_files' ? { fileId: input.fileId } : {}), ...(action === 'diff_hunk' && !review ? { revision: input.revision, hunkId: input.hunkId, operation: input.operation } : {}) }, hostId);
   }
 
   async function previewSitrep(client, input) {

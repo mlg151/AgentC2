@@ -92,6 +92,19 @@ class DiffActions(unittest.TestCase):
         self.assertIn("line TWO\n", path.read_text())
         self.assertTrue(self.file("changes.txt")["staged"])
 
+    def test_unstage_one_staged_hunk_preserves_worktree(self):
+        path = self.worktree / "changes.txt"
+        path.write_text(path.read_text().replace("line 2\n", "line TWO\n").replace("line 25\n", "line TWENTYFIVE\n"))
+        file = self.file("changes.txt")
+        detail = self.detail(file)
+        self.act(file, detail, detail["unstaged"][0], "stage")
+        current = self.detail(file)
+        self.assertEqual(len(current["staged"]), 1)
+        self.act(file, current, current["staged"][0], "unstage")
+        self.assertEqual(self.git("diff", "--cached", cwd=self.worktree), "")
+        self.assertIn("line TWO\n", path.read_text())
+        self.assertIn("line TWENTYFIVE\n", path.read_text())
+
     def test_unusual_name_rename_binary_large_and_external_edit(self):
         with self.assertRaisesRegex(ValueError, "no owned worktree"):
             self.scope["diff_files"]({**self.request, "name": "hq-123456abcdef"})
