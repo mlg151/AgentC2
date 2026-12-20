@@ -409,15 +409,10 @@ pub(super) fn situation_room(
     // Auto-assign callsigns to managed sessions, as the deployed inventory
     // sync does; the assignment persists with the next layout save.
     Effect::new(move |_| {
-        let mut units_now = units.get();
-        // Saved callsigns survive reassignment; only missing ones get numbers.
-        let existing = situation.get_untracked().callsigns.clone();
-        for unit in &mut units_now {
-            if unit.callsign.is_none() {
-                unit.callsign = existing.get(&unit.key).cloned();
-            }
-        }
-        if let Some(callsigns) = situation::assign_callsigns(&units_now) {
+        let units = units.get();
+        if let Some(callsigns) = situation
+            .with_untracked(|current| situation::assign_callsigns(&units, &current.callsigns))
+        {
             situation.update(|situation| situation.callsigns = callsigns);
             dirty.set(true);
         }

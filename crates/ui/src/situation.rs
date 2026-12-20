@@ -2,7 +2,7 @@
 //! rules. Kept free of Leptos and WASM types so `crates/ui/tests` can run it
 //! on the host, the same way `history_search.rs` is shared.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -241,24 +241,19 @@ pub fn close_tab(tabs: &[String], situation: &Situation, key: &str) -> (Vec<Stri
     (tabs, situation)
 }
 
-/// The deployed `assignCallsigns`: managed sessions sorted by key receive
-/// the first unused callsign from 01..=99; non-managed keys drop out.
+/// Assign the first unused callsign to each managed session in key order.
+/// Saved assignments reserve their callsigns even when a host is offline.
 /// Returns `None` when nothing changed, so a no-op never writes.
-pub fn assign_callsigns(units: &[RosterUnit]) -> Option<BTreeMap<String, String>> {
-    let managed: Vec<&RosterUnit> = units.iter().filter(|unit| unit.is_managed()).collect();
-    let mut callsigns: BTreeMap<String, String> = managed
-        .iter()
-        .filter_map(|unit| {
-            unit.callsign
-                .as_ref()
-                .map(|callsign| (unit.key.clone(), callsign.clone()))
-        })
-        .collect();
-    let mut used: Vec<String> = callsigns.values().cloned().collect();
-    let mut sorted: Vec<&RosterUnit> = managed;
-    sorted.sort_by(|a, b| a.key.cmp(&b.key));
+pub fn assign_callsigns(
+    units: &[RosterUnit],
+    saved: &BTreeMap<String, String>,
+) -> Option<BTreeMap<String, String>> {
+    let mut callsigns = saved.clone();
+    let mut used: BTreeSet<String> = saved.values().cloned().collect();
+    let mut managed: Vec<&RosterUnit> = units.iter().filter(|unit| unit.is_managed()).collect();
+    managed.sort_by(|a, b| a.key.cmp(&b.key));
     let mut changed = false;
-    for unit in sorted {
+    for unit in managed {
         if callsigns.contains_key(&unit.key) {
             continue;
         }
@@ -267,7 +262,7 @@ pub fn assign_callsigns(units: &[RosterUnit]) -> Option<BTreeMap<String, String>
             .find(|value| !used.contains(value));
         let Some(value) = available else { break };
         callsigns.insert(unit.key.clone(), value.clone());
-        used.push(value);
+        used.insert(value);
         changed = true;
     }
     changed.then_some(callsigns)
