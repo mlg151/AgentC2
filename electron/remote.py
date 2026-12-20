@@ -982,6 +982,11 @@ def main():
     elif action == "oporder_sync":
         with cleanup_lock():
             result = oporder_sync(payload)
+    elif action == "project_inspect":
+        result = project_inspect(payload)
+    elif action == "project_save":
+        with cleanup_lock():
+            result = project_save(payload)
     elif action == "sitrep_source_preview":
         result = sitrep_source_preview(payload)
     elif action == "sitrep_target_preview":

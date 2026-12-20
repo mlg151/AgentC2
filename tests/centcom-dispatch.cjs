@@ -44,7 +44,7 @@ async function main() {
   f.authority.objectiveHash = 'new-assignment';
   rejects(() => f.dispatch(payload), /CENTCOM authorization changed/);
 
-  const actions = ['create', 'configure', 'rename', 'worktree_launch', 'worktree_archive', 'oporder_sync', 'exercise_promote', 'flash_decide', 'diff_hunk', 'interrupt', 'stop'];
+  const actions = ['create', 'configure', 'rename', 'worktree_launch', 'worktree_archive', 'oporder_sync', 'project_save', 'exercise_promote', 'flash_decide', 'diff_hunk', 'interrupt', 'stop'];
   for (const action of actions) {
     const scope = fixture();
     rejects(() => scope.dispatch({ action }, { ...scope.host, port: 2222 }), /Reviewed host route changed/);

@@ -42,6 +42,8 @@ function companionOperations(gateway) {
     'metadata:update': write((_, args) => service.updateMetadata(...args)),
     'oporder:preview': read((_, args) => service.previewOpOrder(...args)),
     'oporder:enroll': write((_, args) => service.enrollOpOrder(...args)),
+    'project:inspect': read((_, args) => service.inspectProject(...args)),
+    'project:save': write((_, args) => service.saveProjectFile(...args)),
     'sitrep:preview': read(({ client }, args) => service.previewSitrep(client, ...args)),
     'sitrep:launch': write(({ client }, args) => service.launchSitrep(client, ...args)),
     'exercise:list': read(() => service.exercises.list()),

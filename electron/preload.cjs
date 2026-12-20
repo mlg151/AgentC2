@@ -52,6 +52,8 @@ contextBridge.exposeInMainWorld('agentHQ', {
   saveSettings: (settings) => ipcRenderer.invoke('settings:save', settings, peerEpoch),
   previewOpOrder: (order) => ipcRenderer.invoke('oporder:preview', order),
   enrollOpOrder: (order, revision) => ipcRenderer.invoke('oporder:enroll', order, revision),
+  inspectProject: (input) => ipcRenderer.invoke('project:inspect', input),
+  saveProjectFile: (input) => ipcRenderer.invoke('project:save', input),
   previewSitrep: (input) => ipcRenderer.invoke('sitrep:preview', input),
   launchSitrep: (input) => ipcRenderer.invoke('sitrep:launch', input),
   githubRequest: (input) => ipcRenderer.invoke('github:request', input),
