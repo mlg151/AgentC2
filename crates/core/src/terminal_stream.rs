@@ -14,7 +14,7 @@ use std::{
 use portable_pty::{ExitStatus, PtySize};
 use tokio::sync::watch;
 
-use crate::terminal::{Attachment, PtyResult, Route, dimensions};
+use crate::terminal::{Attachment, PtyResult, Route, TmuxIdentity, dimensions};
 use crate::terminal_mirror::{Mirror, Redraw, RedrawError};
 
 const CHUNK_BYTES: usize = 4096;
@@ -29,6 +29,57 @@ pub enum Input {
     Write(Vec<u8>),
     Resize(u16, u16),
     Stop,
+}
+
+#[derive(Debug)]
+pub struct InputHandleError;
+
+#[derive(Clone)]
+pub struct InputHandle(Arc<Mutex<Option<InputSender>>>);
+
+enum InputSender {
+    Preview(tokio::sync::mpsc::UnboundedSender<Input>),
+    Bounded(tokio::sync::mpsc::Sender<Input>),
+}
+
+impl InputSender {
+    fn preview(self) -> Option<tokio::sync::mpsc::UnboundedSender<Input>> {
+        match self {
+            Self::Preview(sender) => Some(sender),
+            Self::Bounded(_) => None,
+        }
+    }
+}
+
+impl InputHandle {
+    pub fn new(sender: tokio::sync::mpsc::UnboundedSender<Input>) -> Self {
+        Self(Arc::new(Mutex::new(Some(InputSender::Preview(sender)))))
+    }
+
+    pub fn send(&self, command: Input) -> Result<(), InputHandleError> {
+        let sender = self.0.lock().map_err(|_| InputHandleError)?;
+        match sender.as_ref().ok_or(InputHandleError)? {
+            InputSender::Preview(sender) => sender.send(command).map_err(|_| InputHandleError),
+            InputSender::Bounded(sender) => sender.try_send(command).map_err(|_| InputHandleError),
+        }
+    }
+
+    pub fn replace(
+        &self,
+        sender: tokio::sync::mpsc::UnboundedSender<Input>,
+    ) -> Result<Option<tokio::sync::mpsc::UnboundedSender<Input>>, InputHandleError> {
+        let mut current = self.0.lock().map_err(|_| InputHandleError)?;
+        Ok(current
+            .replace(InputSender::Preview(sender))
+            .and_then(InputSender::preview))
+    }
+
+    pub fn clear(
+        &self,
+    ) -> Result<Option<tokio::sync::mpsc::UnboundedSender<Input>>, InputHandleError> {
+        let mut current = self.0.lock().map_err(|_| InputHandleError)?;
+        Ok(current.take().and_then(InputSender::preview))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -84,6 +135,7 @@ struct Output {
     closed: watch::Sender<()>,
     // None once tmux has put its client TTY in raw mode, not merely opened it.
     startup_tail: Option<Vec<u8>>,
+    connected_once: bool,
     // The background reader drains a deliberately released PTY to EOF.
     // Join it before reopening so a late exit cannot close the new client.
     releasing: bool,
@@ -100,6 +152,7 @@ impl Output {
             exit_verified: false,
             closed: watch::Sender::new(()),
             startup_tail: Some(Vec::new()),
+            connected_once: false,
             releasing: false,
             reader: None,
         }
@@ -195,6 +248,7 @@ impl Output {
                 .position(|marker| tail.windows(marker.len()).any(|window| window == *marker));
             if found.is_some() {
                 self.startup_tail = None;
+                self.connected_once = true;
             } else {
                 tail.drain(..tail.len().saturating_sub(STARTUP_TAIL));
             }
@@ -300,7 +354,10 @@ impl TerminalObserver {
         (
             cols,
             rows,
-            output.startup_tail.is_none() && output.exit_code.is_none(),
+            // A refit swaps the native client on the same logical stream.
+            // Writes already admitted by the controller keep their FIFO
+            // order behind the refit, which waits for the new raw-mode marker.
+            output.connected_once && output.exit_code.is_none(),
             output.exit_code,
         )
     }
@@ -326,6 +383,20 @@ impl TerminalStream {
         rows: u16,
     ) -> PtyResult<Self> {
         Self::from_attachment(Attachment::open(route, name, home, cols, rows)?, cols, rows)
+    }
+
+    pub(crate) fn open_bound(
+        route: Route<'_>,
+        identity: &TmuxIdentity,
+        home: &Path,
+        cols: u16,
+        rows: u16,
+    ) -> PtyResult<Self> {
+        Self::from_attachment(
+            Attachment::open_bound(route, identity, home, cols, rows)?,
+            cols,
+            rows,
+        )
     }
 
     pub(crate) fn from_attachment(attachment: Attachment, cols: u16, rows: u16) -> PtyResult<Self> {
@@ -450,6 +521,16 @@ impl TerminalStream {
     /// stream stays alive so its drop does not close the display; it simply has
     /// no attachment left to write through.
     pub fn start_input(&mut self, mut commands: tokio::sync::mpsc::UnboundedReceiver<Input>) {
+        self.start_writer(move || commands.blocking_recv());
+    }
+
+    pub(crate) fn bounded_input(&mut self) -> InputHandle {
+        let (sender, mut commands) = tokio::sync::mpsc::channel(64);
+        self.start_writer(move || commands.blocking_recv());
+        InputHandle(Arc::new(Mutex::new(Some(InputSender::Bounded(sender)))))
+    }
+
+    fn start_writer(&mut self, mut next: impl FnMut() -> Option<Input> + Send + 'static) {
         let output = Arc::clone(&self.output);
         let Some(mut attachment) = self.attachment.take() else {
             return;
@@ -459,7 +540,7 @@ impl TerminalStream {
         std::thread::spawn(move || {
             // Writes happen only while the client is between fits: this thread
             // is the one that runs a fit, so it cannot be mid-release here.
-            while let Some(command) = commands.blocking_recv() {
+            while let Some(command) = next() {
                 match command {
                     Input::Write(bytes) => {
                         let ready = {
@@ -503,7 +584,7 @@ fn apply_resize(
         );
     }
     let previous = guard.mirror.dimensions();
-    if attachment.local_session.is_none() {
+    if !attachment.needs_refit() {
         if previous != (size.cols, size.rows) {
             guard.mirror.resize(size.cols, size.rows);
             guard.publish(Event::Resize {

@@ -9,12 +9,14 @@ use portable_pty::{Child, CommandBuilder, ExitStatus, MasterPty, PtySize, native
 
 mod history;
 mod inventory;
+mod replies;
 pub(crate) use history::MAX_HISTORY_CHARS;
 pub use history::{RetainedHistory, TerminalHistory};
+pub(crate) use inventory::{LiveTmuxSession, TmuxIdentity, list_live_terminals};
 pub use inventory::{
-    TmuxSession, interrupt_session, kill_session, kill_session_by_id, list_sessions,
-    run_host_command, run_tmux, run_tmux_output, session_exists, session_id, session_option,
-    session_option_checked, session_presence, set_session_title,
+    TmuxSession, interrupt_pane_by_id, interrupt_session, interrupt_session_by_id, kill_session,
+    kill_session_by_id, list_sessions, run_host_command, run_tmux, run_tmux_output, session_exists,
+    session_id, session_option, session_option_checked, session_presence, set_session_title,
 };
 
 const TERM: &str = "xterm-256color";
@@ -29,9 +31,6 @@ pub enum Route<'a> {
 pub struct Attachment {
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     master: Box<dyn MasterPty + Send>,
-    #[cfg(not(windows))]
-    input: Box<dyn Write + Send>,
-    #[cfg(windows)]
     input: Arc<Mutex<Box<dyn Write + Send>>>,
     // Local only: the exact session the client is bound to, so a resize can be
     // applied by the detached observer that actually owns the layout.
@@ -44,6 +43,37 @@ pub struct Attachment {
 }
 
 impl Attachment {
+    /// Unlike a preview attachment, a phone opens the exact reviewed
+    /// generation. Do not use the legacy session-wide detach/refit path for
+    /// this client: a separate tmux viewer may already be attached.
+    pub(crate) fn open_bound(
+        route: Route<'_>,
+        identity: &TmuxIdentity,
+        home: &Path,
+        cols: u16,
+        rows: u16,
+    ) -> PtyResult<Self> {
+        let guarded = identity.guard(&["attach-session"]);
+        let args = guarded.each_ref().map(String::as_str);
+        match route {
+            Route::Local => {
+                let local = LocalSession {
+                    tmux: tmux_command(route, home, true, &[])?,
+                    target: identity.target().into(),
+                    identity: Some(identity.clone()),
+                };
+                let mut attachment = spawn(local.client(), dimensions(cols, rows), true)?;
+                attachment.local_session = Some(local);
+                Ok(attachment)
+            }
+            Route::Ssh { .. } => spawn(
+                tmux_command(route, home, true, &args)?,
+                dimensions(cols, rows),
+                false,
+            ),
+        }
+    }
+
     pub fn open(
         route: Route<'_>,
         name: &str,
@@ -73,20 +103,45 @@ impl Attachment {
             bootstrap: Vec::new(),
             checking: true,
         });
-        Ok(reader)
+        Ok(Box::new(replies::ReplyReader::new(
+            reader,
+            Arc::clone(&self.input),
+        )))
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        #[cfg(windows)]
-        let mut input = self.input.lock().unwrap();
-        #[cfg(not(windows))]
-        let input = &mut self.input;
+        let mut input = self
+            .input
+            .lock()
+            .map_err(|_| io::Error::other("Terminal input lock poisoned"))?;
         input.write_all(bytes)?;
         input.flush()
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> PtyResult<()> {
-        Ok(self.master.resize(dimensions(cols, rows))?)
+        self.master.resize(dimensions(cols, rows))?;
+        if self
+            .local_session
+            .as_ref()
+            .is_some_and(|local| local.identity.is_some())
+            && self.client_tty().is_none()
+        {
+            self.resize_session(cols, rows)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn needs_refit(&self) -> bool {
+        self.local_session
+            .as_ref()
+            .is_some_and(|local| local.identity.is_none() || self.client_tty().is_some())
+    }
+
+    fn client_tty(&self) -> Option<std::path::PathBuf> {
+        #[cfg(unix)]
+        return self.master.tty_name();
+        #[cfg(not(unix))]
+        None
     }
 
     /// Size the local session. A client that holds the layout (attached and
@@ -99,18 +154,15 @@ impl Attachment {
             return Ok(());
         };
         let size = dimensions(cols, rows);
-        local_output(
-            &local.tmux,
-            &[
-                "resize-window",
-                "-t",
-                &local.target,
-                "-x",
-                &size.cols.to_string(),
-                "-y",
-                &size.rows.to_string(),
-            ],
-        )?;
+        local.output(&[
+            "resize-window",
+            "-t",
+            &local.target,
+            "-x",
+            &size.cols.to_string(),
+            "-y",
+            &size.rows.to_string(),
+        ])?;
         Ok(())
     }
 
@@ -119,6 +171,22 @@ impl Attachment {
         let Some(local) = &self.local_session else {
             return Ok(());
         };
+        if local.identity.is_some() {
+            let tty = self
+                .client_tty()
+                .ok_or_else(|| io::Error::other("Terminal client path is unavailable"))?;
+            let tty = tty
+                .to_str()
+                .ok_or_else(|| io::Error::other("Terminal client path is invalid"))?;
+            let clients =
+                local.output(&["list-clients", "-t", &local.target, "-F", "#{client_name}"])?;
+            if !clients.lines().any(|client| client == tty) {
+                return Err(io::Error::other(
+                    "The terminal client no longer belongs to this session",
+                ));
+            }
+            return local.output(&["detach-client", "-t", tty]).map(|_| ());
+        }
         // `-s` releases this session's clients, including any a person has
         // attached by hand. `detach-client` has no narrower target (its `-t` is
         // a client, and this attachment does not track the client's tty), so
@@ -244,9 +312,6 @@ fn spawn(command: CommandBuilder, size: PtySize, verified_exit: bool) -> PtyResu
     Ok(Attachment {
         child: Arc::new(Mutex::new(child)),
         master: pair.master,
-        #[cfg(not(windows))]
-        input,
-        #[cfg(windows)]
         input: Arc::new(Mutex::new(input)),
         local_session: None,
         verified_exit,
@@ -256,11 +321,26 @@ fn spawn(command: CommandBuilder, size: PtySize, verified_exit: bool) -> PtyResu
 pub(crate) struct LocalSession {
     tmux: CommandBuilder,
     target: String,
+    identity: Option<TmuxIdentity>,
 }
 
 impl LocalSession {
     fn client(&self) -> CommandBuilder {
-        shell_client(&self.tmux, &["attach-session", "-t", &self.target])
+        if let Some(identity) = &self.identity {
+            let guarded = identity.guard(&["attach-session"]);
+            shell_client(&self.tmux, &guarded.each_ref().map(String::as_str))
+        } else {
+            shell_client(&self.tmux, &["attach-session", "-t", &self.target])
+        }
+    }
+
+    fn output(&self, args: &[&str]) -> io::Result<String> {
+        if let Some(identity) = &self.identity {
+            let guarded = identity.guard_command(args);
+            local_output(&self.tmux, &guarded.each_ref().map(String::as_str))
+        } else {
+            local_output(&self.tmux, args)
+        }
     }
 }
 
@@ -287,7 +367,7 @@ fn shell_client(tmux: &CommandBuilder, args: &[&str]) -> CommandBuilder {
         line.push_str(&word.replace('\'', "'\\''"));
         line.push('\'');
     }
-    let mut client = CommandBuilder::new("sh");
+    let mut client = crate::host_process::pty_command("sh");
     client.args(["-c", &line]);
     client.env_remove("TMUX");
     for key in ["TERM", "PATH", "TMUX_TMPDIR"] {
@@ -303,7 +383,7 @@ fn shell_client(tmux: &CommandBuilder, args: &[&str]) -> CommandBuilder {
 
 fn local_output(tmux: &CommandBuilder, args: &[&str]) -> io::Result<String> {
     let (program, prefix) = tmux.get_argv().split_first().unwrap();
-    let mut command = std::process::Command::new(program);
+    let mut command = crate::host_process::command(program);
     command
         .args(prefix)
         .args(args)
@@ -335,7 +415,11 @@ fn open_local(tmux: CommandBuilder, name: &str, size: PtySize) -> PtyResult<Atta
     // The session must exist before a client is spawned at all, so a missing or
     // ambiguous name fails here instead of typing into the wrong session.
     local_output(&tmux, &["has-session", "-t", &target])?;
-    let local = LocalSession { tmux, target };
+    let local = LocalSession {
+        tmux,
+        target,
+        identity: None,
+    };
     let mut attachment = spawn(local.client(), size, true)?;
     attachment.local_session = Some(local);
     Ok(attachment)
@@ -348,7 +432,7 @@ async fn read_tmux(command: &CommandBuilder, limit: u64) -> io::Result<Vec<u8>> 
 
     let (program, args) = command.get_argv().split_first().unwrap();
     let mut child = {
-        let mut process = Command::new(program);
+        let mut process = Command::from(crate::host_process::command(program));
         process
             .args(args)
             .stdin(Stdio::null())
@@ -397,7 +481,7 @@ pub(crate) async fn read_tmux_output(
     use tokio::process::Command;
 
     let (program, args) = command.get_argv().split_first().unwrap();
-    let mut process = Command::new(program);
+    let mut process = Command::from(crate::host_process::command(program));
     process
         .args(args)
         .stdin(Stdio::null())
@@ -463,7 +547,7 @@ fn tmux_command(
                     "Invalid SSH target or port",
                 ));
             }
-            let mut ssh = CommandBuilder::new(ssh_binary());
+            let mut ssh = crate::host_process::pty_command(ssh_binary());
             ssh.args([
                 "-o",
                 "BatchMode=yes",
@@ -602,13 +686,13 @@ fn local_path(home: &Path, inherited: Option<std::ffi::OsString>) -> Vec<std::pa
 fn local_tmux(_home: &Path) -> CommandBuilder {
     #[cfg(target_os = "windows")]
     {
-        let mut command = CommandBuilder::new(windows_system32().join("wsl.exe"));
+        let mut command = crate::host_process::pty_command(windows_system32().join("wsl.exe"));
         command.args(["--exec", "env", "TERM=xterm-256color", "tmux"]);
         command
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let mut command = CommandBuilder::new("tmux");
+        let mut command = crate::host_process::pty_command("tmux");
         if let Ok(path) = std::env::join_paths(local_path(_home, std::env::var_os("PATH"))) {
             command.env("PATH", path);
         }

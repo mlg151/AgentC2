@@ -25,6 +25,13 @@ async function main() {
       const origin = 'https://desktop-fixture.example.ts.net';
       const device = { id: 'fixture-phone', name: 'Fixture phone', createdAt: '2026-01-01T00:00:00Z', expiresAt: Date.now() + 45 * 86400000 };
       const status = { enabled: true, running: true, port: 43127, url: '', transport: 'https', error: '', writeBlocked: null, devices: [device] };
+      const settings = {
+        hosts: [{ id: 'local', name: 'Fixture host', enabled: true }, { id: 'ssh', name: 'SSH fixture', enabled: true }],
+        presets: [{ id: 'ssh-codex', name: 'SSH Codex fixture', hostId: 'ssh', provider: 'codex' }],
+        cleanup: [],
+      };
+      const history = { key: 'local/claude:fixture-history', id: 'fixture-history', kind: 'conversation', provider: 'claude', title: 'Fixture conversation' };
+      const chat = { id: 'chat-00000000000000000000000000000001', provider: 'codex', title: 'Fixture live chat', state: 'idle', managedName: 'hq-000000000001' };
       let tailscale = Promise.withResolvers();
       let held;
       window.__test = {
@@ -52,18 +59,153 @@ async function main() {
             window.__test.saved = args.input;
             return structuredClone(status);
           case 'desktop_quit': window.__test.quit = true; return;
-          case 'workspace_snapshot': return { tabs: [], hosts: [], metadata: {}, settings: { hosts: [] } };
+          case 'workspace_snapshot': return {
+            writable: true,
+            selectedKey: history.key,
+            tabs: [],
+            hosts: [{ id: 'local', name: 'Fixture host', units: [history] }],
+            metadata: {},
+            settings: structuredClone(settings),
+          };
+          case 'cleanup_state': return { lastRuns: {}, results: [] };
+          case 'cleanup_preview':
+            window.__test.cleanupInput = args.input;
+            return {
+              token: 'fixture-review', hostId: 'local', items: [{
+                ...history, eligible: true, bytes: 120, files: ['/fixture/conversation.jsonl'],
+              }],
+            };
+          case 'cleanup_execute':
+            window.__test.cleanupExecuted = args;
+            if (window.__test.expireCleanup) throw new Error('Cleanup preview expired');
+            return [{ status: 'deleted', provider: 'claude', hostId: 'local', key: history.key, detail: 'Fixture conversation removed' }];
+          case 'workspace_save_settings':
+            window.__test.cleanupSaved = args;
+            Object.assign(settings, args.settings);
+            return structuredClone(settings);
+          case 'chat_live_capabilities': return [{ provider: 'codex', status: 'supported' }];
+          case 'chat_live_list': return [chat];
+          case 'chat_live_open': return { handle: 'fixture-live-handle' };
+          case 'chat_live_ready': return { session: chat, state: { canControl: true }, events: [] };
+          case 'chat_live_rename':
+            window.__test.chatRename = args;
+            chat.title = args.title;
+            return { title: chat.title };
+          case 'chat_live_drain': return [];
+          case 'chat_live_close': return { closed: true };
           case 'terminal_snapshot': return { status: 'disabled' };
           case 'terminal_inventory': return [];
+          case 'sitrep_tool':
+            if (args.action === 'targets') return { sourceHostId: 'local', hosts: settings.hosts };
+            if (args.action === 'preview') {
+              window.__test.sitrepDraft = args.input;
+              return {
+                ready: true, reviewToken: 'reviewed-fixture',
+                source: { name: 'hq-000000000001', branch: 'task/fixture', baseCommit: 'f'.repeat(40) },
+                target: { ready: true, repository: args.input.repository },
+                patchBytes: 18, patchPreview: '+Reviewed fixture',
+              };
+            }
+            if (args.action === 'launch') {
+              window.__test.sitrepApproval = args.input;
+              return { attached: false, hostId: 'ssh', name: 'hq-000000000002' };
+            }
+            return null;
           default: return null;
         }
       } };
     });
     await page.goto(`${origin}/`);
+    const sitrep = page.locator('#sitrep-handoff');
+    await sitrep.getByText('SitRep handoff', { exact: true }).click();
+    await sitrep.getByLabel('Target host').selectOption('ssh');
+    const targetCheckout = sitrep.getByLabel('Primary target checkout');
+    assert.equal(await targetCheckout.getAttribute('required'), '');
+    await targetCheckout.fill('/fixture/recipient');
+    await sitrep.getByLabel('Recipient preset').selectOption('ssh-codex');
+    await sitrep.getByLabel('Objective').fill('Continue the handoff');
+    await sitrep.getByLabel('Summary of changes').fill('Reviewed fixture changes');
+    await sitrep.getByLabel('Task slug').fill('fixture-handoff');
+    await sitrep.getByRole('button', { name: 'Preview SitRep' }).click();
+    await sitrep.getByText(/Ready for your review/).waitFor();
+    const draft = await page.evaluate(() => window.__test.sitrepDraft);
+    assert.equal(draft.targetHostId, 'ssh');
+    assert.equal(draft.presetId, 'ssh-codex');
+    assert.equal(draft.repository, '/fixture/recipient');
+    await sitrep.screenshot({ path: path.join(output, 'desktop-sitrep-ssh-review.png') });
+    await sitrep.getByLabel('Target host').selectOption('');
+    assert.equal(await targetCheckout.inputValue(), '');
+    const launchSitrep = sitrep.getByRole('button', { name: 'Launch reviewed handoff' });
+    assert.ok(await launchSitrep.isDisabled());
+    await sitrep.getByLabel('Target host').selectOption('ssh');
+    await targetCheckout.fill('/fixture/recipient');
+    await sitrep.getByRole('button', { name: 'Preview SitRep' }).click();
+    await launchSitrep.click();
+    assert.equal(await page.evaluate(() => window.__test.sitrepApproval), 'reviewed-fixture');
+    await sitrep.getByText(/Recipient created: hq-000000000002 on ssh/).waitFor();
+    await sitrep.getByText('SitRep handoff', { exact: true }).click();
+
+    await page.getByRole('button', { name: 'Session cleanup', exact: true }).click();
+    const cleanup = page.getByRole('dialog', { name: 'Session cleanup' });
+    await cleanup.getByText('Fixture conversation', { exact: true }).waitFor();
+    const review = cleanup.getByRole('button', { name: 'Preview selected history' });
+    const remove = cleanup.getByRole('button', { name: 'Delete selected histories' });
+    const confirm = cleanup.getByRole('checkbox', { name: 'Confirm permanent history deletion' });
+
+    await review.click();
+    assert.deepEqual(await page.evaluate(() => window.__test.cleanupInput), {
+      hostId: 'local', provider: 'claude', days: 30, ids: ['fixture-history'], allowPinned: false,
+    });
+    assert.ok(await remove.isDisabled());
+    await cleanup.getByText('1 reviewed files / indexes').click();
+    await cleanup.getByText('/fixture/conversation.jsonl').waitFor();
+    await page.screenshot({ path: path.join(output, 'session-cleanup-review.png') });
+    await cleanup.getByRole('button', { name: 'Close', exact: true }).click();
+    await cleanup.waitFor({ state: 'hidden' });
+    assert.equal(await page.evaluate(() => window.__test.cleanupExecuted), undefined);
+
+    await page.getByRole('button', { name: 'Session cleanup', exact: true }).click();
+    await review.click();
+    await confirm.check();
+    await page.evaluate(() => { window.__test.expireCleanup = true; });
+    await remove.click();
+    await cleanup.getByRole('alert').getByText('Error: Cleanup preview expired').waitFor();
+    assert.equal(await remove.count(), 0);
+    await review.click();
+    await confirm.check();
+    await page.evaluate(() => { window.__test.expireCleanup = false; });
+    await remove.click();
+    await cleanup.getByText('Fixture conversation removed').waitFor();
+    assert.deepEqual(await page.evaluate(() => window.__test.cleanupExecuted), {
+      token: 'fixture-review', keys: ['local/claude:fixture-history'],
+    });
+    await cleanup.getByRole('checkbox', { name: 'Enable automatic history cleanup' }).check();
+    await cleanup.getByRole('button', { name: 'Save retention' }).click();
+    await cleanup.getByRole('status').getByText(/Retention saved/).waitFor();
+    const saved = await page.evaluate(() => window.__test.cleanupSaved);
+    assert.deepEqual(saved.previous.cleanup, []);
+    assert.deepEqual(saved.settings.cleanup, [{ hostId: 'local', provider: 'claude', enabled: true, days: 30 }]);
+    assert.deepEqual(saved.previous.hosts, saved.settings.hosts);
+    await cleanup.getByRole('button', { name: 'Close', exact: true }).click();
+    await cleanup.waitFor({ state: 'hidden' });
+    await page.getByRole('button', { name: 'Live chat', exact: true }).click();
+    await page.getByRole('button', { name: 'Load live sessions' }).click();
+    await page.getByRole('button', { name: 'Fixture live chat' }).click();
+    const chat = page.getByRole('region', { name: 'Structured agent chat' });
+    await chat.getByRole('heading', { name: 'Live chat: Fixture live chat' }).waitFor();
+    page.once('dialog', prompt => prompt.accept('Renamed fixture chat'));
+    await chat.getByRole('button', { name: 'Rename chat' }).click();
+    await chat.getByRole('heading', { name: 'Live chat: Renamed fixture chat' }).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.__test.chatRename), {
+      handle: 'fixture-live-handle', title: 'Renamed fixture chat',
+    });
+    await chat.screenshot({ path: path.join(output, 'live-chat-renamed.png') });
+    await chat.getByRole('button', { name: 'Close', exact: true }).click();
     const open = page.getByRole('button', { name: 'Remote access', exact: true });
     try { await open.click({ timeout: 5000 }); }
     catch (error) { throw new Error(`Fixture shell did not mount: ${await page.locator('body').innerText()}`, { cause: error }); }
     const dialog = page.getByRole('dialog', { name: 'Remote access' });
+    await dialog.getByText(/Control sessions from your phone through your private Tailscale network/).waitFor();
     await dialog.getByText('Fixture phone').waitFor();
     await dialog.getByText(/Gateway running.*Checking Tailscale/).waitFor();
     await page.waitForFunction(() => window.__test.polls >= 3);
@@ -116,7 +258,7 @@ async function main() {
     assert.equal(await dialog.getByRole('alert').filter({ hasText: 'changed on disk' }).count(), 1);
     await dialog.getByRole('button', { name: 'Quit AgentC2' }).click();
     assert.equal(await page.evaluate(() => window.__test.quit), true);
-    console.log(`PASS Rust Remote access with stub IPC: failed and delayed Tailscale probes, pairing, revocation, bind error, and Quit. Evidence: ${output}`);
+    console.log(`PASS Rust Remote access with stub IPC: failed and delayed Tailscale probes, pairing, revocation, bind error, and Quit, plus cleanup review, retention, and live chat rename. Evidence: ${output}`);
   } finally {
     await browser.close();
   }

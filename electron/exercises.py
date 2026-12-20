@@ -39,6 +39,30 @@ def exercise_record(payload):
     return record, status
 
 
+def exercise_reconcile(payload):
+    operation = payload.get("operationId")
+    record = worktree_load(operation)
+    if record is None:
+        return {"name": None}
+    if (record.get("state") != "launched" or record.get("transport") != "terminal"
+            or record.get("rustExerciseId") != payload.get("exerciseId")
+            or any(record.get(key) != payload.get(key) for key in ("repository", "baseCommit", "provider"))):
+        raise ValueError("Contestant dispatch is unresolved; no launch was replayed")
+    status = worktree_state(record, False)
+    if not status["owned"] or not status["active"]:
+        raise ValueError("Could not verify the live contestant; no launch was replayed")
+    name = record["name"]
+    listed = run(["tmux", "list-sessions", "-F", "#{session_id} #{session_name}"], timeout=3)
+    targets = [line.split() for line in listed.stdout.splitlines() if line.endswith(" " + name)]
+    if listed.returncode or len(targets) != 1 or not re.fullmatch(r"\$[0-9]+", targets[0][0]):
+        raise ValueError("Contestant identity changed; no launch was replayed")
+    result = run(["tmux", "display-message", "-p", "-t", targets[0][0],
+                  "#{session_name} #{@hq_worktree} #{@hq_provider} #{pane_dead}"], timeout=3)
+    if result.returncode or result.stdout.split() != [name, operation, record["provider"], "0"]:
+        raise ValueError("Contestant identity changed; no launch was replayed")
+    return {"name": name}
+
+
 def exercise_snapshot(payload):
     record, status = exercise_record(payload)
     root = Path(record["path"])

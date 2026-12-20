@@ -242,19 +242,88 @@ impl Fixture {
 }
 
 #[test]
-fn ssh_helper_refuses_unisolated_git_reads_and_writes() {
+fn ssh_launch_lease_serializes_provisioning_and_confirmation() {
+    use agentc2_host::{
+        history_lock::acquire_local,
+        worktree_remote::{LAUNCH_MODE, MODE, protocol},
+    };
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::Stdio,
+    };
+
+    let mut fixture = Fixture::new();
+    let home = fixture.root.path().join("launch-host");
+    std::fs::create_dir(&home).unwrap();
+    let reader = |output: &mut BufReader<std::process::ChildStdout>| {
+        let mut frame = String::new();
+        output.read_line(&mut frame).unwrap();
+        serde_json::from_str::<Value>(&frame).unwrap()
+    };
+    let mut lease = Command::new(env!("CARGO_BIN_EXE_agentc2-host"))
+        .args([MODE, protocol(), LAUNCH_MODE])
+        .env("HOME", &home)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = lease.stdin.take().unwrap();
+    let mut output = BufReader::new(lease.stdout.take().unwrap());
+    assert_eq!(reader(&mut output)["result"], "locked");
+    assert!(
+        acquire_local(&home).is_err(),
+        "launch holds the deployed history lock"
+    );
+    let launch = fixture.payload(0x820);
+    writeln!(input, "{}", json!({"action": "prepare", "payload": launch})).unwrap();
+    let ready = reader(&mut output);
+    assert_eq!(ready["result"]["launched"], false, "{ready}");
+    let record = &ready["result"]["worktree"];
+    let name = record["name"].as_str().unwrap();
+    let operation_id = launch["operationId"].as_str().unwrap();
+    let checkout = record["path"].as_str().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(Path::new(checkout).join("README.md")).unwrap(),
+        "fixture\n"
+    );
+    fixture.spawn_session(name, operation_id, checkout);
+    writeln!(
+        input,
+        "{}",
+        json!({"action": "confirm", "payload": {"operationId": operation_id, "name": name}})
+    )
+    .unwrap();
+    let confirmed = reader(&mut output);
+    assert_eq!(confirmed["result"]["state"], "launched", "{confirmed}");
+    drop(input);
+    assert!(lease.wait().unwrap().success());
+    assert!(acquire_local(&home).is_ok());
+}
+
+#[test]
+fn ssh_helper_reviews_owned_files_and_fences_configured_filters() {
     use agentc2_host::worktree_remote::{MODE, protocol};
-    use std::{io::Write, process::Stdio};
+    use std::{io::Write, os::unix::fs::PermissionsExt, process::Stdio};
 
     let mut fixture = Fixture::new();
     let home = fixture.root.path().join("host-a");
     std::fs::create_dir(&home).unwrap();
     fixture.service = Service::open(home.join(".cache/agent-hq/worktrees"));
     let record = fixture.service.prepare(&fixture.payload(0x707)).unwrap()["worktree"].clone();
+    let name = record["name"].as_str().unwrap();
+    let operation_id = record["operationId"].as_str().unwrap();
+    let checkout = record["path"].as_str().unwrap();
+    fixture.spawn_session(name, operation_id, checkout);
+    let payload = json!({"operationId": operation_id, "name": name});
+    fixture.service.confirm(&payload).unwrap();
+    let checkout = Path::new(checkout);
+    std::fs::write(checkout.join("README.md"), "SSH review evidence\n").unwrap();
     let helper = |home: &Path, version: &str, action: &str, payload: &Value| -> Value {
         let mut child = Command::new(env!("CARGO_BIN_EXE_agentc2-host"))
             .args([MODE, version, action])
             .env("HOME", home)
+            .env("LC_ALL", "C")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -271,13 +340,54 @@ fn ssh_helper_refuses_unisolated_git_reads_and_writes() {
         assert!(output.status.success());
         serde_json::from_slice(&output.stdout).unwrap()
     };
-    let payload = json!({"operationId": record["operationId"]});
-    for action in ["list", "files", "detail", "inspect"] {
-        assert_eq!(
-            helper(&home, protocol(), action, &payload)["error"],
-            "SSH worktree review is disabled until Git subprocesses can be isolated"
-        );
-    }
+    let listed = helper(&home, protocol(), "list", &Value::Null);
+    let files = helper(&home, protocol(), "files", &payload);
+    assert_eq!(files["result"][0]["path"], "README.md", "{files}");
+    assert_eq!(listed["result"][0]["status"]["owned"], true, "{listed}");
+    let mut changed = payload.clone();
+    changed["fileId"] = files["result"][0]["id"].clone();
+    let detail = helper(&home, protocol(), "detail", &changed);
+    changed["revision"] = detail["result"]["revision"].clone();
+    assert!(
+        changed["revision"]
+            .as_str()
+            .is_some_and(|revision| !revision.is_empty()),
+        "{detail}"
+    );
+    let inspected = helper(&home, protocol(), "inspect", &changed);
+    assert_eq!(
+        inspected["result"]["text"], "SSH review evidence\n",
+        "{inspected}"
+    );
+    changed["revision"] = json!("stale");
+    assert!(helper(&home, protocol(), "inspect", &changed)["error"].is_string());
+
+    let sentinel = home.join("filter-executed");
+    let filter = home.join("fixture-filter");
+    std::fs::write(
+        &filter,
+        format!("#!/bin/sh\nprintf ran > {}\ncat\n", sentinel.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&filter, std::fs::Permissions::from_mode(0o700)).unwrap();
+    git(
+        &fixture.repo,
+        &["config", "filter.fixture.clean", filter.to_str().unwrap()],
+    );
+    std::fs::write(
+        checkout.join(".gitattributes"),
+        "README.md filter=fixture\n",
+    )
+    .unwrap();
+    assert!(fixture.service.files(&payload).is_ok());
+    assert!(
+        sentinel.is_file(),
+        "the benign configured filter exercises ordinary Git"
+    );
+    std::fs::remove_file(&sentinel).unwrap();
+    let blocked = helper(&home, protocol(), "files", &payload);
+    assert!(blocked["error"].is_string(), "{blocked}");
+    assert!(!sentinel.exists());
     assert!(
         helper(&home, "v0-unmatched", "list", &Value::Null)["error"]
             .as_str()
@@ -301,8 +411,13 @@ fn ssh_helper_refuses_unisolated_git_reads_and_writes() {
 #[test]
 #[ignore = "requires the isolated Linux SSH CI fixture and preinstalled matching helper"]
 fn live_ssh_worktree_fixture() {
+    use agentc2_host::chat_remote::cleanup_helper;
     use agentc2_host::worktree_remote::{Action, MODE, protocol, request};
-    use std::{io::Write, process::Stdio};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::Stdio,
+    };
 
     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
     assert_eq!(
@@ -365,10 +480,6 @@ fn live_ssh_worktree_fixture() {
         "disposable SSH fixture must not use a proxy"
     );
     for (action, error) in [
-        (
-            "list",
-            "SSH worktree review is disabled until Git subprocesses can be isolated",
-        ),
         ("archive", "SSH worktree review is read-only"),
         ("hunk", "SSH worktree review is read-only"),
     ] {
@@ -386,10 +497,86 @@ fn live_ssh_worktree_fixture() {
         assert_eq!(reply["protocol"], protocol());
         assert_eq!(reply["error"], error);
     }
-    // Typed requests are refused even before validating the destination.
-    assert_eq!(
-        request("", 0, Action::List, &Value::Null).unwrap_err(),
-        "SSH worktree review is disabled until Git subprocesses can be isolated"
+    let listed = request(TARGET, 22, Action::List, &Value::Null).unwrap();
+    assert!(listed.is_array(), "{listed}");
+    assert!(
+        request("", 0, Action::List, &Value::Null)
+            .unwrap_err()
+            .contains("Invalid SSH target")
+    );
+
+    // Keep the legacy session alive over this SSH connection. EOF triggers
+    // fixture cleanup even if a later assertion unwinds.
+    let mut child = Command::new("ssh")
+        .args(OPTS)
+        .args([
+            "--",
+            TARGET,
+            "python3 -u -c 'import base64,sys;exec(base64.b64decode(sys.stdin.buffer.readline()))'",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let fixture = include_str!("../../../tests/fixtures/packaged-ssh-worktree.py");
+    let source = format!(
+        "import base64\nscope = {{'__name__': 'worktree_fixture'}}\nexec(base64.b64decode('{}'), scope)\nexec(base64.b64decode('{}'), scope)",
+        STANDARD.encode(cleanup_helper()),
+        STANDARD.encode(fixture),
+    );
+    writeln!(child.stdin.as_mut().unwrap(), "{}", STANDARD.encode(source)).unwrap();
+    let mut ready = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    let mut payload: Value = serde_json::from_str(&ready).expect("deployed fixture readiness");
+    let list = request(TARGET, 22, Action::List, &Value::Null).unwrap();
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["operationId"] == payload["operationId"]
+                && row["status"]["owned"] == true),
+        "{list}"
+    );
+    let files = request(TARGET, 22, Action::Files, &payload).unwrap();
+    assert_eq!(files[0]["path"], "fixture-review.txt", "{files}");
+    payload["fileId"] = files[0]["id"].clone();
+    let detail = request(TARGET, 22, Action::Detail, &payload).unwrap();
+    payload["revision"] = detail["revision"].clone();
+    let inspected = request(TARGET, 22, Action::Inspect, &payload).unwrap();
+    let text = inspected["text"].as_str().unwrap();
+    assert!(text.contains("ARTIFACT EVIDENCE ALPHA") && text.contains("DIFF EVIDENCE BRAVO"));
+
+    let package =
+        std::env::var_os("AGENTC2_WORKTREE_PREVIEW_DEB").expect("required preview package");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let smoke = Command::new("xvfb-run")
+        .args([
+            "-a",
+            "-s",
+            "-screen 0 1280x1200x24",
+            "dbus-run-session",
+            "--",
+            "bash",
+            "tests/rust-preview-smoke.sh",
+        ])
+        .arg(package)
+        .current_dir(&root)
+        .env("AGENTC2_PREVIEW_CHECK_SSH_WORKTREE", "1")
+        .env("AGENTC2_PREVIEW_SSH_PORT", "22")
+        .env(
+            "AGENTC2_PREVIEW_EVIDENCE_DIR",
+            root.join("test-results/rust-preview/worktree-ssh"),
+        )
+        .env_remove("AGENTC2_COMPANION_BUILD")
+        .status()
+        .unwrap();
+    assert!(smoke.success(), "packaged SSH worktree review");
+    drop(child.stdin.take());
+    assert!(
+        child.wait().unwrap().success(),
+        "disposable SSH fixture cleanup"
     );
 }
 
@@ -573,7 +760,7 @@ fn concurrent_prepare_is_serialized_by_the_lock() {
 }
 
 #[test]
-fn sitrep_patch_applies_once_and_recovers_without_reapplying() {
+fn sitrep_patch_applies_once_and_retained_recovery_fails_closed() {
     let fixture = Fixture::new();
     std::fs::write(fixture.repo.join("README.md"), "fixture\nhandoff\n").unwrap();
     let patch = git_bytes(
@@ -619,22 +806,45 @@ fn sitrep_patch_applies_once_and_recovers_without_reapplying() {
         std::fs::read_to_string(worktree.join("README.md")).unwrap(),
         "fixture\nhandoff\n"
     );
-    // A ready transfer recovers after a restart: a changed worktree blocks
-    // recovery, the reviewed content passes it without reapplying.
+    // Re-entered instructions cannot rewrite a retained transfer. Exact
+    // original retries remain idempotent and never reapply the patch.
     let prepared_12 = fixture.service.prepare(&payload_with_sitrep(12)).unwrap();
     let worktree_12 = Path::new(prepared_12["worktree"]["path"].as_str().unwrap());
+    let operation_12 = prepared_12["worktree"]["operationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let before_recovery = fixture.service.load_record(&operation_12).unwrap().unwrap();
     let mut recovery = fixture.payload(12);
     recovery["instructions"] = json!("Re-entered objective");
     recovery["recoverSitrep"] = json!(true);
-    std::fs::write(worktree_12.join("README.md"), "unexpected change\n").unwrap();
     let error = fixture.service.prepare(&recovery).unwrap_err();
-    assert!(error.contains("changed after transfer"), "{error}");
-    std::fs::write(worktree_12.join("README.md"), "fixture\nhandoff\n").unwrap();
-    let recovered = fixture.service.prepare(&recovery).unwrap();
-    assert_eq!(
-        recovered["worktree"]["sitrepSource"]["operationId"],
-        json!("source")
+    assert!(
+        error.contains("Retained SitRep recovery is unavailable"),
+        "{error}"
     );
+    assert_eq!(
+        fixture.service.load_record(&operation_12).unwrap(),
+        Some(before_recovery.clone())
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree_12.join("README.md")).unwrap(),
+        "fixture\nhandoff\n"
+    );
+    let unpatched = fixture.payload(12);
+    assert!(
+        fixture
+            .service
+            .prepare(&unpatched)
+            .unwrap_err()
+            .contains("Retained SitRep recovery is unavailable")
+    );
+    assert_eq!(
+        fixture.service.load_record(&operation_12).unwrap(),
+        Some(before_recovery)
+    );
+    let exact_retry = fixture.service.prepare(&payload_with_sitrep(12)).unwrap();
+    assert_eq!(exact_retry["launched"], json!(false));
     assert_eq!(
         std::fs::read_to_string(worktree_12.join("README.md")).unwrap(),
         "fixture\nhandoff\n"

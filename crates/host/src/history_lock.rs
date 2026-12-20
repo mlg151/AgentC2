@@ -10,7 +10,7 @@
 
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::Duration;
 
 /// The deployed message when the lock file is not a plain, single-linked,
@@ -115,20 +115,22 @@ pub fn acquire_local(_home: &Path) -> io::Result<HistoryLock> {
 pub fn acquire_remote(target: &str, port: u16) -> io::Result<HistoryLock> {
     let mut args = crate::chat_remote::ssh_args(target, port)?;
     // ssh_args ends with the deployed `python3 -` helper invocation; replace
-    // it with the lock snippet.
+    // it with one shell-quoted remote argument. SSH joins its remote argv
+    // before invoking the login shell, and Python uses stdin to hold the lock.
     args.truncate(args.len() - 2);
-    args.push("python3".to_string());
-    args.push("-c".to_string());
-    args.push(LOCK_SNIPPET.to_string());
+    args.push(format!(
+        "python3 -c {}",
+        agentc2_core::launch::shlex_join(LOCK_SNIPPET)
+    ));
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    spawn_holder("ssh", &arg_refs)
+    spawn_holder(agentc2_core::terminal::ssh_binary(), &arg_refs)
 }
 
 /// Spawn a lock holder, wait for its `LOCKED` token, and hand back the
 /// process whose stdin keeps the remote flock held. On failure the deployed
 /// error the snippet wrote to stderr is surfaced verbatim.
 fn spawn_holder(binary: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> io::Result<HistoryLock> {
-    let mut child = Command::new(binary)
+    let mut child = agentc2_core::host_process::command(binary)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -147,8 +149,9 @@ fn spawn_holder(binary: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> io::Resul
             .transpose();
         let _ = tx.send((read, line));
     });
+    let reply = rx.recv_timeout(Duration::from_secs(20));
     let acquired = matches!(
-        rx.recv_timeout(Duration::from_secs(20)),
+        &reply,
         Ok((Ok(Some(_)), line)) if line.trim() == "LOCKED"
     );
     if acquired {
@@ -157,14 +160,20 @@ fn spawn_holder(binary: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> io::Resul
             _remote: Some(child),
         });
     }
-    // The lock was not taken: surface the deployed error the holder wrote to
-    // stderr, then release the process.
+    // Close the holder before draining its diagnostic. When the greeting times
+    // out, waiting for stderr first could block on the very process we timed out.
+    let _ = child.kill();
+    let _ = child.wait();
+    if matches!(reply, Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "The host history lock did not respond",
+        ));
+    }
     let mut failure = String::new();
     if let Some(stderr) = stderr {
         let _ = BufReader::new(stderr).read_line(&mut failure);
     }
-    let _ = child.kill();
-    let _ = child.wait();
     let message = failure.trim();
     if message == BUSY || message == UNSUPPORTED {
         Err(io::Error::other(message))

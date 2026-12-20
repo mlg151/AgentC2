@@ -8,6 +8,7 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/preview.css");
     println!("cargo:rerun-if-changed=ui/terminal.js");
     println!("cargo:rerun-if-changed=ui/remote.js");
+    println!("cargo:rerun-if-changed=ui/updates.js");
     println!("cargo:rerun-if-changed=companion-dist");
     #[cfg(feature = "preview")]
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
@@ -17,6 +18,7 @@ fn main() {
             "terminal_input",
             "terminal_diagnostic",
             "terminal_resize",
+            "terminal_take",
             "workspace_snapshot",
             "workspace_export_metadata",
             "workspace_save_settings",
@@ -25,6 +27,7 @@ fn main() {
             "flash_tool",
             "terminal_paste_image",
             "terminal_dev_url",
+            "terminal_open_dev_url",
             "sitrep_tool",
             "loop_tool",
             "exercise_tool",
@@ -61,6 +64,7 @@ fn main() {
             "chat_live_close",
             "chat_live_receipt",
             "chat_live_prune",
+            "chat_live_rename",
             "chat_live_drain",
             "cleanup_preview",
             "cleanup_execute",
@@ -71,6 +75,7 @@ fn main() {
             "remote_revoke",
             "remote_tailscale",
             "desktop_quit",
+            "desktop_update",
             "centcom_state",
             "centcom_outcomes",
             "centcom_coordination",

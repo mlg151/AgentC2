@@ -22,7 +22,12 @@ def chunk(kind, data):
     return len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
 
 
-PNG = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", b"\0" * 13) + chunk(b"IEND", b"")
+def png_with_dimensions(width, height):
+    header = width.to_bytes(4, "big") + height.to_bytes(4, "big") + b"\0" * 5
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IEND", b"")
+
+
+PNG = png_with_dimensions(1, 1)
 
 
 class ImageUpload(unittest.TestCase):
@@ -42,6 +47,7 @@ class ImageUpload(unittest.TestCase):
 
     def test_direct_and_transferred_png_bytes_private_permissions_and_cleanup(self):
         self.root.mkdir(parents=True)
+        self.root.parent.chmod(0o755)
         stale = self.root / ("agentc2-" + "a" * 32 + ".png")
         partial = self.root / ("agentc2-" + "b" * 32 + ".part")
         unrelated = self.root / "user-image.png"
@@ -64,6 +70,7 @@ class ImageUpload(unittest.TestCase):
             self.assertEqual(output.read_bytes(), PNG)
             self.assertEqual(output.stat().st_mode & 0o777, 0o600)
             self.assertEqual(self.root.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(self.root.parent.stat().st_mode & 0o777, 0o700)
             self.assertEqual(list(self.root.glob("*.part")), [])
         self.assertFalse(stale.exists())
         self.assertFalse(partial.exists())
@@ -74,7 +81,7 @@ class ImageUpload(unittest.TestCase):
         invalid = [
             b"small", b"x" * 45, b"x" * (8 * 1024 * 1024 + 1),
             PNG[:-1], PNG[:8] + (9 * 1024 * 1024).to_bytes(4, "big") + b"IHDR" + b"x" * 20,
-            PNG[:20] + bytes([PNG[20] ^ 1]) + PNG[21:],
+            PNG[:24] + bytes([PNG[24] ^ 1]) + PNG[25:],
             PNG[:8] + chunk(b"WRNG", b"\0" * 13) + chunk(b"IEND", b""),
             PNG[:8] + chunk(b"IHDR", b"\0" * 12) + chunk(b"IEND", b""),
             PNG + b"trailing", PNG[:-12] + chunk(b"IEND", b"nonempty"),
@@ -87,6 +94,15 @@ class ImageUpload(unittest.TestCase):
                 self.assertIn(b"Clipboard PNG", result.stderr)
                 self.assertEqual(result.stdout, b"")
         self.assertFalse(self.root.exists(), "Invalid PNGs must fail before creating an upload directory")
+
+    def test_declared_dimensions_are_bounded_before_writing(self):
+        for width, height in [(0, 1), (10001, 1), (1, 10001), (5000, 5000)]:
+            for transferred in [False, True]:
+                with self.subTest(width=width, height=height, transferred=transferred):
+                    result = self.run_helper(png_with_dimensions(width, height), transferred)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(b"dimensions", result.stderr)
+        self.assertFalse(self.root.exists(), "Invalid dimensions must fail before creating an upload directory")
 
     def run_in_process(self):
         output, errors = io.StringIO(), io.StringIO()

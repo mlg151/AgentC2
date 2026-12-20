@@ -1,19 +1,43 @@
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use agentc2_core::{cleanup::CleanupService, launch::new_command_id, worktree};
+use agentc2_core::{
+    cleanup::CleanupService,
+    companion_gateway::{ConfiguredRoute, LaunchAuthorization, PhoneExerciseRequest},
+    launch::new_command_id,
+    worktree,
+};
 use serde_json::{Value, json};
 
 use crate::{
     WorkspaceHandle,
     cleanup::run_selected_helper,
-    terminal::{Preview, terminal_create, validate_local_preset},
+    session_ops::CreateRequest,
+    terminal::{Preview, Startup, check_host_preset, launch_session},
 };
 
 #[derive(Default)]
-pub struct ExerciseReview(Mutex<Option<Promotion>>, tokio::sync::Mutex<()>);
+pub struct ExerciseReview(Mutex<HashMap<String, Promotion>>);
+
+impl ExerciseReview {
+    fn take(&self, reviewer: &str) -> Result<Option<Promotion>, String> {
+        Ok(self
+            .0
+            .lock()
+            .map_err(|_| "Promotion review unavailable")?
+            .remove(reviewer))
+    }
+
+    fn save(&self, reviewer: &str, promotion: Promotion) -> Result<(), String> {
+        let mut reviews = self.0.lock().map_err(|_| "Promotion review unavailable")?;
+        reviews.retain(|_, review| review.at.elapsed() < Duration::from_secs(900));
+        reviews.insert(reviewer.into(), promotion);
+        Ok(())
+    }
+}
 
 fn promotion_attempt(record: &Value) -> &Value {
     // Older Rust previews briefly stored uncertain attempts in the v1 success
@@ -30,15 +54,17 @@ struct Promotion {
     exercise: String,
     contestant: String,
     target: Value,
+    route: String,
     at: Instant,
 }
 
 impl Promotion {
-    fn matches(&self, input: &Value, target: &Value) -> bool {
+    fn matches(&self, input: &Value, target: &Value, route: &str) -> bool {
         input["reviewToken"] == self.token
             && input["id"] == self.exercise
             && input["contestantId"] == self.contestant
             && &self.target == target
+            && self.route == route
             && self.at.elapsed() < Duration::from_secs(900)
     }
 }
@@ -60,8 +86,8 @@ fn id<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
     })
 }
 
-async fn remote(payload: Value) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || run_selected_helper(None, payload))
+async fn run_on_host(ssh: Option<(String, u16)>, payload: Value) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || run_selected_helper(ssh, payload))
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())
@@ -85,23 +111,87 @@ pub async fn exercise_tool(
     action: String,
     input: Value,
 ) -> Result<Value, String> {
-    let Some(WorkspaceHandle::Store(store)) = workspace.inner() else {
+    run(
+        ExerciseExecution {
+            preview: &preview,
+            workspace: workspace.inner(),
+            cleanup: cleanup.inner().as_deref(),
+            approval: &approval,
+            reviewer: "desktop",
+            access: None,
+        },
+        &action,
+        input,
+    )
+    .await
+}
+
+pub(super) async fn phone_exercise(
+    store: Arc<agentc2_core::workspace_store::WorkspaceStore>,
+    cleanup: Arc<CleanupService>,
+    home: std::path::PathBuf,
+    approval: Arc<ExerciseReview>,
+    request: PhoneExerciseRequest,
+    access: LaunchAuthorization,
+) -> Result<Value, String> {
+    let preview = Preview::new(
+        Startup {
+            ssh: request.ssh,
+            ..Startup::default()
+        },
+        home,
+    );
+    let workspace = Some(WorkspaceHandle::Store(store));
+    run(
+        ExerciseExecution {
+            preview: &preview,
+            workspace: &workspace,
+            cleanup: Some(&cleanup),
+            approval: &approval,
+            reviewer: &request.device_id,
+            access: Some(&access),
+        },
+        &request.action,
+        request.input,
+    )
+    .await
+}
+
+struct ExerciseExecution<'a> {
+    preview: &'a Preview,
+    workspace: &'a Option<WorkspaceHandle>,
+    cleanup: Option<&'a CleanupService>,
+    approval: &'a ExerciseReview,
+    reviewer: &'a str,
+    access: Option<&'a LaunchAuthorization>,
+}
+
+async fn run(
+    execution: ExerciseExecution<'_>,
+    action: &str,
+    input: Value,
+) -> Result<Value, String> {
+    let ExerciseExecution {
+        preview,
+        workspace,
+        cleanup,
+        approval,
+        reviewer,
+        access,
+    } = execution;
+    access.map_or(Ok(()), LaunchAuthorization::check)?;
+    let Some(WorkspaceHandle::Store(store)) = workspace else {
         return Err("Joint Exercises require a writable workspace".into());
     };
     let store = Arc::clone(store);
-    crate::worktree_ops::require_local(preview.route())?;
-    if !cfg!(target_os = "linux") {
-        return Err("Joint Exercises require the Linux worktree service".into());
+    let ssh = preview.selected_chat_host();
+    if ssh.is_none() && !cfg!(target_os = "linux") {
+        return Err("Joint Exercises require a Linux session host".into());
     }
     // Serialize dispatch with reconciliation; an in-flight create may not have
     // written its ownership record yet. Do not wait and then replay a request.
-    let _dispatch = if matches!(action.as_str(), "launch" | "reconcile") {
-        Some(
-            approval
-                .1
-                .try_lock()
-                .map_err(|_| "Exercise dispatch is in progress")?,
-        )
+    let _dispatch = if matches!(action, "launch" | "reconcile") {
+        Some(store.begin_exercise_dispatch()?)
     } else {
         None
     };
@@ -110,25 +200,44 @@ pub async fn exercise_tool(
         .map_err(|error| error.to_string())?;
     let host = crate::terminal::launch_host(&document["settings"], preview.route())?
         .0
-        .ok_or("Enable a local host for Joint Exercises")?;
-    let records = store
-        .exercise_records()
-        .map_err(|error| error.to_string())?;
+        .ok_or("Enable the selected host for Joint Exercises")?;
+    let route = ConfiguredRoute {
+        id: host.into(),
+        ssh: ssh.clone(),
+    };
+    let route_id = worktree::sha256_hex(
+        &serde_json::to_vec(&(host, &ssh)).map_err(|error| error.to_string())?,
+    );
+    let authorize = || -> Result<(), String> {
+        access.map_or(Ok(()), LaunchAuthorization::check)?;
+        if !route.current(&store) {
+            return Err("Exercise host changed; review again".into());
+        }
+        Ok(())
+    };
+    let remote = |payload| run_on_host(ssh.clone(), payload);
+    authorize()?;
+    let (records, editable, reserved) = store.exercise_view().map_err(|error| error.to_string())?;
     if action == "list" {
-        return Ok(Value::Array(
-            records
-                .iter()
-                .filter(|record| record["hostId"] == host)
-                .cloned()
-                .collect(),
-        ));
+        let records = records
+            .into_iter()
+            .filter(|record| record["hostId"] == host)
+            .collect::<Vec<_>>();
+        let read_only: Vec<_> = records
+            .iter()
+            .filter_map(|row| row["id"].as_str())
+            .filter(|id| reserved.contains(*id))
+            .collect();
+        return Ok(
+            json!({"records": records, "editable": editable, "readOnly": read_only, "hostId": host}),
+        );
     }
     if action == "cancelReview" {
-        *approval
-            .0
-            .lock()
-            .map_err(|_| "Promotion review unavailable")? = None;
+        approval.take(reviewer)?;
         return Ok(Value::Null);
+    }
+    if !editable && action != "inspect" {
+        return Err("Exercise history is read-only because a saved exercise ID overlaps".into());
     }
     if action == "create" {
         let repository = field(&input, "repository", 4096)?;
@@ -150,7 +259,7 @@ pub async fn exercise_tool(
             if !worktree::isolated_launch_allowed(provider, None, None) || (!roe.is_empty() && !matches!(roe, "full" | "gated" | "provider-default")) {
                 return Err("Invalid contestant configuration".to_owned());
             }
-            validate_local_preset(workspace.inner(), (!preset.is_empty()).then_some(preset), provider)?;
+            check_host_preset(&document["settings"], Some(host), (!preset.is_empty()).then_some(preset), provider)?;
             Ok(json!({"id":new_command_id().replace('-', ""),"provider":provider,"presetId":preset,"roeProfile":roe,"slug":format!("exercise-{}", index+1),"state":"queued","name":"","error":"","markedComplete":false,"evidence":null}))
         }).collect::<Result<Vec<_>, String>>()?;
         let base =
@@ -158,12 +267,16 @@ pub async fn exercise_tool(
                 .await?;
         let exercise = new_command_id().replace('-', "");
         let record = json!({"version":1,"id":exercise,"hostId":host,"title":title,"repository":base["repository"],"baseCommit":base["baseCommit"],"prompt":prompt,"testCommand":test,"contestants":contestants,"state":"launching","createdAt":time(),"promotion":null});
+        authorize()?;
         store
             .save_exercise(&exercise, None, record.clone())
             .map_err(|error| error.to_string())?;
         return Ok(record);
     }
     let exercise = id(&input, "id")?;
+    if reserved.contains(exercise) && action != "inspect" {
+        return Err("This saved Electron exercise is read-only".into());
+    }
     let save = |previous: &Value, next: &Value| {
         store
             .save_exercise(exercise, Some(previous), next.clone())
@@ -179,10 +292,8 @@ pub async fn exercise_tool(
             return Err("Promoted or unresolved exercise cannot be cancelled".into());
         }
         record["state"] = json!("cancelled");
-        *approval
-            .0
-            .lock()
-            .map_err(|_| "Promotion review unavailable")? = None;
+        approval.take(reviewer)?;
+        authorize()?;
         save(old, &record)?;
         return Ok(record);
     }
@@ -206,13 +317,15 @@ pub async fn exercise_tool(
                 .filter(|text| !text.is_empty())
                 .map(str::to_owned)
         };
-        validate_local_preset(
-            workspace.inner(),
+        check_host_preset(
+            &document["settings"],
+            Some(host),
             some("presetId").as_deref(),
             contestant["provider"].as_str().unwrap_or_default(),
         )?;
         record["contestants"][row]["state"] = json!("launching");
         record["contestants"][row]["dispatchAttempt"] = json!(true);
+        authorize()?;
         save(old, &record)?;
         let title = format!(
             "{} · {}",
@@ -220,23 +333,23 @@ pub async fn exercise_tool(
             contestant["provider"].as_str().unwrap_or_default()
         );
         let worktree = json!({"operationId":contestant_id,"repository":old["repository"],"baseRef":old["baseCommit"],"slug":contestant["slug"],"expectedWorktreeRevision":"absent","rustExerciseId":exercise});
-        let result = terminal_create(
+        let result = launch_session(
             preview,
             workspace,
             cleanup,
-            String::new(),
-            some("provider"),
-            some("presetId"),
-            None,
-            None,
-            Some(title),
-            old["prompt"].as_str().map(str::to_owned),
-            None,
-            None,
-            None,
-            some("roeProfile"),
-            Some(contestant_id.to_owned()),
-            Some(worktree),
+            CreateRequest {
+                provider: some("provider"),
+                preset_id: some("presetId"),
+                title: Some(title),
+                instructions: old["prompt"].as_str().map(str::to_owned),
+                roe_profile: some("roeProfile"),
+                launch_id: Some(contestant_id.to_owned()),
+                worktree: Some(worktree),
+                ..Default::default()
+            },
+            access,
+            || Ok(()),
+            access.is_none(),
         )
         .await;
         let fresh = store
@@ -270,17 +383,22 @@ pub async fn exercise_tool(
         let repository = old["repository"].clone();
         let base = old["baseCommit"].clone();
         let provider = contestant["provider"].clone();
-        let status = tauri::async_runtime::spawn_blocking(move || {
-            crate::worktree_ops::exercise_launch_status(
-                &exercise_id,
-                &operation,
-                &repository,
-                &base,
-                &provider,
-            )
-        })
-        .await
-        .map_err(|error| error.to_string())??;
+        let status = if ssh.is_some() {
+            let result = remote(json!({"action":"exercise_reconcile", "exerciseId":exercise_id, "operationId":operation, "repository":repository, "baseCommit":base, "provider":provider})).await?;
+            result["name"].as_str().map(|name| json!(name))
+        } else {
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::worktree_ops::exercise_launch_status(
+                    &exercise_id,
+                    &operation,
+                    &repository,
+                    &base,
+                    &provider,
+                )
+            })
+            .await
+            .map_err(|error| error.to_string())??
+        };
         if let Some(name) = status {
             mark_launched(&mut record, row, name);
         } else {
@@ -294,6 +412,7 @@ pub async fn exercise_tool(
             record["contestants"][row]["error"] =
                 json!("No prior dispatch was found. Launch explicitly to continue.");
         }
+        authorize()?;
         save(old, &record)?;
         return Ok(record);
     }
@@ -301,9 +420,10 @@ pub async fn exercise_tool(
         return Err("Contestant has not launched".into());
     }
     let marked = contestant["markedComplete"] == true;
-    match action.as_str() {
+    match action {
         "complete" => {
             record["contestants"][row]["markedComplete"] = json!(true);
+            authorize()?;
             save(old, &record)?;
             Ok(record)
         }
@@ -323,6 +443,7 @@ pub async fn exercise_tool(
                     return Err("Mark this active contestant complete before verification".into());
                 }
                 record["contestants"][row]["evidence"] = json!({"checking":new_command_id()});
+                authorize()?;
                 save(old, &record)?;
             }
             let mut request = inspect(
@@ -337,6 +458,7 @@ pub async fn exercise_tool(
                 request["reportVerificationRejection"] = json!(true);
             }
             if verify {
+                authorize()?;
                 settle_verification(&mut record, row, remote(request).await, save)
             } else {
                 remote(request).await
@@ -345,11 +467,7 @@ pub async fn exercise_tool(
         "preview" | "promote" => {
             // Consume approval before a second preview, including on transport
             // errors. A failed request must never leave a live approval behind.
-            let reviewed = approval
-                .0
-                .lock()
-                .map_err(|_| "Promotion review unavailable")?
-                .take();
+            let reviewed = approval.take(reviewer)?;
             let evidence = &contestant["evidence"];
             let revision = evidence["revision"]
                 .as_str()
@@ -366,7 +484,11 @@ pub async fn exercise_tool(
             let mut request = json!({"action":"exercise_target_preview","operationId":contestant_id,"baseCommit":old["baseCommit"],"revision":revision,"target":old["repository"]});
             let pending = promotion_attempt(old);
             if !pending.is_null()
-                && (pending["contestantId"] != contestant_id || pending["revision"] != revision)
+                && (pending["contestantId"] != contestant_id
+                    || pending["revision"] != revision
+                    || pending["hostRoute"]
+                        .as_str()
+                        .map_or(ssh.is_some(), |saved| saved != route_id))
             {
                 return Err("A different winner was already selected".into());
             }
@@ -374,11 +496,13 @@ pub async fn exercise_tool(
                 request["expectedBranch"] = json!(branch);
             }
             let mut observed = remote(request.clone()).await?;
+            observed["contestantId"] = json!(contestant_id);
             if !pending.is_null() {
                 if observed["applied"] != true {
                     return Err("Promotion outcome is unresolved; inspect the target. No apply was replayed".into());
                 }
                 if pending["applied"] != true {
+                    authorize()?;
                     record_promotion(&mut record, &observed);
                     save(old, &record)?;
                 }
@@ -390,28 +514,34 @@ pub async fn exercise_tool(
             if action == "preview" {
                 if eligible {
                     let token = new_command_id();
-                    *approval
-                        .0
-                        .lock()
-                        .map_err(|_| "Promotion review unavailable")? = Some(Promotion {
-                        token: token.clone(),
-                        exercise: exercise.into(),
-                        contestant: contestant_id.into(),
-                        target: observed.clone(),
-                        at: Instant::now(),
-                    });
+                    authorize()?;
+                    approval.save(
+                        reviewer,
+                        Promotion {
+                            token: token.clone(),
+                            exercise: exercise.into(),
+                            contestant: contestant_id.into(),
+                            target: observed.clone(),
+                            route: route_id.clone(),
+                            at: Instant::now(),
+                        },
+                    )?;
                     observed["reviewToken"] = json!(token);
                 }
                 return Ok(observed);
             }
-            if !eligible || !reviewed.is_some_and(|review| review.matches(&input, &observed)) {
+            if !eligible
+                || !reviewed.is_some_and(|review| review.matches(&input, &observed, &route_id))
+            {
                 return Err("Promotion target or approval changed; preview again".into());
             }
             let branch = observed["branch"]
                 .as_str()
                 .ok_or("Missing reviewed target branch")?;
-            record["promotionAttempt"] = json!({"contestantId":contestant_id,"revision":revision,"at":time(),"status":"unknown","branch":branch});
+            record["promotionAttempt"] = json!({"contestantId":contestant_id,"revision":revision,"at":time(),"status":"unknown","branch":branch,"hostRoute":route_id});
+            authorize()?;
             save(old, &record)?;
+            authorize()?;
             request["action"] = json!("exercise_promote");
             request["expectedBranch"] = json!(branch);
             let outcome = remote(request).await?;
@@ -437,9 +567,14 @@ pub async fn exercise_tool(
             if observed["active"] != false || observed["headCommit"] != head {
                 return Err("Review the current inactive loser before archiving".into());
             }
-            super::worktree_archive(
-                json!({"operationId":contestant_id,"expectedHeadCommit":head}).to_string(),
+            authorize()?;
+            if ssh.is_some() {
+                return remote(json!({"action":"worktree_archive", "operationId":contestant_id, "expectedHeadCommit":head})).await;
+            }
+            super::worktree_ops::request(
                 preview,
+                super::worktree_ops::Action::Archive,
+                json!({"operationId":contestant_id,"expectedHeadCommit":head}),
             )
             .await
         }
@@ -561,15 +696,17 @@ mod tests {
             exercise: "exercise".into(),
             contestant: "contestant".into(),
             target: target.clone(),
+            route: "selected host route".into(),
             at: Instant::now(),
         };
         let input = json!({"id":"exercise","contestantId":"contestant","reviewToken":"approval"});
-        assert!(review.matches(&input, &target));
+        assert!(review.matches(&input, &target, &review.route));
+        assert!(!review.matches(&input, &target, "retargeted host"));
         let mut changed = target;
         changed["branch"] = json!("other");
-        assert!(!review.matches(&input, &changed));
+        assert!(!review.matches(&input, &changed, &review.route));
         let mut changed = input;
         changed["contestantId"] = json!("other");
-        assert!(!review.matches(&changed, &review.target));
+        assert!(!review.matches(&changed, &review.target, &review.route));
     }
 }

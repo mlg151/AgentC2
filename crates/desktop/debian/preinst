@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+# The installed Electron build predates the Rust workspace lock. Finish
+# its desktop shutdown before allowing the package to switch the launcher.
+for executable in /proc/[0-9]*/exe; do
+    target=$(readlink "$executable" 2>/dev/null) || continue
+    case "$target" in
+        /opt/AgentC2/agentc2|'/opt/AgentC2/agentc2 (deleted)')
+            echo 'Quit AgentC2 before installing this update. Managed sessions can keep running.' >&2
+            exit 1
+            ;;
+    esac
+done

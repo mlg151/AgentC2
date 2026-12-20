@@ -168,10 +168,10 @@ fn session_launch_payload(input: &Value) -> Result<Value, String> {
             .as_object()
             .ok_or_else(|| "Invalid worktree launch".to_string())?;
         for key in ["operationId", "repository", "baseRef", "slug"] {
-            if !object
+            if object
                 .get(key)
                 .and_then(Value::as_str)
-                .is_some_and(|value| !value.is_empty())
+                .is_none_or(str::is_empty)
             {
                 return Err(format!("Invalid worktree {key}"));
             }

@@ -6,9 +6,11 @@ AgentC2 is a Windows, Linux, and macOS desktop SSH manager for Codex, Claude Cod
 
 Install a package from [GitHub Releases](https://github.com/mlg151/AgentC2/releases), or download a package artifact from the **Desktop CI and releases** Actions workflow. Windows x64 uses NSIS, Linux x64 uses AppImage/Debian packages, and macOS 13+ uses separate Intel and Apple Silicon DMG/ZIP packages. See [platform setup and troubleshooting](docs/platforms.md) for prerequisites, desktop behavior, and unsigned-build limitations. See [release instructions](docs/releases.md) for the build matrix, artifact names, and signing configuration.
 
+The v0.5.0 Rust release candidate uses the existing workspace and companion pairings. See the [Rust desktop guide](docs/rust-port.md) for source builds and supported workflows, and the [release rehearsal](docs/releases.md#rust-v050-cutover) for upgrading and rolling back with live sessions.
+
 AgentC2 needs local OpenSSH and working key/agent authentication to your configured hosts. Configure Settings → SSH hosts, or set `AGENTC2_HOST` before first launch. Remote hosts remain Linux and need Python 3.10+, `tmux`, and the Codex CLI or any CLIs used in Terminal mode. Claude and Antigravity structured chat automatically prepare their pinned SDKs and bundled runtimes in a private host environment; first setup needs access to PyPI. Provider authentication stays on the execution host. AgentC2 uses existing SSH config and known hosts; it does not store passwords or private keys.
 
-Build from source with Node.js 22 LTS and the platform's native compiler tools:
+For the Electron development and rollback build, use Node.js 22 LTS and the platform's native compiler tools.
 
 ```sh
 npm ci

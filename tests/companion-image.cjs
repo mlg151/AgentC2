@@ -17,6 +17,12 @@ const { createService } = require('../electron/service.cjs');
     service.terminals.get = () => ({ record });
     service.terminals.assertOwner = () => { if (!owner) throw new Error('Take control first'); };
     const png = fs.readFileSync(path.join(__dirname, '../assets/app-icon.png'));
+    const malformedHeader = Buffer.from(png);
+    malformedHeader.write('IDAT', 12, 'ascii');
+    await assert.rejects(async () => service.uploadCompanionImage(client, 'handle', malformedHeader.toString('base64')), /no image header/);
+    const oversized = Buffer.from(png);
+    oversized.writeUInt32BE(10001, 16);
+    await assert.rejects(async () => service.uploadCompanionImage({}, 'handle', oversized.toString('base64')), /dimensions/);
     const result = await service.uploadCompanionImage(client, 'handle', png.toString('base64'));
     try { assert.deepEqual(fs.readFileSync(result), png); } finally { fs.unlinkSync(result); }
     owner = false;

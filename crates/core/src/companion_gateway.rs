@@ -3,24 +3,43 @@
 
 mod assets;
 mod chat;
+mod chat_hosts;
 mod control;
+#[cfg(feature = "development-preview")]
+mod development;
+mod launch;
 mod ledger;
 mod observer;
+mod oporders;
 mod pairing;
 mod revocations;
+mod routes;
+mod terminals;
+mod worktree_review;
 pub use assets::CompanionAssets;
 pub use chat::{
     CHAT_EVENTS, ChatActivity, ChatBackend, Chats, HANDLED as CHAT_HANDLED, POLL_INTERVAL, Push,
 };
+use chat_hosts::{ChatGateway, ChatRoster, ChatViews};
+pub use chat_hosts::{ChatHosts, ChatRoute};
 pub use control::{RemoteControl, RevocationRegistry};
+pub use launch::{LaunchAuthorization, PhoneLaunchRequest};
 pub use ledger::PersistedEntry;
 use ledger::RequestLedger;
 use observer::View;
 pub use observer::{
-    ObservedTerminal, RenameSession, StopSession, WorktreeRequest, WorktreeSession,
+    FlashSession, ImageUploadSession, ObservedTerminal, RenameSession, StopSession,
+    WorktreeRequest, WorktreeSession,
 };
+pub use oporders::OpOrderRequest;
 use pairing::Pairing;
 pub use revocations::RevocationLog;
+pub use routes::ConfiguredRoute;
+use terminals::{HostTerminals, TerminalViews};
+pub use terminals::{
+    LiveTerminal, PhoneExerciseRequest, TerminalActionPermit, TerminalTool, Terminals,
+};
+pub use worktree_review::WorktreeRead;
 
 use std::{
     io,
@@ -45,7 +64,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::{
     net::TcpListener,
-    sync::{Semaphore, broadcast, watch},
+    sync::{Semaphore, broadcast, oneshot, watch},
     time::{Instant, interval_at, timeout},
 };
 use uuid::Uuid;
@@ -56,7 +75,7 @@ use crate::{
     companion_access::{AccessError, AccessState},
     companion_wire::{MAX_MESSAGE_BYTES, Message, Request, SOCKET_PATH},
     terminal::MAX_HISTORY_CHARS,
-    workspace_store::{MetadataField, WorkspaceStore, js_port, js_truthy},
+    workspace_store::{MetadataField, WorkspaceStore, host_port, js_truthy},
 };
 
 const STATE_PATH: &str = "/api/v1/state";
@@ -110,9 +129,12 @@ struct Gateway {
     connections: Arc<Semaphore>,
     stopped: watch::Receiver<bool>,
     terminal: Option<ObservedTerminal>,
+    live_terminals: Option<Arc<Terminals>>,
+    #[cfg(feature = "development-preview")]
+    development: Option<Arc<development::Development>>,
     /// The live structured chat registry, shared by every connection. `None`
     /// keeps the read-only refusal of `chat:*` methods.
-    chats: Option<Arc<Chats>>,
+    chats: Option<ChatGateway>,
     assets: CompanionAssets,
     /// The deployed v1 request-deduplication ledger: every mutating request
     /// runs at most once per (device, request id), and replays its recorded
@@ -218,13 +240,13 @@ fn live_bootstrap(
     production: bool,
 ) -> Bootstrap {
     let mut capabilities = bootstrap.capabilities.clone();
-    // Reviewed desktop tools have no Rust phone mutation dispatcher. The PWA
-    // keeps supported notes and diff actions, but doesn't offer dead controls.
+    let supports_launch = capabilities.iter().any(|capability| capability == "create");
+    // SitRep, Exercises and Loop Breaker still use the desktop workflow.
     capabilities.push("session-tools:desktop-only".into());
     let Some(workspace) = workspace else {
         return Bootstrap {
             settings: if production {
-                phone_settings(&bootstrap.settings)
+                phone_settings(&bootstrap.settings, supports_launch)
             } else {
                 bootstrap.settings.clone()
             },
@@ -240,6 +262,7 @@ fn live_bootstrap(
                 .as_ref()
                 .and_then(|doc| doc.get("settings"))
                 .unwrap_or(&bootstrap.settings),
+            supports_launch,
         )
     } else {
         bootstrap.settings.clone()
@@ -256,7 +279,7 @@ fn live_bootstrap(
     }
 }
 
-fn phone_settings(settings: &Value) -> Value {
+fn phone_settings(settings: &Value, supports_launch: bool) -> Value {
     let hosts = settings["hosts"].as_array().into_iter().flatten().map(|host| {
         let local = host["kind"] == "local";
         let target = if local { "localhost" } else { host["target"].as_str().unwrap_or_default().trim() };
@@ -265,7 +288,7 @@ fn phone_settings(settings: &Value) -> Value {
             "id": host["id"].as_str(),
             "name": if !name.is_empty() { name } else if local { "This computer" } else { target },
             "kind": if local { "local" } else { "ssh" },
-            "target": target, "port": if local { Some(22) } else { js_port(host.get("port")) },
+            "target": target, "port": if local { Some(22) } else { host_port(host.get("port")) },
             "enabled": js_truthy(&host["enabled"]), "autoForward": js_truthy(&host["autoForward"]),
         })
     }).collect::<Vec<_>>();
@@ -280,9 +303,224 @@ fn phone_settings(settings: &Value) -> Value {
             })
         })
         .collect::<Vec<_>>();
-    // The production listener cannot launch presets or run OpOrders. Never
-    // send their local commands, arguments, instructions, or nested extras.
-    json!({ "hosts": hosts, "presets": [], "notifications": false, "cleanup": cleanup })
+    let mut projected =
+        json!({ "hosts": hosts, "presets": [], "notifications": false, "cleanup": cleanup });
+    if !supports_launch {
+        return projected;
+    }
+    let presets = settings["presets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(launch::preset_summary)
+        .collect::<Vec<_>>();
+    let host_defaults = settings["roe"]["hostDefaults"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(host, profile)| {
+            hosts.iter().any(|row| row["id"] == host.as_str())
+                && matches!(
+                    profile.as_str(),
+                    Some("full" | "gated" | "provider-default")
+                )
+        })
+        .map(|(host, profile)| (host.clone(), profile.clone()))
+        .collect::<serde_json::Map<_, _>>();
+    projected["presets"] = json!(presets);
+    projected["roe"] = json!({"version": 1, "hostDefaults": host_defaults});
+    projected
+}
+
+fn row_key(row: &Value) -> Option<&str> {
+    row.get("key").and_then(Value::as_str)
+}
+
+fn cached_terminal_row(row: &Value) -> bool {
+    row.get("transport").and_then(Value::as_str) != Some("chat")
+        && matches!(
+            row.get("kind").and_then(Value::as_str),
+            Some("managed") | Some("external-tmux")
+        )
+}
+
+/// Merge cached rows with the one live terminal projection. Cached terminal
+/// rows for the observed host are replaced by that live row; terminal rows for
+/// other hosts remain as stale cache. Cached chat and conversation rows are
+/// always preserved until their own live roster replaces them.
+fn merge_cached_rows(
+    cached: &[Value],
+    live: &[Value],
+    deleted: &std::collections::HashSet<String>,
+    live_host: Option<&str>,
+) -> Vec<Value> {
+    let mut rows: Vec<Value> = live
+        .iter()
+        .filter(|row| row_key(row).is_some_and(|key| !deleted.contains(key)))
+        .cloned()
+        .collect();
+    for row in cached {
+        let Some(key) = row_key(row) else {
+            continue;
+        };
+        let replaced_by_live =
+            cached_terminal_row(row) && row.get("hostId").and_then(Value::as_str) == live_host;
+        if deleted.contains(key) || replaced_by_live {
+            continue;
+        }
+        rows.retain(|live| row_key(live) != Some(key));
+        rows.push(row.clone());
+    }
+    rows
+}
+
+/// Project the workspace's cached roster without pretending to poll other
+/// hosts. Only enabled hosts contribute cache; the observed host is live when
+/// its host row says connected, and every other cached row is stale.
+fn workspace_inventory_rows(
+    document: &Value,
+    live: &[Value],
+    observed_host: Option<&str>,
+    host_connected: bool,
+) -> Vec<Value> {
+    let deleted = document
+        .get("deletedSessions")
+        .and_then(Value::as_array)
+        .map(|keys| {
+            keys.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<std::collections::HashSet<_>>()
+        })
+        .unwrap_or_default();
+    let hosts = document
+        .get("settings")
+        .and_then(|settings| settings.get("hosts"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let units = document
+        .get("cachedUnits")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut cached = Vec::new();
+    for host in hosts {
+        if host.get("enabled").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(host_id) = host.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let host_name = host.get("name").and_then(Value::as_str).unwrap_or(host_id);
+        let stale = observed_host != Some(host_id) || !host_connected;
+        if let Some(rows) = units.get(host_id).and_then(Value::as_array) {
+            for row in rows {
+                let mut row = row.clone();
+                row["hostId"] = json!(host_id);
+                row["hostName"] = json!(host_name);
+                row["stale"] = json!(stale);
+                cached.push(row);
+            }
+        }
+    }
+    merge_cached_rows(&cached, live, &deleted, observed_host)
+}
+
+/// Save a reviewed settings draft through the same baseline, OpOrders, and
+/// cleanup-gate checks used by desktop IPC. The caller supplies the exact
+/// settings baseline its editor loaded; a stale draft is never committed.
+pub fn save_workspace_settings(
+    workspace: &WorkspaceStore,
+    cleanup: Option<&Arc<CleanupService>>,
+    previous: &Value,
+    settings: &Value,
+) -> Result<Value, String> {
+    let save = || -> Result<Value, String> {
+        let current = workspace
+            .current_document()
+            .map_err(|error| error.to_string())?["settings"]
+            .clone();
+        if previous != &current {
+            return Err("Settings changed on another desktop; reload before saving".into());
+        }
+        if settings["opOrders"] != current["opOrders"] {
+            return Err(
+                "OpOrders must be edited through their review panel; reload settings".into(),
+            );
+        }
+        if let Some(guard) = workspace.settings_save_guard()? {
+            guard(&current, settings)?;
+        }
+        workspace
+            .save_reviewed_settings(&current, settings)
+            .map_err(|error| format!("Could not save settings: {error}"))?;
+        Ok(settings.clone())
+    };
+    match cleanup {
+        Some(service) => service.with_settings_gate(save),
+        None => save(),
+    }
+}
+
+/// Apply only cleanup policies from the projected baseline. A phone never
+/// submits host configuration, preset commands, or private policy extensions.
+fn save_phone_retention(
+    workspace: &WorkspaceStore,
+    cleanup: &CleanupService,
+    previous: &Value,
+    policies: &[Value],
+    authority: &DeviceAuthority,
+    supports_launch: bool,
+) -> Result<Value, String> {
+    if policies.len() > 90 {
+        return Err("Invalid cleanup policies".into());
+    }
+    cleanup.with_settings_gate(|| {
+        let current = workspace
+            .current_document()
+            .map_err(|error| error.to_string())?;
+        let settings = &current["settings"];
+        if &phone_settings(settings, supports_launch) != previous {
+            return Err("Settings changed on another desktop; reload before saving".into());
+        }
+        let mut draft = settings.clone();
+        let mut replacement = Vec::with_capacity(policies.len());
+        for policy in policies {
+            let Some(policy) = policy.as_object() else {
+                return Err("Invalid cleanup policies".into());
+            };
+            let fields = ["hostId", "provider", "days", "enabled"];
+            if policy.len() != fields.len()
+                || fields.iter().any(|field| !policy.contains_key(*field))
+            {
+                return Err("Invalid cleanup policies".into());
+            }
+            let mut row = settings["cleanup"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|previous| {
+                    previous["hostId"] == policy["hostId"]
+                        && previous["provider"] == policy["provider"]
+                })
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            for field in fields {
+                row[field] = policy[field].clone();
+            }
+            replacement.push(row);
+        }
+        draft["cleanup"] = Value::Array(replacement);
+        if let Some(guard) = workspace.settings_save_guard()? {
+            guard(settings, &draft)?;
+        }
+        let _authorized = authority.check()?;
+        workspace
+            .save_reviewed_settings(settings, &draft)
+            .map_err(|error| error.to_string())?;
+        Ok(phone_settings(&draft, supports_launch))
+    })
 }
 
 /// The phone's inventory view, with the live rows published to the shared
@@ -290,23 +528,423 @@ fn phone_settings(settings: &Value) -> Value {
 /// `setCachedUnits`): a session the preview is watching becomes eligible for
 /// pin/project/notes edits like any other live session, under the real
 /// workspace identity. Without a store the inventory is served unchanged.
+/// Merge one canonical chat host's live roster into the partial inventory.
+/// Terminal and saved-conversation rows survive; stale chat rows do not.
+fn apply_chat_roster(
+    inventory: &mut Value,
+    workspace: Option<&Arc<WorkspaceStore>>,
+    roster: ChatRoster,
+    live_keys: &mut std::collections::HashSet<String>,
+) {
+    let ChatRoster {
+        host_id,
+        route,
+        rows: live,
+    } = roster;
+    let host_id = host_id.as_str();
+    let Some(sessions) = inventory.get("sessions").and_then(Value::as_array).cloned() else {
+        return;
+    };
+    let document = workspace.and_then(|store| store.document().ok());
+    if (workspace.is_some() && document.is_none())
+        || route.as_ref().is_some_and(|route| {
+            document
+                .as_ref()
+                .is_none_or(|document| !route.matches_document(document))
+        })
+    {
+        return;
+    }
+    let deleted = document
+        .as_ref()
+        .and_then(|document| document.get("deletedSessions"))
+        .and_then(Value::as_array)
+        .map(|keys| {
+            keys.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<std::collections::HashSet<_>>()
+        })
+        .unwrap_or_default();
+    let cached = document
+        .as_ref()
+        .and_then(|document| document.get("cachedUnits"))
+        .and_then(|units| units.get(host_id))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let current = sessions
+        .iter()
+        .filter(|row| row.get("hostId").and_then(Value::as_str) == Some(host_id))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut host_rows = current
+        .iter()
+        .filter(|row| {
+            row.get("transport").and_then(Value::as_str) != Some("chat")
+                && row_key(row).is_some_and(|key| !deleted.contains(key))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    for row in cached {
+        if row.get("transport").and_then(Value::as_str) == Some("chat")
+            || row_key(&row).is_none_or(|key| deleted.contains(key))
+            || host_rows.iter().any(|live| row_key(live) == row_key(&row))
+        {
+            continue;
+        }
+        host_rows.push(row);
+    }
+    let host_name = document
+        .as_ref()
+        .and_then(|doc| {
+            doc["settings"]["hosts"]
+                .as_array()?
+                .iter()
+                .find(|host| host["id"] == host_id)
+                .and_then(|host| host["name"].as_str())
+        })
+        .unwrap_or(host_id);
+    let mut published = Vec::new();
+    for mut row in live {
+        let Some(key) = row_key(&row).map(str::to_owned) else {
+            continue;
+        };
+        if deleted.contains(&key) {
+            continue;
+        }
+        row["hostName"] = json!(host_name);
+        host_rows.retain(|existing| row_key(existing) != Some(key.as_str()));
+        host_rows.push(row.clone());
+        published.push(row);
+    }
+    if let Some(workspace) = workspace {
+        let saved = if let Some(route) = &route {
+            workspace.merge_cached_units_if(
+                host_id,
+                published.clone(),
+                |row| {
+                    row["transport"] != "chat"
+                        && !published.iter().any(|live| row_key(live) == row_key(row))
+                },
+                |document| route.matches_document(document),
+            )
+        } else {
+            workspace.sync_cached_units(host_id, host_rows.clone())
+        };
+        if saved.is_err() {
+            return;
+        }
+    }
+    live_keys.extend(published.iter().filter_map(row_key).map(str::to_owned));
+    let mut sessions = sessions
+        .into_iter()
+        .filter(|row| row.get("hostId").and_then(Value::as_str) != Some(host_id))
+        .collect::<Vec<_>>();
+    sessions.extend(host_rows);
+    inventory["sessions"] = Value::Array(sessions);
+    if let Some(hosts) = inventory["hosts"].as_array_mut() {
+        if let Some(host) = hosts
+            .iter_mut()
+            .find(|host| host.get("id").and_then(Value::as_str) == Some(host_id))
+        {
+            host["connected"] = Value::Bool(true);
+        } else {
+            hosts.push(json!({"id": host_id, "name": host_name, "target": "", "connected": true}));
+        }
+    }
+}
+
 fn observed_inventory(
     terminal: Option<&ObservedTerminal>,
     attention: &Value,
     acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
     workspace: Option<&Arc<WorkspaceStore>>,
 ) -> Value {
-    let inventory = observer::inventory(terminal, attention, acknowledged_ids(acknowledged));
-    if let (Some(terminal), Some(workspace)) = (terminal, workspace)
-        && let Some(rows) = inventory.get("sessions").and_then(Value::as_array)
-    {
-        let host_id = terminal
+    let mut inventory = observer::inventory(terminal, attention, acknowledged_ids(acknowledged));
+    let Some(workspace) = workspace else {
+        return inventory;
+    };
+    let Ok(document) = workspace.document() else {
+        return inventory;
+    };
+    let observed_host = terminal.map(|terminal| {
+        terminal
             .workspace_host_id
             .as_deref()
-            .unwrap_or(terminal.host_id.as_str());
-        let _ = workspace.sync_cached_units(host_id, rows.clone());
+            .unwrap_or(terminal.host_id.as_str())
+    });
+    let host_connected = observed_host.is_some_and(|host_id| {
+        inventory["hosts"].as_array().is_some_and(|hosts| {
+            hosts.iter().any(|host| {
+                host.get("id").and_then(Value::as_str) == Some(host_id)
+                    && host.get("connected").and_then(Value::as_bool) == Some(true)
+            })
+        })
+    });
+    let live = inventory
+        .get("sessions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let rows = workspace_inventory_rows(&document, &live, observed_host, host_connected);
+    let published = if let Some(host_id) = observed_host {
+        let host_rows = rows
+            .iter()
+            .filter(|row| row.get("hostId").and_then(Value::as_str) == Some(host_id))
+            .cloned()
+            .collect();
+        workspace.sync_cached_units(host_id, host_rows).is_ok()
+    } else {
+        true
+    };
+    if !published {
+        return inventory;
+    }
+    inventory["sessions"] = Value::Array(rows);
+    if let Some(hosts) = inventory["hosts"].as_array_mut() {
+        let settings_hosts = document
+            .get("settings")
+            .and_then(|settings| settings.get("hosts"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for host in settings_hosts {
+            if host.get("enabled").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
+            let Some(host_id) = host.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if hosts
+                .iter()
+                .any(|row| row.get("id").and_then(Value::as_str) == Some(host_id))
+            {
+                continue;
+            }
+            hosts.push(json!({
+                "id": host_id,
+                "name": host.get("name").and_then(Value::as_str).unwrap_or(host_id),
+                "target": host.get("target").and_then(Value::as_str).unwrap_or(""),
+                "connected": false,
+            }));
+        }
     }
     inventory
+}
+
+/// Use the same bounded fields for live chat and cached rows. A cached
+/// terminal's prior controller flags, process details and output stay local.
+fn project_phone_inventory(inventory: &mut Value, live: &std::collections::HashSet<String>) {
+    let Some(sessions) = inventory["sessions"].as_array_mut() else {
+        return;
+    };
+    for row in sessions {
+        let mut projected = serde_json::Map::new();
+        for field in [
+            "key",
+            "id",
+            "title",
+            "cwd",
+            "provider",
+            "kind",
+            "state",
+            "hostId",
+            "hostName",
+            "updatedAt",
+            "startedAt",
+            "transport",
+            "chatSessionId",
+            "chatState",
+        ] {
+            if let Some(value) = row
+                .get(field)
+                .filter(|value| value.is_string() || value.is_null())
+            {
+                projected.insert(field.to_owned(), value.clone());
+            }
+        }
+        for field in ["managed", "stale"] {
+            if let Some(value) = row.get(field).filter(|value| value.is_boolean()) {
+                projected.insert(field.to_owned(), value.clone());
+            }
+        }
+        if row_key(row).is_some_and(|key| live.contains(key)) {
+            if row["managed"] == true
+                && let Some(operation) = row["worktreeOperation"]
+                    .as_str()
+                    .filter(|operation| crate::worktree::valid_operation_id(operation))
+            {
+                projected.insert("worktreeOperation".into(), json!(operation));
+            }
+            for field in [
+                "canAttach",
+                "canInterrupt",
+                "canStop",
+                "exitCode",
+                "outputActivity",
+            ] {
+                if let Some(value) = row.get(field) {
+                    projected.insert(field.to_owned(), value.clone());
+                }
+            }
+            if row["loopBreaker"] == true {
+                projected.insert("loopBreaker".into(), Value::Bool(true));
+            }
+            if row["transport"] == "chat" {
+                for field in ["canResume", "providerSessionId", "roeProfile"] {
+                    projected.insert(field.to_owned(), row[field].clone());
+                }
+            }
+        }
+        *row = Value::Object(projected);
+    }
+}
+
+fn phone_loop_fault(key: &str, generation: &str, fault: &Value) -> Option<Value> {
+    use crate::{attention_log::parse_time_ms, workspace_snapshot::valid_text};
+    let status = fault["status"].as_str()?;
+    let id = fault["id"]
+        .as_str()
+        .filter(|id| crate::worktree::valid_operation_id(id))?;
+    let at = fault["at"]
+        .as_str()
+        .filter(|at| parse_time_ms(at).is_some())?;
+    let count = fault["count"]
+        .as_u64()
+        .filter(|count| (2..=129).contains(count))?;
+    let label = fault["label"]
+        .as_str()
+        .filter(|label| valid_text(label, 200))?;
+    let detail = fault["detail"]
+        .as_str()
+        .filter(|detail| valid_text(detail, 300))?;
+    if fault["generation"] != generation
+        || !matches!(
+            status,
+            "pending" | "review" | "attempted" | "interrupted" | "failed" | "unknown"
+        )
+    {
+        return None;
+    }
+    let mut projected = json!({
+        "sessionKey":key, "id":id, "at":at, "label":label, "count":count, "status":status,
+        "detail":detail, "autoInterrupt":fault["autoInterrupt"] == true
+    });
+    if let Some(result) = fault["result"]
+        .as_str()
+        .filter(|result| valid_text(result, 600))
+    {
+        projected["result"] = json!(result);
+    }
+    Some(projected)
+}
+
+fn apply_terminal_roster(
+    inventory: &mut Value,
+    workspace: &WorkspaceStore,
+    roster: Vec<HostTerminals>,
+) -> std::collections::HashSet<String> {
+    let mut live = std::collections::HashSet::new();
+    let mut faults = Vec::new();
+    let Ok(document) = workspace.document() else {
+        return live;
+    };
+    let deleted = document["deletedSessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<std::collections::HashSet<_>>();
+    let chat_keys = inventory["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["transport"] == "chat")
+        .filter_map(row_key)
+        .map(str::to_owned)
+        .collect::<std::collections::HashSet<_>>();
+    for host in roster {
+        let Some(mut rows) = host.rows else {
+            continue;
+        };
+        let host_id = &host.route.id;
+        let Some(settings) = document["settings"]["hosts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|row| row["id"] == host_id.as_str())
+        else {
+            continue;
+        };
+        rows.retain(|row| {
+            row_key(row).is_some_and(|key| !deleted.contains(key) && !chat_keys.contains(key))
+        });
+        let name = settings["name"].as_str().unwrap_or(host_id);
+        for row in &mut rows {
+            row["hostName"] = json!(name);
+            let preset = row.as_object_mut().and_then(|row| row.remove("presetId"));
+            if row_key(row).is_some_and(|key| host.loop_generations.contains_key(key))
+                && preset
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .is_some_and(|preset| {
+                        crate::loop_breaker::configured_policy(
+                            &document["settings"],
+                            preset,
+                            host_id,
+                        )
+                        .is_some()
+                    })
+            {
+                row["loopBreaker"] = Value::Bool(true);
+            }
+        }
+        if workspace
+            .merge_cached_units_if(
+                host_id,
+                rows.clone(),
+                |row| !cached_terminal_row(row),
+                |document| host.route.matches_document(document),
+            )
+            .is_err()
+        {
+            continue;
+        }
+        if let Some(status) = inventory["hosts"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .find(|row| row["id"] == host_id.as_str())
+        {
+            status["connected"] = json!(true);
+        }
+        if let Some(sessions) = inventory["sessions"].as_array_mut() {
+            sessions.retain(|row| row["hostId"] != host_id.as_str() || !cached_terminal_row(row));
+            for row in sessions
+                .iter_mut()
+                .filter(|row| row["hostId"] == host_id.as_str() && row["transport"] == "chat")
+            {
+                let marker = row["id"]
+                    .as_str()
+                    .and_then(|name| host.chat_worktrees.get(name))
+                    .filter(|(chat, _)| row["chatSessionId"] == chat.as_str());
+                row["worktreeOperation"] = json!(marker.map(|(_, operation)| operation));
+            }
+            for key in rows.iter().filter_map(row_key) {
+                live.insert(key.to_owned());
+                if let Some(generation) = host.loop_generations.get(key)
+                    && let Some(fault) =
+                        phone_loop_fault(key, generation, &document["loopState"][key]["fault"])
+                {
+                    faults.push(fault);
+                }
+            }
+            sessions.extend(rows);
+        }
+    }
+    inventory["faults"] = Value::Array(faults);
+    live
 }
 
 /// Serves the pairing snapshot until stopped. Logout lasts for this listener's
@@ -334,12 +972,18 @@ pub async fn serve(
     if let Some(control) = &control {
         control.attach_stop(stopped_tx.clone());
     }
+    let (terminal, chat) = if control.is_some() {
+        (None, None)
+    } else {
+        (terminal, chat.map(ChatGateway::Preview))
+    };
     serve_inner(
         listener,
         access,
         bootstrap,
         workspace,
         terminal,
+        None,
         chat,
         assets,
         revocation_log,
@@ -363,9 +1007,12 @@ pub async fn supervise(
     load_assets: impl Fn() -> io::Result<CompanionAssets>,
     bootstrap: Bootstrap,
     workspace: Arc<WorkspaceStore>,
+    terminals: Option<Arc<Terminals>>,
+    chat: Option<Arc<ChatHosts>>,
     cleanup: Option<CleanupGateway>,
     attention: Option<Arc<AttentionLog>>,
 ) {
+    let chat = chat.map(ChatGateway::Production);
     loop {
         while rebind.try_recv().is_ok() {}
         if *quit.borrow() || control.check_current(&mut control.lifecycle()).is_err() {
@@ -393,7 +1040,8 @@ pub async fn supervise(
                     bootstrap.clone(),
                     Some(workspace.clone()),
                     None,
-                    None,
+                    terminals.clone(),
+                    chat.clone(),
                     assets,
                     None,
                     None,
@@ -462,7 +1110,8 @@ async fn serve_inner(
     mut bootstrap: Bootstrap,
     workspace: Option<Arc<WorkspaceStore>>,
     terminal: Option<ObservedTerminal>,
-    chat: Option<Arc<Chats>>,
+    live_terminals: Option<Arc<Terminals>>,
+    chat: Option<ChatGateway>,
     assets: CompanionAssets,
     revocation_log: Option<RevocationLog>,
     invitation_dir: Option<PathBuf>,
@@ -471,11 +1120,141 @@ async fn serve_inner(
     control: Option<Arc<RemoteControl>>,
     stopped: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    if listener.local_addr()?.ip() != Ipv4Addr::LOCALHOST {
+    let listener_address = listener.local_addr()?;
+    if listener_address.ip() != Ipv4Addr::LOCALHOST {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Companion listener must bind to 127.0.0.1",
         ));
+    }
+    if control.is_some() {
+        bootstrap.capabilities = REMOTE_METHODS.map(str::to_owned).into();
+    }
+    #[cfg(feature = "development-preview")]
+    let development = if control.is_some() && live_terminals.is_some() {
+        access.configured_origin().and_then(|origin| {
+            development::Development::new(&origin, listener_address.port(), stopped.clone())
+                .ok()
+                .map(Arc::new)
+        })
+    } else {
+        None
+    };
+    #[cfg(feature = "development-preview")]
+    if development.is_some() {
+        bootstrap
+            .capabilities
+            .extend(terminals::previews::RPCS.map(str::to_owned));
+    }
+    if workspace.is_some()
+        && control
+            .as_ref()
+            .is_some_and(|control| control.oporders.get().is_some())
+    {
+        bootstrap
+            .capabilities
+            .extend(oporders::RPCS.map(str::to_owned));
+    }
+    if control.is_some() && chat.is_some() {
+        bootstrap
+            .capabilities
+            .extend(CHAT_METHODS.map(str::to_owned));
+    }
+    if live_terminals.is_some() {
+        bootstrap
+            .capabilities
+            .extend(terminals::RPCS.map(str::to_owned));
+        bootstrap
+            .capabilities
+            .extend(terminals::LIFECYCLE_RPCS.map(str::to_owned));
+        bootstrap
+            .capabilities
+            .extend(terminals::LOOP_RPCS.map(str::to_owned));
+        bootstrap.capabilities.push("create".into());
+        bootstrap.capabilities.push("flash:list".into());
+        bootstrap
+            .capabilities
+            .extend(worktree_review::RPCS.map(str::to_owned));
+        if control.is_some() && workspace.is_some() {
+            bootstrap
+                .capabilities
+                .extend(terminals::sitrep::RPCS.map(str::to_owned));
+            if cfg!(target_os = "linux") {
+                bootstrap.capabilities.push("sitrep:local".into());
+            }
+            if live_terminals
+                .as_ref()
+                .is_some_and(|terminals| terminals.supports_exercises())
+            {
+                bootstrap
+                    .capabilities
+                    .push(terminals::exercises::RPC.into());
+                bootstrap.capabilities.push("exercise:ssh".into());
+                if cfg!(target_os = "linux") {
+                    bootstrap.capabilities.push("exercise:local".into());
+                }
+            }
+        }
+    }
+    let observed = terminal.as_ref();
+    for (supported, capability) in [
+        (
+            observed.is_some_and(|source| source.flash.is_some()),
+            "flash:list",
+        ),
+        (
+            observed.is_some_and(|source| source.flash.is_some()),
+            "flash:decide",
+        ),
+        (
+            observed.is_some_and(|source| source.image_upload.is_some()),
+            "image:upload",
+        ),
+        (
+            observed.is_some_and(|source| source.rename.is_some())
+                || (control.is_some() && (chat.is_some() || live_terminals.is_some())),
+            "session:rename",
+        ),
+        (
+            observed.is_some_and(|source| source.worktree.is_some()),
+            "worktrees:list",
+        ),
+        (
+            observed.is_some_and(|source| source.worktree.is_some()),
+            "worktrees:archive",
+        ),
+        (
+            observed.is_some_and(|source| source.worktree.is_some()),
+            "diff:files",
+        ),
+        (
+            observed.is_some_and(|source| source.worktree.is_some()),
+            "diff:detail",
+        ),
+        (
+            observed.is_some_and(|source| source.worktree.is_some()),
+            "diff:hunk",
+        ),
+        (observed.is_some(), "terminal:previews"),
+        (observed.is_some(), "terminal:search"),
+        (cleanup.is_some(), "cleanup:preview"),
+        (cleanup.is_some(), "cleanup:execute"),
+        (cleanup.is_some(), "cleanup:state"),
+        (
+            cleanup.is_some() && workspace.is_some() && control.is_some(),
+            "cleanup:save-retention",
+        ),
+        (workspace.is_some() && control.is_none(), "settings:save"),
+        (workspace.is_some(), "session:pin"),
+    ] {
+        if supported
+            && !bootstrap
+                .capabilities
+                .iter()
+                .any(|value| value == capability)
+        {
+            bootstrap.capabilities.push(capability.into());
+        }
     }
     if let Some(log) = &revocation_log {
         for device in log.restore_devices(&access)? {
@@ -487,25 +1266,16 @@ async fn serve_inner(
             })?;
         }
     }
-    if control.is_some() {
-        bootstrap.capabilities = REMOTE_METHODS.map(str::to_owned).into();
-    }
-    // Production never subscribes to preview terminal, chat, or cleanup
-    // backends (including the cleanup event stream).
-    let (terminal, chat, cleanup) = if control.is_some() {
-        (None, None, None)
-    } else {
-        (terminal, chat, cleanup)
-    };
     let shutdown_receiver = stopped.clone();
-    // With a cleanup service, its shared fan-out also carries the pin and
-    // state events, so every device sees one stream; otherwise this listener
-    // keeps its own.
     let events_tx = match (&control, &cleanup) {
         (Some(control), _) => control.events(),
         (None, Some(cleanup)) => cleanup.events.clone(),
         (None, None) => broadcast::channel(64).0,
     };
+    let cleanup_updates = cleanup
+        .as_ref()
+        .filter(|cleanup| !cleanup.events.same_channel(&events_tx))
+        .map(|cleanup| cleanup.events.subscribe());
     let cleanup_service = cleanup.map(|cleanup| cleanup.service);
     // The production listener runs on the control surface's own registry, so
     // a revocation issued anywhere — `remote:revoke`, a logout, the desktop —
@@ -571,10 +1341,13 @@ async fn serve_inner(
             attention_list: Arc::new(Mutex::new(attention_seed)),
             bootstrap,
             workspace,
-            events: events_tx,
+            events: events_tx.clone(),
             connections: Arc::new(Semaphore::new(CONNECTION_LIMIT)),
             stopped,
             terminal,
+            live_terminals,
+            #[cfg(feature = "development-preview")]
+            development,
             chats: chat,
             assets,
             ledger,
@@ -587,18 +1360,36 @@ async fn serve_inner(
     if let Some(control) = &running_control {
         control.set_running(true);
     }
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            loop {
-                if *shutdown.borrow_and_update() {
-                    return;
-                }
-                if shutdown.changed().await.is_err() {
-                    return;
-                }
+    let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+        loop {
+            if *shutdown.borrow_and_update() {
+                return;
             }
-        })
-        .await
+            if shutdown.changed().await.is_err() {
+                return;
+            }
+        }
+    });
+    let Some(mut updates) = cleanup_updates else {
+        return server.await;
+    };
+    let transfer = async {
+        loop {
+            match updates.recv().await {
+                Ok(event) => {
+                    let _ = events_tx.send(event);
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    };
+    let server = std::future::IntoFuture::into_future(server);
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => result,
+        () = transfer => server.await,
+    }
 }
 
 async fn response_headers(mut response: Response) -> Response {
@@ -826,6 +1617,7 @@ async fn upgrade(
                     revocation,
                     gateway.stopped.clone(),
                     gateway.terminal.as_ref(),
+                    gateway.live_terminals.as_ref(),
                     &gateway.acknowledged,
                     gateway.attention_list.clone(),
                     gateway.attention.as_ref(),
@@ -836,6 +1628,8 @@ async fn upgrade(
                     device_id,
                     &gateway.ledger,
                     gateway.production.as_ref(),
+                    #[cfg(feature = "development-preview")]
+                    gateway.development.as_ref(),
                 )
                 .await;
             }
@@ -854,24 +1648,22 @@ async fn connection(
     revocation: watch::Receiver<bool>,
     stopped: watch::Receiver<bool>,
     terminal: Option<&ObservedTerminal>,
+    live_terminals: Option<&Arc<Terminals>>,
     acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
     attention_list: Arc<Mutex<Value>>,
     attention: Option<&Arc<AttentionLog>>,
     events_tx: broadcast::Sender<(String, Value)>,
     client_name: String,
-    chats: Option<Arc<Chats>>,
+    chats: Option<ChatGateway>,
     cleanup: Option<&Arc<CleanupService>>,
     device_id: String,
-    ledger: &RequestLedger,
+    ledger: &Arc<RequestLedger>,
     production: Option<&Arc<RemoteControl>>,
+    #[cfg(feature = "development-preview")] development: Option<&Arc<development::Development>>,
 ) {
     let client_id = format!("web:{}", Uuid::new_v4());
     let (chat_tx, chat_rx) = tokio::sync::mpsc::unbounded_channel();
-    if let Some(chats) = &chats {
-        chats
-            .register_client(&client_id, &client_name, chat_tx)
-            .await;
-    }
+    let mut chat_views = ChatViews::new(client_id.clone(), client_name, chat_tx);
     connection_session(
         socket,
         bootstrap,
@@ -880,6 +1672,7 @@ async fn connection(
         revocation,
         stopped,
         terminal,
+        live_terminals,
         acknowledged,
         attention_list,
         attention,
@@ -887,15 +1680,16 @@ async fn connection(
         client_id.clone(),
         chat_rx,
         chats.as_ref(),
+        &mut chat_views,
         cleanup,
         device_id,
         ledger,
         production,
+        #[cfg(feature = "development-preview")]
+        development,
     )
     .await;
-    if let Some(chats) = &chats {
-        chats.unregister_client(&client_id).await;
-    }
+    chat_views.disconnect().await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -907,17 +1701,20 @@ async fn connection_session(
     mut revocation: watch::Receiver<bool>,
     mut stopped: watch::Receiver<bool>,
     terminal: Option<&ObservedTerminal>,
+    live_terminals: Option<&Arc<Terminals>>,
     acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
     attention_list: Arc<Mutex<Value>>,
     attention: Option<&Arc<AttentionLog>>,
     events_tx: broadcast::Sender<(String, Value)>,
     client_id: String,
     mut chat_rx: tokio::sync::mpsc::UnboundedReceiver<Push>,
-    chats: Option<&Arc<Chats>>,
+    chats: Option<&ChatGateway>,
+    chat_views: &mut ChatViews,
     cleanup: Option<&Arc<CleanupService>>,
     device_id: String,
-    ledger: &RequestLedger,
+    ledger: &Arc<RequestLedger>,
     production: Option<&Arc<RemoteControl>>,
+    #[cfg(feature = "development-preview")] development: Option<&Arc<development::Development>>,
 ) {
     let mut events = events_tx.subscribe();
     if *stopped.borrow() {
@@ -963,6 +1760,8 @@ async fn connection_session(
     let mut last_window = Instant::now();
     let mut requests: u16 = 0;
     let mut view = View::default();
+    let mut native_views = TerminalViews::new(&client_id);
+    let mut pending_create: Option<CreateReply> = None;
     let mut health = terminal.and_then(|source| source.health.clone());
     if let Some(health) = &mut health {
         health.mark_unchanged();
@@ -1033,6 +1832,19 @@ async fn connection_session(
                 close_expired(&mut socket).await;
                 break;
             }
+            result = async { pending_create.as_mut().expect("create is pending").await }, if pending_create.is_some() => {
+                pending_create = None;
+                let Ok((id, result)) = result else { break; };
+                let sent = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; false }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; false }
+                    _ = &mut deadline => { close_expired(&mut socket).await; false }
+                    sent = send_outcome(&mut socket, &id, result) => sent,
+                };
+                if !sent { break; }
+                continue;
+            }
             _ = heartbeat.tick() => {
                 if !alive || now_ms() >= expires_at {
                     close_expired(&mut socket).await;
@@ -1042,7 +1854,7 @@ async fn connection_session(
                 if !send(&mut socket, Frame::Ping(Default::default())).await { break; }
                 continue;
             }
-            _ = updates.tick(), if view.subscribed() => {
+            _ = updates.tick(), if view.subscribed() || native_views.active() => {
                 if expired(&mut socket, expires_at).await { break; }
                 tokio::select! {
                     biased;
@@ -1058,7 +1870,13 @@ async fn connection_session(
                         close_expired(&mut socket).await;
                         break;
                     }
-                    ok = view.drain(&mut socket, &client_id, terminal) => {
+                    ok = async {
+                        if let Some(terminals) = live_terminals {
+                            native_views.drain(&mut socket, terminals).await
+                        } else {
+                            view.drain(&mut socket, &client_id, terminal).await
+                        }
+                    } => {
                         if !ok {
                             let _ = send(&mut socket, Frame::Close(Some(CloseFrame { code: 4002, reason: "Terminal stream ended; reconnect".into() }))).await;
                             break;
@@ -1112,13 +1930,21 @@ async fn connection_session(
             // the deployed gateway's per-client `chat:state`/`chat:events`.
             push = chat_rx.recv(), if chats.is_some() => {
                 let Some(push) = push else { break; };
-                let (event, value) = match push {
-                    Push::State { value, .. } => ("chat:state", value),
-                    Push::Events { value, .. } => ("chat:events", value),
+                let (event, handle, value) = match push {
+                    Push::State { handle, value } => ("chat:state", handle, value),
+                    Push::Events { handle, value } => ("chat:events", handle, value),
                 };
-                if expired(&mut socket, expires_at).await || !send_json(&mut socket, Message::Event {
-                    event, value,
-                }).await { break; }
+                if !chat_views.get(&handle).is_some_and(|registry| registry.available()) {
+                    continue;
+                }
+                let sent = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; false }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; false }
+                    _ = &mut deadline => { close_expired(&mut socket).await; false }
+                    sent = send_json(&mut socket, Message::Event { event, value }) => sent,
+                };
+                if !sent { break; }
                 continue;
             }
             frame = socket.recv() => frame,
@@ -1190,16 +2016,43 @@ async fn connection_session(
                 .await
             }
             Ok(request) if request.method == "inventory" => {
+                let mut inventory = observed_inventory(
+                    terminal,
+                    &current_attention(&attention_list),
+                    acknowledged,
+                    workspace,
+                );
+                let mut live = std::collections::HashSet::new();
+                if let Some(chats) = chats {
+                    let rows = tokio::select! {
+                        biased;
+                        _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
+                        _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
+                        _ = &mut deadline => { close_expired(&mut socket).await; break; }
+                        rows = chats.roster() => rows,
+                    };
+                    for roster in rows {
+                        apply_chat_roster(&mut inventory, workspace, roster, &mut live);
+                    }
+                }
+                if production.is_some() {
+                    if let (Some(terminals), Some(workspace)) = (live_terminals, workspace) {
+                        let rows = tokio::select! {
+                            biased;
+                            _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
+                            _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
+                            _ = &mut deadline => { close_expired(&mut socket).await; break; }
+                            rows = terminals.roster() => rows,
+                        };
+                        live.extend(apply_terminal_roster(&mut inventory, workspace, rows));
+                    }
+                    project_phone_inventory(&mut inventory, &live);
+                }
                 send_json(
                     &mut socket,
                     Message::Reply {
                         id: &request.id,
-                        result: Some(observed_inventory(
-                            terminal.filter(|_| production.is_none()),
-                            &current_attention(&attention_list),
-                            acknowledged,
-                            workspace,
-                        )),
+                        result: Some(inventory),
                     },
                 )
                 .await
@@ -1249,7 +2102,279 @@ async fn connection_session(
                     }
                 }
             }
-            Ok(request) if production.is_some() => {
+            Ok(request)
+                if live_terminals.is_some()
+                    && terminals::RPCS.contains(&request.method.as_str()) =>
+            {
+                let terminals = live_terminals.unwrap();
+                let authority = DeviceAuthority {
+                    device_id: device_id.clone(),
+                    expires_at,
+                    revocation: revocation.clone(),
+                    stopped: stopped.clone(),
+                    production: production.cloned(),
+                };
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; false }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; false }
+                    _ = &mut deadline => { close_expired(&mut socket).await; false }
+                    sent = native_views.rpc(&mut socket, terminals, request, &authority) => sent,
+                }
+            }
+            Ok(request) if live_terminals.is_some() && request.method == "create" => {
+                let authority = DeviceAuthority {
+                    device_id: device_id.clone(),
+                    expires_at,
+                    revocation: revocation.clone(),
+                    stopped: stopped.clone(),
+                    production: production.cloned(),
+                };
+                let id = request.id.clone();
+                let started = if pending_create.is_some() {
+                    Err("A launch is already running on this connection".into())
+                } else {
+                    start_create(
+                        request,
+                        live_terminals.unwrap(),
+                        chats,
+                        ledger,
+                        &events_tx,
+                        authority,
+                    )
+                };
+                match started {
+                    Ok(reply) => {
+                        pending_create = Some(reply);
+                        true
+                    }
+                    Err(error) => send_json_error(&mut socket, Some(&id), &error).await,
+                }
+            }
+            Ok(request)
+                if live_terminals.is_some()
+                    && (worktree_review::RPCS.contains(&request.method.as_str())
+                        || request.method == "flash:list") =>
+            {
+                let authority = DeviceAuthority {
+                    device_id: device_id.clone(),
+                    expires_at,
+                    revocation: revocation.clone(),
+                    stopped: stopped.clone(),
+                    production: production.cloned(),
+                };
+                let terminals = live_terminals.unwrap();
+                let read = async {
+                    if request.method == "flash:list" {
+                        terminals.flash_list(&request, &authority).await
+                    } else {
+                        terminals.review(&request, authority).await
+                    }
+                };
+                let result = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
+                    _ = &mut deadline => { close_expired(&mut socket).await; break; }
+                    result = read => result,
+                };
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; false }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; false }
+                    _ = &mut deadline => { close_expired(&mut socket).await; false }
+                    sent = send_outcome(&mut socket, &request.id, result) => sent,
+                }
+            }
+            Ok(request)
+                if live_terminals.is_some()
+                    && (terminals::LIFECYCLE_RPCS.contains(&request.method.as_str())
+                        || terminals::LOOP_RPCS.contains(&request.method.as_str())) =>
+            {
+                let authority = DeviceAuthority {
+                    device_id: device_id.clone(),
+                    expires_at,
+                    revocation: revocation.clone(),
+                    stopped: stopped.clone(),
+                    production: production.cloned(),
+                };
+                let id = request.id.clone();
+                let source = match native_views.mutation_target(&request) {
+                    Ok(source) => source,
+                    Err(error) => {
+                        if !send_json_error(&mut socket, Some(&id), error).await {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let outcome = terminal_lifecycle_outcome(
+                    request,
+                    live_terminals.unwrap(),
+                    source,
+                    &client_id,
+                    ledger,
+                    &events_tx,
+                    authority,
+                );
+                let result = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
+                    _ = &mut deadline => { close_expired(&mut socket).await; break; }
+                    result = outcome => result,
+                };
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; false }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; false }
+                    _ = &mut deadline => { close_expired(&mut socket).await; false }
+                    sent = send_outcome(&mut socket, &id, result) => sent,
+                }
+            }
+            Ok(request)
+                if production.is_some()
+                    && (chats.is_some() || live_terminals.is_some())
+                    && request.method == "session:rename" =>
+            {
+                let authority = DeviceAuthority {
+                    device_id: device_id.clone(),
+                    expires_at,
+                    revocation: revocation.clone(),
+                    stopped: stopped.clone(),
+                    production: production.cloned(),
+                };
+                let terminal = request
+                    .args
+                    .first()
+                    .and_then(Value::as_str)
+                    .and_then(|key| native_views.find_session(key))
+                    .cloned();
+                let outcome = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
+                    _ = &mut deadline => { close_expired(&mut socket).await; break; }
+                    result = async {
+                        let [Value::String(_), Value::String(title)] = request.args.as_slice() else {
+                            return Err("Invalid session rename".into());
+                        };
+                        if let Some((terminals, source)) = live_terminals.zip(terminal.as_ref()) {
+                            terminals.rename(source, &client_id, title, &authority).await
+                        } else if let Some(chats) = chats {
+                            rename_chat_outcome(chats, workspace, &request, &client_id, &authority).await
+                        } else {
+                            Err("Open the session and take control before renaming it".into())
+                        }
+                    } => result,
+                };
+                if outcome.is_ok() {
+                    let _ = events_tx.send(("state:updated".into(), Value::Null));
+                }
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; false }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; false }
+                    _ = &mut deadline => { close_expired(&mut socket).await; false }
+                    sent = send_outcome(&mut socket, &request.id, outcome) => sent,
+                }
+            }
+            Ok(request)
+                if production.is_some()
+                    && workspace.is_some()
+                    && live_terminals.is_some_and(|terminals| {
+                        terminals::sitrep::RPCS.contains(&request.method.as_str())
+                            || (request.method == terminals::exercises::RPC
+                                && terminals.supports_exercises())
+                    }) =>
+            {
+                let terminals = live_terminals.unwrap();
+                let authority = DeviceAuthority {
+                    device_id: device_id.clone(),
+                    expires_at,
+                    revocation: revocation.clone(),
+                    stopped: stopped.clone(),
+                    production: production.cloned(),
+                };
+                let outcome = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
+                    _ = &mut deadline => { close_expired(&mut socket).await; break; }
+                    result = async {
+                        if request.method == terminals::exercises::RPC {
+                            terminals::exercises::outcome(&request, terminals, ledger, &events_tx, authority, chats).await
+                        } else {
+                            terminals::sitrep::outcome(&request, terminals, ledger, &events_tx, authority, chats).await
+                        }
+                    } => result,
+                };
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => false,
+                    _ = stopped.changed() => false,
+                    _ = &mut deadline => false,
+                    sent = send_outcome(&mut socket, &request.id, outcome) => sent,
+                }
+            }
+            #[cfg(feature = "development-preview")]
+            Ok(request)
+                if development.is_some()
+                    && live_terminals.is_some()
+                    && terminals::previews::RPCS.contains(&request.method.as_str()) =>
+            {
+                let authority = DeviceAuthority {
+                    device_id: device_id.clone(),
+                    expires_at,
+                    revocation: revocation.clone(),
+                    stopped: stopped.clone(),
+                    production: production.cloned(),
+                };
+                let outcome = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
+                    _ = &mut deadline => { close_expired(&mut socket).await; break; }
+                    result = terminals::previews::outcome(&request, live_terminals.unwrap(), &mut native_views, chat_views, development.unwrap(), authority) => result,
+                };
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => false,
+                    _ = stopped.changed() => false,
+                    _ = &mut deadline => false,
+                    sent = send_outcome(&mut socket, &request.id, outcome) => sent,
+                }
+            }
+            Ok(request) if oporders::RPCS.contains(&request.method.as_str()) => {
+                let authority = DeviceAuthority {
+                    device_id: device_id.clone(),
+                    expires_at,
+                    revocation: revocation.clone(),
+                    stopped: stopped.clone(),
+                    production: production.cloned(),
+                };
+                let outcome = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
+                    _ = &mut deadline => { close_expired(&mut socket).await; break; }
+                    result = oporders::outcome(&request, workspace, ledger, &events_tx, authority, live_terminals.is_some()) => result,
+                };
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => false,
+                    _ = stopped.changed() => false,
+                    _ = &mut deadline => false,
+                    sent = send_outcome(&mut socket, &request.id, outcome) => sent,
+                }
+            }
+            Ok(request)
+                if production.is_some()
+                    && !(cleanup.is_some()
+                        && CLEANUP_METHODS.contains(&request.method.as_str()))
+                    && !(chats.is_some() && CHAT_METHODS.contains(&request.method.as_str()))
+                    && !(workspace.is_some() && request.method == "session:pin") =>
+            {
                 let control = production.unwrap();
                 let mut stop_wait = stopped.clone();
                 let peer = control::Peer {
@@ -1294,16 +2419,22 @@ async fn connection_session(
                 }
             }
             Ok(request) if request.method == "session:pin" => {
-                handle_session_pin(
-                    &mut socket,
-                    &request,
-                    workspace,
-                    bootstrap,
-                    &current_attention(&attention_list),
-                    &events_tx,
-                    cleanup,
-                )
-                .await
+                let authority = DeviceAuthority {
+                    device_id: device_id.clone(),
+                    expires_at,
+                    revocation: revocation.clone(),
+                    stopped: stopped.clone(),
+                    production: production.cloned(),
+                };
+                let outcome =
+                    session_pin_outcome(&request, workspace, &events_tx, cleanup, &authority);
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; false }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; false }
+                    _ = &mut deadline => { close_expired(&mut socket).await; false }
+                    sent = send_outcome(&mut socket, &request.id, outcome) => sent,
+                }
             }
             Ok(request) if request.method == "acknowledge" => {
                 // Idempotent: an unknown or already-acknowledged id still
@@ -1398,27 +2529,26 @@ async fn connection_session(
                 }
             }
             Ok(request) if CLEANUP_METHODS.contains(&request.method.as_str()) => {
-                // The same fences the terminal RPCs and chat dispatches run
-                // behind: a revoked, stopped, or expired device must not
-                // start a cleanup mutation. A mutation accepted here is not
-                // cancelled when this connection drops — it runs to
-                // completion and records its outcome, recoverable from
-                // cleanup:state.
+                let authority = DeviceAuthority {
+                    device_id: device_id.clone(),
+                    expires_at,
+                    revocation: revocation.clone(),
+                    stopped: stopped.clone(),
+                    production: production.cloned(),
+                };
+                let result = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
+                    _ = &mut deadline => { close_expired(&mut socket).await; break; }
+                    outcome = cleanup_outcome(&request, cleanup, workspace, ledger, &events_tx, authority, live_terminals.is_some()) => outcome,
+                };
                 tokio::select! {
                     biased;
-                    _ = revocation.changed() => {
-                        close_revoked(&mut socket).await;
-                        false
-                    }
-                    _ = stopped.changed() => {
-                        close_disabled(&mut socket).await;
-                        false
-                    }
-                    _ = &mut deadline => {
-                        close_expired(&mut socket).await;
-                        false
-                    }
-                    sent = handle_cleanup_request(&mut socket, &request, cleanup, &device_id) => sent,
+                    _ = revocation.changed() => false,
+                    _ = stopped.changed() => false,
+                    _ = &mut deadline => false,
+                    sent = send_outcome(&mut socket, &request.id, result) => sent,
                 }
             }
             Ok(request) if CHAT_METHODS.contains(&request.method.as_str()) => {
@@ -1442,7 +2572,63 @@ async fn connection_session(
                         close_expired(&mut socket).await;
                         false
                     }
-                    sent = handle_chat_request(&mut socket, &request, chats, &client_id) => sent,
+                    sent = handle_chat_request(&mut socket, &request, chats, chat_views, &client_id) => sent,
+                }
+            }
+            Ok(request) if request.method == "settings:save" => {
+                let outcome = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => {
+                        close_revoked(&mut socket).await;
+                        None
+                    }
+                    _ = stopped.changed() => {
+                        close_disabled(&mut socket).await;
+                        None
+                    }
+                    _ = &mut deadline => {
+                        close_expired(&mut socket).await;
+                        None
+                    }
+                    outcome = ledger.once(&device_id, &request, || async {
+                        let Some(workspace) = workspace else {
+                            return Err("Settings saves require a writable workspace".into());
+                        };
+                        let [settings, previous] = request.args.as_slice() else {
+                            return Err("Settings save requires a draft and its previous baseline".into());
+                        };
+                        if !settings.is_object() || !previous.is_object() {
+                            return Err("Settings draft and baseline must be objects".into());
+                        }
+                        let workspace = Arc::clone(workspace);
+                        let cleanup = cleanup.cloned();
+                        let settings = settings.clone();
+                        let previous = previous.clone();
+                        tokio::task::spawn_blocking(move || {
+                            save_workspace_settings(
+                                workspace.as_ref(),
+                                cleanup.as_ref(),
+                                &previous,
+                                &settings,
+                            )
+                        })
+                        .await
+                        .map_err(|_| "Could not save settings".to_owned())?
+                        .map(Some)
+                    }) => Some(outcome),
+                };
+                match outcome {
+                    None => false,
+                    Some(Err(error)) => {
+                        send_json_error(&mut socket, Some(&request.id), &error).await
+                    }
+                    Some(Ok(result)) => {
+                        let reply: Message<'_, Value> = Message::Reply {
+                            id: &request.id,
+                            result,
+                        };
+                        send_json(&mut socket, reply).await
+                    }
                 }
             }
             Ok(request) if LIFECYCLE_METHODS.contains(&request.method.as_str()) => {
@@ -1466,14 +2652,13 @@ async fn connection_session(
                     outcome = ledger.once(&device_id, &request, || async {
                         match terminal {
                             Some(source) => {
-                                view.lifecycle(source, &request, &client_id)
-                                    .await
-                                    .map(|()| None)
+                                view.lifecycle(source, &request, &client_id).await
                             }
                             None => Err(match request.method.as_str() {
                                 "create" => {
                                     "Creating sessions needs launch presets and the provider CLI on the host. Create it from the desktop, then attach here."
                                 }
+                                "image:upload" => "Image upload is unavailable in this preview",
                                 _ => "Unsupported companion operation",
                             }
                             .to_owned()),
@@ -1498,7 +2683,10 @@ async fn connection_session(
                 Some(source)
                     if matches!(
                         request.method.as_str(),
-                        m if TERMINAL_METHODS.contains(&m) || WORKTREE_METHODS.contains(&m)
+                        m if TERMINAL_METHODS.contains(&m)
+                            || WORKTREE_METHODS.contains(&m)
+                            || FLASH_METHODS.contains(&m)
+                            || IMAGE_METHODS.contains(&m)
                     ) =>
                 {
                     tokio::select! {
@@ -1515,7 +2703,7 @@ async fn connection_session(
                             close_expired(&mut socket).await;
                             false
                         }
-                        sent = view.rpc(&mut socket, source, request, expires_at, &client_id) => sent,
+                        sent = view.rpc(&mut socket, source, request, expires_at, &client_id, None) => sent,
                     }
                 }
                 _ => {
@@ -1529,6 +2717,10 @@ async fn connection_session(
                         "Terminal control is unavailable in the read-only preview"
                     } else if WORKTREE_METHODS.contains(&request.method.as_str()) {
                         "Isolated worktree operations are unavailable in this preview"
+                    } else if FLASH_METHODS.contains(&request.method.as_str()) {
+                        "Flash Traffic is unavailable in this preview"
+                    } else if IMAGE_METHODS.contains(&request.method.as_str()) {
+                        "Image upload is unavailable in this preview"
                     } else {
                         "Unsupported companion operation"
                     };
@@ -1575,11 +2767,13 @@ fn now_iso() -> String {
 /// fails if a method is added to one side and not the other. `session:pin`
 /// is not here: it commits through the shared workspace store in the
 /// connection loop, not through the terminal observer.
-const TERMINAL_METHODS: [&str; 13] = [
+const TERMINAL_METHODS: [&str; 15] = [
     "terminal:open",
     "terminal:ready",
     "terminal:state",
     "terminal:history",
+    "terminal:previews",
+    "terminal:search",
     "terminal:take",
     "terminal:release",
     "terminal:write",
@@ -1604,7 +2798,16 @@ const WORKTREE_METHODS: [&str; 5] = [
     "diff:hunk",
 ];
 
-const LIFECYCLE_METHODS: [&str; 3] = ["create", "stop", "interrupt"];
+const FLASH_METHODS: [&str; 2] = ["flash:list", "flash:decide"];
+const IMAGE_METHODS: [&str; 1] = ["image:upload"];
+
+const LIFECYCLE_METHODS: [&str; 5] = [
+    "create",
+    "stop",
+    "interrupt",
+    "flash:decide",
+    "image:upload",
+];
 
 /// The production remote-access configuration methods, advertised through
 /// `capabilities` so the phone's Tools view can use them. `remote:save` and
@@ -1633,7 +2836,12 @@ const CHAT_METHODS: [&str; 9] = [
     "chat:close",
 ];
 
-const CLEANUP_METHODS: [&str; 3] = ["cleanup:preview", "cleanup:execute", "cleanup:state"];
+const CLEANUP_METHODS: [&str; 4] = [
+    "cleanup:preview",
+    "cleanup:execute",
+    "cleanup:state",
+    "cleanup:save-retention",
+];
 
 fn acknowledged_ids(
     acknowledged: &std::sync::Mutex<std::collections::HashSet<String>>,
@@ -1712,10 +2920,11 @@ async fn close_expired(socket: &mut WebSocket) {
 async fn handle_chat_request(
     socket: &mut WebSocket,
     request: &Request,
-    chats: Option<&Arc<Chats>>,
+    gateway_chat: Option<&ChatGateway>,
+    views: &mut ChatViews,
     client_id: &str,
 ) -> bool {
-    let Some(chats) = chats else {
+    let Some(gateway_chat) = gateway_chat else {
         // Structured chat needs a live worker connection and SDK.
         return send_json_error(
             socket,
@@ -1736,6 +2945,28 @@ async fn handle_chat_request(
             .and_then(Value::as_i64)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid chat number"))
     };
+    if request.method == "chat:close" {
+        let result = match handle() {
+            Ok(handle) => views.close(&handle).await,
+            Err(error) => Err(error.to_string()),
+        };
+        return send_outcome(socket, &request.id, result.map(|()| None)).await;
+    }
+    let registry = match request.method.as_str() {
+        "chat:capabilities" => gateway_chat.host(text(0)),
+        "chat:open" => gateway_chat.host(Some(text(1).unwrap_or("default"))),
+        _ => text(0)
+            .and_then(|id| views.get(id))
+            .cloned()
+            .ok_or_else(|| "Chat view is disconnected".into()),
+    };
+    let chats = match registry {
+        Ok(registry) if registry.available() => registry,
+        Ok(_) => {
+            return send_json_error(socket, Some(&request.id), "Chat host is unavailable").await;
+        }
+        Err(error) => return send_json_error(socket, Some(&request.id), &error).await,
+    };
     let result: io::Result<Option<Value>> = async {
         match request.method.as_str() {
             "chat:capabilities" => chats.capabilities().await.map(Some),
@@ -1746,11 +2977,11 @@ async fn handle_chat_request(
                         "Invalid chat session ID",
                     ));
                 };
-                let host_id = text(1).unwrap_or("default");
-                chats
-                    .open(client_id, identifier, host_id)
+                views
+                    .open(Arc::clone(&chats), identifier)
                     .await
                     .map(|id| Some(Value::String(id)))
+                    .map_err(io::Error::other)
             }
             "chat:ready" => {
                 let handle = handle()?;
@@ -1805,10 +3036,6 @@ async fn handle_chat_request(
                 let handle = handle()?;
                 chats.prune(client_id, &handle).await.map(Some)
             }
-            "chat:close" => {
-                let handle = handle()?;
-                chats.close(client_id, &handle).await.map(|()| None)
-            }
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Unsupported companion operation",
@@ -1816,6 +3043,14 @@ async fn handle_chat_request(
         }
     }
     .await;
+    if !chats.available() {
+        if request.method == "chat:open"
+            && let Ok(Some(Value::String(handle))) = &result
+        {
+            let _ = views.close(handle).await;
+        }
+        return send_json_error(socket, Some(&request.id), "Chat host is unavailable").await;
+    }
     match result {
         Ok(Some(value)) => {
             send_json(
@@ -1841,161 +3076,250 @@ async fn handle_chat_request(
     }
 }
 
-async fn handle_cleanup_request(
-    socket: &mut WebSocket,
+#[derive(Clone)]
+struct DeviceAuthority {
+    device_id: String,
+    expires_at: u64,
+    revocation: watch::Receiver<bool>,
+    stopped: watch::Receiver<bool>,
+    production: Option<Arc<RemoteControl>>,
+}
+
+async fn rename_chat_outcome(
+    chats: &ChatGateway,
+    workspace: Option<&Arc<WorkspaceStore>>,
     request: &Request,
-    cleanup: Option<&Arc<CleanupService>>,
-    device: &str,
-) -> bool {
-    let Some(cleanup) = cleanup else {
-        return send_json_error(
-            socket,
-            Some(&request.id),
-            "Cleanup needs the desktop's cleanup service; start the companion from the desktop workspace.",
-        )
-        .await;
+    client_id: &str,
+    authority: &DeviceAuthority,
+) -> Result<Option<Value>, String> {
+    let [Value::String(key), Value::String(title)] = request.args.as_slice() else {
+        return Err("Invalid session rename".into());
     };
-    match request.method.as_str() {
-        "cleanup:preview" => {
-            let Some(input) = request.args.first() else {
-                return send_json_error(socket, Some(&request.id), "Invalid cleanup preview").await;
-            };
-            match cleanup.preview(input, Some(device)).await {
-                Ok(value) => {
-                    send_json(
-                        socket,
-                        Message::Reply {
-                            id: &request.id,
-                            result: Some(value),
-                        },
-                    )
-                    .await
-                }
-                Err(error) => send_json_error(socket, Some(&request.id), &error).await,
+    let (host_id, _) = key.split_once("/tmux:").ok_or("Invalid session rename")?;
+    let registry = chats.host(Some(host_id))?;
+    let updated = registry
+        .rename_managed(client_id, key, title, || {
+            let _authorization = authority.check().map_err(io::Error::other)?;
+            if !registry.available() {
+                return Err(io::Error::other("Chat host is unavailable"));
             }
+            if workspace
+                .and_then(|store| store.document().ok())
+                .is_none_or(|document| {
+                    document["deletedSessions"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(|row| row == key.as_str()))
+                })
+            {
+                return Err(io::Error::other("Session unavailable; refresh inventory"));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(Some(updated["title"].clone()))
+}
+
+impl DeviceAuthority {
+    fn check(&self) -> Result<Option<std::sync::MutexGuard<'_, control::Lifecycle>>, String> {
+        if let Some(control) = &self.production {
+            return control
+                .authorize_peer(&control::Peer {
+                    device_id: &self.device_id,
+                    expires_at: self.expires_at,
+                    stopped: &self.stopped,
+                })
+                .map(Some);
         }
-        "cleanup:execute" => {
-            let Some(token) = request.args.first().and_then(Value::as_str) else {
-                return send_json_error(socket, Some(&request.id), "Invalid cleanup batch").await;
-            };
-            let Some(keys) = request.args.get(1).and_then(Value::as_array) else {
-                return send_json_error(socket, Some(&request.id), "Invalid cleanup batch").await;
-            };
-            let mut batch = Vec::with_capacity(keys.len());
-            for key in keys {
-                let Some(key) = key.as_str() else {
-                    return send_json_error(socket, Some(&request.id), "Invalid cleanup batch")
-                        .await;
-                };
-                batch.push(key.to_owned());
-            }
-            // The mutation runs on its own task: when this connection
-            // drops mid-deletion the task still finishes, records the
-            // outcome, and leaves it recoverable from cleanup:state.
-            let service = Arc::clone(cleanup);
-            let token = token.to_owned();
-            let device = device.to_owned();
-            let task =
-                tokio::spawn(
-                    async move { service.execute(&token, &batch, false, Some(&device)).await },
-                );
-            match task.await {
-                Ok(Ok(value)) => {
-                    send_json(
-                        socket,
-                        Message::Reply {
-                            id: &request.id,
-                            result: Some(value),
-                        },
-                    )
-                    .await
-                }
-                Ok(Err(error)) => send_json_error(socket, Some(&request.id), &error).await,
-                Err(_) => send_json_error(socket, Some(&request.id), "Cleanup failed").await,
-            }
+        if *self.revocation.borrow() || *self.stopped.borrow() || now_ms() >= self.expires_at {
+            return Err("The companion connection is no longer authorized".into());
         }
-        // "cleanup:state"
-        _ => match cleanup.state() {
-            Ok(value) => {
-                send_json(
-                    socket,
-                    Message::Reply {
-                        id: &request.id,
-                        result: Some(value),
-                    },
-                )
-                .await
-            }
-            Err(error) => send_json_error(socket, Some(&request.id), &error.to_string()).await,
-        },
+        Ok(None)
     }
 }
 
-async fn handle_session_pin(
-    socket: &mut WebSocket,
+type CreateReply = oneshot::Receiver<(String, Result<Option<Value>, String>)>;
+
+fn start_create(
+    request: Request,
+    terminals: &Arc<Terminals>,
+    chats: Option<&ChatGateway>,
+    ledger: &Arc<RequestLedger>,
+    events: &broadcast::Sender<(String, Value)>,
+    authority: DeviceAuthority,
+) -> Result<CreateReply, String> {
+    let launch = PhoneLaunchRequest::parse(&request.args)?;
+    let chat_available = chats
+        .and_then(|chat| chat.host(Some(&launch.host_id)).ok())
+        .is_some_and(|registry| registry.available());
+    drop(authority.check()?);
+    let device_id = authority.device_id.clone();
+    let terminals = Arc::clone(terminals);
+    let ledger = Arc::clone(ledger);
+    let events = events.clone();
+    let (reply, receive) = oneshot::channel();
+    // Keep a pending receipt before contacting the host and finish recording
+    // the outcome even if the phone disconnects after dispatch.
+    tokio::spawn(async move {
+        let result = ledger
+            .once(&device_id, &request, || {
+                terminals.create(launch, authority, chat_available)
+            })
+            .await;
+        let launched = result.is_ok();
+        let _ = reply.send((request.id, result));
+        if launched {
+            let _ = events.send(("state:updated".into(), Value::Null));
+        }
+    });
+    Ok(receive)
+}
+
+async fn terminal_lifecycle_outcome(
+    request: Request,
+    terminals: &Arc<Terminals>,
+    source: Option<Arc<LiveTerminal>>,
+    client_id: &str,
+    ledger: &Arc<RequestLedger>,
+    events: &broadcast::Sender<(String, Value)>,
+    authority: DeviceAuthority,
+) -> Result<Option<Value>, String> {
+    drop(authority.check()?);
+    let terminals = Arc::clone(terminals);
+    let client_id = client_id.to_owned();
+    let ledger = Arc::clone(ledger);
+    let events = events.clone();
+    // An admitted operation finishes recording its result even if the socket
+    // closes. A retry uses the deployed receipt before looking for a view.
+    tokio::spawn(async move {
+        let result = ledger
+            .once(&authority.device_id, &request, || async {
+                let source =
+                    source.ok_or("Open the terminal and take control before changing it")?;
+                terminals
+                    .lifecycle(&source, &client_id, &request, &authority)
+                    .await
+            })
+            .await;
+        if result.is_ok()
+            && (matches!(request.method.as_str(), "stop" | "interrupt")
+                || terminals::LOOP_RPCS.contains(&request.method.as_str()))
+        {
+            let _ = events.send(("state:updated".into(), Value::Null));
+        }
+        result
+    })
+    .await
+    .map_err(|_| "The terminal action outcome could not be confirmed".to_owned())?
+}
+
+async fn cleanup_outcome(
+    request: &Request,
+    cleanup: Option<&Arc<CleanupService>>,
+    workspace: Option<&Arc<WorkspaceStore>>,
+    ledger: &Arc<RequestLedger>,
+    events: &broadcast::Sender<(String, Value)>,
+    authority: DeviceAuthority,
+    supports_launch: bool,
+) -> Result<Option<Value>, String> {
+    let cleanup = cleanup.ok_or(
+        "Cleanup needs the desktop's cleanup service; start the companion from the desktop workspace.",
+    )?;
+    drop(authority.check()?);
+    match (request.method.as_str(), request.args.as_slice()) {
+        ("cleanup:preview", [input]) => {
+            return cleanup
+                .preview(input, Some(&authority.device_id))
+                .await
+                .map(Some);
+        }
+        ("cleanup:state", []) => {
+            return cleanup.state().map(Some).map_err(|error| error.to_string());
+        }
+        ("cleanup:execute", [Value::String(_), Value::Array(keys)])
+            if (1..=50).contains(&keys.len()) && keys.iter().all(Value::is_string) => {}
+        ("cleanup:save-retention", [Value::Array(_), Value::Object(_)])
+            if workspace.is_some() && authority.production.is_some() => {}
+        _ => return Err("Invalid cleanup request".into()),
+    }
+    // Detach only the bounded, ledger-backed operation. It checks authorization
+    // again when it admits the mutation, after waiting behind any prior flight.
+    // Once admitted it records the outcome even if the socket is retired.
+    let request = request.clone();
+    let workspace = workspace.cloned();
+    let cleanup = Arc::clone(cleanup);
+    let ledger = Arc::clone(ledger);
+    let events = events.clone();
+    tokio::spawn(async move {
+        ledger
+            .once(&authority.device_id, &request, || async {
+                if request.method == "cleanup:execute" {
+                    let token = request.args[0].as_str().unwrap();
+                    let keys = request.args[1]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|key| key.as_str().unwrap().to_owned())
+                        .collect::<Vec<_>>();
+                    let value = cleanup
+                        .execute_authorized(token, &keys, false, Some(&authority.device_id), || {
+                            authority.check()
+                        })
+                        .await?;
+                    return Ok(Some(Value::Array(value)));
+                }
+                let workspace = workspace.as_ref().unwrap();
+                let settings = save_phone_retention(
+                    workspace,
+                    &cleanup,
+                    &request.args[1],
+                    request.args[0].as_array().unwrap(),
+                    &authority,
+                    supports_launch,
+                )?;
+                let _ = events.send(("state:updated".into(), Value::Null));
+                Ok(Some(settings))
+            })
+            .await
+    })
+    .await
+    .map_err(|_| "Cleanup failed".to_owned())?
+}
+
+fn session_pin_outcome(
     request: &Request,
     workspace: Option<&Arc<WorkspaceStore>>,
-    bootstrap: &Bootstrap,
-    attention: &Value,
     events: &broadcast::Sender<(String, Value)>,
     cleanup: Option<&Arc<CleanupService>>,
-) -> bool {
+    authority: &DeviceAuthority,
+) -> Result<Option<Value>, String> {
     let (Some(key), Some(pinned)) = (
         request.args.first().and_then(Value::as_str),
         request.args.get(1).and_then(Value::as_bool),
     ) else {
-        return send_json_error(socket, Some(&request.id), "Invalid session pin").await;
+        return Err("Invalid session pin".into());
     };
-    let Some(workspace) = workspace else {
-        return send_json_error(
-            socket,
-            Some(&request.id),
-            "Pinning needs the writable workspace store; start the companion from the desktop workspace.",
-        )
-        .await;
+    let workspace = workspace.ok_or(
+        "Pinning needs the writable workspace store; start the companion from the desktop workspace.",
+    )?;
+    // Keep the pinned flag stable between cleanup's eligibility check and the
+    // deletion dispatch. The workspace commit also refuses tombstoned keys.
+    let save = || {
+        let _authorized = authority.check()?;
+        workspace
+            .set_session_metadata(key, MetadataField::Pinned, json!(pinned))
+            .map_err(|error| error.to_string())
     };
-    // A session being deleted must not gain a new pin: the deletion's
-    // tombstone pass and this edit would race on the same metadata entry.
-    if let Some(cleanup) = cleanup
-        && cleanup.is_deleting(key)
-    {
-        return send_json_error(
-            socket,
-            Some(&request.id),
-            "Wait for history cleanup before editing this session",
-        )
-        .await;
+    match cleanup {
+        Some(cleanup) => cleanup.with_settings_gate(save)?,
+        None => save()?,
     }
-    match workspace.set_session_metadata(key, MetadataField::Pinned, json!(pinned)) {
-        Ok(()) => {
-            // The deployed service emits `session:pinned` and then
-            // `state:updated` after a successful pin; every connected device
-            // learns of the pin without polling, and the PWA refreshes its
-            // shared state on the latter.
-            let _ = events.send((
-                "session:pinned".to_owned(),
-                json!({"key": key, "pinned": pinned}),
-            ));
-            let state = live_bootstrap(bootstrap, attention, Some(workspace), false);
-            let _ = events.send((
-                "state:updated".to_owned(),
-                json!({
-                    "settings": state.settings,
-                    "metadata": state.metadata,
-                    "attention": state.attention,
-                }),
-            ));
-            send_json(
-                socket,
-                Message::Reply {
-                    id: &request.id,
-                    result: Some(json!(pinned)),
-                },
-            )
-            .await
-        }
-        Err(error) => send_json_error(socket, Some(&request.id), &error.to_string()).await,
-    }
+    let _ = events.send((
+        "session:pinned".into(),
+        json!({"key": key, "pinned": pinned}),
+    ));
+    let _ = events.send(("state:updated".into(), Value::Null));
+    Ok(Some(json!(pinned)))
 }
 
 /// The production remote-access configuration methods. Reads answer from the
@@ -2077,7 +3401,7 @@ async fn send(socket: &mut WebSocket, frame: Frame) -> bool {
 
 #[cfg(test)]
 mod method_tests {
-    use super::{CHAT_METHODS, TERMINAL_METHODS, WORKTREE_METHODS};
+    use super::{CHAT_METHODS, FLASH_METHODS, IMAGE_METHODS, TERMINAL_METHODS, WORKTREE_METHODS};
 
     #[tokio::test]
     async fn production_cancels_a_pending_tailscale_reply_on_revocation_expiry_and_rebind() {
@@ -2298,6 +3622,8 @@ mod method_tests {
         let mut routed: Vec<&str> = TERMINAL_METHODS
             .iter()
             .chain(WORKTREE_METHODS.iter())
+            .chain(FLASH_METHODS.iter())
+            .chain(IMAGE_METHODS.iter())
             .copied()
             .collect();
         let mut handled = handled;
@@ -2334,6 +3660,359 @@ mod method_tests {
         );
         // The pushed event names are part of the same wire contract.
         assert_eq!(super::chat::CHAT_EVENTS, ["chat:state", "chat:events"]);
+    }
+}
+
+#[cfg(test)]
+mod inventory_tests {
+    use super::{
+        ChatRoster, apply_chat_roster, merge_cached_rows, routes::ConfiguredRoute,
+        workspace_inventory_rows,
+    };
+    use crate::workspace_store::{SettingsSaveGuard, WorkspaceStore};
+    use serde_json::json;
+    use std::{collections::HashSet, sync::Arc};
+
+    #[test]
+    fn partial_terminal_sync_preserves_chat_rows_and_tombstones() {
+        let key = "default/tmux:hq-abcdef012345";
+        let chat = json!({
+            "key": key,
+            "id": "hq-abcdef012345",
+            "provider": "codex",
+            "kind": "managed",
+            "transport": "chat",
+            "chatSessionId": "chat-00000000000000000000000000000001",
+            "title": "Structured chat",
+        });
+        let conversation = json!({
+            "key": "default/codex:saved",
+            "id": "saved",
+            "provider": "codex",
+            "kind": "conversation",
+            "title": "Saved conversation",
+        });
+        let stale_terminal = json!({
+            "key": "default/tmux:hq-000000000000",
+            "id": "hq-000000000000",
+            "hostId": "default",
+            "provider": "terminal",
+            "kind": "external-tmux",
+        });
+        let deleted_chat = json!({
+            "key": "default/tmux:hq-111111111111",
+            "id": "hq-111111111111",
+            "provider": "codex",
+            "kind": "managed",
+            "transport": "chat",
+        });
+        let live = vec![
+            json!({
+                "key": key,
+                "id": "hq-abcdef012345",
+                "provider": "terminal",
+                "kind": "managed",
+                "transport": "terminal",
+            }),
+            json!({
+                "key": "default/tmux:hq-222222222222",
+                "id": "hq-222222222222",
+                "provider": "terminal",
+                "kind": "external-tmux",
+                "transport": "terminal",
+            }),
+        ];
+        let deleted = HashSet::from(["default/tmux:hq-111111111111".to_owned()]);
+        let rows = merge_cached_rows(
+            &[
+                chat.clone(),
+                conversation.clone(),
+                stale_terminal,
+                deleted_chat,
+            ],
+            &live,
+            &deleted,
+            Some("default"),
+        );
+        assert_eq!(rows.len(), 3);
+        assert!(rows.contains(&chat));
+        assert!(rows.contains(&conversation));
+        assert!(
+            rows.iter()
+                .any(|row| row["key"] == "default/tmux:hq-222222222222")
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row["key"] == "default/tmux:hq-000000000000")
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row["key"] == "default/tmux:hq-111111111111")
+        );
+        assert_eq!(
+            rows.iter().filter(|row| row["key"] == key).count(),
+            1,
+            "the structured-chat row replaces the same-key terminal row"
+        );
+    }
+
+    #[test]
+    fn phone_loop_fault_tracks_the_live_generation_and_keeps_pane_evidence_private() {
+        let key = "local/tmux:hq-abcdefabcdef";
+        let fault = serde_json::json!({
+            "id":"a".repeat(32), "at":"2026-12-19T20:00:00Z", "count":4,
+            "label":"Rate limit", "detail":"4 consecutive matching provider failures",
+            "status":"attempted", "autoInterrupt":true, "result":"Awaiting confirmation",
+            "generation":"91/$1/1797710400", "pane":"%1", "paneProcess":"300/40",
+        });
+        let value = super::phone_loop_fault(key, "91/$1/1797710400", &fault).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "sessionKey":key, "id":"a".repeat(32), "at":"2026-12-19T20:00:00Z", "count":4,
+                "label":"Rate limit", "detail":"4 consecutive matching provider failures",
+                "status":"attempted", "autoInterrupt":true, "result":"Awaiting confirmation",
+            })
+        );
+        assert!(super::phone_loop_fault(key, "92/$1/1797710400", &fault).is_none());
+        let mut corrupt = fault;
+        corrupt["status"] = serde_json::json!("unrecognized");
+        assert!(super::phone_loop_fault(key, "91/$1/1797710400", &corrupt).is_none());
+    }
+
+    #[test]
+    fn production_roster_shows_saved_fault_only_for_its_original_local_terminal() {
+        use super::{HostTerminals, WorkspaceStore, routes::ConfiguredRoute};
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = WorkspaceStore::open(&home.path().join("workspace.json")).unwrap();
+        let key = "local/tmux:hq-abcdefabcdef";
+        workspace
+            .commit_transaction(|document| {
+                document["settings"]["hosts"] = json!([{
+                    "id":"local", "name":"Fixture", "kind":"local", "enabled":true,
+                    "target":"localhost", "port":22
+                }]);
+                document["loopState"][key] = json!({"fault":{
+                    "id":"a".repeat(32), "at":"2026-12-19T20:00:00Z", "count":4,
+                    "label":"Rate limit", "detail":"4 consecutive matching provider failures",
+                    "status":"interrupted", "generation":"91/$1/1797710400",
+                }});
+                Ok(())
+            })
+            .unwrap();
+        let roster = |generation: &str| HostTerminals {
+            route: ConfiguredRoute {
+                id: "local".into(),
+                ssh: None,
+            },
+            rows: Some(vec![
+                json!({"key":key,"hostId":"local","id":"hq-abcdefabcdef","title":"Claude fixture","kind":"managed","provider":"claude","state":"live","transport":"terminal"}),
+            ]),
+            chat_worktrees: Default::default(),
+            loop_generations: [(key.to_owned(), generation.to_owned())].into(),
+        };
+        let mut inventory = json!({"hosts":[],"sessions":[],"faults":[]});
+        super::apply_terminal_roster(&mut inventory, &workspace, vec![roster("91/$1/1797710400")]);
+        assert_eq!(inventory["faults"][0]["sessionKey"], key);
+        assert_eq!(inventory["faults"][0]["status"], "interrupted");
+        super::apply_terminal_roster(&mut inventory, &workspace, vec![roster("91/$2/1797710401")]);
+        assert_eq!(inventory["faults"], json!([]));
+    }
+
+    #[test]
+    fn workspace_inventory_projects_enabled_cached_hosts_as_stale() {
+        let row = |host: &str, id: &str, transport: &str| {
+            json!({
+                "key": format!("{host}/tmux:{id}"),
+                "id": id,
+                "provider": if transport == "chat" { "codex" } else { "terminal" },
+                "kind": "external-tmux",
+                "transport": transport,
+            })
+        };
+        let document = json!({
+            "settings": {"hosts": [
+                {"id":"live", "name":"Live", "enabled":true},
+                {"id":"remote", "name":"Remote", "kind":"ssh", "target":"remote.invalid", "port":22, "enabled":true},
+                {"id":"disabled", "name":"Disabled", "enabled":false},
+            ]},
+            "deletedSessions": ["remote/tmux:hq-333333333333"],
+            "cachedUnits": {
+                "live": [row("live", "hq-000000000000", "terminal")],
+                "remote": [
+                    row("remote", "hq-111111111111", "terminal"),
+                    row("remote", "hq-222222222222", "chat"),
+                    row("remote", "hq-333333333333", "terminal"),
+                ],
+                "disabled": [row("disabled", "hq-444444444444", "terminal")],
+            },
+        });
+        let live = vec![json!({
+            "key":"live/tmux:hq-abcdef012345", "id":"hq-abcdef012345",
+            "hostId":"live", "provider":"terminal", "kind":"managed", "transport":"terminal",
+        })];
+        let rows = workspace_inventory_rows(&document, &live, Some("live"), true);
+        assert!(rows.contains(&live[0]));
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row["key"] == "live/tmux:hq-000000000000")
+        );
+        let remote = rows
+            .iter()
+            .find(|row| row["key"] == "remote/tmux:hq-111111111111")
+            .unwrap();
+        assert_eq!(remote["hostId"], "remote");
+        assert_eq!(remote["hostName"], "Remote");
+        assert_eq!(remote["stale"], true);
+        assert!(
+            rows.iter()
+                .any(|row| row["key"] == "remote/tmux:hq-222222222222")
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row["key"] == "remote/tmux:hq-333333333333")
+        );
+        assert!(!rows.iter().any(|row| row["hostId"] == "disabled"));
+    }
+
+    #[test]
+    fn observed_inventory_projects_cached_workspace_without_a_terminal() {
+        let directory = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(WorkspaceStore::open(&directory.path().join("workspace.json")).unwrap());
+        let host_id = store.document().unwrap()["settings"]["hosts"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let key = format!("{host_id}/tmux:hq-abcdef012345");
+        store
+            .sync_cached_units(
+                &host_id,
+                vec![json!({
+                    "key": key,
+                    "id": "hq-abcdef012345",
+                    "provider": "terminal",
+                    "kind": "external-tmux",
+                    "transport": "terminal",
+                })],
+            )
+            .unwrap();
+        let inventory = super::observed_inventory(
+            None,
+            &json!([]),
+            &std::sync::Mutex::new(HashSet::new()),
+            Some(&store),
+        );
+        let row = inventory["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["key"] == key)
+            .unwrap();
+        assert_eq!(row["hostId"], host_id);
+        assert_eq!(row["stale"], true);
+        assert_eq!(inventory["hosts"][0]["connected"], false);
+    }
+
+    #[test]
+    fn settings_save_guard_blocks_the_shared_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = WorkspaceStore::open(&directory.path().join("workspace.json")).unwrap();
+        let current = store.document().unwrap()["settings"].clone();
+        let guard: SettingsSaveGuard = Arc::new(|_, _| Err("active owner".to_owned()));
+        store.set_settings_save_guard(guard).unwrap();
+        let mut draft = current.clone();
+        draft["hosts"][0]["name"] = json!("Guarded rename");
+        let error = super::save_workspace_settings(&store, None, &current, &draft).unwrap_err();
+        assert_eq!(error, "active owner");
+        assert_eq!(store.document().unwrap()["settings"], current);
+    }
+
+    #[test]
+    fn live_chat_merge_replaces_only_chat_cache_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(WorkspaceStore::open(&directory.path().join("workspace.json")).unwrap());
+        let terminal = json!({
+            "key": "default/tmux:hq-222222222222",
+            "id": "hq-222222222222",
+            "hostId": "default",
+            "provider": "terminal",
+            "kind": "external-tmux",
+            "transport": "terminal",
+        });
+        let old_chat = json!({
+            "key": "default/tmux:hq-111111111111",
+            "id": "hq-111111111111",
+            "hostId": "default",
+            "provider": "codex",
+            "kind": "managed",
+            "transport": "chat",
+            "title": "Old chat",
+        });
+        let conversation = json!({
+            "key": "default/codex:saved",
+            "id": "saved",
+            "hostId": "default",
+            "provider": "codex",
+            "kind": "conversation",
+            "title": "Saved conversation",
+        });
+        store
+            .sync_cached_units(
+                "default",
+                vec![terminal.clone(), old_chat.clone(), conversation.clone()],
+            )
+            .unwrap();
+        let mut live_chat = json!({
+            "key": "default/tmux:hq-abcdef012345",
+            "id": "hq-abcdef012345",
+            "hostId": "default",
+            "provider": "codex",
+            "kind": "managed",
+            "transport": "chat",
+            "chatSessionId": "chat-00000000000000000000000000000001",
+            "title": "Live chat",
+        });
+        let mut inventory = json!({
+            "hosts": [],
+            "sessions": [terminal.clone(), old_chat.clone(), conversation.clone()],
+        });
+        let hosts = store.configured_hosts().unwrap();
+        let route = ConfiguredRoute::enabled(&hosts)
+            .into_iter()
+            .find(|route| route.id == "default")
+            .unwrap();
+        let mut live_keys = HashSet::new();
+        apply_chat_roster(
+            &mut inventory,
+            Some(&store),
+            ChatRoster {
+                host_id: route.id.clone(),
+                route: Some(route),
+                rows: vec![live_chat.clone()],
+            },
+            &mut live_keys,
+        );
+        live_chat["hostName"] = hosts[0]["name"].clone();
+        assert_eq!(
+            live_keys,
+            HashSet::from(["default/tmux:hq-abcdef012345".into()])
+        );
+        let rows = inventory["sessions"].as_array().unwrap();
+        assert!(rows.contains(&live_chat));
+        assert!(rows.contains(&terminal));
+        assert!(rows.contains(&conversation));
+        assert!(!rows.contains(&old_chat));
+        assert_eq!(
+            store.document().unwrap()["cachedUnits"]["default"],
+            json!([live_chat, terminal, conversation])
+        );
     }
 }
 

@@ -30,6 +30,81 @@ fn conpty_consumes_only_the_initial_exact_cursor_query() {
     }
 }
 
+#[test]
+fn tmux_client_queries_are_answered_by_their_own_pty_across_split_output() {
+    struct Chunked<'a> {
+        source: &'a [u8],
+        width: usize,
+    }
+
+    impl Read for Chunked<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = buffer.len().min(self.width);
+            self.source.read(&mut buffer[..count])
+        }
+    }
+
+    let startup = b"\x1b[?1049h\x1b[c\x1b[>c\x1b]10;?\x1b\\\x1b]11;?\x07FIXTURE READY\r\n";
+    let passthrough = b"\x1bPtopic\x1b[c\x1b\\\x1b[6n\x1b]0;title\x07\x1b[";
+    let source = [startup.as_slice(), passthrough].concat();
+    let displayed = [b"\x1b[?1049hFIXTURE READY\r\n".as_slice(), passthrough].concat();
+    let reported =
+        b"\x1b[?1;2c\x1b[>0;276;0c\x1b]10;rgb:e3e3/f1f1/eeee\x1b\\\x1b]11;rgb:1010/1717/1919\x1b\\";
+    for width in [1, 2, 5, source.len()] {
+        let input = Arc::new(Mutex::new(Vec::new()));
+        let mut reader = replies::ReplyReader::new(
+            Chunked {
+                source: &source,
+                width,
+            },
+            Arc::clone(&input),
+        );
+        let mut actual = Vec::new();
+        reader.read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, displayed);
+        assert_eq!(*input.lock().unwrap(), reported);
+    }
+}
+
+#[test]
+fn tmux_probe_does_not_stall_display_behind_a_busy_writer() {
+    let input = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer = input.lock().unwrap();
+    let mut reader = replies::ReplyReader::new(b"\x1b[cvisible".as_slice(), Arc::clone(&input));
+    let mut display = Vec::new();
+    reader.read_to_end(&mut display).unwrap();
+    assert_eq!(display, b"visible");
+    assert!(writer.is_empty());
+}
+
+#[test]
+fn input_handle_replacement_routes_through_clones() {
+    use crate::terminal_stream::{Input, InputHandle};
+    use tokio::sync::mpsc;
+
+    let (old_sender, mut old_receiver) = mpsc::unbounded_channel();
+    let handle = InputHandle::new(old_sender);
+    let cloned = handle.clone();
+    let (new_sender, mut new_receiver) = mpsc::unbounded_channel();
+
+    let old_sender = handle.replace(new_sender).unwrap().unwrap();
+    old_sender.send(Input::Write(b"old".to_vec())).unwrap();
+    assert!(matches!(
+        old_receiver.try_recv(),
+        Ok(Input::Write(bytes)) if bytes == b"old".to_vec()
+    ));
+    cloned.send(Input::Write(b"new".to_vec())).unwrap();
+    assert!(matches!(
+        new_receiver.try_recv(),
+        Ok(Input::Write(bytes)) if bytes == b"new".to_vec()
+    ));
+    assert!(old_receiver.try_recv().is_err());
+    let cleared = cloned.clear().unwrap().unwrap();
+    assert!(cloned.send(Input::Write(b"closed".to_vec())).is_err());
+    cleared.send(Input::Stop).unwrap();
+    assert!(matches!(new_receiver.try_recv(), Ok(Input::Stop)));
+}
+
 #[cfg(unix)]
 #[test]
 fn collects_a_nonzero_pty_exit_code() {
@@ -555,6 +630,10 @@ fn check_phone_observer(
         // {device}/{request id}, so reusing one id across different methods
         // would be rejected as a signature collision.
         let id = format!("req-{}", uuid::Uuid::new_v4());
+        call_with_id(socket, method, args, &id).await
+    }
+
+    async fn call_with_id(socket: &mut Socket, method: &str, args: Value, id: &str) -> Value {
         socket
             .send(Message::Text(
                 json!({"id":id, "method":method, "args":args})
@@ -565,7 +644,7 @@ fn check_phone_observer(
             .unwrap();
         loop {
             let response = message(socket).await;
-            if response["id"] == id.as_str() {
+            if response["id"] == id {
                 return response;
             }
         }
@@ -596,8 +675,11 @@ fn check_phone_observer(
             ) = tokio::sync::mpsc::unbounded_channel();
             let stop_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let counter = stop_seen.clone();
+            let operations = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen_operations = operations.clone();
             tokio::spawn(async move {
-                while let Some((_client_id, reply)) = stops.recv().await {
+                while let Some((_client_id, operation, reply)) = stops.recv().await {
+                    seen_operations.lock().unwrap().push(operation);
                     counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let _ = reply.send(Ok(()));
                 }
@@ -614,6 +696,42 @@ fn check_phone_observer(
                     let _ = reply.send(Ok(()));
                 }
             });
+            let flash_id = "3".repeat(32);
+            let flash_decisions = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+            let worker_decisions = flash_decisions.clone();
+            let worker_id = flash_id.clone();
+            let worker_name = name.to_owned();
+            let (flash, mut flash_queue): (crate::companion_gateway::FlashSession, _) =
+                tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Some((request, reply)) = flash_queue.recv().await {
+                    let result = match request {
+                        None => Ok(json!([{"id":worker_id.as_str(),"name":worker_name.as_str(),"provider":"claude","tool":"Read","action":"notes.txt","decision":null,"state":"pending"}])),
+                        Some(_) => {
+                            *worker_decisions.lock().unwrap() += 1;
+                            Ok(json!({"id":worker_id.as_str(),"state":"submitted","decision":"allow","duplicate":false}))
+                        }
+                    };
+                    let _ = reply.send(result);
+                }
+            });
+            let image_uploads = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let worker_image_uploads = image_uploads.clone();
+            let (image_upload, mut image_upload_queue): (
+                crate::companion_gateway::ImageUploadSession,
+                _,
+            ) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Some((png, reply)) = image_upload_queue.recv().await {
+                    worker_image_uploads.lock().unwrap().push(png);
+                    let _ = reply.send(Ok(format!(
+                        "/tmp/.cache/agent-hq/uploads/agentc2-{}.png",
+                        "a".repeat(32)
+                    )));
+                }
+            });
+            let (worktree, _worktree_queue): (crate::companion_gateway::WorktreeSession, _) =
+                tokio::sync::mpsc::unbounded_channel();
             let source = ObservedTerminal {
                 managed: true,
                 stop: Some(stop),
@@ -623,11 +741,15 @@ fn check_phone_observer(
                 display,
                 history: history.into(),
                 health: None,
-                input: Some(input),
+                input: Some(crate::terminal_stream::InputHandle::new(input)),
                 workspace_host_id: None,
                 worktree_operation: None,
-                worktree: None,
+                worktree: Some(worktree),
+                flash: Some(flash),
+                image_upload: Some(image_upload),
+                desktop_fallback: true,
                 controller: std::sync::Mutex::new(None),
+                action_in_flight: Default::default(),
             };
             let bootstrap = Bootstrap {
                 settings: json!({}),
@@ -665,7 +787,29 @@ fn check_phone_observer(
                     fixture["cookie"].as_str().unwrap().parse().unwrap(),
                 );
                 let mut socket = connect_async(request).await.unwrap().0;
-                assert_eq!(message(&mut socket).await["event"], "connected");
+                let connected = message(&mut socket).await;
+                assert_eq!(connected["event"], "connected");
+                for capability in [
+                    "flash:list",
+                    "flash:decide",
+                    "image:upload",
+                    "session:rename",
+                    "worktrees:list",
+                    "worktrees:archive",
+                    "diff:files",
+                    "diff:detail",
+                    "diff:hunk",
+                    "terminal:previews",
+                    "terminal:search",
+                ] {
+                    assert!(
+                        connected["value"]["capabilities"]
+                            .as_array()
+                            .unwrap()
+                            .contains(&json!(capability)),
+                        "missing companion capability {capability}"
+                    );
+                }
                 socket
             };
             let mut phone = connect().await;
@@ -718,6 +862,60 @@ fn check_phone_observer(
                 call(&mut phone, "terminal:history", json!([handle])).await["result"],
                 json!({"text":expected_history,"truncated":false})
             );
+            let observed_key = session["key"].as_str().unwrap();
+            let previews = call(
+                &mut phone,
+                "terminal:previews",
+                json!([[observed_key, "other/tmux:hq-000000000000"]]),
+            )
+            .await;
+            let rows = previews["result"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["key"], json!(observed_key));
+            assert_eq!(rows[0]["error"], json!(false));
+            assert!(rows[0]["sampledAt"].is_number());
+            assert!(rows[0]["text"].as_str().is_some());
+            assert_eq!(rows[1]["error"], json!(true));
+            assert_eq!(rows[1]["sampledAt"], Value::Null);
+            assert_eq!(
+                call(
+                    &mut phone,
+                    "terminal:previews",
+                    json!([[observed_key, observed_key]]),
+                )
+                .await["error"],
+                "Choose up to 16 unique units"
+            );
+            let search = call(
+                &mut phone,
+                "terminal:search",
+                json!(["rust_pty_ready", [observed_key, "other/tmux:hq-000000000000"]]),
+            )
+            .await;
+            let result = &search["result"];
+            assert_eq!(result["searched"], json!(1));
+            assert_eq!(result["total"], json!(2));
+            assert_eq!(result["truncated"], json!(true));
+            assert_eq!(result["errors"], json!(["other/tmux:hq-000000000000"]));
+            let matches = result["matches"].as_array().unwrap();
+            assert!(!matches.is_empty());
+            assert_eq!(matches[0]["key"], json!(observed_key));
+            assert!(
+                matches[0]["excerpt"]
+                    .as_str()
+                    .unwrap()
+                    .to_lowercase()
+                    .contains("rust_pty_ready")
+            );
+            assert_eq!(
+                call(
+                    &mut phone,
+                    "terminal:search",
+                    json!(["x", [observed_key]]),
+                )
+                .await["error"],
+                "History search needs 3–200 characters and up to 200 unit keys"
+            );
             let frame = call(&mut phone, "terminal:ready", json!([handle])).await["result"].clone();
             let mut sequence = frame["sequence"].as_u64().unwrap();
             assert!(frame["text"].as_str().unwrap().contains("RUST_PTY_READY"));
@@ -736,6 +934,88 @@ fn check_phone_observer(
             let taken = call(&mut phone, "terminal:take", json!([handle])).await["result"].clone();
             assert_eq!(taken["canControl"], true);
             assert_eq!(taken["controller"]["name"], "This phone");
+            let flash_list = call(&mut phone, "flash:list", json!([])).await;
+            assert_eq!(flash_list["result"][0]["hostId"], "fixture", "{flash_list}");
+            assert_eq!(flash_list["result"][0]["connected"], true);
+            assert!(flash_list["result"][0]["attachment"].is_null());
+            let decision = json!({"hostId":"fixture","name":name,"id":flash_id.as_str(),"decision":"allow"});
+            assert_eq!(
+                call(&mut other, "flash:decide", json!([decision.clone()])).await["error"],
+                "This action is only available for AgentC2 sessions"
+            );
+            let first = call_with_id(&mut phone, "flash:decide", json!([decision.clone()]), "flash-decision").await;
+            assert!(first.get("error").is_none(), "{first}");
+            let replay = call_with_id(&mut phone, "flash:decide", json!([decision]), "flash-decision").await;
+            assert_eq!(replay, first);
+            assert_eq!(*flash_decisions.lock().unwrap(), 1);
+            use base64::Engine as _;
+            let mut png_bytes = vec![0; 45];
+            png_bytes[..8].copy_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+            png_bytes[8..12].copy_from_slice(&13u32.to_be_bytes());
+            png_bytes[12..16].copy_from_slice(b"IHDR");
+            png_bytes[16..20].copy_from_slice(&1u32.to_be_bytes());
+            png_bytes[20..24].copy_from_slice(&1u32.to_be_bytes());
+            png_bytes[33..45].copy_from_slice(&[0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]);
+            let png = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+            let other_handle = call(
+                &mut other,
+                "terminal:open",
+                json!([session["id"], 80, 24, session["hostId"]]),
+            )
+            .await["result"]
+                .clone();
+            assert!(other_handle.as_str().is_some(), "{other_handle}");
+            assert_eq!(
+                call(
+                    &mut other,
+                    "image:upload",
+                    json!([other_handle.clone(), png.clone()])
+                )
+                .await["error"],
+                "Take control of this session first"
+            );
+            assert_eq!(
+                call(&mut phone, "image:upload", json!(["other", png.clone()]))
+                    .await["error"],
+                "Terminal view not found"
+            );
+            assert!(
+                call(
+                    &mut phone,
+                    "image:upload",
+                    json!([handle.clone(), "not base64"])
+                )
+                .await
+                .get("error")
+                .is_some()
+            );
+            assert!(image_uploads.lock().unwrap().is_empty());
+            let first_image = call_with_id(
+                &mut phone,
+                "image:upload",
+                json!([handle.clone(), png.clone()]),
+                "image-upload",
+            )
+            .await;
+            assert!(first_image.get("error").is_none(), "{first_image}");
+            assert!(
+                first_image["result"]
+                    .as_str()
+                    .is_some_and(|path| path.contains("/.cache/agent-hq/uploads/agentc2-"))
+            );
+            let replay = call_with_id(
+                &mut phone,
+                "image:upload",
+                json!([handle.clone(), png.clone()]),
+                "image-upload",
+            )
+            .await;
+            assert_eq!(replay, first_image);
+            {
+                let uploads = image_uploads.lock().unwrap();
+                assert_eq!(uploads.len(), 1);
+                assert_eq!(uploads[0].as_str(), png.as_str());
+            }
             // The controlling socket's keystrokes reach the desktop's channel and
             // are queued for the PTY writer; nobody else can enqueue anything.
             assert!(call(&mut phone, "terminal:write", json!([handle, "typed\r"]))
@@ -774,12 +1054,26 @@ fn check_phone_observer(
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
             assert_eq!(stop_seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(*operations.lock().unwrap(), vec!["stop".to_owned()]);
             // A request naming a different session cannot ride this route.
             assert_eq!(
                 call(&mut phone, "interrupt", json!(["other-session", "fixture"]))
                     .await["error"],
                 "Open the session and take control first"
             );
+            // A real desktop source routes interrupt through the lifecycle
+            // callback, never through a direct pane Ctrl-C.
+            assert!(
+                call(&mut phone, "interrupt", json!([name, "fixture"]))
+                    .await
+                    .get("error")
+                    .is_none()
+            );
+            assert_eq!(
+                *operations.lock().unwrap(),
+                vec!["stop".to_owned(), "interrupt".to_owned()]
+            );
+            assert!(commands.try_recv().is_err());
             // Ownership is shared, one controller per session: another phone
             // that never took control cannot stop it, managed or not.
             assert_eq!(

@@ -21,8 +21,8 @@ impl Drop for Worker {
     }
 }
 
-#[test]
-fn uses_the_deployed_worker_without_taking_ownership() {
+#[tokio::test]
+async fn uses_the_deployed_worker_without_taking_ownership() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().join("worker");
     let run = |path: &Path, args: &[&str]| {
@@ -110,6 +110,36 @@ fn uses_the_deployed_worker_without_taking_ownership() {
     fs::set_permissions(socket, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(read(&["health"]), health);
     assert_eq!(read(&["history", session_id, "0", "2"]), history);
+
+    use agentc2_host::worker::{Read, request};
+    let managed_name = list[0]["managedName"].as_str().unwrap();
+    let title = "Reviewed v1 title";
+    let stale = request(
+        &dir,
+        Read::Rename {
+            session_id,
+            managed_name: "hq-ffffffffffff",
+            title,
+        },
+    )
+    .await;
+    assert!(stale.is_err());
+    assert_eq!(read(&["history", session_id, "0", "2"]), history);
+    let renamed = request(
+        &dir,
+        Read::Rename {
+            session_id,
+            managed_name,
+            title,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(renamed["title"], title);
+    let mut page = read(&["history", session_id, "0", "2"]);
+    assert_eq!(page["session"]["title"], title);
+    page["session"]["title"] = history["session"]["title"].clone();
+    assert_eq!(page, history);
 
     // A new stop command on the stopped fixture reaches durable acceptance,
     // then fails at dispatch because no provider process is owned by the worker.

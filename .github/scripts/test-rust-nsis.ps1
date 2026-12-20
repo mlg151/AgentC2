@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$BundleDir)
+param([Parameter(Mandatory)][string]$BundleDir, [switch]$Candidate, [string]$LegacyInstaller)
 $ErrorActionPreference = 'Stop'
 
 function Invoke-WSL {
@@ -10,6 +10,11 @@ function Parse-ClientSize([string[]]$lines) {
   if ($lines.Count -ne 1) { return }
   $parsed = [regex]::Match($lines[0], '\A(?<client>[1-9][0-9]*) (?<cols>[1-9][0-9]*) (?<rows>[1-9][0-9]*)\z')
   if ($parsed.Success) { return $parsed }
+}
+
+function Invoke-Installer([string]$path, [string]$options) {
+  $setup = Start-Process -FilePath $path -ArgumentList $options -Wait -PassThru
+  if ($setup.ExitCode -ne 0) { throw "NSIS exited $($setup.ExitCode): $path" }
 }
 
 if ((Parse-ClientSize @()).Success -or (Parse-ClientSize @('123 80 24', '124 80 24')).Success -or
@@ -54,9 +59,27 @@ Copy-Item -LiteralPath $packages[0].FullName -Destination $installer
 $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
 "$hash  $($packages[0].Name)`n" | Set-Content (Join-Path $retained 'SHA256SUMS.txt') -Encoding utf8 -NoNewline
 $install = Join-Path $env:RUNNER_TEMP "rust-nsis-$PID"
-$setup = Start-Process -FilePath $installer -ArgumentList "/S /D=$install" -Wait -PassThru
-if ($setup.ExitCode -ne 0) { throw "NSIS installer exited $($setup.ExitCode): $($packages[0].FullName)" }
-$executable = Join-Path $install 'agentc2-rust-preview.exe'
+$legacyKey = 'HKCU:\Software\cf6d1f6b-0024-5d00-b01f-5ec2a9df8b26'
+if ($LegacyInstaller) {
+  if (!$Candidate -or (Test-Path $legacyKey)) { throw 'Legacy migration requires a fresh Windows candidate runner' }
+  Invoke-Installer $LegacyInstaller "/S /D=$install"
+  $legacyAsar = Join-Path $install 'resources/app.asar'
+  if (!(Test-Path -LiteralPath $legacyAsar -PathType Leaf) -or (Get-ItemPropertyValue $legacyKey InstallLocation) -ne $install) {
+    throw 'The published Electron installer did not establish its recorded installation'
+  }
+  $legacyHash = (Get-FileHash -LiteralPath (Join-Path $install 'AgentC2.exe') -Algorithm SHA256).Hash
+  # Electron's updater supplies --updated without a forced installation directory.
+  Invoke-Installer $installer '--updated /S'
+  if ((Test-Path -LiteralPath $legacyAsar) -or (Test-Path $legacyKey)) {
+    throw 'Rust upgrade did not retire the Electron installer registration and binaries'
+  }
+  'PASS Rust NSIS replaced the registered Electron 0.4.19 installation in place' | Tee-Object -FilePath (Join-Path $evidence 'installer-transition.txt')
+} else {
+  Invoke-Installer $installer "/S /D=$install"
+}
+$title = if ($Candidate) { 'AgentC2' } else { 'AgentC2 Rust Preview' }
+$binaryName = if ($Candidate) { 'AgentC2.exe' } else { 'agentc2-rust-preview.exe' }
+$executable = Join-Path $install $binaryName
 if (!(Test-Path -LiteralPath $executable -PathType Leaf)) { throw "NSIS did not install $executable" }
 # PE signature offset, then the COFF Machine field (IMAGE_FILE_MACHINE_AMD64).
 $binary = [IO.BinaryReader]::new([IO.File]::OpenRead($executable))
@@ -106,13 +129,13 @@ time.sleep(120)
 
   $deadline = [DateTime]::UtcNow.AddSeconds(40)
   do {
-    if ($app.HasExited) { throw "Installed preview exited $($app.ExitCode) before showing its window" }
+    if ($app.HasExited) { throw "Installed app exited $($app.ExitCode) before showing its window" }
     $app.Refresh()
     $window = $app.MainWindowHandle
-    if ($window -ne [IntPtr]::Zero -and $app.MainWindowTitle -eq 'AgentC2 Rust Preview') { break }
+    if ($window -ne [IntPtr]::Zero -and $app.MainWindowTitle -eq $title) { break }
     Start-Sleep -Milliseconds 200
   } while ([DateTime]::UtcNow -lt $deadline)
-  if ($window -eq [IntPtr]::Zero -or $app.MainWindowTitle -ne 'AgentC2 Rust Preview') { throw "Installed preview window did not map (pid $($app.Id), title '$($app.MainWindowTitle)'; see $evidence)" }
+  if ($window -eq [IntPtr]::Zero -or $app.MainWindowTitle -ne $title) { throw "Installed app window did not map (pid $($app.Id), title '$($app.MainWindowTitle)'; see $evidence)" }
   "Mapped window: $($app.MainWindowTitle) (pid $($app.Id), HWND $window)"
 
   # Wait for the real WSL attachment and initial xterm fit, not just a native frame.
@@ -201,6 +224,20 @@ time.sleep(120)
   "WSL tmux client pid/width/height: '$($before.Value)' -> '$rawAfter'" | Tee-Object -FilePath (Join-Path $evidence 'resize.txt')
   if (!$after) { throw 'Windows preview resize did not refit the WSL tmux client' }
   'PASS installed NSIS preview mapped, native keyboard reached WSL tmux, and native resize changed PTY dimensions'
+  if ($LegacyInstaller) {
+    $null = $app.CloseMainWindow()
+    if (!$app.WaitForExit(10000)) { throw 'Rust app did not exit before rollback' }
+    Invoke-Installer (Join-Path $install 'uninstall.exe') '/S'
+    Invoke-Installer $LegacyInstaller "/S /D=$install"
+    if (!(Test-Path -LiteralPath $legacyAsar -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $executable -Algorithm SHA256).Hash -ne $legacyHash -or
+        (Get-ItemPropertyValue $legacyKey InstallLocation) -ne $install -or
+        (Invoke-WSL tmux display-message -p -t $paneId '#{session_name}') -ne $session) {
+      throw 'Rollback did not restore the same Electron executable and keep the live tmux session'
+    }
+    'PASS Electron 0.4.19 rollback restored the original executable with the same WSL tmux pane' |
+      Tee-Object -FilePath (Join-Path $evidence 'installer-transition.txt') -Append
+  }
 } finally {
   if ($app -and !$app.HasExited) { Stop-Process -InputObject $app -Force }
   & wsl.exe --exec tmux kill-session -t "=$session" 2>$null

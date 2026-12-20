@@ -36,6 +36,7 @@ export interface Session {
   outputTail?: string;
   presetName?: string;
   presetId?: string;
+  loopBreaker?: boolean;
   providerSessionId?: string | null;
   headCommit?: string | null;
   branch?: string | null;
@@ -71,7 +72,7 @@ export type RoeProfile = 'full' | 'gated' | 'provider-default';
 export interface DevUrl { url: string; hostId: string; port: number; status: 'available' | 'opening' | 'ready' | 'failed'; localUrl: string | null; error: string | null }
 export interface HostResourceConstraints { status: 'reported' | 'unknown' | 'unsupported'; version?: number | null; reason?: string | null; memoryLimitBytes?: number | null; memoryHeadroomBytes?: number | null; memoryLimitStatus?: 'limited' | 'unlimited' | 'unknown'; cpuLimitCores?: number | null; cpuLimitStatus?: 'limited' | 'unlimited' | 'unknown'; pressure?: Record<string, Record<string, Record<string, number>> | null>; groupPressure?: Record<string, Record<string, Record<string, number>> | null> | null }
 export interface HostHealth { resources?: HostResourceConstraints; hostId: string; name: string; connected: boolean; cpuPercent?: number | null; memoryTotal?: number; memoryUsed?: number; disks?: { path: string; total: number; used: number; free: number }[]; sampledAt?: number; sshRoundTripMs?: number; activeChannels?: number; gpu?: { status: 'reported' | 'unknown' | 'unsupported'; sampledAt: number | null; devices: { name: string; memoryTotal: number; memoryUsed: number }[] }; error?: string }
-export interface LaunchPreset { id: string; name: string; provider: Provider; command: string; args: string; cwd: string; instructions: string; fullPermissions: boolean; roeProfile?: RoeProfile | ''; attentionHooks: boolean; hostId: string; loopBreaker?: { enabled: boolean; autoInterrupt: boolean; threshold: number; windowMinutes: number; cooldownMinutes: number } }
+export interface LaunchPreset { id: string; name: string; provider: Provider; command: string; args: string; cwd: string; instructions: string; fullPermissions: boolean; roeProfile?: RoeProfile | ''; attentionHooks: boolean; hostId: string; requiresTerminal?: boolean; gatedUnavailable?: boolean; loopBreaker?: { enabled: boolean; autoInterrupt: boolean; threshold: number; windowMinutes: number; cooldownMinutes: number } }
 export interface OpOrderMcp { name: string; transport: 'stdio' | 'http'; providers: Exclude<Provider, 'terminal'>[]; command: string; args: string[]; url: string; env: string[]; headers: Record<string, string> }
 export interface OpOrder { version: 1; id: string; hostId: string; repository: string; enabled: boolean; instructions: string; overrides: { codex: string; claude: string; antigravity: string }; mcp: OpOrderMcp[] }
 export interface OpOrderPreview { revision: string; repository: string; changes: { path: string; status: 'create' | 'update' | 'remove' | 'unchanged' | 'conflict'; diff: string; reason?: string }[]; unsupported: string[]; ready: boolean }
@@ -82,7 +83,7 @@ export interface SitrepLaunchInput { id: string; operationId: string; objective:
 export interface ExerciseInput { title: string; hostId: string; repository: string; baseRef: string; prompt: string; testCommand: string; contestants: { provider: Exclude<Provider, 'terminal'>; presetId?: string; roeProfile?: RoeProfile }[] }
 export interface ExerciseTest { command: string; exitCode: number | null; timedOut: boolean; output: string; outputTruncated: boolean; durationMs: number; ranAt: number }
 export interface ExerciseContestant { launchBlocked?: boolean; admission?: { status: string; blockers: string[]; unknowns: string[] } | null; id: string; provider: Exclude<Provider, 'terminal'>; presetId: string; roeProfile: string; slug: string; state: string; name: string; error: string; markedComplete: boolean; evidence: { revision: string; test: ExerciseTest | null; verifiedAt: number; explicitCompletion: boolean } | null }
-export interface ExerciseRecord { version: 1; id: string; title: string; hostId: string; repository: string; baseCommit: string; prompt: string; testCommand: string; contestants: ExerciseContestant[]; state: string; createdAt: number; promotion: { contestantId: string; revision: string; target: string; branch: string; patchBytes: number; at: number } | null }
+export interface ExerciseRecord { version: 1; id: string; title: string; hostId: string; repository: string; baseCommit: string; prompt: string; testCommand: string; contestants: ExerciseContestant[]; state: string; createdAt: number; promotion: { contestantId: string; revision: string; target: string; branch: string; patchBytes: number; at: number } | null; promotionAttempt?: { contestantId: string } }
 export interface ExerciseInspection { operationId: string; baseCommit: string; branch: string; path: string; active: boolean; headCommit: string; revision: string; patchBytes: number; patch: string; patchTruncated: boolean; untracked: string[]; warnings: string[]; test: ExerciseTest | null; evidence: ExerciseContestant['evidence'] }
 export interface ExercisePromotionPreview { contestantId: string; target: string; branch: string; headCommit: string; revision: string; patchBytes: number; paths: number; ready: boolean; test: ExerciseTest | null }
 export interface FlashRequest { id: string; name: string; provider: 'claude'; tool: string; action: string; session: string; turn: string; createdAt: number; expiresAt: number; state: 'pending' | 'submitted' | 'resolved' | 'expired'; decision: 'allow' | 'deny' | null; resolvedAt?: number; hostId: string; hostName: string; connected: boolean; branch: string }
@@ -129,6 +130,7 @@ export interface DiffScope { hostId: string; name: string; operationId: string }
 export interface DiffFile { id: string; path: string; staged: boolean; unstaged: boolean; untracked: boolean }
 export interface DiffHunk { id: string; text: string; actionable: boolean }
 export interface DiffDetail { revision: string; staged: DiffHunk[]; unstaged: DiffHunk[]; summary: string; binary: boolean; large: boolean }
+export interface DiffArtifact { path: string; revision: string; sizeBytes: number; text: string }
 
 export type CentcomAuthority = 'gated' | 'autonomous';
 

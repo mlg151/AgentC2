@@ -1,19 +1,42 @@
 const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { check } = require('../scripts/quality-gate.cjs');
 const { validate } = require('../scripts/run-tests.cjs');
-// `rust-platforms` was added to the gate: it type-checks the shared crates and
-// runs the platform-independent Rust suites on a real Windows runner.
-// `rust-packaged-native` installs and drives the actual Windows bundle, so a
-// missing or failed matrix must fail closed. macOS CI is deferred for issue #106.
-const success = Object.fromEntries(['desktop', 'linux-ssh', 'linux-cleanup', 'coverage', 'rust-platforms', 'rust-packaged-native', 'android', 'companion-coverage'].map((name) => [name, { result: 'success' }]));
+const success = Object.fromEntries(['release-plan', 'desktop', 'linux-ssh', 'linux-cleanup', 'coverage', 'rust-platforms', 'rust-packaged-native', 'android', 'companion-coverage'].map((name) => [name, { result: 'success' }]));
 assert.doesNotThrow(() => check(success));
 for (const name of Object.keys(success)) {
   for (const result of ['failure', 'cancelled', 'skipped', 'pending', undefined]) assert.throws(() => check({ ...success, [name]: { result } }));
   const missing = { ...success }; delete missing[name]; assert.throws(() => check(missing));
 }
+const linux = 'rust-linux-candidate';
+const mac = 'rust-macos-candidate';
+const rustSuccess = { ...success, [linux]: { result: 'success' }, [mac]: { result: 'success' } };
+assert.doesNotThrow(() => check(rustSuccess, { rust: true }));
+assert.doesNotThrow(() => check({ ...success, [linux]: { result: 'skipped' }, [mac]: { result: 'skipped' } }));
+assert.throws(() => check(success, { rust: true }), /rust-linux-candidate: missing/);
+assert.throws(() => check({ ...rustSuccess, [mac]: { result: 'skipped' } }, { rust: true }), /rust-macos-candidate: skipped/);
+assert.throws(() => check(rustSuccess, { rust: true, partial: true }), /every desktop target/);
+assert.throws(() => check({ ...rustSuccess, [linux]: { result: 'failure' } }), /rust-linux-candidate: failure/);
+const runGate = ({ needs, rust, partial }) => spawnSync(process.execPath, [path.resolve(__dirname, '../scripts/quality-gate.cjs')], {
+  encoding: 'utf8',
+  env: {
+    ...process.env,
+    QUALITY_GATE_NEEDS: JSON.stringify(needs),
+    QUALITY_GATE_RUST_RELEASE: String(rust),
+    QUALITY_GATE_RUST_PARTIAL: String(partial),
+  },
+});
+const fullGate = runGate({ needs: rustSuccess, rust: true, partial: false });
+assert.equal(fullGate.status, 0, fullGate.stderr);
+assert.match(fullGate.stdout, /All required jobs succeeded/);
+const partialGate = runGate({ needs: rustSuccess, rust: true, partial: true });
+assert.equal(partialGate.status, 1, partialGate.stdout);
+assert.match(partialGate.stderr, /every desktop target/);
+const legacyGate = runGate({ needs: success, rust: false, partial: false });
+assert.equal(legacyGate.status, 0, legacyGate.stderr);
 validate();
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-inventory-'));
 try {
@@ -23,7 +46,6 @@ try {
 } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 console.log('PASS gate rejects non-success and missing dependencies; inventory rejects unregistered tests');
 // Reproduce the old Windows CI skip without needing a Windows host or WSL.
-const { spawnSync } = require('node:child_process');
 const missingWsl = spawnSync(process.execPath, ['-e', `
   Object.defineProperty(process, 'platform', { value: 'win32' });
   process.env.CI = 'true';
@@ -43,8 +65,19 @@ assert.match(missingWsl.stderr, /WSL prerequisite fixture unavailable/);
 console.log('PASS unavailable WSL prerequisites fail even with CI=true');
 const workflow = require('js-yaml').load(fs.readFileSync(path.join(__dirname, '../.github/workflows/desktop.yml'), 'utf8'));
 assert.equal(workflow.jobs['quality-gate'].if, 'always()');
-assert.deepEqual([...workflow.jobs['quality-gate'].needs].sort(), Object.keys(success).sort());
-assert.deepEqual(workflow.jobs.release.needs, ['quality-gate']);
+assert.deepEqual([...workflow.jobs['quality-gate'].needs].sort(), Object.keys(rustSuccess).sort());
+assert.deepEqual(workflow.jobs.release.needs, ['quality-gate', 'release-plan']);
+assert.match(workflow.jobs.release.if, /github.event_name == 'push'.*rust_release/);
+const rustSigningJobs = ['rust-packaged-native', 'rust-linux-candidate', 'rust-macos-candidate'];
+for (const name of rustSigningJobs) {
+  const steps = workflow.jobs[name].steps;
+  const signing = steps.find((step) => step.env?.TAURI_SIGNING_PRIVATE_KEY);
+  assert.match(signing.env.TAURI_SIGNING_PRIVATE_KEY, /rust_release == 'true' && secrets\.TAURI_SIGNING_PRIVATE_KEY/);
+  assert.ok(steps.some((step) => step.with?.name?.startsWith('Signed-Desktop-') && !step.if.includes('always()')));
+}
+const publishSteps = workflow.jobs.release.steps;
+const verifySignatures = publishSteps.findIndex((step) => step.run?.includes('verify-rust-release-signatures.sh'));
+assert.ok(verifySignatures >= 0 && verifySignatures < publishSteps.findIndex((step) => step.run?.includes('publish-release.cjs')));
 const qaDownload = workflow.jobs.release.steps.find((step) => step.with?.pattern === 'Linux-SSH-QA');
 assert.equal(qaDownload?.with?.path, 'rust-runtime-evidence/Linux-SSH-QA');
 assert.ok(workflow.jobs.release.steps.find((step) => step.name === 'Bundle tested native runtime evidence')?.run?.includes('test -d rust-runtime-evidence/Linux-SSH-QA'));
@@ -52,6 +85,10 @@ assert.equal(workflow.jobs.desktop.strategy['fail-fast'], false);
 assert.deepEqual(workflow.jobs.desktop.strategy.matrix.include.map((entry) => entry.platform), ['win', 'linux']);
 assert.deepEqual(workflow.jobs['rust-platforms'].strategy.matrix.runner, ['windows-2022']);
 assert.deepEqual(workflow.jobs['rust-packaged-native'].strategy.matrix.include.map((entry) => entry.platform), ['win']);
+const linuxCandidate = workflow.jobs['rust-linux-candidate'];
+assert.equal(linuxCandidate['runs-on'], 'ubuntu-26.04');
+assert.ok(linuxCandidate.steps.some((step) => step.run?.startsWith('bash scripts/build-rust-linux-candidate.sh')));
+assert.match(fs.readFileSync(path.join(__dirname, '../scripts/rust-linux.Dockerfile'), 'utf8'), /^FROM ubuntu:22\.04$/m);
 const liveSsh = require('js-yaml').load(fs.readFileSync(path.join(__dirname, '../.github/workflows/live-ssh.yml'), 'utf8'));
 assert.deepEqual(liveSsh.jobs.live.strategy.matrix.runner, ['windows-2022', 'ubuntu-22.04']);
 const android = workflow.jobs.android.steps;

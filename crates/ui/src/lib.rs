@@ -262,7 +262,7 @@ fn create_request(
     cwd: &str,
     preset_id: &str,
     launch_id: &str,
-    isolated: Option<(String, String, String, bool)>,
+    isolated: Option<(String, String, String)>,
 ) -> JsValue {
     let request = js_sys::Object::new();
     let set = |key: &str, value: &str| {
@@ -294,9 +294,8 @@ fn create_request(
     }
     // The deployed isolated-task input: `worktree` carries the operationId
     // (the launch identity), the repository, the base ref, and the slug.
-    if let Some((repository, base_ref, slug, recover_sitrep)) = isolated {
-        let object =
-            worktree_ui::worktree_object(launch_id, &repository, &base_ref, &slug, recover_sitrep);
+    if let Some((repository, base_ref, slug)) = isolated {
+        let object = worktree_ui::worktree_object(launch_id, &repository, &base_ref, &slug);
         if let Ok(string) = serde_json::to_string(&object)
             && let Ok(parsed) = js_sys::JSON::parse(&string)
         {
@@ -335,6 +334,10 @@ pub fn mount_preview(
     live_chat: JsValue,
     worktree_api: JsValue,
 ) -> Result<(), JsValue> {
+    let desktop_title = leptos::web_sys::window()
+        .and_then(|window| window.document())
+        .map(|document| document.title())
+        .unwrap_or_else(|| "AgentC2 Rust Preview".into());
     // The live chat surface is optional: a build without it stays on the
     // offline reader, exactly as a host without a worker does.
     let live = LiveChat::from_js(&live_chat);
@@ -369,6 +372,7 @@ pub fn mount_preview(
         let status = RwSignal::new(String::from("Loading terminal preview…"));
         let terminal = NodeRef::<html::Div>::new();
         let inventory = RwSignal::new(Inventory::Idle);
+        let show_chat = RwSignal::new(chat.is_some());
         let can_attach = RwSignal::new(false);
         let can_detach = RwSignal::new(false);
         let can_reconnect = RwSignal::new(false);
@@ -400,10 +404,8 @@ pub fn mount_preview(
         // The deployed dialog lists the host's worktree records so an
         // existing task can be recovered or archived from the dialog.
         let worktree_records = RwSignal::new(Vec::<serde_json::Value>::new());
-        // The SitRep recovery flag and the visible retry notice, plus the
-        // in-flight gate the deployed dialog uses while a record operation
-        // runs.
-        let create_recover_sitrep = RwSignal::new(false);
+        // The visible retry notice and the in-flight gate the deployed dialog
+        // uses while a record operation runs.
         let create_worktree_notice = RwSignal::new(String::new());
         let worktree_busy = RwSignal::new(false);
 
@@ -427,8 +429,11 @@ pub fn mount_preview(
             ));
         };
 
-        let show_sidebar =
-            move || has_snapshot || inventory.with(|state| !matches!(state, Inventory::Idle));
+        let show_sidebar = move || {
+            has_snapshot
+                || show_chat.get()
+                || inventory.with(|state| !matches!(state, Inventory::Idle))
+        };
         Effect::new(move |_| {
             let Some(container) = terminal.get() else {
                 return;
@@ -468,13 +473,17 @@ pub fn mount_preview(
         });
         view! {
             <main>
-                <header>
-                    <h1>"AgentC2 Rust Preview"</h1>
+                <header data-terminal-controls="">
+                    <h1>{desktop_title}</h1>
                     <p role="status" id="status">{status}</p>
                     <button type="button"
                         disabled=move || inventory.with(|state| matches!(state, Inventory::Loading))
                         on:click=move |_| refresh_inventory(inventory, &load_inventory)
                     >"List tmux sessions"</button>
+                    {live.is_some().then(|| view! {
+                        <button type="button" aria-controls="live-chat" aria-expanded=move || show_chat.get().to_string()
+                            on:click=move |_| show_chat.update(|shown| *shown = !*shown)>"Live chat"</button>
+                    })}
                     <button type="button" on:click=move |_| drawer.toggle()>
                         "Review worktree diff"
                     </button>
@@ -626,7 +635,9 @@ pub fn mount_preview(
                         on:input=move |event| create_cwd.set(event_target_value(&event))
                         on:keydown=move |event: leptos::ev::KeyboardEvent| {
                             if event.key() != "Enter" || !create_open.get_untracked()
-                                 || (create_isolate.get_untracked() && worktree.get_untracked().is_some_and(|api| api.read_only)) {
+                                 || (create_isolate.get_untracked() && !worktree_ui::isolated_launch_ready(
+                                     &create_cwd.get_untracked(), &create_base_ref.get_untracked(), &create_slug.get_untracked(),
+                                 )) {
                                 return;
                             }
                             event.prevent_default();
@@ -646,21 +657,16 @@ pub fn mount_preview(
                                         create_cwd.get_untracked(),
                                         create_base_ref.get_untracked(),
                                         create_slug.get_untracked(),
-                                        create_recover_sitrep.get_untracked(),
                                     )
                                 }),
                             ), selection, status);
                         } />
                     <label class="checkbox-label">
-                        <input type="checkbox" aria-label={move || if worktree.get().is_some_and(|api| api.read_only) { "SSH worktrees (read-only)" } else { "Isolate this task in a Git worktree" }}
+                        <input type="checkbox" aria-label="Isolate this task in a Git worktree"
                             checked=move || create_isolate.get()
                             on:change=move |event| {
                                 let checked = event_target_checked(&event);
                                 create_isolate.set(checked);
-                                // The deployed dialog resets the recovery flag
-                                // on every isolation change and re-lists the
-                                // records from scratch.
-                                create_recover_sitrep.set(false);
                                 create_worktree_notice.set(String::new());
                                 worktree_records.set(Vec::new());
                                 if checked && let Some(api) = worktree.get_untracked() {
@@ -679,7 +685,7 @@ pub fn mount_preview(
                                     });
                                 }
                             } />
-                        {move || if worktree.get().is_some_and(|api| api.read_only) { "SSH worktrees (read-only)" } else { "Isolate this task in a Git worktree" }}
+                        "Isolate this task in a Git worktree"
                     </label>
                     {move || create_isolate.get().then(|| view! {
                         <input type="text" aria-label="Base ref" maxlength="200"
@@ -717,10 +723,7 @@ pub fn mount_preview(
                                 let provider = field("provider");
                                 let transport = field("transport");
                                 let preset_name = field("presetName");
-                                let sitrep_source = record
-                                    .get("sitrepSource")
-                                    .and_then(serde_json::Value::as_str)
-                                    .is_some_and(|source| !source.is_empty());
+                                let sitrep_source = worktree_ui::has_retained_sitrep(&record);
                                 let has_instructions = record
                                     .get("hasInstructions")
                                     .and_then(serde_json::Value::as_bool)
@@ -732,7 +735,11 @@ pub fn mount_preview(
                                     .and_then(serde_json::Value::as_bool)
                                     .unwrap_or(false);
                                 let writable = worktree.get().is_some_and(|api| !api.read_only);
-                                let retry = writable.then(|| worktree_ui::retry_action(&state, sitrep_source, owned)).flatten();
+                                let retry = if writable || !sitrep_source {
+                                    worktree_ui::retry_action(&state, sitrep_source)
+                                } else {
+                                    None
+                                };
                                 let archive = writable && worktree.get().is_some_and(|api| api.archive.is_some()) && worktree_ui::archive_enabled(
                                     owned,
                                     status_field("exists")
@@ -769,12 +776,10 @@ pub fn mount_preview(
                                                         // operation, transport,
                                                         // provider, matched preset,
                                                         // repository, base ref,
-                                                        // slug, and title — and
-                                                        // arms the SitRep recovery
-                                                        // flag when the record
-                                                        // carries a retained patch.
-                                                        // Instructions are always
-                                                        // re-entered by hand.
+                                                        // slug, and title. Retained
+                                                        // SitRep records are disabled
+                                                        // above because their saved
+                                                        // provenance is insufficient.
                                                         create_isolate.set(true);
                                                         create_launch_id.set(operation_id.clone());
                                                         create_transport.set(
@@ -784,7 +789,6 @@ pub fn mount_preview(
                                                                 transport.clone()
                                                             },
                                                         );
-                                                        create_recover_sitrep.set(sitrep_source);
                                                         create_cwd.set(repository.clone());
                                                         create_base_ref.set(
                                                             if base_ref.is_empty() {
@@ -889,7 +893,6 @@ pub fn mount_preview(
                                         create_cwd.get_untracked(),
                                         create_base_ref.get_untracked(),
                                         create_slug.get_untracked(),
-                                        create_recover_sitrep.get_untracked(),
                                     )
                                 }),
                             ), selection, status);
@@ -897,12 +900,11 @@ pub fn mount_preview(
                     }
                     disabled=move || {
                         create_isolate.get()
-                            && (worktree.get().is_some_and(|api| api.read_only)
-                                || !worktree_ui::isolated_launch_ready(
-                                    &create_cwd.get_untracked(),
-                                    &create_base_ref.get_untracked(),
-                                    &create_slug.get_untracked(),
-                                ))
+                            && !worktree_ui::isolated_launch_ready(
+                                &create_cwd.get(),
+                                &create_base_ref.get(),
+                                &create_slug.get(),
+                            )
                     }>"Start"</button>
                 </div>
                 <div class="preview-content" class:with-workspace=show_sidebar>
@@ -940,7 +942,10 @@ pub fn mount_preview(
                                 );
                             }))
                         })}
-                        {chat.map(|chat| chat_panel(chat, load_history, load_chat_listing, plan_chat_rename, live.clone()))}
+                        {live.map(|rpc| view! {
+                            <div id="live-chat" hidden=move || !show_chat.get()>{chat::live_panel(rpc)}</div>
+                        })}
+                        {chat.map(|chat| chat_panel(chat, load_history, load_chat_listing, plan_chat_rename))}
                     </aside>
                     <div id="terminal" aria-label="tmux terminal" hidden=true node_ref=terminal></div>
                 </div>

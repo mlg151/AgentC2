@@ -28,7 +28,7 @@ pub async fn sessions(worker_directory: Option<&Path>) -> io::Result<Value> {
     };
     timeout(Duration::from_secs(5), async {
         const MAX: u64 = 8 * 1024 * 1024;
-        let mut ps = Command::new("ps")
+        let mut ps = Command::from(agentc2_core::host_process::command("ps"))
             .env("LC_ALL", "C")
             .args(["-ww", "-eo", "pid=,ppid=,comm=,tty="])
             .stdin(Stdio::null())

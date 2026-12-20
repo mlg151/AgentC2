@@ -23,7 +23,7 @@ fn devices(output: &str) -> Vec<Value> {
 
 pub(super) async fn sample(executable: &OsStr, deadline: Duration) -> Value {
     const MAX_OUTPUT: u64 = 64 * 1024;
-    let child = Command::new(executable)
+    let child = Command::from(agentc2_core::host_process::command(executable))
         .args([
             "--query-gpu=name,memory.total,memory.used",
             "--format=csv,noheader,nounits",

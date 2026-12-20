@@ -19,4 +19,6 @@ pub mod worker;
 pub mod worker_bundle;
 #[cfg(target_os = "linux")]
 pub mod worktree;
+#[cfg(target_os = "linux")]
+mod worktree_git;
 pub mod worktree_remote;

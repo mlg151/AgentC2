@@ -6,15 +6,83 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      macos_candidate:
+        description: Rehearse the Rust Linux, Windows and macOS candidates
+        type: boolean
+        default: false
+      linux_candidate:
+        description: Rehearse the Rust Linux candidates built in Docker
+        type: boolean
+        default: false
+      signed_rehearsal:
+        description: Exercise updater packaging with disposable signing keys
+        type: boolean
+        default: false
+      macos_architecture:
+        description: Rehearse a single macOS architecture
+        type: choice
+        options: [disabled, x64, arm64]
+        default: disabled
+      macos_package_run:
+        description: Optional Actions run ID with retained macOS packages to rehearse
+        type: string
+        default: ''
+      windows_package_run:
+        description: Optional Actions run ID with a retained Windows candidate to rebundle
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: desktop-${{ github.workflow }}-${{ github.ref }}
+  group: desktop-${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && (inputs.macos_candidate || inputs.linux_candidate || inputs.signed_rehearsal || inputs.macos_architecture != 'disabled' || inputs.windows_package_run) && format('-candidate-{0}', github.sha) || '' }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
+  release-plan:
+    name: Resolve the desktop release version
+    runs-on: ubuntu-22.04
+    outputs:
+      rust: ${{ steps.build.outputs.rust }}
+      rust_release: ${{ steps.build.outputs.rust_release }}
+      signed_build: ${{ steps.build.outputs.signed_build }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_UPDATER_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          HAS_UPDATER_PUBLIC_KEY: ${{ vars.AGENTC2_UPDATER_PUBLIC_KEY != '' }}
+        run: |
+          version=$(node -p 'require("./scripts/check-version.cjs").checkVersion()')
+          rust_release=false
+          if [[ "$version" =~ ^0\.[0-4]\. ]]; then
+            echo 'rust=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'rust=true' >> "$GITHUB_OUTPUT"
+            if [[ "$GITHUB_EVENT_NAME:$GITHUB_REF" == "push:refs/tags/v$version" ]]; then
+              comparison=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" --jq .status)
+              [[ "$comparison" == ahead || "$comparison" == identical ]]
+              if [[ "$HAS_UPDATER_PRIVATE_KEY:$HAS_UPDATER_PUBLIC_KEY" != true:true ]]; then
+                echo 'Configure TAURI_SIGNING_PRIVATE_KEY and AGENTC2_UPDATER_PUBLIC_KEY for production Rust updates' >&2
+                exit 1
+              fi
+              rust_release=true
+            fi
+          fi
+          signed_build=$rust_release
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$(jq -r '.inputs.signed_rehearsal' "$GITHUB_EVENT_PATH")" == true ]]; then
+            [[ ! "$version" =~ ^0\.[0-4]\. ]]
+            jq -e '.inputs | ((.macos_architecture // "disabled") == "disabled") and ((.macos_package_run // "") == "") and ((.windows_package_run // "") == "")' "$GITHUB_EVENT_PATH" >/dev/null
+            signed_build=true
+          fi
+          printf '%s\n' "rust_release=$rust_release" "signed_build=$signed_build" >> "$GITHUB_OUTPUT"
+
   desktop:
     name: ${{ matrix.platform }}-${{ matrix.arch }}
     strategy:
@@ -161,8 +229,8 @@ jobs:
           python-version: '3.11'
           cache: pip
           cache-dependency-path: tests/requirements.txt
-      - name: Provision an isolated SSH account on the disposable runner
-        run: bash .github/scripts/setup-linux-ssh.sh
+      - name: Provision isolated SSH accounts on the disposable runner
+        run: bash .github/scripts/setup-linux-ssh.sh --packaged-worker
       - run: npm ci
       - run: python3 -m pip install -r tests/requirements.txt
       - run: node scripts/coverage.cjs reset
@@ -194,7 +262,7 @@ jobs:
           # The union of both sides: the gate builds the AppImage (extract-and-run,
           # so hosted runners need no FUSE) and the package that links the
           # appindicator, and the packaged checks need openbox for a real WM.
-          sudo apt-get install -y --no-install-recommends pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libfuse2 xvfb x11-utils xdotool xclip imagemagick tesseract-ocr dbus-x11 openbox
+          sudo apt-get install -y --no-install-recommends pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libfuse2 xvfb x11-utils xdotool xclip imagemagick tesseract-ocr dbus-x11 openbox python3-pyatspi wmctrl
           export PATH="$CARGO_HOME/bin:$PATH"
           npm run build:rust-preview
           # The deb and AppImage the packaged checks extract. Debug profile
@@ -208,7 +276,7 @@ jobs:
           # the cross-platform type checks; `rust-workspace.cjs` below covers the
           # workspace and desktop IPC tests a second time from the suite runner.
           ./scripts/check-rust-port.sh
-      - name: Verify SSH worktree review fails closed
+      - name: Verify isolated SSH worktree review in the packaged desktop
         timeout-minutes: 5
         env:
           CARGO_HOME: ${{ runner.temp }}/rust/cargo
@@ -222,18 +290,23 @@ jobs:
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(getent passwd agentc2-qa | cut -d: -f6)" = /home/agentc2-qa
           test "$(id -gn agentc2-qa)" = agentc2-qa
+          test "$(getent passwd agentc2-package-qa | cut -d: -f6)" = /home/agentc2-package-qa
           test -s "$RUNNER_TEMP/agentc2-ci-known-hosts"
           cargo build --locked -p agentc2-host --bin agentc2-host
           helper=/usr/local/bin/agentc2-host
           test "$(realpath -m "$helper")" = "$helper"
           test ! -e "$helper"
           test ! -L "$helper"
-          sudo install -o root -g agentc2-qa -m 0750 target/debug/agentc2-host "$helper"
+          sudo groupadd agentc2-worktree-ci
+          sudo usermod -aG agentc2-worktree-ci agentc2-qa
+          sudo usermod -aG agentc2-worktree-ci agentc2-package-qa
+          sudo install -o root -g agentc2-worktree-ci -m 0750 target/debug/agentc2-host "$helper"
+          packages=(target/debug/bundle/deb/*_amd64.deb)
+          test "${#packages[@]}" = 1 && test -s "${packages[0]}"
+          export AGENTC2_WORKTREE_PREVIEW_DEB="$PWD/${packages[0]}"
           mkdir -p test-results
           cargo test --locked -p agentc2-host --test worktree_lifecycle -- --ignored --exact live_ssh_worktree_fixture --nocapture \
             2>&1 | tee test-results/rust-worktree-ssh.log
-      # The positive AGENTC2_PREVIEW_CHECK_SSH_WORKTREE lane stays parked
-      # until the helper has a Git subprocess isolation policy.
       - name: Linux python suites including the Rust contract suite
         env:
           CARGO_HOME: ${{ runner.temp }}/rust/cargo
@@ -251,6 +324,7 @@ jobs:
         env:
           AGENTC2_PREVIEW_MATRIX_RUNS: '2'
           AGENTC2_PREVIEW_SSH_PORT: '22'
+          AGENTC2_PACKAGED_SSH_HOST: agentc2-package-ci
           # WebKitGTK on the headless self-hosted runner never maps a viewable
           # window unless it composites without a GPU; force software rendering.
           # `check-rust-packaged.sh` re-exports these only if already set.
@@ -418,6 +492,7 @@ jobs:
 
   rust-packaged-native:
     name: Rust packaged runtime (${{ matrix.platform }}-${{ matrix.arch }})
+    needs: [release-plan]
     strategy:
       fail-fast: false
       matrix:
@@ -428,8 +503,15 @@ jobs:
             bundles: nsis
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 50
+    permissions:
+      actions: read
+      contents: read
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
+      CANDIDATE: ${{ needs.release-plan.outputs.rust == 'true' || (github.event_name == 'workflow_dispatch' && (inputs.macos_candidate || inputs.windows_package_run != '')) }}
+      AGENTC2_RUST_RELEASE: ${{ needs.release-plan.outputs.rust_release }}
+      SIGNED_PACKAGE: ${{ needs.release-plan.outputs.signed_build }}
+      BUNDLE_PROFILE: ${{ needs.release-plan.outputs.signed_build == 'true' && 'release' || 'debug' }}
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-node@v7.1.0
@@ -447,10 +529,14 @@ jobs:
           esac
           node -e "if (process.arch !== process.env.TARGET_ARCH) throw Error('Native Node architecture mismatch')"
       - run: npm ci --ignore-scripts
-      - name: Build the Rust preview packages with the pinned toolchain
+      - name: Build the Rust package with the pinned toolchain
+        if: github.event_name != 'workflow_dispatch' || inputs.windows_package_run == ''
         shell: bash
         env:
           BUNDLES: ${{ matrix.bundles }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ needs.release-plan.outputs.rust_release == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ needs.release-plan.outputs.rust_release == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          AGENTC2_UPDATER_PUBLIC_KEY: ${{ vars.AGENTC2_UPDATER_PUBLIC_KEY }}
         run: |
           rust_dir="$RUNNER_TEMP/rust"
           if [[ "$RUNNER_OS" == Windows ]]; then rust_dir=$(cygpath -u "$rust_dir"); fi
@@ -458,16 +544,97 @@ jobs:
           ./scripts/setup-rust-preview.sh
           export PATH="$CARGO_HOME/bin:$PATH"
           npm run build:rust-preview
+          profile=(--debug --features preview)
+          if [[ "$SIGNED_PACKAGE" == true ]]; then
+            source scripts/rust-updater-build.sh
+            cp "$updater_public_key" "$RUNNER_TEMP/native-updater.pub"
+            profile=(--features preview,signed-updater --config "$updater_config")
+          fi
           cd crates/desktop
-          npx tauri build --debug --features preview --bundles "$BUNDLES" -- --locked
+          config=()
+          if [[ "$CANDIDATE" == true ]]; then config=(--config tauri.native-candidate.conf.json); fi
+          npx tauri build --bundles "$BUNDLES" "${config[@]}" "${profile[@]}" -- --locked
+      - name: Rebundle a retained Windows executable with the current installer hooks
+        if: github.event_name == 'workflow_dispatch' && inputs.windows_package_run != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_RUN: ${{ inputs.windows_package_run }}
+        run: |
+          if ($env:PACKAGE_RUN -notmatch '^\d+$') { throw 'Expected a numeric source Actions run ID' }
+          $source = gh run view $env:PACKAGE_RUN --repo $env:GITHUB_REPOSITORY --json event,headBranch --jq '[.event,.headBranch] | join(":")'
+          if ($source -ne "workflow_dispatch:$env:GITHUB_REF_NAME") { throw 'Expected retained packages from this candidate branch' }
+          $archive = Join-Path $env:RUNNER_TEMP 'previous-rust-nsis'
+          gh run download $env:PACKAGE_RUN --repo $env:GITHUB_REPOSITORY --name Rust-Packages-win-x64 --dir $archive
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download the Windows candidate' }
+          $version = node -p 'require("./package.json").version'
+          $name = "AgentC2_${version}_x64-setup.exe"
+          $installer = Join-Path $archive $name
+          $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ("$hash  $name" -notin @(Get-Content (Join-Path $archive 'SHA256SUMS.txt'))) { throw 'Retained candidate checksum mismatch' }
+          $extracted = Join-Path $archive 'payload'
+          & "$env:ProgramFiles\7-Zip\7z.exe" x -y "-o$extracted" $installer
+          if ($LASTEXITCODE -ne 0) { throw 'Could not extract the Rust installer payload' }
+          New-Item -Force -ItemType Directory target/debug | Out-Null
+          Copy-Item -LiteralPath (Join-Path $extracted 'AgentC2.exe') -Destination target/debug/AgentC2.exe
+          Copy-Item -LiteralPath (Join-Path $extracted 'companion') -Destination crates/desktop/companion-dist -Recurse
+          rustup toolchain install 1.91.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install the pinned Rust toolchain' }
+          Push-Location crates/desktop
+          npx tauri bundle --debug --features preview --config tauri.native-candidate.conf.json --bundles nsis
+          if ($LASTEXITCODE -ne 0) { throw 'Could not build the updated NSIS installer' }
+          Pop-Location
+          $retained = Join-Path $env:RUNNER_TEMP 'rust-tested-packages'
+          New-Item -Force -ItemType Directory $retained | Out-Null
+          "https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:PACKAGE_RUN" | Set-Content (Join-Path $retained 'SOURCE_RUN.txt')
       - name: Provision Ubuntu WSL1
         if: runner.os == 'Windows'
         shell: pwsh
         run: .github/scripts/setup-windows-wsl.ps1
+      - name: Download and verify the deployed Electron NSIS installer
+        if: env.CANDIDATE == 'true'
+        shell: pwsh
+        run: |
+          $base = 'https://github.com/mlg151/AgentC2/releases/download/v0.4.19'
+          $name = 'AgentC2-0.4.19-win-x64-setup.exe'
+          $installer = Join-Path $env:RUNNER_TEMP $name
+          $sums = Join-Path $env:RUNNER_TEMP 'agentc2-v0.4.19-SHA256SUMS.txt'
+          Invoke-WebRequest "$base/$name" -OutFile $installer
+          Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile $sums
+          $match = @(Get-Content $sums | Where-Object { $_ -match "^([0-9a-f]{64})  $([regex]::Escape($name))$" })
+          if ($match.Count -ne 1 -or (Get-FileHash $installer -Algorithm SHA256).Hash -ine ($match[0] -split '  ')[0]) {
+            throw 'Published Electron NSIS checksum mismatch'
+          }
+          "LEGACY_INSTALLER=$installer" >> $env:GITHUB_ENV
       - name: Install NSIS and test the Windows PTY over WSL
         if: runner.os == 'Windows'
         shell: pwsh
-        run: .github/scripts/test-rust-nsis.ps1 target/debug/bundle
+        run: .github/scripts/test-rust-nsis.ps1 "target/$env:BUNDLE_PROFILE/bundle" -Candidate:($env:CANDIDATE -eq 'true') -LegacyInstaller $env:LEGACY_INSTALLER
+      - name: Stage the tested NSIS installer and updater signature
+        if: env.SIGNED_PACKAGE == 'true'
+        shell: pwsh
+        run: |
+          $version = node -p 'require("./package.json").version'
+          $tested = Join-Path $env:RUNNER_TEMP 'rust-tested-packages'
+          $name = "AgentC2_${version}_x64-setup.exe"
+          $stage = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'rust-release')
+          $asset = "AgentC2-$version-win-x64-setup.exe"
+          $manifest = Join-Path $tested 'SHA256SUMS.txt'
+          $installer = Join-Path $tested $name
+          $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ("$hash  $name" -notin @(Get-Content $manifest)) { throw 'Tested installer checksum mismatch' }
+          Copy-Item -LiteralPath $installer -Destination (Join-Path $stage $asset)
+          Copy-Item -LiteralPath "target/$env:BUNDLE_PROFILE/bundle/nsis/$name.sig" -Destination (Join-Path $stage "$asset.sig")
+          if ($env:AGENTC2_RUST_RELEASE -ne 'true') { Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'native-updater.pub') -Destination (Join-Path $stage 'REHEARSAL_UPDATER_KEY.pub') }
+          "Installer Authenticode: $((Get-AuthenticodeSignature -LiteralPath $installer).Status)" | Set-Content (Join-Path $stage "AgentC2-$version-win-x64-signing.txt")
+      - name: Upload tested Windows release inputs
+        if: env.SIGNED_PACKAGE == 'true'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Signed-Desktop-win-x64
+          path: ${{ runner.temp }}/rust-release/
+          if-no-files-found: error
+          retention-days: 14
       - name: Retain the exact tested Rust packages and hashes
         if: always()
         uses: actions/upload-artifact@v7.0.2
@@ -482,6 +649,260 @@ jobs:
         with:
           name: Rust-Packaged-QA-${{ matrix.platform }}-${{ matrix.arch }}
           path: test-results/rust-*/
+          retention-days: 14
+
+  rust-linux-candidate:
+    name: Rust Linux candidate (Ubuntu 22.04 build, Ubuntu 26.04 upgrade)
+    needs: [release-plan]
+    if: (needs.release-plan.outputs.rust == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.macos_architecture != 'disabled')) || (github.event_name == 'workflow_dispatch' && (inputs.linux_candidate || inputs.macos_candidate))
+    # Published Electron v0.4.19's node-pty requires GLIBC_2.42.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - name: Build and sign Linux packages in Docker
+        env:
+          AGENTC2_RUST_RELEASE: ${{ needs.release-plan.outputs.rust_release }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ needs.release-plan.outputs.rust_release == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ needs.release-plan.outputs.rust_release == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          AGENTC2_UPDATER_PUBLIC_KEY: ${{ vars.AGENTC2_UPDATER_PUBLIC_KEY }}
+        run: bash scripts/build-rust-linux-candidate.sh "$RUNNER_TEMP/rust-linux-candidate"
+      - name: Install native rehearsal prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends at-spi2-core bubblewrap dbus-x11 git gir1.2-atspi-2.0 \
+            imagemagick libayatana-appindicator3-1 libwebkit2gtk-4.1-0 openbox python3-gi \
+            tesseract-ocr tmux wmctrl x11-utils xauth xdotool xvfb
+          npm ci --ignore-scripts
+          npx --no-install playwright-core install --with-deps chromium
+      - name: Download and verify the deployed Linux installers
+        run: |
+          set -euo pipefail
+          directory=$(mktemp -d "$RUNNER_TEMP/agentc2-legacy-linux.XXXXXX")
+          cd "$directory"
+          version=0.4.19
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/v$version"
+          curl -fsSL --retry 3 "$base/SHA256SUMS.txt" -o SHA256SUMS.txt
+          for asset in "AgentC2-$version-linux-x86_64.AppImage" "AgentC2-$version-linux-amd64.deb"; do
+            curl -fsSL --retry 3 "$base/$asset" -o "$asset"
+            awk -v asset="$asset" '$2 == asset { print; count++ } END { if (count != 1) exit 1 }' SHA256SUMS.txt | sha256sum -c -
+          done
+          chmod +x "AgentC2-$version-linux-x86_64.AppImage"
+          printf '%s\n' \
+            "AGENTC2_LEGACY_APPIMAGE=$directory/AgentC2-$version-linux-x86_64.AppImage" \
+            "AGENTC2_LEGACY_DEB=$directory/AgentC2-$version-linux-amd64.deb" >> "$GITHUB_ENV"
+      - name: Rehearse the installed DEB and AppImage with the native desktop and PWA
+        env:
+          AGENTC2_PREVIEW_REQUIRE_UPDATES: '1'
+        run: |
+          set -euo pipefail
+          version=$(node -p 'require("./package.json").version')
+          directory="$RUNNER_TEMP/rust-linux-candidate"
+          (cd "$directory" && sha256sum -c SHA256SUMS.txt)
+          export AGENTC2_PREVIEW_CHROMIUM=$(node -e 'console.log(require("playwright-core").chromium.executablePath())')
+          for format in debian appimage; do
+            case "$format" in
+              debian) package="AgentC2-$version-linux-amd64.deb" ;;
+              appimage) package="AgentC2-$version-linux-x86_64.AppImage" ;;
+            esac
+            export AGENTC2_PREVIEW_EVIDENCE_DIR="$PWD/test-results/rust-linux-candidate/$format"
+            mkdir -p "$AGENTC2_PREVIEW_EVIDENCE_DIR"
+            timeout 360 xvfb-run -a -s '-screen 0 1280x1200x24' dbus-run-session -- \
+              node tests/rust-desktop-remote.cjs "--$format-upgrade" "$directory/$package" \
+              2>&1 | tee "$AGENTC2_PREVIEW_EVIDENCE_DIR/runtime.log"
+          done
+      - name: Stage the tested Linux installers and updater signatures
+        if: needs.release-plan.outputs.rust_release == 'true'
+        run: |
+          set -euo pipefail
+          version=$(node -p 'require("./package.json").version')
+          stage="$RUNNER_TEMP/rust-release"
+          mkdir "$stage"
+          cd "$RUNNER_TEMP/rust-linux-candidate"
+          sha256sum -c SHA256SUMS.txt
+          test "$(cat SOURCE_REVISION.txt)" = "$GITHUB_SHA"
+          cp AgentC2-* "$stage/"
+          cp REHEARSAL_LINUX_ABI.txt "$stage/AgentC2-$version-linux-x64-signing.txt"
+      - name: Upload tested Linux release inputs
+        if: needs.release-plan.outputs.rust_release == 'true'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Signed-Desktop-linux-x64
+          path: ${{ runner.temp }}/rust-release/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Retain candidate packages and runtime evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Rust-Linux-Candidate-x64
+          path: |
+            ${{ runner.temp }}/rust-linux-candidate/
+            test-results/rust-linux-candidate/
+          if-no-files-found: error
+          retention-days: 14
+
+  rust-macos-candidate:
+    name: Rust macOS candidate (${{ matrix.arch }})
+    needs: [release-plan]
+    if: (needs.release-plan.outputs.rust == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.linux_candidate && !inputs.macos_candidate && !inputs.signed_rehearsal && inputs.macos_architecture == 'disabled')) || (github.event_name == 'workflow_dispatch' && (inputs.macos_candidate || inputs.macos_architecture != 'disabled'))
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(inputs.macos_architecture == 'x64' && '["x64"]' || inputs.macos_architecture == 'arm64' && '["arm64"]' || '["x64","arm64"]') }}
+    runs-on: ${{ matrix.arch == 'x64' && 'macos-15-intel' || 'macos-15' }}
+    timeout-minutes: 50
+    permissions:
+      actions: read
+      contents: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      AGENTC2_RUST_RELEASE: ${{ needs.release-plan.outputs.rust_release }}
+      SIGNED_PACKAGE: ${{ needs.release-plan.outputs.signed_build }}
+      BUNDLE_PROFILE: ${{ needs.release-plan.outputs.signed_build == 'true' && 'release' || 'debug' }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+          architecture: ${{ matrix.arch }}
+      - name: Verify native runner architecture and install tmux
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          node -e "if (process.arch !== process.env.TARGET_ARCH) throw Error('Native Node architecture mismatch')"
+          if ! command -v tmux; then
+            if [[ "$TARGET_ARCH" == x64 ]]; then
+              bash .github/scripts/setup-intel-macos-tmux.sh
+            else
+              brew install tmux
+            fi
+          fi
+      - run: npm ci --ignore-scripts
+      - name: Build the macOS app with the pinned Rust toolchain
+        if: inputs.macos_package_run == ''
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ needs.release-plan.outputs.rust_release == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ needs.release-plan.outputs.rust_release == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          AGENTC2_UPDATER_PUBLIC_KEY: ${{ vars.AGENTC2_UPDATER_PUBLIC_KEY }}
+        run: |
+          export CARGO_HOME="$RUNNER_TEMP/rust/cargo" RUSTUP_HOME="$RUNNER_TEMP/rust/rustup"
+          ./scripts/setup-rust-preview.sh
+          export PATH="$CARGO_HOME/bin:$PATH"
+          npm run build:rust-preview
+          profile=(--debug --features preview)
+          if [[ "$SIGNED_PACKAGE" == true ]]; then
+            source scripts/rust-updater-build.sh
+            cp "$updater_public_key" "$RUNNER_TEMP/native-updater.pub"
+            profile=(--features preview,signed-updater --config "$updater_config")
+          fi
+          cd crates/desktop
+          npx tauri build --config tauri.native-candidate.conf.json "${profile[@]}" --bundles app -- --locked
+      - name: Create the read-only DMG from the bundled app
+        if: inputs.macos_package_run == ''
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          stage=$(mktemp -d "$RUNNER_TEMP/agentc2-dmg.XXXXXX")
+          bundle="target/$BUNDLE_PROFILE/bundle"
+          app="$bundle/macos/AgentC2.app"
+          if [[ "$SIGNED_PACKAGE" != true ]]; then codesign --force --sign - "$app"; fi
+          codesign --verify --deep --strict "$app"
+          ditto "$app" "$stage/AgentC2.app"
+          ln -s /Applications "$stage/Applications"
+          mkdir -p "$bundle/dmg"
+          dmg="$bundle/dmg/AgentC2_${version}_${TARGET_ARCH}.dmg"
+          image=(-srcfolder "$stage" -volname AgentC2 -format UDZO -o "$dmg")
+          if output=$(hdiutil create "${image[@]}" 2>&1); then
+            printf '%s\n' "$output"
+          else
+            printf '%s\n' "$output" >&2
+            [[ "$output" == *'hdiutil: create failed - Resource busy'* ]]
+            sleep 5
+            hdiutil create -ov "${image[@]}"
+          fi
+          hdiutil verify "$dmg"
+      - name: Download the retained candidate DMG and ZIP
+        if: inputs.macos_package_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_RUN: ${{ inputs.macos_package_run }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          [[ $PACKAGE_RUN =~ ^[0-9]+$ ]]
+          source=$(gh run view "$PACKAGE_RUN" --repo "$GITHUB_REPOSITORY" --json event,headBranch --jq '[.event,.headBranch] | join(":")')
+          [[ "$source" == "workflow_dispatch:$GITHUB_REF_NAME" ]]
+          gh run download "$PACKAGE_RUN" --repo "$GITHUB_REPOSITORY" --name "Rust-Mac-Candidate-$TARGET_ARCH" --dir "$RUNNER_TEMP/rust-tested-packages"
+          printf '%s\n' "https://github.com/$GITHUB_REPOSITORY/actions/runs/$PACKAGE_RUN" > "$RUNNER_TEMP/rust-tested-packages/SOURCE_RUN.txt"
+      - name: Download and verify the deployed Electron ZIP
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          directory=$(mktemp -d "$RUNNER_TEMP/agentc2-legacy-mac.XXXXXX")
+          cd "$directory"
+          base=https://github.com/mlg151/AgentC2/releases/download/v0.4.19
+          asset="AgentC2-0.4.19-mac-$TARGET_ARCH.zip"
+          curl -fsSL --retry 3 "$base/$asset" -o "$asset"
+          curl -fsSL --retry 3 "$base/SHA256SUMS.txt" -o SHA256SUMS.txt
+          awk -v asset="$asset" '$2 == asset {print}' SHA256SUMS.txt | shasum -a 256 -c -
+          printf '%s\n' "AGENTC2_LEGACY_MAC_ZIP=$directory/$asset" >> "$GITHUB_ENV"
+      - name: Run the installed DMG and ZIP terminal checks
+        env:
+          PACKAGE_RUN: ${{ inputs.macos_package_run }}
+        run: |
+          if [[ -n $PACKAGE_RUN ]]; then
+            bash .github/scripts/test-rust-macos.sh "target/$BUNDLE_PROFILE/bundle" --candidate --retained
+          else
+            bash .github/scripts/test-rust-macos.sh "target/$BUNDLE_PROFILE/bundle" --candidate
+          fi
+      - name: Stage the tested macOS archives and updater signature
+        if: env.SIGNED_PACKAGE == 'true'
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          version=$(node -p 'require("./package.json").version')
+          stem="AgentC2-$version-mac-$TARGET_ARCH"
+          stage="$RUNNER_TEMP/rust-release"
+          tested="$RUNNER_TEMP/rust-tested-packages"
+          bundle="target/$BUNDLE_PROFILE/bundle/macos"
+          mkdir "$stage"
+          (cd "$tested" && shasum -a 256 -c SHA256SUMS.txt)
+          cp "$tested/AgentC2_${version}_${TARGET_ARCH}.dmg" "$stage/$stem.dmg"
+          cp "$tested/AgentC2.zip" "$stage/$stem.zip"
+          cp "$bundle/AgentC2.app.tar.gz" "$stage/$stem.app.tar.gz"
+          cp "$bundle/AgentC2.app.tar.gz.sig" "$stage/$stem.app.tar.gz.sig"
+          if [[ "$AGENTC2_RUST_RELEASE" != true ]]; then
+            cp "$RUNNER_TEMP/native-updater.pub" "$stage/REHEARSAL_UPDATER_KEY.pub"
+          fi
+          codesign --display --verbose=2 "$bundle/AgentC2.app" > "$stage/$stem-signing.txt" 2>&1
+      - name: Upload tested macOS release inputs
+        if: env.SIGNED_PACKAGE == 'true'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Signed-Desktop-mac-${{ matrix.arch }}
+          path: ${{ runner.temp }}/rust-release/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Retain the tested archives and hashes
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Rust-Mac-Candidate-${{ matrix.arch }}
+          path: ${{ runner.temp }}/rust-tested-packages/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload packaged runtime diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Rust-Mac-Candidate-QA-${{ matrix.arch }}
+          path: test-results/rust-macos/
           retention-days: 14
 
   coverage:
@@ -653,7 +1074,7 @@ jobs:
     name: Quality gate
     timeout-minutes: 5
     if: always()
-    needs: [desktop, linux-ssh, linux-cleanup, coverage, rust-platforms, rust-packaged-native, android, companion-coverage]
+    needs: [release-plan, desktop, linux-ssh, linux-cleanup, coverage, rust-platforms, rust-packaged-native, rust-linux-candidate, rust-macos-candidate, android, companion-coverage]
     runs-on: [self-hosted, Linux, X64, agentc2]
     steps:
       - uses: actions/checkout@v7.0.1
@@ -663,11 +1084,13 @@ jobs:
       - run: node scripts/quality-gate.cjs
         env:
           QUALITY_GATE_NEEDS: ${{ toJSON(needs) }}
+          QUALITY_GATE_RUST_RELEASE: ${{ needs.release-plan.outputs.rust }}
+          QUALITY_GATE_RUST_PARTIAL: ${{ github.event_name == 'workflow_dispatch' && (inputs.macos_architecture != 'disabled' || inputs.macos_package_run != '' || inputs.windows_package_run != '') }}
 
   release:
     name: Publish verified release
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [quality-gate]
+    if: github.event_name == 'push' && (needs.release-plan.outputs.rust_release == 'true' || (needs.release-plan.outputs.rust == 'false' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))))
+    needs: [quality-gate, release-plan]
     concurrency:
       group: publish-release
       cancel-in-progress: false
@@ -681,8 +1104,20 @@ jobs:
           node-version-file: .nvmrc
       - run: node scripts/check-version.cjs
       - uses: actions/download-artifact@v8.0.2
+        if: needs.release-plan.outputs.rust != 'true'
         with:
           pattern: AgentC2-*
+          path: release-assets
+          merge-multiple: true
+      - uses: actions/download-artifact@v8.0.2
+        if: needs.release-plan.outputs.rust_release == 'true'
+        with:
+          name: AgentC2-android
+          path: release-assets
+      - uses: actions/download-artifact@v8.0.2
+        if: needs.release-plan.outputs.rust_release == 'true'
+        with:
+          pattern: Signed-Desktop-*
           path: release-assets
           merge-multiple: true
       - uses: actions/download-artifact@v8.0.2
@@ -702,10 +1137,27 @@ jobs:
           test -d rust-runtime-evidence/Rust-Packaged-QA-win-x64
           test -d rust-runtime-evidence/Linux-SSH-QA
           zip -qr release-assets/rust-runtime-evidence.zip rust-runtime-evidence
+      - name: Verify production updater signatures
+        if: needs.release-plan.outputs.rust_release == 'true'
+        env:
+          AGENTC2_UPDATER_PUBLIC_KEY: ${{ vars.AGENTC2_UPDATER_PUBLIC_KEY }}
+        run: |
+          docker run --rm -i --env AGENTC2_UPDATER_PUBLIC_KEY \
+            --mount "type=bind,source=$PWD/release-assets,target=/release-assets,readonly" \
+            --mount "type=bind,source=$PWD/package.json,target=/package.json,readonly" \
+            --mount "type=bind,source=$PWD/scripts/verify-rust-release-signatures.sh,target=/verify.sh,readonly" \
+            node:22-bookworm bash -se <<'VERIFY'
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends minisign
+          bash /verify.sh /release-assets
+          VERIFY
       - name: Publish checked packages
         env:
           GH_TOKEN: ${{ github.token }}
+          AGENTC2_RUST_RELEASE: ${{ needs.release-plan.outputs.rust_release }}
         run: |
           npm ci --ignore-scripts
-          node scripts/prepare-release.cjs release-assets
+          format=()
+          if [[ "$AGENTC2_RUST_RELEASE" == true ]]; then format=(--rust); fi
+          node scripts/prepare-release.cjs release-assets "${format[@]}"
           node scripts/publish-release.cjs release-assets

@@ -2,10 +2,12 @@ import { useState } from 'react';
 import type { DevUrl } from '../types';
 import type { CompanionClient } from './client';
 
-export function PhoneDevUrls({ client, sessionKey, target, connected }: { client: CompanionClient; sessionKey: string; target: string | null; connected: boolean }) {
+export function PhoneDevUrls({ client, sessionKey, target, connected, capabilities }: { client: CompanionClient; sessionKey: string; target: string | null; connected: boolean; capabilities?: string[] }) {
+  const supported = capabilities === undefined || (capabilities.includes('tunnel:list') && capabilities.includes('tunnel:open'));
   const [urls, setUrls] = useState<DevUrl[] | null>(null);
   const [previewLink, setPreviewLink] = useState('');
   const [error, setError] = useState('');
+  if (!supported) return null;
   async function refresh() {
     setError('');
     try { setUrls(await client.request<DevUrl[]>('tunnel:list', sessionKey)); }

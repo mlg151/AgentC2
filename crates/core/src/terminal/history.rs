@@ -4,7 +4,7 @@ use portable_pty::CommandBuilder;
 use serde::Serialize;
 use tokio::{sync::Mutex, time::timeout};
 
-use super::{Route, read_tmux, tmux_command, validate_name};
+use super::{Route, TmuxIdentity, read_tmux, tmux_command, validate_name};
 
 pub(crate) const MAX_HISTORY_CHARS: usize = 4_000_000;
 const MAX_CAPTURE_BYTES: u64 = 32 * 1024 * 1024;
@@ -24,6 +24,20 @@ pub struct RetainedHistory {
 impl TerminalHistory {
     pub fn new(route: Route<'_>, name: &str, home: &Path) -> io::Result<Self> {
         Ok(Self::from_command(history_command(route, name, home)?))
+    }
+
+    pub(crate) fn bound(
+        route: Route<'_>,
+        identity: &TmuxIdentity,
+        home: &Path,
+    ) -> io::Result<Self> {
+        let guarded = identity.guard(&["capture-pane", "-p", "-J", "-S", "-50000"]);
+        Ok(Self::from_command(tmux_command(
+            route,
+            home,
+            false,
+            &guarded.each_ref().map(String::as_str),
+        )?))
     }
 
     pub(super) fn from_command(command: CommandBuilder) -> Self {

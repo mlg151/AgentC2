@@ -16,7 +16,17 @@ process.on('exit', (code) => {
 (async () => {
   const file = path.join(__dirname, '../crates/desktop/ui/terminal.js');
   const source = fs.readFileSync(file, 'utf8').replace(/^import .*$/gm, '').replace(/^export /gm, '');
-  const container = { clientWidth: 800, clientHeight: 600, addEventListener() {}, removeEventListener() {} };
+  const tools = { setAttribute() {}, remove() {} };
+  let takeControl;
+  let takeClick;
+  let takes = 0;
+  const button = { addEventListener(type, fn) { assert.equal(type, 'click'); takeClick = fn; }, remove() {} };
+  const toolbar = { append(node) { takeControl = node; } };
+  const container = {
+    before(node) { assert.equal(node, tools); },
+    closest(selector) { return selector === 'main' ? { querySelector: () => toolbar } : null; },
+    clientWidth: 800, clientHeight: 600, addEventListener() {}, removeEventListener() {},
+  };
   const controller = new AbortController();
   const calls = [];
   const statuses = [];
@@ -26,7 +36,8 @@ process.on('exit', (code) => {
   let poll;
   let proposal = { cols: 80, rows: 24 };
   const context = {
-    performance, TextEncoder, setTimeout, clearTimeout,
+    performance, TextEncoder, TextDecoder, setTimeout, clearTimeout,
+    document: { createElement(tag) { return tag === 'button' ? button : tools; } },
     requestAnimationFrame(callback) { frames.set(++frameId, callback); return frameId; },
     cancelAnimationFrame(id) { frames.delete(id); },
     ResizeObserver: class {
@@ -50,13 +61,19 @@ process.on('exit', (code) => {
     WebLinksAddon: class {},
     window: { __TAURI_INTERNALS__: { invoke(command, args) {
       if (command === 'terminal_snapshot') {
-        return Promise.resolve({ name: 'fixture', cols: 100, rows: 30, sequence: 0, text: '' });
+        return Promise.resolve({ name: 'fixture', attachment: 'attached-fixture', cols: 100, rows: 30, sequence: 0, text: '' });
       }
       if (command === 'terminal_poll') {
         poll = Promise.withResolvers();
         return poll.promise;
       }
+      if (command === 'terminal_take') {
+        assert.equal(args.attachment, 'attached-fixture');
+        takes++;
+        return Promise.resolve();
+      }
       assert.equal(command, 'terminal_resize');
+      assert.equal(args.attachment, 'attached-fixture');
       const call = Promise.withResolvers();
       calls.push({ ...call, ...args });
       return call.promise;
@@ -126,10 +143,27 @@ process.on('exit', (code) => {
   await paint();
   assert.deepEqual(sizes().slice(3), [[72, 18], [72, 18]]);
   calls[4].resolve();
+  poll.resolve({ ready: true, canControl: false, events: [{ type: 'resize', cols: 72, rows: 18 }] });
+  await flush();
+  assert.equal(takeControl, button, 'takeover is placed in the terminal toolbar');
+  assert.equal(button.hidden, false);
+  assert.match(statuses.at(-1), /Viewing tmux: fixture/);
+  proposal = { cols: 84, rows: 20 };
+  notify();
+  await paint();
+  assert.equal(calls.length, 5, 'the desktop must not resize a phone-controlled terminal');
+  await takeClick();
+  assert.equal(takes, 1);
+  poll.resolve({ ready: true, canControl: true, events: [{ type: 'resize', cols: 72, rows: 18 }] });
+  await flush();
+  await paint();
+  assert.equal(button.hidden, true);
+  assert.deepEqual(sizes().at(5), [84, 20]);
+  calls[5].resolve();
   controller.abort();
   poll.resolve({ ready: true, events: [] });
   await run;
   assert.equal(frames.size, 0);
   finished = true;
-  console.log('PASS preview resize retries failed and unmeasurable fits and preserves the latest layout');
+  console.log('PASS preview resize retries failed and unmeasurable fits, preserves layout, and follows terminal ownership');
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+
+case "$1" in
+    remove|upgrade|disappear)
+        update-alternatives --remove agentc2 /usr/bin/agentc2-rust
+        ;;
+esac

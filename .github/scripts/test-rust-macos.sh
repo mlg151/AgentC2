@@ -3,21 +3,43 @@ set -euo pipefail
 shopt -s nullglob
 bundle=${1:?Pass the Tauri bundle directory}
 product='AgentC2 Rust Preview'
-dmgs=("$bundle"/dmg/*.dmg)
-if ((${#dmgs[@]} != 1)) || [[ ! -s ${dmgs[0]:-} ]]; then
-  echo "Expected exactly one nonempty DMG under $bundle/dmg" >&2; exit 1
+binary='agentc2-rust-preview'
+identifier='com.agentc2.rust-preview'
+candidate_version=''
+if [[ ${2:-} == --candidate ]]; then
+  product=AgentC2
+  binary=AgentC2
+  identifier=com.agentc2.desktop
+  candidate_version=$(node -p 'require("./package.json").version')
 fi
-if [[ ! -d "$bundle/macos/$product.app" ]]; then
-  echo "Missing app bundle for ZIP: $bundle/macos/$product.app" >&2; exit 1
-fi
-
 mkdir -p test-results/rust-macos
 evidence="$PWD/test-results/rust-macos"
 retained="${RUNNER_TEMP:?}/rust-tested-packages"
-fixture=$(mktemp -d /tmp/agentc2-macos.XXXXXX)
-mount="$fixture/mounted"
+mkdir -p "$retained"
 zip="$retained/$product.zip"
-dmg="$retained/${dmgs[0]##*/}"
+if [[ ${3:-} == --retained ]]; then
+  dmgs=("$retained"/*.dmg)
+  if ((${#dmgs[@]} != 1)) || [[ ! -s ${dmgs[0]:-} || ! -s $zip ]]; then
+    echo "Expected one retained DMG and $product.zip" >&2; exit 1
+  fi
+  dmg=${dmgs[0]}
+  (cd "$retained" && shasum -a 256 -c SHA256SUMS.txt)
+else
+  dmgs=("$bundle"/dmg/*.dmg)
+  if ((${#dmgs[@]} != 1)) || [[ ! -s ${dmgs[0]:-} ]]; then
+    echo "Expected exactly one nonempty DMG under $bundle/dmg" >&2; exit 1
+  fi
+  if [[ ! -d "$bundle/macos/$product.app" ]]; then
+    echo "Missing app bundle for ZIP: $bundle/macos/$product.app" >&2; exit 1
+  fi
+  dmg="$retained/${dmgs[0]##*/}"
+  cp -p "${dmgs[0]}" "$dmg"
+  ditto -c -k --keepParent "$bundle/macos/$product.app" "$zip"
+  (cd "$retained" && shasum -a 256 "${dmg##*/}" "${zip##*/}" >SHA256SUMS.txt)
+fi
+# Use the actual temporary directory so Tauri can verify the starting executable path.
+fixture=$(mktemp -d /private/tmp/agentc2-macos.XXXXXX)
+mount="$fixture/mounted"
 pid=''
 mounted=0
 # A private tmux server for the fixture and the real packaged attachment.
@@ -33,6 +55,11 @@ bounded() {
     if (run.error || run.signal) console.error(`${command}: ${run.error?.code ?? run.signal}`);
     process.exitCode = run.status ?? 1;' "$@"
 }
+stop_app() {
+  kill -KILL "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  pid=''
+}
 cleanup() {
   local status=$? id
   if [[ -n $pid ]]; then
@@ -41,22 +68,18 @@ cleanup() {
       # screen-recording permission.
       bounded 10 screencapture -x -l "$id" "$evidence/$format-failure.png" 2>"$evidence/$format-capture.log" || true
     fi
-    kill -KILL "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
+    stop_app
   fi
   bounded 10 "${server[@]}" kill-server 2>/dev/null || true
   if ((mounted)); then bounded 20 hdiutil detach "$mount" || return 1; fi
-  if [[ $fixture == /tmp/agentc2-macos.* ]]; then rm -rf -- "$fixture"; fi
+  if [[ $fixture == /private/tmp/agentc2-macos.* ]]; then rm -rf -- "$fixture"; fi
 }
 trap cleanup EXIT
 
 # Tauri delivers the .app separately; produce the zip with macOS's bundle-aware
 # archiver, then launch from each unpacked format, never from target/debug.
-mkdir -p "$retained" "$mount" "$fixture/from-dmg" "$fixture/from-zip" "$fixture/tmux-$(id -u)"
+mkdir -p "$mount" "$fixture/from-dmg" "$fixture/from-zip" "$fixture/tmux-$(id -u)"
 chmod 700 "$fixture/tmux-$(id -u)"
-cp -p "${dmgs[0]}" "$dmg"
-ditto -c -k --keepParent "$bundle/macos/$product.app" "$zip"
-(cd "$retained" && shasum -a 256 "${dmg##*/}" "${zip##*/}" >SHA256SUMS.txt)
 echo 'Mounting retained DMG'
 bounded 90 hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg" </dev/null >"$evidence/mount.log" 2>&1
 mounted=1
@@ -64,6 +87,121 @@ ditto "$mount/$product.app" "$fixture/from-dmg/$product.app"
 bounded 30 hdiutil detach "$mount" >>"$evidence/mount.log" 2>&1
 mounted=0
 ditto -x -k "$zip" "$fixture/from-zip"
+
+if [[ -n ${AGENTC2_LEGACY_MAC_ZIP:-} ]]; then
+  ditto -x -k "$AGENTC2_LEGACY_MAC_ZIP" "$fixture/from-electron"
+  legacy="$fixture/from-electron/AgentC2.app"
+  [[ $(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$legacy/Contents/Info.plist") == com.agentc2.desktop ]]
+  [[ $(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$legacy/Contents/Info.plist") == 0.4.19 ]]
+  [[ $(lipo -archs "$legacy/Contents/MacOS/AgentC2") == "$(uname -m)" ]]
+  "${server[@]}" new-session -ds mac-migration 'exec sleep 300'
+  node - "$fixture" "$evidence" "$legacy" <<'NODE'
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { on, once } = require('node:events');
+const { spawn, execFileSync } = require('node:child_process');
+const path = require('node:path');
+const http = require('node:http');
+const { setTimeout: delay } = require('node:timers/promises');
+const { WebSocket } = require('ws');
+const { saved, cookie } = require('./tests/fixtures/companion-access-v1.json');
+const workspace = require('./tests/fixtures/workspace-v1.json');
+const [fixture, evidence, legacy] = process.argv.slice(2);
+const directory = path.join(fixture, 'deployed-profile');
+const installed = path.join(fixture, 'Applications', 'AgentC2.app');
+const current = path.join(installed, 'Contents', 'MacOS', 'AgentC2');
+const paneIdentity = () => execFileSync('tmux', ['display-message', '-pt', '=mac-migration:', '#{session_id}/#{pane_id}/#{pane_pid}'], { encoding: 'utf8' }).trim();
+const env = { ...process.env, AGENTC2_DATA_DIR: directory, AGENT_HQ_DATA_DIR: '', AGENTC2_PREVIEW_PTY_DIAGNOSTICS: '1' };
+for (const host of workspace.settings.hosts) host.enabled = host.id === 'local';
+const markerKey = 'local/tmux:mac-migration';
+const marker = { pinned: true, project: 'Native upgrade fixture', notes: 'Keep this paired workspace' };
+workspace.workspace = { tabs: [], selectedKey: null, splitKey: null, metadata: { [markerKey]: marker } };
+workspace.cachedUnits.local = [{ key: markerKey, id: 'mac-migration', kind: 'external-tmux', provider: 'terminal', title: 'Native upgrade fixture', state: 'live', updatedAt: null }];
+fs.mkdirSync(directory, { mode: 0o700 });
+fs.mkdirSync(path.dirname(installed), { mode: 0o700 });
+const workspaceFile = path.join(directory, 'workspace.json');
+const accessFile = path.join(directory, 'remote-access.json');
+fs.writeFileSync(workspaceFile, JSON.stringify(workspace), { mode: 0o600 });
+
+async function saveNotes(port, host) {
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/api/v1/socket`, {
+    headers: { Host: host, Origin: saved.url, Cookie: cookie }, handshakeTimeout: 5000,
+  });
+  const replies = on(socket, 'message', { signal: AbortSignal.timeout(8000) });
+  try {
+    await once(socket, 'open');
+    marker.notes = 'Saved by the paired phone after upgrading to Rust';
+    const id = 'native-upgrade-notes';
+    socket.send(JSON.stringify({ id, method: 'metadata:update', args: [markerKey, { notes: marker.notes }] }));
+    for await (const [message] of replies) {
+      const reply = JSON.parse(message);
+      if (reply.id !== id) continue;
+      assert.equal(reply.error, undefined);
+      return;
+    }
+  } finally {
+    await replies.return();
+    socket.terminate();
+  }
+}
+
+async function main() {
+  const reservation = http.createServer();
+  reservation.listen(0, '127.0.0.1');
+  await once(reservation, 'listening');
+  const { port } = reservation.address();
+  await new Promise((resolve) => reservation.close(resolve));
+  fs.writeFileSync(accessFile, JSON.stringify({ ...saved, port }), { mode: 0o600 });
+  const host = new URL(saved.url).host;
+  const status = (credential) => new Promise((resolve) => {
+    const headers = credential ? { Host: host, Cookie: credential } : { Host: host };
+    const request = http.get({ hostname: '127.0.0.1', port, path: '/api/v1/state', headers }, (response) => {
+      response.resume();
+      resolve(response.statusCode);
+    });
+    request.setTimeout(1000, () => request.destroy());
+    request.on('error', () => resolve(0));
+  });
+  const pane = paneIdentity();
+  for (const [phase, app, args] of [
+    ['electron', legacy, [`--user-data-dir=${path.join(fixture, 'electron-browser')}`]],
+    ['rust', path.join(fixture, 'from-dmg', 'AgentC2.app'), []],
+    ['rollback', legacy, [`--user-data-dir=${path.join(fixture, 'electron-browser')}`]],
+  ]) {
+    if (fs.existsSync(installed)) fs.renameSync(installed, path.join(fixture, `${phase}-previous.app`));
+    execFileSync('ditto', [app, installed]);
+    const log = fs.openSync(path.join(evidence, `migration-${phase}.log`), 'w');
+    const desktop = spawn(current, args, { env, stdio: ['ignore', log, log] });
+    fs.closeSync(log);
+    const exited = once(desktop, 'exit');
+    try {
+      const deadline = Date.now() + 20000;
+      let pairedStatus;
+      while ((pairedStatus = await status(cookie)) !== 200) {
+        assert.equal(desktop.exitCode, null, `${phase} exited during startup`);
+        if (Date.now() >= deadline) {
+          assert.fail(`${phase} did not accept the deployed pairing (paired HTTP status ${pairedStatus}, unpaired status ${await status()}, invitation directory ${fs.existsSync(path.join(directory, 'companion-invitations'))})`);
+        }
+        await delay(200);
+      }
+      assert.equal(await status(), 401, `${phase} must enforce pairing`);
+      if (phase === 'rust') await saveNotes(port, host);
+      assert.deepEqual(JSON.parse(fs.readFileSync(workspaceFile)).workspace.metadata[markerKey], marker);
+      assert.equal(JSON.parse(fs.readFileSync(accessFile)).devices[0].id, saved.devices[0].id);
+      assert.equal(paneIdentity(), pane);
+      console.log(`PASS ${phase} opened the same installed profile, accepted the paired phone and retained the same tmux pane`);
+    } finally {
+      if (desktop.exitCode === null && desktop.signalCode === null) desktop.kill('SIGTERM');
+      const stop = setTimeout(() => desktop.kill('SIGKILL'), 5000);
+      try { await exited; } finally { clearTimeout(stop); }
+    }
+    assert.equal(await status(cookie), 0, `${phase} gateway remained active after exit`);
+  }
+}
+main().catch((error) => { console.error(error); process.exitCode = 1; });
+NODE
+  "${server[@]}" kill-session -t '=mac-migration'
+fi
 
 # CoreGraphics queries the actual desktop. It can observe window ownership,
 # layer and bounds even where screen-recording permission redacts window titles.
@@ -99,7 +237,33 @@ case "mapped", "window-id":
     }
     exit(1)
 case "input":
-    NSRunningApplication(processIdentifier: pid)?.activate(options: [])
+    guard let running = NSRunningApplication(processIdentifier: pid) else { fail("Packaged app exited before keyboard input") }
+    running.activate(options: [])
+    let focusDeadline = Date(timeIntervalSinceNow: 3)
+    while NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+        guard Date() < focusDeadline else { fail("Packaged app did not take keyboard focus") }
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.025))
+    }
+    let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    guard let bounds = windows.first(where: { info in
+        info[kCGWindowOwnerPID as String] as? Int == Int(pid)
+            && info[kCGWindowLayer as String] as? Int == 0
+    })?[kCGWindowBounds as String] as? [String: Double],
+          let x = bounds["X"], let y = bounds["Y"], let width = bounds["Width"], let height = bounds["Height"] else {
+        fail("Cannot find the packaged app window for terminal focus")
+    }
+    // Focus inside the terminal after the resize has replaced the tmux client.
+    let terminal = CGPoint(x: x + width * 0.75, y: y + height * 0.65)
+    let originalCursor = CGEvent(source: nil)?.location
+    CGWarpMouseCursorPosition(terminal)
+    for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+        guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: terminal, mouseButton: .left) else {
+            fail("Cannot create a terminal focus event")
+        }
+        event.post(tap: .cghidEventTap)
+    }
+    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.15))
+    if let originalCursor { CGWarpMouseCursorPosition(originalCursor) }
     let keys: [(CGKeyCode, String)] = [(46, "m"), (0, "a"), (8, "c"), (35, "p"), (17, "t"), (16, "y"), (36, "")]
     for (code, text) in keys {
         for down in [true, false] {
@@ -108,6 +272,7 @@ case "input":
             if !unicode.isEmpty { event.keyboardSetUnicodeString(stringLength: unicode.count, unicodeString: unicode) }
             event.postToPid(pid)
         }
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.025))
     }
 case "resize":
     let app = AXUIElementCreateApplication(pid)
@@ -125,7 +290,11 @@ default:
 }
 SWIFT
 echo 'Checking desktop input permissions'
-bounded 15 "$fixture/window-probe" preflight
+can_drive=1
+if ! bounded 15 "$fixture/window-probe" preflight >"$evidence/input-permissions.log" 2>&1; then
+  can_drive=0
+  cat "$evidence/input-permissions.log" >&2
+fi
 {
   if [[ $(tput -T xterm-256color smcup 2>/dev/null) == *$'\033[?1049h'* ]]; then echo 'smcup marker=yes'; else echo 'smcup marker=no'; fi
   if [[ $(tput -T xterm-256color smkx 2>/dev/null) == *$'\033[?1h\033='* ]]; then echo 'smkx marker=yes'; else echo 'smkx marker=no'; fi
@@ -134,16 +303,19 @@ bounded 15 "$fixture/window-probe" preflight
 for format in dmg zip; do
   app="$fixture/from-$format/$product.app"
   plist="$app/Contents/Info.plist"
-  executable="$app/Contents/MacOS/agentc2-rust-preview"
-  if [[ ! -x $executable || $(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$plist") != 'com.agentc2.rust-preview' ]]; then
-    echo "Invalid preview app unpacked from $format: $app" >&2; exit 1
+  executable="$app/Contents/MacOS/$binary"
+  if [[ ! -x $executable || $(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$plist") != "$identifier" ]]; then
+    echo "Invalid app unpacked from $format: $app" >&2; exit 1
+  fi
+  if [[ -n $candidate_version && $(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$plist") != "$candidate_version" ]]; then
+    echo "Wrong version in $format; expected $candidate_version" >&2; exit 1
   fi
   if [[ $(lipo -archs "$executable") != "$(uname -m)" ]]; then
     echo "Wrong executable architecture in $format; expected $(uname -m)" >&2; exit 1
   fi
   session="macpty-$format"
   pane=$("${server[@]}" new-session -dP -F '#{pane_id}' -s "$session" sh -c \
-    'stty -echo; echo FIXTURE READY; read -r token; case $token in macpty) echo RECEIVED MACPTY;; *) printf "UNEXPECTED <%s>\n" "$token";; esac; exec sleep 120')
+    'stty -echo; echo FIXTURE READY; read -r token; case $token in macpty) echo RECEIVED MACPTY;; *) printf "UNEXPECTED INPUT BYTES:"; printf %s "$token" | od -An -v -tx1;; esac; exec sleep 120')
   [[ $pane =~ ^%[0-9]+$ && $("${server[@]}" display-message -p -t "$pane" '#{session_name}') == "$session" ]]
   "${server[@]}" set-option -t "=$session:" status off
   for _ in {1..20}; do
@@ -175,6 +347,21 @@ for format in dmg zip; do
   done
   if [[ ! $before =~ $dimensions ]]; then
     echo "$format preview did not attach one macOS tmux client (pid/width/height: '$before')" >&2; exit 1
+  fi
+  printf 'PASS %s preview mapped and attached a native tmux client on %s (%s)\n' "$format" "$(uname -m)" "$before" | tee "$evidence/$format-launch.txt"
+  if ((!can_drive)); then
+    stop_app
+    "${server[@]}" kill-session -t "=$session"
+    continue
+  fi
+  for _ in {1..100}; do
+    if grep -Fq "preview renderer input connected $session " "$evidence/$format-native.log"; then break; fi
+    if grep -Fq 'terminal renderer error' "$evidence/$format-native.log"; then break; fi
+    sleep 0.25
+  done
+  if ! grep -Fq "preview renderer input connected $session " "$evidence/$format-native.log"; then
+    echo "$format terminal renderer did not become ready; see $evidence/$format-native.log" >&2
+    exit 1
   fi
   client_pid=${BASH_REMATCH[1]} cols=${BASH_REMATCH[2]} rows=${BASH_REMATCH[3]}
   # 100x30 is the attachment seed, but may also be the initial fit on this
@@ -227,8 +414,11 @@ for format in dmg zip; do
     echo "$format native keyboard input did not reach the macOS tmux pane; see $evidence/$format-pane.txt" >&2; exit 1
   fi
   printf 'PASS %s preview mapped, typed into tmux, and resized the PTY on %s\n' "$format" "$(uname -m)"
-  kill -KILL "$pid"
-  wait "$pid" 2>/dev/null || true
-  pid=''
+  stop_app
   "${server[@]}" kill-session -t "=$session"
 done
+
+if ((!can_drive)); then
+  echo 'Native keyboard and resize checks require desktop input permissions' >&2
+  exit 1
+fi

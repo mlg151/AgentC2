@@ -8,14 +8,14 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::Duration,
 };
 
 use serde_json::{Value, json};
 use tokio::sync::{OnceCell, broadcast, mpsc, watch};
 
-use super::RequestLedger;
+use super::{OpOrderRequest, RequestLedger, oporders};
 use crate::{
     companion_access::{AccessState, InvitationLink, PendingInvitation},
     remote_access::RemoteAccessStore,
@@ -51,6 +51,7 @@ impl RevocationRegistry {
 }
 
 pub struct RemoteControl {
+    pub(super) oporders: OnceLock<Arc<oporders::Handler>>,
     store: Arc<RemoteAccessStore>,
     invitation_dir: PathBuf,
     revocation: Arc<RevocationRegistry>,
@@ -84,6 +85,7 @@ impl RemoteControl {
     ) -> Self {
         let claim_pending = store.access().enabled();
         Self {
+            oporders: OnceLock::new(),
             store,
             invitation_dir,
             revocation,
@@ -101,6 +103,18 @@ impl RemoteControl {
 
     pub fn store(&self) -> &Arc<RemoteAccessStore> {
         &self.store
+    }
+
+    pub fn attach_oporders(
+        &self,
+        handler: impl Fn(&str, OpOrderRequest, &dyn Fn() -> Result<(), String>) -> Result<Value, String>
+        + Send
+        + Sync
+        + 'static,
+    ) -> std::io::Result<()> {
+        self.oporders
+            .set(Arc::new(handler))
+            .map_err(|_| std::io::Error::other("OpOrder handler is already attached"))
     }
 
     pub fn revocation(&self) -> &Arc<RevocationRegistry> {
@@ -188,11 +202,25 @@ impl RemoteControl {
         Ok(())
     }
 
+    pub(super) fn authorize_peer(
+        &self,
+        peer: &Peer<'_>,
+    ) -> Result<MutexGuard<'_, Lifecycle>, String> {
+        let mut state = self.lifecycle();
+        self.check_current(&mut state)?;
+        self.check_peer(peer)?;
+        Ok(state)
+    }
+
     pub(super) fn listener_error(&self, stopped: &watch::Receiver<bool>, error: &str) {
         let mut state = self.lifecycle();
         if !*stopped.borrow() {
             state.claim_pending = self.store.access().enabled();
             Self::stop_listener(&mut state);
+            if std::env::var_os("AGENTC2_PREVIEW_PTY_DIAGNOSTICS").as_deref() == Some("1".as_ref())
+            {
+                eprintln!("desktop companion listener: {error}");
+            }
             self.store.set_error(error);
         }
     }
@@ -371,7 +399,7 @@ impl RemoteControl {
         use tokio::io::AsyncReadExt;
         let mut child = None;
         for binary in tailscale_binaries() {
-            let mut command = tokio::process::Command::new(binary);
+            let mut command = tokio::process::Command::from(crate::host_process::command(binary));
             command
                 .args(["status", "--json"])
                 .env("TAILSCALE_BE_CLI", "1")

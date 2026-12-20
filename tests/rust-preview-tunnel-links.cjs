@@ -23,6 +23,7 @@ process.on('exit', (code) => {
 
 (async () => {
   const tunnelLink = loadRenderer();
+  const attachment = 'initial-attachment';
   const calls = [];
   const statuses = [];
   const call = (command, args) => { calls.push({ command, args }); return Promise.resolve('http://127.0.0.1:41234/app'); };
@@ -36,11 +37,11 @@ process.on('exit', (code) => {
     'https://192.168.1.4:5173/',
     'vscode://file/tmp/x',
   ]) {
-    assert.equal(tunnelLink(call, 'sess', uri, (s) => statuses.push(s)), false, `${uri} must not be tunnelled`);
+    assert.equal(tunnelLink(call, 'sess', uri, (s) => statuses.push(s), attachment), false, `${uri} must not be tunnelled`);
   }
   // Port 0 is still syntactically a port; the Rust side rejects it (`DevUrl`) and
   // the failure is reported rather than swallowed.
-  assert.equal(tunnelLink(call, 'sess', 'http://localhost:0/', (s) => statuses.push(s)), true);
+  assert.equal(tunnelLink(call, 'sess', 'http://localhost:0/', (s) => statuses.push(s), attachment), true);
   await new Promise((resolve) => setImmediate(resolve));
   calls.length = 0;
   statuses.length = 0;
@@ -48,14 +49,14 @@ process.on('exit', (code) => {
   assert.deepEqual(statuses, []);
 
   // A loopback link is forwarded for the attached session and reports the mapped URL.
-  assert.equal(tunnelLink(call, 'sess', 'http://localhost:5173/report?x=1', (s) => statuses.push(s)), true);
-  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ command: 'terminal_dev_url', args: { name: 'sess', url: 'http://localhost:5173/report?x=1' } }]);
+  assert.equal(tunnelLink(call, 'sess', 'http://localhost:5173/report?x=1', (s) => statuses.push(s), attachment), true);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ command: 'terminal_dev_url', args: { name: 'sess', attachment, url: 'http://localhost:5173/report?x=1' } }]);
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(statuses, ['Tunnel ready: http://127.0.0.1:41234/app']);
 
   // A refused forward surfaces the reason instead of failing silently.
   statuses.length = 0;
-  tunnelLink(() => Promise.reject(new Error('Host unavailable')), 'sess', 'http://127.0.0.1:3000/', (s) => statuses.push(s));
+  tunnelLink(() => Promise.reject(new Error('Host unavailable')), 'sess', 'http://127.0.0.1:3000/', (s) => statuses.push(s), attachment);
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(statuses, ['Tunnel failed: Error: Host unavailable']);
 

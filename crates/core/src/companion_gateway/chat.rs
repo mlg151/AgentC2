@@ -22,13 +22,20 @@ use std::{
     time::Duration,
 };
 
+use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc};
+use tokio::{
+    sync::{Mutex, mpsc},
+    time::{Instant, timeout_at},
+};
 use uuid::Uuid;
 
+use super::routes::ConfiguredRoute;
+use crate::workspace_store::WorkspaceStore;
+
 use crate::chat_protocol::{
-    PAGE_LIMIT, capabilities, capabilities_response, command_id as valid_command_id,
-    session_id as valid_session_id, validate_command,
+    PAGE_LIMIT, PROVIDERS, capabilities, capabilities_response, command_id as valid_command_id,
+    prefixed_hex, session_id as valid_session_id, validate_command,
 };
 
 /// The deployed journal poll cadence (`interval` in `chat.cjs`).
@@ -36,7 +43,7 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(750);
 /// The deployed retry delay while a poll is failing (`chat.cjs` schedules 2 s).
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 /// The deployed per-client chat view cap (`gateway.cjs` `chat:open`).
-const MAX_VIEWS_PER_CLIENT: usize = 4;
+pub(super) const MAX_VIEWS_PER_CLIENT: usize = 4;
 /// The deployed default history page size (`chat.cjs` `read`).
 const DEFAULT_PAGE: u16 = 200;
 /// The client id the deployed desktop renderer uses; it owns an unowned record.
@@ -87,6 +94,13 @@ pub trait ChatBackend: Send + Sync + 'static {
         &self,
         command_id: &str,
     ) -> Pin<Box<dyn Future<Output = io::Result<Value>> + Send + '_>>;
+    /// Change a managed conversation title through the deployed journal action.
+    fn rename(
+        &self,
+        session_id: &str,
+        managed_name: &str,
+        title: &str,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Value>> + Send + '_>>;
     /// Transcript removal for a stopped session; the worker owns the guards.
     fn prune(
         &self,
@@ -118,6 +132,7 @@ impl Connection {
 struct Client {
     name: String,
     tx: mpsc::UnboundedSender<Push>,
+    generation: u64,
 }
 
 struct Handle {
@@ -175,7 +190,6 @@ struct State {
     sessions: HashMap<String, Record>,
     handles: HashMap<String, Handle>,
     clients: HashMap<String, Client>,
-    epochs: HashMap<String, u64>,
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -207,6 +221,7 @@ pub struct Chats {
     /// so one worker session can never grow independent owners or mutation
     /// queues from differently labelled opens (the deployed `resolveHost`).
     host_id: String,
+    configured: Option<(Weak<WorkspaceStore>, ConfiguredRoute)>,
     state: Mutex<State>,
     /// A weak self-reference for the poll tasks: the registry is freed with
     /// its last external owner instead of pinning itself forever.
@@ -214,29 +229,75 @@ pub struct Chats {
     /// The global poll-token source: tokens are never reused, so a poll task
     /// from a disposed record can never match a recreated one.
     poll_seq: AtomicU64,
+    client_seq: AtomicU64,
 }
 
 impl Chats {
+    /// The canonical host identity used by inventory rows and `open` checks.
+    pub fn host_id(&self) -> &str {
+        &self.host_id
+    }
+
     /// `interval` overrides the deployed 750 ms poll cadence for tests;
     /// production passes [`POLL_INTERVAL`]. `host_id` is the canonical
     /// identity of the configured route: the record key, the inventory rows,
     /// and the `open` check all use it, never a caller-invented one.
     pub fn new(backend: Arc<dyn ChatBackend>, interval: Duration, host_id: String) -> Arc<Self> {
+        Self::build(backend, interval, host_id, None)
+    }
+
+    pub(super) fn bound(
+        backend: Arc<dyn ChatBackend>,
+        interval: Duration,
+        workspace: Weak<WorkspaceStore>,
+        route: ConfiguredRoute,
+    ) -> Arc<Self> {
+        Self::build(
+            backend,
+            interval,
+            route.id.clone(),
+            Some((workspace, route)),
+        )
+    }
+
+    fn build(
+        backend: Arc<dyn ChatBackend>,
+        interval: Duration,
+        host_id: String,
+        configured: Option<(Weak<WorkspaceStore>, ConfiguredRoute)>,
+    ) -> Arc<Self> {
         let chats = Arc::new(Self {
             backend,
             interval,
             host_id,
+            configured,
             state: Mutex::new(State {
                 sessions: HashMap::new(),
                 handles: HashMap::new(),
                 clients: HashMap::new(),
-                epochs: HashMap::new(),
             }),
             me: OnceLock::new(),
             poll_seq: AtomicU64::new(0),
+            client_seq: AtomicU64::new(0),
         });
         let _ = chats.me.set(Arc::downgrade(&chats));
         chats
+    }
+
+    pub fn available(&self) -> bool {
+        self.configured.as_ref().is_none_or(|(workspace, route)| {
+            workspace
+                .upgrade()
+                .is_some_and(|workspace| route.current(&workspace))
+        })
+    }
+
+    fn check_route(&self) -> io::Result<()> {
+        if self.available() {
+            Ok(())
+        } else {
+            Err(refused("Chat host is unavailable"))
+        }
     }
 
     fn arc(&self) -> Option<Arc<Chats>> {
@@ -271,6 +332,7 @@ impl Chats {
             Client {
                 name: name.to_owned(),
                 tx,
+                generation: self.client_seq.fetch_add(1, Ordering::Relaxed),
             },
         );
     }
@@ -279,12 +341,9 @@ impl Chats {
     /// handle this client held, then forget the client. Called when the socket
     /// ends, for any reason.
     pub async fn unregister_client(&self, client_id: &str) {
-        {
-            let mut state = self.state.lock().await;
-            *state.epochs.entry(client_id.to_owned()).or_insert(0) += 1;
-        }
         let owned: Vec<String> = {
-            let state = self.state.lock().await;
+            let mut state = self.state.lock().await;
+            state.clients.remove(client_id);
             state
                 .handles
                 .iter()
@@ -295,14 +354,14 @@ impl Chats {
         for id in owned {
             let _ = self.close_quiet(client_id, &id).await;
         }
-        let mut state = self.state.lock().await;
-        state.clients.remove(client_id);
     }
 
     /// The deployed `capabilities(hostId, prepareProvider)`: the full provider
     /// report set, validated before it reaches a phone.
     pub async fn capabilities(&self) -> io::Result<Value> {
+        self.check_route()?;
         let reports = self.backend.capabilities().await?;
+        self.check_route()?;
         if !capabilities_response(&reports) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -316,7 +375,9 @@ impl Chats {
     /// the canonical host identity so every client opens records under the
     /// gateway's configured route instead of a caller-invented one.
     pub async fn list(&self) -> io::Result<Value> {
+        self.check_route()?;
         let mut inventory = self.backend.list().await?;
+        self.check_route()?;
         let Some(items) = inventory.as_array_mut() else {
             return Err(invalid("Invalid chat session inventory"));
         };
@@ -332,6 +393,75 @@ impl Chats {
             }
         }
         Ok(inventory)
+    }
+
+    /// The read-only phone roster projection. Most worker list entries already
+    /// contain the session object; sparse entries are enriched through the same
+    /// validated history reader as `open`, without minting a client handle.
+    pub async fn roster(self: &Arc<Self>) -> io::Result<Vec<Value>> {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let Value::Array(items) = self.list().await? else {
+            return Err(invalid("Invalid chat session inventory"));
+        };
+        let mut rows: Vec<_> = items
+            .iter()
+            .map(|item| inventory_row(&self.host_id, item))
+            .collect();
+        let mut history = stream::iter(
+            items
+                .into_iter()
+                .enumerate()
+                .filter(|(_, item)| !item.get("managedName").is_some_and(Value::is_null))
+                .map(|(index, item)| {
+                    let chats = Arc::clone(self);
+                    async move { (index, chats.roster_history(&item).await) }
+                }),
+        )
+        .buffer_unordered(2);
+        // A slow history read must not hide complete managed rows from a
+        // healthy worker. Bound enrichment independently of the other hosts.
+        while let Ok(Some((index, enriched))) = timeout_at(deadline, history.next()).await {
+            if enriched.is_some() {
+                rows[index] = enriched;
+            }
+        }
+        self.check_route()?;
+        Ok(rows.into_iter().flatten().collect())
+    }
+
+    async fn roster_history(&self, item: &Value) -> Option<Value> {
+        let identifier = item.get("id")?.as_str()?;
+        let first_page = self.read(&self.host_id, identifier, 0, 1).await.ok()?;
+        let mut session = first_page["session"].clone();
+        for field in ["capabilities", "canStop"] {
+            if session.get(field).is_none()
+                && let Some(value) = item.get(field)
+            {
+                session[field] = value.clone();
+            }
+        }
+        let mut row = inventory_row(&self.host_id, &session)?;
+        let latest = first_page["latestCursor"].as_i64()?;
+        let page = if latest <= 1 {
+            first_page
+        } else if let Ok(page) = self
+            .read(
+                &self.host_id,
+                identifier,
+                latest.saturating_sub(60).max(0),
+                100,
+            )
+            .await
+        {
+            page
+        } else {
+            return Some(row);
+        };
+        let events = page["events"].as_array()?;
+        row["events"] = inventory_events(events, &session);
+        row["telemetry"] = inventory_telemetry(events);
+        row["resolvedRequestIds"] = inventory_request_ids(events);
+        Some(row)
     }
 
     /// The deployed `open(client, identifier, hostId)`: validate the session by
@@ -353,17 +483,23 @@ impl Chats {
         if host_id != self.host_id {
             return Err(invalid("Unknown chat host"));
         }
-        let epoch = {
+        let generation = {
             let state = self.state.lock().await;
-            state.epochs.get(client_id).copied().unwrap_or(0)
+            state
+                .clients
+                .get(client_id)
+                .ok_or_else(|| refused("Client disconnected"))?
+                .generation
         };
         // Read one event first: the deployed `open` proves the session exists
         // before a handle is minted, and a failed read never creates a record.
         let page = self.read(host_id, identifier, 0, 1).await?;
         let mut state = self.state.lock().await;
         // The client may have disconnected (or been replaced) during the read.
-        if !state.clients.contains_key(client_id)
-            || state.epochs.get(client_id).copied().unwrap_or(0) != epoch
+        if state
+            .clients
+            .get(client_id)
+            .is_none_or(|client| client.generation != generation)
         {
             return Err(refused("Client disconnected"));
         }
@@ -483,7 +619,9 @@ impl Chats {
         if !(1..=PAGE_LIMIT).contains(&limit) {
             return Err(invalid("Invalid chat history page size"));
         }
+        self.check_route()?;
         let page = self.backend.history(identifier, after, limit).await?;
+        self.check_route()?;
         validate_page(&page, identifier, after, limit)?;
         Ok(page)
     }
@@ -571,9 +709,50 @@ impl Chats {
         self.read(&host_id, &session_id, after, limit).await
     }
 
+    #[cfg(feature = "development-preview")]
+    pub(super) async fn preview_history(
+        &self,
+        client_id: &str,
+        name: &str,
+    ) -> io::Result<Option<(ConfiguredRoute, String, Value)>> {
+        let Some((_, route)) = &self.configured else {
+            return Ok(None);
+        };
+        let (id, session, cursor) = {
+            let state = self.state.lock().await;
+            let mut views = state.handles.iter().filter_map(|(id, handle)| {
+                let record = state.sessions.get(&handle.key)?;
+                (handle.client == client_id
+                    && handle.ready
+                    && record.connection == Connection::Connected
+                    && record.session["managedName"] == name)
+                    .then_some((id, record))
+            });
+            let Some((id, record)) = views.next() else {
+                return Ok(None);
+            };
+            if views.any(|(_, other)| other.session_id != record.session_id) {
+                return Err(refused(
+                    "Chat session identity is ambiguous; refresh inventory",
+                ));
+            }
+            (
+                id.clone(),
+                record.session_id.clone(),
+                (record.latest_cursor - 40).max(record.retained_from - 1),
+            )
+        };
+        let page = self.read(&self.host_id, &session, cursor, 40).await?;
+        if page["session"]["managedName"] != name {
+            return Ok(None);
+        }
+        Ok(Some((route.clone(), id, page)))
+    }
+
     /// The deployed `take(client, id)`: one controller per session. The
     /// mutation queue serializes ownership changes with in-flight commands.
     pub async fn take(&self, client_id: &str, handle_id: &str) -> io::Result<Value> {
+        self.check_route()?;
         let key = {
             let state = self.state.lock().await;
             let handle = self.get(&state, client_id, handle_id)?;
@@ -588,6 +767,7 @@ impl Chats {
                 .ok_or_else(|| refused("Chat view is disconnected"))?
         };
         let _queue = queue.lock().await;
+        self.check_route()?;
         let mut state = self.state.lock().await;
         self.get(&state, client_id, handle_id)?;
         {
@@ -661,7 +841,10 @@ impl Chats {
                 return Err(refused("Take control before changing this chat"));
             }
         }
-        self.backend.command(command).await
+        self.check_route()?;
+        let result = self.backend.command(command).await;
+        self.check_route()?;
+        result
     }
 
     /// The deployed `action()` route for chat-transport sessions: a terminal
@@ -712,6 +895,111 @@ impl Chats {
         self.submit(client_id, &handle_id, &command).await
     }
 
+    pub async fn rename(&self, client_id: &str, handle_id: &str, title: &str) -> io::Result<Value> {
+        self.rename_authorized(client_id, handle_id, title, None, || Ok(()))
+            .await
+    }
+
+    pub(super) async fn rename_managed(
+        &self,
+        client_id: &str,
+        key: &str,
+        title: &str,
+        authorize: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Value> {
+        let (host_id, name) = key
+            .split_once("/tmux:")
+            .filter(|(host, name)| *host == self.host_id && prefixed_hex(name, "hq-", 12))
+            .ok_or_else(|| invalid("Invalid managed chat key"))?;
+        let handle_id = {
+            let state = self.state.lock().await;
+            let mut matches = state.handles.iter().filter(|(_, handle)| {
+                handle.client == client_id
+                    && state.sessions.get(&handle.key).is_some_and(|record| {
+                        record.host_id == host_id && record.session["managedName"] == name
+                    })
+            });
+            let (id, handle) = matches
+                .next()
+                .ok_or_else(|| refused("Open the chat and take control before renaming it"))?;
+            if matches.any(|(_, other)| other.key != handle.key) {
+                return Err(refused(
+                    "Chat session identity is ambiguous; refresh inventory",
+                ));
+            }
+            id.clone()
+        };
+        self.rename_authorized(client_id, &handle_id, title, Some(name), authorize)
+            .await
+    }
+
+    async fn rename_authorized(
+        &self,
+        client_id: &str,
+        handle_id: &str,
+        title: &str,
+        expected_name: Option<&str>,
+        authorize: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Value> {
+        if title.trim().is_empty()
+            || title.encode_utf16().count() > 100
+            || title.chars().any(char::is_control)
+        {
+            return Err(invalid(
+                "Use a session title of 1–100 characters without control characters",
+            ));
+        }
+        let title = title.trim();
+        let queue = {
+            let state = self.state.lock().await;
+            let handle = self.get(&state, client_id, handle_id)?;
+            state
+                .sessions
+                .get(&handle.key)
+                .map(|record| Arc::clone(&record.queue))
+                .ok_or_else(|| refused("Chat view is disconnected"))?
+        };
+        let _queue = queue.lock().await;
+        let (session_id, managed_name) = {
+            let state = self.state.lock().await;
+            let handle = self.get(&state, client_id, handle_id)?;
+            let record = state
+                .sessions
+                .get(&handle.key)
+                .ok_or_else(|| refused("Chat view is disconnected"))?;
+            if record.owner.as_deref() != Some(client_id)
+                || record.connection != Connection::Connected
+            {
+                return Err(refused(
+                    "Take control of the connected chat before renaming it",
+                ));
+            }
+            let managed_name = record.session["managedName"]
+                .as_str()
+                .filter(|name| prefixed_hex(name, "hq-", 12))
+                .ok_or_else(|| refused("Only managed chats can be renamed"))?;
+            if expected_name.is_some_and(|expected| expected != managed_name) {
+                return Err(refused(
+                    "Managed chat changed; open it again before renaming",
+                ));
+            }
+            (record.session_id.clone(), managed_name.to_owned())
+        };
+        authorize()?;
+        self.check_route()?;
+        let result = self
+            .backend
+            .rename(&session_id, &managed_name, title)
+            .await?;
+        self.check_route()?;
+        if result["title"] != title {
+            return Err(refused(
+                "The new title was not confirmed. Refresh the chat before retrying.",
+            ));
+        }
+        Ok(result)
+    }
+
     /// The deployed `receipt(client, id, commandId)`: resolve one durable
     /// receipt, checked to belong to this chat. This is how an uncertain submit
     /// is recovered — by identity, never by resubmission.
@@ -734,7 +1022,9 @@ impl Chats {
                 .session_id
                 .clone()
         };
+        self.check_route()?;
         let receipt = self.backend.receipt(command_id).await?;
+        self.check_route()?;
         if receipt["sessionId"].as_str() != Some(session_id.as_str())
             || receipt["commandId"].as_str() != Some(command_id)
         {
@@ -784,6 +1074,7 @@ impl Chats {
                 ));
             }
         }
+        self.check_route()?;
         self.backend.prune(&session_id).await?;
         // Keep view cursors monotonic; the retention boundary tells every
         // viewer to discard removed content on its next snapshot.
@@ -1066,6 +1357,240 @@ async fn poll_loop(chats: Weak<Chats>, key: String, token: u64) {
         }
         chats.poll(&key).await;
     }
+}
+
+fn roster_text(value: &Value, max: usize) -> Option<String> {
+    let text = value.as_str()?;
+    (!text.contains('\0') && text.encode_utf16().count() <= max).then(|| text.to_owned())
+}
+
+fn optional_roster_text(value: Option<&Value>, max: usize) -> Option<Value> {
+    match value {
+        None | Some(Value::Null) => Some(Value::Null),
+        Some(value) => Some(Value::String(roster_text(value, max)?)),
+    }
+}
+
+/// Project one worker session into the phone's `Session` row shape. Invalid or
+/// unattached worker sessions are omitted rather than published as dead rows.
+fn inventory_row(host_id: &str, session: &Value) -> Option<Value> {
+    let identifier = session.get("id")?.as_str()?;
+    if !valid_session_id(identifier) {
+        return None;
+    }
+    let name = session.get("managedName")?.as_str()?;
+    if !prefixed_hex(name, "hq-", 12) {
+        return None;
+    }
+    let provider = session.get("provider")?.as_str()?;
+    if !PROVIDERS.contains(&provider) {
+        return None;
+    }
+    let title = match session.get("title") {
+        Some(value) => roster_text(value, 150)?,
+        None => identifier.to_owned(),
+    };
+    let cwd = match session.get("cwd") {
+        Some(value) => roster_text(value, 500)?,
+        None => String::new(),
+    };
+    let state = session
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    if !SESSION_STATES.contains(&state) {
+        return None;
+    }
+    let report = session.get("capabilities")?;
+    if !capabilities(report) {
+        return None;
+    }
+    let updated_at = optional_roster_text(session.get("updatedAt"), 80)?;
+    let started_at = optional_roster_text(session.get("createdAt"), 80)?;
+    let provider_session_id = optional_roster_text(session.get("providerSessionId"), 200)?;
+    let roe_profile = match session.get("roeProfile") {
+        None | Some(Value::Null) => "unknown",
+        Some(value) => match roster_text(value, 100)?.as_str() {
+            "full" => "full",
+            "gated" => "gated",
+            "provider-default" => "provider-default",
+            _ => "unknown",
+        },
+    };
+    let can_stop = session
+        .get("canStop")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let display_state = match state {
+        "waiting" => "waiting_for_input",
+        "stopped" | "failed" => "exited",
+        "starting" | "unknown" => state,
+        _ => "live",
+    };
+    let can_interrupt = can_stop
+        && matches!(state, "running" | "waiting")
+        && report["interrupt"].as_bool() == Some(true);
+    let can_resume = matches!(state, "stopped" | "failed" | "unknown")
+        && provider_session_id
+            .as_str()
+            .is_some_and(|identifier| !identifier.is_empty())
+        && report["resume"].as_bool() == Some(true);
+    Some(json!({
+        "key": format!("{host_id}/tmux:{name}"),
+        "id": name,
+        "hostId": host_id,
+        "hostName": host_id,
+        "provider": provider,
+        "transport": "chat",
+        "chatSessionId": identifier,
+        "providerSessionId": provider_session_id,
+        "title": title,
+        "cwd": cwd,
+        "roeProfile": roe_profile,
+        "state": display_state,
+        "chatState": state,
+        "updatedAt": updated_at,
+        "startedAt": started_at,
+        "kind": "managed",
+        "managed": true,
+        "canAttach": true,
+        "canStop": can_stop && state != "stopped",
+        "canInterrupt": can_interrupt,
+        "canResume": can_resume,
+        "events": [],
+        "outputTail": "",
+        "exitCode": null,
+    }))
+}
+
+fn inventory_events(events: &[Value], session: &Value) -> Value {
+    let chat_id = session["id"].as_str().unwrap_or_default();
+    let provider = session["provider"].as_str().unwrap_or_default();
+    let provider_session_id = session
+        .get("providerSessionId")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut tool_inputs: HashMap<Option<String>, (String, String)> = HashMap::new();
+    let mut normalized = Vec::new();
+    for event in events {
+        let Some(event_type) = event["type"].as_str() else {
+            continue;
+        };
+        let data = &event["data"];
+        if event_type == "tool.started"
+            && let (Some(name), Some(input)) = (data["name"].as_str(), data["input"].as_str())
+        {
+            tool_inputs.insert(
+                event["itemId"].as_str().map(str::to_owned),
+                (name.to_owned(), input.to_owned()),
+            );
+        }
+        let kind = match event_type {
+            "approval.requested" | "question.requested" => Some("input"),
+            "turn.completed" => Some(
+                if matches!(data["outcome"].as_str(), Some("completed" | "interrupted")) {
+                    "completed"
+                } else {
+                    "failed"
+                },
+            ),
+            "session.updated" if data["state"].as_str() == Some("running") => Some("working"),
+            "tool.completed" => Some(if data["isError"].as_bool() == Some(true) {
+                "tool_failed"
+            } else {
+                "tool_ok"
+            }),
+            _ => None,
+        };
+        let Some(kind) = kind else {
+            continue;
+        };
+        let sequence = event["sequence"].as_i64().unwrap_or_default();
+        let digest = crate::worktree::sha256_hex(format!("{chat_id}:{sequence}").as_bytes());
+        let mut item = json!({
+            "id": digest[..32],
+            "at": event["timestamp"],
+            "kind": kind,
+            "source": provider,
+            "requestId": data.get("requestId").cloned().unwrap_or(Value::Null),
+            "session": provider_session_id,
+        });
+        if kind == "tool_failed" {
+            let item_id = event["itemId"].as_str().map(str::to_owned);
+            if let Some((name, input)) = tool_inputs.get(&item_id) {
+                let signature =
+                    crate::worktree::sha256_hex(&crate::worktree::save_bytes(&json!([
+                        name, input
+                    ])));
+                item["failureSignature"] = Value::String(signature[..32].to_owned());
+                let label = data["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(80)
+                    .collect::<String>();
+                item["failureLabel"] = Value::String(format!("{label} tool failed"));
+            }
+        }
+        normalized.push(item);
+    }
+    Value::Array(normalized)
+}
+
+fn inventory_request_ids(events: &[Value]) -> Value {
+    Value::Array(
+        events
+            .iter()
+            .filter(|event| event["type"] == "request.resolved")
+            .filter_map(|event| {
+                event["data"]["requestId"]
+                    .as_str()
+                    .map(|identifier| Value::String(identifier.to_owned()))
+            })
+            .collect(),
+    )
+}
+
+fn inventory_telemetry(events: &[Value]) -> Value {
+    let usage = events
+        .iter()
+        .rev()
+        .find(|event| event["type"] == "usage.updated");
+    let field = |key| usage.and_then(|event| event["data"].get(key));
+    let used = field("contextUsedTokens");
+    let capacity = field("contextCapacityTokens");
+    let percent = match (
+        used.and_then(Value::as_f64),
+        capacity.and_then(Value::as_f64),
+    ) {
+        (Some(used), Some(capacity)) if capacity != 0.0 => {
+            let percent = (used * 100.0 / capacity).min(100.0);
+            percent.is_finite().then_some(percent)
+        }
+        _ => None,
+    };
+    let context = match percent {
+        Some(percent) => json!({
+            "usedTokens": used.cloned().unwrap_or(Value::Null),
+            "capacityTokens": capacity.cloned().unwrap_or(Value::Null),
+            "percent": percent,
+        }),
+        None => Value::Null,
+    };
+    json!({
+        "status": if usage.is_some() { "reported" } else { "unknown" },
+        "sampledAt": usage.map(|event| event["timestamp"].clone()).unwrap_or(Value::Null),
+        "source": "structured-chat",
+        "context": context,
+        "totalTokens": field("totalTokens").cloned().unwrap_or(Value::Null),
+        "tokensPerMinute": null,
+        "costUsd": field("costUsd").cloned().unwrap_or(Value::Null),
+        "costBasis": if field("costUsd").is_some_and(|value| !value.is_null()) {
+            json!("provider estimate")
+        } else {
+            Value::Null
+        },
+    })
 }
 
 /// The deployed `read()` page validation: session identity, monotonic event

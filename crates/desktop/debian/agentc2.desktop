@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=AgentC2
+Comment=Manage remote agent sessions over SSH
+Exec=agentc2
+Icon={{icon}}
+StartupWMClass=agentc2-rust
+Terminal=false
+Type=Application
+Categories=Development;

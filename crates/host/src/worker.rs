@@ -44,6 +44,11 @@ pub enum Read<'a> {
     Receipt {
         command_id: &'a str,
     },
+    Rename {
+        session_id: &'a str,
+        managed_name: &'a str,
+        title: &'a str,
+    },
     /// Removes transcript content from a stopped session's worker. The worker
     /// owns the guards (state, pending commands); this never deletes receipts.
     Prune {
@@ -65,8 +70,8 @@ pub async fn request(root: &Path, read: Read<'_>) -> io::Result<Value> {
             "Invalid chat session ID",
         ));
     }
-    // Prune is the one mutating action here; it must never be retried, because
-    // an uncertain reply leaves the worker's transcript state unknown.
+    // Mutations such as prune and rename are sent once. Read back worker
+    // state after an uncertain response.
     let health = matches!(read, Read::Health);
     let is_capabilities = matches!(read, Read::Capabilities { .. });
     let prepare_provider = match &read {
@@ -98,6 +103,13 @@ pub async fn request(root: &Path, read: Read<'_>) -> io::Result<Value> {
         }
         Read::Receipt { command_id } => {
             json!({"protocolVersion": VERSION, "action": "receipt", "commandId": command_id})
+        }
+        Read::Rename {
+            session_id,
+            managed_name,
+            title,
+        } => {
+            json!({ "protocolVersion": VERSION, "action": "rename", "sessionId": session_id, "managedName": managed_name, "title": title })
         }
         Read::Prune { session_id } => {
             json!({"protocolVersion": VERSION, "action": "prune", "sessionId": session_id})

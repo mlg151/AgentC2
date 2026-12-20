@@ -24,11 +24,12 @@ pub(super) struct LiveChat {
     close: Function,
     receipt: Function,
     prune: Function,
+    rename: Function,
     drain: Function,
 }
 
 impl LiveChat {
-    /// Pull the eleven wrappers out of the object preview.js publishes. A
+    /// Pull the wrappers out of the object preview.js publishes. A
     /// missing wrapper means no live chat in this build, and the panel simply
     /// stays offline.
     pub(super) fn from_js(value: &JsValue) -> Option<Self> {
@@ -50,6 +51,7 @@ impl LiveChat {
             close: function(object, "close")?,
             receipt: function(object, "receipt")?,
             prune: function(object, "prune")?,
+            rename: function(object, "rename")?,
             drain: function(object, "drain")?,
         })
     }
@@ -284,6 +286,9 @@ fn apply_page(open: &mut Open, page: &Value) {
     open.truncated = page["truncated"].as_bool().unwrap_or(open.truncated);
     if let Some(session) = page["session"].as_object() {
         open.session = Value::Object(session.clone());
+        if let Some(title) = session.get("title").and_then(Value::as_str) {
+            open.title = title.to_owned();
+        }
     }
     if let Some(state) = page["state"].as_object() {
         apply_state(open, state);
@@ -640,6 +645,62 @@ fn live_take(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
                     }
                 }
                 Err(error) => open.error = Some(error),
+            }
+        });
+    });
+}
+
+fn live_rename(state: RwSignal<Live>, rename: Function, generation: u64, title: &str) {
+    let Ok(Some(proposed)) = window().prompt_with_message_and_default("New chat title", title)
+    else {
+        return;
+    };
+    let handle = state
+        .try_update(|live| {
+            let open = live.open.as_mut()?;
+            if live.generation != generation || open.busy || !open.can_control {
+                return None;
+            }
+            open.busy = true;
+            open.error = None;
+            Some(open.handle.clone())
+        })
+        .flatten();
+    let Some(handle) = handle else {
+        return;
+    };
+    spawn_local(async move {
+        let result = call_rpc(
+            &rename,
+            &[JsValue::from_str(&handle), JsValue::from_str(&proposed)],
+        )
+        .await;
+        state.update(|live| {
+            if live.generation != generation {
+                return;
+            }
+            let Some(open) = live.open.as_mut() else {
+                return;
+            };
+            open.busy = false;
+            match result {
+                Ok(value) => {
+                    if let Some(title) = value["title"].as_str() {
+                        open.title = title.to_owned();
+                        if let Some(row) = live
+                            .sessions
+                            .iter_mut()
+                            .find(|row| row.id == open.session_id)
+                        {
+                            row.title = title.to_owned();
+                        }
+                    }
+                }
+                Err(error) => {
+                    open.error = Some(format!(
+                        "Could not confirm the rename. Refresh the chat before retrying. {error}"
+                    ))
+                }
             }
         });
     });
@@ -1146,6 +1207,9 @@ fn live_transcript(
     let sid_stop = session_id.clone();
     let title_stop = title.clone();
     let rpc_prune = rpc.clone();
+    let rename_rpc = rpc.rename.clone();
+    let title_for_rename = title.clone();
+    let renameable = writable && !busy && session["managedName"].as_str().is_some();
     let rpc_close = rpc.clone();
     let rpc_replay = rpc.clone();
     let rpc_receipt = rpc.clone();
@@ -1212,6 +1276,9 @@ fn live_transcript(
                     submit(state, rpc_stop.clone(), generation,
                         chat_live::stop_command(&command_id, &sid_stop));
                 }>"Stop"</button>
+                <button type="button" disabled=!renameable on:click=move |_| {
+                    live_rename(state, rename_rpc.clone(), generation, &title_for_rename);
+                }>"Rename chat"</button>
                 <button type="button" disabled=busy on:click=move |_| {
                     if !confirm("Remove the managed transcript and tool/request content from this Host? Native provider history is separate and stays available.") {
                         return;
@@ -1328,7 +1395,8 @@ fn confirm(message: &str) -> bool {
 /// The live chat panel: capability-gated session list, one open view with
 /// markdown transcript, tool results, pending questions and approvals, model
 /// selection, replay, and the terminal fallback for unsupported providers.
-fn live_panel(state: RwSignal<Live>, rpc: LiveChat) -> impl IntoView {
+pub(super) fn live_panel(rpc: LiveChat) -> impl IntoView {
+    let state = RwSignal::new(Live::default());
     let draft = RwSignal::new(String::new());
     let model = RwSignal::new(String::new());
     // Question drafts keyed by request id, so a replaced request can never
@@ -1453,7 +1521,6 @@ pub(super) fn chat_panel(
     fetch: Function,
     fetch_listing: Function,
     plan: Function,
-    live: Option<LiveChat>,
 ) -> impl IntoView {
     let state = RwSignal::new(Reader::default());
     let chat = RwSignal::new(chat);
@@ -1510,10 +1577,8 @@ pub(super) fn chat_panel(
         }
     });
     let list_history = fetch.clone();
-    let live_section = live.map(|rpc| live_panel(RwSignal::new(Live::default()), rpc));
     view! {
         <>
-            {live_section}
             <section aria-labelledby="chat-heading">
             <h2 id="chat-heading">"Offline chat sessions"</h2>
             <p>"Saved states from a read-only backup."</p>

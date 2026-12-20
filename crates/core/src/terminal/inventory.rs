@@ -40,6 +40,127 @@ pub struct TmuxSession {
     pub worktree_operation: String,
 }
 
+/// The server, session number, and creation time jointly bind commands even
+/// after a tmux server restart or a same-name session replacement.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize)]
+pub(crate) struct TmuxIdentity {
+    target: String,
+    server: u32,
+    created: u64,
+}
+
+impl TmuxIdentity {
+    pub(crate) fn target(&self) -> &str {
+        &self.target
+    }
+
+    pub(crate) fn generation(&self) -> String {
+        format!("{}/{}/{}", self.server, self.target, self.created)
+    }
+
+    pub(crate) fn guard(&self, args: &[&str]) -> [String; 6] {
+        let args = args
+            .iter()
+            .copied()
+            .chain(["-t", self.target()])
+            .collect::<Vec<_>>();
+        self.guard_command(&args)
+    }
+
+    pub(crate) fn guard_command(&self, args: &[&str]) -> [String; 6] {
+        let condition = format!(
+            "#{{&&:#{{==:#{{pid}},{}}},#{{==:#{{session_created}},{}}}}}",
+            self.server, self.created
+        );
+        let command = args
+            .iter()
+            .map(|arg| crate::launch::shlex_join(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
+        [
+            "if-shell".into(),
+            "-F".into(),
+            "-t".into(),
+            self.target.clone(),
+            condition,
+            command,
+        ]
+    }
+
+    pub(crate) fn guard_managed(&self, name: &str, provider: &str, args: &[&str]) -> [String; 7] {
+        let [verb, format, target_flag, target, identity, command] = self.guard_command(args);
+        let ownership = format!(
+            "#{{&&:#{{==:#{{session_name}},{name}}},#{{&&:#{{==:#{{@hq_provider}},{provider}}},#{{==:#{{@hq_chat_session_id}},}}}}}}"
+        );
+        [
+            verb,
+            format,
+            target_flag,
+            target,
+            format!("#{{&&:{identity},{ownership}}}"),
+            command,
+            "display-message -p 'Managed terminal changed'".into(),
+        ]
+    }
+}
+
+pub(crate) struct LiveTmuxSession {
+    pub row: TmuxSession,
+    pub identity: TmuxIdentity,
+    pub chat_session_id: Option<String>,
+}
+
+pub(crate) async fn list_live_terminals(
+    route: Route<'_>,
+    home: &Path,
+) -> io::Result<Vec<LiveTmuxSession>> {
+    let format = format!(
+        "{FORMAT}|#{{session_id}}|#{{pid}}|#{{session_created}}|#{{q:@hq_chat_session_id}}"
+    );
+    let command = tmux_command(route, home, false, &["list-sessions", "-F", &format])?;
+    let (success, bytes, stderr) = timeout(
+        Duration::from_secs(15),
+        read_tmux_output(&command, 1024 * 1024),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux inventory timed out"))??;
+    if !success {
+        return if no_tmux_server(&stderr) {
+            Ok(Vec::new())
+        } else {
+            Err(io::Error::other("tmux inventory unavailable"))
+        };
+    }
+    let text = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+    Ok(text.lines().filter_map(live_terminal).collect())
+}
+
+fn live_terminal(line: &str) -> Option<LiveTmuxSession> {
+    let fields = split_unescaped(line, 17);
+    let [.., target, server, created, chat] = fields.as_slice() else {
+        return None;
+    };
+    if fields.len() != 17
+        || !target
+            .strip_prefix('$')
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return None;
+    }
+    // The base parser owns the managed/provider classification and bounds.
+    // Slice away the identity fields using the separators the parser found.
+    let end = fields[..13].iter().map(|field| field.len()).sum::<usize>() + 12;
+    Some(LiveTmuxSession {
+        row: session(&line[..end])?,
+        identity: TmuxIdentity {
+            target: (*target).into(),
+            server: server.parse().ok()?,
+            created: created.parse().ok()?,
+        },
+        chat_session_id: (!chat.is_empty()).then(|| unescape_format(chat)),
+    })
+}
+
 /// Inventory of AgentC2-managed and provider-owned tmux sessions on an explicit
 /// route. No helper installation, pane capture, or provider invocation.
 pub async fn list_sessions(route: Route<'_>, home: &Path) -> io::Result<Vec<TmuxSession>> {
@@ -101,23 +222,17 @@ pub async fn session_option_checked(
 }
 
 pub async fn kill_session(route: Route<'_>, home: &Path, name: &str) -> io::Result<()> {
-    // The session's unique id binds the kill to the exact session: a bare or
-    // `=`-prefixed name can resolve to another target once this one is gone.
-    let id = match session_id(route, home, name).await? {
-        Some(id) => id,
-        None => {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "the tmux session no longer exists",
-            ));
-        }
-    };
-    let command = tmux_command(route, home, false, &["kill-session", "-t", &id])?;
-    timeout(Duration::from_secs(15), read_tmux(&command, 64 * 1024))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux stop timed out"))?
-        .map(|_| ())
+    // Resolve through the error-preserving presence path, then bind the kill
+    // to that exact id so a same-name replacement cannot receive the signal.
+    let id = session_presence(route, home, name).await?.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "the tmux session no longer exists")
+    })?;
+    kill_session_by_id(route, home, &id).await
 }
+
+// tmux can replace literal tabs under the C locale. The route accepts only
+// session names that cannot contain the printable separator.
+const SESSION_IDENTITIES: &[&str] = &["list-sessions", "-F", "#{session_id}|#{session_name}"];
 
 /// The tmux session's unique numeric id, or `None` when no session has this
 /// exact name. The id is resolved through `list-sessions`, which matches
@@ -128,12 +243,7 @@ pub async fn kill_session(route: Route<'_>, home: &Path, name: &str) -> io::Resu
 /// bound to one can never redirect to another target.
 pub async fn session_id(route: Route<'_>, home: &Path, name: &str) -> io::Result<Option<String>> {
     validate_name(name)?;
-    let command = tmux_command(
-        route,
-        home,
-        false,
-        &["list-sessions", "-F", "#{session_id}\t#{session_name}"],
-    )?;
+    let command = tmux_command(route, home, false, SESSION_IDENTITIES)?;
     let text = match timeout(Duration::from_secs(15), read_tmux(&command, 64 * 1024)).await {
         // A clean host with no tmux server reads as absent, exactly as the
         // deployed `tmux_option` does; only a timeout is an error.
@@ -146,21 +256,7 @@ pub async fn session_id(route: Route<'_>, home: &Path, name: &str) -> io::Result
             ));
         }
     };
-    for line in String::from_utf8_lossy(&text).lines() {
-        let Some((id, session_name)) = line.split_once('\t') else {
-            continue;
-        };
-        // tmux prints session ids with a `$` prefix, like `%` for panes, and
-        // targets accept that prefixed form directly.
-        if session_name == name
-            && id.strip_prefix('$').is_some_and(|digits| {
-                !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
-            })
-        {
-            return Ok(Some(id.to_owned()));
-        }
-    }
-    Ok(None)
+    Ok(matching_session_id(&text, name))
 }
 
 /// Confirmed session presence for launch reconciliation: `Ok(Some(id))`
@@ -175,12 +271,7 @@ pub async fn session_presence(
     name: &str,
 ) -> io::Result<Option<String>> {
     validate_name(name)?;
-    let command = tmux_command(
-        route,
-        home,
-        false,
-        &["list-sessions", "-F", "#{session_id}\t#{session_name}"],
-    )?;
+    let command = tmux_command(route, home, false, SESSION_IDENTITIES)?;
     let (success, bytes, stderr) = timeout(
         Duration::from_secs(15),
         read_tmux_output(&command, 64 * 1024),
@@ -188,42 +279,45 @@ pub async fn session_presence(
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux session listing timed out"))??;
     if success {
-        for line in String::from_utf8_lossy(&bytes).lines() {
-            let Some((id, session_name)) = line.split_once('\t') else {
-                continue;
-            };
-            if session_name == name
-                && id.strip_prefix('$').is_some_and(|digits| {
-                    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
-                })
-            {
-                return Ok(Some(id.to_owned()));
-            }
-        }
-        return Ok(None);
+        return Ok(matching_session_id(&bytes, name));
     }
     // A clean tmux server proves absence, exactly as the deployed helper
     // reads it: either the server socket is simply not there, or its
     // directory was never created. Any other failure — an unreachable
     // host, a permission problem, a tmux crash — is an unknown state,
     // never a cleanup licence.
-    let message = String::from_utf8_lossy(&stderr);
-    if message.contains("no server running")
-        || (message.contains("error connecting to")
-            && message.contains("No such file or directory"))
-    {
+    if no_tmux_server(&stderr) {
         return Ok(None);
     }
+    let message = String::from_utf8_lossy(&stderr);
     Err(io::Error::other(format!(
         "tmux session listing failed: {}",
         message.trim()
     )))
 }
 
+fn matching_session_id(bytes: &[u8], name: &str) -> Option<String> {
+    String::from_utf8_lossy(bytes).lines().find_map(|line| {
+        let (id, session_name) = line.split_once('|')?;
+        let digits = id.strip_prefix('$')?;
+        (session_name == name
+            && !digits.is_empty()
+            && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| id.to_owned())
+    })
+}
+
+fn no_tmux_server(stderr: &[u8]) -> bool {
+    let message = String::from_utf8_lossy(stderr);
+    message.contains("no server running")
+        || (message.contains("error connecting to")
+            && message.contains("No such file or directory"))
+}
+
 /// Whether a session with this exact name exists right now. Retries and
 /// cleanup reconcile with this instead of assuming the previous attempt failed.
 pub async fn session_exists(route: Route<'_>, home: &Path, name: &str) -> io::Result<bool> {
-    Ok(session_id(route, home, name).await?.is_some())
+    Ok(session_presence(route, home, name).await?.is_some())
 }
 
 /// Read one tmux session option verbatim, as the deployed create does before
@@ -289,13 +383,54 @@ pub async fn set_session_title(
         .map(|_| ())
 }
 
+fn interrupt_command(route: Route<'_>, home: &Path, id: &str) -> io::Result<CommandBuilder> {
+    if !id.strip_prefix('$').is_some_and(|digits| {
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid tmux session id",
+        ));
+    }
+    // send-keys targets a pane and does not accept the `=` prefix, so the
+    // keystroke rides the session's unique id: a session that died since the
+    // lookup can never redirect C-c to another target.
+    tmux_command(route, home, false, &["send-keys", "-t", id, "C-c"])
+}
+
+async fn send_interrupt(command: CommandBuilder) -> io::Result<()> {
+    timeout(Duration::from_secs(15), read_tmux(&command, 64 * 1024))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux interrupt timed out"))?
+        .map(|_| ())
+}
+
+fn interrupt_pane_command(route: Route<'_>, home: &Path, pane: &str) -> io::Result<CommandBuilder> {
+    if !pane.strip_prefix('%').is_some_and(|digits| {
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid tmux pane id",
+        ));
+    }
+    tmux_command(route, home, false, &["send-keys", "-t", pane, "C-c"])
+}
+
+/// Interrupt one exact resolved session with `C-c`, never a same-name replacement.
+pub async fn interrupt_session_by_id(route: Route<'_>, home: &Path, id: &str) -> io::Result<()> {
+    send_interrupt(interrupt_command(route, home, id)?).await
+}
+
+/// Interrupt one exact reviewed pane without redirecting to its session's active pane.
+pub async fn interrupt_pane_by_id(route: Route<'_>, home: &Path, pane: &str) -> io::Result<()> {
+    send_interrupt(interrupt_pane_command(route, home, pane)?).await
+}
+
 /// Interrupt the foreground process in a managed session with `C-c`, exactly
 /// as the deployed `managed_action` interrupt does. A keystroke, not a tmux
 /// session command: it signals whatever runs in the pane and never ends it.
 pub async fn interrupt_session(route: Route<'_>, home: &Path, name: &str) -> io::Result<()> {
-    // send-keys targets a pane and does not accept the `=` prefix, so the
-    // keystroke rides the session's unique id: a session that died since the
-    // lookup can never redirect C-c to another target.
     let id = match session_id(route, home, name).await? {
         Some(id) => id,
         None => {
@@ -305,11 +440,7 @@ pub async fn interrupt_session(route: Route<'_>, home: &Path, name: &str) -> io:
             ));
         }
     };
-    let command = tmux_command(route, home, false, &["send-keys", "-t", &id, "C-c"])?;
-    timeout(Duration::from_secs(15), read_tmux(&command, 64 * 1024))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux interrupt timed out"))?
-        .map(|_| ())
+    interrupt_session_by_id(route, home, &id).await
 }
 
 /// Run one non-tmux command on the route's host with the same strict SSH
@@ -322,7 +453,7 @@ pub async fn run_host_command(route: Route<'_>, home: &Path, argv: &[&str]) -> i
             let (program, args) = argv.split_first().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "Host command is empty")
             })?;
-            let mut command = portable_pty::CommandBuilder::new(program);
+            let mut command = crate::host_process::pty_command(program);
             command.args(args);
             command.cwd(home);
             command
@@ -353,7 +484,7 @@ pub async fn run_host_command(route: Route<'_>, home: &Path, argv: &[&str]) -> i
                 }
                 line.push_str(&crate::launch::shlex_join(arg));
             }
-            let mut ssh = portable_pty::CommandBuilder::new(super::ssh_binary());
+            let mut ssh = crate::host_process::pty_command(super::ssh_binary());
             ssh.args([
                 "-o",
                 "BatchMode=yes",
@@ -675,6 +806,40 @@ mod tests {
         // target, so the format string survives OpenSSH's unescaped join.
         let expected = format!("env TERM=xterm-256color tmux list-sessions -F '{FORMAT}'");
         assert_eq!(ssh.get_argv()[12..], [expected.as_str()]);
+    }
+
+    #[test]
+    fn interrupt_command_requires_an_exact_session_id() {
+        let command = interrupt_command(Route::Local, Path::new("."), "$42").unwrap();
+        let argv = command.get_argv();
+        assert_eq!(&argv[argv.len() - 4..], ["send-keys", "-t", "$42", "C-c"]);
+        for id in ["", "hq-012345abcdef", "-oProxyCommand", "$", "$1x"] {
+            assert!(
+                interrupt_command(Route::Local, Path::new("."), id).is_err(),
+                "{id}"
+            );
+        }
+        let pane = interrupt_pane_command(Route::Local, Path::new("."), "%17").unwrap();
+        let argv = pane.get_argv();
+        assert_eq!(&argv[argv.len() - 4..], ["send-keys", "-t", "%17", "C-c"]);
+        for pane in ["", "17", "%", "%x", "$42"] {
+            assert!(
+                interrupt_pane_command(Route::Local, Path::new("."), pane).is_err(),
+                "{pane}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn session_exists_does_not_treat_custom_home_failure_as_absence() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing-home");
+        assert!(
+            session_exists(Route::Local, &missing, "hq-012345abcdef")
+                .await
+                .is_err()
+        );
     }
 
     #[cfg(target_os = "linux")]

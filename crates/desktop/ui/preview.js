@@ -2,8 +2,11 @@ import init, { mount_preview, mount_situation_room, mount_overwatch, mount_orche
 import { invoke, startTerminal } from './terminal.js';
 
 const startup = document.querySelector('#startup');
+if (typeof window.__AGENTC2_DESKTOP_TITLE === 'string') document.title = window.__AGENTC2_DESKTOP_TITLE;
 const loadRemoteAccess = () => import('./remote.js').then(({ installRemoteAccess }) => installRemoteAccess(invoke))
   .catch((error) => console.error('Could not open desktop Remote access controls:', error));
+const loadUpdates = () => import('./updates.js').then(({ installUpdates }) => installUpdates(invoke))
+  .catch((error) => console.error('Could not open desktop Updates controls:', error));
 
 // The desktop's ordinary chat entry point: establish or recover the persistent
 // worker on the app's selected host before any chat interaction. The host is
@@ -71,6 +74,13 @@ window.agentc2Chat = {
   ...chatEntryPoints,
 };
 
+const loadCleanup = workspace => {
+  if (workspace?.writable) {
+    void import('./cleanup.js').then(({ installCleanup }) => installCleanup(invoke))
+      .catch(error => console.error('Could not load session cleanup:', error));
+  }
+};
+
 function appendSessionTool(panel) {
   const main = document.querySelector('main');
   if (!main) return;
@@ -85,21 +95,23 @@ function appendSessionTool(panel) {
   shelf.append(panel);
 }
 
-function setLocalPresets(select, provider, workspace) {
-  const localIds = new Set(workspace?.settings?.hosts?.filter(host => host.enabled && host.kind === 'local').map(host => host.id));
-  const presets = workspace?.settings?.presets?.filter(preset => preset.provider === provider && (!preset.hostId || localIds.has(preset.hostId))) || [];
+function setExercisePresets(select, provider, workspace, hostId) {
+  const presets = workspace?.settings?.presets?.filter(preset => preset.provider === provider && (!preset.hostId || preset.hostId === hostId)) || [];
+  const current = select.value;
   select.replaceChildren(new Option('Default provider command', ''), ...presets.map(preset => new Option(preset.name, preset.id)));
+  if (presets.some(preset => preset.id === current)) select.value = current;
 }
 
 function mountSitRep(workspace) {
   const panel = document.createElement('details');
   panel.id = 'sitrep-handoff';
   panel.innerHTML = `<summary>SitRep handoff</summary><form>
-    <p>Share a reviewed patch from the attached owned worktree with a new local recipient.</p>
+    <p>Send a reviewed patch from the attached worktree to an isolated recipient.</p>
     <label>Objective <input name="objective" maxlength="2000" required></label>
     <label>Summary of changes <textarea name="summary" rows="3" maxlength="4000" required></textarea></label>
     <label>Next steps <input name="nextSteps" maxlength="2000"></label>
-    <label>Primary target checkout <input name="repository" placeholder="Same repository when blank" maxlength="4096"></label>
+    <label>Target host <select name="targetHostId"><option value="">Source host</option></select></label>
+    <label>Primary target checkout <input name="repository" placeholder="Source repository when blank" maxlength="4096"></label>
     <label>Recipient <select name="provider"><option>codex</option><option>claude</option><option>antigravity</option><option>opencode</option></select></label>
     <label>Recipient preset <select name="presetId"></select></label>
     <label>Rules of Engagement <select name="roeProfile"><option value="">Use launch default</option><option value="gated">Gated</option><option value="provider-default">Provider default</option><option value="full">Full</option></select></label>
@@ -120,15 +132,46 @@ function mountSitRep(workspace) {
   let reviewed;
   let launched = false;
   let busy = false;
+  let sourceHostId;
   const update = () => {
     for (const field of form.querySelectorAll('[name]')) field.disabled = busy;
     submit.disabled = busy || launched;
     cancel.disabled = busy;
     launch.disabled = busy || !reviewed;
   };
-  const presets = () => setLocalPresets(form.elements.presetId, form.elements.provider.value, workspace);
+  const presets = () => {
+    const target = form.elements.targetHostId.value || sourceHostId;
+    const select = form.elements.presetId;
+    const previous = select.value;
+    const saved = workspace?.settings?.presets?.filter(preset =>
+      preset.provider === form.elements.provider.value && (!preset.hostId || preset.hostId === target)) || [];
+    select.replaceChildren(new Option('Default provider command', ''), ...saved.map(preset => new Option(preset.name, preset.id)));
+    if (saved.some(preset => preset.id === previous)) select.value = previous;
+  };
   presets();
   form.elements.provider.onchange = presets;
+  form.elements.targetHostId.onchange = () => {
+    const changedHost = Boolean(form.elements.targetHostId.value);
+    form.elements.repository.value = '';
+    form.elements.repository.required = changedHost;
+    form.elements.repository.placeholder = changedHost ? '/home/user/project' : 'Source repository when blank';
+    presets();
+  };
+  panel.ontoggle = async () => {
+    if (!panel.open || busy) return;
+    try {
+      const { sourceHostId: source, hosts } = await invoke('sitrep_tool', { action: 'targets', input: null });
+      sourceHostId = source;
+      const select = form.elements.targetHostId;
+      const selected = select.value;
+      select.replaceChildren(new Option('Source host', ''), ...hosts
+        .filter(host => host.id !== source)
+        .map(host => new Option(host.name || host.id, host.id)));
+      if (Array.from(select.options).some(option => option.value === selected)) select.value = selected;
+      else if (selected) select.onchange();
+      presets();
+    } catch (error) { status.textContent = String(error); }
+  };
   form.oninput = () => { reviewed = undefined; update(); };
   async function run(action, input) {
     if (busy) return;
@@ -145,7 +188,7 @@ function mountSitRep(workspace) {
       } else if (action === 'launch') {
         if (result.launched === false) status.textContent = String(result.error);
         else {
-          status.textContent = `Recipient created: ${result.name}${result.attached ? '' : ' (attach from the session list)'}`;
+          status.textContent = `Recipient created: ${result.name}${result.attached ? '' : ` on ${result.hostId} (attach from the session list)`}`;
           operationId = crypto.randomUUID().replaceAll('-', '');
         }
         launched = false;
@@ -170,8 +213,9 @@ function mountLoopBreaker(workspace) {
   if (!workspace?.writable) return;
   const panel = document.createElement('details');
   panel.id = 'loop-breaker';
-  panel.innerHTML = `<summary>Loop Breaker</summary><p>Observation only. Inspect the attached Claude terminal before interrupting manually.</p>
+  panel.innerHTML = `<summary>Loop Breaker</summary><p>Reviewed actions interrupt the verified Claude pane on the selected host. Saved auto-interrupt runs once for a newly raised fault.</p>
     <button type="button" data-action="review">Review current fault</button>
+    <button type="button" data-action="interrupt" disabled>Interrupt this pane</button>
     <button type="button" data-action="reset" disabled>Reset this fault</button>
     <p role="status"></p>`;
   const status = panel.querySelector('[role=status]');
@@ -191,6 +235,7 @@ function mountLoopBreaker(workspace) {
     } finally {
       summary.textContent = fault ? `Loop Breaker · ${fault.status}` : 'Loop Breaker';
       panel.querySelector('[data-action=reset]').disabled = !fault || ['pending', 'attempted', 'unknown'].includes(fault.status);
+      panel.querySelector('[data-action=interrupt]').disabled = !fault || !['review', 'failed'].includes(fault.status) || fault.targetVerified === false;
       busy = false;
     }
   }
@@ -343,20 +388,24 @@ function mountExercises(workspace) {
   if (!workspace?.writable) return;
   const panel = document.createElement('details');
   panel.id = 'joint-exercises';
-  panel.innerHTML = `<summary>Joint Exercises</summary><form>
-    <p>Dispatch two or three contestants in separate local worktrees at one Git commit.</p>
+  panel.innerHTML = `<summary>Joint Exercises</summary>
+  <label>Exercise <select data-exercises></select></label>
+  <p data-read-only hidden>Exercise history is available for inspection.</p><form>
+    <p>Dispatch two or three contestants in separate worktrees at one Git commit.</p>
     <label>Exercise title <input name="title" required maxlength="100"></label>
     <label>Primary checkout <input name="repository" required maxlength="4096"></label>
     <label>Base ref <input name="baseRef" value="HEAD" required maxlength="200"></label>
     <label>Shared task <textarea name="prompt" rows="3" required maxlength="12000"></textarea></label>
     <label>Optional verification command <input name="testCommand" maxlength="500"></label>
     <div data-setup></div><button type="submit">Create exercise</button>
-  </form><label>Saved exercise <select data-exercises></select></label>
+  </form>
   <button type="button" data-refresh>Refresh saved exercises</button>
   <button type="button" data-cancel>Cancel remaining dispatch</button>
   <button type="button" data-discard disabled>Cancel promotion review</button>
   <pre role="status" style="white-space:pre-wrap"></pre><div data-comparison></div>`;
   const form = panel.querySelector('form');
+  let exerciseHost;
+  const refreshPresets = [];
   for (let index = 1; index <= 3; index++) {
     const fields = document.createElement('fieldset');
     fields.innerHTML = `<legend>Contestant ${index}${index === 3 ? ' (optional)' : ''}</legend>
@@ -365,9 +414,10 @@ function mountExercises(workspace) {
       <label>Rules of Engagement <select name="roe${index}"><option value="">Use launch default</option><option value="gated">Gated</option><option value="provider-default">Provider default</option><option value="full">Full</option></select></label>`;
     form.querySelector('[data-setup]').append(fields);
     const provider = form.elements[`provider${index}`];
-    const presets = () => setLocalPresets(form.elements[`preset${index}`], provider.value, workspace);
+    const presets = () => setExercisePresets(form.elements[`preset${index}`], provider.value, workspace, exerciseHost);
     if (index === 2) provider.value = 'claude';
     provider.onchange = presets;
+    refreshPresets.push(presets);
     presets();
   }
   const select = panel.querySelector('[data-exercises]');
@@ -377,17 +427,28 @@ function mountExercises(workspace) {
   const comparison = panel.querySelector('[data-comparison]');
   comparison.style.cssText = 'display:grid;gap:1rem;grid-template-columns:repeat(auto-fit,minmax(min(26ch,100%),1fr));';
   let records = [];
+  let editable = null;
+  let readOnly = [];
   let busy = false;
   let approval;
   let snapshots = new Map();
   const request = (action, input = null) => invoke('exercise_tool', { action, input });
   const selected = () => records.find(row => row.id === select.value);
+  const updateRecords = (view) => {
+    ({ records, editable, readOnly, hostId: exerciseHost } = view);
+    for (const refresh of refreshPresets) refresh();
+  };
   function render() {
     const exercise = selected();
+    const canEdit = editable && !readOnly.includes(exercise?.id);
     const promotion = exercise?.promotionAttempt || exercise?.promotion;
-    cancel.disabled = busy || !exercise || exercise.state === 'cancelled' || Boolean(promotion);
+    cancel.disabled = busy || !canEdit || !exercise || exercise.state === 'cancelled' || Boolean(promotion);
     discard.disabled = busy || !approval;
-    for (const node of [select, panel.querySelector('[data-refresh]'), ...form.elements]) node.disabled = busy;
+    form.hidden = !editable || Boolean(exercise);
+    cancel.hidden = discard.hidden = !canEdit;
+    panel.querySelector('[data-read-only]').hidden = editable !== false && !readOnly.includes(exercise?.id);
+    for (const node of [select, panel.querySelector('[data-refresh]')]) node.disabled = busy;
+    for (const node of form.elements) node.disabled = busy || !editable;
     comparison.replaceChildren();
     if (!exercise) return;
     for (const item of exercise.contestants) {
@@ -409,10 +470,10 @@ function mountExercises(workspace) {
         node.onclick = () => run(action, { id: exercise.id, contestantId: item.id, ...extra });
         card.append(node);
       };
-      if (item.state === 'queued' && !promotion && exercise.state !== 'cancelled') button('Launch contestant', 'launch');
-      if (item.state === 'launching') button('Reconcile launch', 'reconcile');
-      if (item.state === 'launched') {
-        button('Inspect changes', 'inspect');
+      if (canEdit && item.state === 'queued' && !promotion && exercise.state !== 'cancelled') button('Launch contestant', 'launch');
+      if (canEdit && item.state === 'launching') button('Reconcile launch', 'reconcile');
+      if (item.state === 'launched') button('Inspect changes', 'inspect');
+      if (canEdit && item.state === 'launched') {
         if (!item.markedComplete && !promotion) button('Mark complete', 'complete');
         if (!promotion && !item.evidence?.checking) button('Run verification', 'verify');
         if (item.evidence?.checking) details.textContent += '\n\nPrevious verification outcome is unresolved; the command will not be rerun.';
@@ -435,10 +496,11 @@ function mountExercises(workspace) {
       const result = action === 'cancelReview' ? null : await request(action, input);
       if (action === 'inspect' || action === 'verify') snapshots.set(input.contestantId, result);
       if (action === 'archive') snapshots.delete(input.contestantId);
-      records = action === 'list' ? result : await request('list');
-      const current = action === 'create' ? result.id : input?.id || select.value;
+      updateRecords(action === 'list' ? result : await request('list'));
+      const current = action === 'create' ? result.id : input?.id ?? (select.options.length ? select.value : null);
       select.replaceChildren(...records.map(record => new Option(`${record.title} · ${record.state}`, record.id)));
-      if (records.some(record => record.id === current)) select.value = current;
+      if (editable) select.add(new Option('New exercise', ''));
+      if ([...select.options].some(option => option.value === current)) select.value = current;
       if (action === 'preview' || action === 'promote') {
         if (result.reviewToken) approval = { token: result.reviewToken, contestantId: input.contestantId };
         status.textContent = `${result.applied ? 'Exact result staged in the target; commit it manually.' : approval ? 'Ready for your explicit promotion approval.' : 'Promotion not available.'}\n${result.target} · ${result.branch} · ${result.headCommit}\n${result.paths} changed path(s) · ${result.patchBytes} bytes`;
@@ -446,17 +508,18 @@ function mountExercises(workspace) {
       else if (action === 'cancelReview') status.textContent = 'Promotion review cancelled. No changes were staged.';
       else if (action === 'archive') status.textContent = 'Inactive, clean, merged loser archived.';
       else if (selected()) status.textContent = `${selected().repository} · base ${selected().baseCommit}`;
-      else status.textContent = 'No saved exercises on the local host.';
+      else status.textContent = records.length ? '' : 'No saved exercises on this host.';
     } catch (error) {
       status.textContent = String(error);
       if (['launch', 'promote', 'archive', 'verify'].includes(action)) {
         status.textContent += '\nInspect the saved exercise and its worktrees. No action was resent.';
-        try { records = await request('list'); } catch { /* Original outcome stays visible. */ }
+        try { updateRecords(await request('list')); } catch { /* Original outcome stays visible. */ }
       }
     } finally { busy = false; render(); }
   }
   form.onsubmit = event => {
     event.preventDefault();
+    if (!editable) return;
     const draft = Object.fromEntries(new FormData(form));
     const contestants = [1, 2, 3].filter(index => draft[`provider${index}`]).map(index => ({ provider: draft[`provider${index}`], presetId: draft[`preset${index}`], roeProfile: draft[`roe${index}`] }));
     void run('create', { ...draft, contestants });
@@ -646,6 +709,8 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     mountExercises(workspace);
     startup.remove();
     loadRemoteAccess();
+    loadUpdates();
+    loadCleanup(workspace);
     // The same shared-snapshot poll keeps the room synced with edits from
     // another device while the room itself is not mid-save.
     let lastWorkspaceJson = JSON.stringify(workspace);
@@ -695,6 +760,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     close: (handle) => invoke('chat_live_close', { handle }).then(JSON.stringify),
     receipt: (handle, commandId) => invoke('chat_live_receipt', { handle, commandId }).then(JSON.stringify),
     prune: (handle) => invoke('chat_live_prune', { handle }).then(JSON.stringify),
+    rename: (handle, title) => invoke('chat_live_rename', { handle, title }).then(JSON.stringify),
     drain: () => invoke('chat_live_drain').then(JSON.stringify),
   };
   mount_preview(startTerminal, () => invoke('terminal_inventory').then(JSON.stringify),
@@ -726,6 +792,8 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
   mountExercises(workspace);
   startup.remove();
   loadRemoteAccess();
+  loadUpdates();
+  loadCleanup(workspace);
   void establishChatWorker();
   // The preview has no push channel without the tauri event plugin: poll the
   // shared snapshot so edits from another device (a phone pin, another

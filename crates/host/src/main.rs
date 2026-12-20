@@ -124,14 +124,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let [mode, version, action] = args.as_slice()
         && mode == agentc2_host::worktree_remote::MODE
     {
-        use agentc2_host::worktree_remote::{HOST_DEADLINE, serve, write_response};
-        // Bound the read-only mode, including stdin, Git probes, and stdout.
-        std::thread::spawn(|| {
-            std::thread::sleep(HOST_DEADLINE);
+        use agentc2_host::worktree_remote::{
+            HOST_DEADLINE, LAUNCH_DEADLINE, LAUNCH_MODE, SITREP_LAUNCH_MODE, serve, serve_launch,
+            write_response,
+        };
+        let sitrep = action == SITREP_LAUNCH_MODE;
+        let launch = action == LAUNCH_MODE || sitrep;
+        // Bound the entire exchange, including stdin, Git, and stdout.
+        std::thread::spawn(move || {
+            std::thread::sleep(if launch {
+                LAUNCH_DEADLINE
+            } else {
+                HOST_DEADLINE
+            });
             std::process::exit(124);
         });
-        let response = serve(text(version)?, text(action)?, io::stdin().lock());
-        write_response(&response, io::stdout().lock())?;
+        if launch {
+            serve_launch(
+                text(version)?,
+                sitrep,
+                io::stdin().lock(),
+                io::stdout().lock(),
+            )?;
+        } else {
+            let response = serve(text(version)?, text(action)?, io::stdin().lock());
+            write_response(&response, io::stdout().lock())?;
+        }
         return Ok(());
     }
     #[cfg(target_os = "linux")]

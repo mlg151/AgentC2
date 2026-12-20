@@ -4,7 +4,9 @@ use std::{
 };
 
 use agentc2_core::workspace_snapshot::WorkspaceSnapshot;
-use agentc2_core::workspace_store::{discover, discover_writable};
+use agentc2_core::workspace_store::{
+    discover, discover_deployed, discover_deployed_writable, discover_writable,
+};
 
 pub(super) enum WorkspaceSource<'a> {
     Copy(&'a Path),
@@ -16,30 +18,36 @@ pub(super) enum WorkspaceSource<'a> {
 
 /// The deployed workspace file: explicit overrides first, then the platform
 /// configuration roots under the packaged and legacy application names.
-pub(super) fn discovered_workspace_path() -> io::Result<PathBuf> {
-    discover(
-        dirs::config_dir().as_deref(),
-        ["AGENTC2_DATA_DIR", "AGENT_HQ_DATA_DIR"].map(std::env::var_os),
-    )
+pub(super) fn discovered_workspace_path(installed: bool) -> io::Result<PathBuf> {
+    let config = dirs::config_dir();
+    let overrides = ["AGENTC2_DATA_DIR", "AGENT_HQ_DATA_DIR"].map(std::env::var_os);
+    if installed {
+        discover_deployed(config.as_deref(), overrides)
+    } else {
+        discover(config.as_deref(), overrides)
+    }
 }
 
 /// The writable workspace file: the same resolution, but first-launch and
 /// backup-only directories are reachable, so the store creates the file where
 /// the deployed app would have created it instead of failing on a missing one.
-pub(super) fn discovered_writable_workspace_path() -> io::Result<PathBuf> {
-    discover_writable(
-        dirs::config_dir().as_deref(),
-        ["AGENTC2_DATA_DIR", "AGENT_HQ_DATA_DIR"].map(std::env::var_os),
-    )
+pub(super) fn discovered_writable_workspace_path(installed: bool) -> io::Result<PathBuf> {
+    let config = dirs::config_dir();
+    let overrides = ["AGENTC2_DATA_DIR", "AGENT_HQ_DATA_DIR"].map(std::env::var_os);
+    if installed {
+        discover_deployed_writable(config.as_deref(), overrides)
+    } else {
+        discover_writable(config.as_deref(), overrides)
+    }
 }
 
 impl WorkspaceSource<'_> {
-    pub(super) fn load(self) -> io::Result<WorkspaceSnapshot> {
+    pub(super) fn load(self, installed: bool) -> io::Result<WorkspaceSnapshot> {
         let discovered;
         let path = match self {
             Self::Copy(path) => path,
             Self::Discover | Self::DiscoverWritable => {
-                discovered = discovered_workspace_path()?;
+                discovered = discovered_workspace_path(installed)?;
                 &discovered
             }
         };
@@ -108,7 +116,7 @@ mod tests {
 
         // First launch: the store creates the file where the deployed app
         // would, validated before it lands on disk.
-        let path = discovered_writable_workspace_path().unwrap();
+        let path = discovered_writable_workspace_path(false).unwrap();
         assert_eq!(path, override_dir.join("workspace.json"));
         let store = WorkspaceStore::open(&path).unwrap();
         assert!(store.document().is_ok());
@@ -139,7 +147,7 @@ mod tests {
         unsafe {
             std::env::set_var("AGENTC2_DATA_DIR", &backup_only);
         }
-        let path = discovered_writable_workspace_path().unwrap();
+        let path = discovered_writable_workspace_path(false).unwrap();
         assert_eq!(path, backup_only.join("workspace.json"));
         let store = WorkspaceStore::open(&path).unwrap();
         let document = store.document().unwrap();
@@ -162,7 +170,7 @@ mod tests {
             std::env::remove_var("AGENT_HQ_DATA_DIR");
         }
         if let Some(config_dir) = dirs::config_dir() {
-            let path = discovered_writable_workspace_path().unwrap();
+            let path = discovered_writable_workspace_path(false).unwrap();
             assert_eq!(
                 path.file_name().and_then(|name| name.to_str()),
                 Some("workspace.json")

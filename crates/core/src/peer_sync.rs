@@ -64,7 +64,7 @@ use tokio_tungstenite::{
 use crate::{
     attention_log::now_iso_millis,
     peer_state::{self, RecordRow},
-    workspace_store::{WorkspaceStore, valid_session_pin},
+    workspace_store::{WorkspaceStore, retain_cached_units_for_settings, valid_session_pin},
 };
 
 const PAIRING_TTL_MS: u64 = 15 * 60 * 1000;
@@ -1492,8 +1492,12 @@ impl Inner {
                         return Err(io::Error::other(reason));
                     }
                 }
-                let old_connections = host_connection_keys(candidate.get("settings"));
-                let new_connections = host_connection_keys(Some(&projection.settings));
+                let old_settings = candidate.get("settings").cloned();
+                retain_cached_units_for_settings(
+                    candidate,
+                    old_settings.as_ref(),
+                    Some(&projection.settings),
+                );
                 let deleted_set: HashSet<String> =
                     projection.deleted_sessions.iter().cloned().collect();
                 candidate["settings"] = projection.settings.clone();
@@ -1502,22 +1506,13 @@ impl Inner {
                 if projection.attention.is_array() {
                     candidate["attention"] = projection.attention.clone();
                 }
-                // Drop cached inventory for deleted sessions and for hosts
-                // whose connection changed or vanished, so no stale cache
-                // stays attached to the old connection.
+                // Drop cached inventory for deleted sessions as well as the
+                // connection changes handled by the shared settings helper.
                 if let Some(units) = candidate
                     .get_mut("cachedUnits")
                     .and_then(Value::as_object_mut)
                 {
-                    units.retain(|host_id, _| {
-                        if deleted_set.contains(host_id) {
-                            return false;
-                        }
-                        match (old_connections.get(host_id), new_connections.get(host_id)) {
-                            (Some(old), Some(next)) => old == next,
-                            _ => false,
-                        }
-                    });
+                    units.retain(|host_id, _| !deleted_set.contains(host_id));
                     for rows in units.values_mut() {
                         if let Some(list) = rows.as_array_mut() {
                             list.retain(|unit| {
@@ -1643,7 +1638,7 @@ impl Inner {
                 let (stream, _response) = connect_async_with_config(url, Some(config), false)
                     .await
                     .map_err(|_| DIAL_FAILED.to_owned())?;
-                let mut wire = Wire::Client(stream);
+                let mut wire = Wire::Client(Box::new(stream));
                 let hello: Hello = recv_json(&mut wire, AUTH_TIMEOUT)
                     .await
                     .map_err(|_| DIAL_FAILED.to_owned())?;
@@ -1783,7 +1778,7 @@ impl Inner {
             name,
             nonce: random_hex(32),
         };
-        let mut wire = Wire::Server(socket);
+        let mut wire = Wire::Server(Box::new(socket));
         let hello_text = serde_json::to_string(&hello).expect("hello serialises");
         if wire.send_text(&hello_text).await.is_err() {
             return;
@@ -2030,37 +2025,6 @@ fn deleted_sessions_value(projection: &peer_state::Projection) -> Value {
     )
 }
 
-/// The deployed `connectionKey`: a local host is always `local`, anything else
-/// is keyed by its SSH target and port. Used to decide which cached units stay
-/// attached when a projection changes a host's connection.
-fn connection_key(host: &Value) -> String {
-    if host.get("kind").and_then(Value::as_str) == Some("local") {
-        return "local".to_owned();
-    }
-    let target = host
-        .get("target")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let port = host.get("port").and_then(Value::as_u64).unwrap_or_default();
-    format!("ssh/{target}/{port}")
-}
-
-/// Map of host id -> connection key for a settings object (or `None`).
-fn host_connection_keys(settings: Option<&Value>) -> HashMap<String, String> {
-    let mut keys = HashMap::new();
-    if let Some(hosts) = settings
-        .and_then(|settings| settings.get("hosts"))
-        .and_then(Value::as_array)
-    {
-        for host in hosts {
-            if let Some(id) = host.get("id").and_then(Value::as_str) {
-                keys.insert(id.to_owned(), connection_key(host));
-            }
-        }
-    }
-    keys
-}
-
 async fn recv_json<T: DeserializeOwned>(wire: &mut Wire, timeout: Duration) -> Result<T, String> {
     // Handshake frames carry no liveness meaning; the activity stamp is
     // discarded with this call.
@@ -2080,8 +2044,8 @@ async fn recv_json<T: DeserializeOwned>(wire: &mut Wire, timeout: Duration) -> R
 /// One end of an established peer connection: either the accepted side (an axum
 /// WebSocket) or the dialed side (a tokio-tungstenite stream).
 enum Wire {
-    Server(WebSocket),
-    Client(WebSocketStream<MaybeTlsStream<TcpStream>>),
+    Server(Box<WebSocket>),
+    Client(Box<WebSocketStream<MaybeTlsStream<TcpStream>>>),
 }
 
 impl Wire {

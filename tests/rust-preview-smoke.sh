@@ -24,6 +24,10 @@ if [[ ${AGENTC2_PREVIEW_CHECK_INVENTORY:-0} == 1 || ${AGENTC2_PREVIEW_CHECK_ATTE
   printf -v session 'hq-%012x' "$$"
 fi
 port=${AGENTC2_PREVIEW_SSH_PORT:-}
+ssh_target=agentc2-ci
+if [[ ${AGENTC2_PREVIEW_CHECK_SSH_WORKTREE:-0} == 1 ]]; then
+  ssh_target=${AGENTC2_NATIVE_TERMINAL_SSH_TARGET:-$ssh_target}
+fi
 # A bare `[[ ]]` under `set -e` would exit with no message, which reads like a crash.
 require() {
   local rule=$1 variable=${2:-}
@@ -52,6 +56,8 @@ while IFS='|' read -r mode rule variable; do
   [[ ${!mode:-0} == 1 ]] || continue
   require "$rule" "$variable"
 done <<'RULES'
+AGENTC2_PREVIEW_CHECK_SSH_WORKTREE|set|AGENTC2_PREVIEW_SSH_PORT
+AGENTC2_PREVIEW_CHECK_SSH_WORKTREE|unset|AGENTC2_COMPANION_BUILD
 AGENTC2_PREVIEW_CHECK_PHONE_EXIT|zero|AGENTC2_PREVIEW_SSH_PORT
 AGENTC2_PREVIEW_CHECK_PHONE_EXIT|set|AGENTC2_COMPANION_BUILD
 AGENTC2_PREVIEW_CHECK_PHONE_RECONNECT|one|AGENTC2_PREVIEW_CHECK_PHONE_EXIT
@@ -105,10 +111,13 @@ if [[ -n $port ]]; then
   [[ $port =~ ^[0-9]{1,5}$ ]] && ((10#$port > 0 && 10#$port <= 65535))
   ssh_fixture=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -p "$port")
   # The opt-in probe is only for the loopback disposable SSH fixture.
-  config=$("${ssh_fixture[@]}" -G agentc2-ci 2>/dev/null)
-  [[ $'\n'$config$'\n' == *$'\nhostname 127.0.0.1\n'* && $'\n'$config$'\n' == *$'\nuser agentc2-qa\n'* ]]
-  if [[ ${AGENTC2_PREVIEW_CHECK_ATTACH:-0} == 1 ]]; then
-    launch=(--ssh-inventory agentc2-ci "$port")
+  config=$("${ssh_fixture[@]}" -G -- "$ssh_target" 2>/dev/null)
+  [[ $'\n'$config$'\n' == *$'\nhostname 127.0.0.1\n'* ]]
+  if [[ $ssh_target == agentc2-ci ]]; then
+    [[ $'\n'$config$'\n' == *$'\nuser agentc2-qa\n'* ]]
+  fi
+  if [[ ${AGENTC2_PREVIEW_CHECK_ATTACH:-0} == 1 || ${AGENTC2_PREVIEW_CHECK_SSH_WORKTREE:-0} == 1 ]]; then
+    launch=(--ssh-inventory "$ssh_target" "$port")
   else
     launch=(--ssh-session agentc2-ci "$port" "$session")
   fi
@@ -152,10 +161,15 @@ trap cleanup EXIT
 mkdir -p "$HOME" "$fixture/tmux-$(id -u)"
 chmod 700 "$fixture/tmux-$(id -u)"
 export TERM=xterm-256color
-pane=$(tmux_cmd new-session -dP -F '#{pane_id}' -s "$session" sh -c \
-  'stty -echo; if [ "$1" = 1 ]; then printf "SCROLLBACK FIXTURE FIRST\n"; printf "\n%.0s" $(seq 1 80); printf "SCROLLBACK FIXTURE SECOND\n"; printf "\n%.0s" $(seq 1 80); fi; printf "FIXTURE READY\n"; IFS= read -r token; printf "RECEIVED %s\n" "$token"; if [ "$3" = 1 ]; then IFS= read -r token; printf "RECEIVED %s\n" "$token"; fi; if [ "$2" = 1 ]; then IFS= read -r token; printf "REATTACHED %s\n" "$token"; IFS= read -r token; printf "RESTORED %s\n" "$token"; fi; exec sleep 90' sh "${AGENTC2_PREVIEW_CHECK_HISTORY:-0}" "${AGENTC2_PREVIEW_CHECK_DETACH:-0}" "${AGENTC2_COMPANION_BUILD:+1}")
-remote_created=1
-tmux_cmd set-option -t "$session" status off
+if [[ ${AGENTC2_PREVIEW_CHECK_SSH_WORKTREE:-0} == 1 ]]; then
+  # The live SSH test owns the deployed worktree and its tmux session.
+  export NO_AT_BRIDGE=0
+else
+  pane=$(tmux_cmd new-session -dP -F '#{pane_id}' -s "$session" sh -c \
+    'stty -echo; if [ "$1" = 1 ]; then printf "SCROLLBACK FIXTURE FIRST\n"; printf "\n%.0s" $(seq 1 80); printf "SCROLLBACK FIXTURE SECOND\n"; printf "\n%.0s" $(seq 1 80); fi; printf "FIXTURE READY\n"; IFS= read -r token; printf "RECEIVED %s\n" "$token"; if [ "$3" = 1 ]; then IFS= read -r token; printf "RECEIVED %s\n" "$token"; fi; if [ "$2" = 1 ]; then IFS= read -r token; printf "REATTACHED %s\n" "$token"; IFS= read -r token; printf "RESTORED %s\n" "$token"; fi; exec sleep 90' sh "${AGENTC2_PREVIEW_CHECK_HISTORY:-0}" "${AGENTC2_PREVIEW_CHECK_DETACH:-0}" "${AGENTC2_COMPANION_BUILD:+1}")
+  remote_created=1
+  tmux_cmd set-option -t "$session" status off
+fi
 if [[ ${AGENTC2_PREVIEW_CHECK_INVENTORY:-0} == 1 || ${AGENTC2_PREVIEW_CHECK_STOP:-0} == 1 ]]; then
   # The deployed stop only acts on a session that carries a provider option.
   tmux_cmd set-option -t "$session" @hq_provider codex
@@ -318,6 +332,11 @@ fi
 AGENTC2_PREVIEW_PTY_DIAGNOSTICS=1 "$executable" "${launch[@]}" >"$evidence/native.log" 2>&1 &
 pid=$!
 window=$(wait_window)
+if [[ ${AGENTC2_PREVIEW_CHECK_SSH_WORKTREE:-0} == 1 ]]; then
+  xdotool windowsize --sync "$window" 1100 1000
+  timeout 150 /usr/bin/python3 "$root/tests/rust-preview-worktree.py" "$window" "$evidence"
+  exit 0
+fi
 
 # Wait for a line the app itself reported. The renderer's diagnostics reach
 # stderr through `terminal_diagnostic`, which the probe redirects into
@@ -523,14 +542,21 @@ if [[ ${AGENTC2_PREVIEW_CHECK_WORKSPACE:-0} == 1 ]]; then
     awk '$1 == 5 && $12 == "Search" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
   xdotool mousemove --window "$window" "$search_x" "$search_y" click 1
   xdotool type --clearmodifiers 'LOCAL terminal'
-  wait_rendered 'Cached sessions shown: 1' "$evidence/workspace-searched.png" '285x540+0+110'
+  # The roster is scrollable; bring its status into view before OCR.
+  xdotool mousemove --window "$window" 150 400 click --repeat 6 5
+  sleep 0.2
+  wait_rendered 'Cached sessions shown: 1' "$evidence/workspace-searched.png" '285x480+0+110'
   [[ $(<"$evidence/rendered.txt") == *'Local fixture'* && $(<"$evidence/rendered.txt") != *'Primary fixture'* ]]
   read -r pin_x pin_y < <(preview_ocr "$evidence/workspace-searched.png" "" tsv |
     awk '$1 == 5 && $12 == "Pinned" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
   xdotool mousemove --window "$window" "$pin_x" "$pin_y" click 1
-  wait_rendered 'No matching cached sessions' "$evidence/workspace-no-matches.png" '285x540+0+110'
-  xdotool mousemove --window "$window" "$search_x" "$search_y" click 1 key ctrl+a BackSpace
-  wait_rendered 'Primary fixture' "$evidence/workspace-pinned.png" '285x540+0+110'
+  wait_rendered 'No matching cached sessions' "$evidence/workspace-no-matches.png" '285x480+0+110'
+  # The pinned checkbox has focus; Shift+Tab returns to the search field without
+  # relying on its old, now-scrolled coordinates.
+  xdotool key shift+Tab ctrl+a BackSpace
+  xdotool mousemove --window "$window" 150 400 click --repeat 6 5
+  sleep 0.2
+  wait_rendered 'Primary fixture' "$evidence/workspace-pinned.png" '285x480+0+110'
   [[ $(<"$evidence/rendered.txt") != *'Local fixture'* ]]
   if [[ ${AGENTC2_PREVIEW_CHECK_PIN_EXPORT:-0} == 1 ]]; then
     # The export control sits below the fold of the scrolling roster, so scroll it
@@ -541,6 +567,14 @@ if [[ ${AGENTC2_PREVIEW_CHECK_WORKSPACE:-0} == 1 ]]; then
     read -r export_x export_y < <(preview_ocr "$evidence/workspace-export-visible.png" "" tsv |
       awk '$1 == 5 && index($12, "Export") && $8 > 300 && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
     xdotool mousemove --window "$window" "$export_x" "$export_y" click 1
+    for _ in {1..150}; do
+      if [[ -f $export_copy ]]; then break; fi
+      sleep 0.2
+    done
+    [[ -f $export_copy ]]
+    # The status is above the scrolled roster. Bring it back into view after
+    # the file proves the native click reached the export command.
+    xdotool mousemove --window "$window" 150 400 click --repeat 12 4
     wait_rendered 'Workspace copy exported.' "$evidence/workspace-pin-export.png" '285x540+0+110'
     node - "$workspace" "$export_copy" <<'JS'
 const fs = require('node:fs');
@@ -615,6 +649,7 @@ assert.equal(fs.statSync(copy).mode & 0o777, 0o600);
 JS
     printf 'PASS packaged notes replacement preserves line breaks and leaves other fields unchanged\n'
   fi
+  xdotool mousemove --window "$window" 330 200 click 1
   printf 'PASS packaged offline roster combines search and pinned-only filtering\n'
 fi
 if [[ ${AGENTC2_PREVIEW_CHECK_CHAT:-0} == 1 ]]; then
@@ -637,9 +672,12 @@ if [[ ${AGENTC2_PREVIEW_CHECK_CHAT:-0} == 1 ]]; then
     xdotool type --clearmodifiers 'Package renamed'
     wait_rendered 'Check rename' "$evidence/chat-rename-typed.png"
     if [[ ${AGENTC2_PREVIEW_CHECK_CHAT_RENAME:-0} == 1 ]]; then
-      # Focus is in the title field; the next control is the Check rename button.
-      xdotool key Tab Return
-      # The answer wraps in the narrow sidebar, so check it one word at a time.
+      # The answer appears above the transcript, outside the scrolled editor.
+      # Submit using the visible button and scroll back to the answer.
+      read -r click_x click_y < <(preview_ocr "$evidence/chat-rename-typed.png" "" tsv |
+        awk '$1 == 5 && $12 == "Check" { x=int($7 + $9 / 2); y=int($8 + $10 / 2) } END { if (y) print x, y }')
+      xdotool mousemove --window "$window" "$click_x" "$click_y" click 1
+      xdotool mousemove --window "$window" 170 580 click --repeat 18 4
       wait_rendered 'Worker would store' "$evidence/chat-rename-accepted.png"
       [[ $(<"$evidence/rendered.txt") == *'Package'* ]]
       printf 'PASS packaged preview shows the deployed rename answer without writing the backup\n'
@@ -690,12 +728,14 @@ if [[ ${AGENTC2_PREVIEW_CHECK_CHAT:-0} == 1 ]]; then
     done
     printf 'PASS packaged Leptos preview reads saved v1 chat transcripts and reports pruning\n'
   fi
+  xdotool mousemove --window "$window" 330 200 click 1
 fi
 if [[ ${AGENTC2_PREVIEW_CHECK_INVENTORY:-0} == 1 && ${AGENTC2_PREVIEW_CHECK_ATTACH:-0} != 1 ]]; then
   xdotool mousemove --window "$window" 85 79 click 1
   wait_rendered 'Live tmux inventory' "$evidence/inventory.png"
   wait_rendered 'Managed' "$evidence/inventory.png"
   [[ $(<"$evidence/rendered.txt") == *"$session"* ]]
+  xdotool mousemove --window "$window" 330 200 click 1
   printf 'PASS packaged Leptos preview lists live managed tmux sessions\n'
 fi
 if [[ -n ${AGENTC2_COMPANION_BUILD:-} ]]; then

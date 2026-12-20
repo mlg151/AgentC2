@@ -38,6 +38,12 @@ fixtures.FROZEN_FILES = {name: (FROZEN / name).read_text(encoding="utf-8") for n
 
 
 class UpgradeAdapter(fixtures.FixtureAdapter):
+    def start(self):
+        result = super().start()
+        if preview := os.environ.get("AGENTC2_TEST_CHAT_PREVIEW"):
+            self.event("tool.completed", dict(name="fixture server", output=preview, isError=False), item_id="fixture-server")
+        return result
+
     def send(self, text, command_id):
         if text == "pending-upgrade":
             self.event("approval.requested", dict(requestId="upgrade-approval", action="Write", detail="Fixture approval"), "upgrade-turn")

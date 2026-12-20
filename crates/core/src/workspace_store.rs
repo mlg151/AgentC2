@@ -52,12 +52,12 @@
 //! within the app there is exactly one writer.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     fs::{File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 
@@ -85,6 +85,9 @@ const BACKUP_FILE: &str = "workspace.json.bak";
 const EXERCISE_JOURNAL: &str = "rust-exercises.json";
 const EXERCISE_MARKER: &str = "rust-exercises.initialized";
 const MAX_EXERCISE_BYTES: u64 = 16 * 1024 * 1024;
+const OPORDER_JOURNAL: &str = "rust-oporders.json";
+const OPORDER_MARKER: &str = "rust-oporders.initialized";
+const MAX_OPORDER_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Size ceiling for the writable path: the largest workspace the deployed
 /// model can represent (10,000 metadata entries of 20,000 UTF-16 notes each,
@@ -150,6 +153,12 @@ struct State {
     identity: Option<(u128, u64)>,
 }
 
+/// Live ownership check installed by the desktop at the shared settings-write
+/// boundary. It receives the current and projected settings and refuses unsafe
+/// route changes; a poisoned guard registry fails closed when read.
+pub type SettingsSaveGuard =
+    Arc<dyn Fn(&Value, &Value) -> Result<(), String> + Send + Sync + 'static>;
+
 /// The writable production workspace for one owned `workspace.json` path.
 pub struct WorkspaceStore {
     file: PathBuf,
@@ -157,6 +166,9 @@ pub struct WorkspaceStore {
     /// Held for the store's lifetime: the single-writer boundary.
     _lock: File,
     state: Mutex<State>,
+    settings_save_guard: RwLock<Option<SettingsSaveGuard>>,
+    pub(crate) loop_action_lock: tokio::sync::Mutex<()>,
+    exercise_dispatch: tokio::sync::Mutex<()>,
 }
 
 impl WorkspaceStore {
@@ -261,6 +273,9 @@ impl WorkspaceStore {
                 recovered,
                 identity,
             }),
+            settings_save_guard: RwLock::new(None),
+            loop_action_lock: tokio::sync::Mutex::new(()),
+            exercise_dispatch: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -269,12 +284,39 @@ impl WorkspaceStore {
         &self.file
     }
 
+    /// Install the live ownership check used by desktop IPC and companion
+    /// settings saves. The desktop installs it once during startup.
+    pub fn set_settings_save_guard(&self, guard: SettingsSaveGuard) -> io::Result<()> {
+        self.settings_save_guard
+            .write()
+            .map(|mut slot| *slot = Some(guard))
+            .map_err(|_| io::Error::other("Workspace settings guard lock poisoned"))
+    }
+
+    pub(crate) fn settings_save_guard(&self) -> Result<Option<SettingsSaveGuard>, String> {
+        self.settings_save_guard
+            .read()
+            .map(|slot| slot.clone())
+            .map_err(|_| "cannot verify active session ownership; reload before saving".into())
+    }
+
     /// The current document, unknown fields included.
     pub fn document(&self) -> io::Result<Value> {
         self.state
             .lock()
             .map(|state| state.document.clone())
             .map_err(|_| io::Error::other("Workspace store lock poisoned"))
+    }
+
+    pub(crate) fn configured_hosts(&self) -> io::Result<Vec<Value>> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Workspace store lock poisoned"))?;
+        Ok(state.document["settings"]["hosts"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default())
     }
 
     /// The current document serialized the way the deployed store writes it
@@ -544,8 +586,35 @@ impl WorkspaceStore {
     /// private exercise records or recovery markers in it or its backup.
     pub fn exercise_records(&self) -> io::Result<Vec<Value>> {
         let _lock = self.acquire_commit_lock()?;
-        self.check_exercise_isolation()?;
-        Ok(self.read_exercise_journal()?.unwrap_or_default())
+        let (_, legacy) = self.exercise_workspace_records()?;
+        let records = self.read_exercise_journal()?.unwrap_or_default();
+        Self::check_exercise_isolation(&legacy, &records)?;
+        Ok(records)
+    }
+
+    pub fn begin_exercise_dispatch(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+        self.exercise_dispatch
+            .try_lock()
+            .map_err(|_| "Exercise dispatch is in progress".into())
+    }
+
+    /// Read the active workspace's v1 exercise history alongside the Rust journal.
+    /// Both workspace generations reserve the legacy exercise and worktree IDs.
+    pub fn exercise_view(&self) -> io::Result<(Vec<Value>, bool, HashSet<String>)> {
+        let _lock = self.acquire_commit_lock()?;
+        let (mut records, reserved) = self.exercise_workspace_records()?;
+        let native = self.read_exercise_journal()?.unwrap_or_default();
+        let editable = Self::check_exercise_isolation(&reserved, &native).is_ok();
+        let mut ids = records
+            .iter()
+            .filter_map(|record| record["id"].as_str().map(str::to_owned))
+            .collect::<HashSet<_>>();
+        records.extend(
+            native
+                .into_iter()
+                .filter(|record| ids.insert(record["id"].as_str().unwrap_or_default().to_owned())),
+        );
+        Ok((records, editable, reserved))
     }
 
     /// Insert or compare-and-swap in the Rust-only journal. No fallback to an
@@ -559,10 +628,12 @@ impl WorkspaceStore {
             return Err(invalid_input("Invalid exercise record"));
         }
         let _lock = self.acquire_commit_lock()?;
-        self.check_exercise_isolation()?;
+        let (_, reserved) = self.exercise_workspace_records()?;
         let existing = self.read_exercise_journal()?;
         let first = existing.is_none();
         let mut records = existing.unwrap_or_default();
+        Self::check_exercise_isolation(&reserved, &records)?;
+        Self::check_exercise_isolation(&reserved, std::slice::from_ref(&next))?;
         if records
             .iter()
             .find(|record| record["id"].as_str() == Some(id))
@@ -599,8 +670,32 @@ impl WorkspaceStore {
         Ok(())
     }
 
-    fn check_exercise_isolation(&self) -> io::Result<()> {
-        for path in [&self.file, &self.directory.join(BACKUP_FILE)] {
+    fn check_exercise_isolation(reserved: &HashSet<String>, native: &[Value]) -> io::Result<()> {
+        if native
+            .iter()
+            .flat_map(Self::exercise_ids)
+            .any(|id| reserved.contains(id))
+        {
+            return Err(invalid_data(
+                "Exercise changes are unavailable: legacy exercise rows reserve an overlapping ID",
+            ));
+        }
+        Ok(())
+    }
+
+    fn exercise_ids(record: &Value) -> impl Iterator<Item = &str> {
+        std::iter::once(record)
+            .chain(record["contestants"].as_array().into_iter().flatten())
+            .filter_map(|row| row["id"].as_str())
+    }
+
+    fn exercise_workspace_records(&self) -> io::Result<(Vec<Value>, HashSet<String>)> {
+        let mut records = Vec::new();
+        let mut reserved = HashSet::new();
+        for (index, path) in [&self.file, &self.directory.join(BACKUP_FILE)]
+            .into_iter()
+            .enumerate()
+        {
             let bytes = match read_workspace_with_limit(path, MAX_WRITABLE_BYTES) {
                 Ok(bytes) => bytes,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -615,16 +710,28 @@ impl WorkspaceStore {
             if !document.is_object() {
                 return Err(unreadable());
             }
-            if document
-                .get("exercises")
-                .is_some_and(|rows| !rows.as_array().is_some_and(Vec::is_empty))
-            {
-                return Err(invalid_data(
-                    "Rust exercises are unavailable: the workspace or backup contains legacy exercise rows. No rows were imported or changed.",
-                ));
+            let Some(rows) = document.get("exercises") else {
+                continue;
+            };
+            let rows = rows.as_array().ok_or_else(unreadable)?;
+            reserved.extend(rows.iter().flat_map(Self::exercise_ids).map(str::to_owned));
+            if index == 0 {
+                let mut ids = HashSet::new();
+                records.extend(
+                    rows.iter()
+                        .filter_map(|row| {
+                            let id = row["id"].as_str()?;
+                            (row["version"] == 1
+                                && row["contestants"].is_array()
+                                && crate::worktree::valid_operation_id(id)
+                                && ids.insert(id))
+                            .then(|| row.clone())
+                        })
+                        .take(50),
+                );
             }
         }
-        Ok(())
+        Ok((records, reserved))
     }
 
     fn read_exercise_journal(&self) -> io::Result<Option<Vec<Value>>> {
@@ -667,6 +774,233 @@ impl WorkspaceStore {
         Ok(Some(records))
     }
 
+    /// Read the private OpOrder apply journal. A missing marker or a torn
+    /// journal is an error, never permission to repeat a possible host write.
+    pub fn oporder_apply_records(&self) -> io::Result<Vec<Value>> {
+        let _lock = self.acquire_commit_lock()?;
+        Ok(self.read_oporder_journal()?.unwrap_or_default())
+    }
+
+    fn oporder_prewrite_rejection(record: &Value) -> bool {
+        // These deployed helper errors are raised before oporder_sync enters
+        // its write/rollback block. Other errors do not prove that distinction.
+        matches!(
+            record["error"].as_str(),
+            Some("OpOrder preview is stale; preview again")
+                | Some(
+                    "OpOrder has unsupported conversions or remote conflicts; preview before syncing"
+                )
+        )
+    }
+
+    /// Persist a validated reviewed intent before the host sync. The settings
+    /// and conflict checks are repeated under the commit lock so the intent and
+    /// its CAS baselines describe the same workspace generation.
+    pub fn begin_oporder_apply(
+        &self,
+        previous: Option<&Value>,
+        settings: &Value,
+        conflict: &Value,
+        order: &Value,
+        revision: &str,
+    ) -> io::Result<Value> {
+        let id = order["id"]
+            .as_str()
+            .filter(|id| valid_id(id, 80))
+            .ok_or_else(|| invalid_input("Invalid OpOrder ID"))?;
+        if !valid_oporder_revision(revision) {
+            return Err(invalid_input("Invalid OpOrder preview revision"));
+        }
+        Self::settings_with_oporder(settings, order.clone())?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Workspace store lock poisoned"))?;
+        let _lock = self.acquire_commit_lock()?;
+        self.sync_external(&mut state)?;
+        if &state.document["settings"] != settings {
+            return Err(invalid_input("Workspace settings changed; preview again"));
+        }
+        if &state.document["opOrderConflicts"][id] != conflict {
+            return Err(invalid_input("OpOrder conflict changed; preview again"));
+        }
+        let existing = self.read_oporder_journal()?;
+        let first = existing.is_none();
+        let mut records = existing.unwrap_or_default();
+        if records
+            .iter()
+            .find(|record| record["id"].as_str() == Some(id))
+            != previous
+        {
+            return Err(invalid_input(
+                "OpOrder recovery record changed; refresh before acting",
+            ));
+        }
+        if let Some(previous) = previous {
+            // Only an applied record or an explicit pre-write rejection may be
+            // replaced by a new intent. Other unknown syncs may have partially
+            // written; a read-only preview cannot prove a new revision is safe.
+            match previous["state"].as_str() {
+                Some("applied") => {
+                    if previous["committed"] != true {
+                        let previous_next = Self::settings_with_oporder(
+                            &previous["settings"],
+                            previous["order"].clone(),
+                        )?;
+                        if state.document["settings"] != previous_next {
+                            return Err(invalid_input(
+                                "The earlier OpOrder apply has not been committed; recover its exact revision",
+                            ));
+                        }
+                    }
+                }
+                Some("unknown")
+                    if Self::oporder_prewrite_rejection(previous)
+                        && revision != previous["revision"].as_str().unwrap_or_default() => {}
+                _ => {
+                    return Err(invalid_input(
+                        "An uncertain OpOrder apply is still unresolved; recover its exact revision",
+                    ));
+                }
+            }
+        } else if records.len() >= 50 {
+            return Err(invalid_data("The OpOrder recovery journal is full"));
+        }
+        let record = json!({
+            "version": 1,
+            "id": id,
+            "order": order,
+            "revision": revision,
+            "settings": settings,
+            "conflict": conflict,
+            "state": "dispatching",
+            "reconciled": false,
+            "committed": false,
+            "result": Value::Null,
+            "observed": Value::Null,
+            "error": Value::Null
+        });
+        validate_oporder_apply_record(&record)?;
+        if previous.is_some() {
+            let position = records
+                .iter()
+                .position(|record| record["id"].as_str() == Some(id))
+                .ok_or_else(|| invalid_data("OpOrder recovery record disappeared"))?;
+            records[position] = record.clone();
+        } else {
+            records.insert(0, record.clone());
+        }
+        self.write_oporder_journal(&records, first)?;
+        Ok(record)
+    }
+
+    /// Advance an existing apply record without changing its reviewed intent.
+    /// Outcome updates may settle dispatching/unknown records or confirm an
+    /// applied record; they never authorize another host sync.
+    pub fn save_oporder_apply_record(&self, previous: &Value, next: Value) -> io::Result<()> {
+        validate_oporder_apply_record(&next)?;
+        if next["id"] != previous["id"]
+            || next["order"] != previous["order"]
+            || next["revision"] != previous["revision"]
+            || next["settings"] != previous["settings"]
+            || next.get("conflict") != previous.get("conflict")
+        {
+            return Err(invalid_input("OpOrder recovery intent changed"));
+        }
+        let allowed = matches!(
+            (previous["state"].as_str(), next["state"].as_str()),
+            (Some("dispatching"), Some("applied" | "unknown"))
+                | (Some("unknown"), Some("applied" | "unknown"))
+                | (Some("applied"), Some("applied"))
+        );
+        if !allowed {
+            return Err(invalid_input("Invalid OpOrder recovery transition"));
+        }
+        let id = next["id"].as_str().unwrap_or_default();
+        let _lock = self.acquire_commit_lock()?;
+        let mut records = self.read_oporder_journal()?.ok_or_else(|| {
+            invalid_data(
+                "OpOrder recovery journal or ownership marker is missing; no action was repeated",
+            )
+        })?;
+        let position = records
+            .iter()
+            .position(|record| record["id"].as_str() == Some(id))
+            .ok_or_else(|| invalid_data("OpOrder recovery record disappeared"))?;
+        if &records[position] != previous {
+            return Err(invalid_input(
+                "OpOrder recovery record changed; refresh before acting",
+            ));
+        }
+        records[position] = next;
+        self.write_oporder_journal(&records, false)
+    }
+
+    fn read_oporder_journal(&self) -> io::Result<Option<Vec<Value>>> {
+        let marker = self.directory.join(OPORDER_MARKER);
+        let journal = self.directory.join(OPORDER_JOURNAL);
+        let present = |path: &Path| match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => Ok(true),
+            Ok(_) => Err(invalid_data("OpOrder recovery journal path is unsafe")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        };
+        match (present(&marker)?, present(&journal)?) {
+            (false, false) => return Ok(None),
+            (true, true) => {}
+            _ => {
+                return Err(invalid_data(
+                    "OpOrder recovery journal or ownership marker is missing; no action was repeated",
+                ));
+            }
+        }
+        let invalid =
+            || invalid_data("OpOrder recovery journal is unreadable; no action was repeated");
+        if read_workspace_with_limit(&marker, 2)? != b"1\n" {
+            return Err(invalid());
+        }
+        let bytes = read_workspace_with_limit(&journal, MAX_OPORDER_BYTES)?;
+        let records: Vec<Value> = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if records.is_empty() || records.len() > 50 {
+            return Err(invalid());
+        }
+        let mut ids = HashSet::new();
+        for record in &records {
+            if validate_oporder_apply_record(record).is_err()
+                || !record["id"].as_str().is_some_and(|id| ids.insert(id))
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(Some(records))
+    }
+
+    fn write_oporder_journal(&self, records: &[Value], first: bool) -> io::Result<()> {
+        let bytes = serde_json::to_vec(records).map_err(io::Error::other)?;
+        if bytes.len() as u64 > MAX_OPORDER_BYTES {
+            return Err(invalid_data("The OpOrder recovery journal is full"));
+        }
+        if first {
+            // Ownership must be durable before the first intent. If this write
+            // is interrupted, the marker-only state fails closed on restart.
+            write_atomic(
+                &self.directory,
+                &self.directory.join(OPORDER_MARKER),
+                b"1\n",
+            )?;
+            #[cfg(unix)]
+            File::open(&self.directory)?.sync_all()?;
+        }
+        write_atomic(
+            &self.directory,
+            &self.directory.join(OPORDER_JOURNAL),
+            &bytes,
+        )?;
+        #[cfg(unix)]
+        File::open(&self.directory)?.sync_all()?;
+        Ok(())
+    }
+
     /// Commit a reviewed settings transition only while its starting state is current.
     pub fn save_reviewed_settings(&self, previous: &Value, settings: &Value) -> io::Result<()> {
         validate_settings(settings)?;
@@ -674,6 +1008,7 @@ impl WorkspaceStore {
             if &document["settings"] != previous {
                 return Err(invalid_input("Workspace settings changed; preview again"));
             }
+            retain_cached_units_for_settings(document, Some(previous), Some(settings));
             document["settings"] = settings.clone();
             Ok(())
         })
@@ -686,6 +1021,28 @@ impl WorkspaceStore {
         settings: Option<&Value>,
         order: &Value,
         conflict: Option<&str>,
+    ) -> io::Result<()> {
+        self.save_oporder_state_inner(previous, settings, order, conflict, None)
+    }
+
+    /// Complete a reviewed OpOrder apply without clearing a newer conflict.
+    pub fn save_oporder_apply_state(
+        &self,
+        previous: &Value,
+        settings: Option<&Value>,
+        order: &Value,
+        expected_conflict: &Value,
+    ) -> io::Result<()> {
+        self.save_oporder_state_inner(previous, settings, order, None, Some(expected_conflict))
+    }
+
+    fn save_oporder_state_inner(
+        &self,
+        previous: &Value,
+        settings: Option<&Value>,
+        order: &Value,
+        conflict: Option<&str>,
+        expected_conflict: Option<&Value>,
     ) -> io::Result<()> {
         if let Some(settings) = settings {
             validate_settings(settings)?;
@@ -701,6 +1058,11 @@ impl WorkspaceStore {
         self.commit(|document| {
             if &document["settings"] != previous {
                 return Err(invalid_input("Workspace settings changed; preview again"));
+            }
+            if expected_conflict.is_some_and(|expected| {
+                &document["opOrderConflicts"][id] != expected
+            }) {
+                return Err(invalid_input("OpOrder conflict changed; refresh before acting"));
             }
             if let Some(settings) = settings { document["settings"] = settings.clone(); }
             let conflicts = document.as_object_mut().unwrap().entry("opOrderConflicts").or_insert_with(|| json!({})).as_object_mut().ok_or_else(|| invalid_data("Invalid OpOrder conflicts"))?;
@@ -890,10 +1252,41 @@ impl WorkspaceStore {
     /// edits like any other live session. Identical rows are a no-op: the
     /// file is only written when the inventory actually changed.
     pub fn sync_cached_units(&self, host_id: &str, rows: Vec<Value>) -> io::Result<()> {
+        self.merge_cached_units(host_id, rows, |_| false)
+    }
+
+    /// Keep inventory rows owned by a different source in the same commit.
+    pub(crate) fn merge_cached_units(
+        &self,
+        host_id: &str,
+        rows: Vec<Value>,
+        retain: impl Fn(&Value) -> bool,
+    ) -> io::Result<()> {
+        self.merge_cached_units_if(host_id, rows, retain, |_| true)
+    }
+
+    pub(crate) fn merge_cached_units_if(
+        &self,
+        host_id: &str,
+        mut rows: Vec<Value>,
+        retain: impl Fn(&Value) -> bool,
+        accept: impl FnOnce(&Value) -> bool,
+    ) -> io::Result<()> {
         if !valid_id(host_id, 80) {
             return Err(invalid_data("Invalid cached theater inventory"));
         }
         self.commit(|document| {
+            if !accept(document) {
+                return Err(invalid_data("Inventory host changed"));
+            }
+            let mut units = document
+                .get("cachedUnits")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(previous) = units.get(host_id).and_then(Value::as_array) {
+                rows.extend(previous.iter().filter(|row| retain(row)).cloned());
+            }
             // A tombstoned key must never re-enter the cache: a stale
             // inventory reply (a host answered before the deletion landed)
             // cannot resurrect a deleted session in the live roster.
@@ -918,11 +1311,6 @@ impl WorkspaceStore {
                     })
                     .collect()
             };
-            let mut units = document
-                .get("cachedUnits")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
             if units.get(host_id).and_then(Value::as_array) == Some(&rows) {
                 return Ok(());
             }
@@ -1086,6 +1474,99 @@ impl WorkspaceStore {
             Err(error) => Err(error),
         }
     }
+}
+
+fn valid_oporder_revision(revision: &str) -> bool {
+    revision.len() == 64
+        && revision
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn valid_oporder_observation(observed: &Value, order: &Value, require_unchanged: bool) -> bool {
+    observed["ready"] == true
+        && observed["repository"].as_str().is_some()
+        && observed["repository"] == order["repository"]
+        && observed["revision"]
+            .as_str()
+            .is_some_and(valid_oporder_revision)
+        && observed["unsupported"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+        && observed["changes"].as_array().is_some_and(|rows| {
+            rows.iter().all(|row| {
+                row["path"].as_str().is_some_and(|path| !path.is_empty())
+                    && matches!(
+                        row["status"].as_str(),
+                        Some("unchanged" | "create" | "update" | "remove")
+                    )
+                    && (!require_unchanged || row["status"] == "unchanged")
+            })
+        })
+}
+
+fn validate_oporder_apply_record(record: &Value) -> io::Result<()> {
+    let invalid = || invalid_data("Invalid OpOrder recovery record");
+    // Records from the earlier unreleased schema may omit the baseline. They
+    // remain readable, but completion without a baseline is refused.
+    if record["version"] != 1
+        || !record["id"].as_str().is_some_and(|id| valid_id(id, 80))
+        || record["order"]["id"] != record["id"]
+        || record["order"]["enabled"] != true
+        || !record["revision"]
+            .as_str()
+            .is_some_and(valid_oporder_revision)
+        || !record["settings"].is_object()
+        || record
+            .get("conflict")
+            .is_some_and(|conflict| !conflict.is_null() && !conflict.is_object())
+        || (!record["result"].is_null() && !record["result"].is_object())
+        || !record["reconciled"].is_boolean()
+        || !record["committed"].is_boolean()
+        || !matches!(
+            record["state"].as_str(),
+            Some("dispatching" | "applied" | "unknown")
+        )
+    {
+        return Err(invalid());
+    }
+    WorkspaceStore::settings_with_oporder(&record["settings"], record["order"].clone())
+        .map_err(|_| invalid())?;
+    match record["state"].as_str() {
+        Some("dispatching") => {
+            if record["reconciled"] != false
+                || record["committed"] != false
+                || !record["result"].is_null()
+                || !record["observed"].is_null()
+                || !record["error"].is_null()
+            {
+                return Err(invalid());
+            }
+        }
+        Some("applied") => {
+            if record["reconciled"] != true
+                || !valid_oporder_observation(&record["observed"], &record["order"], true)
+                || !record["error"].is_null()
+            {
+                return Err(invalid());
+            }
+        }
+        Some("unknown") => {
+            let reconciled = record["reconciled"] == true;
+            if record["committed"] != false
+                || record["error"]
+                    .as_str()
+                    .is_none_or(|error| error.is_empty())
+                || (reconciled
+                    && !valid_oporder_observation(&record["observed"], &record["order"], false))
+                || (!reconciled && !record["observed"].is_null())
+            {
+                return Err(invalid());
+            }
+        }
+        _ => return Err(invalid()),
+    }
+    Ok(())
 }
 
 /// (mtime, size) of the main file: the cheap external-change detector. mtime
@@ -1817,7 +2298,7 @@ fn js_text(value: &Value, max: usize) -> Result<(), io::Error> {
 
 /// `Number(value)` as an integer in range, accepting the numeric strings the
 /// deployed coercion accepts ("2222" -> 2222, " 22 " -> 22, "1e2" -> 100).
-pub(crate) fn js_port(value: Option<&Value>) -> Option<u16> {
+pub fn host_port(value: Option<&Value>) -> Option<u16> {
     let number = match value? {
         Value::Number(number) => number.as_f64()?,
         Value::String(text) => text.trim().parse::<f64>().ok()?,
@@ -2083,7 +2564,7 @@ pub(crate) fn validate_settings(settings: &Value) -> io::Result<()> {
                 "Use an SSH config alias or user@hostname for the host target",
             ));
         }
-        js_port(host.get("port"))
+        host_port(host.get("port"))
             .map(|_| ())
             .ok_or_else(|| invalid_data("SSH port must be between 1 and 65535"))?;
     }
@@ -2738,11 +3219,80 @@ fn validate_cached_units(units: &Value) -> io::Result<()> {
     Ok(())
 }
 
-/// Resolve the deployed workspace file the same way the Electron main process
-/// and the `--discover-workspace` mode do: an explicit `AGENTC2_DATA_DIR`,
-/// then `AGENT_HQ_DATA_DIR`, then the platform configuration roots in the
-/// packaged and legacy application names.
+/// The deployed `connectionKey`: local hosts share one identity; SSH hosts
+/// are keyed by target and port. This is also the cache-retention boundary
+/// used by peer sync and reviewed settings writes.
+fn connection_key(host: &Value) -> String {
+    if host.get("kind").and_then(Value::as_str) == Some("local") {
+        return "local".to_owned();
+    }
+    let target = host
+        .get("target")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let port = host_port(host.get("port")).map_or(0, u64::from);
+    format!("ssh/{target}/{port}")
+}
+
+fn host_connection_keys(settings: Option<&Value>) -> HashMap<String, String> {
+    let mut keys = HashMap::new();
+    if let Some(hosts) = settings
+        .and_then(|settings| settings.get("hosts"))
+        .and_then(Value::as_array)
+    {
+        for host in hosts {
+            if let Some(id) = host.get("id").and_then(Value::as_str) {
+                keys.insert(id.to_owned(), connection_key(host));
+            }
+        }
+    }
+    keys
+}
+
+/// Drop cached units whose host disappeared or whose connection changed.
+/// Disabling a host without changing its connection deliberately retains the
+/// rows, matching the deployed writer's offline inventory behavior.
+pub(crate) fn retain_cached_units_for_settings(
+    candidate: &mut Value,
+    previous: Option<&Value>,
+    settings: Option<&Value>,
+) {
+    let old_connections = host_connection_keys(previous);
+    let new_connections = host_connection_keys(settings);
+    if let Some(units) = candidate
+        .get_mut("cachedUnits")
+        .and_then(Value::as_object_mut)
+    {
+        units.retain(|host_id, _| {
+            match (old_connections.get(host_id), new_connections.get(host_id)) {
+                (Some(old), Some(next)) => old == next,
+                _ => false,
+            }
+        });
+    }
+}
+
+const PREVIEW_WORKSPACE_DIRECTORIES: [&str; 4] = ["AgentC2", "agentc2", "agent-hq", "Agent HQ"];
+const DEPLOYED_WORKSPACE_DIRECTORIES: [&str; 3] = ["agentc2", "agent-hq", "Agent HQ"];
+
+/// Resolve the workspace for the preview, including its historical directory.
 pub fn discover(app_data: Option<&Path>, overrides: [Option<OsString>; 2]) -> io::Result<PathBuf> {
+    discover_in(app_data, overrides, &PREVIEW_WORKSPACE_DIRECTORIES)
+}
+
+/// Resolve the existing workspace in the installed Electron app's order.
+pub fn discover_deployed(
+    app_data: Option<&Path>,
+    overrides: [Option<OsString>; 2],
+) -> io::Result<PathBuf> {
+    discover_in(app_data, overrides, &DEPLOYED_WORKSPACE_DIRECTORIES)
+}
+
+fn discover_in(
+    app_data: Option<&Path>,
+    overrides: [Option<OsString>; 2],
+    names: &[&str],
+) -> io::Result<PathBuf> {
     const FILE: &str = "workspace.json";
     if let Some(directory) = overrides
         .into_iter()
@@ -2753,8 +3303,7 @@ pub fn discover(app_data: Option<&Path>, overrides: [Option<OsString>; 2]) -> io
         return Ok(PathBuf::from(directory).join(FILE));
     }
     if let Some(base) = app_data {
-        // Packaged name first; also accept the source checkout's app.getName().
-        for name in ["AgentC2", "agentc2", "agent-hq", "Agent HQ"] {
+        for name in names {
             let path = base.join(name).join(FILE);
             match path.symlink_metadata() {
                 Ok(_) => return Ok(path),
@@ -2779,6 +3328,29 @@ pub fn discover_writable(
     app_data: Option<&Path>,
     overrides: [Option<OsString>; 2],
 ) -> io::Result<PathBuf> {
+    discover_writable_in(app_data, overrides, &PREVIEW_WORKSPACE_DIRECTORIES)
+}
+
+/// The installed Electron app uses the package name for its user-data root
+/// and falls back to the two legacy product directories. Keep that order
+/// even when a previous Rust preview created a separate `AgentC2` directory.
+pub fn discover_deployed_writable(
+    app_data: Option<&Path>,
+    overrides: [Option<OsString>; 2],
+) -> io::Result<PathBuf> {
+    match discover_deployed(app_data, overrides.clone()) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            discover_writable_in(app_data, overrides, &DEPLOYED_WORKSPACE_DIRECTORIES)
+        }
+        existing => existing,
+    }
+}
+
+fn discover_writable_in(
+    app_data: Option<&Path>,
+    overrides: [Option<OsString>; 2],
+    names: &[&str],
+) -> io::Result<PathBuf> {
     const FILE: &str = "workspace.json";
     const BACKUP: &str = "workspace.json.bak";
     if let Some(directory) = overrides
@@ -2796,8 +3368,7 @@ pub fn discover_writable(
             "No deployed workspace found; use --workspace-snapshot to select a copy",
         ));
     };
-    // Packaged name first; also accept the source checkout's app.getName().
-    for name in ["AgentC2", "agentc2", "agent-hq", "Agent HQ"] {
+    for name in names {
         let directory = base.join(name);
         for file in [directory.join(FILE), directory.join(BACKUP)] {
             match file.symlink_metadata() {
@@ -2809,7 +3380,7 @@ pub fn discover_writable(
     }
     // True first launch: the primary directory, where the store creates the
     // deployed default shape.
-    Ok(base.join("AgentC2").join(FILE))
+    Ok(base.join(names[0]).join(FILE))
 }
 
 #[cfg(test)]
@@ -2834,6 +3405,10 @@ mod tests {
             std::fs::read(&backup).unwrap(),
         ];
         assert!(store.exercise_records().unwrap().is_empty());
+        assert_eq!(
+            store.exercise_view().unwrap(),
+            (Vec::new(), true, HashSet::new())
+        );
         let phases = [
             json!({"contestants":[{"state":"launching","dispatchAttempt":true}]}),
             json!({"contestants":[{"state":"launched","evidence":{"checking":"pending"}}]}),
@@ -2890,11 +3465,20 @@ const old = require(path.join(source, 'exercises.cjs')).createExercises({
             }
         }
         let mut legacy: Value = serde_json::from_slice(&original[1]).unwrap();
-        legacy["exercises"] = json!([expected[0]]);
+        let deployed = json!({"version": 1, "id":"f".repeat(32), "hostId":"local", "title":"Saved Electron exercise", "state":"running", "contestants":[{"id":"e".repeat(32),"state":"launched","markedComplete":true,"evidence":{"revision":"d".repeat(64),"test":null}}]});
+        legacy["exercises"] = json!([deployed, expected[0]]);
         let mixed = serde_json::to_vec(&legacy).unwrap();
         for (index, snapshot) in [&primary, &backup].into_iter().enumerate() {
             std::fs::write(snapshot, &mixed).unwrap();
             let store = WorkspaceStore::open(&primary).unwrap();
+            let mut visible = expected.clone();
+            if index == 0 {
+                visible.insert(0, deployed.clone());
+            }
+            let (records, editable, reserved) = store.exercise_view().unwrap();
+            assert_eq!(records, visible);
+            assert!(!editable);
+            assert!(reserved.contains(deployed["id"].as_str().unwrap()));
             assert!(
                 store
                     .exercise_records()
@@ -2916,6 +3500,32 @@ const old = require(path.join(source, 'exercises.cjs')).createExercises({
             drop(store);
             std::fs::write(snapshot, &original[index]).unwrap();
         }
+        legacy["exercises"] = json!([deployed]);
+        let deployed_bytes = serde_json::to_vec(&legacy).unwrap();
+        std::fs::write(&primary, &deployed_bytes).unwrap();
+        std::fs::write(&backup, &deployed_bytes).unwrap();
+        let store = WorkspaceStore::open(&primary).unwrap();
+        let (records, editable, reserved) = store.exercise_view().unwrap();
+        assert!(editable);
+        assert_eq!(&records[0], &deployed);
+        assert_eq!(&records[1..], expected.as_slice());
+        assert!(reserved.contains(deployed["id"].as_str().unwrap()));
+        let mut candidate = json!({"version":1,"id":"d".repeat(32),"contestants":[{"id":deployed["contestants"][0]["id"],"state":"queued"}]});
+        let candidate_id = candidate["id"].as_str().unwrap().to_owned();
+        assert!(
+            store
+                .save_exercise(&candidate_id, None, candidate.clone())
+                .is_err()
+        );
+        candidate["contestants"][0]["id"] = json!("8".repeat(32));
+        let mut with_candidate = expected.clone();
+        with_candidate.insert(0, candidate.clone());
+        store.save_exercise(&candidate_id, None, candidate).unwrap();
+        assert_eq!(std::fs::read(&primary).unwrap(), deployed_bytes);
+        assert_eq!(std::fs::read(&backup).unwrap(), deployed_bytes);
+        drop(store);
+        std::fs::write(&primary, &original[0]).unwrap();
+        std::fs::write(&backup, &original[1]).unwrap();
         let store = WorkspaceStore::open(&primary).unwrap();
         let pending = &expected[0];
         let mut acknowledged = pending.clone();
@@ -2927,7 +3537,7 @@ const old = require(path.join(source, 'exercises.cjs')).createExercises({
         assert!(interrupted.is_err());
         drop(store);
         let store = WorkspaceStore::open(&primary).unwrap();
-        assert_eq!(store.exercise_records().unwrap(), expected);
+        assert_eq!(store.exercise_records().unwrap(), with_candidate);
         std::fs::write(&journal, b"torn").unwrap();
         assert!(store.exercise_records().is_err());
         // This removes only the test-owned disposable journal, not a real user's file.
@@ -2943,6 +3553,47 @@ const old = require(path.join(source, 'exercises.cjs')).createExercises({
         assert!(
             store
                 .save_exercise(contender["id"].as_str().unwrap(), None, contender.clone())
+                .is_err()
+        );
+        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn oporder_journal_stays_private_and_fails_closed_when_torn() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("workspace.json");
+        let backup = dir.path().join(BACKUP_FILE);
+        let journal = dir.path().join(OPORDER_JOURNAL);
+        let store = WorkspaceStore::open(&primary).unwrap();
+        let before = [std::fs::read(&primary).ok(), std::fs::read(&backup).ok()];
+        let settings = store.current_document().unwrap()["settings"].clone();
+        let order = json!({"version":1,"id":"fixture","hostId":"default","repository":"/tmp","instructions":"reviewed","mcp":[],"enabled":true});
+        let revision = "a".repeat(64);
+        let record = store
+            .begin_oporder_apply(None, &settings, &Value::Null, &order, &revision)
+            .unwrap();
+        assert_eq!(record["state"], "dispatching");
+        assert_eq!(store.oporder_apply_records().unwrap(), vec![record]);
+        assert_eq!(
+            before,
+            [std::fs::read(&primary).ok(), std::fs::read(&backup).ok()]
+        );
+        drop(store);
+
+        std::fs::write(&journal, b"torn").unwrap();
+        let store = WorkspaceStore::open(&primary).unwrap();
+        assert!(store.oporder_apply_records().is_err());
+        std::fs::remove_file(&journal).unwrap();
+        assert!(
+            store
+                .oporder_apply_records()
+                .unwrap_err()
+                .to_string()
+                .contains("ownership marker is missing")
+        );
+        assert!(
+            store
+                .begin_oporder_apply(None, &settings, &Value::Null, &order, &revision)
                 .is_err()
         );
         assert!(!journal.exists());
@@ -3216,6 +3867,33 @@ const old = require(path.join(source, 'exercises.cjs')).createExercises({
         assert_eq!(
             discover_writable(Some(base), [Some(override_dir.clone().into()), None]).unwrap(),
             override_dir.join("workspace.json")
+        );
+    }
+
+    #[test]
+    fn installed_discovery_keeps_the_workspace_electron_would_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let primary = base.join("agentc2/workspace.json");
+        let legacy = base.join("agent-hq/workspace.json");
+        std::fs::create_dir(primary.parent().unwrap()).unwrap();
+        std::fs::write(primary.with_file_name(BACKUP_FILE), b"{}").unwrap();
+        assert_eq!(
+            discover_deployed_writable(Some(base), [None, None]).unwrap(),
+            primary
+        );
+
+        std::fs::create_dir(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, b"{}").unwrap();
+        assert_eq!(
+            discover_deployed_writable(Some(base), [None, None]).unwrap(),
+            legacy
+        );
+
+        std::fs::write(&primary, b"{}").unwrap();
+        assert_eq!(
+            discover_deployed_writable(Some(base), [None, None]).unwrap(),
+            primary
         );
     }
 
@@ -3511,6 +4189,51 @@ const old = require(path.join(source, 'exercises.cjs')).createExercises({
         let mut fresh = current.clone();
         fresh["notifications"] = json!(true);
         store.save_reviewed_settings(&current, &fresh).unwrap();
+    }
+
+    #[test]
+    fn reviewed_settings_retain_only_unchanged_host_connections() {
+        let (_dir, store) = test_store();
+        let mut current = store.document().unwrap()["settings"].clone();
+        current["hosts"] = json!([
+            {"id":"local", "name":"Local", "kind":"local", "enabled":true},
+            {"id":"ssh", "name":"SSH", "kind":"ssh", "target":"old.invalid", "port":22, "enabled":true},
+            {"id":"ssh-string", "name":"SSH string", "kind":"ssh", "target":"string.invalid", "port":"22", "enabled":true},
+        ]);
+        let row = |host: &str, id: &str| {
+            json!({
+                "key": format!("{host}/tmux:{id}"),
+                "id": id,
+                "provider": "terminal",
+                "kind": "external-tmux",
+            })
+        };
+        store
+            .commit_transaction(|document| {
+                document["settings"] = current.clone();
+                document["cachedUnits"] = json!({
+                    "local": [row("local", "hq-abcdef012345")],
+                    "ssh": [row("ssh", "hq-111111111111")],
+                    "ssh-string": [row("ssh-string", "hq-222222222222")],
+                });
+                Ok(())
+            })
+            .unwrap();
+
+        let mut draft = current.clone();
+        // Disabling without moving the connection retains offline inventory;
+        // retargeting the SSH host must detach its old cache.
+        draft["hosts"][0]["enabled"] = json!(false);
+        draft["hosts"][1]["target"] = json!("new.invalid");
+        store.save_reviewed_settings(&current, &draft).unwrap();
+
+        let document = store.document().unwrap();
+        assert!(document["cachedUnits"].get("local").is_some());
+        assert!(document["cachedUnits"].get("ssh").is_none());
+        assert!(document["cachedUnits"].get("ssh-string").is_some());
+        assert_eq!(document["cachedUnits"].as_object().unwrap().len(), 2);
+        assert_eq!(document["settings"]["hosts"][0]["enabled"], false);
+        assert_eq!(document["settings"]["hosts"][1]["target"], "new.invalid");
     }
 
     #[test]

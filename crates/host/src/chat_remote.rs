@@ -231,7 +231,7 @@ pub(crate) fn run_output(
     failure: &str,
     mut configure: impl FnMut(&mut Command),
 ) -> io::Result<Vec<u8>> {
-    let mut command = Command::new(&invocation.binary);
+    let mut command = agentc2_core::host_process::command(&invocation.binary);
     command
         .args(&invocation.args)
         .stdin(Stdio::piped())

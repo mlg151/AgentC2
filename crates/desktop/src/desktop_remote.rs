@@ -20,6 +20,11 @@ impl DesktopRemote {
         let control = open(directory, send)
             .map(Arc::new)
             .map_err(|e| format!("Could not open saved remote access settings: {e}"));
+        if let Err(error) = &control
+            && std::env::var_os("AGENTC2_PREVIEW_PTY_DIAGNOSTICS").as_deref() == Some("1".as_ref())
+        {
+            eprintln!("desktop remote access: {error}");
+        }
         (Self { control }, recv)
     }
 

@@ -10,10 +10,40 @@ use serde_json::{Value, json};
 #[cfg(not(target_os = "linux"))]
 const UNSUPPORTED: &str = "Isolated worktree launches are only available on Linux";
 
-use agentc2_core::terminal::Route;
+use agentc2_core::{companion_gateway::WorktreeRead, terminal::Route};
 pub(super) use agentc2_host::worktree_remote::Action;
 
-const SSH_GAP: &str = "SSH isolated launch and companion worktree dispatch are unavailable in this build; use a local route.";
+pub(super) fn phone_review(
+    ssh: Option<(String, u16)>,
+    action: WorktreeRead,
+    payload: Value,
+) -> Result<Value, String> {
+    use agentc2_host::worktree_remote;
+    let (action, method) = match action {
+        WorktreeRead::List => (Action::List, "list"),
+        WorktreeRead::Files => (Action::Files, "files"),
+        WorktreeRead::Detail => (Action::Detail, "detail"),
+        WorktreeRead::Inspect => (Action::Inspect, "inspect"),
+    };
+    if let Some((target, port)) = ssh {
+        return worktree_remote::request(&target, port, action, &payload);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Use the same bounded, isolated host review as SSH, without an SSH connection.
+        let input = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
+        let mut response = worktree_remote::serve(worktree_remote::protocol(), method, &*input);
+        if let Some(error) = response["error"].as_str() {
+            return Err(error.to_owned());
+        }
+        Ok(response["result"].take())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = method;
+        Err("Local worktree review requires Linux".to_owned())
+    }
+}
 
 /// The hunk mutation binds to the session that demonstrably carries the
 /// record: the named session must exist on the selected route and its
@@ -49,7 +79,9 @@ pub(super) async fn assert_hunk_owner(
 pub(super) fn require_local(route: Route<'_>) -> Result<(), String> {
     match route {
         Route::Local => Ok(()),
-        Route::Ssh { .. } => Err(SSH_GAP.to_owned()),
+        Route::Ssh { .. } => {
+            Err("This worktree action requires a local execution host.".to_owned())
+        }
     }
 }
 
@@ -110,7 +142,7 @@ fn service() -> Result<agentc2_host::worktree::Service, String> {
 /// so the caller must not create a second one. A retry re-runs this call,
 /// which only reads state: an uncertain mutation is never replayed.
 #[allow(clippy::too_many_arguments)]
-pub fn prepare_launch(
+pub(super) fn prepare_payload(
     operation_id: &str,
     worktree: &Value,
     provider: &str,
@@ -118,40 +150,35 @@ pub fn prepare_launch(
     preset: Option<&Value>,
     instructions: &str,
     transport: &str,
-) -> Result<Value, String> {
+) -> Value {
+    json!({
+        "operationId": operation_id,
+        "repository": worktree.get("repository").cloned().unwrap_or(Value::Null),
+        "baseRef": worktree.get("baseRef").cloned().unwrap_or(Value::Null),
+        "slug": worktree.get("slug").cloned().unwrap_or(Value::Null),
+        "provider": provider,
+        "title": title,
+        "preset": preset.cloned().unwrap_or(Value::Null),
+        "instructions": instructions,
+        "transport": transport,
+        "sitrep": worktree.get("sitrep").cloned().unwrap_or(Value::Null),
+        "expectedWorktreeRevision": worktree
+            .get("expectedWorktreeRevision")
+            .cloned()
+            .unwrap_or(Value::Null),
+        "recoverSitrep": worktree.get("recoverSitrep").cloned().unwrap_or(Value::Null),
+        "rustExerciseId": worktree.get("rustExerciseId").cloned().unwrap_or(Value::Null),
+    })
+}
+
+pub(super) fn prepare_launch(payload: &Value) -> Result<Value, String> {
     #[cfg(target_os = "linux")]
     {
-        let payload = json!({
-            "operationId": operation_id,
-            "repository": worktree.get("repository").cloned().unwrap_or(Value::Null),
-            "baseRef": worktree.get("baseRef").cloned().unwrap_or(Value::Null),
-            "slug": worktree.get("slug").cloned().unwrap_or(Value::Null),
-            "provider": provider,
-            "title": title,
-            "preset": preset.cloned().unwrap_or(Value::Null),
-            "instructions": instructions,
-            "transport": transport,
-            "sitrep": worktree.get("sitrep").cloned().unwrap_or(Value::Null),
-            "expectedWorktreeRevision": worktree
-                .get("expectedWorktreeRevision")
-                .cloned()
-                .unwrap_or(Value::Null),
-            "recoverSitrep": worktree.get("recoverSitrep").cloned().unwrap_or(Value::Null),
-            "rustExerciseId": worktree.get("rustExerciseId").cloned().unwrap_or(Value::Null),
-        });
-        service()?.prepare(&payload)
+        service()?.prepare(payload)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (
-            operation_id,
-            worktree,
-            provider,
-            title,
-            preset,
-            instructions,
-            transport,
-        );
+        let _ = payload;
         Err(UNSUPPORTED.to_owned())
     }
 }
@@ -212,12 +239,11 @@ fn reconcile_terminal_exercise(
     {
         return Err("Contestant ownership could not be verified; no launch was replayed".into());
     }
-    if record["state"] == "ready" {
-        let name = record["name"].as_str().ok_or("Invalid worktree name")?;
-        service.confirm(&json!({"operationId": operation, "name": name}))?; // Exact active tmux identity only.
-    } else if record["state"] != "launched" {
+    if record["state"] != "ready" && record["state"] != "launched" {
         return Err("Contestant dispatch is unresolved; no launch was replayed".into());
     }
+    let name = record["name"].as_str().ok_or("Invalid worktree name")?;
+    service.confirm(&json!({"operationId": operation, "name": name}))?; // Exact active tmux identity only.
     Ok(Some(record["name"].clone()))
 }
 
@@ -355,6 +381,96 @@ mod ownership_proof {
             assert!(error.contains("without a worker receipt"));
             assert_eq!(reopened.load_record(&id).unwrap(), Some(record.clone()));
         }
+    }
+
+    #[test]
+    fn launched_exercise_reconciliation_requires_live_tmux_identity() {
+        use std::process::Command;
+
+        let _serial = crate::session_ops::tmux_env::lock();
+        let scratch = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("TMUX_TMPDIR");
+        // SAFETY: the shared lock serialises environment changes, and the
+        // previous value is restored before returning.
+        unsafe { std::env::set_var("TMUX_TMPDIR", scratch.path()) };
+        let repo = scratch.path().join("repository");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "AgentC2 fixture"]);
+        git(&["config", "user.email", "fixture@example.invalid"]);
+        std::fs::write(repo.join("README.md"), "fixture\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-qm", "Base"]);
+
+        let service = agentc2_host::worktree::Service::open(scratch.path().join("owned"));
+        let operation = "a".repeat(32);
+        let exercise = "b".repeat(32);
+        let payload = json!({
+            "operationId": operation.clone(),
+            "repository": repo.to_string_lossy(),
+            "baseRef": "HEAD",
+            "slug": "task",
+            "provider": "codex",
+            "title": "task",
+            "preset": null,
+            "instructions": "",
+            "transport": "terminal",
+            "rustExerciseId": exercise.clone(),
+            "expectedWorktreeRevision": "absent"
+        });
+        let prepared = service.prepare(&payload).unwrap();
+        let record = prepared["worktree"].clone();
+        let name = record["name"].as_str().unwrap().to_owned();
+        let path = record["path"].as_str().unwrap().to_owned();
+        let tmux = |args: &[&str]| {
+            let output = Command::new("tmux")
+                .args(args)
+                .env_remove("TMUX")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "tmux {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        tmux(&["new-session", "-d", "-s", &name, "sleep", "300"]);
+        tmux(&["set-option", "-t", &name, "@hq_worktree", &operation]);
+        tmux(&["set-option", "-t", &name, "@hq_cwd", &path]);
+        service
+            .confirm(&json!({"operationId": operation.clone(), "name": name.clone()}))
+            .unwrap();
+        tmux(&["kill-session", "-t", &name]);
+
+        let result = reconcile_terminal_exercise(
+            &service,
+            &exercise,
+            &operation,
+            &record["repository"],
+            &record["baseCommit"],
+            &record["provider"],
+        );
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("TMUX_TMPDIR", value),
+                None => std::env::remove_var("TMUX_TMPDIR"),
+            }
+        }
+        let error = result.unwrap_err();
+        assert!(error.contains("Exact managed tmux session"), "{error}");
     }
 
     /// The hunk mutation binds to the session carrying the record: a session

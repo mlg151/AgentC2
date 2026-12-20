@@ -1373,6 +1373,96 @@ async fn send_request(socket: &mut Socket, value: Value) -> Value {
 }
 
 #[tokio::test]
+async fn phone_settings_save_shares_workspace_validation_and_ledger() {
+    use agentc2_core::workspace_store::WorkspaceStore;
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(WorkspaceStore::open(&directory.path().join("workspace.json")).unwrap());
+    let (access, cookie) = access_fixture();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(serve(
+        listener,
+        access,
+        bootstrap(),
+        Some(Arc::clone(&store)),
+        None,
+        None,
+        CompanionAssets::default(),
+        None,
+        None,
+        None,
+        None,
+        None,
+    ));
+    let server = Fixture { addr, cookie, task };
+    let mut socket = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
+    let connected = message(&mut socket).await;
+    assert!(
+        connected["value"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("settings:save"))
+    );
+
+    let previous = store.document().unwrap()["settings"].clone();
+    let mut draft = previous.clone();
+    draft["notifications"] = json!(true);
+    let save = json!({
+        "id": "settings-save",
+        "method": "settings:save",
+        "args": [draft.clone(), previous.clone()],
+    });
+    let first = send_request(&mut socket, save.clone()).await;
+    assert_eq!(first["result"], draft);
+    assert_eq!(store.document().unwrap()["settings"], draft);
+    // Replaying the same request returns the recorded result instead of
+    // rejecting the now-stale baseline or writing a second time.
+    assert_eq!(send_request(&mut socket, save).await, first);
+
+    let stale = send_request(
+        &mut socket,
+        json!({
+            "id": "settings-stale",
+            "method": "settings:save",
+            "args": [draft.clone(), previous],
+        }),
+    )
+    .await;
+    assert_eq!(
+        stale["error"],
+        "Settings changed on another desktop; reload before saving"
+    );
+
+    let current = store.document().unwrap()["settings"].clone();
+    let mut direct_oporders = current.clone();
+    direct_oporders["opOrders"] = json!([{"id": "direct-edit"}]);
+    let rejected = send_request(
+        &mut socket,
+        json!({
+            "id": "settings-oporders",
+            "method": "settings:save",
+            "args": [direct_oporders, current],
+        }),
+    )
+    .await;
+    assert_eq!(
+        rejected["error"],
+        "OpOrders must be edited through their review panel; reload settings"
+    );
+
+    let invalid = send_request(
+        &mut socket,
+        json!({"id":"settings-shape", "method":"settings:save", "args":[draft]}),
+    )
+    .await;
+    assert_eq!(
+        invalid["error"],
+        "Settings save requires a draft and its previous baseline"
+    );
+}
+
+#[tokio::test]
 async fn lifecycle_mutations_are_deduplicated_per_device_and_request_id() {
     let server = Fixture::start(CompanionAssets::default()).await;
     let mut socket = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
@@ -1506,6 +1596,8 @@ async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
         },
         bootstrap(),
         workspace.clone(),
+        None,
+        None,
         None,
         Some(attention.clone()),
     ));
@@ -1759,6 +1851,8 @@ async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
         workspace,
         None,
         None,
+        None,
+        None,
     ));
     until(&restarted, |status| status["running"] == true).await;
     let mut live = ws(next_addr, Some(ORIGIN), Some(second_cookie))
@@ -1838,11 +1932,6 @@ async fn production_remote_methods_configure_pair_and_revoke() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (_workspace_dir, workspace) = cleanup_fixture_store();
-    let (events, _) = tokio::sync::broadcast::channel(16);
-    let cleanup = agentc2_core::companion_gateway::CleanupGateway {
-        service: cleanup_fake_service(workspace.clone(), events.clone()),
-        events,
-    };
     let mut production_bootstrap = bootstrap();
     production_bootstrap.capabilities = vec!["cleanup:execute".into()]; // Cannot widen dispatch via bootstrap.
     let task = tokio::spawn(serve(
@@ -1855,7 +1944,7 @@ async fn production_remote_methods_configure_pair_and_revoke() {
         CompanionAssets::default(),
         None,
         None,
-        Some(cleanup),
+        None,
         None,
         Some(control),
     ));
@@ -1872,6 +1961,7 @@ async fn production_remote_methods_configure_pair_and_revoke() {
             "remote:pair",
             "remote:revoke",
             "remote:tailscale",
+            "session:pin",
             "session-tools:desktop-only",
             "metadata:read",
             "metadata:update"
@@ -1886,7 +1976,6 @@ async fn production_remote_methods_configure_pair_and_revoke() {
     assert!(inventory["result"]["sessions"].is_array());
     let before = std::fs::read(&store_path).unwrap();
     for (index, (method, args)) in [
-        ("session:pin", json!(["default/claude:fixture-old", true])),
         ("acknowledge", json!(["all"])),
         ("cleanup:preview", json!([{"kind":"all"}])),
         ("cleanup:execute", json!(["fixture", []])),
@@ -2220,6 +2309,8 @@ async fn start_listener(
 #[cfg(unix)]
 #[tokio::test]
 async fn phone_acknowledgements_survive_a_listener_restart() {
+    use std::time::Duration;
+
     let directory = private_attention_dir();
     let (access, cookie) = access_fixture();
 
@@ -2271,7 +2362,17 @@ async fn phone_acknowledgements_survive_a_listener_restart() {
     // acknowledgements — the desktop reads the same file. The first handle
     // must go first: the exclusive lock lives until every clone is dropped.
     let (access, _) = access_fixture();
+    let previous_listener = std::sync::Arc::downgrade(&log);
     drop(log);
+    // Axum owns the upgraded connection separately from the listener task.
+    // Wait for that connection to release the store before opening the next.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while previous_listener.strong_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("listener did not release the attention store");
     let log = std::sync::Arc::new(
         agentc2_core::attention_log::AttentionLog::open(directory.path()).unwrap(),
     );
@@ -2484,7 +2585,17 @@ async fn cleanup_methods_route_to_the_shared_service_and_fan_out_events() {
     headers.insert("origin", ORIGIN.parse().unwrap());
     headers.insert("cookie", cookie.parse().unwrap());
     let (mut socket, _) = connect_async(request).await.unwrap();
-    assert_eq!(message(&mut socket).await["event"], "connected");
+    let connected = message(&mut socket).await;
+    assert_eq!(connected["event"], "connected");
+    for capability in ["cleanup:preview", "cleanup:execute", "cleanup:state"] {
+        assert!(
+            connected["value"]["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(capability)),
+            "missing cleanup capability {capability}"
+        );
+    }
 
     socket
         .send(Message::Text(
@@ -2558,6 +2669,162 @@ async fn cleanup_methods_route_to_the_shared_service_and_fan_out_events() {
     assert_eq!(state["result"]["results"][0]["status"], json!("deleted"));
     assert!(state["result"]["lastRuns"].as_object().unwrap().is_empty());
     task.abort();
+}
+
+#[tokio::test]
+async fn production_cleanup_reviews_history_and_saves_only_retention() {
+    use agentc2_core::companion_gateway::CleanupGateway;
+
+    let (directory, workspace) = cleanup_fixture_store();
+    let mut settings = workspace.document().unwrap()["settings"].clone();
+    settings["hosts"][0]["futureHostField"] = json!("private host data");
+    settings["cleanup"] = json!([{
+        "hostId": "default", "provider": "claude", "days": 30, "enabled": false,
+        "futurePolicyField": "private policy data",
+    }]);
+    workspace.save_settings(&settings).unwrap();
+    let saved = workspace.document().unwrap()["settings"].clone();
+    let fixture: Value = from_slice(include_bytes!(
+        "../../../tests/fixtures/companion-access-v1.json"
+    ))
+    .unwrap();
+    let access_path = directory.path().join("remote-access.json");
+    std::fs::write(&access_path, to_vec(&fixture["saved"]).unwrap()).unwrap();
+    let access = Arc::new(RemoteAccessStore::open(&access_path).unwrap());
+    let (rebind, _) = mpsc::unbounded_channel();
+    let control = Arc::new(RemoteControl::new(
+        Arc::clone(&access),
+        directory.path().to_path_buf(),
+        Arc::new(RevocationRegistry::default()),
+        rebind,
+    ));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (events, _) = tokio::sync::broadcast::channel(16);
+    let task = tokio::spawn(serve(
+        listener,
+        access.access(),
+        bootstrap(),
+        Some(Arc::clone(&workspace)),
+        None,
+        None,
+        CompanionAssets::default(),
+        None,
+        None,
+        Some(CleanupGateway {
+            service: cleanup_fake_service(Arc::clone(&workspace), events.clone()),
+            events,
+        }),
+        None,
+        Some(Arc::clone(&control)),
+    ));
+    let server = Fixture {
+        addr,
+        cookie: fixture["cookie"].as_str().unwrap().into(),
+        task,
+    };
+    let mut phone = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
+    let mut observer = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
+    let connected = message(&mut phone).await;
+    let capabilities = connected["value"]["capabilities"].as_array().unwrap();
+    for capability in [
+        "cleanup:preview",
+        "cleanup:execute",
+        "cleanup:state",
+        "cleanup:save-retention",
+    ] {
+        assert!(capabilities.contains(&json!(capability)));
+    }
+    assert!(!capabilities.contains(&json!("settings:save")));
+    let previous = connected["value"]["settings"].clone();
+    assert!(previous["hosts"][0].get("futureHostField").is_none());
+    assert!(previous["cleanup"][0].get("futurePolicyField").is_none());
+    assert_eq!(previous["presets"], json!([]));
+    assert_eq!(message(&mut observer).await["event"], "connected");
+
+    let cleanup = |id: &str, method: &str, args: Value| json!({"id": id, "method": format!("cleanup:{method}"), "args": args});
+    let mut policies = previous["cleanup"].clone();
+    policies[0]["days"] = json!(60);
+    let retention = cleanup("retention", "save-retention", json!([policies, previous]));
+    let retained = rpc(&mut phone, retention.clone()).await;
+    assert_eq!(retained["result"]["cleanup"], policies);
+    assert_eq!(rpc(&mut phone, retention).await, retained);
+    let updated = message(&mut observer).await;
+    assert_eq!(updated["event"], "state:updated");
+    assert_eq!(updated["value"]["settings"], retained["result"]);
+
+    let mut expected = saved;
+    expected["cleanup"][0]["days"] = json!(60);
+    assert_eq!(workspace.document().unwrap()["settings"], expected);
+    let stale = rpc(
+        &mut phone,
+        cleanup("stale", "save-retention", json!([[], previous])),
+    )
+    .await;
+    assert!(stale["error"].as_str().unwrap().contains("reload"));
+    policies[0]["futurePolicyField"] = json!("unreviewed");
+    let injection = rpc(
+        &mut phone,
+        cleanup(
+            "injection",
+            "save-retention",
+            json!([policies, retained["result"]]),
+        ),
+    )
+    .await;
+    assert_eq!(injection["error"], "Invalid cleanup policies");
+    assert_eq!(workspace.document().unwrap()["settings"], expected);
+
+    let key = "default/claude:fixture-old";
+    let review =
+        json!([{"hostId": "default", "provider": "claude", "days": 30, "ids": ["fixture-old"]}]);
+    let outdated = rpc(&mut phone, cleanup("outdated", "preview", review.clone())).await;
+    let preview = rpc(&mut phone, cleanup("review", "preview", review)).await;
+    assert_eq!(preview["result"]["items"][0]["key"], key, "{preview}");
+    let superseded = rpc(
+        &mut phone,
+        cleanup(
+            "superseded",
+            "execute",
+            json!([outdated["result"]["token"], [key]]),
+        ),
+    )
+    .await;
+    assert!(superseded.get("error").is_some());
+    assert_eq!(workspace.document().unwrap()["deletedSessions"], json!([]));
+    let execute = cleanup(
+        "confirm",
+        "execute",
+        json!([preview["result"]["token"], [key]]),
+    );
+    let confirmed = rpc(&mut phone, execute.clone()).await;
+    assert_eq!(confirmed["result"][0]["status"], "deleted");
+    assert_eq!(rpc(&mut phone, execute).await, confirmed);
+    assert_eq!(message(&mut observer).await["event"], "state:updated");
+    let deleted = message(&mut observer).await;
+    assert_eq!(deleted["event"], "sessions:deleted");
+    assert_eq!(deleted["value"], json!([key]));
+    assert_eq!(message(&mut observer).await["event"], "state:updated");
+    let state = rpc(&mut phone, cleanup("state", "state", json!([]))).await;
+    assert_eq!(state["result"]["results"], confirmed["result"]);
+    assert_eq!(
+        workspace.document().unwrap()["deletedSessions"],
+        json!([key])
+    );
+    let persisted: Value = from_slice(&std::fs::read(access_path).unwrap()).unwrap();
+    assert_eq!(persisted["requests"].as_array().unwrap().len(), 5);
+
+    let id = fixture["saved"]["devices"][0]["id"].as_str().unwrap();
+    control.revoke(id).unwrap();
+    assert!(matches!(
+        phone.next().await.unwrap().unwrap(),
+        Message::Close(_)
+    ));
+    assert!(matches!(
+        observer.next().await.unwrap().unwrap(),
+        Message::Close(_)
+    ));
+    assert!(server.ws(Some(ORIGIN), Some(&server.cookie)).await.is_err());
 }
 
 /// Without the desktop's cleanup service the methods refuse with the same

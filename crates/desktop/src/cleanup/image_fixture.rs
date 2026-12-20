@@ -30,7 +30,11 @@ fn clipboard_helper_validates_and_writes_a_private_png_only_in_fixture_home() {
     };
     assert!(send("invalid").is_err());
     assert!(!home.join(".cache").exists());
-    let result = send("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==").unwrap();
+    let parent = home.join(".cache/agent-hq");
+    fs::create_dir_all(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    let result = send(png).unwrap();
     let path = std::path::Path::new(result["path"].as_str().unwrap());
     let directory = home.join(".cache/agent-hq/uploads");
     assert_eq!(path.parent(), Some(directory.as_path()));
@@ -40,6 +44,10 @@ fn clipboard_helper_validates_and_writes_a_private_png_only_in_fixture_home() {
     );
     assert_eq!(
         fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
         0o700
     );
     assert_eq!(

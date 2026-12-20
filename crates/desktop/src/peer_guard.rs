@@ -16,15 +16,15 @@
 //! route-changing projections that cannot be made stable fail closed rather
 //! than racing.
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::{collections::HashSet, io, sync::Arc};
 
 use serde_json::Value;
 
 use agentc2_core::{
     cleanup::CleanupService,
-    companion_gateway::{ChatActivity, Chats},
+    companion_gateway::{ChatActivity, ChatHosts, Chats},
     peer_sync::{PeerApplyGuard, PeerSync},
+    workspace_store::{SettingsSaveGuard, WorkspaceStore, host_port},
 };
 
 use crate::terminal::GuardView;
@@ -36,9 +36,11 @@ pub(super) struct Ownership {
     /// cleanup runtime lock was contended and the state cannot be verified.
     pub cleanup_settling: Option<bool>,
     /// The live chat registry's activity.
-    pub chat: ChatActivity,
+    pub chat: Vec<ChatActivity>,
     /// The preview attachment state: `None` when it cannot be verified.
     pub preview_attached: Option<bool>,
+    /// Whether a terminal selection change is in flight or cannot be sampled.
+    pub preview_opening: bool,
     /// The preview's startup SSH route, when it starts on one.
     pub preview_route: Option<(String, u16)>,
 }
@@ -47,32 +49,67 @@ pub(super) struct Ownership {
 /// Every query below is synchronous and non-blocking where the state is
 /// lock-protected, so the guard can run on the reconciler thread without
 /// holding workspace, settings, or cleanup locks across the check.
+fn live_ownership(
+    cleanup: Option<&Arc<CleanupService>>,
+    chats: Option<&Arc<Chats>>,
+    chat_hosts: Option<&Arc<ChatHosts>>,
+    view: &GuardView,
+) -> Ownership {
+    Ownership {
+        // Nonblocking: cleanup execution holds this lock while it resolves
+        // routes through the workspace. Contention is unknown, never idle.
+        cleanup_settling: cleanup.map_or(Some(false), |service| service.try_is_settling()),
+        chat: chat_hosts.map_or_else(
+            || chats.into_iter().map(|chats| chats.activity()).collect(),
+            |hosts| hosts.activities(),
+        ),
+        preview_attached: view.attached(),
+        preview_opening: view.opening(),
+        preview_route: view.route().cloned(),
+    }
+}
+
 pub(super) fn install(
     peer: &PeerSync,
     cleanup: Option<&Arc<CleanupService>>,
-    chats: &Arc<Chats>,
+    chats: Option<&Arc<Chats>>,
+    chat_hosts: Option<&Arc<ChatHosts>>,
     view: GuardView,
 ) {
     let cleanup = cleanup.cloned();
-    let chats = Arc::clone(chats);
+    let chats = chats.cloned();
+    let chat_hosts = chat_hosts.cloned();
     let guard: Arc<PeerApplyGuard> = Arc::new(move |current: &Value, projected: &Value| {
-        let ownership = Ownership {
-            // Nonblocking: cleanup execution holds this lock while it
-            // resolves routes through the workspace, and the guard runs
-            // under the workspace commit lock — blocking here could invert
-            // the order. A contended lock reads as unverifiable, which
-            // `decide` fails closed on; no cleanup runtime at all reads as
-            // idle (issue #105 review r2 F4).
-            cleanup_settling: cleanup
-                .as_ref()
-                .map_or(Some(false), |service| service.try_is_settling()),
-            chat: chats.activity(),
-            preview_attached: view.attached(),
-            preview_route: view.route().cloned(),
-        };
-        decide(current, projected, &ownership)
+        decide(
+            current,
+            projected,
+            &live_ownership(cleanup.as_ref(), chats.as_ref(), chat_hosts.as_ref(), &view),
+        )
     });
     peer.set_apply_guard(Some(guard));
+}
+
+/// Install the settings-save half of the same live ownership check on the
+/// shared workspace store. Desktop IPC and the companion gateway already call
+/// this store's shared save helper, so neither needs a parallel callback path.
+pub(super) fn install_settings_save(
+    store: &WorkspaceStore,
+    cleanup: Option<&Arc<CleanupService>>,
+    chats: Option<&Arc<Chats>>,
+    chat_hosts: Option<&Arc<ChatHosts>>,
+    view: GuardView,
+) -> io::Result<()> {
+    let cleanup = cleanup.cloned();
+    let chats = chats.cloned();
+    let chat_hosts = chat_hosts.cloned();
+    let guard: SettingsSaveGuard = Arc::new(move |current: &Value, projected: &Value| {
+        settings_decide(
+            current,
+            projected,
+            &live_ownership(cleanup.as_ref(), chats.as_ref(), chat_hosts.as_ref(), &view),
+        )
+    });
+    store.set_settings_save_guard(guard)
 }
 
 /// The commit-admission closure installed over the cleanup runtime (issue
@@ -125,7 +162,10 @@ pub(super) fn decide(
         return Ok(());
     }
     // Fail closed: an unverifiable owner is not an idle owner.
-    if ownership.chat == ChatActivity::Busy || ownership.preview_attached.is_none() {
+    if ownership.chat.contains(&ChatActivity::Busy)
+        || ownership.preview_attached.is_none()
+        || ownership.preview_opening
+    {
         return Err(
             "cannot verify active session ownership; deferring the peer settings projection"
                 .to_owned(),
@@ -142,13 +182,63 @@ pub(super) fn decide(
     Ok(())
 }
 
-/// The hosts in `current` that `projected` would remove, disable, or
-/// retarget. Hosts the projection adds are not affected: adding a route
-/// cannot break an existing attachment.
+/// Deployed `saveSettings` ownership rule: cleanup and terminal opening block
+/// every save; removing, disabling, or retargeting a host additionally requires
+/// closing that host's terminal tabs or chat views. Name-only edits remain
+/// allowed, and unknown ownership is never treated as idle.
+fn settings_decide(
+    current: &Value,
+    projected: &Value,
+    ownership: &Ownership,
+) -> Result<(), String> {
+    match ownership.cleanup_settling {
+        Some(true) => {
+            return Err("Wait for history cleanup before changing settings".to_owned());
+        }
+        None => {
+            return Err("cannot verify cleanup or launch state; reload before saving".to_owned());
+        }
+        Some(false) => {}
+    }
+    if ownership.preview_opening {
+        return Err("Wait for terminal connections before changing settings".to_owned());
+    }
+    let affected = affected_hosts(current, projected);
+    if affected.is_empty() {
+        return Ok(());
+    }
+    if ownership.chat.contains(&ChatActivity::Busy) || ownership.preview_attached.is_none() {
+        return Err("cannot verify active session ownership; reload before saving".to_owned());
+    }
+    let terminal = terminal_protected_hosts(current, ownership);
+    for (id, _) in affected {
+        if terminal.contains(&id) {
+            return Err(
+                "Close this host’s terminal tabs on every device before changing its connection settings"
+                    .to_owned(),
+            );
+        }
+        if ownership
+            .chat
+            .iter()
+            .any(|activity| matches!(activity, ChatActivity::Active(host) if host == &id))
+        {
+            return Err(
+                "Close this host’s chat views on every device before changing its connection settings"
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The hosts in `current` whose route the projection would remove, disable,
+/// retarget, or make ambiguous by aliasing its endpoint.
 fn affected_hosts(current: &Value, projected: &Value) -> Vec<(String, &'static str)> {
+    let current_hosts = host_rows(current);
     let next_hosts = host_rows(projected);
     let mut affected = Vec::new();
-    for host in host_rows(current) {
+    for host in current_hosts {
         let Some(id) = host_id(host) else { continue };
         let next = next_hosts
             .iter()
@@ -160,6 +250,11 @@ fn affected_hosts(current: &Value, projected: &Value) -> Vec<(String, &'static s
                     affected.push((id, "disable"));
                 } else if route(host) != route(next) {
                     affected.push((id, "retarget"));
+                } else if enabled(host)
+                    && endpoint_count(current_hosts, host) == 1
+                    && endpoint_count(next_hosts, next) > 1
+                {
+                    affected.push((id, "alias"));
                 }
             }
         }
@@ -167,26 +262,33 @@ fn affected_hosts(current: &Value, projected: &Value) -> Vec<(String, &'static s
     affected
 }
 
-/// The hosts active sessions depend on: the chat registry's canonical host,
-/// and any workspace host matching the preview's attached SSH route.
-fn protected_hosts(current: &Value, ownership: &Ownership) -> HashSet<String> {
+/// Workspace hosts matching the preview's attached SSH route. Local hosts are
+/// never shared, and an unverifiable route is not allowed to authorize a change.
+fn terminal_protected_hosts(current: &Value, ownership: &Ownership) -> HashSet<String> {
     let mut protected = HashSet::new();
-    if let ChatActivity::Active(host) = &ownership.chat {
-        protected.insert(host.clone());
-    }
     if ownership.preview_attached == Some(true)
         && let Some((target, port)) = &ownership.preview_route
     {
         for host in host_rows(current) {
-            // Local hosts are never shared, so the preview's route can
-            // only match a remote host record.
             if host.get("kind").and_then(Value::as_str) != Some("local")
                 && host.get("target").and_then(Value::as_str) == Some(target.as_str())
-                && host.get("port").and_then(Value::as_i64) == Some(i64::from(*port))
+                && host_port(host.get("port")) == Some(*port)
                 && let Some(id) = host_id(host)
             {
                 protected.insert(id);
             }
+        }
+    }
+    protected
+}
+
+/// The hosts active sessions depend on: the chat registry's canonical host,
+/// and any workspace host matching the preview's attached SSH route.
+fn protected_hosts(current: &Value, ownership: &Ownership) -> HashSet<String> {
+    let mut protected = terminal_protected_hosts(current, ownership);
+    for activity in &ownership.chat {
+        if let ChatActivity::Active(host) = activity {
+            protected.insert(host.clone());
         }
     }
     protected
@@ -212,12 +314,28 @@ fn enabled(host: &Value) -> bool {
 
 /// The route-defining fields of a host record. A change in any of them is a
 /// retarget; name edits are not.
-fn route(host: &Value) -> (Option<&str>, Option<&str>, Option<i64>) {
+fn route(host: &Value) -> (Option<&str>, Option<&str>, Option<u16>) {
     (
         host.get("kind").and_then(Value::as_str),
         host.get("target").and_then(Value::as_str),
-        host.get("port").and_then(Value::as_i64),
+        host_port(host.get("port")),
     )
+}
+
+fn endpoint_count(hosts: &[Value], wanted: &Value) -> usize {
+    let local = |host: &Value| host["kind"] == "local";
+    let (_, target, port) = route(wanted);
+    hosts
+        .iter()
+        .filter(|host| {
+            let (_, their_target, their_port) = route(host);
+            if local(wanted) {
+                local(host)
+            } else {
+                !local(host) && (their_target, their_port) == (target, port)
+            }
+        })
+        .count()
 }
 
 #[cfg(test)]
@@ -232,8 +350,9 @@ mod tests {
     fn ownership() -> Ownership {
         Ownership {
             cleanup_settling: Some(false),
-            chat: ChatActivity::Idle,
+            chat: vec![],
             preview_attached: Some(false),
+            preview_opening: false,
             preview_route: None,
         }
     }
@@ -278,11 +397,34 @@ mod tests {
         }]));
         let retargeted = settings(json!([one_host("chat-host", "elsewhere.invalid")]));
         let mut owner = ownership();
-        owner.chat = ChatActivity::Active("chat-host".to_owned());
+        owner.chat = vec![ChatActivity::Active("chat-host".to_owned())];
         for projected in [removed, disabled, retargeted] {
             let error = decide(&current, &projected, &owner).expect_err("must defer");
             assert!(error.contains("active session"), "{error}");
         }
+    }
+
+    #[test]
+    fn an_alias_cannot_disconnect_any_active_chat_route() {
+        let local = json!({ "id": "local", "kind": "local", "enabled": true });
+        let remote = one_host("ssh", "ssh.invalid");
+        let current = settings(json!([local, remote]));
+        let mut owner = ownership();
+        owner.chat = vec![
+            ChatActivity::Active("local".to_owned()),
+            ChatActivity::Active("ssh".to_owned()),
+        ];
+        let mut disabled_alias = one_host("alias", "ssh.invalid");
+        disabled_alias["enabled"] = json!(false);
+        let aliased = settings(json!([local, remote, disabled_alias]));
+        assert!(
+            decide(&current, &aliased, &owner)
+                .unwrap_err()
+                .contains("alias")
+        );
+        assert!(settings_decide(&current, &aliased, &owner).is_err());
+        let added = settings(json!([local, remote, one_host("new", "elsewhere.invalid")]));
+        assert!(settings_decide(&current, &added, &owner).is_ok());
     }
 
     #[test]
@@ -329,7 +471,7 @@ mod tests {
         ]));
 
         let mut busy = ownership();
-        busy.chat = ChatActivity::Busy;
+        busy.chat = vec![ChatActivity::Busy];
         assert!(decide(&current, &moved, &busy).is_err());
         // No host route moved, so the busy registry cannot block it.
         assert!(decide(&current, &added, &busy).is_ok());
@@ -351,5 +493,65 @@ mod tests {
         let owner = ownership();
         assert!(decide(&current, &renamed, &owner).is_ok());
         assert!(decide(&current, &removed, &owner).is_ok());
+    }
+
+    #[test]
+    fn settings_save_protects_active_terminal_and_chat_hosts() {
+        let mut current = settings(json!([one_host("a", "a.invalid")]));
+        current["hosts"][0]["port"] = json!("22");
+        let projections = [
+            settings(Value::Array(Vec::new())),
+            settings(json!([{
+                "id": "a", "name": "a", "target": "a.invalid",
+                "port": 22, "enabled": false,
+            }])),
+            settings(json!([one_host("a", "moved.invalid")])),
+        ];
+        let chat_message =
+            "Close this host’s chat views on every device before changing its connection settings";
+        let terminal_message = "Close this host’s terminal tabs on every device before changing its connection settings";
+        let mut owner = ownership();
+        owner.chat = vec![ChatActivity::Active("a".to_owned())];
+        for projected in &projections {
+            assert_eq!(
+                settings_decide(&current, projected, &owner).unwrap_err(),
+                chat_message
+            );
+        }
+        owner.chat.clear();
+        owner.preview_attached = Some(true);
+        owner.preview_route = Some(("a.invalid".to_owned(), 22));
+        for projected in &projections {
+            assert_eq!(
+                settings_decide(&current, projected, &owner).unwrap_err(),
+                terminal_message
+            );
+        }
+        let renamed = settings(json!([{
+            "id": "a", "name": "renamed", "target": "a.invalid",
+            "port": 22, "enabled": true,
+        }]));
+        assert!(settings_decide(&current, &renamed, &owner).is_ok());
+    }
+
+    #[test]
+    fn settings_save_fails_closed_for_opening_and_unknown_owners() {
+        let current = settings(json!([one_host("a", "a.invalid")]));
+        let moved = settings(json!([one_host("a", "moved.invalid")]));
+        let mut owner = ownership();
+        owner.preview_opening = true;
+        assert_eq!(
+            settings_decide(&current, &moved, &owner).unwrap_err(),
+            "Wait for terminal connections before changing settings"
+        );
+        owner.preview_opening = false;
+        owner.preview_attached = None;
+        assert!(settings_decide(&current, &moved, &owner).is_err());
+        owner.preview_attached = Some(false);
+        owner.chat = vec![ChatActivity::Busy];
+        assert!(settings_decide(&current, &moved, &owner).is_err());
+        owner.chat.clear();
+        owner.cleanup_settling = None;
+        assert!(settings_decide(&current, &moved, &owner).is_err());
     }
 }

@@ -7,6 +7,9 @@ const REMOTE_UPLOAD = require('node:fs').readFileSync(require('node:path').join(
 
 function validatePng(png) {
   if (!Buffer.isBuffer(png) || png.length < 45 || png.length > PNG_LIMIT || !png.subarray(0, 8).equals(PNG_SIGNATURE) || !png.subarray(-12).equals(Buffer.from([0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]))) throw new Error('Clipboard PNG is missing, invalid, or larger than 8 MB');
+  if (png.subarray(12, 16).toString('ascii') !== 'IHDR' || png.readUInt32BE(8) !== 13) throw new Error('Clipboard PNG has no image header');
+  const width = png.readUInt32BE(16), height = png.readUInt32BE(20);
+  if (!width || !height || width > 10000 || height > 10000 || width * height > 24_000_000) throw new Error('Clipboard image dimensions exceed the supported limit');
 }
 
 function uploadPng({ binary, args, target, local = false, png, spawnProcess = spawn }) {

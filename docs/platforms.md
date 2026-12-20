@@ -7,11 +7,17 @@ Remote inventory and provider support still require **Linux SSH hosts**, regardl
 | Local OS baseline | Architecture | Packages | Automated runner |
 | --- | --- | --- | --- |
 | Windows 10/11, with Windows OpenSSH Client | x64 | NSIS `.exe` | Windows Server 2022 |
-| Ubuntu 22.04 or newer, Debian-compatible desktop | x64 | `.AppImage`, `.deb` | Ubuntu 22.04, Xvfb/Openbox |
+| Ubuntu 22.04 or newer, Debian-compatible desktop | x64 | `.AppImage`, `.deb` | Ubuntu 22.04 Docker build, Ubuntu 26.04 upgrade |
 | macOS 13 Ventura or newer | Intel x64 | `.dmg`, `.zip` | macOS 15 Intel |
 | macOS 13 Ventura or newer | Apple Silicon arm64 | `.dmg`, `.zip` | macOS 15 Apple Silicon |
 
 Linux targets GNOME and KDE Plasma with X11 or XWayland available. Native Wayland, other distributions/desktops, Linux/Windows arm64, and macOS universal bundles are outside this matrix. CI's Xvfb/Openbox session validates desktop mechanics, not every GNOME/KDE integration. Minimum OS versions and physical desktop integrations still need the manual checks below. Electron 44 requires [macOS 13 or later](https://releases.electronjs.org/release/v44.0.0).
+
+## Rust upgrade and rollback
+
+Quit the installed desktop before running the native installer for your architecture. Leave tmux sessions and workers running. The Rust candidate starts with the existing `agentc2` workspace and remote access settings, so a previously paired phone can reconnect. To roll back, quit Rust, restore the verified Electron package for the same platform, and reopen the existing workspace. See the [release rehearsal and updater setup](releases.md#rust-v050-cutover).
+
+Rust Linux installers target glibc 2.35 and use WebKitGTK 4.1. The published Electron v0.4.19 and v0.4.20 Linux packages require glibc 2.42 for their native PTY module. Use a compatible Linux system when rehearsing either direction with those Electron packages.
 
 ## Linux installation
 
@@ -71,10 +77,10 @@ The Linux helper regressions check recorded exit evidence, native status precede
 
 Before declaring a release validated on a desktop, record the OS version, architecture, session type, and results for these checks:
 
-- Install and launch the downloaded installer/AppImage/DMG/ZIP; verify its checksum and signing report. Packaged smoke tests exercise the unpacked application produced by the packager, not OS installer UI.
+- Install and launch the downloaded installer/AppImage/DMG/ZIP and verify its checksum and signing report. Rust candidate CI installs the Windows NSIS and Linux DEB packages, runs the Linux AppImage, and opens both archives on each Mac architecture.
 - On GNOME and KDE, test launcher/taskbar association, minimize/restore, tray Open/Quit where available, clipboard with another application, and real notification banners. Test without a visible tray host.
 - On each Mac architecture, launch from Finder with the expected SSH agent and Tailscale installation, use native menu Copy/Paste in terminal and settings fields, close/reopen via the Dock, and Quit from the app/menu bar.
 - Perform physical sleep/wake with a live phone on cellular Tailscale; verify observer reconnection, explicit control handoff, fresh resource readings, and no duplicate lifecycle action.
 - Check native notification permission/Focus/Do Not Disturb behavior and clicking a real notification. Linux CI provides libnotify/Dunst in a private D-Bus session and mocks display to test dispatch/click routing; it does not validate OS notification permission prompts or delivery.
 
-These physical-desktop, signing, and real-tailnet checks cannot be established by headless CI alone. CI results must be consulted for Windows execution; macOS validation is deferred and requires a manual run. A local Linux build is not evidence that those platforms passed.
+Use the native job results for each architecture and the installer hashes recorded by CI. Physical desktop behavior, platform publisher trust, and cellular Tailscale connectivity require the corresponding checks above.

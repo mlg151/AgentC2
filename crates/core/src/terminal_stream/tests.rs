@@ -2,6 +2,19 @@ use super::*;
 use std::sync::mpsc::TryRecvError;
 
 #[test]
+fn a_refit_keeps_the_logical_connection_ready_until_the_replacement_fails() {
+    let observer = TerminalObserver(Arc::new(Mutex::new(Output::new(100, 30))));
+    assert!(!observer.status().2);
+    observer.0.lock().unwrap().feed(b"\x1b[?1049h");
+    assert!(observer.status().2);
+    observer.0.lock().unwrap().reopen(80, 24);
+    assert_eq!(observer.status(), (80, 24, true, None));
+    assert!(observer.0.lock().unwrap().startup_tail.is_some());
+    observer.0.lock().unwrap().close_unverified(1);
+    assert_eq!(observer.status(), (80, 24, false, Some(1)));
+}
+
+#[test]
 fn subscribers_get_a_snapshot_then_ordered_chunks_or_disconnect() {
     let mut output = Output::new(80, 24);
     output.feed(b"before \x1b[31");
