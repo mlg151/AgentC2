@@ -467,9 +467,9 @@ def inventory(payload=None):
         if not cwd or session.get("kind") == "conversation":
             continue
         if cwd not in repositories and len(repositories) < 16:
-            info = run(["git", "-C", cwd, "rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD", "HEAD"], timeout=0.5)
+            info = run(["git", "-C", cwd, "rev-parse", "--show-toplevel", "HEAD", "--abbrev-ref", "HEAD"], timeout=0.5)
             lines = info.stdout.strip().splitlines()
-            repositories[cwd] = {"repository": lines[0], "branch": lines[1], "headCommit": lines[2]} if info.returncode == 0 and len(lines) == 3 else {"repository": None, "branch": None, "headCommit": None}
+            repositories[cwd] = {"repository": lines[0], "headCommit": lines[1], "branch": lines[2]} if info.returncode == 0 and len(lines) == 3 else {"repository": None, "branch": None, "headCommit": None}
         session.update(repositories.get(cwd, {}))
     for session in sessions:
         operation = session.get("worktreeOperation")

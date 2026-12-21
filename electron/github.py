@@ -7,10 +7,14 @@ import subprocess
 
 
 def remote_branch_head(repository_path, branch):
-    """Return the actual OID published at origin's exact branch ref."""
+    """Return the OID published at origin's actual push URL and exact branch ref."""
     ref = "refs/heads/" + branch
     try:
-        result = subprocess.run(["git", "-C", repository_path, "ls-remote", "origin", ref], capture_output=True, text=True, timeout=15)
+        remote = subprocess.run(["git", "-C", repository_path, "remote", "get-url", "--push", "origin"], capture_output=True, text=True, timeout=10)
+        urls = remote.stdout.splitlines()
+        if remote.returncode or len(urls) != 1 or not urls[0]:
+            raise ValueError("Could not determine a unique push destination")
+        result = subprocess.run(["git", "-C", repository_path, "ls-remote", urls[0], ref], capture_output=True, text=True, timeout=15)
     except subprocess.TimeoutExpired:
         raise ValueError("Could not verify the published branch; inspect it before retrying") from None
     if result.returncode:

@@ -208,12 +208,50 @@ class GithubPrCreate(unittest.TestCase):
     @patch.object(github.subprocess, "run")
     def test_remote_branch_head_reads_the_exact_published_ref(self, run):
         ref = "refs/heads/feature/review"
-        run.return_value = subprocess.CompletedProcess([], 0, "a" * 40 + "\t" + ref + "\n", "")
+        run.side_effect = [
+            subprocess.CompletedProcess([], 0, "/push/fixture.git\n", ""),
+            subprocess.CompletedProcess([], 0, "a" * 40 + "\t" + ref + "\n", ""),
+        ]
         self.assertEqual(github.remote_branch_head("/fixture", "feature/review"), "a" * 40)
-        self.assertEqual(run.call_args[0][0][-2:], ["origin", ref])
-        run.return_value = subprocess.CompletedProcess([], 0, "", "")
+        self.assertEqual(run.call_args_list[0].args[0][-4:], ["remote", "get-url", "--push", "origin"])
+        self.assertEqual(run.call_args_list[1].args[0][-2:], ["/push/fixture.git", ref])
+        run.side_effect = [
+            subprocess.CompletedProcess([], 0, "/push/fixture.git\n", ""),
+            subprocess.CompletedProcess([], 0, "", ""),
+        ]
         with self.assertRaisesRegex(ValueError, "missing or ambiguous"):
             github.remote_branch_head("/fixture", "feature/review")
+        run.side_effect = [subprocess.CompletedProcess([], 0, "/one.git\n/two.git\n", "")]
+        with self.assertRaisesRegex(ValueError, "unique push destination"):
+            github.remote_branch_head("/fixture", "feature/review")
+
+    def test_remote_branch_head_uses_the_configured_pushurl(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work, fetch, push = root / "work", root / "fetch.git", root / "push.git"
+            subprocess.run(["git", "init", "-q", str(work)], check=True, capture_output=True)
+            for repository in (fetch, push):
+                subprocess.run(["git", "init", "--bare", "-q", str(repository)], check=True, capture_output=True)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(work), *args], text=True).strip()
+            git("config", "user.name", "Fixture")
+            git("config", "user.email", "fixture@example.invalid")
+            (work / "file.txt").write_text("base\n")
+            git("add", "file.txt")
+            git("commit", "-qm", "Base")
+            base = git("rev-parse", "HEAD")
+            git("remote", "add", "origin", str(fetch))
+            git("push", "-q", "origin", "HEAD:refs/heads/feature/review")
+            (work / "file.txt").write_text("head\n")
+            git("add", "file.txt")
+            git("commit", "-qm", "Head")
+            head = git("rev-parse", "HEAD")
+            git("remote", "set-url", "--push", "origin", str(push))
+            git("push", "-q", "origin", "HEAD:refs/heads/feature/review")
+            self.assertNotEqual(base, head)
+            self.assertEqual(github.remote_branch_head(str(work), "feature/review"), head)
+            fetch_head = git("ls-remote", "origin", "refs/heads/feature/review").split()[0]
+            self.assertEqual(fetch_head, base)
 
 
 if __name__ == "__main__":

@@ -593,7 +593,7 @@ class RemoteBoundaries(unittest.TestCase):
         self.scope["provider_telemetry"] = lambda *_: {"status": "unknown"}
         self.scope["require_tmux"] = Mock()
         def run(args, **_kwargs):
-            return self.result(stdout="/root/repo\nmain\nabcdef\n") if args[2] == "/repo" else self.result(1)
+            return self.result(stdout="/root/repo\n" + "a" * 40 + "\nmain\n") if args[2] == "/repo" else self.result(1)
         self.scope["run"] = Mock(side_effect=run)
         rows = {row["id"]: row for row in self.call("inventory", {"fixture": True})["sessions"]}
         self.scope["unmanaged_processes"].assert_called_once_with(100)
@@ -611,7 +611,8 @@ class RemoteBoundaries(unittest.TestCase):
         self.assertFalse(rows[names[3]]["canResume"])
         self.assertFalse(rows[names[7]]["canInterrupt"])
         self.assertFalse(rows[names[8]]["canResume"])
-        self.assertEqual(rows["same"]["headCommit"], "abcdef")
+        self.assertEqual(rows["same"]["headCommit"], "a" * 40)
+        self.assertEqual(rows["same"]["branch"], "main")
         self.assertIsNone(rows["external"]["repository"])
         self.assertNotIn("repository", rows["conversation"])
         history = [r for r in requests if r["action"] == "history" and r["limit"] == 100]
@@ -623,6 +624,31 @@ class RemoteBoundaries(unittest.TestCase):
         self.call("inventory")
         self.scope["unmanaged_processes"].assert_called_with(None)
         self.assertEqual(self.scope["run"].call_count, 16, "Repository inspection is bounded")
+
+    def test_inventory_probe_returns_a_real_full_head_oid(self):
+        repo = self.home / "repo"
+        repo.mkdir()
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+        git("init", "-q")
+        git("config", "user.name", "Fixture")
+        git("config", "user.email", "fixture@example.invalid")
+        (repo / "file.txt").write_text("fixture\n")
+        git("add", "file.txt")
+        git("commit", "-qm", "Base")
+        expected = git("rev-parse", "HEAD")
+        branch = git("rev-parse", "--abbrev-ref", "HEAD")
+        self.scope.update(
+            require_tmux=lambda _payload=None: None,
+            tmux_sessions=lambda: [{"id": NAME, "provider": "terminal", "cwd": str(repo), "kind": "managed", "updatedAt": "now"}],
+            codex_sessions=lambda: [], claude_sessions=lambda: [], antigravity_sessions=lambda: [],
+            opencode_sessions=lambda: [], unmanaged_processes=lambda _pid=None: [],
+            provider_telemetry=lambda *_args: {},
+        )
+        row = self.call("inventory", {})["sessions"][0]
+        self.assertEqual(row["headCommit"], expected)
+        self.assertEqual(row["branch"], branch)
+        self.assertRegex(row["headCommit"], r"^(?:[a-f0-9]{40}|[a-f0-9]{64})$")
 
     def test_create_rejects_invalid_launches_before_allocating_a_session(self):
         self.scope["require_tmux"] = Mock()

@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const { serviceFixture } = require('./fixtures/service-boundaries.cjs');
 const { contract } = require('../electron/chat-protocol.cjs');
+const { companionOperations } = require('../electron/companion-operations.cjs');
 
 async function health() {
   const fixture = serviceFixture(), { service } = fixture;
@@ -244,6 +245,11 @@ async function permissionsAndDiffs() {
     assert.throws(() => service.github(prCreate, observer), /Take control/);
     assert.throws(() => service.github({ ...prCreate, name: '' }, desktop), /Invalid worktree diff request/);
     assert.deepEqual(await service.github(prCreate, desktop), { accepted: true });
+    const companion = companionOperations({ service, desktopHandlers: new Map([['github:request', (input) => service.github(input, desktop)]]) });
+    const observerCalls = fixture.calls.length;
+    await assert.rejects(async () => companion['github:request'].run({ client: observer }, [prCreate]), /Take control/);
+    assert.equal(fixture.calls.length, observerCalls, 'Companion observers must not reach pr_create');
+    assert.deepEqual(await companion['github:request'].run({ client: desktop }, [prCreate]), { accepted: true });
     const publishedRequest = fixture.calls.at(-1).payload;
     assert.equal(publishedRequest.action, 'diff_review');
     assert.equal(publishedRequest.name, name);
