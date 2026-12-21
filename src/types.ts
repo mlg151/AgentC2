@@ -88,7 +88,7 @@ export interface ExerciseInspection { operationId: string; baseCommit: string; b
 export interface ExercisePromotionPreview { contestantId: string; target: string; branch: string; headCommit: string; revision: string; patchBytes: number; paths: number; ready: boolean; test: ExerciseTest | null }
 export interface FlashRequest { id: string; name: string; provider: 'claude'; tool: string; action: string; session: string; turn: string; createdAt: number; expiresAt: number; state: 'pending' | 'submitted' | 'resolved' | 'expired'; decision: 'allow' | 'deny' | null; resolvedAt?: number; hostId: string; hostName: string; connected: boolean; branch: string }
 export interface CleanupPolicy { hostId: string; provider: Exclude<Provider, 'terminal'>; enabled: boolean; days: number }
-export interface OnboardingDiscovery { hosts: HostConfig[]; local: HostConfig }
+export interface OnboardingDiscovery { hosts: HostConfig[]; local: HostConfig; omitted: number }
 export interface OnboardingReport { host: HostConfig; error?: string; tmux: { status: string; detail?: string }; python: { status: string; version: string | null }; providers: { id: Exclude<Provider, 'terminal'>; commands: string[]; status: string; path: string | null }[] }
 export interface Settings { hosts: HostConfig[]; presets: LaunchPreset[]; notifications: boolean; cleanup?: CleanupPolicy[]; roe?: { version: 1; hostDefaults: Record<string, RoeProfile> }; opOrders?: OpOrder[] }
 export interface CleanupInput { hostId: string; provider: Exclude<Provider, 'terminal'>; days: number; ids?: string[]; allowPinned?: boolean }

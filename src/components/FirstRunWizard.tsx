@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from 'react';
 import type { HostConfig, OnboardingDiscovery, OnboardingReport, Settings } from '../types';
 import { Modal } from './Modal';
 
+const MAX_ONBOARDING_HOSTS = 30;
+
 function statusLabel(status: string): string {
   return ({ ok: 'ready', present: 'found', missing: 'not found', unsupported: 'needs Python 3.10+', error: 'check failed', unknown: 'not checked' } as Record<string, string>)[status] || status;
 }
@@ -12,7 +14,7 @@ export function FirstRunWizard({ settings, onSave, onComplete, onClose }: { sett
   const [reports, setReports] = useState<OnboardingReport[]>([]);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState('');
-  const candidates = useMemo(() => discovery ? [discovery.local, ...discovery.hosts] : [], [discovery]);
+  const candidates = useMemo(() => discovery ? [discovery.local, ...discovery.hosts.slice(0, MAX_ONBOARDING_HOSTS - 1)] : [], [discovery]);
 
   async function check(hosts: HostConfig[]) {
     setBusy(true); setError('');
@@ -27,9 +29,10 @@ export function FirstRunWizard({ settings, onSave, onComplete, onClose }: { sett
       try {
         const next = await window.agentHQ!.discoverOnboarding!();
         if (!active) return;
+        const hosts = next.hosts.slice(0, MAX_ONBOARDING_HOSTS - 1);
         setDiscovery(next);
-        setSelected(new Set(next.hosts.length ? next.hosts.map((host) => host.id) : [next.local.id]));
-        const checked = await window.agentHQ!.verifyOnboarding!([next.local, ...next.hosts]);
+        setSelected(new Set(hosts.length ? hosts.map((host) => host.id) : [next.local.id]));
+        const checked = await window.agentHQ!.verifyOnboarding!([next.local, ...hosts]);
         if (active) setReports(checked);
       } catch (cause) { if (active) setError(String(cause)); }
       finally { if (active) setBusy(false); }
@@ -42,6 +45,7 @@ export function FirstRunWizard({ settings, onSave, onComplete, onClose }: { sett
     if (!chosen.length) { setError('Select at least one host, or skip setup for now.'); return; }
     const retained = settings.hosts.filter((host) => host.target !== 'your-ssh-host' && host.kind !== 'local');
     const hosts = [...retained, ...chosen].filter((host, index, all) => all.findIndex((other) => other.id === host.id) === index);
+    if (hosts.length > MAX_ONBOARDING_HOSTS) { setError('Configure at most 30 hosts. Remove existing hosts in Settings or select fewer here.'); return; }
     if (!hosts.some((host) => host.enabled)) { setError('Enable at least one host.'); return; }
     setBusy(true); setError('');
     try { await onSave({ ...settings, hosts }); onClose(); }
@@ -70,6 +74,7 @@ export function FirstRunWizard({ settings, onSave, onComplete, onClose }: { sett
         </fieldset>;
       })}
     </div> : null}
+    {discovery?.omitted ? <p className="field-note">Only the first {MAX_ONBOARDING_HOSTS - 1} SSH aliases are shown ({discovery.omitted} more not checked). Add hosts later in Settings.</p> : null}
     <p className="field-note">Provider checks report executable availability only; provider authentication remains on the execution host.</p>
     <div className="dialog-actions"><button className="button-secondary" disabled={busy} onClick={() => void skip()}>Skip for now</button><button className="button-secondary" disabled={busy || !candidates.length} onClick={() => void check(candidates)}>Check again</button><button className="button-primary" disabled={busy || !candidates.length} onClick={() => void finish()}>{busy ? 'Checking…' : 'Finish setup'}</button></div>
   </Modal>;

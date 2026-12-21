@@ -274,7 +274,7 @@ async function onboarding(page) {
     { id: 'antigravity', commands: ['agy'], status: 'missing', path: null },
     { id: 'opencode', commands: ['opencode'], status: 'present', path: '/usr/bin/opencode' },
   ] });
-  handlers.set('discoverOnboarding', async () => ({ local, hosts: [remote] }));
+  handlers.set('discoverOnboarding', async () => ({ local, hosts: [remote], omitted: 0 }));
   handlers.set('verifyOnboarding', async (hosts) => hosts.map((host) => failed && host.id === remote.id ? { ...report(host), error: 'unknown host key' } : report(host)));
   handlers.set('saveSettings', async (input) => { saved = input; return input; });
   handlers.set('completeOnboarding', async () => { completed = true; });
@@ -314,7 +314,7 @@ async function onboardingEdges(page) {
   handlers.set('discoverOnboarding', async () => {
     if (discoveryError) throw Error(discoveryError);
     if (discoveryGate) return discoveryGate.promise;
-    return { local, hosts: discoveryHosts };
+    return { local, hosts: discoveryHosts, omitted: Math.max(0, discoveryHosts.length - 29) };
   });
   handlers.set('verifyOnboarding', async (hosts) => {
     if (verifyError) throw Error(verifyError);
@@ -340,6 +340,21 @@ async function onboardingEdges(page) {
   await page.getByText(/codex degraded/).first().waitFor();
   await close(page);
   reportPatch = {};
+
+  discoveryHosts = Array.from({ length: 30 }, (_, index) => ({ ...remote, id: `ssh-alias-${index}`, target: `alias-${index}`, name: `Alias ${index}` }));
+  const capBefore = calls.length;
+  await mountReady();
+  await page.getByText(/Only the first 29 SSH aliases are shown \(1 more not checked\)/).waitFor();
+  const initialCheck = calls.slice(capBefore).findLast((call) => call[0] === 'verifyOnboarding');
+  assert.equal(initialCheck[1].length, 30, 'Initial discovery verification includes local within the 30-host bound');
+  assert.equal(initialCheck[1][0].kind, 'local');
+  await page.getByRole('button', { name: 'Check again', exact: true }).click();
+  await until(() => calls.slice(capBefore).filter((call) => call[0] === 'verifyOnboarding').length >= 2, 'Check again did not start');
+  await page.waitForFunction(() => [...document.querySelectorAll('button')].some((button) => button.textContent === 'Finish setup' && !button.disabled));
+  const repeatedCheck = calls.slice(capBefore).findLast((call) => call[0] === 'verifyOnboarding');
+  assert.equal(repeatedCheck[1].length, 30, 'Check again uses the same bounded candidates');
+  await close(page);
+  discoveryHosts = [remote];
 
   await mountReady();
   verifyError = 'verify refused';
@@ -383,6 +398,14 @@ async function onboardingEdges(page) {
   remote.enabled = true;
   await close(page);
 
+  const existingHosts = Array.from({ length: 30 }, (_, index) => ({ id: `existing-${index}`, kind: 'ssh', name: `Existing ${index}`, target: `existing-${index}`, port: 22, enabled: true, autoForward: false }));
+  const overflowBefore = calls.length;
+  await mountReady({ settings: { ...settings(), hosts: existingHosts } });
+  await page.getByRole('button', { name: 'Finish setup', exact: true }).click();
+  await page.getByRole('alert').filter({ hasText: 'at most 30 hosts' }).waitFor();
+  assert.equal(calls.slice(overflowBefore).some((call) => call[0] === 'saveSettings'), false, 'Overflow is disclosed without dropping existing hosts');
+  await close(page);
+
   const base = settings();
   await mountReady({ settings: { ...base, hosts: [{ ...base.hosts[0], target: 'your-ssh-host' }, { ...base.hosts[1], kind: 'local' }, remote] } });
   await page.getByRole('button', { name: 'Finish setup', exact: true }).click();
@@ -393,7 +416,7 @@ async function onboardingEdges(page) {
   await mount(page, 'onboarding', props);
   await until(() => calls.slice(before).some((call) => call[0] === 'discoverOnboarding'), 'Discovery did not start');
   await page.evaluate(() => window.qaUnmount());
-  discoveryGate.resolve({ local, hosts: [remote] }); discoveryGate = undefined;
+  discoveryGate.resolve({ local, hosts: [remote], omitted: 0 }); discoveryGate = undefined;
   await settle();
 
   before = calls.length;

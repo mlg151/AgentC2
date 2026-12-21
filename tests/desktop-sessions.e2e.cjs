@@ -46,7 +46,7 @@ const { startBrowserCoverage } = require('./fixtures/browser-coverage.cjs');
         },
         saveWorkspace: async (next) => { workspace = next; return next; },
         saveSettings: async (next) => { settings = next; window.qa.onboardingSaved = true; return next; },
-        discoverOnboarding: async () => ({ local, hosts: [remote] }),
+        discoverOnboarding: async () => ({ local, hosts: [remote], omitted: 0 }),
         verifyOnboarding: async (hosts) => hosts.map((host) => ({ host, tmux: { status: 'ok', detail: 'tmux 3.4' }, python: { status: 'ok', version: '3.11.8' }, providers: [] })),
         completeOnboarding: async () => { window.qa.onboardingCompleted++; return true; },
         onSharedState: (callback) => { onShared = callback; return () => {}; },

@@ -7,6 +7,7 @@ const { localCommand } = require('./local.cjs');
 
 const TARGET = /^[a-zA-Z0-9_][a-zA-Z0-9_.@:\[\]-]*$/;
 const ID = /^[a-zA-Z0-9_-]{1,80}$/;
+const MAX_CHECK_HOSTS = 30;
 const PROVIDERS = [
   { id: 'codex', commands: ['codex'] },
   { id: 'claude', commands: ['claude', 'claude3'] },
@@ -138,7 +139,8 @@ async function discoverSshHosts({ home = os.homedir(), platform = process.platfo
   const found = readConfigs(file, home);
   const byAlias = new Map();
   for (const host of found) if (!byAlias.has(host.alias)) byAlias.set(host.alias, host);
-  const hosts = await Promise.all([...byAlias.values()].map(async (host) => {
+  const discovered = [...byAlias.values()];
+  const hosts = await Promise.all(discovered.slice(0, MAX_CHECK_HOSTS - 1).map(async (host) => {
     let resolved = {};
     try {
       const output = await executeFile(execute, sshBinary(platform, env), ['-G', host.alias], env);
@@ -152,11 +154,11 @@ async function discoverSshHosts({ home = os.homedir(), platform = process.platfo
       target: host.alias, port, enabled: true, autoForward: false,
     };
   }));
-  return { hosts, local: localHost() };
+  return { hosts, local: localHost(), omitted: discovered.length - hosts.length };
 }
 
 function validHosts(input) {
-  if (!Array.isArray(input) || !input.length || input.length > 30) throw new Error('Select between 1 and 30 hosts to check');
+  if (!Array.isArray(input) || !input.length || input.length > MAX_CHECK_HOSTS) throw new Error('Select between 1 and 30 hosts to check');
   return input.map((host) => {
     if (!host || typeof host !== 'object' || typeof host.id !== 'string' || !ID.test(host.id)) throw new Error('Invalid onboarding host');
     if (host.kind === 'local') return { ...host, kind: 'local', target: 'localhost', port: 22 };

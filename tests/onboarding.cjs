@@ -82,6 +82,22 @@ async function discoveryEdges() {
       await discoverSshHosts({ home: chainHome, execute: (_file, _args, _options, done) => done(null, '') });
     } finally { fs.rmSync(chainHome, { recursive: true, force: true }); }
 
+    const manyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-onboarding-many-'));
+    try {
+      fs.mkdirSync(path.join(manyHome, '.ssh'), { recursive: true });
+      fs.writeFileSync(path.join(manyHome, '.ssh', 'config'), Array.from({ length: 30 }, (_, index) => `Host alias-${index}\n  HostName alias-${index}`).join('\n'));
+      let discoveryCalls = 0;
+      const many = await discoverSshHosts({ home: manyHome, platform: 'linux', env: {}, execute: (_file, args, _options, done) => {
+        discoveryCalls++;
+        done(null, `hostname ${args[1]}\nport 22\n`);
+      } });
+      assert.equal(many.hosts.length, 29, 'Discovery reserves one of the 30 verification slots for local');
+      assert.equal(many.omitted, 1, 'Discovery reports aliases not shown or checked');
+      assert.equal(discoveryCalls, 29, 'Discovery does not probe aliases beyond the safe cap');
+      const checked = await verifyOnboarding([many.local, ...many.hosts], { platform: 'linux', env: {}, execute: (_file, _args, _options, done) => done(null, probe) });
+      assert.equal(checked.length, 30, 'Local plus discovered hosts remains within the verification bound');
+    } finally { fs.rmSync(manyHome, { recursive: true, force: true }); }
+
     const errorHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-onboarding-error-'));
     try {
       fs.mkdirSync(path.join(errorHome, '.ssh', 'directory.conf'), { recursive: true });
