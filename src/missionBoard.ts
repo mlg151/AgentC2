@@ -122,8 +122,9 @@ export function opOrderCreateInput(order: OpOrder, worktree?: BoardWorktree): Cr
 }
 
 export function worktreeCreateInput(card: MissionCard): CreateInput | null {
+  if (card.kind !== 'oporder' || !card.order || card.mission) return null;
   const record = card.worktree;
-  if (!record || record.state === 'archived' || !record.provider || record.provider === 'terminal' || record.hasInstructions && !card.order) return null;
+  if (!record || record.state === 'archived' || !record.provider || record.provider === 'terminal') return null;
   return {
     provider: record.provider, transport: record.transport || 'chat', hostId: card.hostId, cwd: record.repository || card.repository,
     title: record.title || card.title, instructions: card.order?.instructions || '', roeProfile: 'gated', launchId: record.operationId,

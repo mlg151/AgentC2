@@ -23,11 +23,24 @@ export function MissionBoard({ settings, inventory, attention, columns, onColumn
     void Promise.all(hosts.map(async (host) => (await api.listWorktrees(host.id)).map((record) => ({ ...record, hostId: host.id }))))
       .then((records) => { if (active) setWorktrees(records.flat()); })
       .catch((cause) => { if (active) setError(String(cause)); });
-    if (api?.listSpecops) void api.listSpecops()
-      .then((records) => { if (active) setRuns(records); })
-      .catch(() => {});
     return () => { active = false; };
   }, [hostKey, inventory?.capturedAt]);
+  useEffect(() => {
+    const api = window.agentHQ;
+    if (!api?.listSpecops) return;
+    const listSpecops = api.listSpecops.bind(api);
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    async function poll() {
+      try {
+        const records = await listSpecops();
+        if (active) setRuns(records);
+      } catch {}
+      if (active) timer = setTimeout(() => void poll(), 2000);
+    }
+    void poll();
+    return () => { active = false; clearTimeout(timer); };
+  }, []);
   const cards = useMemo(() => missionCards(settings, inventory ? { ...inventory, missions: runs ?? inventory.missions } : null, attention, worktrees).map((card) => ({ ...card, column: columns[card.id] || card.column })), [settings, inventory, runs, attention, worktrees, columns]);
 
   async function move(card: MissionCard, target: MissionColumn) {
@@ -36,16 +49,18 @@ export function MissionBoard({ settings, inventory, attention, columns, onColumn
     try {
       if (target === 'in-progress') {
         if (card.session) { onColumnChange(card.id, target); onOpenSession(card.session); onClose(); return; }
-        if (card.order) {
+        if (card.kind === 'oporder' && card.order) {
           const started = await onCreate(opOrderCreateInput(card.order, card.worktree));
           if (!started) throw new Error('The worktree launch was not acknowledged. Review the desktop error before retrying.');
-        } else if (card.mission && (card.mission.canResume || card.mission.canRetry)) {
+        } else if (card.mission && !['completed', 'cancelled'].includes(card.mission.state) && (card.mission.canResume || card.mission.canRetry)) {
           if (!window.agentHQ) throw new Error('Open AgentC2 as a desktop app to resume SPECOPS');
           await window.agentHQ.controlSpecops(card.mission.id, card.mission.canResume ? 'resume' : 'retry');
           await onRefresh();
+        } else if (card.mission) {
+          throw new Error('SPECOPS missions require reviewed resume, retry, or recovery controls.');
         } else {
           const input = worktreeCreateInput(card);
-          if (!input) throw new Error('Review this mission or worktree in SPECOPS before assigning a session.');
+          if (!input) throw new Error('Only OpOrder cards can launch a session from this board.');
           const started = await onCreate(input);
           if (!started) throw new Error('The worktree launch was not acknowledged. Review the desktop error before retrying.');
         }

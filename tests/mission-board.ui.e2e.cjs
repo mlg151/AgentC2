@@ -12,6 +12,8 @@ const { startBrowserCoverage } = require('./fixtures/browser-coverage.cjs');
 const artifacts = process.env.AGENTC2_SUITE_ARTIFACTS || fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-mission-board-'));
 const orderId = '123e4567-e89b-12d3-a456-426614174000';
 const operationId = '123e4567e89b12d3a456426614174000';
+const specopsOperationId = 'd'.repeat(32);
+const terminalSpecopsOperationId = 'e'.repeat(32);
 const settings = defaults();
 settings.hosts = [{ id: 'alpha', name: 'Alpha theater', target: 'alpha.invalid', port: 22, enabled: true }];
 settings.opOrders = [{ version: 1, id: orderId, hostId: 'alpha', repository: '/srv/project', enabled: false, instructions: 'Implement the reviewed OpOrder.', overrides: { codex: '', claude: '', antigravity: '' }, mcp: [] }];
@@ -38,7 +40,7 @@ async function openBoard() {
     await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/`);
     await page.locator('.session-row').first().waitFor();
     assert.equal(await page.getByRole('button', { name: /^MISSION BOARD$/i }).count(), 0, 'The board must not add a persistent header button');
-    await page.evaluate(({ orderId, operationId }) => {
+    await page.evaluate(({ orderId, operationId, specopsOperationId, terminalSpecopsOperationId }) => {
       const [alpha, bravo, charlie] = window.qa.units;
       alpha.worktreeOperation = 'a'.repeat(32);
       bravo.worktreeOperation = 'b'.repeat(32); bravo.transport = 'chat'; bravo.chatState = 'running'; bravo.activity = 'engaged';
@@ -46,15 +48,19 @@ async function openBoard() {
       window.qa.attention = [{ id: 'input-1', sessionKey: charlie.key, hostId: 'alpha', title: 'Approval needed', provider: 'codex', createdAt: '2026-01-01T00:00:00Z', acknowledged: false, kind: 'input', confidence: 'confirmed', detail: 'Review the request', signature: 'input' }];
       const workflow = { version: 1, id: 'issue-to-pr', name: 'Issue to PR', trigger: 'github_issue', stages: [{ id: 'implement', profile: 'sonnet', rank: 'officer', role: 'implementer' }] };
       window.qa.missions = [
-        { id: 'd'.repeat(32), hostId: 'alpha', repo: 'owner/project', state: 'running', stage: 'implement', error: '', workflow, visits: [], costUsd: 0, costKnown: true, canResume: false, canRetry: false },
-        { id: 'e'.repeat(32), hostId: 'alpha', repo: 'owner/project', state: 'completed', stage: 'COMPLETE', error: '', workflow, visits: [], costUsd: 0, costKnown: true, canResume: false, canRetry: false },
+        { id: specopsOperationId, hostId: 'alpha', repo: 'owner/project', state: 'running', stage: 'implement', error: '', workflow, visits: [], costUsd: 0, costKnown: true, canResume: false, canRetry: false },
+        { id: terminalSpecopsOperationId, hostId: 'alpha', repo: 'owner/project', state: 'completed', stage: 'COMPLETE', error: '', workflow, visits: [], costUsd: 0, costKnown: true, canResume: false, canRetry: false },
       ];
       window.qa.specopsRuns = window.qa.missions.map((mission, index) => index === 0 ? { ...mission, sourceLinks: [{ key: 'issue-123', kind: 'issue', externalId: '123', repository: 'fork/project' }, { key: 'issue-124', kind: 'issue', externalId: '124' }] } : mission);
       window.qa.hosts = [{ id: 'alpha', name: 'Alpha theater', target: 'alpha.invalid', connected: true }];
-      window.qa.worktrees = [{ operationId, hostId: 'alpha', repository: '/srv/project', baseRef: 'HEAD', slug: 'oporder', provider: 'codex', transport: 'chat', state: 'ready', status: { owned: true, active: false, dirty: false, merged: false } }];
+      const missionWorktree = (operationId) => ({ operationId, hostId: 'alpha', repository: '/srv/specops', provider: 'codex', transport: 'chat', state: 'ready', status: { owned: true, active: false, dirty: false, merged: false } });
+      window.qa.worktrees = [
+        { operationId, hostId: 'alpha', repository: '/srv/project', baseRef: 'HEAD', slug: 'oporder', provider: 'codex', transport: 'chat', state: 'ready', status: { owned: true, active: false, dirty: false, merged: false } },
+        missionWorktree(specopsOperationId), missionWorktree(terminalSpecopsOperationId),
+      ];
       window.qa.units.push({ ...alpha, key: 'unknown/tmux:hq-unknown', id: 'hq-unknown', hostId: 'unknown', hostName: 'Unknown host', title: 'Unknown host card', worktreeOperation: 'unknown-operation', repository: '', cwd: '', branch: '', specops: undefined });
       window.qa.emit('onInventory', window.qa.inventory());
-    }, { orderId, operationId });
+    }, { orderId, operationId, specopsOperationId, terminalSpecopsOperationId });
     await openBoard();
     const board = page.locator('.mission-board'); await board.waitFor();
     await page.waitForFunction(() => window.qa.calls.some((row) => row[0] === 'listWorktrees'));
@@ -81,6 +87,25 @@ async function openBoard() {
     await page.setViewportSize({ width: 940, height: 800 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, 'The minimum narrow layout must not overflow');
     await page.setViewportSize({ width: 1440, height: 1000 });
+
+    const specopsCard = board.locator(`[data-card-id="specops:${specopsOperationId}"]`);
+    await page.evaluate((id) => {
+      const run = window.qa.specopsRuns.find((item) => item.id === id);
+      run.state = 'halted'; run.error = 'Review required'; run.canResume = false; run.canRetry = false;
+    }, specopsOperationId);
+    await specopsCard.filter({ hasText: 'ATTENTION' }).waitFor();
+    const createCount = (await calls('create')).length;
+    await specopsCard.getByRole('button', { name: 'Start / assign', exact: true }).click();
+    await page.getByRole('alert').filter({ hasText: 'SPECOPS missions require reviewed resume, retry, or recovery controls' }).waitFor();
+    assert.equal((await calls('create')).length, createCount, 'Halted SPECOPS must not use generic launch');
+    await page.evaluate((id) => {
+      const run = window.qa.specopsRuns.find((item) => item.id === id);
+      run.state = 'completed'; run.stage = 'COMPLETE'; run.error = '';
+    }, specopsOperationId);
+    await specopsCard.filter({ hasText: 'DONE' }).waitFor();
+    await specopsCard.getByRole('button', { name: 'Start / assign', exact: true }).click();
+    await page.getByRole('alert').filter({ hasText: 'SPECOPS missions require reviewed resume, retry, or recovery controls' }).waitFor();
+    assert.equal((await calls('create')).length, createCount, 'Terminal SPECOPS must not use generic launch');
 
     await page.evaluate(() => { window.qa.fail.create = 'Board launch refused'; });
     await orderCard.getByLabel(`Move OpOrder · project to column`).selectOption('in-progress');
