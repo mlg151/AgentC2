@@ -24,4 +24,4 @@ The created PR is saved on the existing worktree ownership record and appears as
 
 ![Compact PR and CI badge at the narrow desktop layout](screenshots/worktree-review-narrow-header.png)
 
-`tests/worktree-review.py` uses mocked Git and GitHub boundaries for commit, push, PR creation, missing/stale HEADs, and origin validation. `tests/worktree-review.e2e.cjs` exercises the production drawer and session header with mocked IPC, verifies the reviewed SHA is sent, checks the narrow layout, and captures the screenshots. No authenticated remote push or PR creation is used by either test.
+`crates/host/tests/worktree_diff.rs` covers commit/push against disposable Git repositories, while `crates/core/src/github.rs` tests PR creation with mocked Git and GitHub boundaries, including missing/stale HEADs and origin validation. `tests/worktree-review.e2e.cjs` exercises the production drawer and session header with mocked IPC, verifies the reviewed SHA is sent, checks the narrow layout, and captures the screenshots. No authenticated remote push or PR creation is used by these tests.

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
-import type { DiffArtifact, DiffDetail, DiffFile, DiffScope, PullRequest, Session, WorktreeCheckpoint } from '../types';
+import type { DiffArtifact, DiffDetail, DiffFile, DiffHunkInput, DiffReviewResult, DiffScope, PullRequest, Session, WorktreeCheckpoint } from '../types';
 
 type Inspection = { fileId: string; diffRevision: string } & (
   { state: 'loading' } | { state: 'ready'; artifact: DiffArtifact } | { state: 'error'; error: string }
@@ -37,9 +37,21 @@ export function DiffDrawer({ session, visible, onClose, readOnly = false, inspec
   const [checkpointTick, setCheckpointTick] = useState(0);
   const drawer = useRef<HTMLElement>(null);
   const pushedHead = useRef('');
+  const pushedInventoryHead = useRef('');
   const drawerSession = useRef(session.key);
   const currentHead = useRef(session.headCommit || '');
   const scope = { hostId: session.hostId, name: session.id, operationId: session.worktreeOperation || '' };
+  const nativeWorktree = window.agentc2Worktree;
+  const nativeReview = Boolean(nativeWorktree?.hunk);
+  const diffFiles = async (input: DiffScope): Promise<DiffFile[]> => nativeWorktree
+    ? JSON.parse(await nativeWorktree.files(input)) as DiffFile[]
+    : window.agentHQ!.diffFiles(input);
+  const diffDetail = async (input: DiffScope & { fileId: string }): Promise<DiffDetail> => nativeWorktree
+    ? JSON.parse(await nativeWorktree.detail(input)) as DiffDetail
+    : window.agentHQ!.diffDetail(input);
+  const diffHunk = async (input: DiffHunkInput): Promise<DiffReviewResult> => nativeWorktree?.hunk
+    ? JSON.parse(await nativeWorktree.hunk(input)) as DiffReviewResult
+    : window.agentHQ!.diffHunk(input);
   const checkpointSupported = !readOnly && window.agentHQ?.platform !== 'android' && typeof window.agentHQ?.listCheckpoints === 'function' && typeof window.agentHQ?.createCheckpoint === 'function' && typeof window.agentHQ?.restoreCheckpoint === 'function';
   useEffect(() => { drawer.current?.focus(); }, []);
   useEffect(() => {
@@ -48,46 +60,47 @@ export function DiffDrawer({ session, visible, onClose, readOnly = false, inspec
     if (keyChanged) {
       drawerSession.current = session.key;
       pushedHead.current = '';
+      pushedInventoryHead.current = '';
       currentHead.current = nextHead;
       setHeadCommit(nextHead);
       setPushed(false);
       setReviewMessage('');
       setPullRequest(session.pullRequest);
-    } else {
-      if (!nextHead) {
-        if (!pushedHead.current) { currentHead.current = ''; setHeadCommit(''); setPushed(false); }
+    } else if (pushedHead.current) {
+      // Inventory can replay the pre-push HEAD or briefly lose it. Keep the
+      // reviewed pushed HEAD until a genuinely different commit arrives.
+      const pushed = pushedHead.current;
+      if (!nextHead || nextHead === pushed || nextHead === pushedInventoryHead.current) {
+        currentHead.current = pushed;
+        setHeadCommit(pushed);
+        setPushed(true);
       } else {
-        // Inventory can replay the pre-push HEAD while a successful push is refreshed.
-        if (!pushedHead.current || nextHead !== currentHead.current || nextHead === pushedHead.current) {
-          const previousPushedHead = pushedHead.current;
-          currentHead.current = nextHead;
-          setHeadCommit(nextHead);
-          if (nextHead !== previousPushedHead) {
-            pushedHead.current = '';
-            setPushed(false);
-            if (previousPushedHead) setReviewMessage('');
-          } else {
-            setPushed(true);
-          }
-        }
+        pushedHead.current = '';
+        pushedInventoryHead.current = '';
+        currentHead.current = nextHead;
+        setHeadCommit(nextHead);
+        setPushed(false);
+        setReviewMessage('');
       }
-      if (session.pullRequest) {
-        setPullRequest(session.pullRequest);
-      }
+    } else {
+      currentHead.current = nextHead;
+      pushedInventoryHead.current = '';
+      setHeadCommit(nextHead);
+      setPushed(false);
     }
+    if (session.pullRequest) setPullRequest(session.pullRequest);
   }, [session.key, session.headCommit, session.pullRequest]);
   useEffect(() => {
     if (!visible || session.stale || !session.worktreeOperation) { setStale(true); setInspection(null); return; }
-    const client = window.agentHQ!;
-    if (!client) { setStale(true); return; }
+    if (!window.agentHQ && !nativeWorktree) { setStale(true); return; }
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let delay = 3000;
     async function load() {
       try {
-        const next = await client.diffFiles(scope);
+        const next = await diffFiles(scope);
         const selected = next.some((item) => item.id === fileId) ? fileId : next[0]?.id || '';
-        const nextDetail = selected ? await client.diffDetail({ ...scope, fileId: selected }) : null;
+        const nextDetail = selected ? await diffDetail({ ...scope, fileId: selected }) : null;
         if (cancelled) return;
         setFiles(next); setFileId(selected); setDetail(nextDetail);
         setInspection((current) => current?.fileId === selected && current.diffRevision === nextDetail?.revision ? current : null);
@@ -131,33 +144,35 @@ export function DiffDrawer({ session, visible, onClose, readOnly = false, inspec
     finally { setCheckpointBusy(false); }
   }
   async function change(hunkId: string, operation: 'stage' | 'unstage' | 'revert') {
-    const client = window.agentHQ;
-    if (readOnly || !client || !detail || stale || busy) return;
+    if (readOnly || (!window.agentHQ && !nativeWorktree) || !detail || stale || busy) return;
     setBusy(true); setError(''); setReviewMessage('');
     try {
-      await client.diffHunk({ ...scope, fileId, revision: detail.revision, hunkId, operation });
+      await diffHunk({ ...scope, fileId, revision: detail.revision, hunkId, operation });
       setConfirmRevert(''); setRevisionTick((value) => value + 1);
     } catch (cause) { setError(String(cause)); setStale(true); }
     finally { setBusy(false); }
   }
   async function review(operation: 'commit' | 'push' | 'pr') {
-    const client = window.agentHQ;
-    if (readOnly || !client || stale || busy) return;
+    if (readOnly || (!window.agentHQ && !nativeWorktree) || stale || busy) return;
     if (operation === 'commit' && !commitMessage.trim()) { setError('Enter or generate a commit message first.'); return; }
     if (!headCommit) { setError('Review the full worktree HEAD before committing, pushing, or opening a PR.'); return; }
     if (operation === 'pr' && !pushed) { setError('Push the branch before opening a PR.'); return; }
     setBusy(true); setError(''); setReviewMessage('');
     try {
       if (operation === 'commit') {
-        const result = await client.diffHunk({ ...scope, operation, message: commitMessage.trim(), headCommit });
+        const result = await diffHunk({ ...scope, operation, message: commitMessage.trim(), headCommit });
         if (result.headCommit) { setHeadCommit(result.headCommit); }
-        pushedHead.current = ''; setPushed(false); setReviewMessage('Commit created. Review the new HEAD before pushing.'); setRevisionTick((value) => value + 1);
+        pushedHead.current = ''; pushedInventoryHead.current = currentHead.current;
+        setPushed(false); setReviewMessage('Commit created. Review the new HEAD before pushing.'); setRevisionTick((value) => value + 1);
       } else if (operation === 'push') {
-        const result = await client.diffHunk({ ...scope, operation, headCommit });
-        if (result.pushed) { pushedHead.current = headCommit; setPushed(true); }
+        const result = await diffHunk({ ...scope, operation, headCommit });
+        if (result.pushed) {
+          if (!pushedInventoryHead.current) pushedInventoryHead.current = currentHead.current;
+          pushedHead.current = headCommit; setPushed(true);
+        }
         setReviewMessage('Branch pushed. Open a PR when ready.');
       } else {
-        const result = await client.diffHunk({ ...scope, operation, headCommit, base: baseBranch.trim() || undefined, title: commitMessage.trim().split('\n')[0], body: commitMessage.trim() });
+        const result = await diffHunk({ ...scope, operation, headCommit, base: baseBranch.trim() || undefined, title: commitMessage.trim().split('\n')[0], body: commitMessage.trim() });
         if (result.url && result.number && result.repo) {
           const next = { ...result, repo: result.repo } as PullRequest;
           setPullRequest(next); onPullRequest?.(next); setReviewMessage(`Pull request opened: ${result.url}`);
@@ -223,7 +238,7 @@ export function DiffDrawer({ session, visible, onClose, readOnly = false, inspec
               <pre className="diff-summary">{detail.summary}</pre>
               {detail.staged.length ? <div className="diff-section"><strong>Staged</strong>{detail.staged.map((hunk) => <article key={hunk.id}>
                 <pre>{hunk.text}</pre>
-                {!readOnly && hunk.actionable ? <div className="diff-hunk-actions"><button disabled={stale || busy} onClick={() => void change(hunk.id, 'unstage')}>Unstage hunk</button></div> : null}
+                {!readOnly && nativeReview && hunk.actionable ? <div className="diff-hunk-actions"><button disabled={stale || busy} onClick={() => void change(hunk.id, 'unstage')}>Unstage hunk</button></div> : null}
               </article>)}</div> : null}
               {detail.unstaged.length ? <div className="diff-section"><strong>Unstaged</strong>{detail.unstaged.map((hunk) => <article key={hunk.id} className={!readOnly && selectedHunk === hunk.id ? 'selected' : ''}>
                 {!readOnly ? <button className="diff-hunk-select" onClick={() => setSelectedHunk(hunk.id)}>Select hunk</button> : null}
@@ -238,7 +253,7 @@ export function DiffDrawer({ session, visible, onClose, readOnly = false, inspec
         </> : <p>{selected ? 'Reading diff…' : 'Select a changed file.'}</p>}
       </div>
     </div>
-    {!readOnly ? <div className="diff-review">
+    {!readOnly && nativeReview ? <div className="diff-review">
       <label>Commit message<textarea aria-label="Commit message" rows={2} maxLength={4000} value={commitMessage} disabled={busy} onChange={(event) => setCommitMessage(event.target.value)} /></label>
       <div className="inline-actions"><button disabled={busy} onClick={generateMessage}>Generate message</button><button disabled={busy || stale || !headCommit || !hasStaged || !commitMessage.trim()} onClick={() => void review('commit')}>Commit</button><button disabled={busy || stale || !headCommit || pushed} onClick={() => void review('push')}>Push branch</button><button disabled={busy || stale || !pushed || !headCommit || !commitMessage.trim() || Boolean(pullRequest)} onClick={() => void review('pr')}>Open PR</button></div>
       <label>Base branch (optional; GitHub default when blank)<input aria-label="Base branch" value={baseBranch} maxLength={250} disabled={busy} onChange={(event) => setBaseBranch(event.target.value)} /></label>

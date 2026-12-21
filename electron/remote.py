@@ -467,20 +467,10 @@ def inventory(payload=None):
         if not cwd or session.get("kind") == "conversation":
             continue
         if cwd not in repositories and len(repositories) < 16:
-            info = run(["git", "-C", cwd, "rev-parse", "--show-toplevel", "HEAD", "--abbrev-ref", "HEAD"], timeout=0.5)
+            info = run(["git", "-C", cwd, "rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD", "HEAD"], timeout=0.5)
             lines = info.stdout.strip().splitlines()
-            repositories[cwd] = {"repository": lines[0], "headCommit": lines[1], "branch": lines[2]} if info.returncode == 0 and len(lines) == 3 else {"repository": None, "branch": None, "headCommit": None}
+            repositories[cwd] = {"repository": lines[0], "branch": lines[1], "headCommit": lines[2]} if info.returncode == 0 and len(lines) == 3 else {"repository": None, "branch": None, "headCommit": None}
         session.update(repositories.get(cwd, {}))
-    for session in sessions:
-        operation = session.get("worktreeOperation")
-        if not operation:
-            continue
-        try:
-            record = worktree_load(operation)
-        except (OSError, ValueError, KeyError):
-            continue
-        if record and record.get("pullRequest"):
-            session["pullRequest"] = record["pullRequest"]
     return {"host": socket.gethostname(), "user": getpass.getuser(), "sessions": sessions}
 
 
@@ -969,11 +959,7 @@ def main():
     elif action == "inventory":
         result = inventory(payload)
     elif action == "github":
-        if payload.get("operation") == "pr_create":
-            with cleanup_lock():
-                result = review_action({**payload, "operation": "pr"})
-        else:
-            result = github_request(payload)
+        result = github_request(payload)
     elif action == "chat":
         result = chat_remote(payload)
     elif action == "health":
@@ -1035,9 +1021,6 @@ def main():
     elif action == "diff_hunk":
         with cleanup_lock():
             result = diff_hunk_action(payload)
-    elif action == "diff_review":
-        with cleanup_lock():
-            result = review_action(payload)
     elif action == "cleanup_preview":
         result = cleanup_preview(payload)
     elif action == "cleanup_delete":

@@ -33,6 +33,13 @@ window.agentHQ = new Proxy({}, {
     };
   },
 });
+if (window.qaNativeWorktree) {
+  window.agentc2Worktree = {
+    files: (payload) => window.invokeBridge('diffFiles', payload).then(JSON.stringify),
+    detail: (payload) => window.invokeBridge('diffDetail', payload).then(JSON.stringify),
+    hunk: (payload) => window.invokeBridge('diffHunk', payload).then(JSON.stringify),
+  };
+}
 function FocusFixture({ onClose, empty = false, restoreFocus, wide = false, disabledFirst = false }) {
   return <Modal title="Focus fixture" onClose={onClose} restoreFocus={restoreFocus} wide={wide}>{empty ? <p>No dialog controls</p> : <><input type="hidden" /><button disabled={disabledFirst}>First dialog action</button><input aria-label="Disabled fixture field" disabled /><button>Last dialog action</button><p>Inside dialog content</p></>}</Modal>;
 }

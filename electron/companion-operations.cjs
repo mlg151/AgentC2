@@ -19,7 +19,7 @@ function companionOperations(gateway) {
     'overwatch:undock': write((_, args) => gateway.desktopHandlers.get('overwatch:undock')(...args)),
     'overwatch:dock': write((_, args) => gateway.desktopHandlers.get('overwatch:dock')(...args)),
     'overwatch:select': read((_, args) => gateway.desktopHandlers.get('overwatch:select')(...args)),
-    'github:request': write(({ client }, args) => service.github(args[0], client)),
+    'github:request': write((_, args) => gateway.desktopHandlers.get('github:request')(...args)),
     'specops:list': read((_, args) => gateway.desktopHandlers.get('specops:list')(...args)),
     'specops:definition': read((_, args) => gateway.desktopHandlers.get('specops:definition')(...args)),
     'specops:configure': write((_, args) => gateway.desktopHandlers.get('specops:configure')(...args)),

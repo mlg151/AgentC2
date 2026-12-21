@@ -14,7 +14,7 @@ use agentc2_host::{
     opencode,
 };
 
-const USAGE: &str = "Usage: agentc2-host journal SNAPSHOT (sessions OFFSET LIMIT | history CHAT_ID AFTER LIMIT | receipt COMMAND_ID | check-receipt | rename CHAT_ID MANAGED_NAME | retirement-blockers)\n       agentc2-host worker DIRECTORY (health | capabilities | list | history CHAT_ID AFTER LIMIT | receipt COMMAND_ID | prune CHAT_ID | submit-once) [Linux]\n       agentc2-host opencode SNAPSHOT sessions\n       agentc2-host codex SNAPSHOT sessions OFFSET LIMIT\n       agentc2-host antigravity SNAPSHOT_DIRECTORY sessions\n       agentc2-host claude PROJECTS_SNAPSHOT (sessions | sessions-with-agents < AGENTS_JSON)\n       agentc2-host inventory processes list [WORKER_DIRECTORY] [Linux]\n       agentc2-host inventory health sample [--include-gpu] [Linux]\n       agentc2-host worktree (list | state | prepare | confirm | archive | files | detail | hunk | artifact) < PAYLOAD_JSON [Linux]";
+const USAGE: &str = "Usage: agentc2-host journal SNAPSHOT (sessions OFFSET LIMIT | history CHAT_ID AFTER LIMIT | receipt COMMAND_ID | check-receipt | rename CHAT_ID MANAGED_NAME | retirement-blockers)\n       agentc2-host worker DIRECTORY (health | capabilities | list | history CHAT_ID AFTER LIMIT | receipt COMMAND_ID | prune CHAT_ID | submit-once) [Linux]\n       agentc2-host opencode SNAPSHOT sessions\n       agentc2-host codex SNAPSHOT sessions OFFSET LIMIT\n       agentc2-host antigravity SNAPSHOT_DIRECTORY sessions\n       agentc2-host claude PROJECTS_SNAPSHOT (sessions | sessions-with-agents < AGENTS_JSON)\n       agentc2-host inventory processes list [WORKER_DIRECTORY] [Linux]\n       agentc2-host inventory health sample [--include-gpu] [Linux]\n       agentc2-host worktree (list | state | prepare | confirm | archive | files | detail | hunk | review | artifact) < PAYLOAD_JSON [Linux]";
 
 fn text(arg: &OsStr) -> Result<&str, Box<dyn std::error::Error>> {
     arg.to_str().ok_or("Invalid chat argument encoding".into())
@@ -109,6 +109,7 @@ fn worktree_mode(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::
         ("files", _) => service.files(&payload)?,
         ("detail", _) => service.detail(&payload)?,
         ("hunk", _) => service.hunk_action(&payload)?,
+        ("review", _) => service.review_action(&payload)?,
         ("artifact", _) => service.artifact_read(&payload)?,
         _ => return Err(USAGE.into()),
     };

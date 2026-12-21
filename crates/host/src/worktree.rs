@@ -36,6 +36,7 @@ use rustix::{
 };
 use serde_json::{Value, json};
 
+use agentc2_core::github::{GhError, GhRunner};
 use agentc2_core::worktree as wt;
 
 /// The deployed worktree root relative to the home directory.
@@ -67,6 +68,7 @@ use crate::worktree_git::Sandbox;
 enum Program<'a> {
     Git(Option<&'a Sandbox>),
     Tmux,
+    Gh,
 }
 
 impl Program<'_> {
@@ -74,6 +76,7 @@ impl Program<'_> {
         match self {
             Self::Git(_) => "git",
             Self::Tmux => "tmux",
+            Self::Gh => "gh",
         }
     }
 }
@@ -140,6 +143,14 @@ fn run_capped(
     let sandbox = matches!(program, Program::Git(Some(_)));
     let mut command = match program {
         Program::Git(Some(sandbox)) => sandbox.command(),
+        Program::Gh => {
+            let mut command = agentc2_core::host_process::command("gh");
+            command
+                .env("GH_HOST", "github.com")
+                .env("GH_PROMPT_DISABLED", "1")
+                .env("GH_PAGER", "cat");
+            command
+        }
         _ => agentc2_core::host_process::command(program.name()),
     };
     if matches!(program, Program::Git(_)) {
@@ -507,6 +518,7 @@ struct FileDiff {
     binary: bool,
     large: bool,
     header: Vec<u8>,
+    staged_header: Vec<u8>,
 }
 
 fn hunks_json(hunks: &[wt::ParsedHunk]) -> Vec<Value> {
@@ -534,6 +546,13 @@ fn unreadable_record(operation_id: &str) -> Value {
     json!({"operationId": operation_id, "state": "unreadable", "status": {"owned": false}})
 }
 
+fn valid_review_commit(value: &str) -> bool {
+    matches!(value.len(), 40 | 64)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 fn base_commit_text(record: &Value) -> Result<String, String> {
     record
         .get("baseCommit")
@@ -547,6 +566,58 @@ fn base_commit_text(record: &Value) -> Result<String, String> {
 pub struct Service {
     root: PathBuf,
     sandbox: Option<Sandbox>,
+}
+
+struct HostGhRunner<'a> {
+    service: &'a Service,
+}
+
+impl GhRunner for HostGhRunner<'_> {
+    fn gh(&self, args: &[String]) -> Result<String, GhError> {
+        let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+        match run_capped(
+            Program::Gh,
+            &args,
+            None,
+            Duration::from_secs(25),
+            500_000,
+            STDERR_LIMIT,
+        ) {
+            Ok(Outcome::Done {
+                code: 0, stdout, ..
+            }) => String::from_utf8(stdout)
+                .map_err(|_| GhError::new("GitHub returned a non-UTF-8 response")),
+            Ok(Outcome::LimitExceeded { stderr: false }) => Err(GhError::new(
+                "GitHub response is too large; narrow the query",
+            )),
+            _ => Err(GhError::new(
+                "GitHub request failed; check host gh authentication, repository access, and network",
+            )),
+        }
+    }
+
+    fn git(&self, dir: &Path, args: &[&str]) -> Result<String, GhError> {
+        let directory = dir
+            .to_str()
+            .ok_or_else(|| GhError::new("Repository path is not UTF-8"))?;
+        let mut full = Vec::with_capacity(args.len() + 2);
+        full.push("-C");
+        full.push(directory);
+        full.extend_from_slice(args);
+        git(self.service.git_program(), &full, SHORT_TIMEOUT).map_err(GhError::new)
+    }
+
+    fn worktree_identity(&self, payload: &Value) -> Result<(), GhError> {
+        let record = self.service.diff_unit(payload).map_err(GhError::new)?;
+        if record["path"].as_str() != payload["repository"].as_str()
+            || record["branch"].as_str() != payload["branch"].as_str()
+        {
+            return Err(GhError::new(
+                "PR creation requires managed worktree identity",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Service {
@@ -1894,6 +1965,7 @@ impl Service {
                 binary: false,
                 large: false,
                 header: Vec::new(),
+                staged_header: Vec::new(),
             });
         }
         let path_text = record
@@ -1950,6 +2022,7 @@ impl Service {
                         binary: false,
                         large: true,
                         header: Vec::new(),
+                        staged_header: Vec::new(),
                     });
                 }
                 return Err(error);
@@ -1979,6 +2052,7 @@ impl Service {
             binary: staged_binary || unstaged_binary,
             large: false,
             header: unstaged_header,
+            staged_header,
         })
     }
 
@@ -2006,15 +2080,191 @@ impl Service {
         }))
     }
 
+    /// Commit, push, or open a PR for the same owned worktree reviewed above.
+    pub fn review_action(&self, payload: &Value) -> Result<Value, String> {
+        let operation = payload
+            .get("operation")
+            .and_then(Value::as_str)
+            .filter(|operation| matches!(*operation, "commit" | "push" | "pr"))
+            .ok_or("Invalid worktree review action")?;
+        let reviewed = payload
+            .get("headCommit")
+            .and_then(Value::as_str)
+            .filter(|head| valid_review_commit(head))
+            .ok_or("A full reviewed HEAD commit is required")?
+            .to_owned();
+        let mut record = self.diff_unit(payload)?;
+        let path = record
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("This unit has no owned worktree")?
+            .to_owned();
+        let branch = record
+            .get("branch")
+            .and_then(Value::as_str)
+            .ok_or("Worktree ownership record is invalid")?
+            .to_owned();
+        let current_head = || -> Result<String, String> {
+            let output = diff_git(
+                self.git_program(),
+                OsStr::new(&path),
+                &[OsStr::new("rev-parse"), OsStr::new("HEAD")],
+                None,
+                1000,
+            )?;
+            let head = std::str::from_utf8(&output)
+                .map_err(|_| "Git returned an invalid HEAD".to_owned())?
+                .trim()
+                .to_owned();
+            if !valid_review_commit(&head) {
+                return Err("Git returned an invalid HEAD".into());
+            }
+            Ok(head)
+        };
+        let commit_message = if operation == "commit" {
+            Some(
+                payload
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .filter(|message| {
+                        !message.trim().is_empty()
+                            && message.len() <= 4000
+                            && !message.contains('\0')
+                    })
+                    .ok_or("Enter a commit message between 1 and 4000 characters")?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        if operation == "commit" {
+            let staged = diff_git(
+                self.git_program(),
+                OsStr::new(&path),
+                &[
+                    OsStr::new("diff"),
+                    OsStr::new("--cached"),
+                    OsStr::new("--name-only"),
+                    OsStr::new("-z"),
+                ],
+                None,
+                wt::DIFF_LIMIT,
+            )?;
+            if !staged.iter().any(|byte| *byte != 0) {
+                return Err("Stage at least one hunk before committing".into());
+            }
+        }
+        let head = current_head()?;
+        if head != reviewed {
+            return Err("Worktree HEAD changed; review the commit before continuing".into());
+        }
+        if operation == "commit" {
+            let message = commit_message.as_deref().unwrap_or_default();
+            diff_git(
+                self.git_program(),
+                OsStr::new(&path),
+                &[OsStr::new("commit"), OsStr::new("-m"), OsStr::new(message)],
+                None,
+                10_000,
+            )?;
+            let head = current_head()?;
+            return Ok(json!({"changed": true, "headCommit": head}));
+        }
+        let runner = HostGhRunner { service: self };
+        if operation == "push" {
+            agentc2_core::github::assert_matching_remotes_for_path(&runner, Path::new(&path))
+                .map_err(|error| error.to_string())?;
+            diff_git(
+                self.git_program(),
+                OsStr::new(&path),
+                &[
+                    OsStr::new("push"),
+                    OsStr::new("--set-upstream"),
+                    OsStr::new("origin"),
+                    OsStr::new(&branch),
+                ],
+                None,
+                10_000,
+            )?;
+            let published =
+                agentc2_core::github::remote_branch_head(&runner, Path::new(&path), &branch)
+                    .map_err(|error| error.to_string())?;
+            if published != head {
+                return Err(
+                    "Published branch changed during push; inspect it before retrying".into(),
+                );
+            }
+            return Ok(json!({"changed": true, "pushed": true, "headCommit": published}));
+        }
+        let title = payload
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|title| !title.trim().is_empty() && title.len() <= 250 && !title.contains('\0'))
+            .ok_or("Enter a pull request title between 1 and 250 characters")?
+            .to_owned();
+        let body = payload
+            .get("body")
+            .and_then(Value::as_str)
+            .or_else(|| payload.get("title").and_then(Value::as_str))
+            .filter(|body| body.len() <= 20_000 && !body.contains('\0'))
+            .ok_or("Invalid pull request body or base branch")?
+            .to_owned();
+        let base = payload
+            .get("base")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if base.len() > 250 || base.contains('\0') {
+            return Err("Invalid pull request body or base branch".into());
+        }
+        let origin = runner
+            .git(Path::new(&path), &["remote", "get-url", "origin"])
+            .map_err(|error| error.to_string())?;
+        let repo = wt::github_repository(origin.trim())
+            .ok_or("The worktree origin must be a GitHub repository")?;
+        let result = agentc2_core::github::github_request(
+            &json!({
+                "repo": repo,
+                "operation": "pr_create",
+                "repository": path,
+                "branch": branch,
+                "base": base,
+                "title": title.trim(),
+                "body": body,
+                "headCommit": head,
+                "name": record["name"],
+                "operationId": record["operationId"],
+            }),
+            &runner,
+        )
+        .map_err(|error| error.to_string())?;
+        let published = result["headRefOid"].as_str().unwrap_or_default();
+        if !valid_review_commit(published) || published != head {
+            return Err(
+                "Published branch changed; review before recording the pull request".into(),
+            );
+        }
+        record["pullRequest"] = result.clone();
+        record["pullRequest"]["headRefName"] = json!(branch);
+        self.save_record(&record)?;
+        Ok(result)
+    }
+
     /// The deployed `diff_hunk_action`: recompute the raw patch host-side
     /// (never trust the renderer's bytes), verify the revision twice, and
     /// apply with a `--check` pass first.
     pub fn hunk_action(&self, payload: &Value) -> Result<Value, String> {
+        if matches!(
+            payload.get("operation").and_then(Value::as_str),
+            Some("commit" | "push" | "pr")
+        ) {
+            return self.review_action(payload);
+        }
         let action = payload
             .get("operation")
             .and_then(Value::as_str)
-            .filter(|action| matches!(*action, "stage" | "revert"))
+            .filter(|action| matches!(*action, "stage" | "unstage" | "revert"))
             .ok_or("Invalid hunk action".to_owned())?;
+        let staged = action == "unstage";
         let record = self.diff_unit(payload)?;
         let entries = self.diff_paths(&record)?;
         let file_id = payload
@@ -2023,8 +2273,13 @@ impl Service {
             .unwrap_or_default();
         let file = entries
             .iter()
-            .find(|entry| entry.id == file_id && entry.unstaged)
-            .ok_or("Unstaged file is unavailable; refresh the diff".to_owned())?;
+            .find(|entry| entry.id == file_id && if staged { entry.staged } else { entry.unstaged })
+            .ok_or_else(|| {
+                format!(
+                    "{} file is unavailable; refresh the diff",
+                    if staged { "Staged" } else { "Unstaged" }
+                )
+            })?;
         let detail = self.diff_file(&record, file)?;
         let revision = payload
             .get("revision")
@@ -2037,8 +2292,12 @@ impl Service {
             .get("hunkId")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let selected = detail
-            .unstaged
+        let hunks = if staged {
+            &detail.staged
+        } else {
+            &detail.unstaged
+        };
+        let selected = hunks
             .iter()
             .find(|hunk| hunk.id == hunk_id)
             .filter(|hunk| hunk.actionable)
@@ -2050,15 +2309,18 @@ impl Service {
             .and_then(Value::as_str)
             .ok_or("This unit has no owned worktree".to_owned())?;
         let file_arg = literal_path_arg(&file.path);
-        let args = vec![
-            OsStr::new("diff"),
+        let mut args = vec![OsStr::new("diff")];
+        if staged {
+            args.push(OsStr::new("--cached"));
+        }
+        args.extend([
             OsStr::new("--no-ext-diff"),
             OsStr::new("--no-textconv"),
             OsStr::new("--no-renames"),
             OsStr::new("--unified=3"),
             OsStr::new("--"),
             file_arg.as_os_str(),
-        ];
+        ]);
         let source = diff_git(
             self.git_program(),
             OsStr::new(path_text),
@@ -2078,17 +2340,32 @@ impl Service {
             let end = positions.get(number + 1).copied().unwrap_or(lines.len());
             let raw: Vec<u8> = lines[*start..end].concat();
             if wt::hunk_id(number, &raw) == selected.id {
-                let mut combined = detail.header.clone();
+                let mut combined = if staged {
+                    detail.staged_header.clone()
+                } else {
+                    detail.header.clone()
+                };
                 combined.extend_from_slice(&raw);
                 patch = Some(combined);
                 break;
             }
         }
         let patch = patch.ok_or("Hunk changed; refresh before acting".to_owned())?;
-        let (check, apply) = if action == "stage" {
-            (["apply", "--cached", "--check"], ["apply", "--cached"])
+        let (check, apply): (Vec<&str>, Vec<&str>) = if staged {
+            (
+                vec!["apply", "--cached", "--reverse", "--check"],
+                vec!["apply", "--cached", "--reverse"],
+            )
+        } else if action == "stage" {
+            (
+                vec!["apply", "--cached", "--check"],
+                vec!["apply", "--cached"],
+            )
         } else {
-            (["apply", "--reverse", "--check"], ["apply", "--reverse"])
+            (
+                vec!["apply", "--reverse", "--check"],
+                vec!["apply", "--reverse"],
+            )
         };
         let check: Vec<&OsStr> = check.iter().map(OsStr::new).collect();
         diff_git(

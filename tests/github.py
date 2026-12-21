@@ -196,41 +196,6 @@ class GithubTests(unittest.TestCase):
                 self.request("close", number=52, repository=repository, updatedAt="original", evidence={"commit": "a" * 40, "summary": "Reviewed regression evidence."})
         self.assertFalse(any(args[1:3] == ["issue", "close"] for args, _ in self.calls))
 
-    def test_repository_identity_separates_destinations_and_normalizes_github_forms(self):
-        for url in (
-            "https://github.com/owner/repo.git/",
-            "git@github.com:owner/repo.git/",
-            "ssh://git@github.com/owner/repo.git/",
-        ):
-            with self.subTest(url=url):
-                self.assertEqual(github.github_repository(url), "owner/repo")
-        for url in ("owner/repo", "/tmp/repo", "https://github.com.evil.invalid/owner/repo.git"):
-            with self.subTest(url=url):
-                self.assertIsNone(github.github_repository(url))
-        for fetch, push in (
-            ("https://github.com/owner/repo.git", "owner/repo"),
-            ("repo", "repo.git"),
-        ):
-            with self.subTest(fetch=fetch, push=push), patch.object(github, "remote_url", side_effect=[fetch, push]):
-                with self.assertRaisesRegex(ValueError, "same repository"):
-                    github.assert_matching_remotes("/fixture")
-        with patch.object(github, "remote_url", side_effect=["https://github.com/owner/repo.git/", "ssh://git@github.com/owner/repo.git"]):
-            self.assertEqual(github.assert_matching_remotes("/fixture"), "owner/repo")
-        with patch.object(github, "remote_url", side_effect=["/tmp/repo", "/tmp/repo/"]):
-            self.assertIsNone(github.assert_matching_remotes("/fixture"))
-
-    @patch.object(github.subprocess, "run")
-    def test_readiness_uses_shared_origin_normalization(self, run):
-        run.side_effect = self.execute
-        for origin in (
-            "https://github.com/owner/repo.git/",
-            "git@github.com:owner/repo.git/",
-            "ssh://git@github.com/owner/repo.git/",
-        ):
-            with self.subTest(origin=origin):
-                self.origin = origin
-                self.assertEqual(self.request("readiness", repository="/fixture/repo")["login"], "fixture")
-
 
 if __name__ == "__main__":
     unittest.main()

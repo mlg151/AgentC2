@@ -711,12 +711,11 @@ for label, role, action in json.loads(sys.argv[2]):
     const asset = `AgentC2-${version}-linux-x86_64.AppImage`;
     const sha512 = await appImageChecksum(packagePath);
     const size = statSync(packagePath).size;
-    const blockMapSize = readFileSync(packagePath).subarray(size - 4).readUInt32BE(0);
     let finishedDownloads = 0;
     const feed = http.createServer((request, response) => {
       const pathname = (request.url || '').split('?')[0];
       if (pathname === '/latest-linux.yml') {
-        response.end(JSON.stringify({ version, path: asset, sha512, files: [{ url: asset, size, sha512, blockMapSize }] }));
+        response.end(JSON.stringify({ version, path: asset, sha512, files: [{ url: asset, size, sha512 }] }));
       } else if (pathname === `/${asset}` && !request.headers.range) {
         response.writeHead(200, { 'Content-Length': size });
         response.once('finish', () => { finishedDownloads++; });
@@ -1804,7 +1803,8 @@ while True:
     }
     await survivors();
     await click(window, 'Pair a device');
-    await click(window, 'Copy pairing link');
+    const [linkX, linkY] = await locate(window, 'Pairing link');
+    xdotool('mousemove', '--window', window, linkX, linkY + 26, 'click', '1', 'key', '--clearmodifiers', 'ctrl+a', 'ctrl+c');
     // GTK is already required by WebKit. Read the fixture-only clipboard
     // without another package or retaining any QR image or bearer token.
     const token = await until('pairing link on the isolated clipboard', () => run('python3', '-c', `

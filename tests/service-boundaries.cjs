@@ -1,7 +1,6 @@
 const assert = require('node:assert/strict');
 const { serviceFixture } = require('./fixtures/service-boundaries.cjs');
 const { contract } = require('../electron/chat-protocol.cjs');
-const { companionOperations } = require('../electron/companion-operations.cjs');
 
 async function health() {
   const fixture = serviceFixture(), { service } = fixture;
@@ -240,30 +239,6 @@ async function permissionsAndDiffs() {
       assert.equal(Object.hasOwn(payload, 'fileId'), action !== 'diff_files');
       assert.equal(Object.hasOwn(payload, 'revision'), action === 'diff_hunk');
     }
-    const review = { hostId: 'default', name, operationId, operation: 'commit', headCommit: 'e'.repeat(40), message: 'Review fixture' };
-    const reviewRequest = (patch = {}) => adapters.diffRequest(desktop, { ...review, ...patch }, 'diff_hunk');
-    assert.deepEqual(await reviewRequest(), { accepted: true });
-    assert.deepEqual(await reviewRequest({ headCommit: 'f'.repeat(64) }), { accepted: true });
-    for (const patch of [{ headCommit: undefined }, { headCommit: 'bad' }, { message: undefined }, { message: '' }, { message: 'x'.repeat(4001) }, { message: 'bad\0' }]) assert.throws(() => reviewRequest(patch), /Invalid worktree review request/);
-    assert.deepEqual(await reviewRequest({ operation: 'push', message: undefined }), { accepted: true });
-    for (const patch of [{ operation: 'pr', title: undefined }, { operation: 'pr', title: '' }, { operation: 'pr', title: 'x'.repeat(251) }, { operation: 'pr', title: 'bad\0' }, { operation: 'pr', body: null }, { operation: 'pr', body: 'x'.repeat(20001) }, { operation: 'pr', body: 'bad\0' }, { operation: 'pr', base: null }, { operation: 'pr', base: 'x'.repeat(251) }, { operation: 'pr', base: 'bad\0' }]) assert.throws(() => reviewRequest(patch), /Invalid worktree review request/);
-    assert.deepEqual(await reviewRequest({ operation: 'pr', title: 'Review fixture', body: undefined, base: undefined }), { accepted: true });
-    assert.deepEqual(await reviewRequest({ operation: 'pr', title: 'Review fixture', body: 'Reviewed', base: 'main' }), { accepted: true });
-    const prCreate = { hostId: 'default', name, operationId, operation: 'pr_create', headCommit: 'e'.repeat(40), title: 'Review fixture', body: 'Reviewed fixture' };
-    assert.throws(() => service.github(prCreate), /managed worktree review/);
-    assert.throws(() => service.github(prCreate, observer), /Take control/);
-    assert.throws(() => service.github({ ...prCreate, name: '' }, desktop), /Invalid worktree diff request/);
-    assert.deepEqual(await service.github(prCreate, desktop), { accepted: true });
-    const companion = companionOperations({ service, desktopHandlers: new Map([['github:request', (input) => service.github(input, desktop)]]) });
-    const observerCalls = fixture.calls.length;
-    await assert.rejects(async () => companion['github:request'].run({ client: observer }, [prCreate]), /Take control/);
-    assert.equal(fixture.calls.length, observerCalls, 'Companion observers must not reach pr_create');
-    assert.deepEqual(await companion['github:request'].run({ client: desktop }, [prCreate]), { accepted: true });
-    const publishedRequest = fixture.calls.at(-1).payload;
-    assert.equal(publishedRequest.action, 'diff_review');
-    assert.equal(publishedRequest.name, name);
-    assert.equal(publishedRequest.operationId, operationId);
-    assert.equal(publishedRequest.operation, 'pr');
     for (const key of [null, 'x'.repeat(301)]) assert.throws(() => service.devUrls(key), /Invalid session key/);
     for (const key of [null, 'default/tmux:external']) assert.throws(() => service.resetFault(key), /Invalid fault target/);
     service.terminals.sessions.clear();

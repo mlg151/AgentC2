@@ -16,6 +16,7 @@ async function until(check, label) { for (let i = 0; i < 150; i++) { if (await c
     await server.listen();
     browser = await chromium.launch({ executablePath: process.env.AGENTC2_CHROMIUM || chromium.executablePath(), headless: true, args: ['--no-sandbox'] });
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+    await page.addInitScript(() => { window.qaNativeWorktree = true; });
     page.setDefaultTimeout(10000);
     page.on('pageerror', (error) => errors.push(error.message));
     page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
