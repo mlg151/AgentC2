@@ -324,7 +324,7 @@ async function select(index) { await page.locator('.session-row').filter({ hasTe
     await page.keyboard.press('Alt+d');
     const drawer = page.getByRole('region', { name: 'Worktree diff' });
     await drawer.getByRole('button', { name: /QA_DIFF.txt/ }).waitFor();
-    await poll(async () => await drawer.getByRole('button', { name: 'Stage hunk' }).count() === 2, 'Two changed hunks were not shown');
+    await poll(async () => await drawer.getByRole('button', { name: 'Stage hunk', exact: true }).count() === 2, 'Two changed hunks were not shown');
     await page.screenshot({ path: path.join(os.tmpdir(), 'agentc2-worktree-diff.png') });
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1000, 760));
     await page.waitForTimeout(500);
@@ -332,7 +332,7 @@ async function select(index) { await page.locator('.session-row').filter({ hasTe
     assert.ok(await page.evaluate(() => { const pane = document.querySelector('.session-pane.is-focused').getBoundingClientRect(); const diff = document.querySelector('.diff-drawer').getBoundingClientRect(); return diff.top >= pane.top && diff.bottom <= pane.bottom; }), 'Narrow diff drawer overflowed its pane');
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1600, 1000));
     await page.keyboard.press('s');
-    await poll(async () => await drawer.getByRole('button', { name: 'Stage hunk' }).count() === 1, 'Staged hunk was not removed from unstaged diff');
+    await poll(async () => await drawer.getByRole('button', { name: 'Stage hunk', exact: true }).count() === 1, 'Staged hunk was not removed from unstaged diff');
     await page.keyboard.press('r');
     await drawer.getByRole('button', { name: 'Confirm revert' }).click();
     let changed;

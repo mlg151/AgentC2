@@ -237,6 +237,7 @@ def review_action(payload):
             raise ValueError("Git did not return a full commit")
         return {"changed": True, "headCommit": head}
     if operation == "push":
+        assert_matching_remotes(record["path"])
         diff_git(record, ["push", "--set-upstream", "origin", record["branch"]], limit=10_000)
         published = remote_branch_head(record["path"], record["branch"])
         if published != head:

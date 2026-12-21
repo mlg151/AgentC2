@@ -6,15 +6,47 @@ import re
 import subprocess
 
 
+def remote_url(repository_path, push=False):
+    command = ["git", "-C", repository_path, "remote", "get-url"]
+    if push:
+        command.append("--push")
+    command.append("origin")
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        raise ValueError("Could not verify the published branch" if push else "Could not determine the fetch origin") from None
+    urls = result.stdout.splitlines()
+    if result.returncode or len(urls) != 1 or not urls[0].strip():
+        raise ValueError("Could not determine a unique push destination" if push else "Could not determine a unique fetch destination")
+    return urls[0].strip()
+
+
+def github_repository(url):
+    if not isinstance(url, str):
+        return None
+    value = url.strip().removesuffix("/").removesuffix(".git")
+    match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+/[^/]+)", value)
+    return match[1] if match else None
+
+
+def assert_matching_remotes(repository_path):
+    fetch = remote_url(repository_path)
+    push = remote_url(repository_path, True)
+    fetch_repo = github_repository(fetch)
+    push_repo = github_repository(push)
+    fetch_key = fetch_repo.lower() if fetch_repo else fetch.removesuffix("/").removesuffix(".git")
+    push_key = push_repo.lower() if push_repo else push.removesuffix("/").removesuffix(".git")
+    if fetch_key != push_key:
+        raise ValueError("Fetch and push origins must identify the same repository")
+    return fetch_repo
+
+
 def remote_branch_head(repository_path, branch):
     """Return the OID published at origin's actual push URL and exact branch ref."""
     ref = "refs/heads/" + branch
+    push_url = remote_url(repository_path, True)
     try:
-        remote = subprocess.run(["git", "-C", repository_path, "remote", "get-url", "--push", "origin"], capture_output=True, text=True, timeout=10)
-        urls = remote.stdout.splitlines()
-        if remote.returncode or len(urls) != 1 or not urls[0]:
-            raise ValueError("Could not determine a unique push destination")
-        result = subprocess.run(["git", "-C", repository_path, "ls-remote", urls[0], ref], capture_output=True, text=True, timeout=15)
+        result = subprocess.run(["git", "-C", repository_path, "ls-remote", push_url, ref], capture_output=True, text=True, timeout=15)
     except subprocess.TimeoutExpired:
         raise ValueError("Could not verify the published branch; inspect it before retrying") from None
     if result.returncode:
@@ -117,10 +149,8 @@ def github_request(payload):
             raise ValueError("Invalid pull request body")
         if not isinstance(head_commit, str) or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", head_commit):
             raise ValueError("A full local commit is required")
-        origin = subprocess.run(["git", "-C", repository_path, "remote", "get-url", "origin"], capture_output=True, text=True, timeout=10)
-        remote = origin.stdout.strip().removesuffix(".git")
-        match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+/[^/]+)", remote)
-        if origin.returncode or not match or match[1].lower() != repo.lower():
+        origin_repo = assert_matching_remotes(repository_path)
+        if not origin_repo or origin_repo.lower() != repo.lower():
             raise ValueError("Selected checkout origin must match the GitHub repository")
         checked = subprocess.run(["git", "-C", repository_path, "rev-parse", "HEAD", branch + "^{commit}"], capture_output=True, text=True, timeout=10)
         if checked.returncode or checked.stdout.splitlines() != [head_commit, head_commit]:

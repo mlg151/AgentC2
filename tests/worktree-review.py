@@ -28,6 +28,7 @@ class ReviewActions(unittest.TestCase):
         self.calls = []
         self.head = "c" * 40
         self.scope["remote_branch_head"] = Mock(return_value=self.head)
+        self.scope["assert_matching_remotes"] = Mock(return_value="owner/repo")
         def git(_record, args, *_positional, **_kwargs):
             self.calls.append(args)
             if args[0] == "diff":
@@ -86,6 +87,12 @@ class ReviewActions(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Published branch changed"):
             self.request("push", headCommit=self.head)
 
+    def test_push_rejects_mismatched_origins_before_mutation(self):
+        self.scope["assert_matching_remotes"].side_effect = ValueError("Fetch and push origins must identify the same repository")
+        with self.assertRaisesRegex(ValueError, "same repository"):
+            self.request("push", headCommit=self.head)
+        self.assertNotIn(["push", "--set-upstream", "origin", self.record["branch"]], self.calls)
+
     def test_pr_rejects_unverified_result_before_saving(self):
         self.scope["github_request"].return_value = {**self.scope["github_request"].return_value, "headRefOid": "d" * 40}
         with self.assertRaisesRegex(ValueError, "Published branch changed"):
@@ -127,7 +134,8 @@ class GithubPrCreate(unittest.TestCase):
         def execute(args, **_kwargs):
             calls.append(args)
             if args[0] == "git" and "get-url" in args:
-                return subprocess.CompletedProcess(args, 0, "git@github.com:owner/repo.git\n", "")
+                url = "git@github.com:owner/repo" if "--push" in args else "https://github.com/owner/repo.git/"
+                return subprocess.CompletedProcess(args, 0, url + "\n", "")
             if args[0] == "git" and "rev-parse" in args:
                 return subprocess.CompletedProcess(args, 0, "a" * 40 + "\n" + "a" * 40 + "\n", "")
             if args[0] == "git":
@@ -158,6 +166,21 @@ class GithubPrCreate(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "origin"):
                 github.github_request(self.payload(repository))
         self.assertFalse(any(call.args[0][1:3] == ["pr", "create"] for call in run.call_args_list))
+
+    @patch.object(github.subprocess, "run")
+    def test_pr_create_rejects_mismatched_push_repository_before_mutation(self, run):
+        def execute(args, **_kwargs):
+            if args[0] == "git" and "get-url" in args:
+                url = "git@github.com:other/project.git" if "--push" in args else "https://github.com/owner/repo.git"
+                return subprocess.CompletedProcess(args, 0, url + "\n", "")
+            raise AssertionError(args)
+        run.side_effect = execute
+        with tempfile.TemporaryDirectory() as repository:
+            with self.assertRaisesRegex(ValueError, "same repository"):
+                github.github_request(self.payload(repository))
+        self.assertEqual(len(run.call_args_list), 2)
+        self.assertFalse(any(call.args[0][1:3] == ["pr", "create"] for call in run.call_args_list))
+        self.assertFalse(any("ls-remote" in call.args[0] for call in run.call_args_list))
 
     @patch.object(github.subprocess, "run")
     def test_pr_create_rejects_an_unreviewed_head_before_gh_mutation(self, run):

@@ -62,10 +62,12 @@ async function until(check, label) { for (let i = 0; i < 150; i++) { if (await c
     await page.waitForTimeout(100);
     const narrow = await page.evaluate(() => {
       const pane = document.querySelector('.session-pane'), header = document.querySelector('.pane-heading'), badge = document.querySelector('.ci-badge'), drawer = document.querySelector('.diff-drawer');
-      const paneBox = pane.getBoundingClientRect(), drawerBox = drawer.getBoundingClientRect(), badgeBox = badge.getBoundingClientRect();
-      return { pageOverflow: document.documentElement.scrollWidth > innerWidth, paneOverflow: pane.scrollWidth > pane.clientWidth, headerOverflow: header.scrollWidth > header.clientWidth, badgeVisible: badgeBox.width > 0 && badgeBox.right <= paneBox.right, drawerInside: drawerBox.top >= paneBox.top && drawerBox.bottom <= paneBox.bottom };
+      const body = document.querySelector('.diff-body'), file = document.querySelector('.diff-body nav button'), hunk = document.querySelector('.diff-hunk-select');
+      const paneBox = pane.getBoundingClientRect(), drawerBox = drawer.getBoundingClientRect(), badgeBox = badge.getBoundingClientRect(), bodyBox = body.getBoundingClientRect(), fileBox = file.getBoundingClientRect(), hunkBox = hunk.getBoundingClientRect();
+      const visible = (box) => box.width > 0 && box.height > 0 && box.top >= drawerBox.top && box.bottom <= drawerBox.bottom;
+      return { pageOverflow: document.documentElement.scrollWidth > innerWidth, paneOverflow: pane.scrollWidth > pane.clientWidth, headerOverflow: header.scrollWidth > header.clientWidth, badgeVisible: badgeBox.width > 0 && badgeBox.right <= paneBox.right, drawerInside: drawerBox.top >= paneBox.top && drawerBox.bottom <= paneBox.bottom, diffBodyVisible: visible(bodyBox), changedFileVisible: visible(fileBox), hunkVisible: visible(hunkBox) };
     });
-    assert.deepEqual(narrow, { pageOverflow: false, paneOverflow: false, headerOverflow: false, badgeVisible: true, drawerInside: true }, 'Compact PR/CI header or drawer overflowed the narrow layout');
+    assert.deepEqual(narrow, { pageOverflow: false, paneOverflow: false, headerOverflow: false, badgeVisible: true, drawerInside: true, diffBodyVisible: true, changedFileVisible: true, hunkVisible: true }, 'Compact PR/CI header or narrow drawer content overflowed the layout');
     await page.screenshot({ path: path.join(directory, 'worktree-review-narrow.png'), fullPage: true });
     await page.evaluate((session) => window.qaMount('session', { session, visible: true, primary: true, focused: true, slot: 'anchor', diffOpen: false }), { ...session, pullRequest: { number: 7, url, repo: 'owner/repo', statusCheckRollup: [{ name: 'fixture-check', state: 'SUCCESS' }] } });
     await page.locator('.ci-badge[aria-label="CI passing"]').waitFor();
