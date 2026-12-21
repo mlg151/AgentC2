@@ -526,7 +526,17 @@ impl WorkspaceStore {
     pub fn save_settings(&self, settings: &Value) -> io::Result<()> {
         validate_settings(settings)?;
         self.commit(|document| {
-            document["settings"] = settings.clone();
+            let mut next = settings.clone();
+            if next.get("scheduledJobs").is_none()
+                && let Some(existing_jobs) = document
+                    .get("settings")
+                    .and_then(|s| s.get("scheduledJobs"))
+                    .cloned()
+                && let Some(obj) = next.as_object_mut()
+            {
+                obj.insert("scheduledJobs".to_string(), existing_jobs);
+            }
+            document["settings"] = next;
             Ok(())
         })
     }

@@ -14,6 +14,7 @@ mod oporders;
 mod orchestration;
 mod peer_guard;
 mod reopen;
+mod scheduled_jobs;
 mod session_ops;
 mod session_tools;
 mod sitrep;

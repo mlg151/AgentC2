@@ -16,6 +16,7 @@ pub mod peer_state;
 pub mod peer_sync;
 pub mod readiness;
 pub mod remote_access;
+pub mod scheduled_jobs;
 pub mod specops;
 pub mod terminal;
 pub mod terminal_mirror;
