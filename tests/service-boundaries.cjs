@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const { serviceFixture } = require('./fixtures/service-boundaries.cjs');
 const { contract } = require('../electron/chat-protocol.cjs');
+const { managedNameForLaunch } = require('../electron/scheduled-jobs.cjs');
 
 async function health() {
   const fixture = serviceFixture(), { service } = fixture;
@@ -156,8 +157,8 @@ async function launchAdmission() {
     const worktree = { operationId: 'a'.repeat(32), repository: '/fixture/repository', baseRef: 'main', slug: 'fixture' };
     for (const patch of [{ operationId: '' }, { slug: '' }, { slug: 'UpperCase' }, { repository: null }, { repository: 'x'.repeat(4097) }, { baseRef: null }, { baseRef: 'x'.repeat(201) }]) cases.push([{ ...valid, worktree: { ...worktree, ...patch } }, /Invalid isolated task/]);
     for (const input of [{ provider: 'terminal' }, { ...valid, conversationId: 'saved' }, { ...valid, agentId: 'saved' }]) cases.push([{ ...input, worktree }, /Invalid isolated task/]);
-    for (const [input, message] of cases) await assert.rejects(service.create(input), message);
-    await assert.rejects(service.create(valid, true), /Launch preset is unavailable/);
+    for (const [input, message] of cases) await assert.rejects(service.create(input), (error) => { assert.match(error.message, message); assert.equal(error.beforeMutation, true); return true; });
+    await assert.rejects(service.create(valid, true), (error) => error.beforeMutation === true && /Launch preset is unavailable/.test(error.message));
     assert.equal(fixture.calls.length, 0, 'Rejected admission must precede process creation');
     service.store.save('deletedSessions', ['default/codex:saved']);
     await assert.rejects(service.create({ ...valid, conversationId: 'saved', hostId: undefined }), /saved history has been deleted/);
@@ -172,6 +173,14 @@ async function launchAdmission() {
       if (input.conversationId) assert.equal(payload.conversationId, input.conversationId);
       if (input.agentId) assert.equal(payload.agentId, input.agentId);
       if (input.recoverSitrep) assert.equal(payload.recoverSitrep, true);
+    }
+    const launchId = 'b'.repeat(32);
+    const custom = { ...service.store.data.settings.presets.find((preset) => preset.id === 'codex'), id: 'custom-terminal', command: 'custom-codex' };
+    service.store.save('settings', { ...service.store.data.settings, presets: [...service.store.data.settings.presets, custom] });
+    for (const input of [{ provider: 'terminal', hostId: 'default', launchId }, { provider: 'codex', presetId: 'custom-terminal', hostId: 'default', transport: 'terminal', launchId }]) {
+      await service.create(input);
+      const payload = fixture.calls.findLast((request) => ['create', 'worktree_launch'].includes(request.payload.action)).payload;
+      assert.equal(payload.managedName, managedNameForLaunch(launchId), 'Terminal and custom-preset launches retain their recovery identity');
     }
     await assert.rejects(service.cleanup.preview({ provider: 'codex', hostId: 'disabled', days: 30 }), /Host is unavailable/);
   } finally { fixture.close(); }

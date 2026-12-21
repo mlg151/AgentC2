@@ -4,7 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const { Store, defaults, validateSettings } = require('../electron/config.cjs');
-const { Attention } = require('../electron/attention.cjs');
+const { Attention, appendAttention } = require('../electron/attention.cjs');
 const { createScheduledJobs, managedNameForLaunch, nextSchedule, validateSchedule, validateScheduledState } = require('../electron/scheduled-jobs.cjs');
 
 assert.equal(nextSchedule({ type: 'interval', minutes: 30 }, new Date('2026-01-01T00:07:00Z')).toISOString(), '2026-01-01T00:37:00.000Z');
@@ -72,6 +72,8 @@ try {
   store.save('scheduledState', { nextRuns: {}, runs: [unconfirmed] });
   scheduler.observe([{ key: unconfirmed.sessionKey, transport: 'chat', state: 'exited', exitCode: null, events: [] }]);
   assert.equal(scheduler.runs()[0].status, 'unknown');
+  assert.equal(scheduler.runs()[0].retryBlocked, true);
+  assert.ok(store.data.attention.some((item) => item.signature === 'scheduled:unconfirmed:unknown' && item.kind === 'unknown'), 'Missing exit evidence raises an unknown fallback');
   assert.ok(!store.data.attention.some((item) => item.signature === 'scheduled:unconfirmed:failed'), 'Missing exit evidence is not a confirmed failure');
   current += 1000;
   scheduler.observe([{ key: unconfirmed.sessionKey, transport: 'chat', state: 'exited', exitCode: null, events: [{ kind: 'failed' }] }]);
@@ -116,6 +118,32 @@ async function reviewRegressions() {
     assert.equal(new Store(directory).data.scheduledState.runs.length, 1);
   });
 
+  // A persisted launch in another process is not proof of a missing session.
+  await withStore(async (storeA, directory) => {
+    const storeB = new Store(directory);
+    let release, launchesA = 0, launchesB = 0;
+    const pendingCreate = new Promise((resolve) => { release = resolve; });
+    const schedulerA = schedulerFor(storeA, { create: async () => { launchesA++; return pendingCreate; } });
+    const schedulerB = schedulerFor(storeB, { create: async () => { launchesB++; return { name: 'hq-0123456789ab' }; } });
+    storeA.save('scheduledState', { nextRuns: { nightly: new Date(0).toISOString() }, runs: [] });
+    const running = schedulerA.runDue();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(launchesA, 1);
+    await schedulerB.runDue();
+    schedulerB.observe([]);
+    assert.equal(launchesB, 0);
+    assert.equal(schedulerB.runs()[0].status, 'running');
+    assert.ok(!storeB.data.attention.some((item) => item.signature?.startsWith('scheduled:') && item.kind === 'failed'));
+    storeA.update((data) => ({ scheduledState: { ...data.scheduledState, runs: data.scheduledState.runs.map((run) => ({ ...run, sessionKey: 'host/tmux:hq-0123456789ab' })) } }));
+    schedulerB.observe([]);
+    assert.equal(schedulerB.runs()[0].status, 'running', 'The persistent flight marker protects even a named pending launch');
+    release({ name: 'hq-0123456789ab' });
+    await running;
+    assert.equal(schedulerA.runs()[0].status, 'running');
+    assert.equal(schedulerA.runs()[0].sessionKey, 'host/tmux:hq-0123456789ab');
+    assert.ok(!storeA.data.attention.some((item) => item.signature?.startsWith('scheduled:') && item.kind === 'failed'));
+  });
+
   // A lost create response is uncertain, is not retried, and can be reconciled
   // when the deterministic chat session appears in inventory.
   await withStore(async (store) => {
@@ -144,6 +172,8 @@ async function reviewRegressions() {
     const session = { key: original.sessionKey, transport: 'terminal', state: 'exited', exitCode: null, events: [] };
     scheduler.observe([session]);
     assert.equal(scheduler.runs()[0].status, 'unknown'); assert.equal(scheduler.runs()[0].finishedAt, null);
+    assert.equal(scheduler.runs()[0].retryBlocked, true);
+    assert.ok(store.data.attention.some((item) => item.signature === 'scheduled:terminal-unknown:unknown' && item.kind === 'unknown'));
     assert.ok(!store.data.attention.some((item) => item.signature === 'scheduled:terminal-unknown:failed'));
     scheduler.observe([{ ...session, exitCode: 0 }]);
     assert.equal(scheduler.runs()[0].status, 'completed'); assert.equal(scheduler.runs()[0].exitCode, 0);
@@ -165,6 +195,26 @@ async function reviewRegressions() {
     assert.equal(scheduler.runs()[0].status, 'running');
   });
 
+  // History truncation must not evict an older active run and permit overlap.
+  await withStore(async (store) => {
+    const jobs = [{ ...job, id: 'old', name: 'Old active' }, { ...job, id: 'new', name: 'New run' }];
+    store.save('settings', validateSettings({ ...base(), scheduledJobs: jobs }));
+    const active = row('active-old', { jobId: 'old', launchId: 'a'.repeat(32) });
+    const history = Array.from({ length: 199 }, (_, index) => row(`history-${index}`, { jobId: 'new', status: 'completed', exitCode: 0, finishedAt: '2025-01-01T00:00:00.000Z', durationMs: 0 }));
+    store.save('scheduledState', { nextRuns: { old: new Date(0).toISOString(), new: new Date(0).toISOString() }, runs: [...history, active] });
+    let calls = 0;
+    const scheduler = schedulerFor(store, { create: async () => { calls++; return { name: 'hq-0123456789ab' }; } });
+    await scheduler.runDue();
+    assert.equal(calls, 1);
+    assert.ok(scheduler.runs().some((run) => run.id === 'active-old'));
+    const state = scheduler.state();
+    store.save('scheduledState', { ...state, nextRuns: { ...state.nextRuns, old: new Date(0).toISOString(), new: new Date(0).toISOString() } });
+    await scheduler.runDue();
+    assert.equal(calls, 1, 'The retained active run still blocks a duplicate launch');
+    assert.ok(scheduler.runs().some((run) => run.id === 'active-old'));
+    assert.equal(scheduler.runs().length, 200);
+  });
+
   // Prepending at inbox capacity must retain the new notification.
   await withStore(async (store) => {
     const old = Array.from({ length: 500 }, (_, index) => ({ id: `old-${index}`, sessionKey: `old-${index}`, kind: 'input', signature: `old-${index}` }));
@@ -175,6 +225,38 @@ async function reviewRegressions() {
     assert.equal(store.data.attention.length, 500);
     assert.equal(store.data.attention[0].signature, 'scheduled:capacity:failed');
     assert.equal(store.data.attention.at(-1).id, 'old-498');
+    const scheduledOverflow = Array.from({ length: 501 }, (_, index) => ({ id: `scheduled-${index}`, signature: `scheduled:${index}` }));
+    assert.equal(appendAttention(scheduledOverflow, { id: 'ordinary-overflow', signature: 'ordinary' }).length, 500);
+  });
+
+  // Ordinary and cross-process inbox writers must preserve scheduler alerts.
+  await withStore(async (storeA, directory) => {
+    const storeB = new Store(directory);
+    const old = Array.from({ length: 500 }, (_, index) => ({ id: `ordinary-old-${index}`, sessionKey: `ordinary-old-${index}`, kind: 'input', signature: `ordinary-old-${index}` }));
+    storeA.save('attention', old);
+    storeB.save('scheduledState', { nextRuns: {}, runs: [row('capacity-cross-process', { sessionKey: 'host/tmux:hq-eeeeeeeeeeee' })] });
+    schedulerFor(storeB).observe([]);
+    assert.ok(storeB.data.attention.some((item) => item.signature === 'scheduled:capacity-cross-process:failed'));
+    new Attention(storeA).update([{ key: 'host/tmux:hq-ffffffffffff', hostId: 'host', provider: 'codex', title: 'Ordinary prompt', transport: 'terminal', state: 'live', outputTail: 'Permission required', events: [] }]);
+    assert.equal(storeA.data.attention.length, 500);
+    assert.ok(storeA.data.attention.some((item) => item.signature === 'scheduled:capacity-cross-process:failed'), 'A stale ordinary update cannot overwrite the scheduler notification');
+  });
+
+  // An impossible cron only disables that job's advance, not the whole pass.
+  await withStore(async (store) => {
+    const impossible = { ...job, id: 'impossible', schedule: { type: 'cron', expression: '0 0 31 2 *' } };
+    const valid = { ...job, id: 'valid' };
+    store.save('settings', validateSettings({ ...base(), scheduledJobs: [impossible, valid] }));
+    let calls = 0;
+    const scheduler = schedulerFor(store, { create: async () => { calls++; return { name: 'hq-0123456789ab' }; } });
+    store.save('scheduledState', { nextRuns: {}, runs: [] });
+    await scheduler.runDue();
+    assert.equal(calls, 0);
+    const state = scheduler.state();
+    store.save('scheduledState', { ...state, nextRuns: { ...state.nextRuns, impossible: new Date(0).toISOString(), valid: new Date(0).toISOString() } });
+    await scheduler.runDue();
+    assert.equal(calls, 1);
+    assert.ok(scheduler.runs().some((run) => run.jobId === 'valid'));
   });
 
   // IDs which are also Object prototype properties must get own schedule entries.

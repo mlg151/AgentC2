@@ -220,12 +220,20 @@ async function closeDialog(page) { await page.keyboard.press('Escape'); await pa
     await page.locator('.host-errors').waitFor({ state: 'hidden' });
     await page.evaluate(() => {
       const unit = window.qa.units[0];
-      window.qa.attention = [{ id: 'dashboard-attention', sessionKey: unit.key, hostId: unit.hostId, kind: 'completed', confidence: 'confirmed', title: 'Reviewed dashboard result', detail: 'Verified fixture result', createdAt: '2026-01-01T00:00:00Z', acknowledged: false }];
+      window.qa.attention = [
+        { id: 'dashboard-attention', sessionKey: unit.key, hostId: unit.hostId, kind: 'completed', confidence: 'confirmed', title: 'Reviewed dashboard result', detail: 'Verified fixture result', createdAt: '2026-01-01T00:00:00Z', acknowledged: false },
+        { id: 'dashboard-unknown', sessionKey: unit.key, hostId: unit.hostId, kind: 'unknown', confidence: 'unknown', title: 'Unknown dashboard result', detail: 'Outcome requires inspection', createdAt: '2026-01-01T00:00:00Z', acknowledged: false, signature: 'scheduled:dashboard-unknown:unknown' },
+      ];
       window.qa.emit('onInventory', window.qa.inventory());
       window.qa.emit('onAttentionOpen', 'missing-dashboard-unit');
     });
     await page.getByRole('heading', { name: 'Attention inbox', exact: true }).waitFor();
-    await page.locator('.attention-card').getByRole('button', { name: 'Open session', exact: true }).click();
+    const completedCard = page.locator('.attention-card').filter({ hasText: 'Reviewed dashboard result' });
+    const unknownCard = page.locator('.attention-card').filter({ hasText: 'Unknown dashboard result' });
+    await completedCard.getByText('Process completed', { exact: true }).waitFor();
+    await unknownCard.getByText('Outcome unknown', { exact: true }).waitFor();
+    await page.screenshot({ path: path.join(screenshots, 'app-attention-unknown.png') });
+    await completedCard.getByRole('button', { name: 'Open session', exact: true }).click();
     await page.getByRole('heading', { name: 'Attention inbox', exact: true }).waitFor({ state: 'hidden' });
     await page.evaluate(() => {
       window.qa.missions = [{ id: 'fixture-mission', repo: 'fixture/repository', state: 'halted', stage: 'review', workflow: { stages: [{ id: 'work' }, { id: 'review' }] } }];

@@ -7,7 +7,7 @@ const { localCommand, connectionKey, localPayload } = require('./local.cjs');
 const { EventEmitter } = require('node:events');
 const pty = require('node-pty');
 const { Store, validateSettings, resolveRoeProfile, validateRoeLaunch, validateSessionPin, validateSessionTitle } = require('./config.cjs');
-const { Attention } = require('./attention.cjs');
+const { Attention, updateAttention, appendAttention } = require('./attention.cjs');
 const { TmuxControl } = require('./tmux-control.cjs');
 const { Terminals } = require('./terminals.cjs');
 const { scrollTerminal } = require('./terminal-scroll.cjs');
@@ -125,7 +125,7 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
       const raised = loopBreaker.observe(sessions.filter((s) => !s.stale));
       for (const fault of raised) {
         const item = { id: crypto.randomUUID(), sessionKey: fault.sessionKey, hostId: fault.sessionKey.split('/')[0], title: sessions.find((s) => s.key === fault.sessionKey)?.title || fault.sessionKey, provider: 'claude', createdAt: fault.at, acknowledged: false, signature: `loop:${fault.id}`, kind: 'failed', confidence: 'confirmed', detail: `${fault.detail}. ${fault.label}. Review the fault before resuming.` };
-        store.save('attention', [...store.data.attention, item].slice(-500));
+        updateAttention(store, (data) => ({ attention: appendAttention(data.attention || [], item) }));
         if (fault.autoInterrupt) void interruptFault({ id: 'desktop' }, fault.sessionKey).catch((error) => console.warn(`Automatic interrupt failed: ${error.message}`));
       }
       const missions = specops.list();
@@ -161,11 +161,18 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
     }
   }
 
+  function markBeforeMutation(cause) {
+    if (cause && typeof cause === 'object') cause.beforeMutation = true;
+  }
+
   async function runRemote(payload, hostId) {
-    if (payload.action === 'inventory' && !payload.sourceDigest) payload = { ...payload, sourceDigest: chatDigest, chatFiles, allowUpgrade: true };
-    const host = getHost(hostId);
-    if (host.kind === 'local') payload = { ...await localPayload(payload), localHost: true };
-    payload = assertDispatchScope(getHost(hostId), payload, store.data.settings);
+    let host;
+    try {
+      if (payload.action === 'inventory' && !payload.sourceDigest) payload = { ...payload, sourceDigest: chatDigest, chatFiles, allowUpgrade: true };
+      host = getHost(hostId);
+      if (host.kind === 'local') payload = { ...await localPayload(payload), localHost: true };
+      payload = assertDispatchScope(getHost(hostId), payload, store.data.settings);
+    } catch (cause) { markBeforeMutation(cause); throw cause; }
     return new Promise((resolve, reject) => {
       const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
       // Windows limits the complete CreateProcess command line to 32767 UTF-16
@@ -193,7 +200,11 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
       child.stderr.on('data', (chunk) => { errors += chunk.toString(); });
       child.stdin.on('error', () => {});
       child.on('error', (error) => {
-        if (!settled) { settled = true; clearTimeout(timeout); reject(host.kind === 'local' && error.code === 'ENOENT' ? new Error('Local execution requires Python 3.10+ and tmux. Install them on this computer (inside the default WSL distribution on Windows), then retry.', { cause: error }) : error); }
+        if (!settled) {
+          settled = true; clearTimeout(timeout);
+          const failure = host.kind === 'local' && error.code === 'ENOENT' ? new Error('Local execution requires Python 3.10+ and tmux. Install them on this computer (inside the default WSL distribution on Windows), then retry.', { cause: error }) : error;
+          markBeforeMutation(failure); reject(failure);
+        }
       });
       child.on('close', (code) => {
         if (settled) return;
@@ -329,50 +340,64 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
   const { previewOpOrder, enrollOpOrder } = createOpOrders({ store, getHost, runRemote, opOrderSynced, events });
 
   async function create(input, requirePreset = false) {
-    if (input?.conversationId && store.data.deletedSessions.includes(`${input.hostId || 'default'}/${input.provider}:${input.conversationId}`)) throw new Error('This saved history has been deleted. Start a new session instead.');
-    const release = cleanup.beginLaunch(getHost(input?.hostId).id);
+    let release;
+    try {
+      if (input?.conversationId && store.data.deletedSessions.includes(`${input.hostId || 'default'}/${input.provider}:${input.conversationId}`)) throw new Error('This saved history has been deleted. Start a new session instead.');
+      release = cleanup.beginLaunch(getHost(input?.hostId).id);
+    } catch (cause) { markBeforeMutation(cause); throw cause; }
     try { return await createSession(input, requirePreset); } finally { release(); }
   }
   async function createSession(input, requirePreset = false, internalSitrep = null) {
-    const provider = input?.provider;
-    if (!['codex', 'claude', 'antigravity', 'opencode', 'terminal'].includes(provider)) throw new Error('Invalid provider');
-    const isTerminal = provider === 'terminal';
-    if (input.transport !== undefined && !['chat', 'terminal'].includes(input.transport)) throw new Error('Invalid session transport');
-    if (input.launchId !== undefined && !/^[a-f0-9]{32}$/.test(input.launchId)) throw new Error('Invalid launch ID');
-    if (isTerminal && (input.presetId || input.conversationId || input.agentId || input.instructions)) throw new Error('Terminal sessions do not accept agent launch options');
-    const preset = input.presetId ? store.data.settings.presets.find((p) => p.id === input.presetId && p.provider === provider) : null;
-    if ((input.presetId || (requirePreset && !isTerminal)) && !preset) throw new Error('Launch preset is unavailable');
-    const host = getHost(input.hostId);
-    if (input.agentId && input.roeProfile) throw new Error('An existing background agent keeps its original permission mode');
-    const roeProfile = resolveRoeProfile(store.data.settings, host.id, preset, input.roeProfile);
-    const isolated = input.worktree;
-    const customCommand = preset && (preset.command !== (provider === 'antigravity' ? 'agy' : provider) || preset.args.trim());
-    const transport = isTerminal || input.agentId || customCommand ? 'terminal' : input.transport || 'chat';
-    validateRoeLaunch(provider, preset, roeProfile, transport);
-    if (input.transport === 'chat' && transport !== 'chat') throw new Error('This launch requires terminal mode because it uses a custom command or an existing background agent');
-    if (host.kind === 'local') await runRemote({ action: 'requirements' }, host.id);
-    if (transport === 'chat') {
-      const capability = (await chats.capabilities(host.id, provider)).find((item) => item.provider === provider);
-      if (capability?.status !== 'supported') throw new Error(`${capability?.reason || 'Structured chat is unavailable'}. Select Terminal in the launch dialog to use the existing CLI flow.`);
+    let payload, host;
+    try {
+      const provider = input?.provider;
+      if (!['codex', 'claude', 'antigravity', 'opencode', 'terminal'].includes(provider)) throw new Error('Invalid provider');
+      const isTerminal = provider === 'terminal';
+      if (input.transport !== undefined && !['chat', 'terminal'].includes(input.transport)) throw new Error('Invalid session transport');
+      if (input.launchId !== undefined && !/^[a-f0-9]{32}$/.test(input.launchId)) throw new Error('Invalid launch ID');
+      if (isTerminal && (input.presetId || input.conversationId || input.agentId || input.instructions)) throw new Error('Terminal sessions do not accept agent launch options');
+      const preset = input.presetId ? store.data.settings.presets.find((p) => p.id === input.presetId && p.provider === provider) : null;
+      if ((input.presetId || (requirePreset && !isTerminal)) && !preset) throw new Error('Launch preset is unavailable');
+      host = getHost(input.hostId);
+      if (input.agentId && input.roeProfile) throw new Error('An existing background agent keeps its original permission mode');
+      const roeProfile = resolveRoeProfile(store.data.settings, host.id, preset, input.roeProfile);
+      const isolated = input.worktree;
+      const customCommand = preset && (preset.command !== (provider === 'antigravity' ? 'agy' : provider) || preset.args.trim());
+      const transport = isTerminal || input.agentId || customCommand ? 'terminal' : input.transport || 'chat';
+      validateRoeLaunch(provider, preset, roeProfile, transport);
+      if (input.transport === 'chat' && transport !== 'chat') throw new Error('This launch requires terminal mode because it uses a custom command or an existing background agent');
+      if (host.kind === 'local') await runRemote({ action: 'requirements' }, host.id);
+      if (transport === 'chat') {
+        let capability;
+        try { capability = (await chats.capabilities(host.id, provider)).find((item) => item.provider === provider); }
+        catch (cause) { if (cause && typeof cause === 'object' && !cause.beforeMutation) cause.uncertain = true; throw cause; }
+        if (capability?.status !== 'supported') throw new Error(`${capability?.reason || 'Structured chat is unavailable'}. Select Terminal in the launch dialog to use the existing CLI flow.`);
+      }
+      if (input.recoverSitrep !== undefined && input.recoverSitrep !== true) throw new Error('Invalid SitRep recovery flag');
+      if (input.recoverSitrep && !isolated) throw new Error('SitRep recovery requires an owned worktree');
+      if (isolated && (isTerminal || input.conversationId || input.agentId || !/^[a-f0-9]{32}$/.test(isolated.operationId || '') || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(isolated.slug || '') || typeof isolated.repository !== 'string' || isolated.repository.length > 4096 || typeof isolated.baseRef !== 'string' || isolated.baseRef.length > 200)) throw new Error('Invalid isolated task');
+      payload = {
+        action: isolated ? 'worktree_launch' : 'create', provider, transport,
+        ...(!isolated && (transport === 'chat' || input.launchId) ? { managedName: managedNameForLaunch(input.launchId || crypto.randomUUID()) } : {}),
+        ...(transport === 'chat' ? { sourceDigest: chatDigest, chatFiles, allowUpgrade: true } : {}),
+        ...(input.model ? { model: String(input.model).slice(0, 200) } : {}),
+        cwd: String(input.cwd || '').slice(0, 4096), title: String(input.title || '').slice(0, 100),
+        conversationId: input.conversationId ? String(input.conversationId) : null,
+        agentId: input.agentId ? String(input.agentId) : null,
+        preset, roeProfile, hookSource, instructions: String(input.instructions || '').slice(0, 20000),
+        ...(isolated ? { operationId: isolated.operationId, repository: isolated.repository, baseRef: isolated.baseRef, slug: isolated.slug, ...(input.recoverSitrep ? { recoverSitrep: true } : {}) } : {}),
+        ...(internalSitrep ? { sitrep: internalSitrep } : {}),
+      };
+    } catch (cause) { if (!cause?.uncertain) markBeforeMutation(cause); throw cause; }
+    let dispatchStarted = false;
+    try {
+      const created = await centcom.guardLaunch({ ...input, hostId: host.id, cwd: input.cwd || payload.preset?.cwd || '' }, () => { dispatchStarted = true; return runRemote(payload, host.id); });
+      void inventory().catch(() => {});
+      return created;
+    } catch (cause) {
+      if (!dispatchStarted && !cause?.uncertain) markBeforeMutation(cause);
+      throw cause;
     }
-    if (input.recoverSitrep !== undefined && input.recoverSitrep !== true) throw new Error('Invalid SitRep recovery flag');
-    if (input.recoverSitrep && !isolated) throw new Error('SitRep recovery requires an owned worktree');
-    if (isolated && (isTerminal || input.conversationId || input.agentId || !/^[a-f0-9]{32}$/.test(isolated.operationId || '') || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(isolated.slug || '') || typeof isolated.repository !== 'string' || isolated.repository.length > 4096 || typeof isolated.baseRef !== 'string' || isolated.baseRef.length > 200)) throw new Error('Invalid isolated task');
-    const payload = {
-      action: isolated ? 'worktree_launch' : 'create', provider, transport,
-      ...(!isolated && transport === 'chat' ? { managedName: managedNameForLaunch(input.launchId || crypto.randomUUID()) } : {}),
-      ...(transport === 'chat' ? { sourceDigest: chatDigest, chatFiles, allowUpgrade: true } : {}),
-      ...(input.model ? { model: String(input.model).slice(0, 200) } : {}),
-      cwd: String(input.cwd || '').slice(0, 4096), title: String(input.title || '').slice(0, 100),
-      conversationId: input.conversationId ? String(input.conversationId) : null,
-      agentId: input.agentId ? String(input.agentId) : null,
-      preset, roeProfile, hookSource, instructions: String(input.instructions || '').slice(0, 20000),
-      ...(isolated ? { operationId: isolated.operationId, repository: isolated.repository, baseRef: isolated.baseRef, slug: isolated.slug, ...(input.recoverSitrep ? { recoverSitrep: true } : {}) } : {}),
-      ...(internalSitrep ? { sitrep: internalSitrep } : {}),
-    };
-    const created = await centcom.guardLaunch({ ...input, hostId: host.id, cwd: input.cwd || preset?.cwd || '' }, () => runRemote(payload, input.hostId));
-    void inventory().catch(() => {});
-    return created;
   }
 
   function worktrees(hostId) { return runRemote({ action: 'worktree_list' }, hostId); }
@@ -656,7 +681,11 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
       await inventoryFlight;
       const current = hostCache.get(hostId)?.find((item) => item.key === key);
       if (current) { current.title = title; store.cacheUnits(hostId, hostCache.get(hostId)); }
-      if (store.data.attention.some((item) => item.sessionKey === key && item.title !== title)) store.save('attention', store.data.attention.map((item) => item.sessionKey === key ? { ...item, title } : item));
+      updateAttention(store, (data) => {
+        const attention = data.attention || [];
+        if (!attention.some((item) => item.sessionKey === key && item.title !== title)) return null;
+        return { attention: attention.map((item) => item.sessionKey === key ? { ...item, title } : item) };
+      });
       await inventory();
       events.emit('state:updated');
       return title;

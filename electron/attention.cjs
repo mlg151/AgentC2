@@ -9,57 +9,87 @@ function classify(session) {
   if (/(?:\[y\/n\]|\(y\/n\)|allow (?:this|once)|(?:do you want|would you like) to (?:proceed|continue|run|allow)|no, and tell codex|approve (?:this|the)|permission required|waiting for (?:your )?(?:input|approval)|press enter to (?:continue|confirm))/i.test(tail)) return { kind: 'input', confidence: 'inferred', detail: 'Recent terminal output looks like an input or approval prompt. Open the terminal to verify.' };
   return null;
 }
+
+// All inbox writers use functional updates so a stale process cannot replace
+// notifications persisted by another process. The fallback keeps small test
+// doubles with only save() usable.
+function appendAttention(items, item) {
+  const next = [...items, item];
+  if (next.length <= 500) return next;
+  const scheduled = next.filter((entry) => entry?.signature?.startsWith('scheduled:'));
+  const ordinary = next.filter((entry) => !entry?.signature?.startsWith('scheduled:'));
+  const ordinaryLimit = Math.max(0, 500 - scheduled.length);
+  return [...scheduled.slice(0, 500), ...(ordinaryLimit ? ordinary.slice(-ordinaryLimit) : [])];
+}
+
+function updateAttention(store, mutator) {
+  if (typeof store.update === 'function') {
+    store.update(mutator);
+    return;
+  }
+  const changes = mutator(store.data);
+  if (!changes) return;
+  for (const key of Object.keys(changes)) store.save(key, changes[key]);
+}
+
 class Attention {
   constructor(store) { this.store = store; this.observed = new Map(); }
   update(sessions) {
     const added = [];
-    let items = this.store.data.attention;
-    const cursors = { ...this.store.data.attentionCursors };
-    let cursorChanged = false;
-    for (const session of sessions) {
-      const events = session.events || [];
-      const savedCursor = cursors[session.key];
-      const cursorId = typeof savedCursor === 'string' ? savedCursor : savedCursor?.id;
-      const rememberedAt = typeof savedCursor === 'object' ? Date.parse(savedCursor.at || '') : Math.max(0, ...items.filter((item) => item.sessionKey === session.key && item.signature?.startsWith('hook:')).map((item) => Date.parse(item.createdAt) || 0));
-      const cursorAt = Number.isFinite(rememberedAt) ? rememberedAt : 0;
-      const cursor = events.findIndex((event) => event.id === cursorId);
-      for (const event of events.slice(cursor + 1)) {
-        if (!['completed', 'failed', 'input'].includes(event.kind) || typeof event.id !== 'string') continue;
-        const eventAt = Date.parse(event.at || '');
-        if (Number.isFinite(eventAt) && eventAt < cursorAt - 1000) continue;
-        const signature = `hook:${event.id}`;
-        if (items.some((i) => i.sessionKey === session.key && i.signature === signature)) continue;
-        const item = { id: crypto.randomUUID(), sessionKey: session.key, hostId: session.hostId, title: session.title, provider: session.provider, createdAt: event.at || new Date().toISOString(), acknowledged: Boolean(event.requestId && this.store.data.flashResolved?.includes(event.requestId)), requestId: event.requestId || undefined, signature, kind: event.kind, confidence: 'confirmed', detail: event.kind === 'completed' ? `The provider reported that its turn finished. Review the result in ${session.transport === 'chat' ? 'chat' : 'the terminal'}.` : event.kind === 'failed' ? 'The provider reported a failed turn.' : session.transport === 'chat' ? 'The provider needs your input. Open chat to review the exact request.' : event.tool ? `The provider requested permission for ${event.tool}. Review the exact action in Flash Traffic.` : 'The provider reported an input or approval request.' };
-        items = [...items, item].slice(-500); added.push(item);
+    updateAttention(this.store, (data) => {
+      let items = data.attention || [];
+      const cursors = { ...(data.attentionCursors || {}) };
+      let cursorChanged = false;
+      for (const session of sessions) {
+        const events = session.events || [];
+        const savedCursor = cursors[session.key];
+        const cursorId = typeof savedCursor === 'string' ? savedCursor : savedCursor?.id;
+        const rememberedAt = typeof savedCursor === 'object' ? Date.parse(savedCursor.at || '') : Math.max(0, ...items.filter((item) => item.sessionKey === session.key && item.signature?.startsWith('hook:')).map((item) => Date.parse(item.createdAt) || 0));
+        const cursorAt = Number.isFinite(rememberedAt) ? rememberedAt : 0;
+        const cursor = events.findIndex((event) => event.id === cursorId);
+        for (const event of events.slice(cursor + 1)) {
+          if (!['completed', 'failed', 'input'].includes(event.kind) || typeof event.id !== 'string') continue;
+          const eventAt = Date.parse(event.at || '');
+          if (Number.isFinite(eventAt) && eventAt < cursorAt - 1000) continue;
+          const signature = `hook:${event.id}`;
+          if (items.some((i) => i.sessionKey === session.key && i.signature === signature)) continue;
+          const item = { id: crypto.randomUUID(), sessionKey: session.key, hostId: session.hostId, title: session.title, provider: session.provider, createdAt: event.at || new Date().toISOString(), acknowledged: Boolean(event.requestId && data.flashResolved?.includes(event.requestId)), requestId: event.requestId || undefined, signature, kind: event.kind, confidence: 'confirmed', detail: event.kind === 'completed' ? `The provider reported that its turn finished. Review the result in ${session.transport === 'chat' ? 'chat' : 'the terminal'}.` : event.kind === 'failed' ? 'The provider reported a failed turn.' : session.transport === 'chat' ? 'The provider needs your input. Open chat to review the exact request.' : event.tool ? `The provider requested permission for ${event.tool}. Review the exact action in Flash Traffic.` : 'The provider reported an input or approval request.' };
+          items = appendAttention(items, item); added.push(item);
+        }
+        if (events.length && cursorId !== events.at(-1).id) {
+          const latestAt = Math.max(cursorAt, ...events.map((event) => Date.parse(event.at || '') || 0));
+          cursors[session.key] = { id: events.at(-1).id, at: new Date(latestAt || Date.now()).toISOString() };
+          cursorChanged = true;
+        }
+        const signal = classify(session);
+        const signature = signal ? `${signal.kind}:${signal.confidence}:${signal.detail}` : '';
+        const previous = this.observed.get(session.key);
+        this.observed.set(session.key, signature);
+        if (!signal || previous === signature) continue;
+        if (previous === undefined && items.some((i) => i.sessionKey === session.key && i.signature === signature)) continue;
+        const item = { id: crypto.randomUUID(), sessionKey: session.key, hostId: session.hostId, title: session.title, provider: session.provider, createdAt: new Date().toISOString(), acknowledged: false, signature, ...signal };
+        items = appendAttention(items, item);
+        added.push(item);
       }
-      if (events.length && cursorId !== events.at(-1).id) {
-        const latestAt = Math.max(cursorAt, ...events.map((event) => Date.parse(event.at || '') || 0));
-        cursors[session.key] = { id: events.at(-1).id, at: new Date(latestAt || Date.now()).toISOString() };
-        cursorChanged = true;
-      }
-      const signal = classify(session);
-      const signature = signal ? `${signal.kind}:${signal.confidence}:${signal.detail}` : '';
-      const previous = this.observed.get(session.key);
-      this.observed.set(session.key, signature);
-      if (!signal || previous === signature) continue;
-      if (previous === undefined && items.some((i) => i.sessionKey === session.key && i.signature === signature)) continue;
-      const item = { id: crypto.randomUUID(), sessionKey: session.key, hostId: session.hostId, title: session.title, provider: session.provider, createdAt: new Date().toISOString(), acknowledged: false, signature, ...signal };
-      items = [...items, item].slice(-500);
-      added.push(item);
-    }
-    if (added.length) this.store.save('attention', items);
-    if (cursorChanged) this.store.save('attentionCursors', cursors);
+      if (!added.length && !cursorChanged) return null;
+      return { ...(added.length ? { attention: items } : {}), ...(cursorChanged ? { attentionCursors: cursors } : {}) };
+    });
     return added;
   }
   acknowledge(id) {
-    return this.store.save('attention', this.store.data.attention.map((i) => id === 'all' || i.id === id ? { ...i, acknowledged: true } : i));
+    updateAttention(this.store, (data) => ({ attention: (data.attention || []).map((i) => id === 'all' || i.id === id ? { ...i, acknowledged: true } : i) }));
+    return this.store.data.attention;
   }
   resolveRequests(ids) {
     if (!ids.length) return;
-    const known = new Set([...(this.store.data.flashResolved || []), ...ids]);
-    if (known.size !== (this.store.data.flashResolved || []).length) this.store.save('flashResolved', [...known].slice(-1000));
-    const next = this.store.data.attention.map((item) => item.requestId && known.has(item.requestId) && !item.acknowledged ? { ...item, acknowledged: true } : item);
-    if (next.some((item, index) => item !== this.store.data.attention[index])) this.store.save('attention', next);
+    updateAttention(this.store, (data) => {
+      const known = new Set([...(data.flashResolved || []), ...ids]);
+      const next = (data.attention || []).map((item) => item.requestId && known.has(item.requestId) && !item.acknowledged ? { ...item, acknowledged: true } : item);
+      const changes = {};
+      if (known.size !== (data.flashResolved || []).length) changes.flashResolved = [...known].slice(-1000);
+      if (next.some((item, index) => item !== (data.attention || [])[index])) changes.attention = next;
+      return Object.keys(changes).length ? changes : null;
+    });
   }
 }
-module.exports = { Attention, classify };
+module.exports = { Attention, classify, updateAttention, appendAttention };
