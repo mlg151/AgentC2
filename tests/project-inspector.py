@@ -1,6 +1,5 @@
 """Disposable project inspector security and round-trip tests."""
 import json
-import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -142,6 +141,137 @@ class ProjectInspector(unittest.TestCase):
         skills = self.repo / ".agents" / "skills"
         skills.symlink_to(outside, target_is_directory=True)
         self.assertNotIn(".agents/skills/docs/SKILL.md", [item["path"] for item in self.inspect()["files"]])
+
+    def test_mcp_values_comments_and_multiline_secrets_fail_closed(self):
+        secret = "DO_NOT_SHOW_THIS_CREDENTIAL"
+        fixtures = {
+            ".mcp.json": {"mcpServers": {"docs": {"command": "docs-server --api-key=" + secret}}},
+            ".agents/mcp_config.json": {"mcpServers": {"docs": {"args": ["--token", secret]}}},
+            "opencode.json": {"mcpServers": {"docs": {"note": "password=" + secret}}},
+        }
+        for value, document in fixtures.items():
+            with self.subTest(path=value):
+                path = self.repo / value
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(document))
+                result = self.inspect(value)["file"]
+                self.assertTrue(result["readOnly"])
+                self.assertNotIn(secret, json.dumps(result))
+                self.assertIn("[redacted]", result["content"])
+                with self.assertRaises(ValueError):
+                    self.save(value, "{}", result["revision"])
+                self.assertIn(secret, path.read_text())
+
+        config = self.repo / ".codex" / "config.toml"
+        config.parent.mkdir()
+        for text in (
+            '# api_key = "' + secret + '"\ncommand = "docs-server"\n',
+            'env = { API_TOKEN = "${API_TOKEN}" }\ncommand = """docs-server\n' + secret + '\n"""\nlater = "password=' + secret + '"\n',
+        ):
+            with self.subTest(toml=text[:30]):
+                config.write_text(text)
+                result = self.inspect(".codex/config.toml")["file"]
+                self.assertTrue(result["readOnly"])
+                self.assertNotIn(secret, json.dumps(result))
+                self.assertNotIn(secret, result["content"])
+
+    def test_python310_toml_fallback_preserves_safe_round_trip(self):
+        original_tomllib = scope["tomllib"]
+        scope["tomllib"] = None
+        self.addCleanup(scope.__setitem__, "tomllib", original_tomllib)
+        config = self.repo / ".codex" / "config.toml"
+        config.parent.mkdir()
+        original = '[mcp_servers.docs]\ncommand = "docs-server"\nenv_vars = { API_TOKEN = "${API_TOKEN}" }\nenv_http_headers = { Authorization = "${AUTH_TOKEN}" }\n'
+        config.write_text(original)
+        result = self.inspect(".codex/config.toml")["file"]
+        self.assertFalse(result["readOnly"])
+        self.assertEqual(result["content"], original)
+        updated = original.replace("docs-server", "docs-updated")
+        self.save(".codex/config.toml", updated, result["revision"])
+        self.assertEqual(config.read_text(), updated)
+
+        secret = "DO_NOT_SHOW_THIS_TOML_CREDENTIAL"
+        config.write_text('api_key = """\n' + secret + '\n"""\ncommand = "docs-server"\n')
+        result = self.inspect(".codex/config.toml")["file"]
+        self.assertTrue(result["readOnly"])
+        self.assertNotIn(secret, json.dumps(result))
+        with self.assertRaises(ValueError):
+            self.save(".codex/config.toml", "command = \"safe\"\n", result["revision"])
+        self.assertIn(secret, config.read_text())
+
+    def test_parent_and_root_swaps_are_refused_during_save(self):
+        outside = self.home / "outside"
+        outside.mkdir()
+        (outside / "AGENTS.md").write_text("Outside must stay unchanged\n")
+        (outside / "mcp_config.json").write_text("outside")
+
+        parent = self.repo / ".agents"
+        parent.mkdir()
+        target = parent / "mcp_config.json"
+        target.write_text("{}")
+        current = self.inspect(".agents/mcp_config.json")["file"]
+        old_parent = self.repo / ".agents-old"
+        original_mkstemp = scope["tempfile"].mkstemp
+
+        def swap_parent(*args, **kwargs):
+            descriptor, name = original_mkstemp(*args, **kwargs)
+            parent.rename(old_parent)
+            parent.symlink_to(outside, target_is_directory=True)
+            return descriptor, name
+
+        scope["tempfile"].mkstemp = swap_parent
+        try:
+            with self.assertRaises(ValueError):
+                self.save(".agents/mcp_config.json", '{"updated": true}', current["revision"])
+        finally:
+            scope["tempfile"].mkstemp = original_mkstemp
+            parent.unlink()
+            old_parent.rename(parent)
+        self.assertEqual((outside / "mcp_config.json").read_text(), "outside")
+        self.assertEqual(target.read_text(), "{}")
+
+        agents = self.repo / "AGENTS.md"
+        agents.write_text("Original guidance\n")
+        current = self.inspect("AGENTS.md")["file"]
+        old_repo = self.home / "project-old"
+
+        original_mkstemp = scope["tempfile"].mkstemp
+
+        def swap_root(*args, **kwargs):
+            descriptor, name = original_mkstemp(*args, **kwargs)
+            self.repo.rename(old_repo)
+            self.repo.symlink_to(outside, target_is_directory=True)
+            return descriptor, name
+
+        scope["tempfile"].mkstemp = swap_root
+        try:
+            with self.assertRaises(ValueError):
+                self.save("AGENTS.md", "Inspector edit\n", current["revision"])
+        finally:
+            scope["tempfile"].mkstemp = original_mkstemp
+            self.repo.unlink()
+            old_repo.rename(self.repo)
+        self.assertEqual((outside / "AGENTS.md").read_text(), "Outside must stay unchanged\n")
+        self.assertEqual(agents.read_text(), "Original guidance\n")
+
+    def test_post_check_remote_edit_is_not_overwritten(self):
+        agents = self.repo / "AGENTS.md"
+        agents.write_text("Original guidance\n")
+        current = scope["project_read"](self.repo, "AGENTS.md")
+        original_mkstemp = scope["tempfile"].mkstemp
+
+        def racing_mkstemp(*args, **kwargs):
+            descriptor, name = original_mkstemp(*args, **kwargs)
+            agents.write_text("Concurrent remote edit\n")
+            return descriptor, name
+
+        scope["tempfile"].mkstemp = racing_mkstemp
+        try:
+            with self.assertRaisesRegex(ValueError, "changed remotely"):
+                self.save("AGENTS.md", "Inspector edit\n", current["revision"])
+        finally:
+            scope["tempfile"].mkstemp = original_mkstemp
+        self.assertEqual(agents.read_text(), "Concurrent remote edit\n")
 
 
 if __name__ == "__main__":
