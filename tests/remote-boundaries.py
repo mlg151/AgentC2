@@ -616,7 +616,7 @@ class RemoteBoundaries(unittest.TestCase):
         self.assertIsNone(rows["external"]["repository"])
         self.assertNotIn("repository", rows["conversation"])
         history = [r for r in requests if r["action"] == "history" and r["limit"] == 100]
-        self.assertEqual({r["after"] for r in history}, {40})
+        self.assertEqual({r["after"] for r in history}, {0, 40}, "Usage collection walks the journal from its first retained cursor")
         sock.unlink()
         self.scope["tmux_sessions"] = lambda: []
         self.scope["unmanaged_processes"].return_value = [dict(id=str(i), cwd="/repo" + str(i), kind="external-tmux") for i in range(18)]
@@ -646,8 +646,85 @@ class RemoteBoundaries(unittest.TestCase):
         self.assertEqual([sample["model"] for sample in legacy], ["unknown", "model-b"])
         self.assertEqual([sample["totalTokens"] for sample in legacy], [150, 100])
         truncated = self.call("chat_usage_samples", events, chat, page, False)
-        self.assertEqual([sample["model"] for sample in truncated], ["unknown", "model-b"])
-        self.assertEqual([sample["totalTokens"] for sample in truncated], [150, 100])
+        self.assertEqual([sample["model"] for sample in truncated], ["model-b"])
+        self.assertEqual([sample["totalTokens"] for sample in truncated], [100])
+        self.assertEqual([sample["costUsd"] for sample in truncated], [0.5])
+        self.assertTrue(all(sample["partial"] for sample in truncated))
+        unretained = self.call("chat_usage_samples", [events[1], events[3]], chat, {"session": {"model": "model-b"}, "hasMore": True}, True)
+        self.assertEqual([sample["model"] for sample in unretained], ["unknown", "unknown"])
+        null_model = self.call("chat_usage_samples", [events[1]], chat, {"usageModels": {"2": None}}, True)
+        self.assertEqual(null_model[0]["model"], "unknown")
+
+    def test_chat_usage_samples_establish_baselines_after_gaps_and_resets(self):
+        chat = {"id": "chat-" + "0" * 32, "provider": "codex", "model": "current"}
+        def event(sequence, total, cost):
+            return {"sequence": sequence, "timestamp": f"2026-10-22T12:00:0{sequence}.000Z", "type": "usage.updated",
+                    "data": dict(inputTokens=total, outputTokens=0, totalTokens=total, costUsd=cost)}
+        reset = [event(1, 150, 1.0), event(2, 20, 0.2), event(3, 30, 0.3)]
+        samples = self.call("chat_usage_samples", reset, chat, {}, True)
+        self.assertEqual([sample["totalTokens"] for sample in samples], [150, 10])
+        self.assertNotIn(20, [sample["totalTokens"] for sample in samples])
+        self.assertTrue(samples[-1]["partial"])
+        missing = [event(1, 150, 1.0), event(2, None, None), event(3, 250, 1.5), event(4, 300, 2.0)]
+        samples = self.call("chat_usage_samples", missing, chat, {}, True)
+        self.assertEqual([sample["totalTokens"] for sample in samples], [150, 50])
+        self.assertNotIn(250, [sample["totalTokens"] for sample in samples])
+
+    def test_chat_inventory_accumulates_usage_across_journal_pages(self):
+        sock = self.home / ".cache" / "agentc2" / "chat-v1" / "worker.sock"
+        sock.parent.mkdir(parents=True)
+        sock.touch()
+        chat = dict(id="chat-" + "0" * 32, managedName=NAME, providerSessionId="native", provider="codex", cwd="/repo", title="Fixture", roeProfile="gated", state="idle", updatedAt="2026-10-22T12:02:00Z", createdAt="0", canStop=True, capabilities={"interrupt": True, "resume": True}, model="current")
+        def event(sequence, kind, data):
+            return {"sequence": sequence, "timestamp": f"2026-10-22T12:00:{sequence % 60:02d}.000Z", "type": kind, "data": data}
+        events = [event(1, "usage.updated", dict(inputTokens=150, outputTokens=0, totalTokens=150, costUsd=1.0, contextUsedTokens=None, contextCapacityTokens=None))]
+        events += [event(sequence, "error", {"code": "fixture"}) for sequence in range(2, 102)]
+        requests = []
+        def remote(payload):
+            request = payload["request"]
+            requests.append(request)
+            if request["action"] == "health":
+                return {"pid": 100}
+            if request["action"] == "list":
+                return [chat]
+            if request["limit"] == 1:
+                return {"latestCursor": 101}
+            after, limit = request["after"], request["limit"]
+            remaining = [item for item in events if item["sequence"] > after]
+            selected = remaining[:limit]
+            return {"session": chat, "events": selected, "cursor": selected[-1]["sequence"] if selected else after,
+                    "latestCursor": 101, "hasMore": len(remaining) > len(selected), "retainedFrom": 1, "truncated": False,
+                    "pendingRequests": [], "pendingCommands": []}
+        self.scope["chat_remote"] = remote
+        self.scope["tmux_sessions"] = lambda: []
+        for provider in ("codex", "claude", "antigravity", "opencode"):
+            self.scope[provider + "_sessions"] = lambda: []
+        self.scope["unmanaged_processes"] = Mock(return_value=[])
+        self.scope["require_tmux"] = Mock()
+        self.scope["run"] = Mock(return_value=self.result(stdout="/root/repo\nmain\nabcdef\n"))
+        rows = self.call("inventory", {"fixture": True})["sessions"]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["chatSessionId"], chat["id"])
+        self.assertEqual([sample["totalTokens"] for sample in row["usageSamples"]], [150])
+        self.assertEqual(row["usageSamples"][0]["at"], events[0]["timestamp"])
+        self.assertEqual(row["usageSamples"][0]["model"], "unknown")
+        self.assertEqual(row["telemetry"]["status"], "reported")
+        history = [request for request in requests if request["action"] == "history" and request["limit"] == 100]
+        self.assertEqual([request["after"] for request in history], [41, 0, 100])
+
+    def test_inventory_preserves_unknown_provider_sample_model(self):
+        conversation = {"key": "codex:fixture", "id": "fixture", "provider": "codex", "providerSessionId": None, "kind": "conversation", "cwd": "", "model": "current"}
+        self.scope["require_tmux"] = Mock()
+        self.scope["tmux_sessions"] = lambda: []
+        self.scope["codex_sessions"] = lambda: [conversation]
+        for provider in ("claude", "antigravity", "opencode"):
+            self.scope[provider + "_sessions"] = lambda: []
+        self.scope["unmanaged_processes"] = Mock(return_value=[])
+        self.scope["provider_telemetry"] = lambda *_: {"status": "unknown", "usageSamples": [{"at": "2026-10-22T12:00:00Z", "totalTokens": 1, "model": None}]}
+        rows = self.call("inventory", {"fixture": True})["sessions"]
+        self.assertEqual(rows[0]["model"], "current")
+        self.assertEqual(rows[0]["usageSamples"][0]["model"], "unknown")
 
     def test_create_rejects_invalid_launches_before_allocating_a_session(self):
         self.scope["require_tmux"] = Mock()

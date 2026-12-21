@@ -24,7 +24,7 @@ assert.equal(samples.length, 3, 'Invalid timestamps and negative metrics are exc
 assert.equal(samples[0].totalTokens, 150, 'Input/output tokens provide a total when the provider omits it');
 assert.equal(samples[0].project, 'Project Alpha', 'Workspace project metadata takes precedence');
 assert.equal(samples[2].project, 'Project Beta');
-assert.equal(samples[2].model, 'fixture-model-b');
+assert.equal(samples[2].model, 'unknown', 'A missing sample model is not guessed from the current session model');
 
 const day = filterUsageSamples(samples, { from: '2026-10-21', to: '2026-10-21' });
 assert.equal(day.length, 2, 'Date-only ranges include the whole UTC day');
@@ -38,7 +38,7 @@ assert.equal(alpha.costPartial, false, 'An entirely unknown cost is unknown, not
 assert.equal(beta.costUsd, 1.25);
 assert.equal(beta.costPartial, false);
 assert.deepEqual(filterUsageSamples(samples, { hostId: 'beta' }).map((sample) => sample.hostId), ['beta']);
-assert.deepEqual(filterUsageSamples(samples, { project: 'Project Alpha', model: 'fixture-model-a' }).map((sample) => sample.at), ['2026-10-20T12:00:00.000Z', '2026-10-21T12:00:00.000Z']);
+assert.deepEqual(filterUsageSamples(samples, { project: 'Project Alpha', model: 'unknown' }).map((sample) => sample.at), ['2026-10-20T12:00:00.000Z', '2026-10-21T12:00:00.000Z']);
 const partial = aggregateUsage([{ ...samples[0], costUsd: 0.5 }, { ...samples[0], costUsd: null }]);
 assert.equal(partial[0].costUsd, 0.5);
 assert.equal(partial[0].costPartial, true, 'A partially known group is labeled partial');
@@ -62,13 +62,25 @@ const edge = collectUsageSamples([{ key: 'edge', hostId: '', hostName: '', provi
   { at: '2026-10-22T03:00:00Z', totalTokens: -2 },
 ] }], {});
 assert.equal(edge.length, 3, 'Non-string dates and samples without valid metrics are ignored');
-assert.equal(edge[0].totalTokens, 5);
-assert.equal(edge[1].totalTokens, 7);
+assert.equal(edge[0].totalTokens, null, 'Input without output does not invent a total');
+assert.equal(edge[1].totalTokens, null, 'Output without input does not invent a total');
+assert.equal(edge[2].totalTokens, null);
 assert.equal(edge[0].hostId, 'unknown');
 assert.equal(edge[0].hostName, 'Unknown host');
 assert.equal(edge[0].provider, 'unknown');
-assert.equal(edge[0].model, 'Provider default');
+assert.equal(edge[0].model, 'unknown');
 assert.equal(edge[0].project, 'Ungrouped');
+const explicitTotal = collectUsageSamples([{ key: 'explicit', hostId: 'alpha', hostName: 'Alpha', provider: 'codex', cwd: '', model: 'current-model', usageSamples: [
+  { at: '2026-10-22T00:00:00Z', inputTokens: 100, outputTokens: null, totalTokens: 100, model: null },
+  { at: '2026-10-22T01:00:00Z', inputTokens: 100, outputTokens: null, model: '' },
+] }], {});
+assert.equal(explicitTotal[0].totalTokens, 100, 'An explicit total remains usable when output is unknown');
+assert.equal(explicitTotal[1].totalTokens, null, 'Null output is not treated as zero');
+assert.equal(explicitTotal[0].model, 'unknown');
+assert.equal(explicitTotal[1].model, 'unknown');
+const retainedPartial = aggregateUsage([{ ...samples[0], partial: true }])[0];
+assert.equal(retainedPartial.tokenPartial, true);
+assert.equal(retainedPartial.costPartial, true);
 assert.deepEqual(collectUsageSamples([{ key: 'empty', hostId: 'alpha', hostName: 'Alpha', provider: 'codex', cwd: '' }], {}), []);
 const sampleProject = collectUsageSamples([{ key: 'project', hostId: 'alpha', hostName: 'Alpha', provider: 'codex', cwd: '/fallback', usageSamples: [{ at: '2026-10-22T00:00:00Z', totalTokens: 1, project: 'Sample project' }] }], {})[0];
 assert.equal(sampleProject.project, 'Sample project');

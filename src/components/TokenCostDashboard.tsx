@@ -33,6 +33,9 @@ export function TokenCostDashboard({ sessions, metadata, rateLimitCount = 0, onR
   const costSamples = filtered.filter((sample) => sample.costUsd != null);
   const tokens = tokenSamples.reduce((sum, sample) => sum + (sample.totalTokens || 0), 0);
   const cost = costSamples.reduce((sum, sample) => sum + (sample.costUsd || 0), 0);
+  const partial = filtered.some((sample) => sample.partial);
+  const tokenPartial = partial || (tokenSamples.length > 0 && tokenSamples.length < filtered.length);
+  const costPartial = partial || (costSamples.length > 0 && costSamples.length < filtered.length);
   function preset(days?: number) {
     if (!days) { setFrom(''); setTo(''); setExactRange(null); return; }
     const end = new Date();
@@ -48,8 +51,8 @@ export function TokenCostDashboard({ sessions, metadata, rateLimitCount = 0, onR
     </div>
     {rateLimitCount > 0 ? <div className="rate-limit-banner" role="alert"><strong>Rate limit alert · {rateLimitCount}</strong><span>Review the affected session before starting another account or preset.</span>{onReviewRateLimits ? <button type="button" className="button-secondary" onClick={onReviewRateLimits}>Review inbox</button> : null}</div> : null}
     <div className="token-cost-summary" aria-label="Usage summary">
-      <div><span>Tokens in range</span><strong>{tokenSamples.length ? tokens.toLocaleString() : 'unknown'}</strong>{tokenSamples.length > 0 && tokenSamples.length < filtered.length ? <small>partial · {filtered.length - tokenSamples.length} samples without tokens</small> : null}</div>
-      <div><span>Known cost</span><strong>{costSamples.length ? money(cost) : 'unknown'}</strong>{costSamples.length > 0 && costSamples.length < filtered.length ? <small>partial · {filtered.length - costSamples.length} samples without cost</small> : null}</div>
+      <div><span>Tokens in range</span><strong>{tokenSamples.length ? tokens.toLocaleString() : 'unknown'}</strong>{tokenPartial ? <small>partial{partial ? ' · retained history' : ` · ${filtered.length - tokenSamples.length} samples without tokens`}</small> : null}</div>
+      <div><span>Known cost</span><strong>{costSamples.length ? money(cost) : 'unknown'}</strong>{costPartial ? <small>partial{partial ? ' · retained history' : ` · ${filtered.length - costSamples.length} samples without cost`}</small> : null}</div>
       <div><span>Samples</span><strong>{filtered.length}</strong><small>{rows.length} host / project / model groups</small></div>
     </div>
     <div className="token-cost-filters">
@@ -61,8 +64,8 @@ export function TokenCostDashboard({ sessions, metadata, rateLimitCount = 0, onR
     </div>
     <div className="token-cost-range-buttons" aria-label="Time range presets"><button type="button" onClick={() => preset(1)}>24 hours</button><button type="button" onClick={() => preset(7)}>7 days</button><button type="button" onClick={() => preset(30)}>30 days</button><button type="button" onClick={() => preset()}>All time</button></div>
     <div className="token-cost-table-wrap">
-      {rows.length ? <table className="token-cost-table"><thead><tr><th>Host</th><th>Project</th><th>Provider / model</th><th>Tokens</th><th>Est. cost USD</th><th>Samples</th></tr></thead><tbody>{rows.map((row) => <tr key={JSON.stringify([row.hostId, row.project, row.provider, row.model])}><td>{row.hostName}</td><td>{row.project}</td><td><strong>{row.provider}</strong><small>{row.model}</small></td><td>{row.totalTokens == null ? 'unknown' : <>{row.totalTokens.toLocaleString()}{row.tokenPartial ? <small>known · partial</small> : null}</>}</td><td>{money(row.costUsd)}{row.costUsd != null && row.costPartial ? <small>known · partial</small> : null}</td><td>{row.samples}</td></tr>)}</tbody></table> : <div className="token-cost-empty"><h3>No usage samples in this range</h3><p>Provider logs only contribute token or cost fields they explicitly report. Unknown cost is never treated as zero.</p></div>}
+      {rows.length ? <table className="token-cost-table"><thead><tr><th>Host</th><th>Project</th><th>Provider / model</th><th>Tokens</th><th>Est. cost USD</th><th>Samples</th></tr></thead><tbody>{rows.map((row) => <tr key={JSON.stringify([row.hostId, row.project, row.provider, row.model])}><td>{row.hostName}</td><td>{row.project}</td><td><strong>{row.provider}</strong><small>{row.model}</small></td><td>{row.totalTokens == null ? <>unknown{row.tokenPartial ? <small>partial</small> : null}</> : <>{row.totalTokens.toLocaleString()}{row.tokenPartial ? <small>known · partial</small> : null}</>}</td><td>{money(row.costUsd)}{row.costPartial ? <small>{row.costUsd != null ? 'known · partial' : 'partial'}</small> : null}</td><td>{row.samples}</td></tr>)}</tbody></table> : <div className="token-cost-empty"><h3>No usage samples in this range</h3><p>Provider logs only contribute token or cost fields they explicitly report. Unknown cost is never treated as zero.</p></div>}
     </div>
-    <p className="field-note">Costs are provider-reported estimates, not a new price calculation. Manual date filters use whole UTC days; rolling presets use exact UTC durations. Header values are reduced to rate-limit metadata; credentials and transcript contents are never included.</p>
+    <p className="field-note">Costs are provider-reported estimates, not a new price calculation. All time covers retained samples; truncated or uncertain intervals are marked partial. Manual date filters use whole UTC days; rolling presets use exact UTC durations. Header values are reduced to rate-limit metadata; credentials and transcript contents are never included.</p>
   </Modal>;
 }

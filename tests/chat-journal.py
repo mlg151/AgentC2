@@ -136,6 +136,23 @@ class JournalTests(unittest.TestCase):
         self.journal = Journal(self.directory)
         self.assertEqual(self.journal.history(self.identifier)["usageModels"], page["usageModels"])
 
+    def test_usage_event_survives_one_hundred_later_error_pages(self):
+        first = self.journal.append(self.identifier, "usage.updated", dict(inputTokens=150, outputTokens=0, totalTokens=150, costUsd=1.0, contextUsedTokens=None, contextCapacityTokens=None))
+        for _ in range(100):
+            self.journal.append(self.identifier, "error", dict(code="fixture", message="later", retryable=False))
+        pages, after = [], 0
+        while True:
+            page = self.journal.history(self.identifier, after=after, limit=100)
+            pages.append(page)
+            if not page["hasMore"]:
+                break
+            after = page["cursor"]
+        events = [event for page in pages for event in page["events"]]
+        self.assertEqual(len(pages), 2)
+        self.assertEqual([event["sequence"] for event in events if event["type"] == "usage.updated"], [first["sequence"]])
+        self.assertEqual(events[0]["sequence"], 1)
+        self.assertEqual(pages[-1]["cursor"], self.journal.history(self.identifier, limit=1)["latestCursor"])
+
     def test_pagination_sequences_and_host_provider_identity(self):
         for i in range(12):
             self.journal.append(self.identifier, "message.delta", dict(text=str(i)), "turn-one", "message-one")

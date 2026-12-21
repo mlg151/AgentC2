@@ -118,6 +118,33 @@ class ProviderTelemetry(unittest.TestCase):
         nested = {"type": "provider.event", "data": {"payload": {"response": {"status": 429, "headers": {"X-RateLimit-Remaining": "2"}}}}}
         self.assertTrue(telemetry.rate_limit_from_items([nested])["limited"])
 
+    def test_unknown_token_components_and_bounded_tail_sample_count(self):
+        null_output = {"type": "usage", "timestamp": iso(100), "usage": {"input_tokens": 100, "output_tokens": None}}
+        sample = telemetry._usage_sample(null_output, "claude")
+        self.assertIsNone(sample["outputTokens"])
+        self.assertIsNone(sample["totalTokens"])
+        explicit = {"type": "usage", "timestamp": iso(100), "usage": {"input_tokens": 100, "output_tokens": None, "total_tokens": 100}}
+        self.assertEqual(telemetry._usage_sample(explicit, "claude")["totalTokens"], 100)
+        null_cache = {"type": "usage", "timestamp": iso(100), "usage": {"input_tokens": 100, "output_tokens": 20, "cache_creation_input_tokens": None}}
+        self.assertIsNone(telemetry._usage_sample(null_cache, "claude")["totalTokens"])
+        rows = [{"type": "usage", "timestamp": iso(1000 - index), "usage": {"input_tokens": 1, "output_tokens": 1}} for index in range(513)]
+        samples = telemetry.usage_samples(rows, "claude")
+        self.assertEqual(len(samples), 513, "The bounded input tail must not discard older usage samples")
+        self.assertEqual({sample["totalTokens"] for sample in samples}, {2})
+
+    def test_cumulative_resets_establish_new_baselines(self):
+        now = time.time()
+        def cost(at, value):
+            return {"type": "cost-state", "timestamp": iso(at), "hasUnknownModelCost": False, "totalCostUSD": value}
+        samples = telemetry.usage_samples([cost(now - 30, 100), cost(now - 20, 10), cost(now - 10, 20)], "claude")
+        self.assertEqual([sample["costUsd"] for sample in samples], [100, 10])
+        self.assertTrue(all(sample["partial"] for sample in samples))
+        def cumulative(at, total):
+            return {"type": "event_msg", "timestamp": iso(at), "payload": {"type": "token_count", "info": {"total_token_usage": {"total_tokens": total}}}}
+        samples = telemetry.usage_samples([cumulative(now - 30, 100), cumulative(now - 20, 10), cumulative(now - 10, 20)], "claude")
+        self.assertEqual([sample["totalTokens"] for sample in samples], [100, 10])
+        self.assertTrue(all(sample["partial"] for sample in samples))
+
     def test_tail_truncation_establishes_cumulative_baselines(self):
         now = time.time()
         def cumulative(at, total):

@@ -2,7 +2,7 @@ import type { ChatCapabilities, ChatSessionState, ChatClientState, ChatCommand, 
 export type { ChatProvider, ChatSessionState, ChatCommandState, ChatCapabilities, ChatUsage, ChatQuestion, ChatAnswer, ChatEvent, ChatCommand, ChatReceipt, ChatSession, ChatPage, ChatPendingRequest, ChatClientState, ChatSnapshot, ChatUpdate, ChatApi } from './chatTypes';
 export type Provider = 'codex' | 'claude' | 'antigravity' | 'opencode' | 'terminal';
 export interface ProviderTelemetry { status: 'reported' | 'stale' | 'unknown' | 'unsupported'; sampledAt: string | null; source: string | null; context: { usedTokens: number; capacityTokens: number; percent: number } | null; totalTokens: number | null; tokensPerMinute: number | null; costUsd: number | null; costBasis: string | null ; rateLimit?: { limited: boolean; remaining?: number; limit?: number; used?: number; retryAfter?: number; resetAt?: string } }
-export interface UsageSample { at: string; provider?: string | null; model?: string | null; project?: string | null; inputTokens?: number | null; outputTokens?: number | null; totalTokens?: number | null; costUsd?: number | null }
+export interface UsageSample { at: string; provider?: string | null; model?: string | null; project?: string | null; inputTokens?: number | null; outputTokens?: number | null; totalTokens?: number | null; costUsd?: number | null; partial?: boolean }
 
 export interface Session {
   specops?: { id: string; state: string; breadcrumb: string };

@@ -45,7 +45,7 @@ export function collectUsageSamples(sessions: Session[], metadata: Record<string
       if (!Number.isFinite(at)) continue;
       const inputTokens = metric(sample.inputTokens);
       const outputTokens = metric(sample.outputTokens);
-      const totalTokens = metric(sample.totalTokens) ?? (inputTokens != null || outputTokens != null ? (inputTokens || 0) + (outputTokens || 0) : null);
+      const totalTokens = metric(sample.totalTokens) ?? (inputTokens != null && outputTokens != null ? inputTokens + outputTokens : null);
       const costUsd = metric(sample.costUsd);
       if (inputTokens == null && outputTokens == null && totalTokens == null && costUsd == null) continue;
       result.push({
@@ -55,7 +55,7 @@ export function collectUsageSamples(sessions: Session[], metadata: Record<string
         hostName: session.hostName || session.hostId || 'Unknown host',
         sessionKey: session.key,
         provider: label(sample.provider || session.provider, 'unknown'),
-        model: label(sample.model || session.model, 'Provider default'),
+        model: label(sample.model, 'unknown'),
         project: label(metadata[session.key]?.project || sample.project || session.cwd, 'Ungrouped', 500),
         inputTokens,
         outputTokens,
@@ -87,25 +87,26 @@ export function filterUsageSamples(samples: CollectedUsageSample[], filters: Usa
 }
 
 export function aggregateUsage(samples: CollectedUsageSample[]): UsageRow[] {
-  const groups = new Map<string, UsageRow & { tokens: number; cost: number; tokenSamples: number; costSamples: number }>();
+  const groups = new Map<string, UsageRow & { tokens: number; cost: number; tokenSamples: number; costSamples: number; partial: boolean }>();
   for (const sample of samples) {
     const key = JSON.stringify([sample.hostId, sample.project, sample.provider, sample.model]);
     const row = groups.get(key) || {
       hostId: sample.hostId, hostName: sample.hostName, project: sample.project,
       provider: sample.provider, model: sample.model, totalTokens: null, costUsd: null,
-      costPartial: false, tokenPartial: false, samples: 0, tokens: 0, cost: 0, tokenSamples: 0, costSamples: 0,
+      costPartial: false, tokenPartial: false, samples: 0, tokens: 0, cost: 0, tokenSamples: 0, costSamples: 0, partial: false,
     };
     row.samples += 1;
+    if (sample.partial) row.partial = true;
     if (sample.totalTokens != null) { row.tokens += sample.totalTokens; row.tokenSamples += 1; }
     if (sample.costUsd != null) { row.cost += sample.costUsd; row.costSamples += 1; }
     groups.set(key, row);
   }
-  return [...groups.values()].map(({ tokens, cost, tokenSamples, costSamples, ...row }) => ({
+  return [...groups.values()].map(({ tokens, cost, tokenSamples, costSamples, partial, ...row }) => ({
     ...row,
     totalTokens: tokenSamples ? tokens : null,
     costUsd: costSamples ? cost : null,
-    tokenPartial: tokenSamples > 0 && tokenSamples < row.samples,
-    costPartial: costSamples > 0 && costSamples < row.samples,
+    tokenPartial: partial || (tokenSamples > 0 && tokenSamples < row.samples),
+    costPartial: partial || (costSamples > 0 && costSamples < row.samples),
   })).sort((a, b) => (b.costUsd || 0) - (a.costUsd || 0) || a.hostName.localeCompare(b.hostName) || a.project.localeCompare(b.project) || a.model.localeCompare(b.model));
 }
 

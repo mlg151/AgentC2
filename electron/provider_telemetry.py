@@ -12,9 +12,6 @@ import time
 MAX_TAIL = 2 * 1024 * 1024
 SESSION_ID = re.compile(r"[a-fA-F0-9-]{36}\Z")
 
-MAX_USAGE_SAMPLES = 512
-
-
 def _text(value, limit=200):
     if not isinstance(value, str):
         return None
@@ -179,8 +176,14 @@ def _usage_sample(item, provider):
     cache_creation = number(_first(usage, ("cache_creation_input_tokens", "cacheCreationInputTokens")))
     cache_read = number(_first(usage, ("cache_read_input_tokens", "cacheReadInputTokens")))
     total_tokens = number(_first(usage, ("total_tokens", "totalTokens")))
-    if total_tokens is None and any(value is not None for value in (input_tokens, output_tokens, cache_creation, cache_read)):
-        total_tokens = sum(value or 0 for value in (input_tokens, output_tokens, cache_creation, cache_read))
+    cache_components, cache_complete = [], True
+    for keys, value in ((("cache_creation_input_tokens", "cacheCreationInputTokens"), cache_creation),
+                        (("cache_read_input_tokens", "cacheReadInputTokens"), cache_read)):
+        if any(key in usage for key in keys):
+            cache_complete = cache_complete and value is not None
+            cache_components.append(value)
+    if total_tokens is None and input_tokens is not None and output_tokens is not None and cache_complete:
+        total_tokens = input_tokens + output_tokens + sum(value for value in cache_components if value is not None)
     cost_value = _first(item, ("costUsd", "cost_usd", "totalCostUSD", "total_cost_usd"))
     if cost_value is None:
         cost_value = _first(message, ("costUsd", "cost_usd", "totalCostUSD", "total_cost_usd"))
@@ -200,13 +203,14 @@ def _usage_sample(item, provider):
 
 
 def usage_samples(items, provider):
-    """Extract bounded per-event metrics, not transcript or header contents."""
+    """Extract per-event metrics without retaining transcript contents."""
     samples = []
     seen_messages = {}
     previous_total = None
     previous_cost = None
     cost_baseline_unknown = False
     token_baseline_unknown = False
+    partial = False
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -214,6 +218,7 @@ def usage_samples(items, provider):
         if kind == "agentc2.tail-truncated":
             previous_total = previous_cost = None
             cost_baseline_unknown = token_baseline_unknown = True
+            partial = True
             continue
         if kind == "cost-state":
             cost = number(item.get("totalCostUSD")) if item.get("hasUnknownModelCost") is False else None
@@ -221,14 +226,20 @@ def usage_samples(items, provider):
             if cost is None:
                 previous_cost = None
                 cost_baseline_unknown = True
+                partial = True
                 continue
             if cost_baseline_unknown:
                 # The unknown interval prevents attributing the next cumulative
                 # value to a single event; establish a new baseline instead.
                 cost_baseline_unknown = False
                 previous_cost = cost
+                partial = True
                 continue
-            delta = cost if previous_cost is None or cost < previous_cost else cost - previous_cost
+            if previous_cost is not None and cost < previous_cost:
+                previous_cost = cost
+                partial = True
+                continue
+            delta = cost if previous_cost is None else cost - previous_cost
             if at is not None and (delta > 0 or previous_cost is None):
                 sample = _usage_sample({"type": "usage", "timestamp": at, "costUsd": delta,
                                         "model": item.get("model"), "project": item.get("project"),
@@ -237,6 +248,15 @@ def usage_samples(items, provider):
                     samples.append(sample)
             previous_cost = cost
             continue
+        if kind == "event_msg":
+            info = _dict(_dict(item.get("payload")).get("info"))
+            total = number(_dict(info.get("total_token_usage")).get("total_tokens"))
+            has_last = bool(_dict(info.get("last_token_usage")))
+            if not has_last and total is None:
+                previous_total = None
+                token_baseline_unknown = True
+                partial = True
+                continue
         sample = _usage_sample(item, provider)
         if not sample:
             continue
@@ -245,15 +265,17 @@ def usage_samples(items, provider):
             if isinstance(message_id, str) and message_id in seen_messages:
                 continue
             if isinstance(message_id, str):
-                seen_messages[message_id] = sample["totalTokens"] or 0
+                seen_messages[message_id] = True
         if kind == "event_msg":
-            info = _dict(_dict(item.get("payload")).get("info"))
-            total = number(_dict(info.get("total_token_usage")).get("total_tokens"))
-            has_last = bool(_dict(info.get("last_token_usage")))
-            if total is not None and not has_last:
+            if not has_last:
                 if token_baseline_unknown:
                     previous_total = total
                     token_baseline_unknown = False
+                    partial = True
+                    continue
+                if previous_total is not None and total < previous_total:
+                    previous_total = total
+                    partial = True
                     continue
                 delta = total if previous_total is None else total - previous_total
                 previous_total = total
@@ -264,9 +286,16 @@ def usage_samples(items, provider):
             elif total is not None:
                 previous_total = total
                 token_baseline_unknown = False
+            else:
+                token_baseline_unknown = True
+                partial = True
         samples.append(sample)
     samples.sort(key=lambda sample: sample["at"] or "")
-    return samples[-MAX_USAGE_SAMPLES:]
+    if partial:
+        for sample in samples:
+            sample["partial"] = True
+    # tail_json bounds the input; do not discard older samples from that tail.
+    return samples
 
 
 def parse_usage_log(lines, provider="claude"):
