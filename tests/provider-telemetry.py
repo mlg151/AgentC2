@@ -133,6 +133,10 @@ class ProviderTelemetry(unittest.TestCase):
         self.assertEqual([sample["costUsd"] for sample in samples if sample["costUsd"] is not None], [0.5])
         path.write_text(filler + "\n" + "\n".join(json.dumps(row) for row in rows[2:]) + "\n")
         self.assertEqual(telemetry.usage_samples(list(telemetry.tail_json(path)), "claude"), [])
+        for discarded in ("not-json", "x" * 256001):
+            path.write_text(json.dumps(rows[0]) + "\n" + discarded + "\n" + json.dumps(rows[2]) + "\n")
+            samples = telemetry.usage_samples(list(telemetry.tail_json(path)), "claude")
+            self.assertEqual([sample["totalTokens"] for sample in samples if sample["totalTokens"] is not None], [10000])
 
     def test_hook_events_are_minimal_and_deduplicated(self):
         script = self.home / "hook.py"

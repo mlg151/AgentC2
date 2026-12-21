@@ -315,12 +315,14 @@ def tail_json(path):
             yield {"type": "agentc2.tail-truncated"}
         for raw in stream:
             if len(raw) > 256000:
+                yield {"type": "agentc2.tail-truncated"}
                 continue
             try:
                 item = json.loads(raw)
                 if isinstance(item, dict):
                     yield item
             except (UnicodeDecodeError, ValueError):
+                yield {"type": "agentc2.tail-truncated"}
                 continue
 
 
