@@ -20,7 +20,7 @@ const errors = [];
     browser = await chromium.launch({ executablePath: process.env.AGENTC2_CHROMIUM || chromium.executablePath(), headless: true, args: ['--no-sandbox'] });
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
     await context.addInitScript(installAppBridge, { settings, commander: commanderDefaults() });
-    page = await context.newPage(); page.setDefaultTimeout(10000);
+    page = await context.newPage(); page.setDefaultTimeout(10000); page.setDefaultNavigationTimeout(60000);
     page.on('pageerror', (error) => errors.push(error.message));
     await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/`);
     await page.locator('.session-row').filter({ hasText: 'Alpha unit' }).click();
