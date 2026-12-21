@@ -1028,6 +1028,14 @@ def main():
         result = flash_list(payload)
     elif action == "flash_decide":
         result = flash_decide(payload)
+    elif action == "checkpoint_list":
+        result = checkpoint_list(payload)
+    elif action == "checkpoint_create":
+        with cleanup_lock():
+            result = checkpoint_create(payload)
+    elif action == "checkpoint_restore":
+        with cleanup_lock():
+            result = checkpoint_restore(payload)
     elif action == "diff_files":
         result = diff_files(payload)
     elif action == "artifact_read":

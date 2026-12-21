@@ -130,6 +130,7 @@ export interface CreateInput {
 
 export interface WorktreeRecord { transport?: 'chat' | 'terminal'; operationId: string; repository?: string; baseRef?: string; baseCommit?: string; branch?: string; path?: string; name?: string; provider?: Provider; slug?: string; title?: string; presetName?: string; hasInstructions?: boolean; sitrepSource?: { version: 1; hostId: string; operationId: string; name: string; repository: string; revision: string }; state: string; status: { exists?: boolean; active?: boolean; owned: boolean; dirty?: boolean | null; merged?: boolean | null } }
 export interface DiffScope { hostId: string; name: string; operationId: string }
+export interface WorktreeCheckpoint { id: string; operationId: string; createdAt: string; summary: string; commit: string }
 export interface DiffFile { id: string; path: string; staged: boolean; unstaged: boolean; untracked: boolean }
 export interface DiffHunk { id: string; text: string; actionable: boolean }
 export interface DiffDetail { revision: string; staged: DiffHunk[]; unstaged: DiffHunk[]; summary: string; binary: boolean; large: boolean }
@@ -356,6 +357,9 @@ export interface AgentHQApi {
   diffFiles(input: DiffScope): Promise<DiffFile[]>;
   diffDetail(input: DiffScope & { fileId: string }): Promise<DiffDetail>;
   diffHunk(input: DiffScope & { fileId: string; revision: string; hunkId: string; operation: 'stage' | 'revert' }): Promise<{ changed: true }>;
+  listCheckpoints?(input: DiffScope): Promise<WorktreeCheckpoint[]>;
+  createCheckpoint?(input: DiffScope & { summary: string }): Promise<WorktreeCheckpoint>;
+  restoreCheckpoint?(input: DiffScope & { checkpointId: string }): Promise<{ restored: string; safetyCheckpoint: string; changed: true }>;
   interrupt(name: string, hostId?: string): Promise<void>;
   interruptFaults(): Promise<{ sessionKey: string; status: string; result?: string }[]>;
   resetFault(key: string): Promise<boolean>;
