@@ -1702,7 +1702,9 @@ pub(super) async fn terminal_inventory(
     if qualify == Some(true)
         && let Some(registry) = &preview.terminals
     {
-        let (reachable, sessions) = registry.desktop_inventory().await?;
+        let (reachable, mut sessions) = registry.desktop_inventory().await?;
+        #[cfg(target_os = "linux")]
+        super::worktree_ops::enrich_inventory(&mut sessions);
         observe(
             preview
                 .inventory_host()
@@ -1715,6 +1717,8 @@ pub(super) async fn terminal_inventory(
     let sessions = preview.inventory().await;
     observe(sessions.is_ok());
     let mut sessions = with_activity(&preview, sessions?);
+    #[cfg(target_os = "linux")]
+    super::worktree_ops::enrich_inventory(&mut sessions);
     if qualify == Some(true)
         && let Some(host) = preview.inventory_host()
     {

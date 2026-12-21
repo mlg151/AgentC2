@@ -283,3 +283,15 @@ main.situation-room.fullscreen .room-body { grid-template-columns: minmax(0, 1fr
 .diff-content { display: flex; flex-direction: column; gap: 0.4rem; min-width: 0; }
 .diff-content pre { overflow-x: auto; margin: 0; }
 .diff-hunk-actions { display: flex; gap: 0.4rem; }
+.pane-pr { display: inline-flex; align-items: center; gap: 0.3rem; }
+.pane-pr a { color: #7dd3fc; }
+.ci-badge { border: 1px solid currentColor; border-radius: 0.25rem; padding: 0.05rem 0.3rem; font-size: 0.65rem; }
+.ci-badge.ci-passing { color: #5ad06e; }
+.ci-badge.ci-failing { color: #d05a5a; }
+.ci-badge.ci-running { color: #7dd3fc; }
+.ci-badge.ci-pending { color: #d0b35a; }
+.diff-review { display: flex; flex-direction: column; gap: 0.4rem; }
+.diff-review label { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.75rem; }
+.diff-review textarea, .diff-review input { box-sizing: border-box; width: 100%; color: inherit; background: #101719; border: 1px solid #365752; padding: 0.25rem; font: inherit; }
+.diff-review .inline-actions { display: flex; flex-wrap: wrap; gap: 0.3rem; }
+.diff-review button { color: inherit; background: #152235; border: 1px solid #42546a; border-radius: 0.3rem; padding: 0.2rem 0.45rem; font: inherit; font-size: 0.75rem; }

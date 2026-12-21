@@ -38,6 +38,11 @@ pub struct TmuxSession {
     /// The isolated worktree operation this session carries (`@hq_worktree`);
     /// empty for a plain launch.
     pub worktree_operation: String,
+    /// Reviewed worktree HEAD and PR metadata, when a local record exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<serde_json::Value>,
 }
 
 /// The server, session number, and creation time jointly bind commands even
@@ -683,6 +688,8 @@ fn session(line: &str) -> Option<TmuxSession> {
         cwd,
         preset_id,
         worktree_operation,
+        head_commit: None,
+        pull_request: None,
     })
 }
 
@@ -760,6 +767,8 @@ mod tests {
                 cwd: String::new(),
                 preset_id: String::new(),
                 worktree_operation: String::new(),
+                head_commit: None,
+                pull_request: None,
             }
         );
         // A ninth field carries the saved title; an eight-field line leaves it empty.

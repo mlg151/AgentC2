@@ -39,6 +39,10 @@ pub(super) struct Session {
     /// empty for a plain launch.
     #[serde(default)]
     worktree_operation: Option<String>,
+    #[serde(default)]
+    head_commit: Option<String>,
+    #[serde(default)]
+    pull_request: Option<Value>,
 }
 
 impl Session {
@@ -64,6 +68,14 @@ impl Session {
 
     pub(super) fn worktree_operation(&self) -> &str {
         self.worktree_operation.as_deref().unwrap_or_default()
+    }
+
+    pub(super) fn head_commit(&self) -> &str {
+        self.head_commit.as_deref().unwrap_or_default()
+    }
+
+    pub(super) fn pull_request(&self) -> Option<&Value> {
+        self.pull_request.as_ref()
     }
 
     pub(super) fn kind(&self) -> &str {

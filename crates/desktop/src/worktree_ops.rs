@@ -136,6 +136,25 @@ fn service() -> Result<agentc2_host::worktree::Service, String> {
     Ok(agentc2_host::worktree::Service::open(root))
 }
 
+/// Enrich terminal inventory from the same owned records used by the drawer.
+#[cfg(target_os = "linux")]
+pub(super) fn enrich_inventory(sessions: &mut [agentc2_core::terminal::TmuxSession]) {
+    let Ok(service) = service() else { return };
+    let Ok(records) = service.list() else { return };
+    for row in sessions {
+        let Some(record) = records.iter().find(|record| {
+            record["operationId"].as_str() == Some(row.worktree_operation.as_str())
+                && record["name"].as_str() == Some(row.id.as_str())
+        }) else {
+            continue;
+        };
+        row.head_commit = record["status"]["headCommit"]
+            .as_str()
+            .map(str::to_owned);
+        row.pull_request = record.get("pullRequest").cloned().filter(Value::is_object);
+    }
+}
+
 /// Provision or reconcile the owned worktree for an isolated launch, before
 /// the session exists. The record fixes the session cwd and name;
 /// `launched` means an active tmux session already carries this worktree,
