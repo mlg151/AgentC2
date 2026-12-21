@@ -8,7 +8,7 @@ function installAppBridge({ settings, commander }) {
   const first = units[0].key;
   const listeners = new Map(), pending = new Map();
   const scenario = new URLSearchParams(location.search).get('scenario');
-  const qa = window.qa = { settings, units, attention: [], faults: [], flash: [], calls: [], fail: {}, hold: {}, workspace: { tabs: [first], selectedKey: first, splitKey: null, metadata: {} }, missions: [], commander: { config: commander, session: null, status: 'idle', error: '', costUsd: 0, costKnown: true, autoTurnsLastHour: 0, directives: [], automations: [], auditLog: [] }, undocked: false };
+  const qa = window.qa = { settings, units, attention: [], faults: [], flash: [], calls: [], fail: {}, hold: {}, workspace: { tabs: [first], selectedKey: first, splitKey: null, metadata: {} }, missions: [], specopsRuns: [], worktrees: [], commander: { config: commander, session: null, status: 'idle', error: '', costUsd: 0, costKnown: true, autoTurnsLastHour: 0, directives: [], automations: [], auditLog: [] }, undocked: false };
   qa.emit = (name, ...args) => { for (const listener of listeners.get(name) || []) listener(...clone(args)); };
   qa.checkpoints = [{ id: 'c'.repeat(32), operationId: units[0].worktreeOperation, createdAt: '2026-01-02T00:00:00.000Z', summary: 'Before fixture turn', commit: 'd'.repeat(40) }];
   qa.release = (name, fail = false) => { for (const item of pending.get(name) || []) { if (fail) item.reject(Error('Late fixture failure')); else item.resolve(item.value); } pending.delete(name); qa.hold[name] = false; };
@@ -43,11 +43,11 @@ function installAppBridge({ settings, commander }) {
     overwatchWindowState: () => ({ undocked: qa.undocked }),
     undockOverwatch: () => { qa.undocked = true; qa.emit('onOverwatchWindowState', { undocked: true }); return { undocked: true }; },
     terminalPreviews: (keys) => keys.map((key) => ({ key, text: 'Fixture terminal snapshot', sampledAt: Date.now(), error: false })),
-    specopsDefinition: () => ({ profiles: [], workflows: [], yaml: '', directory: '/fixture/specops' }), listSpecops: () => [],
+    specopsDefinition: () => ({ profiles: [], workflows: [], yaml: '', directory: '/fixture/specops' }), listSpecops: () => clone(qa.specopsRuns),
     listExercises: () => [], exerciseCapabilities: () => ({ codex: true, claude: true, antigravity: true, opencode: true }),
     cleanupState: () => ({ results: [], lastRuns: {} }),
     updateState: () => ({ status: 'current', version: '0.4.11', target: null, percent: null, error: '', source: false, mainAhead: false }),
-    diffFiles: () => [], listWorktrees: () => [],
+    diffFiles: () => [], listWorktrees: (hostId) => clone(qa.worktrees.filter((item) => !item.hostId || item.hostId === hostId)),
     listCheckpoints: () => clone(qa.checkpoints),
     createCheckpoint: (input) => { const item = { id: 'f'.repeat(32), operationId: input.operationId, createdAt: new Date().toISOString(), summary: input.summary, commit: 'e'.repeat(40) }; qa.checkpoints.unshift(item); return clone(item); },
     restoreCheckpoint: (input) => { qa.restoredCheckpoint = clone(input); return { restored: input.checkpointId, safetyCheckpoint: 'e'.repeat(32), changed: true }; },
@@ -57,6 +57,7 @@ function installAppBridge({ settings, commander }) {
     create: (input) => {
       qa.created = { ...unit(nextUnit++, input.title || 'Created fixture'), hostId: input.hostId, hostName: qa.settings.hosts.find((host) => host.id === input.hostId)?.name || input.hostId };
       qa.created.key = input.hostId + '/tmux:' + qa.created.id;
+      if (input.worktree) Object.assign(qa.created, { worktreeOperation: input.worktree.operationId, repository: input.worktree.repository, branch: `agentc2/${input.worktree.slug}-fixture`, cwd: `/worktrees/${input.worktree.operationId}` });
       qa.visibilityDelay = qa.visibilityDelay || 2;
       if (qa.failInventoryAfterCreate) qa.fail.inventory = 'Inventory is unavailable after acknowledgement';
       return { name: qa.created.id };
