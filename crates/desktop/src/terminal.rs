@@ -596,29 +596,6 @@ pub(super) fn check_host_preset(
     Ok(())
 }
 
-fn check_local_preset(
-    settings: &serde_json::Value,
-    preset_id: Option<&str>,
-    provider: &str,
-) -> Result<(), String> {
-    if let Some(preset_id) = preset_id {
-        let preset = workspace_preset_raw(settings, preset_id, provider)
-            .ok_or("Launch preset is unavailable")?;
-        if let Some(host_id) = preset["hostId"].as_str().filter(|id| !id.is_empty())
-            && !settings["hosts"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|host| {
-                    host["id"] == host_id && host["kind"] == "local" && host["enabled"] == true
-                })
-        {
-            return Err("Launch preset belongs to a different host".into());
-        }
-    }
-    Ok(())
-}
-
 fn valid_remote_hook_path(path: &str, name: &str) -> bool {
     let suffix = format!("/.cache/agent-hq/{name}/hook.py");
     path.starts_with('/')
@@ -689,6 +666,7 @@ pub(super) async fn terminal_create(
     launch_id: Option<String>,
     model: Option<String>,
     worktree: Option<serde_json::Value>,
+    defer_attach: Option<bool>,
 ) -> Result<CreateOutcome, String> {
     let request = super::session_ops::CreateRequest {
         provider,
@@ -713,7 +691,9 @@ pub(super) async fn terminal_create(
         request,
         None,
         || Ok(()),
-        true,
+        // In the Situation Room only the destination pane may attach. The
+        // focused pane at dispatch (or completion) can be a pinned anchor.
+        !defer_attach.unwrap_or(false),
     )
     .await
 }
@@ -775,6 +755,14 @@ pub(super) async fn launch_session(
     // and the guard releases on every exit path, including an early error.
     let settings = launch_settings(workspace)?;
     let (host_id, host_roe) = launch_host(&settings, preview.route())?;
+    // Host-scoped commands must stay on their configured route for every
+    // launch, including launches without an isolated worktree.
+    check_host_preset(
+        &settings,
+        host_id,
+        request.preset_id.as_deref(),
+        request.provider.as_deref().unwrap_or("terminal"),
+    )?;
     let _launch_guard = cleanup
         .map(|service| service.begin_launch(host_id.unwrap_or("default")))
         .transpose()?;
@@ -812,14 +800,6 @@ pub(super) async fn launch_session(
     // concurrent launch, archive, or cleanup can never interleave with
     // them: two callers can never both receive `ready`, and archive can
     // never remove a directory between prepare and create.
-    if request.worktree.is_some() {
-        let provider = request.provider.as_deref().unwrap_or_default();
-        if remote_worktree.is_some() {
-            check_host_preset(&settings, host_id, request.preset_id.as_deref(), provider)?;
-        } else {
-            check_local_preset(&settings, request.preset_id.as_deref(), provider)?;
-        }
-    }
     let mut _history_lock = if remote_worktree.is_none() {
         Some(lock_launch_history(preview).await?)
     } else {
@@ -2760,6 +2740,41 @@ mod tests {
             wire["diagnostics"],
             serde_json::Value::Bool(trace_pty_enabled()),
             "the snapshot must expose the diagnostics flag to the renderer"
+        );
+    }
+
+    #[tokio::test]
+    async fn ordinary_launch_rejects_a_preset_from_another_host_before_execution() {
+        let home = tempfile::tempdir().unwrap();
+        let preview = Preview::new(Startup::default(), home.path().to_owned());
+        let mut snapshot = agentc2_core::workspace_snapshot::WorkspaceSnapshot::parse(
+            include_bytes!("../../../tests/fixtures/workspace-v1.json"),
+        )
+        .unwrap();
+        snapshot.settings["presets"] = serde_json::json!([{
+            "id": "remote-only", "provider": "codex", "hostId": "primary"
+        }]);
+        // Never dispatch even on a regressed build. Host admission must
+        // precede the history lock and launch identity validation.
+        let request = crate::session_ops::CreateRequest {
+            preset_id: Some("remote-only".into()),
+            provider: Some("codex".into()),
+            launch_id: Some("invalid".into()),
+            ..Default::default()
+        };
+        let result = launch_session(
+            &preview,
+            &Some(crate::WorkspaceHandle::Snapshot(snapshot)),
+            None,
+            request,
+            None,
+            || Ok(()),
+            false,
+        )
+        .await;
+        assert_eq!(
+            result.err().as_deref(),
+            Some("Launch preset belongs to a different host")
         );
     }
 

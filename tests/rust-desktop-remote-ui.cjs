@@ -4,6 +4,155 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { chromium } = require('playwright-core');
 
+// Exercise the installed Situation Room through the built WASM and real xterm
+// widgets. All native services are disposable and independent of the host OS.
+async function checkSituationRoom(page, origin, output) {
+  await page.addInitScript(() => {
+    if (location.search !== '?room') return;
+    window.__AGENTC2_SITUATION = true;
+    const sessions = ['alpha', 'bravo', 'charlie'].map((id, index) => ({
+      id, key: (index === 1 ? 'ssh' : 'local') + '/tmux:' + id,
+      title: id, kind: 'managed', provider: 'terminal', state: 'live',
+    }));
+    const hosts = ['local', 'ssh'].map(id => ({ id, name: id, enabled: true, units: [] }));
+    const workspace = {
+      writable: true, hosts, metadata: {}, tabs: sessions.slice(0, 2).map(row => row.key),
+      selectedKey: sessions[0].key, splitKey: sessions[1].key,
+      situation: { callsigns: { 'local/tmux:alpha': '07', 'ssh/tmux:bravo': '09', 'local/tmux:charlie': '02' } },
+      settings: { hosts, presets: [{
+        id: 'review', name: 'Review', provider: 'codex', cwd: '/fixture', instructions: 'Review changes',
+      }] },
+    };
+    const attached = {};
+    window.room = { attached, sessions, input: [], focused: 'A' };
+    window.__TAURI_INTERNALS__ = { invoke: async (method, args) => {
+      switch (method) {
+        case 'workspace_snapshot': return structuredClone(workspace);
+        case 'workspace_save_layout': Object.assign(workspace, args.layout); return;
+        case 'terminal_inventory': {
+          const listing = structuredClone({ sessions, reachable: ['local', 'ssh'] });
+          if (window.room.hold) {
+            window.room.hold = false;
+            await new Promise(resolve => { window.room.release = resolve; });
+          }
+          return listing;
+        }
+        case 'terminal_attach': attached[args.pane] = args.id; return null;
+        case 'terminal_detach': delete attached[args.pane]; return;
+        case 'terminal_snapshot': {
+          const key = attached[args.pane];
+          return key ? { status: 'ready', name: key.split(':')[1], attachment: key,
+            detachable: true, text: key, sequence: 0, cols: 80, rows: 24 } : { status: 'disabled' };
+        }
+        case 'terminal_poll': return { events: [], ready: true };
+        case 'chat_worker_selected_host': return 'local';
+        case 'chat_worker_capabilities': return [{ provider: 'codex', status: 'supported' }];
+        case 'terminal_focus': window.room.focused = args.pane; return;
+        case 'terminal_input': window.room.input.push([args.pane, ...args.bytes]); return;
+        case 'terminal_create':
+          window.room.request = args;
+          // The single-pane command attaches in the focused slot before returning.
+          sessions.push({ ...sessions[0], id: 'echo', title: 'echo', key: 'local/tmux:echo' });
+          if (!args.deferAttach) attached[window.room.focused] = 'local/tmux:echo';
+          return { name: 'echo', key: 'local/tmux:echo', attached: !args.deferAttach, error: null };
+        default: return null;
+      }
+    } };
+  });
+  await page.goto(origin + '/?room');
+  const button = name => page.getByRole('button', { name, exact: true });
+  await page.getByText('Connected to tmux: alpha', { exact: true }).waitFor();
+  await page.getByText('Connected to tmux: bravo', { exact: true }).waitFor();
+  const terminal = pane => page.locator(`[data-pane="${pane}"] .xterm-helper-textarea`);
+  await terminal('A').focus();
+  await page.keyboard.press('Alt+l');
+  assert.ok(await terminal('B').evaluate(node => node === document.activeElement), 'Alt+L must focus B from xterm');
+  await page.keyboard.press('Alt+h');
+  await page.keyboard.press('Alt+j');
+  await page.getByText('Connected to tmux: charlie', { exact: true }).waitFor({ timeout: 3000 });
+  assert.ok(await terminal('A').evaluate(node => node === document.activeElement), 'cycling B stole focus from A');
+  await page.keyboard.press('Alt+k');
+  await page.getByText('Connected to tmux: bravo', { exact: true }).waitFor({ timeout: 3000 });
+  await page.keyboard.press('x');
+  await page.waitForFunction(() => window.room.input.length > 0);
+  assert.deepEqual(await page.evaluate(() => window.room.input), [['A', 120]], 'shortcuts leaked to the terminal');
+  await page.keyboard.press('Control+g');
+  const grid = page.getByRole('dialog', { name: 'Overwatch snapshots' });
+  await grid.waitFor({ timeout: 3000 });
+  const cards = await grid.locator('.overwatch-card').evaluateAll(nodes => nodes.map(node =>
+    [node.querySelector('.callsign').textContent, node.querySelector('.card-title').textContent]));
+  await page.keyboard.press('9');
+  // Some webviews keep sending key events to the previously focused textarea
+  // after its parent becomes inert. Enter must never submit a command there.
+  await terminal('A').dispatchEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13 });
+  // Printing and paste can reach xterm without a corresponding keydown.
+  await terminal('A').evaluate(node => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', '9');
+    node.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, clipboardData }));
+  });
+  await page.keyboard.press('a');
+  const jumped = await grid.isHidden();
+  const input = await page.evaluate(() => window.room.input);
+  assert.deepEqual({ cards, jumped, input }, {
+    cards: [['02', 'charlie'], ['07', 'alpha'], ['09', 'bravo']], jumped: true, input: [['A', 120]],
+  }, 'Overwatch must use saved callsigns, dismiss on jump and isolate the terminal');
+  await page.getByText('Connected to tmux: charlie', { exact: true }).waitFor({ timeout: 3000 });
+  await button('Overwatch').click();
+  await grid.locator('.card-body').filter({ hasText: 'alpha' }).click();
+  assert.ok(await grid.isHidden(), 'selecting a card must close Overwatch');
+  await page.getByText('Connected to tmux: alpha', { exact: true }).waitFor({ timeout: 3000 });
+  await page.locator('.header-search').click();
+  const search = page.getByLabel('Search units and commands');
+  await search.click();
+  await page.keyboard.type('bravo');
+  assert.equal(await search.inputValue(), 'bravo', 'search lost focus while filtering units');
+  await page.keyboard.press('Escape');
+  // A slow earlier probe must not evict a newly discovered session.
+  await page.evaluate(() => { window.room.hold = true; });
+  await button('List tmux sessions').click();
+  await page.waitForFunction(() => !!window.room.release);
+  await page.evaluate(() => {
+    window.room.sessions.push({ ...window.room.sessions[0], id: 'delta', title: 'delta', key: 'local/tmux:delta' });
+  });
+  await button('List tmux sessions').click();
+  await button('delta').waitFor();
+  await page.evaluate(async () => {
+    window.room.release();
+    await new Promise(requestAnimationFrame);
+  });
+  assert.ok(await button('delta').isVisible(), 'an older inventory response replaced a fresh roster');
+  await button('Create session').click();
+  const form = page.locator('.create-session');
+  await form.getByLabel('Launch preset').selectOption('review');
+  const provider = form.getByLabel('Launch provider');
+  const transport = form.getByLabel('Launch transport');
+  assert.equal(await provider.inputValue(), 'codex', 'preset provider must be visible before launch');
+  assert.equal(await form.getByLabel('Starting instructions').inputValue(), 'Review changes');
+  assert.equal(await form.getByLabel('Working directory for the new session').inputValue(), '/fixture');
+  assert.ok(await transport.locator('option[value=chat]').isEnabled(), 'supported worker enables chat');
+  await transport.selectOption('chat');
+  await provider.selectOption('claude');
+  assert.equal(await transport.inputValue(), 'terminal', 'unsupported providers must not retain chat');
+  assert.equal(await form.getByLabel('Launch preset').inputValue(), '', 'discard incompatible preset');
+  await form.getByLabel('Conversation ID to resume').fill('fixture-claude');
+  await provider.selectOption('terminal');
+  await form.getByLabel('Working directory for the new session').fill('/edited');
+  await form.getByRole('button', { name: 'Start', exact: true }).click();
+  await page.getByText('Connected to tmux: echo', { exact: true }).waitFor({ timeout: 3000 });
+  const request = await page.evaluate(() => window.room.request);
+  assert.equal(request.provider, 'terminal');
+  assert.equal(request.transport, 'terminal');
+  assert.equal(request.cwd, '/edited');
+  assert.equal(request.presetId, undefined);
+  assert.equal(request.instructions, undefined, 'plain shells reject inherited provider instructions');
+  assert.equal(request.conversationId, undefined, 'plain shells cannot resume provider sessions');
+  assert.deepEqual(await page.evaluate(() => window.room.attached),
+    { A: 'local/tmux:alpha', B: 'local/tmux:echo' }, 'creating a target replaced the anchor');
+  await page.screenshot({ path: path.join(output, 'situation-room.png') });
+  console.log('PASS Situation Room roster refresh, shortcuts, terminal isolation, Overwatch, presets and two-pane launch');
+}
+
 async function main() {
   const root = path.resolve('crates/desktop/frontend-dist');
   const output = path.resolve(process.env.AGENTC2_PREVIEW_EVIDENCE_DIR || 'test-results/rust-production-remote');
@@ -21,6 +170,7 @@ async function main() {
       const contentType = { '.wasm': 'application/wasm', '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html' }[path.extname(file)];
       await route.fulfill({ path: file, contentType });
     });
+    await checkSituationRoom(page, origin, output);
     await page.addInitScript(() => {
       const origin = 'https://desktop-fixture.example.ts.net';
       const device = { id: 'fixture-phone', name: 'Fixture phone', createdAt: '2026-01-01T00:00:00Z', expiresAt: Date.now() + 45 * 86400000 };
