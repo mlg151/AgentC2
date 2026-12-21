@@ -386,7 +386,7 @@ export interface AgentHQApi {
   readClipboard(): Promise<string>;
   readClipboardForTerminal(id: string): Promise<{ kind: 'text'; text: string } | { kind: 'image'; path: string }>;
   devUrls(sessionKey: string): Promise<DevUrl[]>;
-  openDevUrl(id: string, url: string, external?: boolean): Promise<string>;
+  openDevUrl(id: string, url: string): Promise<string>;
   onDevUrls(callback: (sessionKey: string, urls: DevUrl[]) => void): () => void;
   writeClipboard(text: string): Promise<void>;
   terminalMenu(hasSelection: boolean): Promise<'copy' | 'paste' | 'latest' | null>;

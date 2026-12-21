@@ -104,7 +104,7 @@ export function SessionPane({ session, visible, primary, focused, slot, callsign
     const request = ++previewRequest.current;
     setPreviewBusy(true); setError('');
     try {
-      const mapped = await window.agentHQ.openDevUrl(target, raw, false);
+      const mapped = await window.agentHQ.openDevUrl(target, raw);
       if (previewRequest.current !== request || previewTargetRef.current !== target || !previewCanRef.current || !previewOpenRef.current) return;
       previewOpenRef.current = true;
       setPreviewUrl(raw); setPreviewSrc(mapped); setPreviewReload((value) => value + 1); setPreviewOpen(true);

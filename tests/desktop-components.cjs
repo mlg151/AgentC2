@@ -63,8 +63,8 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   view.close();
 
   const rapidCalls = [];
-  api.openDevUrl = async (id, url, external) => {
-    rapidCalls.push([id, url, external]);
+  api.openDevUrl = async (id, url) => {
+    rapidCalls.push([id, url]);
     return `http://127.0.0.1:3000${new URL(url).pathname}`;
   };
   view = pane({ session: { canAttach: true } }); await view.flush();
@@ -77,7 +77,7 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   await view.flush(); await view.flush();
   assert.equal(view.all().some((node) => node.type === 'section' && node.props?.className === 'dev-preview'), true, 'Same-task double hide must leave preview open');
   assert.equal(view.find((node) => node.type === 'iframe').props.src, 'http://127.0.0.1:3000/rapid-toggle');
-  assert.deepEqual(rapidCalls.at(-1), ['terminal-handle', rapidUrl, false]);
+  assert.deepEqual(rapidCalls.at(-1), ['terminal-handle', rapidUrl]);
   view.button('Hide preview').props.onClick(); view.render();
   const showPreview = view.button('Preview').props.onClick;
   showPreview(); showPreview(); view.render();

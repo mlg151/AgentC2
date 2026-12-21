@@ -56,8 +56,8 @@ const { preview } = require('vite');
         resizeTerminal: async () => {}, writeTerminal: async () => {}, scrollTerminal: async () => {}, takeTerminal: async () => ({}),
         onTerminalExit: (listener) => { terminalExitListeners.add(listener); return () => terminalExitListeners.delete(listener); }, onTerminalData: off, onTerminalState: off,
         readClipboard: async () => '', readClipboardForTerminal: async () => ({ kind: 'text', text: '' }), writeClipboard: async () => {}, terminalMenu: async () => null,
-        openDevUrl: async (id, url, external) => {
-          window.qa.previewCalls.push([id, url, external]);
+        openDevUrl: async (id, url) => {
+          window.qa.previewCalls.push([id, url]);
           if (window.qa.holdPreview) {
             window.qa.holdPreview = false;
             await new Promise((resolve, reject) => { window.qa.releasePreview = resolve; window.qa.rejectPreview = reject; });
@@ -77,7 +77,7 @@ const { preview } = require('vite');
     await pane.getByRole('button', { name: detectedUrl, exact: true }).click();
     await page.waitForFunction(() => document.querySelector('.dev-preview iframe')?.getAttribute('src')?.includes('/detected'));
     assert.equal(await page.frameLocator('.dev-preview iframe').locator('#preview-path').innerText(), '/detected?from=terminal');
-    assert.deepEqual(await page.evaluate(() => window.qa.previewCalls.at(-1)), ['terminal-handle', detectedUrl, false]);
+    assert.deepEqual(await page.evaluate(() => window.qa.previewCalls.at(-1)), ['terminal-handle', detectedUrl]);
     await page.screenshot({ path: path.join(screenshots, 'preview-pane-desktop.png') });
 
     const urlInput = pane.getByRole('textbox', { name: 'Preview URL', exact: true });
@@ -116,7 +116,7 @@ const { preview } = require('vite');
     await page.waitForFunction(() => document.querySelector('.dev-preview iframe')?.getAttribute('src')?.includes('/rapid-toggle'));
     assert.equal(await pane.locator('.dev-preview').count(), 1, 'Same-task double hide must leave preview open');
     assert.equal(await pane.locator('.dev-preview iframe').getAttribute('src'), `http://127.0.0.1:${fixturePort}/rapid-toggle`);
-    assert.deepEqual(await page.evaluate(() => window.qa.previewCalls.at(-1)), ['terminal-handle', rapidUrl, false]);
+    assert.deepEqual(await page.evaluate(() => window.qa.previewCalls.at(-1)), ['terminal-handle', rapidUrl]);
     await pane.getByRole('button', { name: 'Hide preview', exact: true }).click();
     await page.evaluate(() => {
       const pane = document.querySelector('.session-pane');

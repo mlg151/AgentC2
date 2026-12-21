@@ -181,7 +181,7 @@ contextBridge.exposeInMainWorld('agentHQ', {
   readClipboard: () => ipcRenderer.invoke('clipboard:read'),
   readClipboardForTerminal: (id) => ipcRenderer.invoke('clipboard:for-terminal', id),
   devUrls: (sessionKey) => ipcRenderer.invoke('tunnel:list', sessionKey),
-  openDevUrl: (id, url, external) => ipcRenderer.invoke('tunnel:open', id, url, external),
+  openDevUrl: (id, url) => ipcRenderer.invoke('tunnel:open', id, url),
   onDevUrls: (callback) => {
     const listener = (_event, sessionKey, urls) => callback(sessionKey, urls);
     ipcRenderer.on('tunnel:updated', listener);

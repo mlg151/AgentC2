@@ -282,9 +282,9 @@ app.whenReady().then(async () => {
     return { kind: 'text', text: await clipboard.readText() };
   });
   handle('tunnel:list', (sessionKey) => service.devUrls(sessionKey));
-  handle('tunnel:open', async (id, url, external = true) => {
+  handle('tunnel:open', async (id, url) => {
     const localUrl = await service.openDevUrl(desktop, id, url);
-    if (external !== false) await shell.openExternal(localUrl);
+    await shell.openExternal(localUrl);
     return localUrl;
   });
   handle('clipboard:write', (text) => { if (typeof text !== 'string' || text.length > 1_000_000) throw new Error('Invalid clipboard text'); return clipboard.writeText(text); });
