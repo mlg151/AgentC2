@@ -326,6 +326,7 @@ class Journal:
                 raise ValueError("Wait for pending commands to settle before removing transcript content")
             self.db.execute("DELETE FROM events WHERE session_id=?", (identifier,))
             self.db.execute("DELETE FROM requests WHERE session_id=?", (identifier,))
+            self.db.execute("DELETE FROM usage_models WHERE session_id=?", (identifier,))
             self.db.execute("UPDATE sessions SET retained_from=last_sequence+1 WHERE id=?", (identifier,))
 
     def close(self):

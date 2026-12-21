@@ -135,6 +135,10 @@ class JournalTests(unittest.TestCase):
         self.journal.close()
         self.journal = Journal(self.directory)
         self.assertEqual(self.journal.history(self.identifier)["usageModels"], page["usageModels"])
+        self.journal.append(self.identifier, "session.updated", dict(state="stopped", detail="Stopped"))
+        self.journal.prune_transcript(self.identifier)
+        self.assertEqual(self.journal.db.execute("SELECT COUNT(*) FROM usage_models WHERE session_id=?", (self.identifier,)).fetchone()[0], 0)
+        self.assertNotIn("usageModels", self.journal.history(self.identifier))
 
     def test_usage_event_survives_one_hundred_later_error_pages(self):
         first = self.journal.append(self.identifier, "usage.updated", dict(inputTokens=150, outputTokens=0, totalTokens=150, costUsd=1.0, contextUsedTokens=None, contextCapacityTokens=None))

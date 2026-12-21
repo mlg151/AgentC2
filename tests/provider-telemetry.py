@@ -60,6 +60,25 @@ class ProviderTelemetry(unittest.TestCase):
         rollout.write_text("\n".join(json.dumps(record) for record in records) + "\n")
         self.assertEqual(telemetry.provider_telemetry("codex", session, self.home)["status"], "stale")
 
+    def test_codex_malformed_payload_is_unknown_and_does_not_abort_inventory(self):
+        session = str(uuid.uuid4())
+        root = self.home / ".codex"
+        rollout = root / "sessions" / "2026" / "10" / "21" / f"rollout-{session}.jsonl"
+        rollout.parent.mkdir(parents=True)
+        malformed = {"type": "event_msg", "timestamp": iso(time.time()), "payload": "malformed"}
+        rollout.write_text(json.dumps(malformed) + "\n")
+        db = sqlite3.connect(root / "state_5.sqlite")
+        db.execute("CREATE TABLE threads (id TEXT, rollout_path TEXT)")
+        db.execute("INSERT INTO threads VALUES (?, ?)", (session, str(rollout)))
+        db.commit(); db.close()
+        self.assertEqual(telemetry.provider_telemetry("codex", session, self.home)["status"], "unknown")
+        valid = {"type": "event_msg", "timestamp": iso(time.time()), "payload": {"type": "token_count", "info": {
+            "total_token_usage": {"total_tokens": 42}}}}
+        rollout.write_text(json.dumps(malformed) + "\n" + json.dumps(valid) + "\n")
+        result = telemetry.provider_telemetry("codex", session, self.home)
+        self.assertEqual(result["status"], "reported")
+        self.assertEqual(result["totalTokens"], 42)
+
     def test_claude_cost_deduplication_and_unknown_cost(self):
         session = str(uuid.uuid4())
         transcript = self.home / ".claude" / "projects" / "fixture" / f"{session}.jsonl"
@@ -144,6 +163,17 @@ class ProviderTelemetry(unittest.TestCase):
         samples = telemetry.usage_samples([cumulative(now - 30, 100), cumulative(now - 20, 10), cumulative(now - 10, 20)], "claude")
         self.assertEqual([sample["totalTokens"] for sample in samples], [100, 10])
         self.assertTrue(all(sample["partial"] for sample in samples))
+
+    def test_untimestamped_cost_state_preserves_unknown_interval(self):
+        now = time.time()
+        def cost(at, value):
+            row = {"type": "cost-state", "hasUnknownModelCost": False, "totalCostUSD": value}
+            if at is not None:
+                row["timestamp"] = iso(at)
+            return row
+        samples = telemetry.usage_samples([cost(None, 1.25), cost(now - 10, 2.0), cost(now - 5, 2.5)], "claude")
+        self.assertEqual([sample["costUsd"] for sample in samples], [0.5])
+        self.assertTrue(samples[0]["partial"], "The untimestamped cumulative interval cannot be silently skipped")
 
     def test_tail_truncation_establishes_cumulative_baselines(self):
         now = time.time()

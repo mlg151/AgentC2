@@ -418,15 +418,50 @@ def chat_inventory_events(journal_events, chat):
     return events
 
 
+CHAT_USAGE_HISTORY_MAX_PAGES = 4
+CHAT_USAGE_HISTORY_MAX_EVENTS = 400
+CHAT_USAGE_HISTORY_MAX_BYTES = 4 * 1024 * 1024
+
+
 def chat_usage_history(payload, chat, latest):
-    """Collect retained usage and model-switch events across v1 history pages."""
+    """Collect retained usage metadata without an unbounded v1 transcript scan.
+
+    Deployed v1 workers have no metadata-only action. Their history responses
+    already have a per-page wire-byte limit; these aggregate caps bound the
+    number of full-event pages read for one chat. An incomplete scan is marked
+    partial by chat_usage_samples rather than presented as complete history.
+    """
     events, models = [], {}
     after = 0
     complete = True
+    pages = event_count = byte_count = 0
     while True:
+        if pages >= CHAT_USAGE_HISTORY_MAX_PAGES or event_count >= CHAT_USAGE_HISTORY_MAX_EVENTS or byte_count >= CHAT_USAGE_HISTORY_MAX_BYTES:
+            complete = False
+            break
         page = chat_remote({**payload, "request": {"protocolVersion": 1, "action": "history", "sessionId": chat["id"], "after": after, "limit": 100}})
-        events.extend(event for event in page["events"] if event.get("type") in ("usage.updated", "session.updated"))
-        models.update(page.get("usageModels") or {})
+        pages += 1
+        page_events = page.get("events")
+        overflow = not isinstance(page_events, list) or len(page_events) > CHAT_USAGE_HISTORY_MAX_EVENTS - event_count
+        if not overflow and any(not isinstance(event, dict) for event in page_events):
+            overflow = True
+        page_bytes = 0
+        if not overflow:
+            try:
+                page_bytes = len(json.dumps(page, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
+            except (TypeError, ValueError):
+                overflow = True
+            if not overflow and page_bytes > CHAT_USAGE_HISTORY_MAX_BYTES - byte_count:
+                overflow = True
+        if overflow:
+            complete = False
+            break
+        event_count += len(page_events)
+        byte_count += page_bytes
+        events.extend(event for event in page_events if event.get("type") in ("usage.updated", "session.updated"))
+        page_models = page.get("usageModels")
+        if isinstance(page_models, dict):
+            models.update(page_models)
         complete = complete and not page.get("truncated") and page.get("retainedFrom") == 1
         cursor = page.get("cursor", after)
         if cursor >= latest or not page.get("hasMore"):

@@ -228,6 +228,13 @@ def usage_samples(items, provider):
                 cost_baseline_unknown = True
                 partial = True
                 continue
+            if at is None:
+                # A cumulative value without a usable timestamp cannot be
+                # attributed to an event or used as the next delta baseline.
+                previous_cost = None
+                cost_baseline_unknown = True
+                partial = True
+                continue
             if cost_baseline_unknown:
                 # The unknown interval prevents attributing the next cumulative
                 # value to a single event; establish a new baseline instead.
@@ -381,9 +388,10 @@ def codex_telemetry(session_id, home):
         latest = None
         samples = []
         for item in items:
-            if item.get("type") != "event_msg" or (item.get("payload") or {}).get("type") != "token_count":
+            payload = item.get("payload")
+            if item.get("type") != "event_msg" or not isinstance(payload, dict) or payload.get("type") != "token_count":
                 continue
-            info = (item.get("payload") or {}).get("info") or {}
+            info = payload.get("info")
             if not isinstance(info, dict):
                 continue
             latest = (epoch(item.get("timestamp")), info)

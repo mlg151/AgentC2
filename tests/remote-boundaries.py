@@ -713,6 +713,55 @@ class RemoteBoundaries(unittest.TestCase):
         history = [request for request in requests if request["action"] == "history" and request["limit"] == 100]
         self.assertEqual([request["after"] for request in history], [41, 0, 100])
 
+    def test_chat_usage_history_has_page_event_and_byte_bounds(self):
+        chat = {"id": "chat-" + "0" * 32, "provider": "codex"}
+        def event(sequence, kind="error", data=None):
+            return {"sequence": sequence, "timestamp": f"2026-10-22T12:00:{sequence % 60:02d}.000Z", "type": kind, "data": data or {}}
+        def page(after, count, latest=1000):
+            selected = [event(after + index) for index in range(1, count + 1)]
+            return {"events": selected, "cursor": after + count, "latestCursor": latest,
+                    "hasMore": after + count < latest, "retainedFrom": 1, "truncated": False}
+        calls = []
+        def remote(payload):
+            after = payload["request"]["after"]
+            calls.append(after)
+            return page(after, 100)
+        self.scope["chat_remote"] = remote
+        _, _, complete = self.call("chat_usage_history", {}, chat, 1000)
+        self.assertEqual(calls, [0, 100, 200, 300], "The page cap stops a long ordinary-history scan")
+        self.assertFalse(complete)
+
+        calls.clear()
+        def usage_event(sequence, total, cost):
+            return event(sequence, "usage.updated", dict(inputTokens=total, outputTokens=0, totalTokens=total, costUsd=cost))
+        def remote_events(payload):
+            after = payload["request"]["after"]
+            calls.append(after)
+            selected = [usage_event(after + 1, 100, 1.0), usage_event(after + 2, 150, 1.5)] if after == 0 else []
+            selected += [event(after + index) for index in range(3 if after == 0 else 1, 201)]
+            return {"events": selected, "cursor": after + 200, "latestCursor": 1000,
+                    "hasMore": after + 200 < 1000, "retainedFrom": 1, "truncated": False}
+        self.scope["chat_remote"] = remote_events
+        events, _, complete = self.call("chat_usage_history", {}, chat, 1000)
+        self.assertEqual(calls, [0, 200], "The event cap is enforced even if a worker returns oversized pages")
+        self.assertFalse(complete)
+        samples = self.call("chat_usage_samples", events, chat, {}, complete)
+        self.assertEqual([sample["totalTokens"] for sample in samples], [50])
+        self.assertTrue(samples[0]["partial"], "A bounded scan must mark retained samples partial")
+
+        calls.clear()
+        large = self.scope["CHAT_USAGE_HISTORY_MAX_BYTES"] // 3
+        def remote_bytes(payload):
+            after = payload["request"]["after"]
+            calls.append(after)
+            selected = [event(after + index, data={"text": "x" * large}) for index in (1, 2)]
+            return {"events": selected, "cursor": after + 2, "latestCursor": 6,
+                    "hasMore": after + 2 < 6, "retainedFrom": 1, "truncated": False}
+        self.scope["chat_remote"] = remote_bytes
+        _, _, complete = self.call("chat_usage_history", {}, chat, 6)
+        self.assertEqual(calls, [0, 2], "A later page crossing the cumulative byte budget stops the scan")
+        self.assertFalse(complete)
+
     def test_inventory_preserves_unknown_provider_sample_model(self):
         conversation = {"key": "codex:fixture", "id": "fixture", "provider": "codex", "providerSessionId": None, "kind": "conversation", "cwd": "", "model": "current"}
         self.scope["require_tmux"] = Mock()
