@@ -45,7 +45,7 @@ async function discoveryEdges() {
   try {
     fs.mkdirSync(path.join(home, '.ssh', 'config.d'), { recursive: true });
     fs.writeFileSync(path.join(home, '.ssh', 'config'), [
-      'Host gamma', '  HostName gamma.example', '  Port 2222', 'Host delta', '  HostName delta.example',
+      'Host gamma', '  HostName gamma.example', '  Port 2222', 'Host delta', '  HostName delta.example', 'Host bare', '  User bob',
       'Include ~other/config', 'Include ~/literal.conf', 'Include relative.conf',
       'Include missing.conf', 'Include [', 'Include config', 'Include config.d/*.conf',
     ].join('\n'));
@@ -54,13 +54,14 @@ async function discoveryEdges() {
     fs.writeFileSync(path.join(home, '.ssh', 'config.d', 'beta.conf'), 'Host beta\n  HostName beta.example\n');
     if (process.platform !== 'win32') fs.symlinkSync(path.join(home, 'missing-target'), path.join(home, '.ssh', 'config.d', 'broken.conf'));
     const discovery = await discoverSshHosts({ home, platform: 'linux', env: {}, execute: (_file, args, _options, done) => {
-      if (args[1] === 'gamma') done(Error('ssh unavailable'), '');
+      if (args[1] === 'gamma' || args[1] === 'bare') done(Error('ssh unavailable'), '');
       else if (args[1] === 'delta') done(null, '');
       else done(null, `hostname ${args[1]}\nport 0\n`);
     } });
     const hosts = new Map(discovery.hosts.map((host) => [host.target, host]));
     assert.equal(hosts.get('gamma').port, 2222, 'Raw config port survives ssh -G failure');
     assert.equal(hosts.get('delta').port, 22, 'Missing and zero ports use the safe default');
+    assert.equal(hosts.get('bare').name, 'bare', 'A missing hostname must not produce an undefined label');
     assert.ok(hosts.has('tilde') && hosts.has('relative') && hosts.has('beta'));
 
     const globHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-onboarding-glob-'));
