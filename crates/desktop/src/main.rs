@@ -13,6 +13,7 @@ mod loop_breaker;
 mod oporders;
 mod orchestration;
 mod peer_guard;
+mod reopen;
 mod session_ops;
 mod session_tools;
 mod sitrep;
@@ -1552,9 +1553,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         let workspace = match workspace {
             Some(WorkspaceSource::DiscoverWritable) => {
-                Some(WorkspaceHandle::Store(Arc::new(WorkspaceStore::open(
+                let Some(store) = reopen::open(
                     &workspace_source::discovered_writable_workspace_path(installed_desktop)?,
-                )?)))
+                    installed_workspace,
+                )?
+                else {
+                    return Ok(());
+                };
+                Some(WorkspaceHandle::Store(Arc::new(store)))
             }
             Some(source) => Some(
                 source
@@ -1864,6 +1870,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .manage(orchestration)
     .on_window_event(|window, event| {
+        if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+            eprintln!("AgentC2 main window destroyed");
+        }
         if let tauri::WindowEvent::CloseRequested { api, .. } = event
             && window.label() == "main"
             && window
@@ -1872,6 +1881,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .is_some_and(DesktopRemote::enabled)
         {
             api.prevent_close();
+            eprintln!("AgentC2 main window close requested, keeping remote access active");
             // Minimize where a tray host is not guaranteed. macOS Dock reopen
             // restores a hidden window below.
             #[cfg(target_os = "macos")]
@@ -1931,11 +1941,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             builder = builder.inner_size(1000.0, 650.0);
         }
-        builder.build()?;
+        let main = builder.build()?;
+        // A WebKit failure can leave the native window and workspace owner
+        // alive. Record the reason without logging any session contents.
+        #[cfg(target_os = "linux")]
+        main.with_webview(|webview| {
+            use webkit2gtk::WebViewExt;
+            webview.inner().connect_web_process_terminated(|_, reason| {
+                eprintln!("AgentC2 main web process terminated: {reason:?}");
+            });
+        })?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = main;
         Ok(())
     })
     .build(context)?;
     let (quit, quit_rx) = tokio::sync::watch::channel(false);
+    if installed_workspace && let Some(store) = companion_workspace.as_ref() {
+        reopen::listen(app.handle().clone(), store.path(), quit_rx.clone());
+    }
     let supervisor =
         match (production, companion_workspace) {
             (
@@ -2000,11 +2024,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
     let exit = app.run_return(|_app, _event| {
         #[cfg(target_os = "macos")]
-        if let tauri::RunEvent::Reopen { .. } = _event
-            && let Some(window) = _app.get_webview_window("main")
-        {
-            let _ = window.show();
-            let _ = window.set_focus();
+        if let tauri::RunEvent::Reopen { .. } = _event {
+            let _ = reopen::present(_app);
         }
     });
     quit.send_replace(true);

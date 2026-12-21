@@ -2110,8 +2110,21 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     assert.ok(exists());
     assert.equal(await get('/api/v1/state', { Cookie: cookie }), 200);
     await survivors();
-    xdotool('windowactivate', '--sync', window);
-    await until('main window restores from background', () => visible(window));
+    if (installed) {
+      const relaunch = launch(binary, []);
+      try {
+        await until('second launch hands off to the original desktop', () =>
+          relaunch.exitCode !== null || relaunch.signalCode !== null);
+        assert.equal(relaunch.exitCode, 0);
+      } finally {
+        stop(relaunch);
+      }
+    } else {
+      xdotool('windowactivate', '--sync', window);
+    }
+    await until('original main window restores from background', () => visible(window));
+    assert.ok(exists());
+    assert.equal(await get('/api/v1/state', { Cookie: cookie }), 200);
     await click(window, 'Remote access');
     await click(window, 'Quit AgentC2', true);
     await until('explicit Quit exits', () => !exists());
