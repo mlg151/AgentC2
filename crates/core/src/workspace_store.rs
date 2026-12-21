@@ -63,6 +63,7 @@ use std::{
 
 use serde_json::{Map, Value, json};
 
+use crate::scheduled_jobs::{ScheduledJob, validate_scheduled_job};
 use crate::workspace_snapshot::{
     WorkspaceSnapshot, read_workspace_with_limit, valid_id, valid_text,
 };
@@ -2670,6 +2671,7 @@ pub(crate) fn validate_settings(settings: &Value) -> io::Result<()> {
     // presets: a host and a preset may share an id (both named `codex`, for
     // instance) because they are separate namespaces.
     ids.clear();
+    let mut preset_providers = HashMap::new();
     for preset in presets {
         let preset = preset
             .as_object()
@@ -2687,6 +2689,7 @@ pub(crate) fn validate_settings(settings: &Value) -> io::Result<()> {
             .and_then(Value::as_str)
             .filter(|provider| PROVIDERS.contains(provider))
             .ok_or_else(|| invalid_data("Invalid launch preset"))?;
+        preset_providers.insert(id.to_string(), provider.to_string());
         let command = preset
             .get("command")
             .and_then(Value::as_str)
@@ -2757,6 +2760,22 @@ pub(crate) fn validate_settings(settings: &Value) -> io::Result<()> {
                 return Err(invalid_data(
                     "Automatic failure interrupt requires an enabled detector",
                 ));
+            }
+        }
+    }
+    if let Some(value) = object.get("scheduledJobs") {
+        let jobs: Vec<ScheduledJob> = serde_json::from_value(value.clone())
+            .map_err(|error| invalid_data(&format!("Invalid scheduled jobs: {error}")))?;
+        let owned_hosts: HashSet<String> = host_ids
+            .iter()
+            .map(|id| (*id).to_string())
+            .collect();
+        let mut job_ids = HashSet::new();
+        for job in jobs {
+            validate_scheduled_job(&job, &owned_hosts, &preset_providers)
+                .map_err(|error| invalid_data(&format!("Invalid scheduled job: {error}")))?;
+            if !job_ids.insert(job.id) {
+                return Err(invalid_data("Scheduled job IDs must be unique"));
             }
         }
     }

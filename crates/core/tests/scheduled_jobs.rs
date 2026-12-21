@@ -5,6 +5,7 @@ use agentc2_core::scheduled_jobs::{
     ScheduledRun, ScheduledRunStatus, ScheduledState, format_iso_ms, managed_name_for_launch,
     next_schedule, parse_iso_ms, validate_scheduled_job, validate_scheduled_state,
 };
+use agentc2_core::companion_gateway::save_workspace_settings;
 use agentc2_core::workspace_store::WorkspaceStore;
 use serde_json::json;
 use tempfile::TempDir;
@@ -285,4 +286,82 @@ fn managed_name_for_launch_is_deterministic() {
         events: vec![],
     };
     assert_eq!(obs.transport, "tmux");
+}
+
+#[test]
+fn settings_validation_rejects_malformed_scheduled_jobs() {
+    let dir = TempDir::new().unwrap();
+    let store = WorkspaceStore::open(&dir.path().join("workspace.json")).unwrap();
+    let mut settings = store.document().unwrap()["settings"].clone();
+    let host = settings["hosts"][0]["id"].clone();
+    let preset = settings["presets"][0]["id"].clone();
+    let job = json!({
+        "id": "nightly",
+        "name": "Nightly tests",
+        "hostId": host,
+        "presetId": preset,
+        "prompt": "Run tests",
+        "enabled": true,
+        "schedule": { "type": "interval", "minutes": 60 }
+    });
+    settings["scheduledJobs"] = json!([job.clone()]);
+    store.save_settings(&settings).unwrap();
+
+    let mut bad_host = job.clone();
+    bad_host["hostId"] = json!("missing");
+    let mut bad_cron = job.clone();
+    bad_cron["schedule"] = json!({ "type": "cron", "expression": "bad" });
+    for invalid in [
+        json!({}),
+        json!([null]),
+        json!([{ "id": "missing-fields" }]),
+        json!([bad_host]),
+        json!([bad_cron]),
+        json!([job.clone(), job.clone()]),
+    ] {
+        let mut candidate = settings.clone();
+        candidate["scheduledJobs"] = invalid;
+        assert!(store.save_settings(&candidate).is_err(), "accepted malformed scheduledJobs");
+    }
+}
+
+#[test]
+fn engine_rejects_malformed_scheduled_jobs_instead_of_clearing_them() {
+    let dir = TempDir::new().unwrap();
+    let store = WorkspaceStore::open(&dir.path().join("workspace.json")).unwrap();
+    store
+        .commit_transaction(|document| {
+            document["settings"]["scheduledJobs"] = json!([{ "id": "broken" }]);
+            Ok(())
+        })
+        .unwrap();
+    let mut engine = ScheduledJobsEngine::default();
+    assert!(engine.reconcile_and_claim_due(&store, 0).is_err());
+}
+
+#[test]
+fn reviewed_settings_return_the_persisted_settings_with_preserved_jobs() {
+    let dir = TempDir::new().unwrap();
+    let store = WorkspaceStore::open(&dir.path().join("workspace.json")).unwrap();
+    let mut settings = store.document().unwrap()["settings"].clone();
+    settings["scheduledJobs"] = json!([{
+        "id": "nightly",
+        "name": "Nightly tests",
+        "hostId": settings["hosts"][0]["id"],
+        "presetId": settings["presets"][0]["id"],
+        "prompt": "Run tests",
+        "enabled": true,
+        "schedule": { "type": "interval", "minutes": 60 }
+    }]);
+    store.save_settings(&settings).unwrap();
+    let previous = store.document().unwrap()["settings"].clone();
+    let mut draft = previous.clone();
+    draft.as_object_mut().unwrap().remove("scheduledJobs");
+    let notifications = !previous["notifications"].as_bool().unwrap_or(false);
+    draft["notifications"] = json!(notifications);
+
+    let returned = save_workspace_settings(&store, None, &previous, &draft).unwrap();
+    assert_eq!(returned, store.document().unwrap()["settings"]);
+    assert_eq!(returned["scheduledJobs"], previous["scheduledJobs"]);
+    assert_eq!(returned["notifications"], draft["notifications"]);
 }

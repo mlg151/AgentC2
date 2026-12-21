@@ -455,7 +455,10 @@ pub fn save_workspace_settings(
         workspace
             .save_reviewed_settings(&current, settings)
             .map_err(|error| format!("Could not save settings: {error}"))?;
-        Ok(settings.clone())
+        let saved = workspace
+            .current_document()
+            .map_err(|error| format!("Could not read saved settings: {error}"))?;
+        Ok(saved["settings"].clone())
     };
     match cleanup {
         Some(service) => service.with_settings_gate(save),

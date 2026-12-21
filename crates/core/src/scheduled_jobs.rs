@@ -517,11 +517,14 @@ impl ScheduledJobsEngine {
                 changed_for_migration = true;
             }
 
-            let jobs: Vec<ScheduledJob> = document
+            let jobs: Vec<ScheduledJob> = match document
                 .get("settings")
                 .and_then(|s| s.get("scheduledJobs"))
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or_default();
+            {
+                Some(value) => serde_json::from_value(value.clone())
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+                None => Vec::new(),
+            };
             let presets: HashMap<String, String> = document
                 .get("settings")
                 .and_then(|s| s.get("presets"))
@@ -537,6 +540,18 @@ impl ScheduledJobsEngine {
                         .collect()
                 })
                 .unwrap_or_default();
+            let host_ids: HashSet<String> = document
+                .get("settings")
+                .and_then(|s| s.get("hosts"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|host| host.get("id")?.as_str().map(str::to_owned))
+                .collect();
+            for job in &jobs {
+                validate_scheduled_job(job, &host_ids, &presets)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            }
 
             let job_ids: HashSet<String> = jobs.iter().map(|j| j.id.clone()).collect();
             let enabled_ids: HashSet<String> = jobs
