@@ -4,7 +4,7 @@ const { fingerprint } = require('./centcom-contract.cjs');
 // This context is private to an approved CENTCOM call chain. It follows nested
 // service awaits so a changed SSH route cannot redirect a reviewed mutation.
 const mutationContext = new AsyncLocalStorage();
-const MUTATIONS = new Set(['create', 'configure', 'rename', 'worktree_launch', 'worktree_archive', 'oporder_sync', 'project_save', 'exercise_promote', 'flash_decide', 'diff_hunk', 'interrupt', 'stop']);
+const MUTATIONS = new Set(['create', 'configure', 'rename', 'worktree_launch', 'worktree_archive', 'oporder_sync', 'exercise_promote', 'flash_decide', 'diff_hunk', 'interrupt', 'stop']);
 function assertDispatchScope(host, payload, settings) {
   const context = mutationContext.getStore();
   if (!context) return payload;

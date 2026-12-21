@@ -13,6 +13,7 @@ mod commands;
 mod history_search;
 mod host_resources;
 mod overwatch;
+mod project_inspector;
 mod situation;
 mod situation_room;
 mod terminal_history;
