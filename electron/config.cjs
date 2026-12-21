@@ -1,7 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
-const { validateScheduledJob, validateScheduledState } = require('./scheduled-jobs.cjs');
 
 const PROVIDERS = ['codex', 'claude', 'antigravity', 'opencode'];
 const ROE_PROFILES = ['', 'full', 'gated', 'provider-default'];
@@ -22,10 +21,9 @@ function defaults() {
     notifications: false,
     roe: { version: 1, hostDefaults: {} },
     opOrders: [],
-    scheduledJobs: [],
   };
 }
-function validateSettings(input, currentSettings) {
+function validateSettings(input) {
   if (!input || !Array.isArray(input.hosts) || !input.hosts.length || input.hosts.length > 30 || !Array.isArray(input.presets) || input.presets.length > 100) throw new Error('Configure between 1 and 30 hosts and at most 100 presets');
   const ids = new Set();
   const hosts = input.hosts.map((h) => {
@@ -114,16 +112,7 @@ function validateSettings(input, currentSettings) {
     });
     return { version: 1, id: order.id, hostId: order.hostId, repository, enabled: Boolean(order.enabled), instructions, overrides: { codex: text(overrides.codex || '', 20000), claude: text(overrides.claude || '', 20000), antigravity: text(overrides.antigravity || '', 20000) }, mcp: servers };
   });
-  const scheduledJobs = input.scheduledJobs === undefined ? currentSettings?.scheduledJobs || [] : input.scheduledJobs;
-  if (!Array.isArray(scheduledJobs) || scheduledJobs.length > 50) throw new Error('Invalid scheduled jobs');
-  const jobIds = new Set();
-  const validatedJobs = scheduledJobs.map((job) => {
-    const validated = validateScheduledJob(job, hosts, presets);
-    if (jobIds.has(validated.id)) throw new Error('Scheduled job IDs must be unique');
-    jobIds.add(validated.id);
-    return validated;
-  });
-  return { hosts, presets, notifications: Boolean(input.notifications), cleanup: policies, roe: { version: 1, hostDefaults }, opOrders: validatedOrders, scheduledJobs: validatedJobs };
+  return { hosts, presets, notifications: Boolean(input.notifications), cleanup: policies, roe: { version: 1, hostDefaults }, opOrders: validatedOrders };
 }
 function resolveRoeProfile(settings, hostId, preset, override) {
   if (override !== undefined && !ROE_PROFILES.slice(1).includes(override)) throw new Error('Invalid Rules of Engagement override');
@@ -203,26 +192,19 @@ function validateCachedUnits(value) {
   }
   return cached;
 }
-function normalizeSaved(saved, current) {
-  const normalized = { ...saved, settings: validateSettings(saved.settings, current?.settings) };
-  if (saved.scheduledState !== undefined) normalized.scheduledState = validateScheduledState(saved.scheduledState || current?.scheduledState || { nextRuns: {}, runs: [] });
-  return normalized;
-}
 class Store extends EventEmitter {
   constructor(directory) {
     super();
     this.file = path.join(directory, 'workspace.json');
     fs.mkdirSync(directory, { recursive: true });
-    this.data = { onboardingComplete: false, settings: defaults(), workspace: validateWorkspace({ tabs: [], selectedKey: null, splitKey: null, metadata: {} }), attention: [], attentionCursors: {}, deletedSessions: [], cleanupState: { lastRuns: {}, results: [] }, scheduledState: { nextRuns: {}, runs: [] }, cachedUnits: {}, exercises: [], flashResolved: [], loopState: {}, opOrderConflicts: {} };
+    this.data = { onboardingComplete: false, settings: defaults(), workspace: validateWorkspace({ tabs: [], selectedKey: null, splitKey: null, metadata: {} }), attention: [], attentionCursors: {}, deletedSessions: [], cleanupState: { lastRuns: {}, results: [] }, cachedUnits: {}, exercises: [], flashResolved: [], loopState: {}, opOrderConflicts: {} };
     if (fs.existsSync(this.file)) {
       // Do not silently overwrite an unreadable user's configuration.
       const saved = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-      const normalized = normalizeSaved(saved, this.data);
-      this.data = { ...this.data, ...normalized, workspace: validateWorkspace(saved.workspace), attention: Array.isArray(saved.attention) ? saved.attention.slice(-500) : [], attentionCursors: saved.attentionCursors || {}, deletedSessions: Array.isArray(saved.deletedSessions) ? saved.deletedSessions.slice(-10000).map((key) => text(key, 300)) : [], cleanupState: validateCleanupState(saved.cleanupState || this.data.cleanupState), scheduledState: normalized.scheduledState || this.data.scheduledState, cachedUnits: validateCachedUnits(saved.cachedUnits || {}), exercises: Array.isArray(saved.exercises) ? saved.exercises.filter((item) => item?.version === 1 && /^[a-f0-9]{32}$/.test(item.id) && Array.isArray(item.contestants)).slice(0, 50) : [], flashResolved: Array.isArray(saved.flashResolved) ? saved.flashResolved.filter((id) => /^[a-f0-9]{32}$/.test(id)).slice(-1000) : [], loopState: saved.loopState && typeof saved.loopState === 'object' && !Array.isArray(saved.loopState) ? Object.fromEntries(Object.entries(saved.loopState).filter(([key, value]) => /^[A-Za-z0-9_-]{1,80}\/tmux:hq-[a-f0-9]{12}$/.test(key) && value && typeof value === 'object').slice(-500)) : {}, opOrderConflicts: saved.opOrderConflicts && typeof saved.opOrderConflicts === 'object' && !Array.isArray(saved.opOrderConflicts) ? Object.fromEntries(Object.entries(saved.opOrderConflicts).filter(([id, item]) => ID.test(id) && item?.id === id && ID.test(item.hostId || '') && typeof item.detail === 'string' && item.detail.length <= 300 && Number.isFinite(Date.parse(item.at || ''))).slice(-50)) : {} };
+      this.data = { ...this.data, settings: validateSettings(saved.settings), workspace: validateWorkspace(saved.workspace), attention: Array.isArray(saved.attention) ? saved.attention.slice(-500) : [], attentionCursors: saved.attentionCursors || {}, deletedSessions: Array.isArray(saved.deletedSessions) ? saved.deletedSessions.slice(-10000).map((key) => text(key, 300)) : [], cleanupState: validateCleanupState(saved.cleanupState || this.data.cleanupState), cachedUnits: validateCachedUnits(saved.cachedUnits || {}), exercises: Array.isArray(saved.exercises) ? saved.exercises.filter((item) => item?.version === 1 && /^[a-f0-9]{32}$/.test(item.id) && Array.isArray(item.contestants)).slice(0, 50) : [], flashResolved: Array.isArray(saved.flashResolved) ? saved.flashResolved.filter((id) => /^[a-f0-9]{32}$/.test(id)).slice(-1000) : [], loopState: saved.loopState && typeof saved.loopState === 'object' && !Array.isArray(saved.loopState) ? Object.fromEntries(Object.entries(saved.loopState).filter(([key, value]) => /^[A-Za-z0-9_-]{1,80}\/tmux:hq-[a-f0-9]{12}$/.test(key) && value && typeof value === 'object').slice(-500)) : {}, opOrderConflicts: saved.opOrderConflicts && typeof saved.opOrderConflicts === 'object' && !Array.isArray(saved.opOrderConflicts) ? Object.fromEntries(Object.entries(saved.opOrderConflicts).filter(([id, item]) => ID.test(id) && item?.id === id && ID.test(item.hostId || '') && typeof item.detail === 'string' && item.detail.length <= 300 && Number.isFinite(Date.parse(item.at || ''))).slice(-50)) : {} };
       this.data.onboardingComplete = saved.onboardingComplete !== false;
       this.data.openCodePresetMigrated = saved.openCodePresetMigrated === true;
       this.identity = this.fileIdentity();
-      const scheduledStateChanged = saved.scheduledState !== undefined && JSON.stringify(saved.scheduledState) !== JSON.stringify(this.data.scheduledState);
       if (!this.data.openCodePresetMigrated) {
         const presets = this.data.settings.presets;
         const hasOpenCode = presets.some((preset) => preset.provider === 'opencode');
@@ -237,9 +219,6 @@ class Store extends EventEmitter {
           this.update({ openCodePresetMigrated: true });
         }
       }
-      // Normalization is a migration, not just an in-memory view. Persist it
-      // before any scheduler can claim or replay a legacy run.
-      if (scheduledStateChanged) this.update({ scheduledState: this.data.scheduledState });
     } else {
       this.data.openCodePresetMigrated = true;
       this.identity = null;
@@ -258,11 +237,7 @@ class Store extends EventEmitter {
   save(key, value) {
     // Direct settings writers use the same setup-completion semantics as the
     // service settings path, including isolated profile restoration.
-    if (key === 'settings') this.update((data) => ({
-      settings: value && typeof value === 'object' && value.scheduledJobs === undefined && data.settings?.scheduledJobs !== undefined ? { ...value, scheduledJobs: data.settings.scheduledJobs } : value,
-      onboardingComplete: true,
-    }));
-    else this.update({ [key]: value });
+    this.update(key === 'settings' ? { settings: value, onboardingComplete: true } : { [key]: value });
     return value;
   }
   update(patch, source) {
@@ -270,14 +245,11 @@ class Store extends EventEmitter {
     // the O_EXCL commit lock serializes writers across processes, and sections
     // this patch does not touch are reloaded from disk instead of trusted from
     // a cache that may be stale — a completed Rust save must not be clobbered
-    // by this process's older view. Functional patches reload every saved
-    // section so their mutations can be applied to the latest state.
-    const functional = typeof patch === 'function';
+    // by this process's older view.
     this.acquireCommitLock();
     try {
       const data = { ...this.data };
       const current = this.fileIdentity();
-      let reloaded = false;
       if (current !== null && current !== this.identity) {
         // Another process wrote since this process last saw the file:
         // refresh the sections the patch does not touch instead of trusting
@@ -286,25 +258,15 @@ class Store extends EventEmitter {
         // survive an update that does not carry the section.
         try {
           const saved = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-          const normalized = normalizeSaved(saved, data);
-          reloaded = true;
-          for (const key of Object.keys(normalized)) {
-            if (functional || !Object.hasOwn(patch, key)) data[key] = normalized[key];
+          for (const key of Object.keys(saved)) {
+            if (!Object.hasOwn(patch, key)) data[key] = saved[key];
           }
         } catch {
           // An unreadable main file keeps the cached data (the deployed
           // behavior) instead of failing the update.
         }
       }
-      const changes = functional ? patch(data) : patch;
-      if (functional && changes == null && !reloaded) {
-        this.data = data;
-        this.identity = current;
-        return;
-      }
-      // A no-op still persists a successful external normalization. Otherwise
-      // an omitted legacy field would return on the next restart as a clear.
-      const next = { ...data, ...(changes || {}) };
+      const next = { ...data, ...patch };
       const temporary = this.file + '.tmp';
       fs.writeFileSync(temporary, JSON.stringify(next, null, 2), { mode: 0o600 });
       fs.renameSync(temporary, this.file);

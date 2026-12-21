@@ -87,7 +87,7 @@ fn fix2_missing_identity_recovery_without_false_failure() {
     let started_ms = parse_iso_ms("2026-01-01T00:00:00.000Z").unwrap();
 
     store
-        .commit(|doc| {
+        .commit_transaction(|doc| {
             doc["scheduledState"] = json!({
                 "nextRuns": {},
                 "runs": [{
@@ -123,7 +123,7 @@ fn fix3_durable_migration_on_disk() {
     let dir = TempDir::new().unwrap();
     let store = WorkspaceStore::open(&dir.path().join("workspace.json")).unwrap();
     store
-        .commit(|doc| {
+        .commit_transaction(|doc| {
             doc["scheduledState"] = json!({
                 "nextRuns": {},
                 "runs": [{
@@ -173,11 +173,59 @@ fn fix4_conflict_safe_omitted_scheduled_jobs_preservation() {
     store.save_settings(&settings).unwrap();
 
     let mut without_jobs = settings.clone();
-    without_jobs.as_object_mut().unwrap().remove("scheduledJobs");
+    without_jobs
+        .as_object_mut()
+        .unwrap()
+        .remove("scheduledJobs");
     store.save_settings(&without_jobs).unwrap();
 
     let saved = store.document().unwrap();
     assert_eq!(saved["settings"]["scheduledJobs"][0]["id"], "job-1");
+
+    let previous = store.document().unwrap()["settings"].clone();
+    let mut reviewed_without_jobs = previous.clone();
+    reviewed_without_jobs
+        .as_object_mut()
+        .unwrap()
+        .remove("scheduledJobs");
+    store
+        .save_reviewed_settings(&previous, &reviewed_without_jobs)
+        .unwrap();
+    assert_eq!(
+        store.document().unwrap()["settings"]["scheduledJobs"][0]["id"],
+        "job-1"
+    );
+
+    let mut cleared = previous.clone();
+    cleared["scheduledJobs"] = json!([]);
+    store.save_reviewed_settings(&previous, &cleared).unwrap();
+    assert_eq!(
+        store.document().unwrap()["settings"]["scheduledJobs"],
+        json!([])
+    );
+
+    store.save_settings(&settings).unwrap();
+    let path = dir.path().join("workspace.json");
+    let mut external = store.document().unwrap();
+    external["settings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("scheduledJobs");
+    std::fs::write(&path, serde_json::to_vec(&external).unwrap()).unwrap();
+    store.save_settings(&without_jobs).unwrap();
+    assert_eq!(
+        store.document().unwrap()["settings"]["scheduledJobs"][0]["id"],
+        "job-1"
+    );
+
+    let mut external = store.document().unwrap();
+    external["settings"]["scheduledJobs"] = json!([]);
+    std::fs::write(&path, serde_json::to_vec(&external).unwrap()).unwrap();
+    store.save_settings(&without_jobs).unwrap();
+    assert_eq!(
+        store.document().unwrap()["settings"]["scheduledJobs"],
+        json!([])
+    );
 }
 
 #[test]
@@ -187,7 +235,7 @@ fn fix5_pre_dispatch_spawn_failure_classification() {
     let now_ms = parse_iso_ms("2026-01-01T00:00:00.000Z").unwrap();
 
     store
-        .commit(|doc| {
+        .commit_transaction(|doc| {
             doc["scheduledState"] = json!({
                 "nextRuns": {},
                 "runs": [{

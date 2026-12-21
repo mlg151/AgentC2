@@ -171,6 +171,19 @@ pub struct WorkspaceStore {
     exercise_dispatch: tokio::sync::Mutex<()>,
 }
 
+/// Preserve scheduled jobs only when a settings draft omits the field. An
+/// explicit array, including an empty array, is always the caller's intent.
+fn settings_with_preserved_jobs(settings: &Value, existing: &Value) -> Value {
+    let mut next = settings.clone();
+    if next.get("scheduledJobs").is_none()
+        && let Some(existing_jobs) = existing.get("scheduledJobs").cloned()
+        && let Some(object) = next.as_object_mut()
+    {
+        object.insert("scheduledJobs".to_string(), existing_jobs);
+    }
+    next
+}
+
 impl WorkspaceStore {
     /// Open (or, on first launch, create) the deployed workspace file at
     /// `path`, holding the single-writer lock until the store is dropped.
@@ -526,17 +539,7 @@ impl WorkspaceStore {
     pub fn save_settings(&self, settings: &Value) -> io::Result<()> {
         validate_settings(settings)?;
         self.commit(|document| {
-            let mut next = settings.clone();
-            if next.get("scheduledJobs").is_none()
-                && let Some(existing_jobs) = document
-                    .get("settings")
-                    .and_then(|s| s.get("scheduledJobs"))
-                    .cloned()
-                && let Some(obj) = next.as_object_mut()
-            {
-                obj.insert("scheduledJobs".to_string(), existing_jobs);
-            }
-            document["settings"] = next;
+            document["settings"] = settings_with_preserved_jobs(settings, &document["settings"]);
             Ok(())
         })
     }
@@ -1027,8 +1030,9 @@ impl WorkspaceStore {
             if &document["settings"] != previous {
                 return Err(invalid_input("Workspace settings changed; preview again"));
             }
-            retain_cached_units_for_settings(document, Some(previous), Some(settings));
-            document["settings"] = settings.clone();
+            let next = settings_with_preserved_jobs(settings, &document["settings"]);
+            retain_cached_units_for_settings(document, Some(previous), Some(&next));
+            document["settings"] = next;
             Ok(())
         })
     }
@@ -1412,7 +1416,10 @@ impl WorkspaceStore {
         CommitLockGuard::acquire(&self.file)
     }
 
-    fn commit(&self, mutate: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Result<()> {
+    pub(crate) fn commit(
+        &self,
+        mutate: impl FnOnce(&mut Value) -> io::Result<()>,
+    ) -> io::Result<()> {
         let mut state = self
             .state
             .lock()
@@ -1473,6 +1480,12 @@ impl WorkspaceStore {
             Ok(bytes) => match parse_json_lossy(&bytes) {
                 Ok(document) => match validate_document(&document) {
                     Ok(()) => {
+                        let settings = settings_with_preserved_jobs(
+                            &document["settings"],
+                            &state.document["settings"],
+                        );
+                        let mut document = document;
+                        document["settings"] = settings;
                         state.document = document;
                         state.recovered = false;
                         state.identity = Some(current);
@@ -1486,6 +1499,12 @@ impl WorkspaceStore {
                 // Corruption: the backup generation is the safe rebase.
                 Err(_) => match load_backup(&self.directory.join(BACKUP_FILE))? {
                     Some(document) => {
+                        let settings = settings_with_preserved_jobs(
+                            &document["settings"],
+                            &state.document["settings"],
+                        );
+                        let mut document = document;
+                        document["settings"] = settings;
                         state.document = document;
                         state.recovered = true;
                         state.identity = Some(current);

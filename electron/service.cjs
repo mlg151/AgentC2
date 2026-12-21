@@ -8,7 +8,7 @@ const { discoverSshHosts, verifyOnboarding } = require('./onboarding.cjs');
 const { EventEmitter } = require('node:events');
 const pty = require('node-pty');
 const { Store, validateSettings, resolveRoeProfile, validateRoeLaunch, validateSessionPin, validateSessionTitle } = require('./config.cjs');
-const { Attention, updateAttention, appendAttention } = require('./attention.cjs');
+const { Attention } = require('./attention.cjs');
 const { TmuxControl } = require('./tmux-control.cjs');
 const { Terminals } = require('./terminals.cjs');
 const { scrollTerminal } = require('./terminal-scroll.cjs');
@@ -24,7 +24,6 @@ const { assertDispatchScope } = require('./centcom-dispatch.cjs');
 const { fingerprint } = require('./centcom-contract.cjs');
 const { Chats } = require('./chat.cjs');
 const { commanderFacade, routeCommanderCommands } = require('./commander.cjs');
-const { createScheduledJobs, managedNameForLaunch } = require('./scheduled-jobs.cjs');
 
 function createService({ directory, home, specopsDirectory, centcomDirectory }) {
   const events = new EventEmitter();
@@ -46,7 +45,6 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
   for (const fault of loopBreaker.faults()) if (['pending', 'attempted'].includes(fault.status)) loopBreaker.record(fault.sessionKey, 'unknown', 'Application restarted before the interrupt result was recorded');
   const cleanup = createCleanup({ store, events, inventory, runRemote, hostId: (id) => getHost(id).id });
   const exercises = createExercises({ store, getHost, runRemote, createSession, beginLaunch: (hostId) => cleanup.beginLaunch(hostId), emit: (...args) => events.emit(...args) });
-  const scheduledJobs = createScheduledJobs({ store, events, create: (input) => create(input), inventory: () => inventory(), getHost });
   let inventoryFlight, healthFlight;
   const opOrderSynced = new Map();
   const opOrderAttempts = new Map();
@@ -123,11 +121,10 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
       for (const session of sessions) if (session.key.startsWith(`${session.hostId}/tmux:`)) session.outputActivity = terminals.activity(session.id, session.hostId);
       attention.resolveRequests(sessions.filter((s) => !s.stale).flatMap((s) => s.resolvedRequestIds || []));
       attention.update(sessions.filter((s) => !s.stale));
-      scheduledJobs.observe(sessions);
       const raised = loopBreaker.observe(sessions.filter((s) => !s.stale));
       for (const fault of raised) {
         const item = { id: crypto.randomUUID(), sessionKey: fault.sessionKey, hostId: fault.sessionKey.split('/')[0], title: sessions.find((s) => s.key === fault.sessionKey)?.title || fault.sessionKey, provider: 'claude', createdAt: fault.at, acknowledged: false, signature: `loop:${fault.id}`, kind: 'failed', confidence: 'confirmed', detail: `${fault.detail}. ${fault.label}. Review the fault before resuming.` };
-        updateAttention(store, (data) => ({ attention: appendAttention(data.attention || [], item) }));
+        store.save('attention', [...store.data.attention, item].slice(-500));
         if (fault.autoInterrupt) void interruptFault({ id: 'desktop' }, fault.sessionKey).catch((error) => console.warn(`Automatic interrupt failed: ${error.message}`));
       }
       const missions = specops.list();
@@ -163,102 +160,55 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
     }
   }
 
-  function markBeforeMutation(cause) {
-    if (cause && typeof cause === 'object') cause.beforeMutation = true;
-  }
-  function markUncertain(cause) {
-    if (cause && typeof cause === 'object') {
-      cause.uncertain = true;
-      delete cause.beforeMutation;
-    }
-    return cause;
-  }
-
   async function runRemote(payload, hostId) {
-    let host;
-    try {
-      if (payload.action === 'inventory' && !payload.sourceDigest) payload = { ...payload, sourceDigest: chatDigest, chatFiles, allowUpgrade: true };
-      host = getHost(hostId);
-      if (host.kind === 'local') payload = { ...await localPayload(payload), localHost: true };
-      payload = assertDispatchScope(getHost(hostId), payload, store.data.settings);
-    } catch (cause) { markBeforeMutation(cause); throw cause; }
+    if (payload.action === 'inventory' && !payload.sourceDigest) payload = { ...payload, sourceDigest: chatDigest, chatFiles, allowUpgrade: true };
+    const host = getHost(hostId);
+    if (host.kind === 'local') payload = { ...await localPayload(payload), localHost: true };
+    payload = assertDispatchScope(getHost(hostId), payload, store.data.settings);
     return new Promise((resolve, reject) => {
-      let child, execution, encoded, embedded;
-      let dispatched = false;
-      try {
-        encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
-        // Windows limits the complete CreateProcess command line to 32767 UTF-16
-        // characters. Leave room for executable, SSH/WSL arguments, and quoting.
-        embedded = encoded.length > (process.platform === 'win32' ? 24000 : 60000);
-        execution = host.kind === 'local' ? localCommand('python3', ['-', ...(embedded ? [] : [encoded])]) : { binary: SSH_BINARY, args: [...sshArgs(host), host.target, 'python3', '-', ...(embedded ? [] : [encoded])], env: process.env };
-        child = spawn(execution.binary, execution.args, {
-          windowsHide: true,
-          stdio: ['pipe', 'pipe', 'pipe'],
-          env: execution.env,
-        });
-      } catch (cause) { markBeforeMutation(cause); reject(cause); return; }
+      const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
+      // Windows limits the complete CreateProcess command line to 32767 UTF-16
+      // characters. Leave room for executable, SSH/WSL arguments, and quoting.
+      const embedded = encoded.length > (process.platform === 'win32' ? 24000 : 60000);
+      const execution = host.kind === 'local' ? localCommand('python3', ['-', ...(embedded ? [] : [encoded])]) : { binary: SSH_BINARY, args: [...sshArgs(host), host.target, 'python3', '-', ...(embedded ? [] : [encoded])], env: process.env };
+      const child = spawn(execution.binary, execution.args, {
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: execution.env,
+      });
       let output = '';
       let errors = '';
       let settled = false;
-      // ENOENT is pre-dispatch only when spawn never produced a PID. A later
-      // ENOENT from an owned child remains uncertain and must not be replayed.
-      const preDispatch = (error) => !dispatched || (error?.code === 'ENOENT' && child.pid === undefined);
       // Snapshot and bootstrap transfers include the helper plus megabytes of
       // context. Keep them bounded without treating them as short SSH probes.
       const deadlineMs = payload.request?.prepareProvider ? 330000 : payload.action === 'cleanup_delete' && payload.provider === 'antigravity' ? 300000 : embedded ? 120000 : 40000;
       let timedOut = false;
-      function killChild() {
-        try { child.kill(); }
-        catch (cause) {
-          if (settled) return;
-          settled = true; clearTimeout(timeout);
-          reject(markUncertain(cause));
-        }
-      }
-      const timeout = setTimeout(() => { timedOut = true; killChild(); }, deadlineMs);
+      const timeout = setTimeout(() => { timedOut = true; child.kill(); }, deadlineMs);
 
       child.stdout.on('data', (chunk) => {
         output += chunk.toString();
-        if (output.length > 20_000_000) killChild();
+        if (output.length > 20_000_000) child.kill();
       });
       child.stderr.on('data', (chunk) => { errors += chunk.toString(); });
-      child.stdin.on('error', (error) => {
-        if (settled) return;
-        settled = true; clearTimeout(timeout);
-        if (preDispatch(error)) markBeforeMutation(error); else markUncertain(error);
-        reject(error);
-      });
+      child.stdin.on('error', () => {});
       child.on('error', (error) => {
-        if (!settled) {
-          settled = true; clearTimeout(timeout);
-          const failure = host.kind === 'local' && error.code === 'ENOENT' ? new Error('Local execution requires Python 3.10+ and tmux. Install them on this computer (inside the default WSL distribution on Windows), then retry.', { cause: error }) : error;
-          if (preDispatch(error)) markBeforeMutation(failure);
-          else markUncertain(failure);
-          reject(failure);
-        }
+        if (!settled) { settled = true; clearTimeout(timeout); reject(host.kind === 'local' && error.code === 'ENOENT' ? new Error('Local execution requires Python 3.10+ and tmux. Install them on this computer (inside the default WSL distribution on Windows), then retry.', { cause: error }) : error); }
       });
       child.on('close', (code) => {
         if (settled) return;
         settled = true;
         clearTimeout(timeout);
-        if (timedOut) return reject(markUncertain(new Error(`Remote helper timed out after ${deadlineMs / 1000} seconds; command delivery is unconfirmed. Inspect state before resubmitting.`)));
-        if (code !== 0) return reject(markUncertain(new Error(errors.trim() || (host.kind === 'local' ? 'Local execution failed. Install Python 3 and tmux (inside the default WSL distribution on Windows).' : 'SSH connection failed'))));
+        if (timedOut) return reject(new Error(`Remote helper timed out after ${deadlineMs / 1000} seconds; command delivery is unconfirmed. Inspect state before resubmitting.`));
+        if (code !== 0) return reject(new Error(errors.trim() || (host.kind === 'local' ? 'Local execution failed. Install Python 3 and tmux (inside the default WSL distribution on Windows).' : 'SSH connection failed')));
         try {
           const response = JSON.parse(output.trim());
-          if (!response.ok) return reject(markUncertain(new Error(response.error || 'Remote action failed')));
+          if (!response.ok) return reject(new Error(response.error || 'Remote action failed'));
           resolve(response.result);
         } catch (error) {
-          reject(markUncertain(new Error(`Invalid response from remote host: ${error.message}`)));
+          reject(new Error(`Invalid response from remote host: ${error.message}`));
         }
       });
-      dispatched = true;
-      try { child.stdin.end(embedded ? `AGENTC2_PAYLOAD_B64 = '${encoded}'\n${helperSource}` : helperSource); }
-      catch (cause) {
-        if (settled) return;
-        settled = true; clearTimeout(timeout);
-        if (preDispatch(cause)) markBeforeMutation(cause); else markUncertain(cause);
-        reject(cause);
-      }
+      child.stdin.end(embedded ? `AGENTC2_PAYLOAD_B64 = '${encoded}'\n${helperSource}` : helperSource);
     });
   }
 
@@ -337,56 +287,39 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
   function completeOnboarding() { store.completeOnboarding(); return true; }
 
   async function saveSettings(input, expectedRevision, source) {
-    const originalJobs = JSON.stringify(store.data.settings.scheduledJobs);
-    const inputJobs = input?.scheduledJobs;
-    const explicitClear = Array.isArray(inputJobs) && inputJobs.length === 0;
-    const unchangedJobs = !explicitClear && inputJobs !== undefined && JSON.stringify(inputJobs) === originalJobs;
     if (deletionFlights.size || renameFlights.size) throw new Error('Wait for session deletion or renaming before changing settings');
     if (cleanup.isBusy()) throw new Error('Wait for history cleanup before changing settings');
     await inventoryFlight;
     await healthFlight;
+    if (expectedRevision && expectedRevision !== fingerprint(store.data.settings)) throw Object.assign(new Error('Configuration changed before persistence; review again'), { beforeMutation: true });
     if (terminals.opening.size) throw new Error('Wait for terminal connections before changing settings');
-    let result;
-    store.update((data) => {
-      const latest = data.settings;
-      if (expectedRevision && expectedRevision !== fingerprint(latest)) throw Object.assign(new Error('Configuration changed before persistence; review again'), { beforeMutation: true });
-      if (!expectedRevision && unchangedJobs && JSON.stringify(latest.scheduledJobs) !== originalJobs) throw Object.assign(new Error('Configuration changed before persistence; review again'), { beforeMutation: true });
-      // Validate against the locked latest settings. Legacy clients may omit
-      // scheduledJobs; only an explicit array (including []) clears them.
-      const settings = validateSettings(input, latest);
-      const getLatestHost = (id) => {
-        const host = latest.hosts.find((item) => item.id === id);
-        if (!host || !host.enabled) throw new Error('Host is unavailable. Enable it in Settings.');
-        return host;
-      };
-      for (const order of settings.opOrders) {
-        if (!order.enabled) continue;
-        const previous = latest.opOrders?.find((item) => item.id === order.id);
-        if (source !== 'peer-sync' && (!previous?.enabled || JSON.stringify(previous) !== JSON.stringify(order))) throw new Error('Preview and enroll changed OpOrders before enabling sync');
-      }
-      for (const record of terminals.sessions.values()) {
-        const oldHost = getLatestHost(record.hostId);
-        const nextHost = settings.hosts.find((h) => h.id === record.hostId);
-        if (!nextHost || !nextHost.enabled || connectionKey(nextHost) !== connectionKey(oldHost)) throw new Error('Close this host’s terminal tabs on every device before changing its connection settings');
-      }
-      for (const record of chats.sessions.values()) {
-        const oldHost = getLatestHost(record.hostId);
-        const nextHost = settings.hosts.find((host) => host.id === record.hostId);
-        if (!nextHost || !nextHost.enabled || connectionKey(nextHost) !== connectionKey(oldHost)) throw new Error('Close this host’s chat views on every device before changing its connection settings');
-      }
-      for (const h of settings.hosts) {
-        const old = latest.hosts.find((item) => item.id === h.id);
-        if (!old || connectionKey(old) !== connectionKey(h)) { hostCache.delete(h.id); healthCache.delete(h.id); cpuSamples.delete(h.id); gpuProbedAt.delete(h.id); }
-      }
-      const retained = Object.fromEntries(Object.entries(data.cachedUnits || {}).filter(([hostId]) => {
-        const old = latest.hosts.find((host) => host.id === hostId);
-        const next = settings.hosts.find((host) => host.id === hostId);
-        return old && next && connectionKey(next) === connectionKey(old);
-      }));
-      result = settings;
-      return { settings, cachedUnits: retained, onboardingComplete: true };
-    }, source);
-    const settings = result;
+    const settings = validateSettings(input);
+    for (const order of settings.opOrders) {
+      if (!order.enabled) continue;
+      const previous = store.data.settings.opOrders?.find((item) => item.id === order.id);
+      if (source !== 'peer-sync' && (!previous?.enabled || JSON.stringify(previous) !== JSON.stringify(order))) throw new Error('Preview and enroll changed OpOrders before enabling sync');
+    }
+    for (const record of terminals.sessions.values()) {
+      const oldHost = getHost(record.hostId);
+      const nextHost = settings.hosts.find((h) => h.id === record.hostId);
+      if (!nextHost || !nextHost.enabled || connectionKey(nextHost) !== connectionKey(oldHost)) throw new Error('Close this host’s terminal tabs on every device before changing its connection settings');
+    }
+    for (const record of chats.sessions.values()) {
+      const oldHost = getHost(record.hostId);
+      const nextHost = settings.hosts.find((host) => host.id === record.hostId);
+      if (!nextHost || !nextHost.enabled || connectionKey(nextHost) !== connectionKey(oldHost)) throw new Error('Close this host’s chat views on every device before changing its connection settings');
+    }
+    for (const h of settings.hosts) {
+      const old = store.data.settings.hosts.find((item) => item.id === h.id);
+      if (!old || connectionKey(old) !== connectionKey(h)) { hostCache.delete(h.id); healthCache.delete(h.id); cpuSamples.delete(h.id); gpuProbedAt.delete(h.id); }
+    }
+    const retained = Object.fromEntries(Object.entries(store.data.cachedUnits).filter(([hostId]) => {
+      const old = store.data.settings.hosts.find((host) => host.id === hostId);
+      const next = settings.hosts.find((host) => host.id === hostId);
+      return old && next && connectionKey(next) === connectionKey(old);
+    }));
+    const result = settings;
+    store.update({ settings, cachedUnits: retained, onboardingComplete: true }, source);
     for (const order of settings.opOrders) if (!order.enabled) { opOrderSynced.delete(order.id); opOrderAttempts.delete(order.id); opOrderConflicts.delete(order.id); }
     for (const id of opOrderConflicts.keys()) if (!store.data.settings.opOrders.some((order) => order.id === id)) opOrderConflicts.delete(id);
     if (JSON.stringify(Object.fromEntries(opOrderConflicts)) !== JSON.stringify(store.data.opOrderConflicts)) store.save('opOrderConflicts', Object.fromEntries(opOrderConflicts));
@@ -397,64 +330,50 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
   const { previewOpOrder, enrollOpOrder } = createOpOrders({ store, getHost, runRemote, opOrderSynced, events });
 
   async function create(input, requirePreset = false) {
-    let release;
-    try {
-      if (input?.conversationId && store.data.deletedSessions.includes(`${input.hostId || 'default'}/${input.provider}:${input.conversationId}`)) throw new Error('This saved history has been deleted. Start a new session instead.');
-      release = cleanup.beginLaunch(getHost(input?.hostId).id);
-    } catch (cause) { markBeforeMutation(cause); throw cause; }
+    if (input?.conversationId && store.data.deletedSessions.includes(`${input.hostId || 'default'}/${input.provider}:${input.conversationId}`)) throw new Error('This saved history has been deleted. Start a new session instead.');
+    const release = cleanup.beginLaunch(getHost(input?.hostId).id);
     try { return await createSession(input, requirePreset); } finally { release(); }
   }
   async function createSession(input, requirePreset = false, internalSitrep = null) {
-    let payload, host;
-    try {
-      const provider = input?.provider;
-      if (!['codex', 'claude', 'antigravity', 'opencode', 'terminal'].includes(provider)) throw new Error('Invalid provider');
-      const isTerminal = provider === 'terminal';
-      if (input.transport !== undefined && !['chat', 'terminal'].includes(input.transport)) throw new Error('Invalid session transport');
-      if (input.launchId !== undefined && !/^[a-f0-9]{32}$/.test(input.launchId)) throw new Error('Invalid launch ID');
-      if (isTerminal && (input.presetId || input.conversationId || input.agentId || input.instructions)) throw new Error('Terminal sessions do not accept agent launch options');
-      const preset = input.presetId ? store.data.settings.presets.find((p) => p.id === input.presetId && p.provider === provider) : null;
-      if ((input.presetId || (requirePreset && !isTerminal)) && !preset) throw new Error('Launch preset is unavailable');
-      host = getHost(input.hostId);
-      if (input.agentId && input.roeProfile) throw new Error('An existing background agent keeps its original permission mode');
-      const roeProfile = resolveRoeProfile(store.data.settings, host.id, preset, input.roeProfile);
-      const isolated = input.worktree;
-      const customCommand = preset && (preset.command !== (provider === 'antigravity' ? 'agy' : provider) || preset.args.trim());
-      const transport = isTerminal || input.agentId || customCommand ? 'terminal' : input.transport || 'chat';
-      validateRoeLaunch(provider, preset, roeProfile, transport);
-      if (input.transport === 'chat' && transport !== 'chat') throw new Error('This launch requires terminal mode because it uses a custom command or an existing background agent');
-      if (host.kind === 'local') await runRemote({ action: 'requirements' }, host.id);
-      if (transport === 'chat') {
-        let capability;
-        try { capability = (await chats.capabilities(host.id, provider)).find((item) => item.provider === provider); }
-        catch (cause) { if (cause && typeof cause === 'object' && !cause.beforeMutation) cause.uncertain = true; throw cause; }
-        if (capability?.status !== 'supported') throw new Error(`${capability?.reason || 'Structured chat is unavailable'}. Select Terminal in the launch dialog to use the existing CLI flow.`);
-      }
-      if (input.recoverSitrep !== undefined && input.recoverSitrep !== true) throw new Error('Invalid SitRep recovery flag');
-      if (input.recoverSitrep && !isolated) throw new Error('SitRep recovery requires an owned worktree');
-      if (isolated && (isTerminal || input.conversationId || input.agentId || !/^[a-f0-9]{32}$/.test(isolated.operationId || '') || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(isolated.slug || '') || typeof isolated.repository !== 'string' || isolated.repository.length > 4096 || typeof isolated.baseRef !== 'string' || isolated.baseRef.length > 200)) throw new Error('Invalid isolated task');
-      payload = {
-        action: isolated ? 'worktree_launch' : 'create', provider, transport,
-        ...(!isolated && (transport === 'chat' || input.launchId) ? { managedName: managedNameForLaunch(input.launchId || crypto.randomUUID()) } : {}),
-        ...(transport === 'chat' ? { sourceDigest: chatDigest, chatFiles, allowUpgrade: true } : {}),
-        ...(input.model ? { model: String(input.model).slice(0, 200) } : {}),
-        cwd: String(input.cwd || '').slice(0, 4096), title: String(input.title || '').slice(0, 100),
-        conversationId: input.conversationId ? String(input.conversationId) : null,
-        agentId: input.agentId ? String(input.agentId) : null,
-        preset, roeProfile, hookSource, instructions: String(input.instructions || '').slice(0, 20000),
-        ...(isolated ? { operationId: isolated.operationId, repository: isolated.repository, baseRef: isolated.baseRef, slug: isolated.slug, ...(input.recoverSitrep ? { recoverSitrep: true } : {}) } : {}),
-        ...(internalSitrep ? { sitrep: internalSitrep } : {}),
-      };
-    } catch (cause) { if (!cause?.uncertain) markBeforeMutation(cause); throw cause; }
-    let dispatchStarted = false;
-    try {
-      const created = await centcom.guardLaunch({ ...input, hostId: host.id, cwd: input.cwd || payload.preset?.cwd || '' }, () => { dispatchStarted = true; return runRemote(payload, host.id); });
-      void inventory().catch(() => {});
-      return created;
-    } catch (cause) {
-      if (!dispatchStarted && !cause?.uncertain) markBeforeMutation(cause);
-      throw cause;
+    const provider = input?.provider;
+    if (!['codex', 'claude', 'antigravity', 'opencode', 'terminal'].includes(provider)) throw new Error('Invalid provider');
+    const isTerminal = provider === 'terminal';
+    if (input.transport !== undefined && !['chat', 'terminal'].includes(input.transport)) throw new Error('Invalid session transport');
+    if (input.launchId !== undefined && !/^[a-f0-9]{32}$/.test(input.launchId)) throw new Error('Invalid launch ID');
+    if (isTerminal && (input.presetId || input.conversationId || input.agentId || input.instructions)) throw new Error('Terminal sessions do not accept agent launch options');
+    const preset = input.presetId ? store.data.settings.presets.find((p) => p.id === input.presetId && p.provider === provider) : null;
+    if ((input.presetId || (requirePreset && !isTerminal)) && !preset) throw new Error('Launch preset is unavailable');
+    const host = getHost(input.hostId);
+    if (input.agentId && input.roeProfile) throw new Error('An existing background agent keeps its original permission mode');
+    const roeProfile = resolveRoeProfile(store.data.settings, host.id, preset, input.roeProfile);
+    const isolated = input.worktree;
+    const customCommand = preset && (preset.command !== (provider === 'antigravity' ? 'agy' : provider) || preset.args.trim());
+    const transport = isTerminal || input.agentId || customCommand ? 'terminal' : input.transport || 'chat';
+    validateRoeLaunch(provider, preset, roeProfile, transport);
+    if (input.transport === 'chat' && transport !== 'chat') throw new Error('This launch requires terminal mode because it uses a custom command or an existing background agent');
+    if (host.kind === 'local') await runRemote({ action: 'requirements' }, host.id);
+    if (transport === 'chat') {
+      const capability = (await chats.capabilities(host.id, provider)).find((item) => item.provider === provider);
+      if (capability?.status !== 'supported') throw new Error(`${capability?.reason || 'Structured chat is unavailable'}. Select Terminal in the launch dialog to use the existing CLI flow.`);
     }
+    if (input.recoverSitrep !== undefined && input.recoverSitrep !== true) throw new Error('Invalid SitRep recovery flag');
+    if (input.recoverSitrep && !isolated) throw new Error('SitRep recovery requires an owned worktree');
+    if (isolated && (isTerminal || input.conversationId || input.agentId || !/^[a-f0-9]{32}$/.test(isolated.operationId || '') || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(isolated.slug || '') || typeof isolated.repository !== 'string' || isolated.repository.length > 4096 || typeof isolated.baseRef !== 'string' || isolated.baseRef.length > 200)) throw new Error('Invalid isolated task');
+    const payload = {
+      action: isolated ? 'worktree_launch' : 'create', provider, transport,
+      ...(!isolated && transport === 'chat' ? { managedName: `hq-${crypto.createHash('sha256').update(input.launchId || crypto.randomUUID()).digest('hex').slice(0, 12)}` } : {}),
+      ...(transport === 'chat' ? { sourceDigest: chatDigest, chatFiles, allowUpgrade: true } : {}),
+      ...(input.model ? { model: String(input.model).slice(0, 200) } : {}),
+      cwd: String(input.cwd || '').slice(0, 4096), title: String(input.title || '').slice(0, 100),
+      conversationId: input.conversationId ? String(input.conversationId) : null,
+      agentId: input.agentId ? String(input.agentId) : null,
+      preset, roeProfile, hookSource, instructions: String(input.instructions || '').slice(0, 20000),
+      ...(isolated ? { operationId: isolated.operationId, repository: isolated.repository, baseRef: isolated.baseRef, slug: isolated.slug, ...(input.recoverSitrep ? { recoverSitrep: true } : {}) } : {}),
+      ...(internalSitrep ? { sitrep: internalSitrep } : {}),
+    };
+    const created = await centcom.guardLaunch({ ...input, hostId: host.id, cwd: input.cwd || preset?.cwd || '' }, () => runRemote(payload, input.hostId));
+    void inventory().catch(() => {});
+    return created;
   }
 
   function worktrees(hostId) { return runRemote({ action: 'worktree_list' }, hostId); }
@@ -738,11 +657,7 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
       await inventoryFlight;
       const current = hostCache.get(hostId)?.find((item) => item.key === key);
       if (current) { current.title = title; store.cacheUnits(hostId, hostCache.get(hostId)); }
-      updateAttention(store, (data) => {
-        const attention = data.attention || [];
-        if (!attention.some((item) => item.sessionKey === key && item.title !== title)) return null;
-        return { attention: attention.map((item) => item.sessionKey === key ? { ...item, title } : item) };
-      });
+      if (store.data.attention.some((item) => item.sessionKey === key && item.title !== title)) store.save('attention', store.data.attention.map((item) => item.sessionKey === key ? { ...item, title } : item));
       await inventory();
       events.emit('state:updated');
       return title;
@@ -837,6 +752,6 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
   routeCommanderCommands(chats, centcom);
   events.on('commander:chat-evidence', (record, chatEvents) => { void centcom.observeChat(record, chatEvents).catch((error) => console.error('CENTCOM chat observation failed:', error.message)); });
   events.on('inventory:updated', (snapshot) => { void centcom.observe(snapshot)?.catch((error) => console.error('CENTCOM observation failed:', error.message)); });
-  return { centcom, specops, github, store, events, terminals, chats, tunnels, cleanup, exercises, scheduledJobs, inventory, health, create, worktrees, flashQueue, flashDecide, archiveWorktree, checkpointRequest, diffRequest, previewSitrep, launchSitrep, action, deleteSession, interruptFaults, resetFault, renameSession, loopBreaker, uploadClipboardImage, uploadCompanionImage, devUrls, openDevUrl, onboarding, completeOnboarding, saveSettings, previewOpOrder, enrollOpOrder, saveWorkspace, updateMetadata, setSessionPinned, acknowledge, terminalPreviews, searchHistory, hostId: (id) => getHost(id).id };
+  return { centcom, specops, github, store, events, terminals, chats, tunnels, cleanup, exercises, inventory, health, create, worktrees, flashQueue, flashDecide, archiveWorktree, checkpointRequest, diffRequest, previewSitrep, launchSitrep, action, deleteSession, interruptFaults, resetFault, renameSession, loopBreaker, uploadClipboardImage, uploadCompanionImage, devUrls, openDevUrl, onboarding, completeOnboarding, saveSettings, previewOpOrder, enrollOpOrder, saveWorkspace, updateMetadata, setSessionPinned, acknowledge, terminalPreviews, searchHistory, hostId: (id) => getHost(id).id };
 }
 module.exports = { createService };
