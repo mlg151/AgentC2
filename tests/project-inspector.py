@@ -326,35 +326,46 @@ class ProjectInspector(unittest.TestCase):
         outside_identity = (outside.stat().st_dev, outside.stat().st_ino)
         current = self.inspect(".agents/mcp_config.json")["file"]
         self.assertFalse(current["exists"])
-        original_mkdir = scope["os"].mkdir
-        original_open = scope["os"].open
-        armed = False
-        old_parent = self.repo / ".agents-original"
+        original_rename = scope["project_rename_noreplace"]
         substituted = self.repo / ".agents"
 
-        def racing_mkdir(name, *args, **kwargs):
-            nonlocal armed
-            result = original_mkdir(name, *args, **kwargs)
-            if name == ".agents":
-                armed = True
-            return result
-
-        def racing_open(name, flags, *args, **kwargs):
-            nonlocal armed
-            if armed and name == ".agents" and flags & scope["os"].O_DIRECTORY:
-                armed = False
-                substituted.rename(old_parent)
+        def racing_rename(directory, source, destination):
+            if destination == ".agents":
                 outside.rename(substituted)
-            return original_open(name, flags, *args, **kwargs)
+            return original_rename(directory, source, destination)
 
-        scope["os"].mkdir = racing_mkdir
-        scope["os"].open = racing_open
+        scope["project_rename_noreplace"] = racing_rename
         try:
             with self.assertRaisesRegex(ValueError, "parent changed"):
                 self.save(".agents/mcp_config.json", '{"updated": true}', current["revision"])
         finally:
-            scope["os"].mkdir = original_mkdir
-            scope["os"].open = original_open
+            scope["project_rename_noreplace"] = original_rename
+        self.assertEqual((substituted.stat().st_dev, substituted.stat().st_ino), outside_identity)
+        self.assertFalse((substituted / "mcp_config.json").exists())
+        self.assertEqual(list(self.repo.glob(".agentc2-inspector-dir-*")), [])
+
+    def test_installed_parent_substitution_is_refused(self):
+        outside = self.home / "outside"
+        outside.mkdir()
+        outside_identity = (outside.stat().st_dev, outside.stat().st_ino)
+        current = self.inspect(".agents/mcp_config.json")["file"]
+        original_rename = scope["project_rename_noreplace"]
+        old_parent = self.repo / ".agents-original"
+        substituted = self.repo / ".agents"
+
+        def racing_rename(directory, source, destination):
+            result = original_rename(directory, source, destination)
+            if destination == ".agents":
+                substituted.rename(old_parent)
+                outside.rename(substituted)
+            return result
+
+        scope["project_rename_noreplace"] = racing_rename
+        try:
+            with self.assertRaisesRegex(ValueError, "parent changed"):
+                self.save(".agents/mcp_config.json", '{"updated": true}', current["revision"])
+        finally:
+            scope["project_rename_noreplace"] = original_rename
         self.assertEqual((substituted.stat().st_dev, substituted.stat().st_ino), outside_identity)
         self.assertFalse((substituted / "mcp_config.json").exists())
         self.assertTrue(old_parent.is_dir())

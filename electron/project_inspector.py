@@ -1,4 +1,5 @@
 """Project-scoped guidance, MCP, and skill inspection for the ephemeral helper."""
+import ctypes
 import errno
 import fcntl
 import hashlib
@@ -76,6 +77,67 @@ def project_directory_identity(info):
     return info.st_dev, info.st_ino
 
 
+def project_rename_noreplace(directory, source, destination):
+    try:
+        renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    except (AttributeError, OSError):
+        raise ValueError("Safe project parent creation is unavailable on this host") from None
+    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    renameat2.restype = ctypes.c_int
+    if renameat2(directory, os.fsencode(source), directory, os.fsencode(destination), 1) == 0:
+        return
+    error = ctypes.get_errno()
+    if error in (errno.EEXIST, errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENOTEMPTY):
+        raise ValueError("Project parent changed remotely; reload before saving")
+    raise ValueError("Safe project parent creation is unavailable on this host")
+
+
+def project_create_directory(directory, name):
+    temporary = None
+    for _ in range(100):
+        candidate = ".agentc2-inspector-dir-" + next(tempfile._get_candidate_names())
+        try:
+            os.mkdir(candidate, mode=0o700, dir_fd=directory)
+            temporary = candidate
+            break
+        except FileExistsError:
+            continue
+    if temporary is None:
+        raise ValueError("Could not allocate a project inspector directory")
+    descriptor = None
+    info = None
+    try:
+        path_info = os.stat(temporary, dir_fd=directory, follow_symlinks=False)
+        info = path_info
+        descriptor = os.open(temporary, PROJECT_DIRECTORY_FLAGS, dir_fd=directory)
+        info = os.fstat(descriptor)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o700
+                or project_directory_identity(path_info) != project_directory_identity(info)):
+            raise ValueError("Project parent changed remotely; reload before saving")
+        # Install the already-open staging inode without replacing an existing
+        # directory. A substituted destination therefore fails instead of
+        # redirecting subsequent descriptor-relative writes outside the root.
+        project_rename_noreplace(directory, temporary, name)
+        installed = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if project_directory_identity(installed) != project_directory_identity(info):
+            raise ValueError("Project parent changed remotely; reload before saving")
+        return descriptor, project_directory_identity(info)
+    except BaseException as error:
+        if info is not None:
+            try:
+                current_info = os.stat(temporary, dir_fd=directory, follow_symlinks=False)
+                if project_directory_identity(current_info) == project_directory_identity(info):
+                    os.rmdir(temporary, dir_fd=directory)
+            except OSError:
+                pass
+        if descriptor is not None:
+            os.close(descriptor)
+        if isinstance(error, OSError):
+            raise ValueError("Project parent changed remotely; reload before saving") from None
+        raise
+
+
 def project_open_directory(root, parts, create=False, created=None):
     owned_root = None
     if not isinstance(root, int):
@@ -85,41 +147,21 @@ def project_open_directory(root, parts, create=False, created=None):
     try:
         current = os.dup(root)
         for index, part in enumerate(parts):
-            made = False
-            if create:
-                try:
-                    os.mkdir(part, mode=0o755, dir_fd=current)
-                    made = True
-                except FileExistsError:
-                    # A caller that already observed this parent as missing must
-                    # not accept an outside directory winning the creation race.
+            following = None
+            try:
+                if create:
+                    following, identity = project_create_directory(current, part)
                     if created is not None:
-                        raise ValueError("Project parent changed remotely; reload before saving")
-            path_info = None
-            if made and created is not None:
-                try:
-                    path_info = os.stat(part, dir_fd=current, follow_symlinks=False)
-                except OSError:
-                    raise ValueError("Project parent changed remotely; reload before saving") from None
-                if not stat.S_ISDIR(path_info.st_mode):
-                    raise ValueError("Project parent changed remotely; reload before saving")
-            try:
-                following = os.open(part, PROJECT_DIRECTORY_FLAGS, dir_fd=current)
-            except OSError:
-                if made and created is not None:
-                    raise ValueError("Project parent changed remotely; reload before saving") from None
-                raise
-            try:
-                info = os.fstat(following)
-                if made and created is not None:
-                    if project_directory_identity(path_info) != project_directory_identity(info):
-                        raise ValueError("Project parent changed remotely; reload before saving")
-                    created.append((tuple(parts[:index + 1]), project_directory_identity(info)))
+                        created.append((tuple(parts[:index + 1]), identity))
+                else:
+                    following = os.open(part, PROJECT_DIRECTORY_FLAGS, dir_fd=current)
+                os.close(current)
+                current = following
+                following = None
             except BaseException:
-                os.close(following)
+                if following is not None:
+                    os.close(following)
                 raise
-            os.close(current)
-            current = following
         return current
     except BaseException:
         if current is not None:

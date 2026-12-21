@@ -13,7 +13,7 @@ A cooperating external editor must open the same real project directory and hold
 
 This is only a cooperative protocol. POSIX provides no general compare-and-swap for a pathname, and AgentC2 does not claim arbitrary-writer CAS. A non-cooperating writer can replace a target during a descriptor read or write after the final check. AgentC2 rechecks file and directory identities and reports conflicts with a reload instruction, but it cannot fence every such writer. If a save reports `Project file changed remotely` or `Project parent changed remotely`, reload and retry rather than retrying an uncertain write.
 
-When a save finds that a required parent was missing, creation is fail-closed if another directory appears first. Newly created directory identities are snapshotted and checked again with no-follow, descriptor-relative operations before temporary-file creation and replacement. This does not turn the advisory lock into arbitrary-writer CAS.
+When a save finds that a required parent was missing, creation uses a random mode-0700 staging directory, opens it without following symlinks, and verifies its ownership, mode, and identity. Linux `renameat2(RENAME_NOREPLACE)` installs that already-open inode without replacing an existing destination; a substituted destination fails instead of redirecting the save. The installed identity is checked again with no-follow, descriptor-relative operations before temporary-file creation and replacement. Hosts without `renameat2` refuse missing-parent creation rather than using an unsafe fallback. This does not turn the advisory lock into arbitrary-writer CAS.
 
 ## MCP fail-closed validation
 
