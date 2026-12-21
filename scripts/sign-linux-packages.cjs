@@ -36,10 +36,12 @@ function signLinuxPackages({ directory = path.join(__dirname, '..', 'release'), 
   }
 }
 
-if (require.main === module) {
+function main({ directory, env, execute } = {}) {
   try {
-    const result = signLinuxPackages();
+    const result = signLinuxPackages({ directory, env, execute });
     console.log(result.signed ? `Verified detached signatures for ${result.files.length} Linux packages` : 'Linux publisher key not configured; packages remain unsigned');
-  } catch (error) { console.error(error.message); process.exitCode = 1; }
+    return 0;
+  } catch (error) { console.error(error.message); return 1; }
 }
-module.exports = { signLinuxPackages };
+if (require.main === module) process.exitCode = main();
+module.exports = { signLinuxPackages, main };

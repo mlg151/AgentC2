@@ -93,7 +93,9 @@ async function waitForInput(pane) {
   try {
     const { Store } = require('../electron/config.cjs');
     const firstKey = `default/tmux:${names[0]}`;
-    new Store(dataDirectory).save('workspace', { tabs: [firstKey], selectedKey: firstKey, splitKey: null, metadata: {} });
+    const store = new Store(dataDirectory);
+    store.completeOnboarding();
+    store.save('workspace', { tabs: [firstKey], selectedKey: firstKey, splitKey: null, metadata: {} });
     // Terminal fixtures must never trigger real provider calls from fleet events.
     fs.mkdirSync(path.join(dataDirectory, 'centcom'), { recursive: true });
     fs.writeFileSync(path.join(dataDirectory, 'centcom', 'centcom.json'), JSON.stringify({ version: 1, paused: true }));

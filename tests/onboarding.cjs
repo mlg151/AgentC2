@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { Store } = require('../electron/config.cjs');
-const { discoverSshHosts, verifyOnboarding, parseProbe, localHost } = require('../electron/onboarding.cjs');
+const { discoverSshHosts, verifyOnboarding, parseSshConfig, parseProbe, localHost } = require('../electron/onboarding.cjs');
 
 const probe = [
   'probe=1',
@@ -17,6 +17,90 @@ const probe = [
   'cli_opencode=/usr/bin/opencode',
   '',
 ].join('\n');
+
+async function parserEdges() {
+  const parsed = parseSshConfig(String.raw`Host "quoted host" alpha\ beta 'single\quote' alpha#literal wildcard-*
+  HostName
+  User alice
+  Unknown value
+Match all
+  HostName ignored
+Host alpha
+  HostName first.example
+Host alpha
+  HostName second.example
+  User bob
+  Port 2222
+Host alpha # comment
+Host valid
+  HostName
+`);
+  assert.ok(parsed.hosts.some((host) => host.alias === 'alpha' && host.hostname === 'first.example'));
+  assert.deepEqual(parseSshConfig('Host "unterminated'), { hosts: [], includes: [] });
+  assert.deepEqual(parseSshConfig(`Host alpha${String.fromCharCode(92)}`), { hosts: [], includes: [] });
+}
+
+async function discoveryEdges() {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-onboarding-includes-'));
+  try {
+    fs.mkdirSync(path.join(home, '.ssh', 'config.d'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.ssh', 'config'), [
+      'Host gamma', '  HostName gamma.example', '  Port 2222', 'Host delta', '  HostName delta.example',
+      'Include ~other/config', 'Include ~/literal.conf', 'Include relative.conf',
+      'Include missing.conf', 'Include [', 'Include config', 'Include config.d/*.conf',
+    ].join('\n'));
+    fs.writeFileSync(path.join(home, 'literal.conf'), 'Host tilde\n  HostName tilde.example\n');
+    fs.writeFileSync(path.join(home, '.ssh', 'relative.conf'), 'Host relative\n  HostName relative.example\n');
+    fs.writeFileSync(path.join(home, '.ssh', 'config.d', 'beta.conf'), 'Host beta\n  HostName beta.example\n');
+    if (process.platform !== 'win32') fs.symlinkSync(path.join(home, 'missing-target'), path.join(home, '.ssh', 'config.d', 'broken.conf'));
+    const discovery = await discoverSshHosts({ home, platform: 'linux', env: {}, execute: (_file, args, _options, done) => {
+      if (args[1] === 'gamma') done(Error('ssh unavailable'), '');
+      else if (args[1] === 'delta') done(null, '');
+      else done(null, `hostname ${args[1]}\nport 0\n`);
+    } });
+    const hosts = new Map(discovery.hosts.map((host) => [host.target, host]));
+    assert.equal(hosts.get('gamma').port, 2222, 'Raw config port survives ssh -G failure');
+    assert.equal(hosts.get('delta').port, 22, 'Missing and zero ports use the safe default');
+    assert.ok(hosts.has('tilde') && hosts.has('relative') && hosts.has('beta'));
+
+    const globHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-onboarding-glob-'));
+    const originalGlob = fs.globSync;
+    try {
+      fs.mkdirSync(path.join(globHome, '.ssh'), { recursive: true });
+      fs.writeFileSync(path.join(globHome, '.ssh', 'config'), 'Include *.conf');
+      fs.globSync = () => { throw Error('glob failed'); };
+      const result = await discoverSshHosts({ home: globHome, execute: (_file, _args, _options, done) => done(null, '') });
+      assert.deepEqual(result.hosts, []);
+    } finally { fs.globSync = originalGlob; fs.rmSync(globHome, { recursive: true, force: true }); }
+
+    const chainHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-onboarding-chain-'));
+    try {
+      fs.mkdirSync(path.join(chainHome, '.ssh'), { recursive: true });
+      fs.writeFileSync(path.join(chainHome, '.ssh', 'config'), 'Include chain-0.conf');
+      for (let index = 0; index < 32; index++) fs.writeFileSync(path.join(chainHome, '.ssh', `chain-${index}.conf`), `Include chain-${index + 1}.conf`);
+      await discoverSshHosts({ home: chainHome, execute: (_file, _args, _options, done) => done(null, '') });
+    } finally { fs.rmSync(chainHome, { recursive: true, force: true }); }
+
+    const errorHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-onboarding-error-'));
+    try {
+      fs.mkdirSync(path.join(errorHome, '.ssh', 'directory.conf'), { recursive: true });
+      fs.writeFileSync(path.join(errorHome, '.ssh', 'config'), 'Include directory.conf');
+      await assert.rejects(discoverSshHosts({ home: errorHome, execute: (_file, _args, _options, done) => done(null, '') }));
+    } finally { fs.rmSync(errorHome, { recursive: true, force: true }); }
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+}
+
+async function probeEdges(host) {
+  const minimal = parseProbe(host, 'probe=1\n');
+  assert.equal(minimal.python.status, 'error');
+  assert.equal(minimal.python.version, null);
+  assert.equal(minimal.tmux.status, 'unknown');
+  for (const [version, status] of [['missing', 'missing'], ['error', 'error'], ['not-a-version', 'error'], ['4.0.0', 'ok'], ['2.7.9', 'unsupported'], ['3.10', 'ok']]) {
+    assert.equal(parseProbe(host, `probe=1\npython=${version}\ntmux=missing\n`).python.status, status, version);
+  }
+  const failed = await verifyOnboarding([host], { execute: (_file, _args, _options, done) => done('string failure', '') });
+  assert.match(failed[0].error, /string failure/);
+}
 
 async function main() {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-onboarding-'));
@@ -51,8 +135,14 @@ async function main() {
     ]);
     assert.equal(discovery.local.kind, 'local');
     assert.equal(calls.length, 2, 'Only ssh -G discovery is executed');
+    await parserEdges();
+    await discoveryEdges();
 
     const host = { id: 'ssh-alpha', kind: 'ssh', name: 'Alpha', target: 'alpha', port: 2222, enabled: true };
+    for (const input of [null, [], Array(31).fill(host), [null], ['host'], [{}], [{ id: 'bad id' }], [{ id: 'ok', target: 42 }], [{ id: 'ok', target: 'bad target' }], [{ id: 'ok', target: 'ok', port: 'x' }], [{ id: 'ok', target: 'ok', port: 65536 }]]) {
+      await assert.rejects(verifyOnboarding(input));
+    }
+    await probeEdges(host);
     let sshArgs;
     const reports = await verifyOnboarding([host], {
       platform: 'linux',

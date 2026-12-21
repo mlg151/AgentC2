@@ -148,7 +148,7 @@ async function discoverSshHosts({ home = os.homedir(), platform = process.platfo
     const hostname = resolved.hostname || host.hostname;
     return {
       id: `ssh-${host.alias.replace(/[^a-zA-Z0-9_-]/g, '-')}`,
-      kind: 'ssh', name: hostname && hostname !== host.alias ? `${host.alias} (${hostname})` : host.alias,
+      kind: 'ssh', name: hostname !== host.alias ? `${host.alias} (${hostname})` : host.alias,
       target: host.alias, port, enabled: true, autoForward: false,
     };
   }));

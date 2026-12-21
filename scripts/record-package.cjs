@@ -9,6 +9,12 @@ const platform = process.platform === 'win32' ? 'win' : process.platform === 'da
 const executable = packagePath();
 assert.ok(fs.existsSync(executable), 'Packaged executable is missing');
 let signed = false, notarized = false;
+if (process.platform === 'linux') {
+  const release = path.join(__dirname, '..', 'release');
+  const packages = fs.readdirSync(release).filter((name) => name.endsWith('.AppImage') || name.endsWith('.deb'));
+  signed = Boolean(process.env.LINUX_GPG_PRIVATE_KEY) && packages.length > 0 && packages.every((name) => fs.existsSync(path.join(release, `${name}.asc`)));
+  if (process.env.LINUX_GPG_PRIVATE_KEY) assert.ok(signed, 'Linux signing credentials were supplied but a detached package signature is missing');
+}
 if (process.platform === 'darwin') {
   const bundle = path.resolve(executable, '..', '..', '..');
   const result = spawnSync('codesign', ['-dv', '--verbose=4', bundle], { encoding: 'utf8' });
@@ -22,11 +28,6 @@ if (process.platform === 'darwin') {
 } else if (process.platform === 'win32') {
   const result = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '(Get-AuthenticodeSignature -LiteralPath $env:AGENTC2_VERIFY_PATH).Status.ToString()'], { env: { ...process.env, AGENTC2_VERIFY_PATH: executable }, encoding: 'utf8' });
   signed = result.trim() === 'Valid';
-} else if (process.platform === 'linux') {
-  const release = path.join(__dirname, '..', 'release');
-  const packages = fs.readdirSync(release).filter((name) => name.endsWith('.AppImage') || name.endsWith('.deb'));
-  signed = Boolean(process.env.LINUX_GPG_PRIVATE_KEY) && packages.length > 0 && packages.every((name) => fs.existsSync(path.join(release, `${name}.asc`)));
-  if (process.env.LINUX_GPG_PRIVATE_KEY) assert.ok(signed, 'Linux signing credentials were supplied but a detached package signature is missing');
 }
 if (process.env.CSC_LINK) assert.ok(signed, 'Signing credentials were supplied but the packaged application signature did not validate');
 const description = [
