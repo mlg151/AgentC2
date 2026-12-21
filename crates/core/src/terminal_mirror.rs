@@ -154,6 +154,14 @@ impl Mirror {
     }
 
     fn redraw_at(&mut self, now: Instant) -> Result<Redraw, RedrawError> {
+        self.paint(now, true)
+    }
+
+    pub(crate) fn viewport(&mut self) -> Result<Redraw, RedrawError> {
+        self.paint(Instant::now(), false)
+    }
+
+    fn paint(&mut self, now: Instant, history: bool) -> Result<Redraw, RedrawError> {
         self.flush_expired_sync(now);
         if !self.boundary.complete() || self.parser.sync_timeout().sync_timeout().is_some() {
             return Err(RedrawError::IncompleteOutput);
@@ -163,12 +171,12 @@ impl Mirror {
         let mut text = String::new();
         let line_wrap = mode.contains(TermMode::LINE_WRAP);
         if let Some(primary) = &self.primary {
-            write_grid(&mut text, primary, line_wrap)?;
+            write_grid(&mut text, primary, line_wrap, history)?;
             // Let the display terminal save the reconstructed primary cursor.
             // Its alternate cursor initially inherits that position and style.
             text.push_str("\x1b[?1049h\x1b[0m\x1b[H");
         }
-        write_grid(&mut text, grid, line_wrap)?;
+        write_grid(&mut text, grid, line_wrap, history)?;
         for (flag, sequence) in [
             (TermMode::APP_CURSOR, "\x1b[?1h"),
             (TermMode::APP_KEYPAD, "\x1b="),
@@ -207,7 +215,12 @@ impl Mirror {
     }
 }
 
-fn write_grid(text: &mut String, grid: &Grid<Cell>, line_wrap: bool) -> Result<(), RedrawError> {
+fn write_grid(
+    text: &mut String,
+    grid: &Grid<Cell>,
+    line_wrap: bool,
+    history: bool,
+) -> Result<(), RedrawError> {
     let default = Cell::default();
     let default_style = Style::from(&default);
     let mut style = Style::from(&default);
@@ -216,7 +229,12 @@ fn write_grid(text: &mut String, grid: &Grid<Cell>, line_wrap: bool) -> Result<(
     let mut continuation = false;
     // Streaming complete lines through the display is what creates real
     // browser scrollback. A soft-wrap must wrap naturally, not via CRLF.
-    for line in -(grid.history_size() as i32)..=last_line {
+    let first_line = if history {
+        -(grid.history_size() as i32)
+    } else {
+        0
+    };
+    for line in first_line..=last_line {
         let row = &grid[Line(line)];
         let edge = &row[Column(width - 1)];
         let soft_wrap = edge.flags.contains(Flags::WRAPLINE);

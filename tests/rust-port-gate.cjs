@@ -48,3 +48,49 @@ const after = (fs.globSync ? fs.globSync(path.join(os.tmpdir(), 'rust-port-gate.
 assert.deepEqual(after, [], 'the gate writes into its own TMPDIR');
 
 console.log('PASS port gate reports the reason a step failed, keeps a non-zero status, and leaves no log');
+
+// Run the actual matrix dispatcher with disposable packages. Record each probe
+// instead of starting a display, SSH daemon or native application.
+const matrix = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-preview-shards-'));
+try {
+  for (const dir of ['scripts', 'bundle/deb', 'bundle/appimage', 'ui']) fs.mkdirSync(path.join(matrix, dir), { recursive: true });
+  fs.copyFileSync(path.join(__dirname, '../scripts/check-rust-packaged.sh'), path.join(matrix, 'scripts/check-rust-packaged.sh'));
+  for (const file of ['bundle/deb/test_amd64.deb', 'bundle/appimage/test_amd64.AppImage', 'ui/companion.html', 'chromium']) {
+    fs.writeFileSync(path.join(matrix, file), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  }
+  const runMatrix = (shard, fail = '') => {
+    const script = `
+      export AGENTC2_PREVIEW_BUNDLE_DIR="$PWD/bundle" RUNNER_TEMP="$PWD" AGENTC2_COMPANION_BUILD="$PWD/ui"
+      export AGENTC2_PREVIEW_CHROMIUM="$PWD/chromium" AGENTC2_PACKAGED_SSH_HOST=agentc2-package-ci
+      export AGENTC2_PREVIEW_SSH_PORT=22 AGENTC2_PREVIEW_MATRIX_RUNS=2
+      timeout() {
+        printf '%s\\n' "$*" >> "$PWD/probes"
+        [[ -z "$FAIL_PROBE" || "$*" != *"$FAIL_PROBE"* ]]
+      }
+      source scripts/check-rust-packaged.sh --ci "$@"
+    `;
+    fs.writeFileSync(path.join(matrix, 'probes'), '');
+    const result = spawnSync('bash', ['-c', script, 'matrix', ...(shard ? [shard] : [])], {
+      cwd: matrix, encoding: 'utf8', env: { ...process.env, FAIL_PROBE: fail },
+    });
+    const probes = fs.readFileSync(path.join(matrix, 'probes'), 'utf8').split('\n').filter(Boolean);
+    return { ...result, probes };
+  };
+  const full = runMatrix();
+  assert.equal(full.status, 0, full.stderr);
+  // One display preflight, production companion, 15 modes twice, two phone
+  // runs, one AppImage and one SSH probe.
+  assert.equal(full.probes.length, 36);
+  const parts = ['terminal', 'workspace', 'companion'].map(name => runMatrix(name));
+  for (const part of parts) {
+    assert.equal(part.status, 0, part.stderr);
+    assert.ok(part.probes.length > 0 && part.probes.length < full.probes.length);
+  }
+  assert.deepEqual(parts.flatMap(part => part.probes).sort(), full.probes.sort());
+  assert.notEqual(runMatrix('unknown').status, 0);
+  assert.notEqual(runMatrix('workspace', 'AGENTC2_PREVIEW_CHECK_NOTES_EXPORT').status, 0);
+  assert.notEqual(runMatrix('companion', 'rust-desktop-remote.cjs').status, 0);
+  console.log('PASS preview shards preserve all probes and propagate failures');
+} finally {
+  fs.rmSync(matrix, { recursive: true, force: true });
+}

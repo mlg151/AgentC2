@@ -43,6 +43,30 @@ pub struct Attachment {
 }
 
 impl Attachment {
+    /// The desktop can combine the second inventory check and attach into
+    /// one SSH round trip. tmux evaluates all predicates on the server
+    /// immediately before attaching to the reviewed session id.
+    pub(crate) fn open_managed_ssh(
+        route: Route<'_>,
+        identity: &TmuxIdentity,
+        name: &str,
+        provider: &str,
+        home: &Path,
+        cols: u16,
+        rows: u16,
+    ) -> PtyResult<Self> {
+        if !matches!(route, Route::Ssh { .. }) {
+            return Err(io::Error::other("Expected a remote terminal").into());
+        }
+        let guarded = identity.guard_managed_attachment(name, provider);
+        let args = guarded.each_ref().map(String::as_str);
+        spawn(
+            tmux_command(route, home, true, &args)?,
+            dimensions(cols, rows),
+            false,
+        )
+    }
+
     /// Unlike a preview attachment, a phone opens the exact reviewed
     /// generation. Do not use the legacy session-wide detach/refit path for
     /// this client: a separate tmux viewer may already be attached.

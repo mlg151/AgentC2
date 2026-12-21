@@ -206,6 +206,7 @@ pub async fn sitrep_tool(
         return Err("Unknown SitRep action".into());
     }
     let (selection, name) = preview.tool_scope(true).await?;
+    let preview = preview.for_attachment()?;
     let attachment = preview.tool_attachment()?;
     let (session, operation) = source_session(&preview, &name).await?;
     if action == "preview" {

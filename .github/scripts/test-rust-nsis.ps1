@@ -51,7 +51,15 @@ function Assert-InstalledWorkspace([string]$executable, [string]$evidence) {
   $originalProfile = $env:AGENTC2_DATA_DIR
   $originalWebView = $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
   $workspaceApp = $null
+  $liveName = 'hq-' + [Guid]::NewGuid().ToString('N').Substring(0, 12)
+  $liveId = $null
   try {
+    # The saved workspace includes an unreachable SSH host. Only a current
+    # session from the disposable WSL host should be selectable in ORBAT.
+    $liveId = Invoke-WSL tmux -f /dev/null new-session -dP -F '#{session_id}' -s $liveName sleep 180
+    if ($liveId -notmatch '^\$[0-9]+$') { throw 'No WSL fixture session ID' }
+    Invoke-WSL tmux set-option -t $liveId '@hq_provider' terminal
+    Invoke-WSL tmux set-option -t $liveId '@hq_title' 'Live WSL fixture'
     $env:AGENTC2_DATA_DIR = $profile.FullName
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--force-renderer-accessibility'
     # Launch exactly as the installed shortcut does. The explicit PTY probe
@@ -69,7 +77,15 @@ function Assert-InstalledWorkspace([string]$executable, [string]$evidence) {
       throw 'No AgentC2 window opened on normal startup'
     }
     $null = Wait-WorkspaceElement $window 'ORBAT ROSTER'
-    $null = Wait-WorkspaceElement $window 'Managed fixture'
+    $null = Wait-WorkspaceElement $window 'Live WSL fixture'
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($window)
+    foreach ($stale in 'Managed fixture', 'Local terminal fixture') {
+      $condition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty, $stale)
+      foreach ($entry in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)) {
+        if (!$entry.Current.IsOffscreen) { throw "Cached session appeared in the live roster: $stale" }
+      }
+    }
     Save-DesktopScreenshot (Join-Path $evidence 'normal-startup.png')
     $settings = Wait-WorkspaceElement $window 'Settings'
     $settings.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
@@ -93,6 +109,10 @@ function Assert-InstalledWorkspace([string]$executable, [string]$evidence) {
     if ($workspaceApp -and !$workspaceApp.HasExited) {
       $null = $workspaceApp.CloseMainWindow()
       if (!$workspaceApp.WaitForExit(10000)) { Stop-Process -InputObject $workspaceApp -Force }
+    }
+    if ($liveId -match '^\$[0-9]+$' -and
+        (Invoke-WSL tmux display-message -p -t $liveId '#{session_name}') -eq $liveName) {
+      Invoke-WSL tmux kill-session -t $liveId
     }
   }
 }

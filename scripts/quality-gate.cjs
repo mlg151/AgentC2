@@ -1,5 +1,5 @@
 function check(needs, { rust = false, partial = false } = {}) {
-  const required = ['release-plan', 'desktop', 'linux-ssh', 'linux-cleanup', 'coverage', 'rust-platforms', 'rust-packaged-native', 'android', 'companion-coverage'];
+  const required = ['release-plan', 'desktop', 'linux-ssh', 'linux-suites', 'linux-preview', 'linux-cleanup', 'coverage', 'rust-platforms', 'rust-packaged-native', 'android', 'companion-coverage'];
   const candidateJobs = ['rust-linux-candidate', 'rust-macos-candidate'];
   if (!rust) required.push('electron-macos');
   if (rust) {

@@ -20,6 +20,11 @@ ruled = set(re.findall(r"(AGENTC2_PREVIEW_CHECK_[A-Z_]+)\|", block))
 matrix = Path("scripts/check-rust-packaged.sh").read_text()
 run = set(re.findall(r"(AGENTC2_PREVIEW_CHECK_[A-Z_]+)=", matrix))
 
+# The Git fixture owns the repository and invokes the smoke script itself.
+worktree = Path("crates/host/tests/worktree_lifecycle.rs").read_text()
+if "tests/rust-preview-smoke.sh" in worktree:
+    run.update(re.findall(r'\.env\("(AGENTC2_PREVIEW_CHECK_[A-Z_]+)", "1"\)', worktree))
+
 probe = Path("tests/rust-preview-companion.cjs").read_text()
 phone = set(re.findall(r"(AGENTC2_PREVIEW_CHECK_[A-Z_]+)", probe))
 

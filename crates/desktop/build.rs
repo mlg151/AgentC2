@@ -33,6 +33,7 @@ fn main() {
             "exercise_tool",
             "terminal_inventory",
             "terminal_attach",
+            "terminal_focus",
             "terminal_detach",
             "terminal_reconnect",
             "terminal_history",

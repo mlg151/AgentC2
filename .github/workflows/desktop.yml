@@ -262,10 +262,9 @@ jobs:
             release/*-signing.txt
 
   linux-ssh:
-    name: Isolated Linux SSH regressions
+    name: Linux Rust, Python and SSH worktrees
     runs-on: ubuntu-22.04
-    # ponytail: 40 was too tight for the linux-chat suite under runner contention; raise headroom.
-    timeout-minutes: 60
+    timeout-minutes: 40
     env:
       AGENTC2_HOST: agentc2-ci
       # The Rust chat lifecycle's disposable SSH leg: the helper over SSH to the
@@ -312,11 +311,9 @@ jobs:
         run: |
           # This job proves the desktop IPC handlers and the WASM shell compile
           # and pass, and builds the deb and AppImage so the packaged checks have
-          # something to run against. The release job publishes Electron only.
+          # one build to share across all three packaged runners.
           sudo apt-get update
-          # The union of both sides: the gate builds the AppImage (extract-and-run,
-          # so hosted runners need no FUSE) and the package that links the
-          # appindicator, and the packaged checks need openbox for a real WM.
+          # The live worktree fixture drives the built DEB under Xvfb.
           sudo apt-get install -y --no-install-recommends pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libfuse2 xvfb x11-utils xdotool xclip imagemagick tesseract-ocr dbus-x11 openbox python3-pyatspi wmctrl
           export PATH="$CARGO_HOME/bin:$PATH"
           npm run build:rust-preview
@@ -331,6 +328,7 @@ jobs:
           # the cross-platform type checks; `rust-workspace.cjs` below covers the
           # workspace and desktop IPC tests a second time from the suite runner.
           ./scripts/check-rust-port.sh
+          bash scripts/check-packaged-consistency.sh
       - name: Verify isolated SSH worktree review in the packaged desktop
         timeout-minutes: 5
         env:
@@ -341,21 +339,8 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$CARGO_HOME/bin:$PATH"
-          test "$GITHUB_ACTIONS" = true
-          test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$(getent passwd agentc2-qa | cut -d: -f6)" = /home/agentc2-qa
-          test "$(id -gn agentc2-qa)" = agentc2-qa
-          test "$(getent passwd agentc2-package-qa | cut -d: -f6)" = /home/agentc2-package-qa
-          test -s "$RUNNER_TEMP/agentc2-ci-known-hosts"
           cargo build --locked -p agentc2-host --bin agentc2-host
-          helper=/usr/local/bin/agentc2-host
-          test "$(realpath -m "$helper")" = "$helper"
-          test ! -e "$helper"
-          test ! -L "$helper"
-          sudo groupadd agentc2-worktree-ci
-          sudo usermod -aG agentc2-worktree-ci agentc2-qa
-          sudo usermod -aG agentc2-worktree-ci agentc2-package-qa
-          sudo install -o root -g agentc2-worktree-ci -m 0750 target/debug/agentc2-host "$helper"
+          bash .github/scripts/install-worktree-helper.sh
           packages=(target/debug/bundle/deb/*_amd64.deb)
           test "${#packages[@]}" = 1 && test -s "${packages[0]}"
           export AGENTC2_WORKTREE_PREVIEW_DEB="$PWD/${packages[0]}"
@@ -372,40 +357,26 @@ jobs:
           # toolchain must be on PATH for the suite runner as well.
           export PATH="$CARGO_HOME/bin:$PATH"
           node scripts/run-tests.cjs linux-python
-      # The packaged checks extract the deb built above and drive it under Xvfb.
-      # They are optional in the suite inventory because they need a display,
-      # WebKitGTK, xdotool, ImageMagick, and Tesseract; this job has all of them.
-      - name: Packaged preview checks
-        env:
-          AGENTC2_PREVIEW_MATRIX_RUNS: '2'
-          AGENTC2_PREVIEW_SSH_PORT: '22'
-          AGENTC2_PACKAGED_SSH_HOST: agentc2-package-ci
-          # WebKitGTK on the headless self-hosted runner never maps a viewable
-          # window unless it composites without a GPU; force software rendering.
-          # `check-rust-packaged.sh` re-exports these only if already set.
-          WEBKIT_DISABLE_COMPOSITING_MODE: '1'
-          LIBGL_ALWAYS_SOFTWARE: '1'
-          GALLIUM_DRIVER: 'llvmpipe'
+      - name: Stage one build for all packaged checks
         run: |
-          # The phone check needs a companion-only bundle and a local Chromium.
-          # Use the repo's pinned Vite, not whatever `latest` resolves to, so the bundle
-          # CI checks is built by the same toolchain as everything else.
-          npx vite build --mode companion --outDir test-results/rust-companion-ui --emptyOutDir
-          npx playwright-core install chromium
-          export AGENTC2_COMPANION_BUILD="$PWD/test-results/rust-companion-ui"
-          export AGENTC2_PREVIEW_CHROMIUM="$(node -e "console.log(require('playwright-core').chromium.executablePath())")"
-          AGENTC2_PREVIEW_EVIDENCE_DIR="$PWD/test-results/rust-preview/remote-ui" node tests/rust-desktop-remote-ui.cjs
-          ./scripts/check-rust-packaged.sh --ci
-      - run: node scripts/run-tests.cjs linux-web
-      - run: xvfb-run -a node scripts/run-tests.cjs linux-chat
-      - name: Terminal, workspace, SPECOPS, and companion regressions
-        run: xvfb-run -a dbus-run-session -- bash .github/scripts/test-linux-ssh.sh
-      - name: Retain the exact tested Linux packages and hashes
-        if: always()
-        uses: actions/upload-artifact@v7.0.2
+          bundle="$RUNNER_TEMP/rust-tested-packages"
+          mkdir -p "$bundle/deb" "$bundle/appimage"
+          cp target/debug/bundle/deb/*_amd64.deb "$bundle/deb/"
+          cp target/debug/bundle/appimage/*_amd64.AppImage "$bundle/appimage/"
+          (cd "$bundle" && sha256sum deb/*.deb appimage/*.AppImage > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: Rust-Packages-linux-x64
           path: ${{ runner.temp }}/rust-tested-packages/
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Linux-preview-support
+          path: |
+            target/debug/agentc2-host
+            crates/desktop/frontend-dist/
+            crates/desktop/companion-dist/
           if-no-files-found: error
           retention-days: 14
       - name: Export isolated SSH coverage with suite evidence
@@ -421,7 +392,130 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: Linux-SSH-QA
+          name: Linux-SSH-QA-linux-ssh
+          path: |
+            test-results/
+            ${{ runner.temp }}/agentc2-*.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  linux-suites:
+    name: Isolated SSH (${{ matrix.shard }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [linux-chat, linux-ui]
+    env:
+      AGENTC2_HOST: agentc2-ci
+      AGENTC2_COVERAGE: '1'
+      AGENTC2_SOURCE_COVERAGE: '1'
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: tests/requirements.txt
+      - name: Provision isolated SSH accounts on the disposable runner
+        run: bash .github/scripts/setup-linux-ssh.sh
+      - run: npm ci
+      - run: python3 -m pip install -r tests/requirements.txt
+      - run: node scripts/coverage.cjs reset
+      - run: npm run build
+      - run: npx playwright-core install chromium
+      - if: matrix.shard == 'linux-chat'
+        run: xvfb-run -a node scripts/run-tests.cjs linux-chat
+      - if: matrix.shard == 'linux-ui'
+        run: node scripts/run-tests.cjs linux-web
+      - if: matrix.shard == 'linux-ui'
+        run: xvfb-run -a dbus-run-session -- bash .github/scripts/test-linux-ssh.sh
+      - name: Export isolated SSH coverage with suite evidence
+        run: node scripts/coverage.cjs export ${{ matrix.shard }}
+      - name: Upload isolated SSH coverage shard
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Coverage-${{ matrix.shard }}
+          path: test-results/coverage/artifact/*.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload Linux suite diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Linux-SSH-QA-${{ matrix.shard }}
+          path: |
+            test-results/
+            ${{ runner.temp }}/agentc2-*.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  linux-preview:
+    name: Linux packaged preview (${{ matrix.shard }})
+    needs: [linux-ssh]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [terminal, workspace, companion]
+    env:
+      AGENTC2_HOST: agentc2-ci
+      AGENTC2_PREVIEW_MATRIX_RUNS: '2'
+      AGENTC2_PREVIEW_SSH_PORT: '22'
+      AGENTC2_PACKAGED_SSH_HOST: agentc2-package-ci
+      WEBKIT_DISABLE_COMPOSITING_MODE: '1'
+      LIBGL_ALWAYS_SOFTWARE: '1'
+      GALLIUM_DRIVER: llvmpipe
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: tests/requirements.txt
+      - name: Provision isolated SSH accounts on the disposable runner
+        run: bash .github/scripts/setup-linux-ssh.sh --packaged-worker
+      - run: npm ci
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: Rust-Packages-linux-x64
+          path: target/debug/bundle
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: Linux-preview-support
+      - name: Verify packages and prepare the disposable runtime
+        run: |
+          (cd target/debug/bundle && sha256sum -c SHA256SUMS.txt)
+          chmod +x target/debug/bundle/appimage/*.AppImage
+          bash .github/scripts/install-worktree-helper.sh
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 libayatana-appindicator3-1 librsvg2-2 libfuse2 x11-utils xdotool xclip imagemagick tesseract-ocr python3-pyatspi wmctrl
+      - name: Prepare companion browser
+        if: matrix.shard == 'companion'
+        run: |
+          npx playwright-core install chromium
+          echo "AGENTC2_COMPANION_BUILD=$PWD/crates/desktop/companion-dist" >> "$GITHUB_ENV"
+          chromium=$(node -e "console.log(require('playwright-core').chromium.executablePath())")
+          echo "AGENTC2_PREVIEW_CHROMIUM=$chromium" >> "$GITHUB_ENV"
+      - name: Check the built WASM renderer
+        if: matrix.shard == 'companion'
+        timeout-minutes: 5
+        run: AGENTC2_PREVIEW_EVIDENCE_DIR="$PWD/test-results/rust-preview/remote-ui" node tests/rust-desktop-remote-ui.cjs
+      - name: Run packaged probes
+        timeout-minutes: 18
+        run: ./scripts/check-rust-packaged.sh --ci "${{ matrix.shard }}"
+      - name: Upload Linux suite diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Linux-SSH-QA-preview-${{ matrix.shard }}
           path: |
             test-results/
             ${{ runner.temp }}/agentc2-*.log
@@ -963,7 +1057,7 @@ jobs:
   coverage:
     name: Production coverage acceptance
     if: always()
-    needs: [desktop, linux-ssh, linux-cleanup]
+    needs: [desktop, linux-ssh, linux-suites, linux-cleanup]
     runs-on: [self-hosted, Linux, X64, agentc2]
     timeout-minutes: 10
     steps:
@@ -1129,7 +1223,7 @@ jobs:
     name: Quality gate
     timeout-minutes: 5
     if: always()
-    needs: [release-plan, desktop, electron-macos, linux-ssh, linux-cleanup, coverage, rust-platforms, rust-packaged-native, rust-linux-candidate, rust-macos-candidate, android, companion-coverage]
+    needs: [release-plan, desktop, electron-macos, linux-ssh, linux-suites, linux-preview, linux-cleanup, coverage, rust-platforms, rust-packaged-native, rust-linux-candidate, rust-macos-candidate, android, companion-coverage]
     runs-on: [self-hosted, Linux, X64, agentc2]
     steps:
       - uses: actions/checkout@v7.0.1
@@ -1179,10 +1273,10 @@ jobs:
         with:
           pattern: Rust-*
           path: rust-runtime-evidence
-      # A single matching artifact is extracted directly into this path.
+      # Keep each shard in a separate directory so common log paths never collide.
       - uses: actions/download-artifact@v8.0.2
         with:
-          pattern: Linux-SSH-QA
+          pattern: Linux-SSH-QA-*
           path: rust-runtime-evidence/Linux-SSH-QA
       - name: Bundle tested native runtime evidence
         run: |
@@ -1190,7 +1284,9 @@ jobs:
             test -d "rust-runtime-evidence/Rust-Packages-$target"
           done
           test -d rust-runtime-evidence/Rust-Packaged-QA-win-x64
-          test -d rust-runtime-evidence/Linux-SSH-QA
+          for shard in linux-ssh linux-chat linux-ui preview-terminal preview-workspace preview-companion; do
+            test -d rust-runtime-evidence/Linux-SSH-QA/Linux-SSH-QA-"$shard"
+          done
           zip -qr release-assets/rust-runtime-evidence.zip rust-runtime-evidence
       - name: Verify production updater signatures
         if: needs.release-plan.outputs.rust_release == 'true'

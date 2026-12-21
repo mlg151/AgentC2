@@ -5,8 +5,16 @@ use portable_pty::CommandBuilder;
 /// Start a tool installed on the host with the host's library and module paths.
 pub fn command(program: impl AsRef<OsStr>) -> Command {
     let command = Command::new(program);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let mut command = command;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Piped inventory, history and control requests have no console in
+        // the GUI process. Keep Windows from allocating one for each child.
+        // Interactive attachments use a separate ConPTY via pty_command.
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
     #[cfg(target_os = "linux")]
     for (key, value) in appimage_overrides() {
         match value {
@@ -29,6 +37,40 @@ pub(crate) fn pty_command(program: impl AsRef<OsStr>) -> CommandBuilder {
         }
     }
     command
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn background_tool_has_no_visible_console() {
+    const PROBE: &str = "AGENTC2_TEST_CONSOLE_CHILD";
+    if std::env::var_os(PROBE).is_some() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetConsoleWindow() -> *mut std::ffi::c_void;
+        }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn IsWindowVisible(window: *mut std::ffi::c_void) -> i32;
+        }
+        // CREATE_NO_WINDOW can retain a code page and a message-only
+        // window. Only a visible console would interrupt the user.
+        // SAFETY: the handle comes directly from this process's console.
+        let window = unsafe { GetConsoleWindow() };
+        assert!(window.is_null() || unsafe { IsWindowVisible(window) } == 0);
+        println!("background child verified");
+        return;
+    }
+    let output = command(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "host_process::background_tool_has_no_visible_console",
+            "--nocapture",
+        ])
+        .env(PROBE, "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("background child verified"));
 }
 
 #[cfg(target_os = "linux")]
