@@ -6,8 +6,8 @@ android {
         applicationId = "com.agentc2.companion"
         minSdk = 29
         targetSdk = 36
-        versionCode = 5005
-        versionName = "0.5.5"
+        versionCode = 5006
+        versionName = "0.5.6"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     signingConfigs {
