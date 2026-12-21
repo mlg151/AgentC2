@@ -230,15 +230,18 @@ async function reviewRegressions() {
     assert.ok(scheduler.runs()[0].finishedAt);
   });
 
-  // Missing persisted runs fail with retry protection; stale inventory is not
-  // evidence that a session disappeared.
+  // A named missing session is a confirmed absence, but a row with no identity
+  // remains uncertain and retry-blocked; stale inventory is not disappearance
+  // evidence.
   await withStore(async (store) => {
     const scheduler = schedulerFor(store);
     store.save('scheduledState', { nextRuns: {}, runs: [row('missing-key', { sessionKey: 'host/tmux:hq-cccccccccccc' }), row('missing-null')] });
     scheduler.observe([]);
-    assert.deepEqual(scheduler.runs().map((run) => run.status), ['failed', 'failed']);
+    assert.deepEqual(scheduler.runs().map((run) => run.status), ['failed', 'uncertain']);
     assert.ok(scheduler.runs().every((run) => run.retryBlocked));
-    for (const id of ['missing-key', 'missing-null']) assert.ok(store.data.attention.some((item) => item.signature === `scheduled:${id}:failed`));
+    assert.ok(store.data.attention.some((item) => item.signature === 'scheduled:missing-key:failed'));
+    assert.ok(store.data.attention.some((item) => item.signature === 'scheduled:missing-null:uncertain'));
+    assert.ok(!store.data.attention.some((item) => item.signature === 'scheduled:missing-null:failed'));
     const stale = row('stale-running', { sessionKey: 'host/tmux:hq-dddddddddddd' });
     store.save('scheduledState', { nextRuns: {}, runs: [stale] });
     scheduler.observe([{ key: stale.sessionKey, stale: true }]);
@@ -373,11 +376,42 @@ async function reviewRegressions() {
     assert.match(titles[0], /Later eligible job/);
   });
 
+  // Original deployed-v1 failed rows have no launchId or retry classification.
+  // They migrate to blocked unknown runs, while an explicit pre-dispatch
+  // classification remains retryable. The migration must reach the raw file.
+  await withStore(async (store, directory) => {
+    const current = Date.parse('2026-01-01T00:00:00Z');
+    const original = structuredClone(legacyScheduledState.runs.find((run) => run.id === 'legacy-failed'));
+    delete original.launchId;
+    const confirmed = { ...original, id: 'confirmed-pre-dispatch', retryBlocked: false };
+    const later = { ...job, id: 'later', name: 'Later eligible job' };
+    store.save('settings', validateSettings({ ...base(), scheduledJobs: [job, later] }));
+    const raw = JSON.parse(fs.readFileSync(store.file, 'utf8'));
+    raw.scheduledState = { nextRuns: { nightly: new Date(0).toISOString(), later: new Date(0).toISOString() }, runs: [original, confirmed] };
+    fs.writeFileSync(store.file, JSON.stringify(raw, null, 2));
+    const reopened = new Store(directory);
+    assert.deepEqual(reopened.data.scheduledState.runs.map((run) => run.status), ['unknown', 'failed']);
+    assert.equal(reopened.data.scheduledState.runs[0].retryBlocked, true);
+    assert.equal(reopened.data.scheduledState.runs[1].retryBlocked, false);
+    const migratedRaw = JSON.parse(fs.readFileSync(reopened.file, 'utf8'));
+    assert.equal(migratedRaw.scheduledState.runs[0].status, 'unknown');
+    assert.equal(migratedRaw.scheduledState.runs[0].retryBlocked, true);
+    assert.equal(new Store(directory).data.scheduledState.runs[0].status, 'unknown', 'Reopening retains the durable migration');
+    let calls = 0; const titles = [];
+    const scheduler = schedulerFor(reopened, { now: () => current, create: async (input) => { calls++; titles.push(input.title); return { name: 'hq-0123456789ab' }; } });
+    scheduler.observe([]);
+    assert.equal(scheduler.runs().find((run) => run.id === original.id).status, 'unknown');
+    await scheduler.runDue();
+    assert.equal(calls, 1, 'A blocked legacy failure does not replay or starve later jobs');
+    assert.match(titles[0], /Later eligible job/);
+  });
+
   // A legacy running row has no owner marker. A fresh start is protected, but
   // the started-at lease bounds a restart without blocking other jobs.
   await withStore(async (store) => {
     let current = Date.parse('2026-01-01T00:00:00Z');
     const legacy = structuredClone(legacyScheduledState.runs.find((run) => run.id === 'legacy-running'));
+    delete legacy.launchId; // Original deployed-v1 rows had no launch identity.
     legacy.startedAt = new Date(current).toISOString();
     const later = { ...job, id: 'later', name: 'Later eligible job' };
     store.save('settings', validateSettings({ ...base(), scheduledJobs: [job, later] }));

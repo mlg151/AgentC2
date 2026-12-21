@@ -203,6 +203,11 @@ function validateCachedUnits(value) {
   }
   return cached;
 }
+function normalizeSaved(saved, current) {
+  const normalized = { ...saved, settings: validateSettings(saved.settings, current?.settings) };
+  if (saved.scheduledState !== undefined) normalized.scheduledState = validateScheduledState(saved.scheduledState || current?.scheduledState || { nextRuns: {}, runs: [] });
+  return normalized;
+}
 class Store extends EventEmitter {
   constructor(directory) {
     super();
@@ -212,10 +217,12 @@ class Store extends EventEmitter {
     if (fs.existsSync(this.file)) {
       // Do not silently overwrite an unreadable user's configuration.
       const saved = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-      this.data = { ...this.data, settings: validateSettings(saved.settings), workspace: validateWorkspace(saved.workspace), attention: Array.isArray(saved.attention) ? saved.attention.slice(-500) : [], attentionCursors: saved.attentionCursors || {}, deletedSessions: Array.isArray(saved.deletedSessions) ? saved.deletedSessions.slice(-10000).map((key) => text(key, 300)) : [], cleanupState: validateCleanupState(saved.cleanupState || this.data.cleanupState), scheduledState: validateScheduledState(saved.scheduledState || this.data.scheduledState), cachedUnits: validateCachedUnits(saved.cachedUnits || {}), exercises: Array.isArray(saved.exercises) ? saved.exercises.filter((item) => item?.version === 1 && /^[a-f0-9]{32}$/.test(item.id) && Array.isArray(item.contestants)).slice(0, 50) : [], flashResolved: Array.isArray(saved.flashResolved) ? saved.flashResolved.filter((id) => /^[a-f0-9]{32}$/.test(id)).slice(-1000) : [], loopState: saved.loopState && typeof saved.loopState === 'object' && !Array.isArray(saved.loopState) ? Object.fromEntries(Object.entries(saved.loopState).filter(([key, value]) => /^[A-Za-z0-9_-]{1,80}\/tmux:hq-[a-f0-9]{12}$/.test(key) && value && typeof value === 'object').slice(-500)) : {}, opOrderConflicts: saved.opOrderConflicts && typeof saved.opOrderConflicts === 'object' && !Array.isArray(saved.opOrderConflicts) ? Object.fromEntries(Object.entries(saved.opOrderConflicts).filter(([id, item]) => ID.test(id) && item?.id === id && ID.test(item.hostId || '') && typeof item.detail === 'string' && item.detail.length <= 300 && Number.isFinite(Date.parse(item.at || ''))).slice(-50)) : {} };
+      const normalized = normalizeSaved(saved, this.data);
+      this.data = { ...this.data, ...normalized, workspace: validateWorkspace(saved.workspace), attention: Array.isArray(saved.attention) ? saved.attention.slice(-500) : [], attentionCursors: saved.attentionCursors || {}, deletedSessions: Array.isArray(saved.deletedSessions) ? saved.deletedSessions.slice(-10000).map((key) => text(key, 300)) : [], cleanupState: validateCleanupState(saved.cleanupState || this.data.cleanupState), scheduledState: normalized.scheduledState || this.data.scheduledState, cachedUnits: validateCachedUnits(saved.cachedUnits || {}), exercises: Array.isArray(saved.exercises) ? saved.exercises.filter((item) => item?.version === 1 && /^[a-f0-9]{32}$/.test(item.id) && Array.isArray(item.contestants)).slice(0, 50) : [], flashResolved: Array.isArray(saved.flashResolved) ? saved.flashResolved.filter((id) => /^[a-f0-9]{32}$/.test(id)).slice(-1000) : [], loopState: saved.loopState && typeof saved.loopState === 'object' && !Array.isArray(saved.loopState) ? Object.fromEntries(Object.entries(saved.loopState).filter(([key, value]) => /^[A-Za-z0-9_-]{1,80}\/tmux:hq-[a-f0-9]{12}$/.test(key) && value && typeof value === 'object').slice(-500)) : {}, opOrderConflicts: saved.opOrderConflicts && typeof saved.opOrderConflicts === 'object' && !Array.isArray(saved.opOrderConflicts) ? Object.fromEntries(Object.entries(saved.opOrderConflicts).filter(([id, item]) => ID.test(id) && item?.id === id && ID.test(item.hostId || '') && typeof item.detail === 'string' && item.detail.length <= 300 && Number.isFinite(Date.parse(item.at || ''))).slice(-50)) : {} };
       this.data.onboardingComplete = saved.onboardingComplete !== false;
       this.data.openCodePresetMigrated = saved.openCodePresetMigrated === true;
       this.identity = this.fileIdentity();
+      const scheduledStateChanged = saved.scheduledState !== undefined && JSON.stringify(saved.scheduledState) !== JSON.stringify(this.data.scheduledState);
       if (!this.data.openCodePresetMigrated) {
         const presets = this.data.settings.presets;
         const hasOpenCode = presets.some((preset) => preset.provider === 'opencode');
@@ -230,6 +237,9 @@ class Store extends EventEmitter {
           this.update({ openCodePresetMigrated: true });
         }
       }
+      // Normalization is a migration, not just an in-memory view. Persist it
+      // before any scheduler can claim or replay a legacy run.
+      if (scheduledStateChanged) this.update({ scheduledState: this.data.scheduledState });
     } else {
       this.data.openCodePresetMigrated = true;
       this.identity = null;
@@ -248,7 +258,11 @@ class Store extends EventEmitter {
   save(key, value) {
     // Direct settings writers use the same setup-completion semantics as the
     // service settings path, including isolated profile restoration.
-    this.update(key === 'settings' ? { settings: value, onboardingComplete: true } : { [key]: value });
+    if (key === 'settings') this.update((data) => ({
+      settings: value && typeof value === 'object' && value.scheduledJobs === undefined && data.settings?.scheduledJobs !== undefined ? { ...value, scheduledJobs: data.settings.scheduledJobs } : value,
+      onboardingComplete: true,
+    }));
+    else this.update({ [key]: value });
     return value;
   }
   update(patch, source) {
@@ -263,6 +277,7 @@ class Store extends EventEmitter {
     try {
       const data = { ...this.data };
       const current = this.fileIdentity();
+      let reloaded = false;
       if (current !== null && current !== this.identity) {
         // Another process wrote since this process last saw the file:
         // refresh the sections the patch does not touch instead of trusting
@@ -271,8 +286,10 @@ class Store extends EventEmitter {
         // survive an update that does not carry the section.
         try {
           const saved = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-          for (const key of Object.keys(saved)) {
-            if (functional || !Object.hasOwn(patch, key)) data[key] = saved[key];
+          const normalized = normalizeSaved(saved, data);
+          reloaded = true;
+          for (const key of Object.keys(normalized)) {
+            if (functional || !Object.hasOwn(patch, key)) data[key] = normalized[key];
           }
         } catch {
           // An unreadable main file keeps the cached data (the deployed
@@ -280,12 +297,14 @@ class Store extends EventEmitter {
         }
       }
       const changes = functional ? patch(data) : patch;
-      if (functional && changes == null) {
+      if (functional && changes == null && !reloaded) {
         this.data = data;
         this.identity = current;
         return;
       }
-      const next = { ...data, ...changes };
+      // A no-op still persists a successful external normalization. Otherwise
+      // an omitted legacy field would return on the next restart as a clear.
+      const next = { ...data, ...(changes || {}) };
       const temporary = this.file + '.tmp';
       fs.writeFileSync(temporary, JSON.stringify(next, null, 2), { mode: 0o600 });
       fs.renameSync(temporary, this.file);

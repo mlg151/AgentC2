@@ -200,6 +200,9 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
       let output = '';
       let errors = '';
       let settled = false;
+      // ENOENT is pre-dispatch only when spawn never produced a PID. A later
+      // ENOENT from an owned child remains uncertain and must not be replayed.
+      const preDispatch = (error) => !dispatched || (error?.code === 'ENOENT' && child.pid === undefined);
       // Snapshot and bootstrap transfers include the helper plus megabytes of
       // context. Keep them bounded without treating them as short SSH probes.
       const deadlineMs = payload.request?.prepareProvider ? 330000 : payload.action === 'cleanup_delete' && payload.provider === 'antigravity' ? 300000 : embedded ? 120000 : 40000;
@@ -222,15 +225,15 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
       child.stdin.on('error', (error) => {
         if (settled) return;
         settled = true; clearTimeout(timeout);
-        if (dispatched) markUncertain(error); else markBeforeMutation(error);
+        if (preDispatch(error)) markBeforeMutation(error); else markUncertain(error);
         reject(error);
       });
       child.on('error', (error) => {
         if (!settled) {
           settled = true; clearTimeout(timeout);
           const failure = host.kind === 'local' && error.code === 'ENOENT' ? new Error('Local execution requires Python 3.10+ and tmux. Install them on this computer (inside the default WSL distribution on Windows), then retry.', { cause: error }) : error;
-          if (dispatched) markUncertain(failure);
-          else markBeforeMutation(failure);
+          if (preDispatch(error)) markBeforeMutation(failure);
+          else markUncertain(failure);
           reject(failure);
         }
       });
@@ -253,7 +256,8 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
       catch (cause) {
         if (settled) return;
         settled = true; clearTimeout(timeout);
-        reject(markUncertain(cause));
+        if (preDispatch(cause)) markBeforeMutation(cause); else markUncertain(cause);
+        reject(cause);
       }
     });
   }
@@ -333,41 +337,56 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
   function completeOnboarding() { store.completeOnboarding(); return true; }
 
   async function saveSettings(input, expectedRevision, source) {
+    const originalJobs = JSON.stringify(store.data.settings.scheduledJobs);
+    const inputJobs = input?.scheduledJobs;
+    const explicitClear = Array.isArray(inputJobs) && inputJobs.length === 0;
+    const unchangedJobs = !explicitClear && inputJobs !== undefined && JSON.stringify(inputJobs) === originalJobs;
     if (deletionFlights.size || renameFlights.size) throw new Error('Wait for session deletion or renaming before changing settings');
     if (cleanup.isBusy()) throw new Error('Wait for history cleanup before changing settings');
     await inventoryFlight;
     await healthFlight;
-    if (expectedRevision && expectedRevision !== fingerprint(store.data.settings)) throw Object.assign(new Error('Configuration changed before persistence; review again'), { beforeMutation: true });
     if (terminals.opening.size) throw new Error('Wait for terminal connections before changing settings');
-    // Legacy clients omit scheduledJobs; retain the current jobs rather than
-    // interpreting an omitted field as an explicit request to delete them.
-    const settings = validateSettings(input, store.data.settings);
-    for (const order of settings.opOrders) {
-      if (!order.enabled) continue;
-      const previous = store.data.settings.opOrders?.find((item) => item.id === order.id);
-      if (source !== 'peer-sync' && (!previous?.enabled || JSON.stringify(previous) !== JSON.stringify(order))) throw new Error('Preview and enroll changed OpOrders before enabling sync');
-    }
-    for (const record of terminals.sessions.values()) {
-      const oldHost = getHost(record.hostId);
-      const nextHost = settings.hosts.find((h) => h.id === record.hostId);
-      if (!nextHost || !nextHost.enabled || connectionKey(nextHost) !== connectionKey(oldHost)) throw new Error('Close this host’s terminal tabs on every device before changing its connection settings');
-    }
-    for (const record of chats.sessions.values()) {
-      const oldHost = getHost(record.hostId);
-      const nextHost = settings.hosts.find((host) => host.id === record.hostId);
-      if (!nextHost || !nextHost.enabled || connectionKey(nextHost) !== connectionKey(oldHost)) throw new Error('Close this host’s chat views on every device before changing its connection settings');
-    }
-    for (const h of settings.hosts) {
-      const old = store.data.settings.hosts.find((item) => item.id === h.id);
-      if (!old || connectionKey(old) !== connectionKey(h)) { hostCache.delete(h.id); healthCache.delete(h.id); cpuSamples.delete(h.id); gpuProbedAt.delete(h.id); }
-    }
-    const retained = Object.fromEntries(Object.entries(store.data.cachedUnits).filter(([hostId]) => {
-      const old = store.data.settings.hosts.find((host) => host.id === hostId);
-      const next = settings.hosts.find((host) => host.id === hostId);
-      return old && next && connectionKey(next) === connectionKey(old);
-    }));
-    const result = settings;
-    store.update({ settings, cachedUnits: retained, onboardingComplete: true }, source);
+    let result;
+    store.update((data) => {
+      const latest = data.settings;
+      if (expectedRevision && expectedRevision !== fingerprint(latest)) throw Object.assign(new Error('Configuration changed before persistence; review again'), { beforeMutation: true });
+      if (!expectedRevision && unchangedJobs && JSON.stringify(latest.scheduledJobs) !== originalJobs) throw Object.assign(new Error('Configuration changed before persistence; review again'), { beforeMutation: true });
+      // Validate against the locked latest settings. Legacy clients may omit
+      // scheduledJobs; only an explicit array (including []) clears them.
+      const settings = validateSettings(input, latest);
+      const getLatestHost = (id) => {
+        const host = latest.hosts.find((item) => item.id === id);
+        if (!host || !host.enabled) throw new Error('Host is unavailable. Enable it in Settings.');
+        return host;
+      };
+      for (const order of settings.opOrders) {
+        if (!order.enabled) continue;
+        const previous = latest.opOrders?.find((item) => item.id === order.id);
+        if (source !== 'peer-sync' && (!previous?.enabled || JSON.stringify(previous) !== JSON.stringify(order))) throw new Error('Preview and enroll changed OpOrders before enabling sync');
+      }
+      for (const record of terminals.sessions.values()) {
+        const oldHost = getLatestHost(record.hostId);
+        const nextHost = settings.hosts.find((h) => h.id === record.hostId);
+        if (!nextHost || !nextHost.enabled || connectionKey(nextHost) !== connectionKey(oldHost)) throw new Error('Close this host’s terminal tabs on every device before changing its connection settings');
+      }
+      for (const record of chats.sessions.values()) {
+        const oldHost = getLatestHost(record.hostId);
+        const nextHost = settings.hosts.find((host) => host.id === record.hostId);
+        if (!nextHost || !nextHost.enabled || connectionKey(nextHost) !== connectionKey(oldHost)) throw new Error('Close this host’s chat views on every device before changing its connection settings');
+      }
+      for (const h of settings.hosts) {
+        const old = latest.hosts.find((item) => item.id === h.id);
+        if (!old || connectionKey(old) !== connectionKey(h)) { hostCache.delete(h.id); healthCache.delete(h.id); cpuSamples.delete(h.id); gpuProbedAt.delete(h.id); }
+      }
+      const retained = Object.fromEntries(Object.entries(data.cachedUnits || {}).filter(([hostId]) => {
+        const old = latest.hosts.find((host) => host.id === hostId);
+        const next = settings.hosts.find((host) => host.id === hostId);
+        return old && next && connectionKey(next) === connectionKey(old);
+      }));
+      result = settings;
+      return { settings, cachedUnits: retained, onboardingComplete: true };
+    }, source);
+    const settings = result;
     for (const order of settings.opOrders) if (!order.enabled) { opOrderSynced.delete(order.id); opOrderAttempts.delete(order.id); opOrderConflicts.delete(order.id); }
     for (const id of opOrderConflicts.keys()) if (!store.data.settings.opOrders.some((order) => order.id === id)) opOrderConflicts.delete(id);
     if (JSON.stringify(Object.fromEntries(opOrderConflicts)) !== JSON.stringify(store.data.opOrderConflicts)) store.save('opOrderConflicts', Object.fromEntries(opOrderConflicts));

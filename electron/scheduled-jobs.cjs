@@ -92,7 +92,7 @@ function validateScheduledJob(job, hosts, presets) {
   return { id: job.id, name, hostId: job.hostId, presetId: job.presetId, prompt, enabled: Boolean(job.enabled), schedule: validateSchedule(job.schedule) };
 }
 function validDate(value) { return typeof value === 'string' && Number.isFinite(Date.parse(value)); }
-function activeRun(run) { return ['running', 'unknown', 'uncertain'].includes(run.status) || run.retryBlocked === true; }
+function activeRun(run) { return ['running', 'unknown', 'uncertain'].includes(run.status) || run.retryBlocked === true || (run.status === 'failed' && run.retryBlocked === undefined); }
 function trimRuns(runs) {
   const historyLimit = Math.max(0, 200 - runs.filter(activeRun).length);
   let history = 0;
@@ -109,9 +109,10 @@ function validateScheduledState(value) {
     if (!run || typeof run !== 'object' || Array.isArray(run) || !ID.test(run.id) || !ID.test(run.jobId) || !ID.test(run.hostId) || !PROVIDERS.includes(run.provider) || !['running', 'unknown', 'uncertain', 'completed', 'failed'].includes(run.status) || !validDate(run.startedAt) || (run.finishedAt !== null && !validDate(run.finishedAt)) || (run.exitCode !== null && (!Number.isInteger(run.exitCode) || run.exitCode < 0 || run.exitCode > 255)) || (run.durationMs !== null && (!Number.isSafeInteger(run.durationMs) || run.durationMs < 0)) || (run.sessionKey !== null && (typeof run.sessionKey !== 'string' || run.sessionKey.length > 300)) || (run.launchId !== undefined && !/^[a-f0-9]{32}$/.test(run.launchId)) || (run.retryBlocked !== undefined && typeof run.retryBlocked !== 'boolean') || (run.launching !== undefined && typeof run.launching !== 'boolean') || (run.launchLeaseUntil !== undefined && !validDate(run.launchLeaseUntil))) throw new Error('Invalid saved scheduled job run');
     // Older workers could persist a failed create without recording whether
     // dispatch was certain. Without an explicit classification there is no
-    // confirmation to distinguish that case from a lost response, so fail
-    // closed for retry even when a session key was persisted.
-    const legacyUncertain = run.status === 'failed' && run.launchId && run.retryBlocked === undefined;
+    // confirmation to distinguish pre-dispatch failure from a lost response,
+    // even when no launch ID or session key was persisted. An explicit
+    // retryBlocked value (including false) is the trusted classification.
+    const legacyUncertain = run.status === 'failed' && run.retryBlocked === undefined;
     return { id: run.id, jobId: run.jobId, jobName: text(run.jobName, 100), hostId: run.hostId, provider: run.provider, sessionKey: run.sessionKey, status: legacyUncertain ? 'unknown' : run.status, exitCode: run.exitCode, startedAt: run.startedAt, finishedAt: run.finishedAt, durationMs: run.durationMs, error: text(run.error || '', 500), ...(run.launchId === undefined ? {} : { launchId: run.launchId }), ...(legacyUncertain ? { retryBlocked: true } : run.retryBlocked === undefined ? {} : { retryBlocked: run.retryBlocked }), ...(run.launching && !legacyUncertain ? { launching: true } : {}), ...(run.launchLeaseUntil && !legacyUncertain ? { launchLeaseUntil: run.launchLeaseUntil } : {}) };
   });
   if (runs.filter((run) => !activeRun(run)).length > 200) throw new Error('Invalid saved scheduled job state');
@@ -283,7 +284,7 @@ function createScheduledJobs({ store, events, create, inventory, getHost, now = 
         const leaseEnds = run.launchLeaseUntil ? Date.parse(run.launchLeaseUntil) : Date.parse(run.startedAt) + LAUNCH_LEASE_MS;
         // Legacy running rows have no marker; their start time is the only
         // lease evidence. Explicit owner leases still protect fresh peer work.
-        const launchCandidate = run.launching === true || (run.status === 'running' && !run.sessionKey && run.launchId);
+        const launchCandidate = run.launching === true || (run.status === 'running' && !run.sessionKey);
         const staleLaunch = launchCandidate && currentMs >= leaseEnds && !flights.has(run.jobId);
         if (!session && staleLaunch) {
           const recovered = { ...run, status: 'uncertain', exitCode: null, finishedAt: new Date(currentMs).toISOString(), durationMs: Math.max(0, currentMs - Date.parse(run.startedAt)), error: 'Scheduled launch was interrupted; inspect the session inventory before retrying', retryBlocked: true, launching: false, launchLeaseUntil: undefined };
@@ -293,9 +294,9 @@ function createScheduledJobs({ store, events, create, inventory, getHost, now = 
         // The persisted flight marker, like the launch ID fallback for older
         // state, prevents another process from treating an in-flight create as
         // a confirmed absence. Session evidence still reconciles the run.
-        const launchInFlight = !staleLaunch && (run.launching === true || (flights.has(run.jobId) && ['running', 'unknown'].includes(run.status)) || (run.status === 'running' && !run.sessionKey && run.launchId));
+        const launchInFlight = !staleLaunch && (run.launching === true || (flights.has(run.jobId) && ['running', 'unknown'].includes(run.status)) || (run.status === 'running' && !run.sessionKey));
         if (!session && launchInFlight && !['uncertain', 'failed'].includes(run.status)) return run;
-        const unknownLaunch = run.status === 'unknown' && run.retryBlocked && run.launchId;
+        const unknownLaunch = run.status === 'unknown' && run.retryBlocked;
         if (!session && (['uncertain', 'failed'].includes(run.status) || unknownLaunch)) return run;
         if (!session) {
           const failed = { ...run, status: 'failed', exitCode: null, finishedAt: new Date(currentMs).toISOString(), durationMs: Math.max(0, currentMs - Date.parse(run.startedAt)), error: 'Scheduled run has no session in the latest inventory; inspect before retrying', retryBlocked: true, launching: false, launchLeaseUntil: undefined };

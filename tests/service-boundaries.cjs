@@ -1,5 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const path = require('node:path');
+const { Store } = require('../electron/config.cjs');
 const { serviceFixture } = require('./fixtures/service-boundaries.cjs');
 const { contract } = require('../electron/chat-protocol.cjs');
 const { managedNameForLaunch } = require('../electron/scheduled-jobs.cjs');
@@ -62,7 +64,19 @@ async function transport() {
       await assert.rejects(service.worktrees('default'), /Invalid response|Remote action failed|Helper rejected operation/);
     }
     fixture.setHandler((request) => { request.child.emit('error', Object.assign(Error('Python missing'), { code: 'ENOENT' })); request.child.emit('close', 1); });
-    await assert.rejects(service.worktrees('local'), /Local execution requires Python/);
+    await assert.rejects(service.worktrees('local'), (error) => {
+      assert.match(error.message, /Local execution requires Python/);
+      assert.equal(error.beforeMutation, true, 'ENOENT without a child PID is a pre-dispatch spawn failure');
+      assert.notEqual(error.uncertain, true);
+      return true;
+    });
+    await assert.rejects(service.worktrees('default'), (error) => {
+      assert.match(error.message, /Python missing/);
+      assert.equal(error.beforeMutation, true);
+      assert.notEqual(error.uncertain, true);
+      return true;
+    });
+    fixture.setHandler((request) => { request.child.pid = 123; request.child.emit('error', Object.assign(Error('Python missing'), { code: 'ENOENT' })); request.child.emit('close', 1); });
     await assert.rejects(service.worktrees('default'), (error) => {
       assert.match(error.message, /Python missing/);
       assert.equal(error.uncertain, true, 'A post-dispatch child error is uncertain');
@@ -321,6 +335,40 @@ async function scheduledLaunchSafety() {
   } finally { fixture.close(); }
 }
 
+async function spawnFailureLaunch() {
+  const job = { id: 'nightly', name: 'Nightly fixture', hostId: 'default', presetId: 'codex', prompt: 'Run the fixture checks.', enabled: true, schedule: { type: 'interval', minutes: 60 } };
+  const fixture = serviceFixture((store) => {
+    store.save('settings', { ...store.data.settings, scheduledJobs: [job] });
+    store.save('scheduledState', { nextRuns: { nightly: new Date(0).toISOString() }, runs: [] });
+  });
+  const { service } = fixture;
+  try {
+    service.chats.capabilities = async () => [{ provider: 'codex', status: 'supported' }];
+    let creates = 0;
+    fixture.setHandler((request) => {
+      if (request.payload.action === 'create') {
+        creates++;
+        request.child.emit('error', Object.assign(new Error('spawn executable missing'), { code: 'ENOENT' }));
+        request.child.emit('close', 1);
+        return;
+      }
+      request.respond(request.payload.action === 'inventory' ? { user: 'fixture', sessions: [] } : {});
+    });
+    await service.scheduledJobs.runDue();
+    let run = service.scheduledJobs.runs()[0];
+    assert.equal(creates, 1);
+    assert.equal(run.status, 'failed', 'A spawn failure is confirmed before dispatch');
+    assert.equal(run.retryBlocked, false, 'A pre-dispatch failure is retryable');
+    assert.notEqual(run.status, 'uncertain');
+    service.store.data.scheduledState.nextRuns.nightly = new Date(0).toISOString();
+    await service.scheduledJobs.runDue();
+    run = service.scheduledJobs.runs()[0];
+    assert.equal(creates, 2, 'Confirmed pre-dispatch failure may be retried');
+    assert.equal(run.status, 'failed');
+    assert.equal(run.retryBlocked, false);
+  } finally { fixture.close(); }
+}
+
 async function legacySettingsPreservation() {
   const job = { id: 'nightly', name: 'Nightly fixture', hostId: 'default', presetId: 'codex', prompt: 'Run the fixture checks.', enabled: true, schedule: { type: 'interval', minutes: 60 } };
   const fixture = serviceFixture((store) => store.save('settings', { ...store.data.settings, scheduledJobs: [job] }));
@@ -336,6 +384,37 @@ async function legacySettingsPreservation() {
     clear.scheduledJobs = [];
     await service.saveSettings(clear);
     assert.deepEqual(service.store.data.settings.scheduledJobs, [], 'An explicit empty array still clears jobs');
+    const withJobs = structuredClone(service.store.data.settings);
+    withJobs.scheduledJobs = [job];
+    await service.saveSettings(withJobs);
+    const stale = structuredClone(service.store.data.settings);
+    delete stale.scheduledJobs;
+    const second = new Store(path.dirname(service.store.file));
+    const secondClear = structuredClone(second.data.settings);
+    secondClear.scheduledJobs = [];
+    second.save('settings', secondClear);
+    const afterStaleSave = await service.saveSettings(stale);
+    assert.deepEqual(afterStaleSave.scheduledJobs, [], 'A stale omitted-field save cannot resurrect cleared jobs');
+    assert.deepEqual(JSON.parse(fs.readFileSync(service.store.file, 'utf8')).settings.scheduledJobs, []);
+    const restore = structuredClone(service.store.data.settings);
+    restore.scheduledJobs = [job];
+    await service.saveSettings(restore);
+    const staleFull = structuredClone(service.store.data.settings);
+    const third = new Store(path.dirname(service.store.file));
+    const thirdClear = structuredClone(third.data.settings);
+    thirdClear.scheduledJobs = [];
+    third.save('settings', thirdClear);
+    await assert.rejects(service.saveSettings(staleFull), /Configuration changed/, 'An unchanged stale job array conflicts instead of resurrecting jobs');
+    assert.deepEqual(JSON.parse(fs.readFileSync(service.store.file, 'utf8')).settings.scheduledJobs, []);
+    await service.saveSettings({ ...service.store.data.settings, scheduledJobs: [] });
+    const adding = new Store(path.dirname(service.store.file));
+    const added = structuredClone(adding.data.settings);
+    added.scheduledJobs = [job];
+    adding.save('settings', added);
+    const explicitClear = structuredClone(service.store.data.settings);
+    explicitClear.scheduledJobs = [];
+    await service.saveSettings(explicitClear);
+    assert.deepEqual(JSON.parse(fs.readFileSync(service.store.file, 'utf8')).settings.scheduledJobs, [], 'An explicit empty array remains a clear across a concurrent add');
   } finally { fixture.close(); }
 }
 
@@ -370,4 +449,4 @@ async function settingsGuards() {
   } finally { fixture.close(); }
 }
 
-(async () => { await health(); await transport(); await previews(); await launchAdmission(); await permissionsAndDiffs(); await scheduledLaunchSafety(); await legacySettingsPreservation(); await settingsGuards(); console.log('PASS service health coalescing/deltas/GPU freshness/channel evidence, reconnect uncertainty, scoped host/launch/permission/diff admission, active-view settings guards, legacy scheduled-job preservation, child errors/exit races, bounded helper output/timeouts, embedded payloads, read-only cached previews, bounded mixed chat/terminal history search, and scheduled dispatch retry protection'); })().catch((error) => { console.error(error); process.exitCode = 1; });
+(async () => { await health(); await transport(); await previews(); await launchAdmission(); await permissionsAndDiffs(); await scheduledLaunchSafety(); await spawnFailureLaunch(); await legacySettingsPreservation(); await settingsGuards(); console.log('PASS service health coalescing/deltas/GPU freshness/channel evidence, reconnect uncertainty, scoped host/launch/permission/diff admission, active-view settings guards, legacy scheduled-job preservation, child errors/exit races, bounded helper output/timeouts, embedded payloads, read-only cached previews, bounded mixed chat/terminal history search, and scheduled dispatch retry protection'); })().catch((error) => { console.error(error); process.exitCode = 1; });
