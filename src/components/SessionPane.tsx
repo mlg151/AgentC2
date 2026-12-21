@@ -90,7 +90,6 @@ export function SessionPane({ session, visible, primary, focused, slot, callsign
     const off = window.agentHQ?.onDevUrls((key, urls) => { if (key === session.key && !cancelled) setDevUrls(urls); });
     return () => { cancelled = true; off?.(); };
   }, [session.key]);
-  useEffect(() => { previewOpenRef.current = previewOpen; }, [previewOpen]);
   useEffect(() => {
     previewTargetRef.current = previewTarget;
     previewCanRef.current = canPreview;
@@ -101,7 +100,7 @@ export function SessionPane({ session, visible, primary, focused, slot, callsign
   const showError = useCallback((cause: unknown) => setError(String(cause)), []);
   async function showPreview(raw = previewUrl) {
     const target = previewTarget;
-    if (!target || !window.agentHQ || !canPreview || !previewOpen || previewBusy) return;
+    if (!target || !window.agentHQ || !canPreview || !previewOpenRef.current || previewBusy) return;
     const request = ++previewRequest.current;
     setPreviewBusy(true); setError('');
     try {
@@ -116,9 +115,10 @@ export function SessionPane({ session, visible, primary, focused, slot, callsign
     }
   }
   function togglePreview() {
-    previewOpenRef.current = !previewOpen;
+    const next = !previewOpenRef.current;
+    previewOpenRef.current = next;
     invalidatePreview();
-    setPreviewOpen((value) => !value);
+    setPreviewOpen(next);
   }
   function editPreviewUrl(value: string) {
     setPreviewUrl(value);

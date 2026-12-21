@@ -105,6 +105,29 @@ const { preview } = require('vite');
     assert.notEqual(await page.frameLocator('.dev-preview iframe').locator('#preview-count').innerText(), beforeReload);
     assert.equal(await page.evaluate(() => window.qa.previewCalls.length), callsBeforeReload + 1);
 
+    const rapidUrl = 'http://localhost:4173/rapid-toggle';
+    await urlInput.fill(rapidUrl);
+    await page.evaluate(() => {
+      const pane = document.querySelector('.session-pane');
+      const hide = [...pane.querySelectorAll('button')].find((button) => button.textContent?.includes('Hide preview'));
+      hide.click(); hide.click();
+      pane.querySelector('form.dev-preview-controls').requestSubmit();
+    });
+    await page.waitForFunction(() => document.querySelector('.dev-preview iframe')?.getAttribute('src')?.includes('/rapid-toggle'));
+    assert.equal(await pane.locator('.dev-preview').count(), 1, 'Same-task double hide must leave preview open');
+    assert.equal(await pane.locator('.dev-preview iframe').getAttribute('src'), `http://127.0.0.1:${fixturePort}/rapid-toggle`);
+    assert.deepEqual(await page.evaluate(() => window.qa.previewCalls.at(-1)), ['terminal-handle', rapidUrl, false]);
+    await pane.getByRole('button', { name: 'Hide preview', exact: true }).click();
+    await page.evaluate(() => {
+      const pane = document.querySelector('.session-pane');
+      const show = [...pane.querySelectorAll('button')].find((button) => button.textContent?.includes('Preview'));
+      show.click(); show.click();
+    });
+    await pane.getByRole('button', { name: 'Preview', exact: true }).waitFor();
+    assert.equal(await pane.locator('.dev-preview').count(), 0, 'Same-task double show must leave preview closed');
+    await pane.getByRole('button', { name: 'Preview', exact: true }).click();
+    await pane.locator('.dev-preview').waitFor();
+
     await pane.getByRole('button', { name: 'Hide preview', exact: true }).click();
     assert.equal(await pane.locator('.dev-preview').count(), 0);
     assert.equal(await pane.locator('.terminal-panel.is-attached').count(), 1);

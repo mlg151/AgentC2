@@ -62,6 +62,29 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   assert.equal(view.all().some((node) => node.type === 'iframe'), false);
   view.close();
 
+  const rapidCalls = [];
+  api.openDevUrl = async (id, url, external) => {
+    rapidCalls.push([id, url, external]);
+    return `http://127.0.0.1:3000${new URL(url).pathname}`;
+  };
+  view = pane({ session: { canAttach: true } }); await view.flush();
+  view.button('Preview').props.onClick(); view.render();
+  const rapidUrl = 'http://localhost:3000/rapid-toggle';
+  view.find((node) => node.type === 'input' && node.props?.['aria-label'] === 'Preview URL').props.onChange({ target: { value: rapidUrl } }); view.render();
+  const hidePreview = view.button('Hide preview').props.onClick;
+  hidePreview(); hidePreview();
+  view.find((node) => node.type === 'form' && node.props?.className === 'dev-preview-controls').props.onSubmit({ preventDefault() {} });
+  await view.flush(); await view.flush();
+  assert.equal(view.all().some((node) => node.type === 'section' && node.props?.className === 'dev-preview'), true, 'Same-task double hide must leave preview open');
+  assert.equal(view.find((node) => node.type === 'iframe').props.src, 'http://127.0.0.1:3000/rapid-toggle');
+  assert.deepEqual(rapidCalls.at(-1), ['terminal-handle', rapidUrl, false]);
+  view.button('Hide preview').props.onClick(); view.render();
+  const showPreview = view.button('Preview').props.onClick;
+  showPreview(); showPreview(); view.render();
+  assert.equal(view.all().some((node) => node.type === 'section' && node.props?.className === 'dev-preview'), false, 'Same-task double show must leave preview closed');
+  assert.equal(view.all().some((node) => node.type === 'iframe'), false);
+  view.close();
+
   let resolveStalePreview;
   api.openDevUrl = () => new Promise((resolve) => { resolveStalePreview = resolve; });
   view = pane({ session: { canAttach: true } }); await view.flush();
