@@ -206,6 +206,11 @@
       "group": "core"
     },
     {
+      "id": "onboarding",
+      "file": "tests/onboarding.cjs",
+      "group": "core"
+    },
+    {
       "id": "remote-boundaries-python",
       "file": "tests/remote-boundaries.py",
       "group": "linux-python"
@@ -434,6 +439,16 @@
       "id": "situation",
       "file": "tests/situation.cjs",
       "group": "core"
+    },
+    {
+      "id": "mission-board",
+      "file": "tests/mission-board.cjs",
+      "group": "core"
+    },
+    {
+      "id": "mission-board.ui.e2e",
+      "file": "tests/mission-board.ui.e2e.cjs",
+      "group": "linux-web"
     },
     {
       "id": "reconnect",

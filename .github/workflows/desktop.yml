@@ -163,6 +163,8 @@ jobs:
           # Only protected main pushes and release tags receive signing credentials.
           CSC_LINK: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && matrix.platform == 'win' && secrets.WIN_CSC_LINK || '' }}
           CSC_KEY_PASSWORD: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && matrix.platform == 'win' && secrets.WIN_CSC_KEY_PASSWORD || '' }}
+          LINUX_GPG_PRIVATE_KEY: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && matrix.platform == 'linux' && secrets.LINUX_GPG_PRIVATE_KEY || '' }}
+          LINUX_GPG_KEY_PASSWORD: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && matrix.platform == 'linux' && secrets.LINUX_GPG_KEY_PASSWORD || '' }}
           TARGET_PLATFORM: ${{ matrix.platform }}
           TARGET_ARCH: ${{ matrix.arch }}
         run: |
@@ -192,6 +194,9 @@ jobs:
             release/*.exe
             release/*.AppImage
             release/*.deb
+            release/*.dmg
+            release/*.zip
+            release/*.asc
             release/*.blockmap
             release/latest*.yml
             release/*-signing.txt
@@ -205,6 +210,56 @@ jobs:
             test-results/
           if-no-files-found: ignore
           retention-days: 14
+
+  # Legacy Electron releases still need native Developer ID packages. Rust
+  # releases use the signed Rust candidates below and skip this legacy job.
+  electron-macos:
+    name: Legacy macOS Electron installer (${{ matrix.arch }})
+    needs: [release-plan]
+    if: needs.release-plan.outputs.rust == 'false'
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    runs-on: ${{ matrix.arch == 'x64' && 'macos-15-intel' || 'macos-15' }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+          architecture: ${{ matrix.arch }}
+      - name: Verify native runner architecture
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: node -e "if(process.arch !== process.env.TARGET_ARCH) throw Error('Native runner architecture mismatch')"
+      - run: npm ci
+      - name: Build optimized release renderer
+        env:
+          AGENTC2_COVERAGE: '0'
+        run: npm run build
+      - name: Package and sign native application
+        shell: bash
+        env:
+          CSC_LINK: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && secrets.MAC_CSC_LINK || '' }}
+          CSC_KEY_PASSWORD: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && secrets.MAC_CSC_KEY_PASSWORD || '' }}
+          APPLE_ID: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && secrets.APPLE_ID || '' }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && secrets.APPLE_TEAM_ID || '' }}
+        run: node scripts/package-native.cjs --mac --"${{ matrix.arch }}" --publish never
+      - name: Upload signed macOS packages
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: AgentC2-mac-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            release/*.dmg
+            release/*.zip
+            release/*.blockmap
+            release/latest-mac*.yml
+            release/*-signing.txt
 
   linux-ssh:
     name: Isolated Linux SSH regressions
@@ -1074,7 +1129,7 @@ jobs:
     name: Quality gate
     timeout-minutes: 5
     if: always()
-    needs: [release-plan, desktop, linux-ssh, linux-cleanup, coverage, rust-platforms, rust-packaged-native, rust-linux-candidate, rust-macos-candidate, android, companion-coverage]
+    needs: [release-plan, desktop, electron-macos, linux-ssh, linux-cleanup, coverage, rust-platforms, rust-packaged-native, rust-linux-candidate, rust-macos-candidate, android, companion-coverage]
     runs-on: [self-hosted, Linux, X64, agentc2]
     steps:
       - uses: actions/checkout@v7.0.1

@@ -11,12 +11,14 @@ assert.ok(fs.existsSync(file), 'Phone workflows need a typed companion API adapt
   const calls = [], listeners = new Map();
   const client = { request: async (...args) => { calls.push(args); return args[0] === 'state:get' ? { settings: {}, metadata: { key: { notes: 'shared' } }, attention: [] } : args; }, on: (event, listener) => { listeners.set(event, listener); return () => listeners.delete(event); } };
   const api = exports.createCompanionApi(client);
+  const desktopOnly = ['discoverOnboarding', 'verifyOnboarding', 'completeOnboarding'];
   const preload = fs.readFileSync(path.resolve(__dirname, '../electron/preload.cjs'), 'utf8');
   for (const [, name, parameters, channel] of preload.matchAll(/(\w+): \(([^\n]*?)\) => ipcRenderer.invoke\('([^']+)'/g)) {
-    if (['getState', 'saveWorkspace', 'readClipboard', 'readClipboardForTerminal', 'writeClipboard', 'terminalMenu'].includes(name)) continue;
+    if (['getState', 'saveWorkspace', 'readClipboard', 'readClipboardForTerminal', 'writeClipboard', 'terminalMenu', ...desktopOnly].includes(name)) continue;
     const args = parameters ? parameters.split(',').map((_, index) => `arg${index}`) : [];
     assert.deepEqual(await api[name](...args), [channel, ...args], name);
   }
+  for (const name of desktopOnly) assert.equal(api[name], undefined, `${name} remains desktop-only`);
   assert.deepEqual(await api.getState(), { settings: {}, attention: [], workspace: { tabs: [], selectedKey: null, splitKey: null, metadata: { key: { notes: 'shared' } } } });
   assert.equal(api.platform, 'android');
   assert.equal(await api.readClipboard(), clipboard);

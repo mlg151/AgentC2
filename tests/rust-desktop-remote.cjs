@@ -732,6 +732,7 @@ for label, role, action in json.loads(sys.argv[2]):
       feed.listen(0, '127.0.0.1', resolve);
     });
     let oldWindow;
+    let updatedWindow;
     try {
       writeFileSync(path.join(app, 'resources', 'app-update.yml'), JSON.stringify({
         provider: 'generic', url: `http://127.0.0.1:${feed.address().port}`,
@@ -761,6 +762,7 @@ for label, role, action in json.loads(sys.argv[2]):
         const candidate = mappedWindow();
         return candidate && /"agentc2-rust"/.test(run('xprop', '-id', candidate, 'WM_CLASS')) && candidate;
       });
+      updatedWindow = window;
       updaterDesktopPid = Number(xdotool('getwindowpid', window));
       assert.equal(await appImageChecksum(binary), sha512);
       await until('Rust AppImage serves the existing pairing after the updater restart', async () =>
@@ -768,8 +770,13 @@ for label, role, action in json.loads(sys.argv[2]):
       assert.equal(await get('/api/v1/state'), 401);
       assert.equal((await health()).bootId, worker.bootId);
       if (process.env.AGENTC2_PREVIEW_REQUIRE_UPDATES === '1') {
+        // Wait for the asynchronous toolbar controls before using OCR coordinates.
+        await locate(window, 'Remote access');
+        await locate(window, 'Session cleanup');
+        xdotool('windowactivate', '--sync', window);
         await click(window, 'Updates');
         await locate(window, 'Application updates');
+        await locate(window, `Installed version: ${version}`);
         writeFileSync(path.join(evidence, 'native-signed-updates.png'), screen(window));
         shortcut(window, 'Escape');
         console.log('PASS installed Rust AppImage exposes the native signed update dialog');
@@ -780,7 +787,8 @@ for label, role, action in json.loads(sys.argv[2]):
       console.log('PASS published Electron AppImage downloads and verifies Rust, replaces the installed image, and restarts with the existing pairing and worker');
     } catch (error) {
       try {
-        if (oldWindow && visible(oldWindow)) writeFileSync(path.join(evidence, 'appimage-update-failure.png'), screen(oldWindow));
+        const window = updatedWindow || oldWindow;
+        if (window && visible(window)) writeFileSync(path.join(evidence, 'appimage-update-failure.png'), screen(window));
       } catch { /* The window may have closed during the update. */ }
       throw error;
     } finally {

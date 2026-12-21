@@ -7,6 +7,7 @@ const a = { argument: 'a' }, b = { argument: 'b' }, c = { argument: 'c' };
 const routes = [
   ['metadata:update', 'service.updateMetadata', [a, b]],
   ['peer-sync:status', 'peer.status', []], ['peer-sync:save', 'peer.configure', [a]], ['peer-sync:pair', 'peer.pair', []], ['peer-sync:connect', 'peer.connect', [a]], ['peer-sync:revoke', 'peer.revoke', [a]], ['peer-sync:pull-tabs', 'peer.pullTabs', [a]],
+  ['onboarding:discover', 'service.onboarding.discover', []], ['onboarding:verify', 'service.onboarding.verify', [a]], ['onboarding:complete', 'service.completeOnboarding', []],
   ['oporder:preview', 'service.previewOpOrder', [a]], ['oporder:enroll', 'service.enrollOpOrder', [a, b]], ['sitrep:preview', 'service.previewSitrep', [a], [desktop, a]], ['sitrep:launch', 'service.launchSitrep', [a], [desktop, a]], ['github:request', 'service.github', [a]],
   ['specops:list', 'service.specops.list', []], ['specops:definition', 'service.specops.definition', []], ['specops:configure', 'service.specops.configure', [a]], ['specops:launch', 'service.specops.launch', [a]], ['specops:control', 'service.specops.control', [a, b]],
   ['centcom:state', 'service.centcom.state', []], ['centcom:configure', 'service.centcom.configure', [a]], ['centcom:start', 'service.centcom.start', [a]], ['centcom:submit', 'service.centcom.submit', [a]], ['centcom:interrupt', 'service.centcom.interrupt', []], ['centcom:pause', 'service.centcom.pause', [a]], ['centcom:reset', 'service.centcom.resetSession', []], ['centcom:decide-directive', 'service.centcom.decideDirective', [a, b]], ['centcom:decide-all-directives', 'service.centcom.decideAllDirectives', [a]], ['centcom:apply-automation', 'service.centcom.applyAutomation', [a, b]],
@@ -60,6 +61,10 @@ async function routing() {
   assert.deepEqual(f.invoke('remote:tailscale'), { installed: true });
   for (const [choice, result] of [[undefined, null], [0, 'copy'], [1, 'paste'], [3, 'latest']]) { f.menuChoice = choice; assert.equal(await f.invoke('terminal:menu', true), result); }
   assert.equal(f.invoke('state:get').peerEpoch, 0);
+  assert.equal(f.invoke('state:get').onboardingRequired, false, 'Legacy state does not force onboarding');
+  f.service.store.data.onboardingComplete = false;
+  assert.equal(f.invoke('state:get').onboardingRequired, true);
+  delete f.service.store.data.onboardingComplete;
   f.invoke('settings:save', a, 0); f.invoke('workspace:save', a, 0);
   f.peer.emit('applied', { workspace: b });
   assert.equal(f.invoke('state:get').peerEpoch, 1);
