@@ -90,6 +90,8 @@ export interface FlashRequest { id: string; name: string; provider: 'claude'; to
 export interface CleanupPolicy { hostId: string; provider: Exclude<Provider, 'terminal'>; enabled: boolean; days: number }
 export interface ScheduledJob { id: string; name: string; hostId: string; presetId: string; prompt: string; enabled: boolean; schedule: { type: 'interval'; minutes: number } | { type: 'cron'; expression: string } }
 export interface ScheduledRun { id: string; jobId: string; jobName: string; hostId: string; provider: Exclude<Provider, 'terminal'>; sessionKey: string | null; status: 'running' | 'unknown' | 'uncertain' | 'completed' | 'failed'; exitCode: number | null; startedAt: string; finishedAt: string | null; durationMs: number | null; error: string; launchId?: string; retryBlocked?: boolean; launching?: boolean; launchLeaseUntil?: string }
+export interface OnboardingDiscovery { hosts: HostConfig[]; local: HostConfig; omitted: number }
+export interface OnboardingReport { host: HostConfig; error?: string; tmux: { status: string; detail?: string }; python: { status: string; version: string | null }; providers: { id: Exclude<Provider, 'terminal'>; commands: string[]; status: string; path: string | null }[] }
 export interface Settings { hosts: HostConfig[]; presets: LaunchPreset[]; notifications: boolean; cleanup?: CleanupPolicy[]; roe?: { version: 1; hostDefaults: Record<string, RoeProfile> }; opOrders?: OpOrder[]; scheduledJobs?: ScheduledJob[] }
 export interface CleanupInput { hostId: string; provider: Exclude<Provider, 'terminal'>; days: number; ids?: string[]; allowPinned?: boolean }
 export interface CleanupItem { key: string; id: string; provider: Provider; title: string; eligible: boolean; reason: string; bytes: number | null; updatedAt: string | null; files: string[]; estimated: boolean; missing?: boolean }
@@ -298,8 +300,12 @@ export interface AgentHQApi {
   installUpdate(): Promise<AppUpdate>;
   onUpdateState(callback: (state: AppUpdate) => void): () => void;
   readonly platform: string;
-  getState(): Promise<{ settings: Settings; workspace: Workspace; attention: AttentionItem[] }>;
+  getState(): Promise<{ settings: Settings; workspace: Workspace; attention: AttentionItem[]; onboardingRequired?: boolean }>;
   saveSettings(settings: Settings): Promise<Settings>;
+  // Desktop-only onboarding must not become a companion RPC capability.
+  discoverOnboarding?(): Promise<OnboardingDiscovery>;
+  verifyOnboarding?(hosts: HostConfig[]): Promise<OnboardingReport[]>;
+  completeOnboarding?(): Promise<boolean>;
   previewOpOrder(order: OpOrder): Promise<OpOrderPreview>;
   enrollOpOrder(order: OpOrder, revision: string): Promise<Settings>;
   previewSitrep(input: SitrepPreviewInput): Promise<SitrepPreview>;

@@ -104,6 +104,8 @@ try {
   assert.equal(pinned.setSessionPinned('host/tmux:one', true), true);
   assert.equal(pinned.data.workspace.metadata['host/tmux:one'].pinned, true);
   const store = reopen();
+  assert.equal(store.completeOnboarding(), true);
+  assert.equal(new Store(directory).data.onboardingComplete, true);
   for (const [host, sessions] of [['bad!', []], ['host', {}]]) assert.throws(() => store.cacheUnits(host, sessions), /host inventory/);
   store.cacheUnits('host', [chat]);
   const cachedBytes = fs.readFileSync(file, 'utf8'); store.cacheUnits('host', [chat]); assert.equal(fs.readFileSync(file, 'utf8'), cachedBytes);

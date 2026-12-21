@@ -25,7 +25,7 @@ async function mainFixture(options = {}) {
   }
   const data = { workspace: { metadata: {} }, settings: { notifications: true }, attention: [{ id: 'old' }] };
   state.record = {};
-  const service = methods('service', { events: new EventEmitter(), store: { data }, ...Object.fromEntries(['terminals', 'chats', 'cleanup', 'scheduledJobs', 'specops', 'centcom', 'exercises', 'tunnels'].map((key) => [key, methods('service.' + key, { handles: new Map() })])) });
+  const service = methods('service', { events: new EventEmitter(), store: { data }, onboarding: methods('service.onboarding'), ...Object.fromEntries(['terminals', 'chats', 'cleanup', 'scheduledJobs', 'specops', 'centcom', 'exercises', 'tunnels'].map((key) => [key, methods('service.' + key, { handles: new Map() })])) });
   state.service = service;
   const peer = methods('peer', new EventEmitter());
   const gateway = methods('gateway', { data: { enabled: Boolean(options.remoteEnabled) }, sockets: new Map([[1, 'socket-one'], [2, 'socket-two']]) });

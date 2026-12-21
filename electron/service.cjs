@@ -4,6 +4,7 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { sshBinary } = require('./platform.cjs');
 const { localCommand, connectionKey, localPayload } = require('./local.cjs');
+const { discoverSshHosts, verifyOnboarding } = require('./onboarding.cjs');
 const { EventEmitter } = require('node:events');
 const pty = require('node-pty');
 const { Store, validateSettings, resolveRoeProfile, validateRoeLaunch, validateSessionPin, validateSessionTitle } = require('./config.cjs');
@@ -39,6 +40,7 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
 
 
   const store = new Store(directory);
+  const onboarding = { discover: () => discoverSshHosts({ home }), verify: (hosts) => verifyOnboarding(hosts) };
   const attention = new Attention(store);
   const loopBreaker = new LoopBreaker(store);
   for (const fault of loopBreaker.faults()) if (['pending', 'attempted'].includes(fault.status)) loopBreaker.record(fault.sessionKey, 'unknown', 'Application restarted before the interrupt result was recorded');
@@ -328,6 +330,8 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
     },
   });
 
+  function completeOnboarding() { store.completeOnboarding(); return true; }
+
   async function saveSettings(input, expectedRevision, source) {
     if (deletionFlights.size || renameFlights.size) throw new Error('Wait for session deletion or renaming before changing settings');
     if (cleanup.isBusy()) throw new Error('Wait for history cleanup before changing settings');
@@ -361,7 +365,7 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
       return old && next && connectionKey(next) === connectionKey(old);
     }));
     const result = settings;
-    store.update({ settings, cachedUnits: retained }, source);
+    store.update({ settings, cachedUnits: retained, onboardingComplete: true }, source);
     for (const order of settings.opOrders) if (!order.enabled) { opOrderSynced.delete(order.id); opOrderAttempts.delete(order.id); opOrderConflicts.delete(order.id); }
     for (const id of opOrderConflicts.keys()) if (!store.data.settings.opOrders.some((order) => order.id === id)) opOrderConflicts.delete(id);
     if (JSON.stringify(Object.fromEntries(opOrderConflicts)) !== JSON.stringify(store.data.opOrderConflicts)) store.save('opOrderConflicts', Object.fromEntries(opOrderConflicts));
@@ -812,6 +816,6 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
   routeCommanderCommands(chats, centcom);
   events.on('commander:chat-evidence', (record, chatEvents) => { void centcom.observeChat(record, chatEvents).catch((error) => console.error('CENTCOM chat observation failed:', error.message)); });
   events.on('inventory:updated', (snapshot) => { void centcom.observe(snapshot)?.catch((error) => console.error('CENTCOM observation failed:', error.message)); });
-  return { centcom, specops, github, store, events, terminals, chats, tunnels, cleanup, exercises, scheduledJobs, inventory, health, create, worktrees, flashQueue, flashDecide, archiveWorktree, checkpointRequest, diffRequest, previewSitrep, launchSitrep, action, deleteSession, interruptFaults, resetFault, renameSession, loopBreaker, uploadClipboardImage, uploadCompanionImage, devUrls, openDevUrl, saveSettings, previewOpOrder, enrollOpOrder, saveWorkspace, updateMetadata, setSessionPinned, acknowledge, terminalPreviews, searchHistory, hostId: (id) => getHost(id).id };
+  return { centcom, specops, github, store, events, terminals, chats, tunnels, cleanup, exercises, scheduledJobs, inventory, health, create, worktrees, flashQueue, flashDecide, archiveWorktree, checkpointRequest, diffRequest, previewSitrep, launchSitrep, action, deleteSession, interruptFaults, resetFault, renameSession, loopBreaker, uploadClipboardImage, uploadCompanionImage, devUrls, openDevUrl, onboarding, completeOnboarding, saveSettings, previewOpOrder, enrollOpOrder, saveWorkspace, updateMetadata, setSessionPinned, acknowledge, terminalPreviews, searchHistory, hostId: (id) => getHost(id).id };
 }
 module.exports = { createService };
