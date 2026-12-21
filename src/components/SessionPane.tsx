@@ -34,14 +34,15 @@ export function SessionPane({ session, visible, primary, focused, slot, callsign
   const [previewBusy, setPreviewBusy] = useState(false);
   const previewTarget = isChat ? session.key : terminalId;
   const canPreview = Boolean(previewTarget) && !session.stale && Boolean(window.agentHQ);
-  const previewTargetRef = useRef<string | null>(null);
+  const previewTargetRef = useRef<string | null>(previewTarget);
   const previewCanRef = useRef(canPreview);
   const previewOpenRef = useRef(previewOpen);
   const previewRequest = useRef(0);
-  previewTargetRef.current = previewTarget;
-  previewCanRef.current = canPreview;
-  previewOpenRef.current = previewOpen;
   const idRef = useRef<string | null>(null);
+  function invalidatePreview() {
+    previewRequest.current += 1;
+    setPreviewBusy(false);
+  }
   useEffect(() => {
     if (isChat || !wanted || !session.canAttach || !window.agentHQ) return;
     let cancelled = false;
@@ -56,6 +57,8 @@ export function SessionPane({ session, visible, primary, focused, slot, callsign
       cancelled = true;
       if (connection) void window.agentHQ?.closeTerminal(connection);
       idRef.current = null; setTerminalId(null);
+      previewTargetRef.current = null; previewCanRef.current = false;
+      invalidatePreview();
     };
   }, [isChat, wanted, attempt, session.id, session.hostId, session.canAttach]);
   useEffect(() => {
@@ -66,29 +69,45 @@ export function SessionPane({ session, visible, primary, focused, slot, callsign
   useEffect(() => window.agentHQ?.onTerminalExit((id, code) => {
     if (id !== idRef.current) return;
     idRef.current = null; setTerminalId(null); setWanted(false);
-    previewRequest.current += 1; setPreviewBusy(false);
+    previewTargetRef.current = null; previewCanRef.current = false;
+    invalidatePreview();
     void window.agentHQ?.closeTerminal(id);
     setError(`Terminal connection closed (${code}). Reattach to reconnect.`);
   }), []);
+  useEffect(() => {
+    const off = window.agentHQ?.onInventory?.((next) => {
+      const current = next.sessions.find((item) => item.key === session.key);
+      if (!current || current.stale || Boolean(current.canAttach) !== Boolean(session.canAttach) || current.hostId !== session.hostId || current.transport !== session.transport) {
+        previewCanRef.current = false;
+        invalidatePreview();
+      }
+    });
+    return () => off?.();
+  }, [session.key, session.canAttach, session.hostId, session.transport]);
   useEffect(() => {
     let cancelled = false;
     void window.agentHQ?.devUrls(session.key).then((urls) => { if (!cancelled) setDevUrls(urls); }).catch(() => {});
     const off = window.agentHQ?.onDevUrls((key, urls) => { if (key === session.key && !cancelled) setDevUrls(urls); });
     return () => { cancelled = true; off?.(); };
   }, [session.key]);
+  useEffect(() => { previewOpenRef.current = previewOpen; }, [previewOpen]);
   useEffect(() => {
-    previewRequest.current += 1;
-    setPreviewBusy(false); setPreviewSrc(''); setPreviewReload(0);
+    previewTargetRef.current = previewTarget;
+    previewCanRef.current = canPreview;
+    invalidatePreview();
+    setPreviewSrc(''); setPreviewReload(0);
+    return () => { previewRequest.current += 1; };
   }, [previewTarget, canPreview]);
   const showError = useCallback((cause: unknown) => setError(String(cause)), []);
   async function showPreview(raw = previewUrl) {
     const target = previewTarget;
-    if (!target || !window.agentHQ || !canPreview || previewBusy) return;
+    if (!target || !window.agentHQ || !canPreview || !previewOpen || previewBusy) return;
     const request = ++previewRequest.current;
     setPreviewBusy(true); setError('');
     try {
       const mapped = await window.agentHQ.openDevUrl(target, raw, false);
       if (previewRequest.current !== request || previewTargetRef.current !== target || !previewCanRef.current || !previewOpenRef.current) return;
+      previewOpenRef.current = true;
       setPreviewUrl(raw); setPreviewSrc(mapped); setPreviewReload((value) => value + 1); setPreviewOpen(true);
     } catch (cause) {
       if (previewRequest.current === request && previewTargetRef.current === target && previewCanRef.current && previewOpenRef.current) showError(cause);
@@ -97,10 +116,8 @@ export function SessionPane({ session, visible, primary, focused, slot, callsign
     }
   }
   function togglePreview() {
-    if (previewOpen) {
-      previewRequest.current += 1;
-      setPreviewBusy(false);
-    }
+    previewOpenRef.current = !previewOpen;
+    invalidatePreview();
     setPreviewOpen((value) => !value);
   }
   function editPreviewUrl(value: string) {
@@ -133,7 +150,7 @@ export function SessionPane({ session, visible, primary, focused, slot, callsign
       {session.kind === 'conversation' ? <button className="toolbar-button danger" disabled={session.stale || busy} onClick={() => onDeleteHistory(session)}><Trash2 size={14} />Delete history</button> : null}
       {isManagedSession(session) ? <button className="toolbar-button" disabled={session.stale || session.missing || busy} aria-expanded={renameOpen} onClick={() => { setRenameInput(session.title); setRenameOpen((value) => !value); }}>{renameOpen ? 'Cancel rename' : 'Rename'}</button> : null}
       {session.canInterrupt && !isChat ? <button className="toolbar-button" disabled={session.stale || busy} onClick={() => void window.agentHQ?.interrupt(session.id, session.hostId).catch(showError)}><Zap size={15} />Interrupt</button> : null}
-      {session.canAttach && !isChat ? <button className="toolbar-button" disabled={!terminalId || busy} onClick={() => setWanted(false)}><Link2Off size={15} />Detach</button> : null}
+      {session.canAttach && !isChat ? <button className="toolbar-button" disabled={!terminalId || busy} onClick={() => { previewTargetRef.current = null; previewCanRef.current = false; invalidatePreview(); setWanted(false); }}><Link2Off size={15} />Detach</button> : null}
       {session.canStop && !isChat ? <button className="toolbar-button danger" disabled={session.stale || busy} onClick={() => void stop()}><Square size={14} />Stop</button> : null}
       {isManagedSession(session) ? <button className="toolbar-button danger" disabled={session.stale || session.missing || busy} onClick={() => onDeleteSession(session)}><Trash2 size={14} />Delete session</button> : null}
       {session.worktreeOperation ? <button className="toolbar-button" aria-pressed={diffOpen} onClick={onToggleDiff}>{diffOpen ? 'Hide diff' : 'Diff'}</button> : null}

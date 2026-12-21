@@ -16,7 +16,11 @@ assert.ok(fs.existsSync(file), 'Phone workflows need a typed companion API adapt
   for (const [, name, parameters, channel] of preload.matchAll(/(\w+): \(([^\n]*?)\) => ipcRenderer.invoke\('([^']+)'/g)) {
     if (['getState', 'saveWorkspace', 'readClipboard', 'readClipboardForTerminal', 'writeClipboard', 'terminalMenu', ...desktopOnly].includes(name)) continue;
     const args = parameters ? parameters.split(',').map((_, index) => `arg${index}`) : [];
-    assert.deepEqual(await api[name](...args), [channel, ...args], name);
+    const expected = name === 'openDevUrl' ? [channel, ...args.slice(0, 2)] : [channel, ...args];
+    assert.deepEqual(await api[name](...args), expected, name);
+  }
+  for (const external of [undefined, false, true]) {
+    assert.deepEqual(await api.openDevUrl('handle', 'http://localhost:3000', external), ['tunnel:open', 'handle', 'http://localhost:3000'], 'legacy native preview RPC keeps exactly two arguments');
   }
   for (const name of desktopOnly) assert.equal(api[name], undefined, `${name} remains desktop-only`);
   assert.deepEqual(await api.getState(), { settings: {}, attention: [], workspace: { tabs: [], selectedKey: null, splitKey: null, metadata: { key: { notes: 'shared' } } } });

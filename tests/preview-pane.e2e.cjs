@@ -13,8 +13,10 @@ const { preview } = require('vite');
   const screenshots = process.env.AGENTC2_QA_SCREENSHOT_DIR || fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-preview-pane-'));
   fs.mkdirSync(screenshots, { recursive: true });
   let requests = 0;
+  const requestedUrls = [];
   fixtureServer = http.createServer((request, response) => {
     requests += 1;
+    requestedUrls.push(request.url);
     const escape = (value) => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
     response.setHeader('Content-Type', 'text/html; charset=utf-8');
     response.end(`<!doctype html><title>Preview fixture</title><h1>Remote development fixture</h1><p id="preview-path">${escape(request.url)}</p><p id="preview-count">${requests}</p>`);
@@ -37,7 +39,7 @@ const { preview } = require('vite');
       const inventoryListeners = new Set(), terminalExitListeners = new Set();
       const inventory = () => ({ hosts: [{ id: 'default', name: 'QA host', connected: true }], sessions: [session], attention: [], faults: [] });
       let workspace = { tabs: [session.key], selectedKey: session.key, splitKey: null, metadata: {} };
-      window.qa = { previewCalls: [], openTerminalCalls: 0, holdPreview: false, releasePreview: null };
+      window.qa = { previewCalls: [], openTerminalCalls: 0, holdPreview: false, releasePreview: null, rejectPreview: null };
       window.qa.setStale = (stale) => { const next = inventory(); if (stale) next.sessions = []; for (const listener of inventoryListeners) listener(next); };
       window.qa.exitTerminal = () => { for (const listener of terminalExitListeners) listener('terminal-handle', 1); };
       window.agentHQ = {
@@ -58,7 +60,7 @@ const { preview } = require('vite');
           window.qa.previewCalls.push([id, url, external]);
           if (window.qa.holdPreview) {
             window.qa.holdPreview = false;
-            await new Promise((resolve) => { window.qa.releasePreview = resolve; });
+            await new Promise((resolve, reject) => { window.qa.releasePreview = resolve; window.qa.rejectPreview = reject; });
           }
           const source = new URL(url);
           return `http://127.0.0.1:${port}${source.pathname}${source.search}${source.hash}`;
@@ -129,19 +131,54 @@ const { preview } = require('vite');
 
     await pane.getByRole('button', { name: 'Preview', exact: true }).click();
     await pane.locator('.dev-preview').waitFor();
+    await urlInput.fill('http://localhost:4173/hold-detach');
+    await page.evaluate(() => { window.qa.holdPreview = true; });
+    await pane.getByRole('button', { name: 'Load', exact: true }).click();
+    await page.waitForFunction(() => window.qa.previewCalls.some((call) => call[1].includes('/hold-detach')));
+    await page.evaluate(() => {
+      [...document.querySelectorAll('button')].find((button) => button.textContent?.includes('Detach'))?.click();
+      window.qa.releasePreview();
+    });
+    await page.waitForTimeout(100);
+    assert.equal(requestedUrls.includes('/hold-detach'), false, 'A same-task detach must not issue a delayed iframe GET');
+    assert.equal(await pane.locator('.dev-preview iframe').count(), 0, 'A same-task detach must reject a delayed iframe');
+    await pane.getByRole('button', { name: 'Hide preview', exact: true }).click();
+    await pane.getByRole('button', { name: 'Attach', exact: true }).click();
+    await pane.locator('.terminal-panel.is-attached').waitFor();
+
+    await pane.getByRole('button', { name: 'Preview', exact: true }).click();
+    await pane.locator('.dev-preview').waitFor();
     await urlInput.fill('http://localhost:4173/hold-stale');
     await page.evaluate(() => { window.qa.holdPreview = true; });
     await pane.getByRole('button', { name: 'Load', exact: true }).click();
     await page.waitForFunction(() => window.qa.previewCalls.some((call) => call[1].includes('/hold-stale')));
-    await page.evaluate(() => window.qa.setStale(true));
-    await pane.locator('.dev-preview-placeholder').waitFor();
-    assert.equal(await pane.getByRole('button', { name: 'Hide preview', exact: true }).isEnabled(), true);
-    await page.evaluate(() => window.qa.releasePreview());
+    await page.evaluate(() => {
+      window.qa.setStale(true);
+      window.qa.releasePreview();
+    });
     await page.waitForTimeout(100);
-    assert.equal(await pane.locator('.dev-preview iframe').count(), 0, 'A stale transition must reject a delayed iframe');
+    assert.equal(requestedUrls.includes('/hold-stale'), false, 'A same-task stale resolve must not issue a delayed iframe GET');
+    assert.equal(await pane.locator('.dev-preview iframe').count(), 0, 'A same-task stale resolve must reject a delayed iframe');
     assert.equal(await pane.getByRole('button', { name: 'Hide preview', exact: true }).isEnabled(), true);
     await pane.getByRole('button', { name: 'Hide preview', exact: true }).click();
     assert.equal(await pane.locator('.dev-preview').count(), 0);
+    await page.evaluate(() => window.qa.setStale(false));
+
+    await pane.getByRole('button', { name: 'Preview', exact: true }).click();
+    await pane.locator('.dev-preview').waitFor();
+    await urlInput.fill('http://localhost:4173/hold-stale-reject');
+    await page.evaluate(() => { window.qa.holdPreview = true; });
+    await pane.getByRole('button', { name: 'Load', exact: true }).click();
+    await page.waitForFunction(() => window.qa.previewCalls.some((call) => call[1].includes('/hold-stale-reject')));
+    await page.evaluate(() => {
+      window.qa.setStale(true);
+      window.qa.rejectPreview(new Error('Late stale preview refusal'));
+    });
+    await page.waitForTimeout(100);
+    assert.equal(requestedUrls.includes('/hold-stale-reject'), false, 'A same-task stale rejection must not issue a delayed iframe GET');
+    assert.equal(await pane.locator('.dev-preview iframe').count(), 0, 'A same-task stale rejection must not show a late iframe');
+    assert.equal(await pane.locator('.pane-error').count(), 0, 'A same-task stale rejection must not show a late error');
+    await pane.getByRole('button', { name: 'Hide preview', exact: true }).click();
     await page.evaluate(() => window.qa.setStale(false));
 
     await pane.getByRole('button', { name: 'Preview', exact: true }).click();
