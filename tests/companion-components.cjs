@@ -367,6 +367,12 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   assert(buttonLabels(restrictedSettings).includes('Hosts'));
   for (const label of ['OpOrders', 'Remote access', 'Desktop sync', 'SPECOPS ranks and workflows']) assert.equal(buttonLabels(restrictedSettings).includes(label), false, `${label} must be hidden without its RPCs`);
   restrictedSettings.close();
+  const inspectorSettings = phoneComponent('../components/SettingsDialog.tsx', { ...settingsProps, capabilities: ['settings:save', 'project:inspect', 'project:save'] });
+  inspectorSettings.button('Project inspector').props.onClick(); inspectorSettings.render();
+  assert(inspectorSettings.all().some((node) => node.type?.name === 'ProjectInspector'));
+  inspectorSettings.render({ ...settingsProps, capabilities: ['settings:save'] });
+  assert(!inspectorSettings.all().some((node) => node.type?.name === 'ProjectInspector'), 'Removing inspector capabilities must restore the hosts section');
+  inspectorSettings.close();
   const legacySettings = phoneComponent('../components/SettingsDialog.tsx', settingsProps);
   for (const label of ['OpOrders', 'Remote access', 'Desktop sync', 'SPECOPS ranks and workflows']) assert(buttonLabels(legacySettings).includes(label), `${label} remains available to legacy Electron`);
   for (const [label, component] of [['OpOrders', 'OpOrdersSettings'], ['Desktop sync', 'PeerSyncSettings']]) {

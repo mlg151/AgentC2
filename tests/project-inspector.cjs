@@ -15,6 +15,8 @@ async function main() {
   const inspected = await api.inspectProject({ hostId: 'default', project: '/tmp/project', path: 'AGENTS.md' });
   assert.equal(inspected.hostId, 'default');
   assert.deepEqual(calls.pop(), { hostId: 'default', payload: { action: 'project_inspect', project: '/tmp/project', path: 'AGENTS.md' } });
+  await api.inspectProject({ hostId: 'default', project: '/tmp/project' });
+  assert.deepEqual(calls.pop(), { hostId: 'default', payload: { action: 'project_inspect', project: '/tmp/project' } });
   await api.inspectProject({ hostId: 'default', project: '/tmp/project', path: '.agents/skills/docs/SKILL.md' });
   assert.equal(calls.pop().payload.path, '.agents/skills/docs/SKILL.md');
   const saved = await api.saveProjectFile({ hostId: 'default', project: '/tmp/project', path: 'CLAUDE.md', content: 'Reviewed guidance', revision: 'a'.repeat(64) });
