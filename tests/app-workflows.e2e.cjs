@@ -8,9 +8,10 @@ const { createServer } = require('vite');
 const { defaults } = require('../electron/config.cjs');
 const { defaults: commanderDefaults } = require('../electron/centcom.cjs');
 const { installAppBridge } = require('./fixtures/app-bridge.cjs');
+const { startBrowserCoverage } = require('./fixtures/browser-coverage.cjs');
 const screenshots = process.env.AGENTC2_SUITE_ARTIFACTS || fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-app-workflows-'));
 const viteCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-vite-qa-'));
-let server, browser, page;
+let server, browser, page, stopCoverage;
 const errors = [];
 const call = (page, name) => page.evaluate((name) => window.qa.calls.filter((row) => row[0] === name), name);
 async function until(page, predicate) { await page.waitForFunction(predicate); }
@@ -26,10 +27,23 @@ async function closeDialog(page) { await page.keyboard.press('Escape'); await pa
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
     await context.addInitScript(installAppBridge, { settings, commander: commanderDefaults() });
     page = await context.newPage(); page.setDefaultTimeout(10000); page.setDefaultNavigationTimeout(60000); page.on('pageerror', (error) => { errors.push(error.message); fs.appendFileSync(path.join(screenshots, 'page-errors.log'), String(error.stack) + '\n'); });
+    stopCoverage = await startBrowserCoverage(page, 'app-workflows');
     page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
     await page.route('**/favicon.ico', (route) => route.fulfill({ status: 204 }));
     const url = `http://127.0.0.1:${server.httpServer.address().port}/`;
     await page.goto(url); await page.locator('.session-row').filter({ hasText: 'Alpha unit' }).waitFor();
+    await page.evaluate(() => {
+      window.qa.missions = undefined;
+      window.agentHQ.centcomState = undefined;
+      window.qa.emit('onInventory', window.qa.inventory());
+    });
+    await page.getByRole('button', { name: 'CENTCOM', exact: true }).waitFor({ state: 'detached' });
+    await page.evaluate(() => {
+      window.qa.missions = [];
+      delete window.agentHQ.centcomState;
+      window.qa.emit('onInventory', window.qa.inventory());
+    });
+    await page.getByRole('button', { name: 'CENTCOM', exact: true }).waitFor();
     // Simulate an old workspace tab, followed by the service's commander-free
     // inventory. A hidden internal session must not survive as a stale tab.
     await page.evaluate(() => {
@@ -195,6 +209,8 @@ async function closeDialog(page) { await page.keyboard.press('Escape'); await pa
 
     // Independent dashboard routes must reach the same workflows and retain
     // selection, pins, and errors when host state changes underneath them.
+    await stopCoverage?.();
+    stopCoverage = await startBrowserCoverage(page, 'app-workflows-navigation');
     await page.goto(url + '?scenario=dashboard-routes'); await page.locator('.session-row').first().waitFor();
     await command(page, 'n'); await dialog.getByRole('heading', { name: 'New session', exact: true }).waitFor(); await closeDialog(page);
     await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('button', { name: 'New session', exact: true }).click(); await closeDialog(page);
@@ -261,6 +277,8 @@ async function closeDialog(page) { await page.keyboard.press('Escape'); await pa
     await page.locator('.no-selection').getByRole('button', { name: 'New session', exact: true }).click(); await closeDialog(page);
     await page.screenshot({ path: path.join(screenshots, 'app-dashboard-routes-empty-workspace.png') });
 
+    await stopCoverage?.();
+    stopCoverage = await startBrowserCoverage(page, 'app-workflows-navigation');
     await page.goto(url + '?scenario=initial-events');
     await until(page, () => window.qa.calls.filter((row) => row[0] === 'getState').length >= 2);
     await page.evaluate(() => {
@@ -289,6 +307,8 @@ async function closeDialog(page) { await page.keyboard.press('Escape'); await pa
     assert.equal(await page.getByRole('textbox', { name: 'Session notes and handoff', exact: true }).inputValue(), 'Peer-synchronized fixture note');
     await page.screenshot({ path: path.join(screenshots, 'app-initial-pin-delete-peer-sync.png') });
 
+    await stopCoverage?.();
+    stopCoverage = await startBrowserCoverage(page, 'app-workflows-navigation');
     await page.goto(url + '?scenario=late-window'); await page.locator('.session-row').first().waitFor();
     await page.evaluate(() => { window.qa.emit('onOverwatchWindowState', { undocked: true }); window.qa.release('overwatchWindowState'); });
     await page.getByRole('button', { name: /OVERWATCH/ }).click(); await until(page, () => window.qa.calls.some((row) => row[0] === 'undockOverwatch'));
@@ -302,9 +322,13 @@ async function closeDialog(page) { await page.keyboard.press('Escape'); await pa
     await page.evaluate(() => window.qa.emit('onOverwatchSelect', window.qa.units[1].key));
     await until(page, () => window.qa.workspace.selectedKey === window.qa.units[1].key);
     await page.evaluate(() => window.qa.emit('onOverwatchSelect', 'missing-key'));
+    await stopCoverage?.();
+    stopCoverage = await startBrowserCoverage(page, 'app-workflows-navigation');
     await page.goto(url + '?scenario=failed-window');
     await page.getByRole('alert').filter({ hasText: 'Window fixture unavailable' }).waitFor();
     await page.getByRole('button', { name: 'Dismiss error', exact: true }).click();
+    await stopCoverage?.();
+    stopCoverage = await startBrowserCoverage(page, 'app-workflows-navigation');
     await page.goto(url + '?scenario=failed-initial');
     await until(page, () => window.qa.calls.filter((row) => row[0] === 'getState').length >= 2);
     await page.evaluate(() => window.qa.release('getState', true));
@@ -313,5 +337,5 @@ async function closeDialog(page) { await page.keyboard.press('Escape'); await pa
 
     assert.deepEqual(errors, []);
     console.log('PASS desktop roster/pane transitions, anchor swap/release, keyboard cycling/focus/zen, notes, clipboard/workspace/pin failures, settings recovery, real dialog routing, shortcut persistence, urgent/inbox/fault/Flash decisions, delayed launch/handoff acknowledgement, and initial/peer/window event races');
-  } catch (error) { if (page && !page.isClosed()) { await page.screenshot({ path: path.join(screenshots, 'app-workflows-failure.png') }).catch(() => {}); fs.writeFileSync(path.join(screenshots, 'failure-body.txt'), await page.locator('body').innerText().catch(() => 'Page unavailable')); } throw error; } finally { await browser?.close(); await server?.close(); fs.rmSync(viteCache, { recursive: true, force: true }); }
+  } catch (error) { if (page && !page.isClosed()) { await page.screenshot({ path: path.join(screenshots, 'app-workflows-failure.png') }).catch(() => {}); fs.writeFileSync(path.join(screenshots, 'failure-body.txt'), await page.locator('body').innerText().catch(() => 'Page unavailable')); } throw error; } finally { await stopCoverage?.(); await browser?.close(); await server?.close(); fs.rmSync(viteCache, { recursive: true, force: true }); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

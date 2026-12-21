@@ -359,9 +359,10 @@ export default function App() {
     setInbox(false); setWorkspace((current) => openInPane(current, session.key, situationFor(current).focusedPane)); return requestFocus(session.key);
   } });
   const exerciseHostId = hostFilter === 'all' ? settings?.hosts.find((host) => host.enabled)?.id || '' : hostFilter;
+  const haltedMissions = (inventory?.missions || []).filter((r) => r.state === 'halted');
 
   return <div className={`app-shell situation-room${situation.rosterCollapsed || situation.zen ? ' roster-hidden' : ''}${situation.zen ? ' is-zen' : ''}${situation.ligatures ? ' font-ligatures' : ''}`}>
-    {(inventory?.missions || []).filter((r) => r.state === 'halted').length ? <button className="specops-escalation" onClick={openSpecops}>Immediate Flash Traffic · [!HALT] {(inventory?.missions || []).filter((r) => r.state === 'halted').length} SPECOPS missions require arbitration</button> : null}
+    {haltedMissions.length ? <button className="specops-escalation" onClick={openSpecops}>Immediate Flash Traffic · [!HALT] {haltedMissions.length} SPECOPS missions require arbitration</button> : null}
     <SituationHeader onCentcom={window.agentHQ?.centcomState ? () => setShowCentcom(true) : undefined} centcomPendingCount={centcomPendingCount} onSpecops={openSpecops} inventory={inventory} readiness={readiness} missionStartedAt={situation.missionStartedAt} hosts={settings?.hosts || []} hostFilter={hostFilter} onHostFilter={setHostFilter} onSearch={() => setShowSwitcher(true)} onSettings={() => setShowSettings(true)} onNew={() => setDialog(null)} collapsed={situation.rosterCollapsed || situation.zen} onToggleRoster={() => changeSituation({ rosterCollapsed: !situation.rosterCollapsed, zen: false })} />
     {inventory?.missions?.some((r) => !['completed', 'cancelled'].includes(r.state)) ? <nav className="specops-progress" aria-label="SPECOPS stage progress">{inventory.missions.filter((r) => !['completed', 'cancelled'].includes(r.state)).map((r) => <button key={r.id} onClick={openSpecops}><strong>{r.repo}</strong> {r.workflow.stages.map((s) => s.id === r.stage ? `[*${s.id}*]` : `[${s.id}]`).join(' → ')}</button>)}</nav> : null}
     <div className="workspace" inert={showOverwatch && !overwatchUndocked}>

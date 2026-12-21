@@ -115,6 +115,30 @@ async function openBoard() {
       run.state = 'completed'; run.stage = 'COMPLETE'; run.error = '';
     }, terminalSpecopsOperationId);
 
+    await page.evaluate((id) => {
+      const run = window.qa.specopsRuns.find((item) => item.id === id);
+      run.state = 'running'; run.stage = 'implement'; run.error = '';
+    }, terminalSpecopsOperationId);
+    await terminalCard.filter({ hasText: 'ENG' }).waitFor();
+    const heldPollCount = await page.evaluate(() => {
+      window.qa.hold.listSpecops = true;
+      return window.qa.calls.filter((row) => row[0] === 'listSpecops').length;
+    });
+    await page.waitForFunction((count) => window.qa.calls.filter((row) => row[0] === 'listSpecops').length > count, heldPollCount);
+    await page.evaluate((id) => {
+      const mission = window.qa.missions.find((item) => item.id === id);
+      mission.state = 'completed'; mission.stage = 'COMPLETE'; mission.error = '';
+      window.qa.emit('onInventory', window.qa.inventory());
+    }, terminalSpecopsOperationId);
+    await terminalCard.filter({ hasText: 'DONE' }).waitFor();
+    await page.evaluate((id) => {
+      window.qa.release('listSpecops');
+      const run = window.qa.specopsRuns.find((item) => item.id === id);
+      run.state = 'completed'; run.stage = 'COMPLETE'; run.error = '';
+    }, terminalSpecopsOperationId);
+    await page.waitForTimeout(100);
+    assert.match(await terminalCard.innerText(), /DONE/, 'A held pre-inventory poll must not overwrite fresh missions');
+
     const specopsCard = board.locator(`[data-card-id="specops:${specopsOperationId}"]`);
     await page.evaluate((id) => {
       const run = window.qa.specopsRuns.find((item) => item.id === id);

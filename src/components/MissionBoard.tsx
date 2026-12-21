@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { AttentionItem, CreateInput, Inventory, Session, Settings, SpecopsRun } from '../types';
 import { missionColumns, missionCards, missionStatus, opOrderCreateInput, worktreeCreateInput, type BoardWorktree, type MissionCard, type MissionColumn } from '../missionBoard';
 
@@ -14,6 +14,7 @@ export function MissionBoard({ settings, inventory, attention, columns, onColumn
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [dragged, setDragged] = useState<string | null>(null);
+  const inventoryGeneration = useRef(0);
   const hostKey = settings.hosts.filter((host) => host.enabled).map((host) => `${host.id}:${host.target}`).join('|');
   useEffect(() => {
     let active = true;
@@ -26,16 +27,21 @@ export function MissionBoard({ settings, inventory, attention, columns, onColumn
     return () => { active = false; };
   }, [hostKey, inventory?.capturedAt]);
   useEffect(() => {
+    inventoryGeneration.current += 1;
+    setRuns(null);
+  }, [inventory]);
+  useEffect(() => {
     const api = window.agentHQ;
     if (!api?.listSpecops) return;
     const listSpecops = api.listSpecops.bind(api);
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {
+      const generation = inventoryGeneration.current;
       try {
         const records = await listSpecops();
-        if (active) setRuns(records);
-      } catch { if (active) setRuns(null); }
+        if (active && generation === inventoryGeneration.current) setRuns(records);
+      } catch { if (active && generation === inventoryGeneration.current) setRuns(null); }
       if (active) timer = setTimeout(() => void poll(), 2000);
     }
     void poll();

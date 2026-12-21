@@ -15,7 +15,8 @@ async function convertBrowser(entries, cwd) {
   const reports = [];
   for (const entry of entries) {
     const url = new URL(entry.url);
-    let file = url.protocol === 'file:' ? fileURLToPath(url) : path.join(cwd, decodeURIComponent(url.pathname));
+    const pathname = decodeURIComponent(url.pathname);
+    let file = url.protocol === 'file:' ? fileURLToPath(url) : pathname.startsWith('/@fs/') ? pathname.slice(4) : path.join(cwd, pathname);
     if (url.protocol !== 'file:' && !fs.existsSync(file) && fs.existsSync(path.join(cwd, 'dist', decodeURIComponent(url.pathname)))) file = path.join(cwd, 'dist', decodeURIComponent(url.pathname));
     if (!file.startsWith(`${cwd}${path.sep}`) || file.includes('/node_modules/') || !/\.[cm]?[jt]sx?$/.test(file)) continue;
     if (!entry.source) throw new Error(`Missing browser source mapping: ${entry.url}`);
