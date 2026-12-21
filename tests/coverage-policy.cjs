@@ -1,4 +1,6 @@
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { check, checkAcceptance, acceptanceMinimums, pythonSummary, declarationFiles } = require('../scripts/coverage.cjs');
@@ -52,6 +54,21 @@ const browser = normalize([entry, { ...entry, url: 'not a valid URL' }, { ...ent
 assert.equal(browser.result.length, 1);
 assert.deepEqual(browser['source-map-cache'][entry.url].data.sources, [source, path.resolve(__dirname, '../src/platform.ts')], 'Multi-source browser maps must use filesystem paths or C8 silently drops branch/function measurements');
 assert.deepEqual(normalize([{ ...entry, url: source }]), browser, 'Electron preload coverage may use a native path rather than a file URL');
+assert.deepEqual(normalize([{ ...entry, url: `https://fixture.invalid/@fs${source}` }]), browser, 'Vite @fs paths must remain eligible');
+const outsideDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-browser-outside-'));
+try {
+  const outside = path.join(outsideDirectory, 'outside.js');
+  fs.writeFileSync(outside, 'module.exports = 1;\n');
+  const repository = path.resolve(__dirname, '..');
+  const relative = path.relative(repository, outside).split(path.sep).join('/');
+  const encodedRelative = relative.split('/').map((part) => part === '..' ? '%2E%2E' : part).join('%2F');
+  const traversalUrl = `https://fixture.invalid/@fs${repository}/${encodedRelative}`;
+  const normalized = normalize([{ url: traversalUrl, source: 'module.exports = 1;\n', functions: [] }]);
+  assert.equal(normalized.result.length, 0, 'Encoded @fs traversal must not emit an outside file URL');
+  assert.deepEqual(normalized['source-map-cache'], {});
+} finally {
+  fs.rmSync(outsideDirectory, { recursive: true, force: true });
+}
 assert.throws(() => normalize([{ ...entry, source: undefined }]), /omitted the generated source/);
 const v8 = { result: [{ url: entry.url, functions: [
   { functionName: '', isBlockCoverage: true, ranges: [{ startOffset: 0, endOffset: 100, count: 1 }] },

@@ -82,12 +82,23 @@ assert.equal(baseline({ release: false, run: (args) => { assert.equal(args[1], '
     fs.writeFileSync(path.join(cwd, 'dist/assets/app.js'), 'module.exports = 1;\n');
     assert.ok((await convertBrowser([{ url: 'https://example.test/assets/app.js', source: 'module.exports = 1;\n', functions }], cwd))[path.join(cwd, 'dist/assets/app.js')]);
     assert.ok(await convertBrowser([{ url: `file://${cwd}/src/new.js`, source: 'module.exports = 1;\n', functions }], cwd));
+    assert.ok(await convertBrowser([{ url: `https://example.test/@fs${path.join(cwd, 'src/new.js')}`, source: 'module.exports = 1;\n', functions }], cwd));
     assert.equal(Object.keys(await convertBrowser([{ url: 'file:///outside.js' }, { url: 'https://example.test/@fs/outside.js', source: 'module.exports = 1;\n', functions }, { url: 'https://example.test/node_modules/x.js' }, { url: 'https://example.test/logo.png' }], cwd)).length, 0);
     const traversalCwd = path.join(cwd, 'repo');
     fs.mkdirSync(traversalCwd);
     fs.writeFileSync(path.join(cwd, 'outside.js'), 'module.exports = 1;\n');
     const traversalUrl = `https://example.test/@fs${traversalCwd}/%2E%2E%2Foutside.js`;
     assert.equal(Object.keys(await convertBrowser([{ url: traversalUrl, source: 'module.exports = 1;\n', functions }], traversalCwd)).length, 0);
+    for (const target of [`src/${path.basename(cwd)}.js`, `coverage/browser/${path.basename(cwd)}.js`]) {
+      const fallback = path.join(traversalCwd, target);
+      fs.mkdirSync(path.dirname(fallback), { recursive: true });
+      fs.writeFileSync(fallback, 'module.exports = 1;\n');
+      // The initial path is /<target> (missing), while the dist fallback is
+      // <traversalCwd>/<target> (present). Neither may be reached through @fs.
+      assert.equal(fs.existsSync(path.resolve(`/${target}`)), false);
+      const url = `https://example.test/@fs/tmp/repo/${'%2E%2E%2F'.repeat(4)}${target}`;
+      assert.equal(Object.keys(await convertBrowser([{ url, source: 'module.exports = 1;\n', functions }], traversalCwd)).length, 0, 'Outside @fs mappings must not use the dist fallback');
+    }
     await assert.rejects(convertBrowser([{ url: 'https://example.test/src/new.js' }], cwd), /Missing browser/);
     const nodeDir = path.join(cwd, 'coverage/node');
     fs.mkdirSync(nodeDir);

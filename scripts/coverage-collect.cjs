@@ -17,9 +17,14 @@ async function convertBrowser(entries, cwd) {
   for (const entry of entries) {
     const url = new URL(entry.url);
     const pathname = decodeURIComponent(url.pathname);
-    let file = url.protocol === 'file:' ? fileURLToPath(url) : pathname.startsWith('/@fs/') ? path.resolve(pathname.slice(4)) : path.resolve(path.join(root, pathname));
-    if (url.protocol !== 'file:' && !fs.existsSync(file) && fs.existsSync(path.join(root, 'dist', pathname))) file = path.resolve(path.join(root, 'dist', pathname));
+    const isFs = url.protocol !== 'file:' && pathname.startsWith('/@fs/');
+    let file = url.protocol === 'file:' ? fileURLToPath(url) : isFs ? path.resolve(pathname.slice(4)) : path.resolve(path.join(root, pathname));
     file = path.resolve(file);
+    if (url.protocol !== 'file:' && !file.startsWith(`${root}${path.sep}`)) continue;
+    if (url.protocol !== 'file:' && !isFs && !fs.existsSync(file)) {
+      const fallback = path.resolve(path.join(root, 'dist', pathname));
+      if (fallback.startsWith(`${root}${path.sep}`) && fs.existsSync(fallback)) file = fallback;
+    }
     if (!file.startsWith(`${root}${path.sep}`) || file.includes('/node_modules/') || !/\.[cm]?[jt]sx?$/.test(file)) continue;
     if (!entry.source) throw new Error(`Missing browser source mapping: ${entry.url}`);
     const converter = convert(file, 0, { source: entry.source });
