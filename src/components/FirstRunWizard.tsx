@@ -69,7 +69,6 @@ export function FirstRunWizard({ settings, onSave, onComplete, onClose }: { sett
           </div> : <p className="field-note">Waiting for prerequisite checks…</p>}
         </fieldset>;
       })}
-      {!candidates.length ? <p>No exact SSH host aliases were found. You can add hosts later in Settings.</p> : null}
     </div> : null}
     <p className="field-note">Provider checks report executable availability only; provider authentication remains on the execution host.</p>
     <div className="dialog-actions"><button className="button-secondary" disabled={busy} onClick={() => void skip()}>Skip for now</button><button className="button-secondary" disabled={busy || !candidates.length} onClick={() => void check(candidates)}>Check again</button><button className="button-primary" disabled={busy || !candidates.length} onClick={() => void finish()}>{busy ? 'Checking…' : 'Finish setup'}</button></div>

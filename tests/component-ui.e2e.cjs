@@ -7,12 +7,13 @@ const { createServer } = require('vite');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { startBrowserCoverage } = require('./fixtures/browser-coverage.cjs');
 const { defaults, validateSettings } = require('../electron/config.cjs');
 const { defaults: centcomDefaults, validateConfig } = require('../electron/centcom.cjs');
 const directory = process.env.AGENTC2_SUITE_ARTIFACTS || fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-component-ui-'));
 const settings = () => ({ ...defaults(), hosts: [{ id: 'alpha', name: 'Alpha', target: 'fixture-alpha', port: 22, enabled: true }, { id: 'beta', name: 'Beta', target: 'fixture-beta', port: 22, enabled: true }], cleanup: [{ hostId: 'alpha', provider: 'codex', enabled: false, days: 30 }], roe: { version: 1, hostDefaults: { alpha: 'gated' } } });
 const calls = [], errors = [], handlers = new Map();
-let browser, server;
+let browser, server, stopCoverage;
 async function mount(page, name, props) { await page.evaluate(({ name, props }) => window.qaMount(name, props), { name, props }); await page.getByRole('dialog').waitFor(); }
 async function until(check, label) { for (let i = 0; i < 100; i++) { if (await check()) return; await new Promise((resolve) => setTimeout(resolve, 20)); } throw Error(label); }
 const last = (name) => calls.findLast((call) => call[0] === name);
@@ -298,6 +299,121 @@ async function onboarding(page) {
   assert.equal(completed, true);
 }
 
+async function onboardingEdges(page) {
+  const local = { id: 'local', kind: 'local', name: 'This computer', target: 'localhost', port: 22, enabled: true, autoForward: false };
+  const remote = { id: 'ssh-alpha', kind: 'ssh', name: 'Alpha', target: 'alpha', port: 2222, enabled: true, autoForward: false };
+  const deferred = () => { let resolve, reject; const promise = new Promise((res, rej) => { resolve = res; reject = rej; }); return { promise, resolve, reject }; };
+  let discoveryHosts = [remote], discoveryError = '', verifyError = '', saveError = '', completeError = '';
+  let discoveryGate, verifyGate, reportPatch = {};
+  const report = (host, patch = {}) => ({
+    host,
+    tmux: { status: 'ok', detail: 'tmux 3.4', ...(patch.tmux || {}) },
+    python: { status: 'ok', version: '3.11.8', ...(patch.python || {}) },
+    providers: patch.providers || [{ id: 'codex', commands: ['codex'], status: 'present', path: '/usr/bin/codex' }],
+  });
+  handlers.set('discoverOnboarding', async () => {
+    if (discoveryError) throw Error(discoveryError);
+    if (discoveryGate) return discoveryGate.promise;
+    return { local, hosts: discoveryHosts };
+  });
+  handlers.set('verifyOnboarding', async (hosts) => {
+    if (verifyError) throw Error(verifyError);
+    if (verifyGate) return verifyGate.promise;
+    return hosts.map((host) => report(host, reportPatch));
+  });
+  handlers.set('saveSettings', async (input) => { if (saveError) throw Error(saveError); return input; });
+  handlers.set('completeOnboarding', async () => { if (completeError) throw Error(completeError); return true; });
+  const props = { settings: settings() };
+  const settle = () => page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
+  const mountReady = async (custom = props) => { await mount(page, 'onboarding', custom); await page.getByText(/tmux: ready/).first().waitFor(); };
+
+  discoveryHosts = [];
+  await mountReady();
+  assert.equal(await page.getByRole('checkbox', { name: 'Use This computer' }).isChecked(), true);
+  await close(page);
+  discoveryHosts = [remote];
+
+  reportPatch = { tmux: { detail: '' }, python: { version: null, status: 'unsupported' }, providers: [{ id: 'codex', commands: ['codex'], status: 'degraded', path: null }] };
+  await mountReady();
+  await page.getByText('tmux: ready', { exact: true }).first().waitFor();
+  await page.getByText(/Python: needs Python 3\.10\+ · needs Python 3\.10\+/).first().waitFor();
+  await page.getByText(/codex degraded/).first().waitFor();
+  await close(page);
+  reportPatch = {};
+
+  await mountReady();
+  verifyError = 'verify refused';
+  await page.getByRole('button', { name: 'Check again', exact: true }).click();
+  await page.getByRole('alert').filter({ hasText: 'verify refused' }).waitFor();
+  verifyError = '';
+  await close(page);
+
+  discoveryError = 'discovery refused';
+  await mount(page, 'onboarding', props);
+  await page.getByRole('alert').filter({ hasText: 'discovery refused' }).waitFor();
+  discoveryError = '';
+  await close(page);
+
+  saveError = 'save refused';
+  await mountReady();
+  await page.getByRole('button', { name: 'Finish setup', exact: true }).click();
+  await page.getByRole('alert').filter({ hasText: 'save refused' }).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Finish setup', exact: true }).isEnabled(), true);
+  saveError = '';
+  await close(page);
+
+  completeError = 'complete refused';
+  await mountReady();
+  await page.getByRole('button', { name: 'Skip for now', exact: true }).click();
+  await page.getByRole('alert').filter({ hasText: 'complete refused' }).waitFor();
+  completeError = '';
+  await close(page);
+
+  await mountReady();
+  await page.getByRole('checkbox', { name: 'Use Alpha' }).uncheck();
+  await page.getByRole('button', { name: 'Finish setup', exact: true }).click();
+  await page.getByRole('alert').filter({ hasText: 'Select at least one host' }).waitFor();
+  await page.getByRole('checkbox', { name: 'Use Alpha' }).check();
+  await close(page);
+
+  remote.enabled = false;
+  await mountReady({ settings: { ...settings(), hosts: [] } });
+  await page.getByRole('button', { name: 'Finish setup', exact: true }).click();
+  await page.getByRole('alert').filter({ hasText: 'Enable at least one host' }).waitFor();
+  remote.enabled = true;
+  await close(page);
+
+  const base = settings();
+  await mountReady({ settings: { ...base, hosts: [{ ...base.hosts[0], target: 'your-ssh-host' }, { ...base.hosts[1], kind: 'local' }, remote] } });
+  await page.getByRole('button', { name: 'Finish setup', exact: true }).click();
+  await page.getByText('Dialog closed', { exact: true }).waitFor();
+
+  let before = calls.length;
+  discoveryGate = deferred();
+  await mount(page, 'onboarding', props);
+  await until(() => calls.slice(before).some((call) => call[0] === 'discoverOnboarding'), 'Discovery did not start');
+  await page.evaluate(() => window.qaUnmount());
+  discoveryGate.resolve({ local, hosts: [remote] }); discoveryGate = undefined;
+  await settle();
+
+  before = calls.length;
+  verifyGate = deferred();
+  await mount(page, 'onboarding', props);
+  await until(() => calls.slice(before).some((call) => call[0] === 'verifyOnboarding'), 'Verification did not start');
+  await page.getByText('Waiting for prerequisite checks…').first().waitFor();
+  await page.evaluate(() => window.qaUnmount());
+  verifyGate.resolve([report(local), report(remote)]); verifyGate = undefined;
+  await settle();
+
+  before = calls.length;
+  discoveryGate = deferred();
+  await mount(page, 'onboarding', props);
+  await until(() => calls.slice(before).some((call) => call[0] === 'discoverOnboarding'), 'Discovery did not start');
+  await page.evaluate(() => window.qaUnmount());
+  discoveryGate.reject(Error('late discovery')); discoveryGate = undefined;
+  await settle();
+}
+
 (async () => {
   try {
     fs.mkdirSync(directory, { recursive: true });
@@ -306,14 +422,15 @@ async function onboarding(page) {
     server = await createServer({ root: path.resolve(__dirname, '..'), server: { port: 0, host: '127.0.0.1', strictPort: false } }); await server.listen();
     browser = await chromium.launch({ executablePath: process.env.AGENTC2_CHROMIUM || chromium.executablePath(), headless: true, args: ['--no-sandbox'] });
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } }); const page = await context.newPage();
-    page.setDefaultTimeout(5000); page.on('pageerror', (error) => errors.push(error.message)); page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
+    stopCoverage = await startBrowserCoverage(page, 'component-ui');
+    page.setDefaultTimeout(process.env.AGENTC2_COVERAGE ? 30000 : 5000); page.on('pageerror', (error) => errors.push(error.message)); page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
     await page.exposeFunction('invokeBridge', async (name, ...args) => { calls.push([name, ...args]); if (['closed', 'specops', 'externalSettings'].includes(name)) return; if (!handlers.has(name)) throw Error('Unexpected IPC ' + name); return handlers.get(name)(...args); });
     await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/component-ui.html`);
     assert.equal(await page.title(), 'AgentC2 Component QA'); await page.getByRole('button', { name: 'Fixture focus anchor', exact: true }).waitFor();
     assert.equal(await page.locator('vite-error-overlay').count(), 0);
-    await history(page); await configuration(page); await onboarding(page); await remoteAccess(page); await peerSettings(page); await projectOrders(page); await commander(page); await commanderDraft(page);
+    await history(page); await configuration(page); await onboarding(page); await onboardingEdges(page); await remoteAccess(page); await peerSettings(page); await projectOrders(page); await commander(page); await commanderDraft(page);
     await page.setViewportSize({ width: 960, height: 800 }); await mount(page, 'settings', { settings: settings() }); await page.screenshot({ path: path.join(directory, 'settings-narrow.png') }); await close(page);
     assert.deepEqual(errors, []);
     console.log('PASS rendered onboarding discovery/retry/screenshots, history/search cancellation, settings persistence/error recovery, pairing/revocation, exact CENTCOM decisions/configuration/reset confirmation, focus restoration, and narrow layout');
-  } finally { await browser?.close(); await server?.close(); }
+  } finally { await stopCoverage?.(); await browser?.close(); await server?.close(); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

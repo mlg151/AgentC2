@@ -768,8 +768,9 @@ for label, role, action in json.loads(sys.argv[2]):
       assert.equal(await get('/api/v1/state'), 401);
       assert.equal((await health()).bootId, worker.bootId);
       if (process.env.AGENTC2_PREVIEW_REQUIRE_UPDATES === '1') {
-        await click(window, 'Updates');
-        await locate(window, 'Application updates');
+        // AT-SPI remains reliable after the AppImage restart; OCR coordinates do not.
+        nativeControls(window, [['Updates', 'PUSH_BUTTON', 'click']]);
+        nativeControls(window, [['Check for updates', 'PUSH_BUTTON', 'visible']]);
         writeFileSync(path.join(evidence, 'native-signed-updates.png'), screen(window));
         shortcut(window, 'Escape');
         console.log('PASS installed Rust AppImage exposes the native signed update dialog');
