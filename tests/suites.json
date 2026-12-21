@@ -436,6 +436,16 @@
       "group": "core"
     },
     {
+      "id": "mission-board",
+      "file": "tests/mission-board.cjs",
+      "group": "core"
+    },
+    {
+      "id": "mission-board.ui.e2e",
+      "file": "tests/mission-board.ui.e2e.cjs",
+      "group": "linux-web"
+    },
+    {
       "id": "reconnect",
       "file": "tests/reconnect.cjs",
       "group": "core"
