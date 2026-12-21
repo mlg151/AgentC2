@@ -155,7 +155,7 @@ impl WorktreeDrawer {
                         diff_loading.set(false);
                         if matches!(
                             inventory.get_untracked(),
-                            crate::workspace::Inventory::Ready(_)
+                            crate::workspace::Inventory::Ready(..)
                         ) {
                             // The roster is known and this session carries no
                             // record: a terminal state, not a transient one.
@@ -591,9 +591,11 @@ fn diff_target(
         return (None, String::new(), String::new());
     };
     let operation = match inventory.get_untracked() {
-        crate::workspace::Inventory::Ready(sessions) => sessions
+        crate::workspace::Inventory::Ready(sessions, _) => sessions
             .iter()
-            .find(|session| session.id() == name)
+            .find(|session| {
+                session.id() == name && (!key.contains('/') || session.inventory_key() == key)
+            })
             .map(|session| session.worktree_operation().to_owned())
             .unwrap_or_default(),
         _ => String::new(),
