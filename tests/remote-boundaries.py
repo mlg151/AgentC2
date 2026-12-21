@@ -26,7 +26,7 @@ class RemoteBoundaries(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.home = Path(self.directory.name)
         self.scope = {"__name__": "remote_boundary_fixture"}
-        exec_sources(self.scope, ROOT / "electron" / "remote.py")
+        exec_sources(self.scope, ROOT / "workers" / "remote.py")
         self.scope.update(HOME=self.home, HOOK_ROOT=self.home / "hooks")
         self.commands = []
 
@@ -894,11 +894,11 @@ class RemoteBoundaries(unittest.TestCase):
 
     def test_real_entrypoint_emits_bounded_error_and_success_envelopes(self):
         with patch.object(self.scope["sys"], "argv", ["remote"]), redirect_stdout(io.StringIO()) as out:
-            runpy.run_path(str(ROOT / "electron" / "remote.py"), run_name="__main__")
+            runpy.run_path(str(ROOT / "workers" / "remote.py"), run_name="__main__")
         self.assertEqual(json.loads(out.getvalue()), {"ok": False, "error": "Missing remote request"})
         encoded = base64.b64encode(json.dumps({"action": "launch_paths", "cwd": str(self.home)}).encode()).decode()
         with patch.object(self.scope["sys"], "argv", ["remote", encoded]), redirect_stdout(io.StringIO()) as out:
-            runpy.run_path(str(ROOT / "electron" / "remote.py"), run_name="__main__")
+            runpy.run_path(str(ROOT / "workers" / "remote.py"), run_name="__main__")
         self.assertEqual(json.loads(out.getvalue())["result"], {"cwd": str(self.home), "paths": []})
 
 

@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def execute(name):
-    file = ROOT / 'electron' / name
+    file = ROOT / 'workers' / name
     exec(compile(file.read_text(), str(file), 'exec'), {})
 
 
@@ -56,7 +56,7 @@ class WorkerHelperSources(unittest.TestCase):
             marker = Path(directory) / 'completed'
             child = Path(directory) / 'child.py'
             child.write_text('from pathlib import Path\nimport sys\nPath(sys.argv[1]).write_text("completed")\n')
-            result = subprocess.run([sys.executable, str(ROOT / 'electron/chat_launcher.py'), sys.executable, str(child), str(marker)], capture_output=True, timeout=10)
+            result = subprocess.run([sys.executable, str(ROOT / 'workers/chat_launcher.py'), sys.executable, str(child), str(marker)], capture_output=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr.decode())
             self.assertEqual(result.stdout, b'')
             deadline = time.monotonic() + 5

@@ -29,15 +29,13 @@ For a complete collection, first run `node scripts/coverage.cjs reset` when no
 test processes are running. Build with `AGENTC2_COVERAGE=1 AGENTC2_SOURCE_COVERAGE=1 npm run build`, then run
 the existing suite groups with `AGENTC2_COVERAGE=1`. Coverage is opt-in; ordinary
 test entrypoints retain their existing behavior. Collect all required native
-and isolated groups from `tests/suites.json`, including packaged startup and
-updater tests. Linux display tests need Xvfb, and Linux UI tests also need a
-window manager and notification daemon as configured by the existing CI script.
+and isolated groups from `tests/suites.json`. Native package tests run separately.
 SSH tests require explicitly configured disposable hosts. Cleanup must use its
 own disposable SSH account and the guarded QA home; never use a real user's
 home.
 
 Run `npm run test:coverage:report` to combine retained Python process data and
-Node/Electron/browser original-source counters. It does not clear prior collection. Do not combine
+Node/browser original-source counters. It does not clear prior collection. Do not combine
 data from different source revisions or instrumentation versions. Use `reset`
 before establishing a new baseline after changing the collector. Collection
 pins the Git revision and hashes of application source, test code, workflows,
@@ -52,8 +50,7 @@ reports, process logs, traces, and screenshots remain under `test-results/`.
 ## Measurement boundaries
 
 The executable denominator is defined in `scripts/production-sources.cjs`:
-application code under `electron/`, `src/`, and `public/`, plus the documented
-`scripts/pair-companion.cjs` runtime CLI. It includes the companion service
+application code under `workers/`, `src/`, and `public/`. The Rust workspace runs its own tests. It includes the companion service
 worker and the image-upload Python helper, which was previously embedded in a
 JavaScript string. Files that no test loads remain in the denominator. CSS,
 images, JSON data, dependencies, fixtures, generated bundles, and build/test
@@ -97,7 +94,7 @@ hooks are attributed only when their bytes match; frozen v1 workers cannot
 contribute current-source coverage. Image upload still transfers an ephemeral
 Python command: its compile filename contains a SHA-256 computed from the
 actual decoded source bytes, and only a matching current-source digest is
-attributed to `electron/image-upload.py`. The required deployed-v1 compatibility
+attributed to `workers/image-upload.py`. The required deployed-v1 compatibility
 and upgrade fixtures are unchanged. The Claude history reader and detached
 launcher are separate Python files in the content-addressed worker bundle. New
 bundles use those files; a deployed worker continues from its own existing
@@ -112,11 +109,11 @@ suite groups pass:
 
 | Shard | Required groups |
 | --- | --- |
-| Windows x64 | core, desktop, updater, windows, packaged |
-| Linux x64 | core, desktop, updater, packaged |
+| Windows x64 | core |
+| Linux x64 | core |
 | Linux Rust and Python | linux-python |
 | Linux chat | linux-chat |
-| Linux web and desktop UI | linux-web, linux-ui |
+| Linux companion | linux-web |
 | Separate disposable cleanup account | cleanup |
 
 macOS CI and its coverage/packaged acceptance shards are deferred for issue #106;

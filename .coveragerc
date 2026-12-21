@@ -2,7 +2,7 @@
 branch = True
 core = ctrace
 parallel = True
-source = electron
+source = workers
 relative_files = True
 data_file = test-results/coverage/python/.coverage
 plugins = agentc2_coverage

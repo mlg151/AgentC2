@@ -16,7 +16,7 @@ import uuid
 import warnings
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "electron"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "workers"))
 from chat_adapters import ProviderRejected
 from chat_protocol import CONTRACT, unavailable_capabilities
 from chat_remote import CHAT_WORKER_FILES, chat_remote
@@ -302,7 +302,7 @@ class PreparationTests(unittest.TestCase):
 class BootstrapTests(unittest.TestCase):
     def test_ephemeral_helper_exit_leaves_worker_running(self):
         with tempfile.TemporaryDirectory(prefix="a2-helper-") as temporary:
-            source = Path(__file__).resolve().parents[1] / "electron"
+            source = Path(__file__).resolve().parents[1] / "workers"
             files = {name: (source / name).read_text() for name in CHAT_WORKER_FILES}
             helper = (source / "chat_remote.py").read_text() + "\n" + (source / "remote.py").read_text()
             def invoke(action):
@@ -329,7 +329,7 @@ class BootstrapTests(unittest.TestCase):
     def test_detached_bootstrap_reconnect_and_compatible_upgrade(self):
         with tempfile.TemporaryDirectory(prefix="a2-bootstrap-") as temporary:
             root = Path(temporary) / "worker"
-            source = Path(__file__).resolve().parents[1] / "electron"
+            source = Path(__file__).resolve().parents[1] / "workers"
             names = CHAT_WORKER_FILES
             files = {name: (source / name).read_text() for name in names}
             payload = dict(chatFiles=files, request=request("health"))

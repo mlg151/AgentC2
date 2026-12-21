@@ -345,7 +345,7 @@ pub fn create_command(input: CreateInput) -> Result<CreateCommand, String> {
 
 // ---------------------------------------------------------------------------
 // The deployed provider-command layer (#96): the argv, resume paths, permission
-// profiles, and launch strings `electron/remote.py` builds, so a Rust launch
+// profiles, and launch strings `workers/remote.py` builds, so a Rust launch
 // matches the Electron app's directory, arguments, instructions, and profile.
 // ---------------------------------------------------------------------------
 

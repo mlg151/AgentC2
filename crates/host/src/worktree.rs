@@ -1,5 +1,5 @@
 //! Owned worktree lifecycle and live diff review on the host, mirroring the
-//! deployed `electron/worktrees.py` and `electron/worktree-diff.py`.
+//! deployed `workers/worktrees.py` and `workers/worktree-diff.py`.
 //!
 //! The deployed helper performs the agent launch inside
 //! `worktree_launch_locked`; the Rust port splits that one step out because

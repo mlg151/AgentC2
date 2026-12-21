@@ -6,7 +6,7 @@ import sys
 root = Path(__file__).resolve().parents[2]
 scope = {"__name__": "centcom_worktree_fixture"}
 for name in ("worktrees.py", "provider_telemetry.py", "remote.py", "exercises.py"):
-    source = root / "electron" / name
+    source = root / "workers" / name
     exec(compile(source.read_text(), str(source), "exec"), scope)
 request = json.load(sys.stdin)
 home = Path(request.pop("fixtureHome")).resolve()

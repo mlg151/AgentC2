@@ -1,58 +1,57 @@
 {
   "name": "agentc2",
-  "version": "0.5.5",
+  "version": "0.5.6",
   "private": true,
   "description": "Desktop SSH manager for Codex, Claude, and Antigravity CLI sessions",
-  "main": "electron/main.cjs",
   "scripts": {
-    "dev": "concurrently -k \"vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5173 && cross-env NODE_ENV=development electron .\"",
-    "build": "tsc --noEmit && vite build",
+    "dev": "npm run build && npm start",
+    "build": "npm run build:companion && npm run build:rust-preview",
     "build:rust-preview": "cargo build --locked -p agentc2-ui --release --target wasm32-unknown-unknown --target-dir target && wasm-bindgen --target web --no-typescript --out-dir crates/desktop/ui/.generated target/wasm32-unknown-unknown/release/agentc2_ui.wasm && vite build --config crates/desktop/ui/vite.config.mjs && vite build --mode companion --outDir crates/desktop/companion-dist --emptyOutDir",
-    "start": "cross-env NODE_ENV=production electron .",
-    "dist": "npm run build && electron-builder --publish never",
-    "test:terminal": "npm run build && node tests/terminal.e2e.cjs",
-    "test:chat": "npm run build && node tests/chat-protocol.cjs && node tests/chat-service.cjs && node tests/chat-timeline.cjs",
+    "start": "cargo run --locked -p agentc2-desktop --features preview",
+    "dist": "node -e \"require('node:child_process').execSync('npm run dist:' + ({win32:'win',darwin:'mac',linux:'linux'})[process.platform], {stdio:'inherit'})\"",
+    "test:terminal": "node tests/rust-workspace.cjs",
+    "test:chat": "node scripts/run-tests.cjs linux-chat && npm run test:chat:upgrade",
     "test:launch-modes": "node tests/launch-modes.cjs",
     "test:claude-gated": "node tests/claude-gated.cjs",
-    "test:oporders": "npm run build && python3 tests/oporders.py && node tests/oporders.e2e.cjs && node tests/oporders.ui.e2e.cjs",
-    "test:sitrep": "npm run build && python3 tests/sitrep.py && node tests/sitrep.e2e.cjs",
-    "test:exercises": "npm run build && node tests/exercises.cjs && python3 tests/exercises.py && node tests/exercises.e2e.cjs",
-    "test:flash": "npm run build && python3 tests/flash.py && node tests/flash.e2e.cjs",
-    "test:loop-breaker": "npm run build && node tests/loop-breaker.cjs && python3 tests/loop-breaker.py && node tests/loop-breaker.e2e.cjs",
-    "test:productivity": "node tests/productivity.cjs",
-    "test:workspace": "npm run build && node tests/workspace.e2e.cjs",
-    "test:remote": "npm run build && node tests/remote-control.cjs",
-    "test:companion": "npm run build && node tests/companion.e2e.cjs",
-    "test:cleanup": "npm run build && node tests/cleanup.e2e.cjs",
-    "dist:win": "npm run build && electron-builder --win nsis --x64 --publish never",
-    "dist:linux": "npm run build && electron-builder --linux AppImage deb --x64 --publish never",
-    "dist:mac": "npm run build && electron-builder --mac dmg zip --publish never",
-    "postinstall": "electron-builder install-app-deps",
-    "test:platform": "node tests/platform.cjs",
-    "test:desktop": "node scripts/run-tests.cjs desktop",
-    "test:package": "node scripts/run-tests.cjs packaged",
-    "test:ci": "npm run build && node scripts/run-tests.cjs core",
+    "test:oporders": "python3 tests/oporders.py",
+    "test:sitrep": "python3 tests/sitrep.py",
+    "test:exercises": "python3 tests/exercises.py",
+    "test:flash": "python3 tests/flash.py",
+    "test:loop-breaker": "python3 tests/loop-breaker.py",
+    "test:productivity": "cargo test --locked -p agentc2-core",
+    "test:workspace": "cargo test --locked -p agentc2-core --test workspace_store",
+    "test:remote": "cargo test --locked -p agentc2-core companion_gateway",
+    "test:companion": "npm run build:companion && node scripts/run-tests.cjs linux-web",
+    "test:cleanup": "node scripts/run-tests.cjs cleanup && cargo test --locked -p agentc2-core --test cleanup",
+    "dist:win": "npm run build && cd crates/desktop && tauri build --features preview --config tauri.native-candidate.conf.json -- --locked",
+    "dist:linux": "npm run build && cd crates/desktop && tauri build --features preview --config tauri.debian-candidate.conf.json -- --locked && tauri build --features preview --config tauri.appimage-candidate.conf.json -- --locked",
+    "dist:mac": "npm run build && cd crates/desktop && tauri build --features preview --config tauri.native-candidate.conf.json -- --locked",
+    "test:platform": "cargo test --locked -p agentc2-core",
+    "test:desktop": "cargo test --locked -p agentc2-desktop --features preview-test,signed-updater",
+    "test:package": "bash scripts/check-rust-packaged.sh",
+    "test:ci": "npm run build:companion && node scripts/run-tests.cjs core",
     "test:chat:runtime": "python3 tests/chat-runtime.py",
     "test:chat:upgrade": "python3 tests/chat-upgrade.py -v",
-    "test:chat:ui": "node tests/chat-ui.e2e.cjs",
-    "test:desktop:sessions": "npm run build && node tests/desktop-sessions.e2e.cjs",
-    "test:chat:ssh": "npm run build && node tests/chat-launch.e2e.cjs",
+    "test:chat:ui": "cargo test --locked -p agentc2-ui chat",
+    "test:desktop:sessions": "npm run test:desktop",
+    "test:chat:ssh": "npm run test:chat:local",
     "test:chat:sdk-evaluation": "python3 tests/antigravity-sdk-evaluation.py",
-    "test:companion:filters": "npm run build && node tests/companion-filters.e2e.cjs",
-    "test:chat:local": "npm run build && cross-env AGENTC2_CHAT_TEST_LOCAL=1 node tests/chat-launch.e2e.cjs",
-    "test:specops": "node tests/specops.cjs && python3 tests/github.py",
-    "test:specops:ui": "npm run build && node tests/specops.ui.e2e.cjs",
-    "test:windows:local": "npm run build && node tests/windows-local.e2e.cjs",
-    "test:centcom": "node tests/centcom.cjs && node tests/centcom-operations.cjs && node tests/centcom-schema.cjs && node tests/centcom-doctrine.cjs && node tests/centcom-support.cjs && node tests/centcom-history.cjs && node tests/centcom-missions.cjs && node tests/centcom-launch.cjs && node tests/centcom-evidence.cjs && node tests/centcom-turn.cjs && node tests/centcom-automations.cjs && node tests/centcom-bindings.cjs",
+    "test:companion:filters": "npm run build:companion && node tests/companion-filters.e2e.cjs",
+    "test:chat:local": "cargo test --locked -p agentc2-host --test chat_lifecycle",
+    "test:specops": "cargo test --locked -p agentc2-core --test specops_engine && python3 tests/github.py",
+    "test:specops:ui": "cargo test --locked -p agentc2-ui specops",
+    "test:windows:local": "cargo test --locked -p agentc2-host --tests",
+    "test:centcom": "node tests/rust-centcom-specops.cjs",
     "test:inventory": "node scripts/run-tests.cjs --validate",
-    "test:coverage": "cross-env AGENTC2_COVERAGE=1 AGENTC2_SOURCE_COVERAGE=1 npm run build && node scripts/coverage.cjs",
+    "test:coverage": "cross-env AGENTC2_COVERAGE=1 AGENTC2_SOURCE_COVERAGE=1 npm run build:companion && node scripts/coverage.cjs",
     "test:coverage:report": "node scripts/coverage.cjs report",
     "coverage:collect": "node scripts/coverage-collect.cjs -- npm run test:coverage:suite",
     "coverage:check": "node scripts/coverage-check.cjs",
     "test:coverage-tools": "node tests/coverage.cjs && node tests/coverage-release.cjs",
     "test:companion:workflows": "node tests/companion-workflows.e2e.cjs",
-    "test:companion:unit": "node tests/companion-operations.cjs && node tests/companion-metadata.cjs && node tests/companion-image.cjs && node tests/companion-api.cjs && node tests/companion-identifiers.cjs && node tests/companion-image-ui.cjs && node tests/companion-preview.cjs && node tests/companion-capabilities.cjs && node tests/companion-clipboard.cjs && node tests/gateway-parity.cjs && node tests/companion-components.cjs && node tests/companion-panels.cjs && node tests/companion-terminal-ui.cjs && node tests/metadata-bridge.cjs && node tests/companion-foreground.cjs && node tests/companion-remote-ui.cjs && node tests/desktop-components.cjs",
-    "test:coverage:suite": "npm run build && node tests/productivity.cjs && node tests/exercises.cjs && node tests/remote-control.cjs && node tests/ci-policy.cjs && node tests/main-contract.cjs && node tests/auto-version.cjs && npm run test:coverage-tools && npm run test:companion:unit && npm run test:companion:workflows && npm run test:desktop:sessions && npm run test:desktop"
+    "test:companion:unit": "node tests/companion-client.cjs && node tests/companion-api.cjs && node tests/companion-capabilities.cjs && node tests/companion-clipboard.cjs && node tests/companion-components.cjs && node tests/companion-foreground.cjs && node tests/companion-identifiers.cjs && node tests/companion-image-ui.cjs && node tests/companion-panels.cjs && node tests/companion-remote-ui.cjs && node tests/companion-terminal-ui.cjs && node tests/companion-dialogs.cjs",
+    "test:coverage:suite": "npm run test:ci && node scripts/run-tests.cjs linux-web && node tests/chat-timeline.cjs && node tests/situation.cjs && node tests/companion-dialogs.cjs",
+    "build:companion": "tsc --noEmit && vite build"
   },
   "dependencies": {
     "@xterm/addon-fit": "0.11.0",
@@ -60,19 +59,15 @@
     "@xterm/addon-web-links": "0.12.0",
     "@xterm/headless": "6.0.0",
     "@xterm/xterm": "6.0.0",
-    "electron-updater": "6.8.9",
     "lucide-react": "^0.468.0",
-    "node-pty": "^1.1.0",
     "qrcode": "^1.5.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-markdown": "10.1.0",
     "remark-gfm": "4.0.1",
-    "ws": "^8.22.0",
-    "yaml": "^2.9.1"
+    "ws": "^8.22.0"
   },
   "devDependencies": {
-    "@electron/osx-sign": "1.3.3",
     "@tauri-apps/cli": "2.12.3",
     "@types/node": "^22.10.0",
     "@types/qrcode": "^1.5.6",
@@ -80,92 +75,15 @@
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.3.4",
     "c8": "12.0.0",
-    "concurrently": "^9.1.0",
     "cross-env": "^7.0.3",
-    "electron": "^44.9.0",
-    "electron-builder": "26.15.3",
+    "istanbul-lib-coverage": "^3.2.2",
     "istanbul-lib-instrument": "6.0.3",
     "js-yaml": "4.3.2",
     "playwright-core": "^1.64.1",
     "typescript": "^5.7.2",
-    "vite": "^6.0.5",
-    "wait-on": "^8.0.1",
-    "istanbul-lib-coverage": "^3.2.2",
-    "v8-to-istanbul": "^9.3.0"
-  },
-  "build": {
-    "appId": "com.agentc2.desktop",
-    "productName": "AgentC2",
-    "directories": {
-      "output": "release"
-    },
-    "npmRebuild": true,
-    "files": [
-      "dist/**/*",
-      "electron/**/*",
-      "assets/**/*",
-      "package.json"
-    ],
-    "asarUnpack": [
-      "node_modules/node-pty/**/*"
-    ],
-    "win": {
-      "target": "nsis",
-      "icon": "assets/app-icon.ico"
-    },
-    "buildDependenciesFromSource": true,
-    "afterPack": "scripts/after-pack.cjs",
-    "artifactName": "${productName}-${version}-${os}-${arch}.${ext}",
-    "linux": {
-      "target": [
-        "AppImage",
-        "deb"
-      ],
-      "icon": "assets/app-icon.png",
-      "category": "Development",
-      "executableName": "agentc2",
-      "maintainer": "mlg151 <mlg151@users.noreply.github.com>",
-      "syncDesktopName": true
-    },
-    "mac": {
-      "target": [
-        "dmg",
-        "zip"
-      ],
-      "icon": "assets/app-icon.icns",
-      "category": "public.app-category.developer-tools",
-      "minimumSystemVersion": "13.0.0",
-      "hardenedRuntime": true,
-      "entitlements": "assets/entitlements.mac.plist",
-      "entitlementsInherit": "assets/entitlements.mac.plist"
-    },
-    "nsis": {
-      "artifactName": "${productName}-${version}-win-${arch}-setup.${ext}"
-    },
-    "publish": {
-      "provider": "github",
-      "owner": "mlg151",
-      "repo": "AgentC2",
-      "releaseType": "release"
-    },
-    "deb": {
-      "depends": [
-        "libgtk-3-0",
-        "libnotify4",
-        "libnss3",
-        "libxss1",
-        "libxtst6",
-        "xdg-utils",
-        "libatspi2.0-0",
-        "libuuid1",
-        "libsecret-1-0",
-        "tmux",
-        "python3 (>= 3.10)",
-        "openssh-client"
-      ]
-    }
+    "v8-to-istanbul": "^9.3.0",
+    "vite": "^6.0.5"
   },
   "author": "mlg151",
-  "homepage": "https://github.com/mlg151/AgentC2",
-  "desktopName": "agentc2.desktop"
+  "homepage": "https://github.com/mlg151/AgentC2"
 }

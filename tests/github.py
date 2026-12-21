@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-spec = importlib.util.spec_from_file_location("github", Path(__file__).parents[1] / "electron/github.py")
+spec = importlib.util.spec_from_file_location("github", Path(__file__).parents[1] / "workers/github.py")
 github = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(github)
 

@@ -24,7 +24,7 @@ class DiffActions(unittest.TestCase):
         (self.repo / "large.txt").write_text("small\n")
         self.git("add", ".")
         self.git("commit", "-qm", "Base")
-        source = Path(__file__).resolve().parents[1] / "electron"
+        source = Path(__file__).resolve().parents[1] / "workers"
         self.scope = {"__name__": "diff_fixture"}
         exec_sources(self.scope, *(source / name for name in ("worktrees.py", "worktree-diff.py", "provider_telemetry.py", "remote.py")))
         self.scope["WORKTREE_ROOT"] = self.root / "owned"

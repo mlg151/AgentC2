@@ -118,7 +118,7 @@ export function ExerciseDialog({ settings, hostId, nativeClient, nativeHosts, on
     <div className="dialog-form exercise-dialog">
       <div className="dialog-heading"><div><h2>Joint Exercises</h2><p>Give the same task to isolated agents, verify their work, then choose a result to promote.</p></div><button className="icon-button" onClick={close} aria-label="Close">×</button></div>
       <label>Exercise<select value={selectedId} onChange={(event) => { setSelectedId(event.target.value); setInspections({}); setPreview(null); }}><option value="">New exercise</option>{records.map((item) => <option value={item.id} key={item.id}>{item.title} · {item.state} · {new Date(item.createdAt).toLocaleString()}</option>)}</select></label>
-      {nativeClient && (editable === false || readOnly.includes(selectedId)) ? <p role="status">Saved Electron exercises are available for inspection.</p> : null}
+      {nativeClient && (editable === false || readOnly.includes(selectedId)) ? <p role="status">Saved legacy exercises are available for inspection.</p> : null}
       {!record ? <form className="dialog-form" onSubmit={(event) => void create(event)}>
         <div className="form-grid"><label>Title<input value={title} maxLength={100} onChange={(event) => setTitle(event.target.value)} required /></label><label>Host<select value={target} disabled={busy} onChange={(event) => chooseHost(event.target.value)}>{hosts.map((host) => <option key={host.id} value={host.id}>{host.name}</option>)}</select></label></div>
         <label>Primary Git checkout<input value={repository} onChange={(event) => setRepository(event.target.value)} required placeholder="/home/user/project" /></label>

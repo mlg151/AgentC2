@@ -281,7 +281,7 @@ except (ValueError, SystemExit):
 "#;
     format!(
         "UPLOAD = {}\n{source}",
-        serde_json::to_string(include_str!("../../../electron/image-upload.py"))
+        serde_json::to_string(include_str!("../../../workers/image-upload.py"))
             .expect("serialize source")
     )
 }

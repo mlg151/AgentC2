@@ -68,8 +68,8 @@ fn upgraded_bundle(frozen: &BTreeMap<String, String>) -> BTreeMap<String, String
 fn helper_source() -> String {
     let root = repo_root();
     chat_remote::helper_source(
-        &fs::read_to_string(root.join("electron/chat_remote.py")).unwrap(),
-        &fs::read_to_string(root.join("electron/remote.py")).unwrap(),
+        &fs::read_to_string(root.join("workers/chat_remote.py")).unwrap(),
+        &fs::read_to_string(root.join("workers/remote.py")).unwrap(),
     )
 }
 

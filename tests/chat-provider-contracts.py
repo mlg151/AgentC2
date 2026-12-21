@@ -7,7 +7,7 @@ import types
 import unittest
 from unittest.mock import Mock, patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "electron"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "workers"))
 import chat_adapters as registry
 import chat_antigravity as antigravity
 import chat_claude as claude

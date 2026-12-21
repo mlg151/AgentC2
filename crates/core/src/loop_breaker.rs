@@ -45,7 +45,7 @@ pub fn install_hook(home: &std::path::Path, name: &str) -> std::io::Result<()> {
             }
         }
         let path = hook_path(home, name);
-        let source = include_bytes!("../../../electron/session-hook.py");
+        let source = include_bytes!("../../../workers/session-hook.py");
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)

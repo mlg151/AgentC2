@@ -14,7 +14,7 @@ import time
 import unittest
 import uuid
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "electron"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "workers"))
 from chat_claude import ClaudeAdapter, SUPPORTED_CLI_VERSION, SUPPORTED_SDK_VERSION
 from chat_journal import Journal
 from chat_protocol import CONTRACT

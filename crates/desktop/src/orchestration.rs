@@ -188,7 +188,7 @@ fn session_launch_payload(input: &Value) -> Result<Value, String> {
         "agentId": Value::Null,
         "preset": Value::Null,
         "roeProfile": input.get("roeProfile").cloned().unwrap_or(Value::Null),
-        "hookSource": include_str!("../../../electron/session-hook.py"),
+        "hookSource": include_str!("../../../workers/session-hook.py"),
         "instructions": "",
         "sourceDigest": crate::chat_connect::worker_digest(),
         "chatFiles": serde_json::to_value(crate::chat_connect::worker_bundle())

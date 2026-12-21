@@ -12,7 +12,7 @@ import uuid
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "electron"))
+sys.path.insert(0, str(ROOT / "workers"))
 sys.path.insert(0, str(ROOT / "tests" / "fixtures"))
 import chat_codex as native
 from chat_adapters import ProviderRejected

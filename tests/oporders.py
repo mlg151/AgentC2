@@ -11,8 +11,8 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 scope = {"__name__": "agentc2_oporder_test"}
-exec_sources(scope, (ROOT / "electron" / "remote.py"))
-exec_sources(scope, (ROOT / "electron" / "oporders.py"))
+exec_sources(scope, (ROOT / "workers" / "remote.py"))
+exec_sources(scope, (ROOT / "workers" / "oporders.py"))
 
 
 class OpOrders(unittest.TestCase):

@@ -42,18 +42,18 @@ pub fn cleanup_helper() -> &'static str {
     static HELPER: OnceLock<String> = OnceLock::new();
     HELPER.get_or_init(|| {
         [
-            include_str!("../../../electron/github.py"),
-            include_str!("../../../electron/antigravity-cleanup.py"),
-            include_str!("../../../electron/session-cleanup.py"),
-            include_str!("../../../electron/worktrees.py"),
-            include_str!("../../../electron/worktree-diff.py"),
-            include_str!("../../../electron/sitrep.py"),
-            include_str!("../../../electron/exercises.py"),
-            include_str!("../../../electron/flash.py"),
-            include_str!("../../../electron/provider_telemetry.py"),
-            include_str!("../../../electron/oporders.py"),
-            include_str!("../../../electron/chat_remote.py"),
-            include_str!("../../../electron/remote.py"),
+            include_str!("../../../workers/github.py"),
+            include_str!("../../../workers/antigravity-cleanup.py"),
+            include_str!("../../../workers/session-cleanup.py"),
+            include_str!("../../../workers/worktrees.py"),
+            include_str!("../../../workers/worktree-diff.py"),
+            include_str!("../../../workers/sitrep.py"),
+            include_str!("../../../workers/exercises.py"),
+            include_str!("../../../workers/flash.py"),
+            include_str!("../../../workers/provider_telemetry.py"),
+            include_str!("../../../workers/oporders.py"),
+            include_str!("../../../workers/chat_remote.py"),
+            include_str!("../../../workers/remote.py"),
         ]
         .join("\n")
     })

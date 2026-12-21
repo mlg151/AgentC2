@@ -12,7 +12,7 @@ import time
 import unittest
 import uuid
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "electron"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "workers"))
 from chat_adapters import ProviderRejected
 from chat_codex import CodexAdapter, display
 from chat_codex_schema import validate_native
@@ -207,7 +207,7 @@ class CodexTests(unittest.TestCase):
         self.assertIn("truncated", clipped)
 
     def test_remote_worker_bundle_dispatches_codex_requests_and_receipts(self):
-        source = Path(__file__).resolve().parents[1] / "electron"
+        source = Path(__file__).resolve().parents[1] / "workers"
         files = {name: (source / name).read_text() for name in CHAT_WORKER_FILES}
         root = self.root / "worker"
         health = None

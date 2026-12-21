@@ -43,7 +43,7 @@ const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-codex-schema-')
 try {
   execFileSync(binary, ['app-server', 'generate-json-schema', '--out', directory], { stdio: 'inherit' });
   const schemas = Object.fromEntries(names.map((name) => [name, prune(JSON.parse(fs.readFileSync(path.join(directory, `${name}.json`), 'utf8')))]));
-  const target = path.join(__dirname, '..', 'electron', 'chat-codex-schema.json');
+  const target = path.join(__dirname, '..', 'workers', 'chat-codex-schema.json');
   const bundle = JSON.parse(fs.readFileSync(target, 'utf8'));
   const versions = Object.fromEntries(Object.entries(bundle.versions || {}).map(([key, overrides]) => [key, { ...bundle.schemas, ...overrides }]));
   if (version === bundle.version) bundle.schemas = schemas;

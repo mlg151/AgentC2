@@ -1,17 +1,12 @@
-// Real built companion and authenticated gateway; deterministic inventory only.
 const { chromium } = require('playwright-core');
-const { Gateway } = require('../electron/gateway.cjs');
-const { Store } = require('../electron/config.cjs');
-const { EventEmitter, once } = require('node:events');
+const { phoneFixture, routePhone } = require('./fixtures/companion-browser.cjs');
+const { EventEmitter } = require('node:events');
 const assert = require('node:assert/strict');
-const crypto = require('node:crypto');
 const fs = require('node:fs');
-const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 (async () => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-companion-filters-'));
-  const store = new Store(directory), events = new EventEmitter();
+  const store = phoneFixture(), events = new EventEmitter();
   const unit = (id, title, extra = {}) => ({ key: `default/tmux:${id}`, id, title, provider: 'codex', hostId: 'default', hostName: 'Alpha host', cwd: '/workspace', kind: 'managed', managed: true, state: 'live', updatedAt: null, ...extra });
   const sessions = [unit('hq-111111111111', 'Alpha managed'), unit('hq-222222222222', 'Beta managed', { key: 'beta/tmux:hq-222222222222', hostId: 'beta', hostName: 'Beta host', provider: 'claude' }), unit('hq-333333333333', 'Unknown managed', { state: 'unknown', stale: true }), unit('external', 'External session', { kind: 'external-tmux', managed: false, canAttach: true, canStop: false, canInterrupt: false }), unit('saved', 'Saved history', { key: 'default/codex:saved', kind: 'conversation', managed: false })];
   store.data.settings.hosts = [{ id: 'default', name: 'Alpha host', target: 'fixture.invalid', port: 22, enabled: true }, { id: 'beta', name: 'Beta host', target: 'fixture.invalid', port: 22, enabled: true }];
@@ -20,14 +15,10 @@ const path = require('node:path');
   const launches = []; let failCreate = true, failInventory = false;
   const service = { create: async (input, requirePreset) => { assert.equal(requirePreset, false); launches.push(input); if (failCreate) throw new Error('Fixture host refused this launch'); const session = unit('hq-444444444444', input.title, {canAttach: false, hostId: input.hostId, provider: input.provider}); sessions.push(session); failInventory = true; return {name:session.id}; }, events, store, terminals: { handles: new Map(), disconnect() {} }, chats: { disconnect() {} }, inventory: async () => { if (failInventory) { failInventory = false; throw new Error('Fixture inventory is delayed'); } return { hosts: [], sessions, attention: store.data.attention, faults: [] }; }, health: async () => [] };
   service.renameSession = async (key, title) => { const session = sessions.find((item) => item.key === key); assert.ok(session?.managed); session.title = title; events.emit('inventory:updated', { hosts: [], sessions, attention: store.data.attention, faults: [] }); return title; };
-  const gateway = new Gateway({ directory, assets: path.resolve(__dirname, '../dist'), service, secure: false });
   let browser;
   try {
-    const listener = net.createServer().listen(0, '127.0.0.1'); await once(listener, 'listening'); const port = listener.address().port; await new Promise((resolve) => listener.close(resolve));
-    const url = `http://127.0.0.1:${port}`; await gateway.configure({ enabled: true, port, url });
-    const secret = crypto.randomBytes(32).toString('base64url'); gateway.data.devices.push({ id: crypto.randomUUID(), name: 'Filter QA phone', secretHash: crypto.createHash('sha256').update(secret).digest('hex'), expiresAt: Date.now() + 60000 });
     browser = await chromium.launch({ executablePath: process.env.AGENTC2_CHROMIUM || chromium.executablePath(), headless: true, args: ['--no-sandbox'] });
-    const context = await browser.newContext({ viewport: { width: 390, height: 844 } }); await context.addCookies([{ name: 'agenthq-test', value: secret, url, httpOnly: true, sameSite: 'Strict' }]);
+    const context = await browser.newContext({ serviceWorkers: 'block', viewport: { width: 390, height: 844 } }); const url = await routePhone(context, service);
     await context.addInitScript(() => { Object.defineProperty(Crypto.prototype, 'randomUUID', { value: undefined }); });
     const page = await context.newPage(), errors = []; page.on('pageerror', (error) => errors.push(error.message)); page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
     await page.goto(url); await page.locator('.phone-session-row').filter({ hasText: 'Alpha managed' }).waitFor();
@@ -89,5 +80,5 @@ const path = require('node:path');
     assert.equal(launches.length, 2, 'Inventory refresh relaunched the session');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true); assert.deepEqual(errors, []);
     console.log('PASS built companion managed filters and phone layout, external-session inbox items without destructive controls, private-HTTP UUID fallback, launch errors inside the dialog, stable launch IDs, and acknowledged create with delayed inventory without relaunch or desktop selection changes');
-  } finally { await browser?.close(); await gateway.dispose(); fs.rmSync(directory, { recursive: true, force: true }); }
+  } finally { await browser?.close(); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

@@ -1,5 +1,5 @@
 //! Owned-worktree records and diff review logic — the pure half of the
-//! deployed `electron/worktrees.py` and `electron/worktree-diff.py`.
+//! deployed `workers/worktrees.py` and `workers/worktree-diff.py`.
 //!
 //! Records are the same private JSON ownership files the deployed v0.4.19
 //! helper writes under `~/.cache/agent-hq/worktrees/records/`, so a worktree
@@ -254,7 +254,7 @@ pub fn record_matches_file(document: &Value, operation_id: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Diff parsing (the pure half of `electron/worktree-diff.py`).
+// Diff parsing (the pure half of `workers/worktree-diff.py`).
 // ---------------------------------------------------------------------------
 
 /// One changed file of an owned worktree, as the deployed `diff_paths`
@@ -748,7 +748,7 @@ mod tests {
 
     #[test]
     fn digests_match_the_deployed_python_byte_for_byte() {
-        // Vectors captured from the deployed `electron/worktrees.py`
+        // Vectors captured from the deployed `workers/worktrees.py`
         // serialization (`json.dumps` with the two deployed forms) on the
         // v0.4.19 toolchain. A Rust retry of a deployed record must reproduce
         // these bytes or every cross-version recovery check would fail.
