@@ -38,6 +38,7 @@ export function DiffDrawer({ session, visible, onClose, readOnly = false, inspec
   const drawer = useRef<HTMLElement>(null);
   const pushedHead = useRef('');
   const drawerSession = useRef(session.key);
+  const knownHeads = useRef(new Set<string>(session.headCommit ? [session.headCommit] : []));
   const scope = { hostId: session.hostId, name: session.id, operationId: session.worktreeOperation || '' };
   const checkpointSupported = !readOnly && window.agentHQ?.platform !== 'android' && typeof window.agentHQ?.listCheckpoints === 'function' && typeof window.agentHQ?.createCheckpoint === 'function' && typeof window.agentHQ?.restoreCheckpoint === 'function';
   useEffect(() => { drawer.current?.focus(); }, []);
@@ -47,11 +48,27 @@ export function DiffDrawer({ session, visible, onClose, readOnly = false, inspec
     if (keyChanged) {
       drawerSession.current = session.key;
       pushedHead.current = '';
-    }
-    setHeadCommit(nextHead);
-    if (nextHead !== pushedHead.current) {
+      knownHeads.current = new Set(nextHead ? [nextHead] : []);
+      setHeadCommit(nextHead);
       setPushed(false);
-      if (pushedHead.current || keyChanged) setReviewMessage('');
+      setReviewMessage('');
+    } else if (!nextHead) {
+      if (!pushedHead.current) { setHeadCommit(''); setPushed(false); }
+    } else {
+      const knownHead = knownHeads.current.has(nextHead);
+      knownHeads.current.add(nextHead);
+      // Inventory can replay an older HEAD while a successful push is refreshed.
+      if (!pushedHead.current || !knownHead || nextHead === pushedHead.current) {
+        const previousPushedHead = pushedHead.current;
+        setHeadCommit(nextHead);
+        if (nextHead !== previousPushedHead) {
+          pushedHead.current = '';
+          setPushed(false);
+          if (previousPushedHead) setReviewMessage('');
+        } else {
+          setPushed(true);
+        }
+      }
     }
     setPullRequest(session.pullRequest);
   }, [session.key, session.headCommit, session.pullRequest]);
@@ -129,11 +146,11 @@ export function DiffDrawer({ session, visible, onClose, readOnly = false, inspec
     try {
       if (operation === 'commit') {
         const result = await client.diffHunk({ ...scope, operation, message: commitMessage.trim(), headCommit });
-        if (result.headCommit) setHeadCommit(result.headCommit);
+        if (result.headCommit) { knownHeads.current.add(result.headCommit); setHeadCommit(result.headCommit); }
         pushedHead.current = ''; setPushed(false); setReviewMessage('Commit created. Review the new HEAD before pushing.'); setRevisionTick((value) => value + 1);
       } else if (operation === 'push') {
         const result = await client.diffHunk({ ...scope, operation, headCommit });
-        if (result.pushed) { pushedHead.current = headCommit; setPushed(true); }
+        if (result.pushed) { pushedHead.current = headCommit; knownHeads.current.add(headCommit); setPushed(true); }
         setReviewMessage('Branch pushed. Open a PR when ready.');
       } else {
         const result = await client.diffHunk({ ...scope, operation, headCommit, base: baseBranch.trim() || undefined, title: commitMessage.trim().split('\n')[0], body: commitMessage.trim() });

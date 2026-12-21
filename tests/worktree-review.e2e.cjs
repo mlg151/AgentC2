@@ -51,6 +51,10 @@ async function until(check, label) { for (let i = 0; i < 150; i++) { if (await c
     await page.evaluate((session) => window.qaMount('session', { key: 'review-fixture', session, visible: true, primary: true, focused: true, slot: 'anchor', diffOpen: true }), { ...session, headCommit: head });
     await until(async () => (await page.getByRole('button', { name: 'Open PR', exact: true }).isEnabled()) && !(await page.getByRole('button', { name: 'Push branch', exact: true }).isEnabled()), 'Equivalent inventory refresh lost pushed state');
     await page.getByText('Branch pushed. Open a PR when ready.', { exact: true }).waitFor();
+    for (const nextHead of [previousHead, null, head]) {
+      await page.evaluate((session) => window.qaMount('session', { key: 'review-fixture', session, visible: true, primary: true, focused: true, slot: 'anchor', diffOpen: true }), { ...session, headCommit: nextHead });
+      await until(async () => (await page.getByRole('button', { name: 'Open PR', exact: true }).isEnabled()) && !(await page.getByRole('button', { name: 'Push branch', exact: true }).isEnabled()), `Inventory refresh ${nextHead || 'missing'} lost pushed state`);
+    }
     await page.getByRole('button', { name: 'Open PR', exact: true }).click();
     await until(() => calls.some((call) => call[0] === 'diffHunk' && call[1].operation === 'pr'), 'PR IPC missing');
     await page.locator(`.session-pr a[href="${url}"]`).waitFor();
@@ -63,14 +67,16 @@ async function until(check, label) { for (let i = 0; i < 150; i++) { if (await c
     for (const operation of ['push', 'pr']) assert.equal(reviewCalls.find((call) => call[1].operation === operation)[1].headCommit, head, `${operation} must send the reviewed new HEAD`);
     await page.setViewportSize({ width: 1000, height: 760 });
     await page.waitForTimeout(100);
+    const unstagedHunk = page.locator('.diff-section').last().locator('pre');
+    await unstagedHunk.scrollIntoViewIfNeeded();
     const narrow = await page.evaluate(() => {
-      const pane = document.querySelector('.session-pane'), header = document.querySelector('.pane-heading'), badge = document.querySelector('.ci-badge'), drawer = document.querySelector('.diff-drawer');
-      const body = document.querySelector('.diff-body'), file = document.querySelector('.diff-body nav button'), hunk = document.querySelector('.diff-hunk-select');
-      const paneBox = pane.getBoundingClientRect(), drawerBox = drawer.getBoundingClientRect(), badgeBox = badge.getBoundingClientRect(), bodyBox = body.getBoundingClientRect(), fileBox = file.getBoundingClientRect(), hunkBox = hunk.getBoundingClientRect();
-      const visible = (box) => box.width > 0 && box.height > 0 && box.top >= drawerBox.top && box.bottom <= drawerBox.bottom;
-      return { pageOverflow: document.documentElement.scrollWidth > innerWidth, paneOverflow: pane.scrollWidth > pane.clientWidth, headerOverflow: header.scrollWidth > header.clientWidth, badgeVisible: badgeBox.width > 0 && badgeBox.right <= paneBox.right, drawerInside: drawerBox.top >= paneBox.top && drawerBox.bottom <= paneBox.bottom, diffBodyVisible: visible(bodyBox), changedFileVisible: visible(fileBox), hunkVisible: visible(hunkBox) };
+      const pane = document.querySelector('.session-pane'), header = document.querySelector('.pane-heading'), badge = document.querySelector('.ci-badge'), drawer = document.querySelector('.diff-drawer'), content = document.querySelector('.diff-content');
+      const body = document.querySelector('.diff-body'), file = document.querySelector('.diff-body nav button'), sections = document.querySelectorAll('.diff-section'), hunk = sections[sections.length - 1].querySelector('pre'), review = document.querySelector('.diff-review'), checkpoint = document.querySelector('.checkpoint-timeline');
+      const paneBox = pane.getBoundingClientRect(), drawerBox = drawer.getBoundingClientRect(), contentBox = content.getBoundingClientRect(), badgeBox = badge.getBoundingClientRect(), bodyBox = body.getBoundingClientRect(), fileBox = file.getBoundingClientRect(), reviewBox = review.getBoundingClientRect(), checkpointBox = checkpoint.getBoundingClientRect();
+      const visible = (box, region = drawerBox) => box.width > 0 && box.height > 0 && box.top >= region.top && box.bottom <= region.bottom;
+      return { pageOverflow: document.documentElement.scrollWidth > innerWidth, paneOverflow: pane.scrollWidth > pane.clientWidth, headerOverflow: header.scrollWidth > header.clientWidth, badgeVisible: badgeBox.width > 0 && badgeBox.right <= paneBox.right, drawerInside: drawerBox.top >= paneBox.top && drawerBox.bottom <= paneBox.bottom, drawerScrollable: drawer.scrollHeight > drawer.clientHeight, diffContentScrollable: content.scrollHeight > content.clientHeight, diffBodyVisible: visible(bodyBox), changedFileVisible: visible(fileBox), reviewVisible: visible(reviewBox), checkpointVisible: visible(checkpointBox), hunkVisible: visible(hunk.getBoundingClientRect(), contentBox) };
     });
-    assert.deepEqual(narrow, { pageOverflow: false, paneOverflow: false, headerOverflow: false, badgeVisible: true, drawerInside: true, diffBodyVisible: true, changedFileVisible: true, hunkVisible: true }, 'Compact PR/CI header or narrow drawer content overflowed the layout');
+    assert.deepEqual(narrow, { pageOverflow: false, paneOverflow: false, headerOverflow: false, badgeVisible: true, drawerInside: true, drawerScrollable: false, diffContentScrollable: true, diffBodyVisible: true, changedFileVisible: true, reviewVisible: true, checkpointVisible: true, hunkVisible: true }, 'Compact PR/CI header or narrow drawer content overflowed the layout');
     await page.screenshot({ path: path.join(directory, 'worktree-review-narrow.png'), fullPage: true });
     await page.evaluate((session) => window.qaMount('session', { session, visible: true, primary: true, focused: true, slot: 'anchor', diffOpen: false }), { ...session, pullRequest: { number: 7, url, repo: 'owner/repo', statusCheckRollup: [{ name: 'fixture-check', state: 'SUCCESS' }] } });
     await page.locator('.ci-badge[aria-label="CI passing"]').waitFor();

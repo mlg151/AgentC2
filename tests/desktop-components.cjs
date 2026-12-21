@@ -39,10 +39,17 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   api.githubRequest = async () => ({ url: 42 });
   view = pane({ session: { pullRequest } }); await view.flush();
   assert.equal(view.find((node) => node.props?.['aria-label'] === 'Open pull request 7').props.href, pullRequest.url); view.close();
-  for (const [statusCheckRollup, label] of [
-    [undefined, 'CI wait'], [[], 'CI wait'], [[{ state: 'FAILURE' }], 'CI fail'], [[{ state: 'SUCCESS' }], 'CI pass'],
-    [[{ status: 'IN_PROGRESS' }], 'CI run'], [[{ status: 'COMPLETED', conclusion: 'SUCCESS' }], 'CI pass'], [[{}], 'CI run'],
-  ]) { view = pane({ session: { pullRequest: { ...pullRequest, statusCheckRollup } } }); assert.match(view.text(view.tree), new RegExp(label)); view.close(); }
+  for (const [statusCheckRollup, label, className] of [
+    [undefined, 'CI wait', 'pending'], [[], 'CI wait', 'pending'], [[{ state: 'FAILURE' }], 'CI fail', 'failing'], [[{ state: 'CANCELLED' }], 'CI fail', 'failing'],
+    [[{ state: 'ACTION_REQUIRED' }], 'CI attention', 'attention'], [[{ state: 'STALE' }], 'CI stale', 'stale'], [[{ state: 'SUCCESS' }], 'CI pass', 'passing'],
+    [[{ status: 'IN_PROGRESS' }], 'CI run', 'running'], [[{ status: 'COMPLETED', conclusion: 'SUCCESS' }], 'CI pass', 'passing'], [[{}], 'CI run', 'running'],
+  ]) {
+    view = pane({ session: { pullRequest: { ...pullRequest, statusCheckRollup } } });
+    assert.match(view.text(view.tree), new RegExp(label));
+    const badge = view.find((node) => node.props?.className?.startsWith('ci-badge'));
+    assert.equal(badge.props.className, `ci-badge ci-${className}`);
+    view.close();
+  }
   for (const [exitCode, label] of [[0, 'Exited (0)'], [null, 'Exited (?)']]) { view = pane({ session: { state: 'exited', exitCode } }); assert.ok(view.text(view.tree).includes(label)); view.close(); }
   for (const worktreeOperation of ['operation', '']) { view = pane({ diffOpen: true, session: { worktreeOperation } }); if (worktreeOperation) assert.ok(view.component('DiffDrawer')); view.close(); }
   api.githubRequest = async () => { throw new Error('offline'); };

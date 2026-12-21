@@ -20,6 +20,8 @@ function pullRequestCi(pullRequest: PullRequest) {
   if (!checks.length) return { label: 'CI wait', description: 'CI pending', className: 'pending' };
   const states = checks.map((check) => String(check.state || (check.status === 'COMPLETED' ? check.conclusion : check.status) || '').toUpperCase());
   if (states.some((state) => ['FAILURE', 'ERROR', 'TIMED_OUT', 'CANCELLED'].includes(state))) return { label: 'CI fail', description: 'CI failing', className: 'failing' };
+  if (states.includes('ACTION_REQUIRED')) return { label: 'CI attention', description: 'CI needs attention', className: 'attention' };
+  if (states.includes('STALE')) return { label: 'CI stale', description: 'CI stale', className: 'stale' };
   if (states.every((state) => ['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(state))) return { label: 'CI pass', description: 'CI passing', className: 'passing' };
   return { label: 'CI run', description: 'CI running', className: 'running' };
 }
