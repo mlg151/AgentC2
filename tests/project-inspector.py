@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 
 from helpers.python_sources import exec_sources
@@ -103,6 +104,26 @@ class ProjectInspector(unittest.TestCase):
             self.save(".codex/config.toml", "{}\n", result["revision"])
         self.assertIn(secret, config.read_text())
 
+    def test_duplicate_json_keys_are_redacted_and_rejected(self):
+        secret = "DO_NOT_SHOW_THIS_VALUE"
+        duplicate = '{"api_key":"' + secret + '","api_key":"${API_KEY}"}'
+        path = self.repo / ".mcp.json"
+        path.write_text(duplicate)
+        result = self.inspect(".mcp.json")["file"]
+        self.assertTrue(result["readOnly"])
+        self.assertNotIn(secret, json.dumps(result))
+        with self.assertRaises(ValueError):
+            self.save(".mcp.json", duplicate, result["revision"])
+        self.assertEqual(path.read_text(), duplicate)
+
+        safe = '{"api_key":"${API_KEY}"}'
+        path.write_text(safe)
+        current = self.inspect(".mcp.json")["file"]
+        self.assertFalse(current["readOnly"])
+        with self.assertRaisesRegex(ValueError, "unique keys"):
+            self.save(".mcp.json", duplicate, current["revision"])
+        self.assertEqual(path.read_text(), safe)
+
     def test_traversal_symlinks_and_invalid_writes_are_refused(self):
         outside = self.home / "outside"
         outside.mkdir()
@@ -130,7 +151,6 @@ class ProjectInspector(unittest.TestCase):
         self.save("AGENTS.md", "Safe update\n", current["revision"])
         self.assertEqual(agents.stat().st_mode & 0o777, 0o600)
 
-        (self.repo / ".agents").mkdir()
         missing = self.inspect(".agents/mcp_config.json")["file"]
         with self.assertRaisesRegex(ValueError, "valid JSON"):
             self.save(".agents/mcp_config.json", "not json", missing["revision"])
@@ -199,6 +219,16 @@ class ProjectInspector(unittest.TestCase):
             self.save(".codex/config.toml", "command = \"safe\"\n", result["revision"])
         self.assertIn(secret, config.read_text())
 
+        escaped_secret = "DO_NOT_SHOW_THIS_VALUE"
+        escaped = r'"api\u005fkey" = "' + escaped_secret + '"' + "\n"
+        config.write_text(escaped)
+        result = self.inspect(".codex/config.toml")["file"]
+        self.assertTrue(result["readOnly"])
+        self.assertNotIn(escaped_secret, json.dumps(result))
+        with self.assertRaises(ValueError):
+            self.save(".codex/config.toml", escaped, result["revision"])
+        self.assertEqual(config.read_text(), escaped)
+
     def test_parent_and_root_swaps_are_refused_during_save(self):
         outside = self.home / "outside"
         outside.mkdir()
@@ -253,6 +283,124 @@ class ProjectInspector(unittest.TestCase):
             old_repo.rename(self.repo)
         self.assertEqual((outside / "AGENTS.md").read_text(), "Outside must stay unchanged\n")
         self.assertEqual(agents.read_text(), "Original guidance\n")
+
+    def test_inspect_holds_shared_project_directory_lock(self):
+        entered = threading.Event()
+        release = threading.Event()
+        original_files = scope["project_files"]
+        errors = []
+
+        def paused_files(root):
+            entered.set()
+            if not release.wait(2):
+                raise RuntimeError("inspector test was not released")
+            return original_files(root)
+
+        def inspect():
+            try:
+                self.inspect()
+            except BaseException as error:
+                errors.append(error)
+
+        scope["project_files"] = paused_files
+        thread = threading.Thread(target=inspect)
+        thread.start()
+        other = None
+        try:
+            self.assertTrue(entered.wait(2), "inspect did not reach its locked section")
+            other = scope["os"].open(self.repo, scope["PROJECT_DIRECTORY_FLAGS"])
+            with self.assertRaises(BlockingIOError):
+                scope["fcntl"].flock(other, scope["fcntl"].LOCK_EX | scope["fcntl"].LOCK_NB)
+        finally:
+            release.set()
+            if other is not None:
+                scope["os"].close(other)
+            thread.join(2)
+            scope["project_files"] = original_files
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+
+    def test_missing_parent_substitution_cannot_escape_root(self):
+        outside = self.home / "outside"
+        outside.mkdir()
+        outside_identity = (outside.stat().st_dev, outside.stat().st_ino)
+        current = self.inspect(".agents/mcp_config.json")["file"]
+        self.assertFalse(current["exists"])
+        original_mkdir = scope["os"].mkdir
+        original_open = scope["os"].open
+        armed = False
+        old_parent = self.repo / ".agents-original"
+        substituted = self.repo / ".agents"
+
+        def racing_mkdir(name, *args, **kwargs):
+            nonlocal armed
+            result = original_mkdir(name, *args, **kwargs)
+            if name == ".agents":
+                armed = True
+            return result
+
+        def racing_open(name, flags, *args, **kwargs):
+            nonlocal armed
+            if armed and name == ".agents" and flags & scope["os"].O_DIRECTORY:
+                armed = False
+                substituted.rename(old_parent)
+                outside.rename(substituted)
+            return original_open(name, flags, *args, **kwargs)
+
+        scope["os"].mkdir = racing_mkdir
+        scope["os"].open = racing_open
+        try:
+            with self.assertRaisesRegex(ValueError, "parent changed"):
+                self.save(".agents/mcp_config.json", '{"updated": true}', current["revision"])
+        finally:
+            scope["os"].mkdir = original_mkdir
+            scope["os"].open = original_open
+        self.assertEqual((substituted.stat().st_dev, substituted.stat().st_ino), outside_identity)
+        self.assertFalse((substituted / "mcp_config.json").exists())
+        self.assertTrue(old_parent.is_dir())
+
+    def test_target_replacement_during_verify_read_is_refused(self):
+        agents = self.repo / "AGENTS.md"
+        agents.write_text("Original guidance\n")
+        outside = self.home / "outside"
+        outside.mkdir()
+        replacement = outside / "replacement"
+        replacement.write_text("Outside replacement\n")
+        replacement_identity = (replacement.stat().st_dev, replacement.stat().st_ino)
+        current = self.inspect("AGENTS.md")["file"]
+        original_read_fd = scope["project_read_fd"]
+        original_verify = scope["project_verify_target"]
+        old_agents = self.repo / "AGENTS-old"
+        armed = False
+
+        def racing_read_fd(descriptor):
+            nonlocal armed
+            data, info = original_read_fd(descriptor)
+            if armed:
+                armed = False
+                agents.rename(old_agents)
+                replacement.rename(agents)
+            return data, info
+
+        def verify(parent, name, snapshot):
+            nonlocal armed
+            armed = True
+            try:
+                return original_verify(parent, name, snapshot)
+            finally:
+                armed = False
+
+        scope["project_read_fd"] = racing_read_fd
+        scope["project_verify_target"] = verify
+        try:
+            with self.assertRaisesRegex(ValueError, "changed remotely"):
+                self.save("AGENTS.md", "Inspector edit\n", current["revision"])
+        finally:
+            scope["project_read_fd"] = original_read_fd
+            scope["project_verify_target"] = original_verify
+        self.assertEqual((agents.stat().st_dev, agents.stat().st_ino), replacement_identity)
+        self.assertEqual(agents.read_text(), "Outside replacement\n")
+        self.assertEqual(old_agents.read_text(), "Original guidance\n")
 
     def test_post_check_remote_edit_is_not_overwritten(self):
         agents = self.repo / "AGENTS.md"

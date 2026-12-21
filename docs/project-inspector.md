@@ -1,0 +1,22 @@
+# Project inspector
+
+The inspector reads and edits only its allowlisted guidance, MCP, and skill files beneath a real absolute project directory. It does not provide a raw shell or persist file contents in AgentC2 settings.
+
+## Cooperative concurrency contract
+
+AgentC2 opens the project directory without following symlinks and takes an advisory `flock(2)` on that directory itself:
+
+- inspection holds `LOCK_SH` for the directory listing and file read;
+- saving holds `LOCK_EX` for the complete read, validation, temporary-file, replacement, and readback transaction.
+
+A cooperating external editor must open the same real project directory and hold `LOCK_EX` for its whole read/edit/write transaction. On Linux, `flock /absolute/project -c 'your-editor-command'` uses the same protocol. Do not replace the project directory or its parent directories while holding or waiting for this lock.
+
+This is only a cooperative protocol. POSIX provides no general compare-and-swap for a pathname, and AgentC2 does not claim arbitrary-writer CAS. A non-cooperating writer can replace a target during a descriptor read or write after the final check. AgentC2 rechecks file and directory identities and reports conflicts with a reload instruction, but it cannot fence every such writer. If a save reports `Project file changed remotely` or `Project parent changed remotely`, reload and retry rather than retrying an uncertain write.
+
+When a save finds that a required parent was missing, creation is fail-closed if another directory appears first. Newly created directory identities are snapshotted and checked again with no-follow, descriptor-relative operations before temporary-file creation and replacement. This does not turn the advisory lock into arbitrary-writer CAS.
+
+## MCP fail-closed validation
+
+JSON is parsed with duplicate-key detection at every nesting level. Duplicate keys make inspection redact the original text and mark it read-only; saves reject duplicate keys, including keys that become equal after JSON escape decoding.
+
+Python 3.11 and newer use `tomllib`. On Python 3.10, where `tomllib` is unavailable, the fallback rejects TOML containing backslash escapes as well as text that fails the conservative sensitive-value checks. Thus an escaped key such as `"api\u005fkey"` cannot be returned as safe original text or accepted by save.

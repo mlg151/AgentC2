@@ -72,7 +72,11 @@ def project_path(root, value):
     return parts, project_kind(value)
 
 
-def project_open_directory(root, parts, create=False):
+def project_directory_identity(info):
+    return info.st_dev, info.st_ino
+
+
+def project_open_directory(root, parts, create=False, created=None):
     owned_root = None
     if not isinstance(root, int):
         owned_root = project_root({"project": str(root)})
@@ -80,13 +84,40 @@ def project_open_directory(root, parts, create=False):
     current = None
     try:
         current = os.dup(root)
-        for part in parts:
+        for index, part in enumerate(parts):
+            made = False
             if create:
                 try:
                     os.mkdir(part, mode=0o755, dir_fd=current)
+                    made = True
                 except FileExistsError:
-                    pass
-            following = os.open(part, PROJECT_DIRECTORY_FLAGS, dir_fd=current)
+                    # A caller that already observed this parent as missing must
+                    # not accept an outside directory winning the creation race.
+                    if created is not None:
+                        raise ValueError("Project parent changed remotely; reload before saving")
+            path_info = None
+            if made and created is not None:
+                try:
+                    path_info = os.stat(part, dir_fd=current, follow_symlinks=False)
+                except OSError:
+                    raise ValueError("Project parent changed remotely; reload before saving") from None
+                if not stat.S_ISDIR(path_info.st_mode):
+                    raise ValueError("Project parent changed remotely; reload before saving")
+            try:
+                following = os.open(part, PROJECT_DIRECTORY_FLAGS, dir_fd=current)
+            except OSError:
+                if made and created is not None:
+                    raise ValueError("Project parent changed remotely; reload before saving") from None
+                raise
+            try:
+                info = os.fstat(following)
+                if made and created is not None:
+                    if project_directory_identity(path_info) != project_directory_identity(info):
+                        raise ValueError("Project parent changed remotely; reload before saving")
+                    created.append((tuple(parts[:index + 1]), project_directory_identity(info)))
+            except BaseException:
+                os.close(following)
+                raise
             os.close(current)
             current = following
         return current
@@ -235,11 +266,22 @@ def project_toml_safe_text(text):
     return not project_toml_sensitive(masked)
 
 
+def project_json_loads(text):
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate JSON key")
+            result[key] = value
+        return result
+    return json.loads(text, object_pairs_hook=unique_object)
+
+
 def project_redact(text, path):
     path = str(path)
     if path.endswith(".json"):
         try:
-            document = json.loads(text)
+            document = project_json_loads(text)
         except (TypeError, ValueError):
             return "[redacted]\n", True
         if not project_toml_safe(document):
@@ -254,7 +296,10 @@ def project_redact(text, path):
             if not project_toml_safe(document) or not project_toml_safe_text(text):
                 return "[redacted MCP configuration]\n", True
             return text, False
-        if not project_toml_safe_text(text):
+        # Without tomllib we cannot safely decode TOML escapes in keys.
+        # Fail closed for any backslash instead of returning original text that
+        # a different parser could interpret as a credential-bearing key.
+        if "\\" in text or not project_toml_safe_text(text):
             return "[redacted MCP configuration]\n", True
         return text, False
     return text, False
@@ -321,7 +366,7 @@ def project_read(root, value, snapshot=None):
             path_info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
         except OSError:
             raise ValueError("Project file changed while reading") from None
-        if (path_info.st_dev, path_info.st_ino) != (info.st_dev, info.st_ino):
+        if project_file_state(path_info) != project_file_state(info):
             raise ValueError("Project file changed while reading")
         project_parent_matches(root, parts, parent)
         if root_path is not None:
@@ -350,6 +395,13 @@ def project_read(root, value, snapshot=None):
 def project_inspect(payload):
     root = project_root(payload)
     try:
+        # Inspect and save cooperate through the project directory itself.
+        # A shared lock keeps a save from replacing files during this snapshot.
+        try:
+            fcntl.flock(root, fcntl.LOCK_SH)
+        except OSError:
+            raise ValueError("Project directory locking is unavailable; inspect was not performed") from None
+        project_root_matches(root, payload["project"])
         result = {"project": payload["project"], "files": project_files(root)}
         if payload.get("path") is not None:
             result["file"] = project_read(root, payload["path"])
@@ -388,25 +440,45 @@ def project_parent_matches(root, parts, parent):
         os.close(actual)
 
 
+def project_verify_created(root, created):
+    for prefix, expected in created:
+        actual = None
+        try:
+            actual = project_open_directory(root, list(prefix))
+            if project_directory_identity(os.fstat(actual)) != expected:
+                raise ValueError("Project parent changed remotely; reload before saving")
+        except (OSError, ValueError):
+            raise ValueError("Project parent changed remotely; reload before saving") from None
+        finally:
+            if actual is not None:
+                os.close(actual)
+
+
 def project_verify_target(parent, name, snapshot):
     try:
         descriptor = os.open(name, PROJECT_FILE_FLAGS, dir_fd=parent)
     except FileNotFoundError:
         if snapshot["identity"] is not None:
-            raise ValueError("Project file changed remotely; reload before saving. External editors must use the project directory lock") from None
+            raise ValueError("Project file changed remotely; reload before saving. Cooperating editors must flock the project directory; non-cooperating writers are not fenced") from None
         return
     except OSError as error:
         raise project_os_error(error) from None
     try:
         info = os.fstat(descriptor)
         if snapshot["identity"] is None or (info.st_dev, info.st_ino) != snapshot["identity"] or project_file_state(info) != project_file_state(snapshot["info"]):
-            raise ValueError("Project file changed remotely; reload before saving. External editors must use the project directory lock")
+            raise ValueError("Project file changed remotely; reload before saving. Cooperating editors must flock the project directory; non-cooperating writers are not fenced")
         try:
-            data, _ = project_read_fd(descriptor)
+            data, current_info = project_read_fd(descriptor)
         except ValueError:
-            raise ValueError("Project file changed remotely; reload before saving. External editors must use the project directory lock") from None
+            raise ValueError("Project file changed remotely; reload before saving. Cooperating editors must flock the project directory; non-cooperating writers are not fenced") from None
         if project_revision(data) != snapshot["revision"]:
-            raise ValueError("Project file changed remotely; reload before saving. External editors must use the project directory lock")
+            raise ValueError("Project file changed remotely; reload before saving. Cooperating editors must flock the project directory; non-cooperating writers are not fenced")
+        try:
+            path_info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        except OSError:
+            raise ValueError("Project file changed remotely; reload before saving. Cooperating editors must flock the project directory; non-cooperating writers are not fenced") from None
+        if project_file_state(path_info) != project_file_state(current_info):
+            raise ValueError("Project file changed remotely; reload before saving. Cooperating editors must flock the project directory; non-cooperating writers are not fenced")
     finally:
         os.close(descriptor)
 
@@ -431,10 +503,16 @@ def project_save(payload):
     root = project_root(payload)
     parent = None
     temporary = None
+    created = []
     try:
-        # Shared writer protocol: cooperating editors flock this directory for
-        # the whole read/validate/replace transaction.
-        fcntl.flock(root, fcntl.LOCK_EX)
+        # Cooperating inspectors use LOCK_SH and editors use LOCK_EX on this
+        # directory for the whole read/validate/replace transaction. This is a
+        # cooperative protocol, not a compare-and-swap for arbitrary writers.
+        try:
+            fcntl.flock(root, fcntl.LOCK_EX)
+        except OSError:
+            raise ValueError("Project directory locking is unavailable; save was not performed") from None
+        project_root_matches(root, payload["project"])
         value = payload.get("path")
         parts, kind = project_path(root, value)
         content = payload.get("content")
@@ -450,22 +528,31 @@ def project_save(payload):
         current = project_read(root, value, snapshot)
         parent = snapshot.pop("parent", None)
         if current["revision"] != payload.get("revision"):
-            raise ValueError("Project file changed remotely; reload before saving. External editors must use the project directory lock")
+            raise ValueError("Project file changed remotely; reload before saving. Cooperating editors must flock the project directory; non-cooperating writers are not fenced")
         if kind == "mcp":
             if current["readOnly"]:
-                raise ValueError("Credential-bearing MCP configuration is read-only; use environment variable references")
+                raise ValueError("MCP configuration is read-only because it contains credentials or cannot be validated safely; use environment variable references")
             if value.endswith(".json"):
                 try:
-                    document = json.loads(content)
+                    document = project_json_loads(content)
                 except (TypeError, ValueError):
-                    raise ValueError("MCP JSON configuration must be valid JSON") from None
+                    raise ValueError("MCP JSON configuration must be valid JSON with unique keys") from None
                 if not isinstance(document, dict):
                     raise ValueError("MCP JSON configuration must be an object")
             _, redacted = project_redact(content, value)
             if redacted:
-                raise ValueError("Do not write credentials to MCP configuration; use environment variable references")
+                raise ValueError("Do not write credentials or ambiguous MCP configuration; use environment variable references")
         if parent is None:
-            parent = project_open_directory(root, parts[:-1], create=True)
+            # The initial read proved this parent was missing. Require every
+            # component to be created by this call and retain its identity;
+            # accepting an already-existing replacement could escape the root.
+            parent = project_open_directory(root, parts[:-1], create=True, created=created)
+            if not created:
+                raise ValueError("Project parent changed remotely; reload before saving")
+            project_verify_created(root, created)
+        # Check the path-backed location before even creating a temporary file.
+        project_root_matches(root, payload["project"])
+        project_parent_matches(root, parts, parent)
         mode = stat.S_IMODE(snapshot["info"].st_mode) if snapshot["info"] is not None else 0o644
         temporary, descriptor = project_temporary(parent)
         with os.fdopen(descriptor, "wb") as stream:
@@ -473,17 +560,20 @@ def project_save(payload):
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        # Revalidate after temp creation, including non-cooperating in-place
-        # edits made during that window. This is not a content CAS for writes
-        # after this check; cooperating writers use the directory flock above.
-        # Directory descriptors keep a pathname swap from redirecting this write.
+        # Revalidate the target and every newly created parent after temp
+        # creation. Cooperating writers are excluded by the directory flock;
+        # a non-cooperating writer can still win after the final check, so this
+        # is deliberately not advertised as arbitrary-writer CAS.
         project_verify_target(parent, parts[-1], snapshot)
+        project_verify_created(root, created)
         project_root_matches(root, payload["project"])
         project_parent_matches(root, parts, parent)
         os.replace(temporary, parts[-1], src_dir_fd=parent, dst_dir_fd=parent)
         temporary = None
         result = project_read(root, value)
+        project_verify_created(root, created)
         project_root_matches(root, payload["project"])
+        project_parent_matches(root, parts, parent)
         return result
     finally:
         if temporary is not None and parent is not None:
