@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Bell, ChevronDown, ChevronRight, Pin, Plus, RefreshCw, Search, Settings, SlidersHorizontal, Trash2 } from 'lucide-react';
+import { Bell, ChevronDown, ChevronRight, DollarSign, Pin, Plus, RefreshCw, Search, Settings, SlidersHorizontal, Trash2 } from 'lucide-react';
 import type { AttentionItem, Provider, Session, SessionMetadata, SituationWorkspace } from '../types';
 import { isManagedSession, projectFor, unitState } from '../workspace';
 
@@ -13,11 +13,11 @@ interface Props {
   metadata: Record<string, SessionMetadata>; pinning: ReadonlySet<string>; onPin: (session: Session) => void;
   situation: SituationWorkspace; onSituation: (patch: Partial<SituationWorkspace>) => void; attention: AttentionItem[];
   projects: string[]; projectFilter: string; onProjectFilter: (value: string) => void;
-  pinnedOnly: boolean; onPinnedOnly: () => void; onInbox: () => void; onCleanup: () => void; onSettings: () => void;
+  pinnedOnly: boolean; onPinnedOnly: () => void; onInbox: () => void; onCleanup: () => void; onSettings: () => void; onTelemetry: () => void;
 }
 
 export function SessionList(props: Props) {
-  const { sessions, selectedKey, onSelect, providerFilter, onProviderFilter, stateFilter, onStateFilter, onRefresh, onNew, loading, metadata, pinning, onPin, situation, onSituation, attention, projects, projectFilter, onProjectFilter, pinnedOnly, onPinnedOnly, onInbox, onCleanup, onSettings } = props;
+  const { sessions, selectedKey, onSelect, providerFilter, onProviderFilter, stateFilter, onStateFilter, onRefresh, onNew, loading, metadata, pinning, onPin, situation, onSituation, attention, projects, projectFilter, onProjectFilter, pinnedOnly, onPinnedOnly, onInbox, onCleanup, onSettings, onTelemetry } = props;
   const [query, setQuery] = useState('');
   const [limit, setLimit] = useState(150);
   const { filtered, groups } = useMemo(() => {
@@ -48,6 +48,6 @@ export function SessionList(props: Props) {
       }) : null}</section>)}
       {filtered.length > limit ? <button className="show-more" onClick={() => setLimit((value) => value + 150)}>Show more ({filtered.length - limit} remaining)</button> : null}
     </div>
-    <nav className="roster-navigation" aria-label="Workspace navigation"><button onClick={onInbox}><Bell size={14} />Attention inbox <b>{attention.filter((item) => !item.acknowledged).length}</b></button><button onClick={onCleanup}><Trash2 size={14} />Session cleanup</button><button aria-label="Workspace settings" onClick={onSettings}><Settings size={14} />Settings</button><button onClick={onNew}><Plus size={14} />New session</button></nav><div className="list-footer">{filtered.length} indexed · callsigns 01–99 for runtime units</div>
+    <nav className="roster-navigation" aria-label="Workspace navigation"><button onClick={onInbox}><Bell size={14} />Attention inbox <b>{attention.filter((item) => !item.acknowledged).length}</b></button><button onClick={onCleanup}><Trash2 size={14} />Session cleanup</button><button aria-label="Workspace settings" onClick={onSettings}><Settings size={14} />Settings</button><button onClick={onTelemetry}><DollarSign size={14} />Token costs</button><button onClick={onNew}><Plus size={14} />New session</button></nav><div className="list-footer">{filtered.length} indexed · callsigns 01–99 for runtime units</div>
   </aside>;
 }

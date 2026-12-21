@@ -447,11 +447,20 @@ def inventory(payload=None):
             latest = page["latestCursor"]
             page = chat_remote({**payload, "request": {"protocolVersion": 1, "action": "history", "sessionId": chat["id"], "after": max(0, latest - 60), "limit": 100}})
             events = chat_inventory_events(page["events"], chat)
-            session.update({"transport": "chat", "chatSessionId": chat["id"], "providerSessionId": chat["providerSessionId"], "provider": chat["provider"], "cwd": chat["cwd"], "title": chat["title"], "roeProfile": chat["roeProfile"], "state": "waiting_for_input" if chat["state"] == "waiting" else "exited" if chat["state"] in ("stopped", "failed") else "live", "chatState": chat["state"], "updatedAt": chat["updatedAt"], "startedAt": chat["createdAt"], "canAttach": True, "canStop": chat["canStop"] and chat["state"] != "stopped", "canInterrupt": chat["canStop"] and chat["state"] in ("running", "waiting") and chat["capabilities"]["interrupt"], "canResume": chat["state"] in ("stopped", "failed", "unknown") and bool(chat["providerSessionId"]) and chat["capabilities"]["resume"], "events": events, "outputTail": "", "exitCode": None})
+            session.update({"transport": "chat", "chatSessionId": chat["id"], "providerSessionId": chat["providerSessionId"], "provider": chat["provider"], "cwd": chat["cwd"], "title": chat["title"], "roeProfile": chat["roeProfile"], "state": "waiting_for_input" if chat["state"] == "waiting" else "exited" if chat["state"] in ("stopped", "failed") else "live", "chatState": chat["state"], "updatedAt": chat["updatedAt"], "startedAt": chat["createdAt"], "canAttach": True, "canStop": chat["canStop"] and chat["state"] != "stopped", "canInterrupt": chat["canStop"] and chat["state"] in ("running", "waiting") and chat["capabilities"]["interrupt"], "canResume": chat["state"] in ("stopped", "failed", "unknown") and bool(chat["providerSessionId"]) and chat["capabilities"]["resume"], "events": events, "outputTail": "", "exitCode": None, "model": chat.get("model")})
             usage = next((event for event in reversed(page["events"]) if event["type"] == "usage.updated"), None)
             values = usage["data"] if usage else {}
             used, capacity = values.get("contextUsedTokens"), values.get("contextCapacityTokens")
             session["telemetry"] = {"status": "reported" if usage else "unknown", "sampledAt": usage["timestamp"] if usage else None, "source": "structured-chat", "context": {"usedTokens": used, "capacityTokens": capacity, "percent": min(100, used * 100 / capacity)} if used is not None and capacity else None, "totalTokens": values.get("totalTokens"), "tokensPerMinute": None, "costUsd": values.get("costUsd"), "costBasis": "provider estimate" if values.get("costUsd") is not None else None}
+            rate_limit = rate_limit_from_items(page["events"])
+            if rate_limit:
+                session["telemetry"]["rateLimit"] = rate_limit
+            if usage:
+                session["_usageSamples"] = [{
+                    "at": usage["timestamp"], "provider": chat["provider"], "model": chat.get("model"),
+                    "inputTokens": values.get("inputTokens"), "outputTokens": values.get("outputTokens"),
+                    "totalTokens": values.get("totalTokens"), "costUsd": values.get("costUsd"),
+                }]
             session["resolvedRequestIds"] = [event["data"]["requestId"] for event in page["events"] if event["type"] == "request.resolved"]
             if chat["state"] in ("starting", "unknown"):
                 session["state"] = chat["state"]
@@ -460,7 +469,22 @@ def inventory(payload=None):
     repositories = {}
     for session in sessions:
         if "telemetry" not in session:
-            session["telemetry"] = provider_telemetry(session.get("provider"), None, HOME)
+            provider_session = session.get("providerSessionId")
+            if not provider_session and session.get("kind") in ("conversation", "background"):
+                provider_session = session.get("id")
+            session["telemetry"] = provider_telemetry(session.get("provider"), provider_session, HOME)
+        telemetry = session.get("telemetry")
+        samples = list(telemetry.pop("usageSamples", []) or []) if isinstance(telemetry, dict) else []
+        samples += list(session.pop("_usageSamples", []) or [])
+        if samples:
+            session["usageSamples"] = samples
+        for sample in samples:
+            if not isinstance(sample, dict):
+                continue
+            if not sample.get("project"):
+                sample["project"] = session.get("cwd") or ""
+            if not sample.get("model"):
+                sample["model"] = session.get("model") or ""
         if "roeProfile" not in session:
             session["roeProfile"] = "unknown"
         cwd = session.get("cwd")

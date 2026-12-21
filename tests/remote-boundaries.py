@@ -26,7 +26,7 @@ class RemoteBoundaries(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.home = Path(self.directory.name)
         self.scope = {"__name__": "remote_boundary_fixture"}
-        exec_sources(self.scope, ROOT / "electron" / "remote.py")
+        exec_sources(self.scope, ROOT / "electron" / "provider_telemetry.py", ROOT / "electron" / "remote.py")
         self.scope.update(HOME=self.home, HOOK_ROOT=self.home / "hooks")
         self.commands = []
 
@@ -575,7 +575,7 @@ class RemoteBoundaries(unittest.TestCase):
             self.scope[provider + "_sessions"] = lambda: []
         def event(sequence, kind, data):
             return dict(sequence=sequence, timestamp="now", type=kind, data=data, itemId="tool")
-        events = [event(1, "usage.updated", dict(contextUsedTokens=300, contextCapacityTokens=200, costUsd=0, totalTokens=500)), event(2, "request.resolved", {"requestId": "r1"}), event(3, "question.requested", {}), event(4, "approval.requested", {}), event(5, "turn.completed", {"outcome": "failed"}), event(6, "tool.completed", {"name": "fixture", "isError": False}), event(7, "tool.completed", {"name": "fixture", "isError": True}), event(8, "session.updated", {"state": "idle"})]
+        events = [event(1, "usage.updated", dict(contextUsedTokens=300, contextCapacityTokens=200, costUsd=0, totalTokens=500)), event(2, "request.resolved", {"requestId": "r1"}), event(3, "question.requested", {}), event(4, "approval.requested", {}), event(5, "turn.completed", {"outcome": "failed"}), event(6, "tool.completed", {"name": "fixture", "isError": False}), event(7, "tool.completed", {"name": "fixture", "isError": True}), event(8, "session.updated", {"state": "idle"}), event(9, "error", {"code": "rate_limit"})]
         requests = []
         def remote(payload):
             request = payload["request"]
@@ -601,6 +601,7 @@ class RemoteBoundaries(unittest.TestCase):
         self.assertEqual([rows[name]["state"] for name in names], ["live", "waiting_for_input", "exited", "exited", "starting", "unknown", "live", "live", "exited"])
         self.assertEqual(rows[names[0]]["telemetry"]["context"]["percent"], 100)
         self.assertEqual(rows[names[0]]["telemetry"]["costBasis"], "provider estimate")
+        self.assertTrue(rows[names[0]]["telemetry"]["rateLimit"]["limited"])
         self.assertEqual(rows[names[0]]["resolvedRequestIds"], ["r1"])
         self.assertEqual([event["kind"] for event in rows[names[0]]["events"]], ["input", "input", "failed", "tool_ok", "tool_failed"])
         self.assertIsNone(rows[names[1]]["telemetry"]["context"])

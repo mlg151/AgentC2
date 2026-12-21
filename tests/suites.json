@@ -191,6 +191,11 @@
       "group": "linux-web"
     },
     {
+      "id": "token-cost.e2e",
+      "file": "tests/token-cost.e2e.cjs",
+      "group": "linux-web"
+    },
+    {
       "id": "main-contract",
       "file": "tests/main-contract.cjs",
       "group": "core"
@@ -233,6 +238,11 @@
     {
       "id": "attention",
       "file": "tests/attention.cjs",
+      "group": "core"
+    },
+    {
+      "id": "token-cost",
+      "file": "tests/token-cost.cjs",
       "group": "core"
     },
     {

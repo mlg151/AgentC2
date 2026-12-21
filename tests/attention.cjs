@@ -11,6 +11,16 @@ const session = { key, hostId: 'default', provider: 'codex', title: 'Fixture', s
 assert.equal(classify({ ...session, transport: 'chat', exitCode: 1 }), null, 'Structured lifecycle evidence supersedes terminal heuristics');
 assert.equal(classify({ ...session, outputTail: '\x1b[31m\n\nPermission required\x1b[0m\n' }).kind, 'input');
 assert.equal(classify({ ...session, outputTail: ['Permission required', ...Array(9).fill('Later output')].join('\n') }), null, 'An old prompt outside the retained tail is not a current decision');
+const headerLimit = classify({ ...session, transport: 'chat', telemetry: { rateLimit: { limited: true, retryAfter: 12 } } });
+assert.equal(headerLimit.confidence, 'confirmed');
+assert.equal(headerLimit.rateLimit, true);
+assert.match(headerLimit.detail, /Retry after 12 seconds/);
+const inferredLimit = classify({ ...session, outputTail: 'HTTP 429 Too Many Requests' });
+assert.equal(inferredLimit.confidence, 'inferred');
+assert.equal(inferredLimit.rateLimit, true);
+const limitedEvent = fixture().attention.update([{ ...session, transport: 'chat', events: [{ id: 'limited', kind: 'failed', failureSignature: 'api:rate_limit', at: '2026-10-21T18:00:00Z' }] }]);
+assert.equal(limitedEvent[0].signature, 'rate_limit:limited');
+assert.equal(limitedEvent[0].rateLimit, true);
 
 const legacy = fixture({ attentionCursors: { [key]: 'known' }, attention: [
   { sessionKey: key, signature: 'hook:malformed-time', createdAt: 'bad' },
@@ -59,4 +69,4 @@ assert.equal(stale.store.data.attentionCursors[key].at, '2026-10-21T18:00:00.000
 const chatInput = fixture().attention.update([{ ...session, transport: 'chat', events: [{ id: 'input', kind: 'input', at: '2026-10-21T18:00:00Z' }] }]);
 assert.equal(chatInput[0].detail, 'The provider needs your input. Open chat to review the exact request.');
 for (const event of [{ kind: 'unsupported', id: 'one' }, { kind: 'completed', id: 3 }]) assert.deepEqual(fixture().attention.update([{ ...session, events: [event] }]), []);
-console.log('PASS legacy cursor migration, malformed/missing event timestamps, confirmed failure alerts, recent-only terminal prompts, structured lifecycle isolation, and idempotent request resolution');
+console.log('PASS legacy cursor migration, malformed/missing event timestamps, confirmed and inferred rate-limit alerts, recent-only terminal prompts, structured lifecycle isolation, and idempotent request resolution');

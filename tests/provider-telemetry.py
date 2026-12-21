@@ -84,6 +84,40 @@ class ProviderTelemetry(unittest.TestCase):
         self.assertEqual(telemetry.provider_telemetry("antigravity", session, self.home)["status"], "unsupported")
         self.assertEqual(telemetry.provider_telemetry("codex", str(uuid.uuid4()), self.home)["status"], "unknown")
 
+    def test_usage_log_cost_deltas_and_rate_limit_metadata(self):
+        now = time.time()
+        rows = [
+            {"type": "assistant", "timestamp": iso(now - 30), "model": "fixture-model", "cwd": "/fixture/project",
+             "message": {"id": "message-one", "usage": {"input_tokens": 100, "output_tokens": 20}}},
+            {"type": "assistant", "timestamp": iso(now - 30), "message": {"id": "message-one", "usage": {"input_tokens": 999, "output_tokens": 999}}},
+            {"type": "assistant", "timestamp": iso(now - 20), "isSidechain": True,
+             "message": {"id": "sidechain", "usage": {"input_tokens": 999, "output_tokens": 999}}},
+            {"type": "cost-state", "timestamp": iso(now - 10), "hasUnknownModelCost": False, "totalCostUSD": 1.25},
+            {"type": "cost-state", "timestamp": iso(now - 5), "hasUnknownModelCost": True, "totalCostUSD": 1.5},
+            {"type": "cost-state", "timestamp": iso(now - 4), "hasUnknownModelCost": False, "totalCostUSD": 1.75},
+            {"type": "cost-state", "timestamp": iso(now - 3), "hasUnknownModelCost": False, "totalCostUSD": 2.0},
+        ]
+        parsed = telemetry.parse_usage_log([json.dumps(row) for row in rows], "claude")
+        costs = [sample["costUsd"] for sample in parsed["usageSamples"] if sample["costUsd"] is not None]
+        self.assertEqual(costs, [1.25, 0.25], "Unknown cumulative cost intervals cannot be double-counted")
+        token_sample = next(sample for sample in parsed["usageSamples"] if sample["totalTokens"] is not None)
+        self.assertEqual(token_sample["totalTokens"], 120)
+        self.assertEqual(token_sample["model"], "fixture-model")
+        self.assertEqual(token_sample["project"], "/fixture/project")
+        self.assertNotIn("sidechain", json.dumps(parsed))
+
+        limited = telemetry.parse_usage_headers(None, 429)
+        self.assertEqual(limited, {"limited": True})
+        raw = "HTTP/1.1 429 Too Many Requests\nX-RateLimit-Remaining: 0\nRetry-After: 17\nAuthorization: secret\nCookie: secret"
+        limited = telemetry.parse_usage_headers(raw)
+        self.assertTrue(limited["limited"])
+        self.assertEqual(limited["remaining"], 0)
+        self.assertEqual(limited["retryAfter"], 17)
+        self.assertNotIn("secret", json.dumps(limited))
+        self.assertEqual(telemetry.rate_limit_from_items([{"type": "error", "data": {"code": "rate_limit"}}]), {"limited": True})
+        nested = {"type": "provider.event", "data": {"payload": {"response": {"status": 429, "headers": {"X-RateLimit-Remaining": "2"}}}}}
+        self.assertTrue(telemetry.rate_limit_from_items([nested])["limited"])
+
     def test_hook_events_are_minimal_and_deduplicated(self):
         script = self.home / "hook.py"
         shutil.copy2(ROOT / "electron" / "session-hook.py", script)
