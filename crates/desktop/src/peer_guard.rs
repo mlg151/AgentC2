@@ -41,8 +41,9 @@ pub(super) struct Ownership {
     pub preview_attached: Option<bool>,
     /// Whether a terminal selection change is in flight or cannot be sampled.
     pub preview_opening: bool,
-    /// The preview's startup SSH route, when it starts on one.
+    /// The SSH route of the attached terminal, when remote.
     pub preview_route: Option<(String, u16)>,
+    pub secondary_route: Option<(String, u16)>,
 }
 
 /// Build the guard over the live state handles and install it on `peer`.
@@ -55,6 +56,8 @@ fn live_ownership(
     chat_hosts: Option<&Arc<ChatHosts>>,
     view: &GuardView,
 ) -> Ownership {
+    let (primary, preview_route) = view.ownership();
+    let (secondary, secondary_route) = view.secondary_ownership();
     Ownership {
         // Nonblocking: cleanup execution holds this lock while it resolves
         // routes through the workspace. Contention is unknown, never idle.
@@ -63,9 +66,10 @@ fn live_ownership(
             || chats.into_iter().map(|chats| chats.activity()).collect(),
             |hosts| hosts.activities(),
         ),
-        preview_attached: view.attached(),
+        preview_attached: primary.zip(secondary).map(|(a, b)| a || b),
         preview_opening: view.opening(),
-        preview_route: view.route().cloned(),
+        preview_route: preview_route.filter(|_| primary == Some(true)),
+        secondary_route: secondary_route.filter(|_| secondary == Some(true)),
     }
 }
 
@@ -266,8 +270,13 @@ fn affected_hosts(current: &Value, projected: &Value) -> Vec<(String, &'static s
 /// never shared, and an unverifiable route is not allowed to authorize a change.
 fn terminal_protected_hosts(current: &Value, ownership: &Ownership) -> HashSet<String> {
     let mut protected = HashSet::new();
-    if ownership.preview_attached == Some(true)
-        && let Some((target, port)) = &ownership.preview_route
+    if ownership.preview_attached != Some(true) {
+        return protected;
+    }
+    for (target, port) in ownership
+        .preview_route
+        .iter()
+        .chain(ownership.secondary_route.iter())
     {
         for host in host_rows(current) {
             if host.get("kind").and_then(Value::as_str) != Some("local")
@@ -354,6 +363,7 @@ mod tests {
             preview_attached: Some(false),
             preview_opening: false,
             preview_route: None,
+            secondary_route: None,
         }
     }
 

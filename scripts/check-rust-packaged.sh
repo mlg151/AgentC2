@@ -8,6 +8,16 @@
 set -uo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
+# CI may select one shard. The local and unsharded CI entry points still run everything.
+shard=${2:-all}
+case "$shard" in
+  all|terminal|workspace|companion) ;;
+  *) echo "Unknown preview shard: $shard" >&2; exit 1 ;;
+esac
+# CI already installed the pinned Node version. Avoid an npm registry lookup
+# on every probe, but keep the Node 22 fallback for local development.
+node_runner=()
+if [[ ${1:-} != --ci ]]; then node_runner=(npm exec --yes --package=node@22 --); fi
 runs=${AGENTC2_PREVIEW_MATRIX_RUNS:-2}
 if [[ ! $runs =~ ^[1-9][0-9]*$ ]]; then
   echo 'AGENTC2_PREVIEW_MATRIX_RUNS must be a positive integer' >&2; exit 1
@@ -25,7 +35,8 @@ if [[ ${1:-} == --ci ]]; then
   if ((${#appimages[@]} != 1)) || [[ ! -s ${appimages[0]:-} || ! -x ${appimages[0]:-} ]]; then
     echo "Expected exactly one executable amd64 AppImage under $bundles/appimage" >&2; exit 1
   fi
-  if [[ ! -s ${AGENTC2_COMPANION_BUILD:-}/companion.html || ! -x ${AGENTC2_PREVIEW_CHROMIUM:-} ]]; then
+  if [[ $shard == all || $shard == companion ]] &&
+    [[ ! -s ${AGENTC2_COMPANION_BUILD:-}/companion.html || ! -x ${AGENTC2_PREVIEW_CHROMIUM:-} ]]; then
     echo 'Required phone probe needs AGENTC2_COMPANION_BUILD and AGENTC2_PREVIEW_CHROMIUM' >&2; exit 1
   fi
   if [[ ${AGENTC2_PREVIEW_SSH_PORT:-} != 22 ]]; then
@@ -43,7 +54,7 @@ if [[ ${1:-} == --ci ]]; then
 fi
 mkdir -p -- "$evidence" || exit 1
 sha256sum -- "${debs[0]}" "${appimages[@]}" >"$evidence/package-sha256.txt" || exit 1
-modes=(
+terminal_modes=(
   ""
   "AGENTC2_PREVIEW_CHECK_INVENTORY=1 AGENTC2_PREVIEW_CHECK_ATTACH=1"
   "AGENTC2_PREVIEW_CHECK_ATTENTION=1"
@@ -52,6 +63,8 @@ modes=(
   "AGENTC2_PREVIEW_CHECK_HISTORY=1"
   "AGENTC2_PREVIEW_CHECK_CLOSE=1"
   "AGENTC2_PREVIEW_CHECK_CREATE=1"
+)
+workspace_modes=(
   "AGENTC2_PREVIEW_CHECK_RESOURCES=1"
   "AGENTC2_PREVIEW_CHECK_WORKSPACE=1"
   "AGENTC2_PREVIEW_CHECK_WORKSPACE=1 AGENTC2_PREVIEW_CHECK_PIN_EXPORT=1"
@@ -61,30 +74,21 @@ modes=(
   "AGENTC2_PREVIEW_CHECK_CHAT=1 AGENTC2_PREVIEW_CHECK_CHAT_RENAME=1"
 )
 
+modes=()
+if [[ $shard == all || $shard == terminal ]]; then modes+=("${terminal_modes[@]}"); fi
+if [[ $shard == all || $shard == workspace ]]; then modes+=("${workspace_modes[@]}"); fi
+
 fail=0
-# A runner that cannot map a WebKitGTK window fails every mode with the same
-# "did not map" and proves nothing about the checks. Probe once so the failure
-# is reported as such, with its evidence retained, instead of spending ~25
-# minutes printing 0/2 for every mode — the same outcome, but explicit and
-# visible in the required job rather than an early success.
-probe=$(mktemp)
-probe_log=test-results/rust-preview/preflight.log
-mkdir -p -- "$(dirname -- "$probe_log")"
-if ! timeout 900 npm exec --yes --package=node@22 -- xvfb-run -a dbus-run-session \
-  -- env -u AGENTC2_COMPANION_BUILD bash tests/rust-preview-smoke.sh \
-  >"$probe" 2>&1; then
-  cp -- "$probe" "$probe_log"
-  if grep -q 'Preview window did not map' "$probe"; then
-    echo "preview matrix: FAIL — this runner cannot map a WebKitGTK window; the packaged checks need a display that can present one (see $probe_log)" >&2
-    rm -f "$probe"
+if [[ $shard == all || $shard == terminal ]]; then
+  echo 'Packaged preview: display preflight'
+  if ! timeout -k 10s 120 "${node_runner[@]}" xvfb-run -a dbus-run-session \
+    -- env -u AGENTC2_COMPANION_BUILD bash tests/rust-preview-smoke.sh "${debs[0]}" \
+    >"$evidence/preflight.log" 2>&1; then
+    echo "FAIL display preflight (see $evidence/preflight.log)" >&2
+    tail -30 "$evidence/preflight.log" >&2
     exit 1
   fi
-  echo "preview matrix: FAIL — preflight probe failed; see $probe_log" >&2
-  tail -30 -- "$probe" >&2
-  rm -f "$probe"
-  exit 1
 fi
-rm -f "$probe"
 # The DEB is only half the shipped story: prove the AppImage launches and
 # reaches the same idle screen, and retain its hash beside the DEB's.
 # Keep the validated arrays above: in CI they point at the retained packages,
@@ -93,24 +97,12 @@ if ((${#appimages[@]} == 0)); then
   echo "appimage: MISSING — build it with --bundles deb,appimage" >&2
   fail=1
 fi
-# The production check uses the Debian resources, not the preview phone asset
-# override. This leg is required even when the legacy matrix skips its display probe.
-production_evidence=${AGENTC2_PREVIEW_EVIDENCE_DIR:-"$PWD/test-results/rust-preview"}/production
-mkdir -p -- "$production_evidence" || exit 1
-if ! AGENTC2_PREVIEW_EVIDENCE_DIR="$production_evidence" timeout 240 npm exec --yes --package=node@22 -- \
-  xvfb-run -a -s '-screen 0 1280x1200x24' dbus-run-session -- node tests/rust-desktop-remote.cjs \
-  --deb "${debs[0]}" >"$production_evidence/run.log" 2>&1; then
-  printf 'FAIL production companion Debian smoke (see %s)\n' "$production_evidence/run.log" >&2
-  exit 1
-fi
-printf 'PASS production companion Debian smoke (see %s)\n' "$production_evidence/run.log"
-
 probe() {
   local label=$1 seconds=$2 package=$3; shift 3
   local log="$evidence/$label.log" status
   printf 'Packaged preview: %s (%s)\n' "$label" "$package"
-  AGENTC2_PREVIEW_EVIDENCE_DIR="$evidence/$label" timeout "$seconds" npm exec --yes --package=node@22 \
-    -- xvfb-run -a dbus-run-session -- env "$@" bash tests/rust-preview-smoke.sh "$package" >"$log" 2>&1
+  AGENTC2_PREVIEW_EVIDENCE_DIR="$evidence/$label" timeout -k 10s "$seconds" "${node_runner[@]}" \
+    xvfb-run -a dbus-run-session -- env "$@" bash tests/rust-preview-smoke.sh "$package" >"$log" 2>&1
   status=$?
   if ((status != 0)); then
     printf 'FAIL packaged preview: %s (exit %s; %s)\n' "$label" "$status" "$log" >&2
@@ -122,10 +114,11 @@ probe() {
 desktop=(-u AGENTC2_COMPANION_BUILD -u AGENTC2_PREVIEW_SSH_PORT)
 for i in "${!modes[@]}"; do
   mode=${modes[i]}
+  echo "Packaged preview mode: ${mode:-default}"
   passed=0
   for run in $(seq "$runs"); do
     # shellcheck disable=SC2086 # the mode is a list of VAR=value words
-    if probe "deb-$i-$run" 900 "${debs[0]}" "${desktop[@]}" $mode; then
+    if probe "deb-$i-$run" 120 "${debs[0]}" "${desktop[@]}" $mode; then
       passed=$((passed + 1))
     fi
   done
@@ -133,10 +126,26 @@ for i in "${!modes[@]}"; do
   ((passed == runs)) || fail=1
 done
 
+if [[ $shard != all && $shard != companion ]]; then exit "$fail"; fi
+
+# The production check uses the Debian resources, not the preview phone asset
+# override. This leg is required even when the legacy matrix skips its display probe.
+production_evidence=${AGENTC2_PREVIEW_EVIDENCE_DIR:-"$PWD/test-results/rust-preview"}/production
+mkdir -p -- "$production_evidence" || exit 1
+echo "Packaged preview: production companion"
+if ! AGENTC2_PREVIEW_EVIDENCE_DIR="$production_evidence" timeout -k 10s 240 "${node_runner[@]}" \
+  xvfb-run -a -s '-screen 0 1280x1200x24' dbus-run-session -- node tests/rust-desktop-remote.cjs \
+  --deb "${debs[0]}" >"$production_evidence/run.log" 2>&1; then
+  printf 'FAIL production companion Debian smoke (see %s)\n' "$production_evidence/run.log" >&2
+  tail -30 "$production_evidence/run.log" >&2
+  exit 1
+fi
+printf 'PASS production companion Debian smoke (see %s)\n' "$production_evidence/run.log"
+
 if [[ -n ${AGENTC2_COMPANION_BUILD:-} ]]; then
   passed=0
   for run in $(seq "$runs"); do
-    if probe "phone-$run" 1800 "${debs[0]}" -u AGENTC2_PREVIEW_SSH_PORT AGENTC2_PREVIEW_CHECK_PHONE_PAIR=1; then
+    if probe "phone-$run" 180 "${debs[0]}" -u AGENTC2_PREVIEW_SSH_PORT AGENTC2_PREVIEW_CHECK_PHONE_PAIR=1; then
       passed=$((passed + 1))
     fi
   done
@@ -147,7 +156,7 @@ else
 fi
 
 if [[ ${1:-} == --ci ]]; then
-  probe appimage 900 "${appimages[0]}" "${desktop[@]}" || fail=1
-  probe deb-ssh 900 "${debs[0]}" -u AGENTC2_COMPANION_BUILD || fail=1
+  probe appimage 120 "${appimages[0]}" "${desktop[@]}" || fail=1
+  probe deb-ssh 120 "${debs[0]}" -u AGENTC2_COMPANION_BUILD || fail=1
 fi
 exit $fail

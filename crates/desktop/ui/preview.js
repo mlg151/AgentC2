@@ -1,5 +1,5 @@
 import init, { mount_preview, mount_situation_room, mount_overwatch, mount_orchestration } from './.generated/agentc2_ui.js';
-import { invoke, startTerminal } from './terminal.js';
+import { invoke, startTerminal, mountRoomTerminal } from './terminal.js';
 
 const startup = document.querySelector('#startup');
 if (typeof window.__AGENTC2_DESKTOP_TITLE === 'string') document.title = window.__AGENTC2_DESKTOP_TITLE;
@@ -708,12 +708,12 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
       ? window.__AGENTC2_INITIAL_SESSION
       : '';
     try {
-      mount_situation_room(startTerminal,
+      mount_situation_room(mountRoomTerminal,
       () => invoke('terminal_inventory', { qualify: true }).then(JSON.stringify),
       (keys) => invoke('terminal_previews', { keys }).then(JSON.stringify),
       (layout) => invoke('workspace_save_layout', { layout: typeof layout === 'string' ? JSON.parse(layout) : layout }),
-      (request) => invoke('terminal_create', request),
-      () => chatEntryPoints.capabilities(),
+      (request) => invoke('terminal_create', { ...request, deferAttach: true }),
+      () => chatEntryPoints.capabilities().then(JSON.stringify),
       (key, field, value) => invoke('workspace_export_metadata', { key, edit: { [field]: value } }),
       () => invoke('workspace_snapshot').then(JSON.stringify),
       (payload) => invoke('workspace_save_settings', payload),
@@ -791,7 +791,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     // The launch dialog sends the full createSession request object; tauri
     // maps its camelCase keys to the command's named parameters.
     (request) => invoke('terminal_create', request),
-    () => chatEntryPoints.capabilities(),
+    () => chatEntryPoints.capabilities().then(JSON.stringify),
     snapshots,
     liveChat,
     window.agentc2Worktree);
@@ -847,7 +847,10 @@ window.addEventListener('keydown', (event) => {
   const hook = window._agentc2_key_event;
   if (typeof hook !== 'function') return;
   const target = event.target;
-  const editable = !!target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' ||
+  // xterm uses a hidden textarea. Intercept only recognized room commands
+  // before xterm encodes the keystroke and sends it to the selected PTY.
+  const terminal = target?.matches?.('.pane-terminal .xterm-helper-textarea');
+  const editable = !terminal && !!target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' ||
     target.tagName === 'SELECT' || target.isContentEditable);
   const altGraph = typeof event.getModifierState === 'function'
     ? event.getModifierState('AltGraph')
@@ -869,5 +872,8 @@ window.addEventListener('keydown', (event) => {
   } catch {
     // A broken hook must not brick the keyboard.
   }
-  if (consumed) event.preventDefault();
-});
+  if (consumed) {
+    event.preventDefault();
+    if (terminal) event.stopPropagation();
+  }
+}, true);
