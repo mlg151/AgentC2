@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { check } = require('../scripts/quality-gate.cjs');
 const { validate } = require('../scripts/run-tests.cjs');
-const success = Object.fromEntries(['release-plan', 'desktop', 'linux-ssh', 'linux-cleanup', 'coverage', 'rust-platforms', 'rust-packaged-native', 'android', 'companion-coverage'].map((name) => [name, { result: 'success' }]));
+const success = Object.fromEntries(['release-plan', 'desktop', 'linux-ssh', 'linux-suites', 'linux-preview', 'linux-cleanup', 'coverage', 'rust-platforms', 'rust-packaged-native', 'android', 'companion-coverage'].map((name) => [name, { result: 'success' }]));
 assert.doesNotThrow(() => check(success));
 for (const name of Object.keys(success)) {
   for (const result of ['failure', 'cancelled', 'skipped', 'pending', undefined]) assert.throws(() => check({ ...success, [name]: { result } }));
@@ -78,7 +78,7 @@ for (const name of rustSigningJobs) {
 const publishSteps = workflow.jobs.release.steps;
 const verifySignatures = publishSteps.findIndex((step) => step.run?.includes('verify-rust-release-signatures.sh'));
 assert.ok(verifySignatures >= 0 && verifySignatures < publishSteps.findIndex((step) => step.run?.includes('publish-release.cjs')));
-const qaDownload = workflow.jobs.release.steps.find((step) => step.with?.pattern === 'Linux-SSH-QA');
+const qaDownload = workflow.jobs.release.steps.find((step) => step.with?.pattern === 'Linux-SSH-QA-*');
 assert.equal(qaDownload?.with?.path, 'rust-runtime-evidence/Linux-SSH-QA');
 assert.ok(workflow.jobs.release.steps.find((step) => step.name === 'Bundle tested native runtime evidence')?.run?.includes('test -d rust-runtime-evidence/Linux-SSH-QA'));
 assert.equal(workflow.jobs.desktop.strategy['fail-fast'], false);
@@ -109,17 +109,42 @@ assert.ok(inventory.suites.some((suite) => suite.id === 'chat-upgrade-python' &&
 // The step precedes the command with a PATH export, so match the command itself
 // rather than the whole `run` block.
 assert.ok(workflow.jobs['linux-ssh'].steps.some((step) => String(step.run || '').split('\n').some((line) => line.trim() === 'node scripts/run-tests.cjs linux-python')), 'The quality gate must execute worker upgrade continuity tests');
+const suites = workflow.jobs['linux-suites'];
+const preview = workflow.jobs['linux-preview'];
+assert.deepEqual(suites.strategy.matrix.shard, ['linux-chat', 'linux-ui']);
+assert.deepEqual(preview.strategy.matrix.shard, ['terminal', 'workspace', 'companion']);
+assert.deepEqual(preview.needs, ['linux-ssh']);
+assert.equal(suites.needs, undefined, 'Chat and UI must not wait for Rust compilation');
+for (const job of [suites, preview]) {
+  assert.equal(job.strategy['fail-fast'], false);
+  assert.equal(job['runs-on'], 'ubuntu-22.04');
+  assert.ok(job.steps.some(step => step.run?.includes('setup-linux-ssh.sh')));
+  const diagnostics = job.steps.find(step => step.with?.name?.startsWith('Linux-SSH-QA-'));
+  assert.equal(diagnostics.if, 'always()');
+  assert.match(diagnostics.with.name, /matrix.shard/);
+  assert.equal(diagnostics.with['retention-days'], 14);
+}
+assert.ok(suites.steps.some(step => step.with?.name === 'Coverage-${{ matrix.shard }}'));
+for (const [shard, command] of [['linux-chat', 'linux-chat'], ['linux-ui', 'linux-web'], ['linux-ui', 'test-linux-ssh.sh']]) {
+  assert.ok(suites.steps.some(step => step.if === `matrix.shard == '${shard}'` && step.run?.includes(command)));
+}
+assert.ok(preview.steps.some(step => step.uses?.startsWith('actions/download-artifact@') && step.with.name === 'Rust-Packages-linux-x64'));
+assert.ok(preview.steps.some(step => step.run?.includes('sha256sum -c SHA256SUMS.txt')));
+assert.ok(preview.steps.some(step => step.run?.includes('check-rust-packaged.sh --ci') && step['timeout-minutes'] < preview['timeout-minutes']));
+assert.ok(preview.steps.some(step => step.run?.includes('rust-desktop-remote-ui.cjs') && step['timeout-minutes'] <= 5));
+assert.equal(preview.env.AGENTC2_PREVIEW_MATRIX_RUNS, '2');
+assert.equal(preview.env.AGENTC2_PACKAGED_SSH_HOST, 'agentc2-package-ci');
 console.log('PASS workflow connects the complete native matrix and isolated jobs to the release gate');
 assert.equal(workflow.jobs.coverage.if, 'always()');
-assert.deepEqual(workflow.jobs.coverage.needs, ['desktop', 'linux-ssh', 'linux-cleanup']);
+assert.deepEqual(workflow.jobs.coverage.needs, ['desktop', 'linux-ssh', 'linux-suites', 'linux-cleanup']);
 assert.ok(workflow.jobs.coverage.steps.some((step) => step.run === 'node scripts/coverage.cjs aggregate test-results/coverage-input --acceptance'));
-for (const name of ['desktop', 'linux-ssh', 'linux-cleanup']) {
+for (const name of ['desktop', 'linux-ssh', 'linux-suites', 'linux-cleanup']) {
   const job = workflow.jobs[name];
   assert.equal(job.env.AGENTC2_COVERAGE, '1');
   assert.ok(job.steps.some((step) => step.run?.startsWith('node scripts/coverage.cjs export ')));
   assert.ok(job.steps.some((step) => step.uses?.startsWith('actions/upload-artifact@') && step.with?.name?.startsWith('Coverage-') && step.with['if-no-files-found'] === 'error' && step.with['retention-days'] === 14));
 }
-for (const name of ['desktop', 'linux-ssh', 'linux-cleanup', 'coverage']) assert.ok(workflow.jobs[name].steps.some((step) => step.uses === 'actions/setup-python@v7.1.0' && step.with['python-version'] === '3.11'), 'Native collectors must use an explicit compatible Python interpreter');
+for (const name of ['desktop', 'linux-ssh', 'linux-suites', 'linux-cleanup', 'coverage']) assert.ok(workflow.jobs[name].steps.some((step) => step.uses === 'actions/setup-python@v7.1.0' && step.with['python-version'] === '3.11'), 'Native collectors must use an explicit compatible Python interpreter');
 assert.ok(workflow.jobs.desktop.steps.some((step) => step.env?.AGENTC2_COVERAGE === '0' && step.run === 'npm run build'), 'Published packages must retain the optimized production build');
-console.log('PASS all four native coverage shards feed the required complete coverage gate while release packages retain optimized builds');
+console.log('PASS all six native coverage shards feed the required complete coverage gate while release packages retain optimized builds');
 assert.match(workflow.jobs['companion-coverage'].steps.find((step) => step.name === 'Enforce coverage gate').env.RELEASE_BUILD, /refs\/heads\/main/, 'Main releases must compare changed coverage against the prior release tag');
