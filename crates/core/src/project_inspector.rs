@@ -1,8 +1,13 @@
 use std::collections::HashSet;
+#[cfg(unix)]
 use std::fs::{File, OpenOptions};
+#[cfg(unix)]
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 
 use regex::Regex;
@@ -111,7 +116,10 @@ pub fn validate_project_file(path: &str) -> Result<ProjectFileKind, String> {
         return Err("Unsupported project file".to_string());
     }
     let parts: Vec<&str> = path.split('/').collect();
-    if parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || *p == "." || *p == "..")
+    {
         return Err("Project path traversal is not allowed".to_string());
     }
     if PROJECT_GUIDANCE.contains(&path) {
@@ -135,7 +143,11 @@ pub fn validate_save_content(content: &str, revision: &str) -> Result<(), String
     if content.contains('\0') || content.len() > PROJECT_MAX_BYTES {
         return Err("Invalid project file save".to_string());
     }
-    if revision.len() != 64 || !revision.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if revision.len() != 64
+        || !revision
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err("Invalid project file save".to_string());
     }
     Ok(())
@@ -156,8 +168,8 @@ fn is_sensitive_key(key: &str) -> bool {
 }
 
 fn is_safe_reference(value: &str) -> bool {
-    let re = Regex::new(r"^(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{env:[A-Za-z_][A-Za-z0-9_]*\})$")
-        .unwrap();
+    let re =
+        Regex::new(r"^(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{env:[A-Za-z_][A-Za-z0-9_]*\})$").unwrap();
     re.is_match(value.trim())
 }
 
@@ -199,7 +211,10 @@ fn reject_duplicate_json_keys(input: &str) -> Result<(), String> {
                             .map(|s| s.to_string())
                             .map_err(|_| "Invalid UTF-8 in JSON string".to_string());
                     }
-                    let quoted = format!("\"{}\"", std::str::from_utf8(raw).map_err(|_| "Invalid UTF-8")?);
+                    let quoted = format!(
+                        "\"{}\"",
+                        std::str::from_utf8(raw).map_err(|_| "Invalid UTF-8")?
+                    );
                     return serde_json::from_str::<String>(&quoted)
                         .map_err(|e| format!("Invalid JSON string escape: {e}"));
                 }
@@ -296,11 +311,11 @@ pub fn redact_json_value(value: &mut Value) -> bool {
         Value::Object(map) => {
             for (k, v) in map.iter_mut() {
                 if is_sensitive_key(k) {
-                    if let Value::String(s) = v {
-                        if !is_safe_reference(s) {
-                            *v = Value::String(REDACTED_VALUE.to_string());
-                            redacted = true;
-                        }
+                    if let Value::String(s) = v
+                        && !is_safe_reference(s)
+                    {
+                        *v = Value::String(REDACTED_VALUE.to_string());
+                        redacted = true;
                     }
                 } else if redact_json_value(v) {
                     redacted = true;
@@ -333,22 +348,22 @@ fn unescape_toml_key(raw: &str) -> String {
                 match chars.next() {
                     Some('u') => {
                         let hex: String = chars.by_ref().take(4).collect();
-                        if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                            if let Some(ch) = char::from_u32(code) {
-                                out.push(ch);
-                                continue;
-                            }
+                        if let Ok(code) = u32::from_str_radix(&hex, 16)
+                            && let Some(ch) = char::from_u32(code)
+                        {
+                            out.push(ch);
+                            continue;
                         }
                         out.push_str("\\u");
                         out.push_str(&hex);
                     }
                     Some('U') => {
                         let hex: String = chars.by_ref().take(8).collect();
-                        if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                            if let Some(ch) = char::from_u32(code) {
-                                out.push(ch);
-                                continue;
-                            }
+                        if let Ok(code) = u32::from_str_radix(&hex, 16)
+                            && let Some(ch) = char::from_u32(code)
+                        {
+                            out.push(ch);
+                            continue;
                         }
                         out.push_str("\\U");
                         out.push_str(&hex);
@@ -423,8 +438,12 @@ pub fn redact_toml_text(input: &str) -> (String, bool) {
             let key_parts: Vec<String> = lhs.split('.').map(unescape_toml_key).collect();
             let sensitive = key_parts.iter().any(|part| is_sensitive_key(part));
             let rhs_trimmed = rhs.trim();
-            let unquoted = if (rhs_trimmed.starts_with('"') && rhs_trimmed.ends_with('"') && rhs_trimmed.len() >= 2)
-                || (rhs_trimmed.starts_with('\'') && rhs_trimmed.ends_with('\'') && rhs_trimmed.len() >= 2)
+            let unquoted = if (rhs_trimmed.starts_with('"')
+                && rhs_trimmed.ends_with('"')
+                && rhs_trimmed.len() >= 2)
+                || (rhs_trimmed.starts_with('\'')
+                    && rhs_trimmed.ends_with('\'')
+                    && rhs_trimmed.len() >= 2)
             {
                 &rhs_trimmed[1..rhs_trimmed.len() - 1]
             } else {
@@ -449,23 +468,29 @@ pub fn redact_toml_text(input: &str) -> (String, bool) {
     (result, redacted)
 }
 
+#[cfg(unix)]
 fn flock_exclusive(file: &File) -> Result<(), String> {
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
     if rc != 0 {
-        return Err(format!("Failed to acquire cooperative flock: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "Failed to acquire cooperative flock: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     Ok(())
 }
 
+#[cfg(unix)]
 fn check_identity(path: &Path, expected_dev: u64, expected_ino: u64) -> Result<(), String> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("Identity check failed: {e}"))?;
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|e| format!("Identity check failed: {e}"))?;
     if meta.dev() != expected_dev || meta.ino() != expected_ino {
         return Err("Project file changed remotely; reload before saving".to_string());
     }
     Ok(())
 }
 
+#[cfg(unix)]
 pub fn inspect_local_project(req: &ProjectInspectRequest) -> Result<ProjectInspectResult, String> {
     validate_project_dir(&req.project)?;
     let root = Path::new(&req.project);
@@ -488,13 +513,18 @@ pub fn inspect_local_project(req: &ProjectInspectRequest) -> Result<ProjectInspe
     for rel in targets {
         let kind = validate_project_file(&rel)?;
         let full = root.join(&rel);
-        if !full.exists() {
+        let missing = match std::fs::symlink_metadata(&full) {
+            Ok(_) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => return Err(format!("Failed to stat {rel}: {error}")),
+        };
+        if missing {
             files.push(ProjectFileEntry {
                 path: rel,
                 kind,
                 exists: false,
-                revision: None,
-                content: None,
+                revision: Some(sha256_hex(b"missing")),
+                content: Some(String::new()),
                 redacted: false,
             });
             continue;
@@ -504,7 +534,9 @@ pub fn inspect_local_project(req: &ProjectInspectRequest) -> Result<ProjectInspe
             .custom_flags(libc::O_NOFOLLOW)
             .open(&full)
             .map_err(|e| format!("Failed to open {rel}: {e}"))?;
-        let meta = f.metadata().map_err(|e| format!("Stat failed for {rel}: {e}"))?;
+        let meta = f
+            .metadata()
+            .map_err(|e| format!("Stat failed for {rel}: {e}"))?;
         if meta.len() as usize > PROJECT_MAX_BYTES {
             return Err(format!("Project file {rel} exceeds maximum size"));
         }
@@ -512,8 +544,8 @@ pub fn inspect_local_project(req: &ProjectInspectRequest) -> Result<ProjectInspe
         f.read_to_end(&mut buf)
             .map_err(|e| format!("Read failed for {rel}: {e}"))?;
         let revision = sha256_hex(&buf);
-        let raw_text = String::from_utf8(buf)
-            .map_err(|_| format!("Project file {rel} is not valid UTF-8"))?;
+        let raw_text =
+            String::from_utf8(buf).map_err(|_| format!("Project file {rel} is not valid UTF-8"))?;
 
         let (content, redacted) = if rel.ends_with(".json") {
             let mut val = validate_json_strict(&raw_text)?;
@@ -547,6 +579,7 @@ pub fn inspect_local_project(req: &ProjectInspectRequest) -> Result<ProjectInspe
     })
 }
 
+#[cfg(unix)]
 pub fn save_local_project_file(req: &ProjectSaveRequest) -> Result<ProjectSaveResult, String> {
     validate_project_dir(&req.project)?;
     validate_project_file(&req.path)?;
@@ -564,7 +597,12 @@ pub fn save_local_project_file(req: &ProjectSaveRequest) -> Result<ProjectSaveRe
     std::fs::create_dir_all(parent)
         .map_err(|e| format!("Failed to create parent directory: {e}"))?;
 
-    if target.exists() {
+    let target_exists = match std::fs::symlink_metadata(&target) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(format!("Failed to stat target: {error}")),
+    };
+    if target_exists {
         let existing = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
@@ -582,6 +620,8 @@ pub fn save_local_project_file(req: &ProjectSaveRequest) -> Result<ProjectSaveRe
             return Err("Project file changed remotely; reload before saving".to_string());
         }
         check_identity(&target, meta.dev(), meta.ino())?;
+    } else if req.revision != sha256_hex(b"missing") {
+        return Err("Project file changed remotely; reload before saving".to_string());
     }
 
     let tmp_name = format!(".agentc2-inspector-{}.tmp", uuid::Uuid::new_v4());
@@ -634,6 +674,16 @@ pub fn save_local_project_file(req: &ProjectSaveRequest) -> Result<ProjectSaveRe
     })
 }
 
+#[cfg(not(unix))]
+pub fn inspect_local_project(_req: &ProjectInspectRequest) -> Result<ProjectInspectResult, String> {
+    Err("Project inspection is unsupported on this platform: Unix no-follow opens and file modes are required".to_string())
+}
+
+#[cfg(not(unix))]
+pub fn save_local_project_file(_req: &ProjectSaveRequest) -> Result<ProjectSaveResult, String> {
+    Err("Project saving is unsupported on this platform: Unix no-follow opens and file modes are required".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -665,6 +715,7 @@ safe_token = \"${GITHUB_TOKEN}\"\n";
         assert!(out.contains("safe_token = \"${GITHUB_TOKEN}\""));
     }
 
+    #[cfg(unix)]
     #[test]
     fn inspect_and_save_local_project_with_readback_verification() {
         let dir = TempDir::new().unwrap();
@@ -692,6 +743,45 @@ safe_token = \"${GITHUB_TOKEN}\"\n";
         assert_eq!(
             std::fs::read_to_string(dir.path().join("AGENTS.md")).unwrap(),
             "# Updated\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn creates_missing_file_with_revision_and_rejects_stale_save() {
+        let dir = TempDir::new().unwrap();
+        let project = dir.path().to_str().unwrap().to_string();
+        let inspected = inspect_local_project(&ProjectInspectRequest {
+            host_id: "local".to_string(),
+            project: project.clone(),
+            path: Some("CLAUDE.md".to_string()),
+        })
+        .unwrap();
+        let missing = &inspected.files[0];
+        assert!(!missing.exists);
+        let revision = missing.revision.clone().unwrap();
+        assert_eq!(missing.content.as_deref(), Some(""));
+        save_local_project_file(&ProjectSaveRequest {
+            host_id: "local".to_string(),
+            project: project.clone(),
+            path: "CLAUDE.md".to_string(),
+            content: "# Created\n".to_string(),
+            revision: revision.clone(),
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("CLAUDE.md")).unwrap(),
+            "# Created\n"
+        );
+        assert!(
+            save_local_project_file(&ProjectSaveRequest {
+                host_id: "local".to_string(),
+                project,
+                path: "CLAUDE.md".to_string(),
+                content: "stale".to_string(),
+                revision,
+            })
+            .is_err()
         );
     }
 

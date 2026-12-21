@@ -76,10 +76,6 @@ export interface LaunchPreset { id: string; name: string; provider: Provider; co
 export interface OpOrderMcp { name: string; transport: 'stdio' | 'http'; providers: Exclude<Provider, 'terminal'>[]; command: string; args: string[]; url: string; env: string[]; headers: Record<string, string> }
 export interface OpOrder { version: 1; id: string; hostId: string; repository: string; enabled: boolean; instructions: string; overrides: { codex: string; claude: string; antigravity: string }; mcp: OpOrderMcp[] }
 export interface OpOrderPreview { revision: string; repository: string; changes: { path: string; status: 'create' | 'update' | 'remove' | 'unchanged' | 'conflict'; diff: string; reason?: string }[]; unsupported: string[]; ready: boolean }
-export interface ProjectInspectorInput { hostId: string; project: string; path?: string }
-export interface ProjectInspectorSaveInput { hostId: string; project: string; path: string; content: string; revision: string }
-export interface ProjectInspectorFile { path: string; kind: 'guidance' | 'mcp' | 'skill'; exists: boolean; content?: string; revision?: string; readOnly?: boolean }
-export interface ProjectInspectorResult { hostId: string; project: string; files: ProjectInspectorFile[]; file?: ProjectInspectorFile }
 export interface SitrepPreviewInput { sourceHostId: string; name: string; operationId: string; targetHostId: string; repository: string; testCommand: string }
 export interface SitrepTest { command: string; exitCode: number | null; timedOut: boolean; output: string; outputTruncated: boolean; durationMs: number; ranAt: number }
 export interface SitrepPreview { version: 1; id: string; source: { operationId: string; name: string; repository: string; branch: string; baseCommit: string; headCommit: string; path: string }; target: { ready: boolean; reason: string; repository: string }; revision: string; patchPreview: string; patchPreviewTruncated: boolean; patchBytes: number; untracked: string[]; warnings: string[]; test: SitrepTest | null; ready: boolean }
@@ -310,8 +306,6 @@ export interface AgentHQApi {
   completeOnboarding?(): Promise<boolean>;
   previewOpOrder(order: OpOrder): Promise<OpOrderPreview>;
   enrollOpOrder(order: OpOrder, revision: string): Promise<Settings>;
-  inspectProject(input: ProjectInspectorInput): Promise<ProjectInspectorResult>;
-  saveProjectFile(input: ProjectInspectorSaveInput): Promise<ProjectInspectorFile>;
   previewSitrep(input: SitrepPreviewInput): Promise<SitrepPreview>;
   launchSitrep(input: SitrepLaunchInput): Promise<{ name: string; hostId: string }>;
   githubRequest(input: Record<string, unknown>): Promise<GithubResult>;

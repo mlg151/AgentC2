@@ -7,6 +7,9 @@ const loadRemoteAccess = () => import('./remote.js').then(({ installRemoteAccess
   .catch((error) => console.error('Could not open desktop Remote access controls:', error));
 const loadUpdates = () => import('./updates.js').then(({ installUpdates }) => installUpdates(invoke))
   .catch((error) => console.error('Could not open desktop Updates controls:', error));
+const loadProjectInspector = workspace => import('./project_inspector.js')
+  .then(({ mountProjectInspector }) => mountProjectInspector(invoke, appendSessionTool, workspace))
+  .catch((error) => console.error('Could not open native Project inspector:', error));
 
 // The desktop's ordinary chat entry point: establish or recover the persistent
 // worker on the app's selected host before any chat interaction. The host is
@@ -733,6 +736,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     mountOpOrders(workspace);
     mountPeerSync(workspace);
     mountExercises(workspace);
+    loadProjectInspector(workspace);
     startup.remove();
     loadRemoteAccess();
     loadUpdates();
@@ -801,6 +805,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
   mountOpOrders(workspace);
   mountPeerSync(workspace);
   mountExercises(workspace);
+  loadProjectInspector(workspace);
   startup.remove();
   loadRemoteAccess();
   loadUpdates();
