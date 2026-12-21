@@ -10,6 +10,7 @@ function installAppBridge({ settings, commander }) {
   const scenario = new URLSearchParams(location.search).get('scenario');
   const qa = window.qa = { settings, units, attention: [], faults: [], flash: [], calls: [], fail: {}, hold: {}, workspace: { tabs: [first], selectedKey: first, splitKey: null, metadata: {} }, missions: [], specopsRuns: [], worktrees: [], commander: { config: commander, session: null, status: 'idle', error: '', costUsd: 0, costKnown: true, autoTurnsLastHour: 0, directives: [], automations: [], auditLog: [] }, undocked: false };
   qa.emit = (name, ...args) => { for (const listener of listeners.get(name) || []) listener(...clone(args)); };
+  qa.checkpoints = [{ id: 'c'.repeat(32), operationId: units[0].worktreeOperation, createdAt: '2026-01-02T00:00:00.000Z', summary: 'Before fixture turn', commit: 'd'.repeat(40) }];
   qa.release = (name, fail = false) => { for (const item of pending.get(name) || []) { if (fail) item.reject(Error('Late fixture failure')); else item.resolve(item.value); } pending.delete(name); qa.hold[name] = false; };
   qa.inventory = () => ({ hosts: qa.hosts || [{ id: 'alpha', name: 'Alpha theater', connected: true }, { id: 'beta', name: 'Beta theater', connected: true }], sessions: clone(qa.units), attention: clone(qa.attention), faults: clone(qa.faults), missions: clone(qa.missions) });
   if (scenario === 'initial-events' || scenario === 'failed-initial') { qa.hold.getState = true; qa.workspace.tabs.push(units[1].key); }
@@ -47,6 +48,9 @@ function installAppBridge({ settings, commander }) {
     cleanupState: () => ({ results: [], lastRuns: {} }),
     updateState: () => ({ status: 'current', version: '0.4.11', target: null, percent: null, error: '', source: false, mainAhead: false }),
     diffFiles: () => [], listWorktrees: (hostId) => clone(qa.worktrees.filter((item) => !item.hostId || item.hostId === hostId)),
+    listCheckpoints: () => clone(qa.checkpoints),
+    createCheckpoint: (input) => { const item = { id: 'f'.repeat(32), operationId: input.operationId, createdAt: new Date().toISOString(), summary: input.summary, commit: 'e'.repeat(40) }; qa.checkpoints.unshift(item); return clone(item); },
+    restoreCheckpoint: (input) => { qa.restoredCheckpoint = clone(input); return { restored: input.checkpointId, safetyCheckpoint: 'e'.repeat(32), changed: true }; },
     previewSitrep: () => ({ id: 'c'.repeat(32), ready: true, source: { baseCommit: 'b'.repeat(40) }, target: { ready: true }, warnings: [], untracked: [], patchBytes: 0, patchPreview: '', patchPreviewTruncated: false, test: null }),
     launchSitrep: () => { qa.created = unit(nextUnit++, 'SitRep recipient'); qa.visibilityDelay = qa.sitrepVisibilityDelay || 2; return { name: qa.created.id, hostId: qa.created.hostId }; },
     searchHistory: () => ({ matches: [], searched: 0, total: qa.units.length, truncated: false, errors: [] }),
