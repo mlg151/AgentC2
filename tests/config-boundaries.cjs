@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { Store, defaults, validateSettings, validateWorkspace, resolveRoeProfile, validateRoeLaunch, validateSessionTitle } = require('../electron/config.cjs');
+const { extract, project } = require('../electron/peer-state.cjs');
 
 assert.deepEqual(validateWorkspace({ tabs: [], metadata: {}, situation: { collapsedGroups: ['host:alpha', 'host:alpha', 'repo:fixture'] } }).situation.collapsedGroups, ['host:alpha', 'repo:fixture']);
 assert.equal(validateWorkspace({ tabs: [], metadata: {}, situation: { groupBy: 'repository' } }).situation.groupBy, 'repository', 'Repository grouping must survive normalization and save');
@@ -12,6 +13,14 @@ const server = () => ({ name: 'fixture', transport: 'stdio', command: 'fixture',
 const rejectsSettings = (input, message) => assert.throws(() => validateSettings(input), message);
 const cleanupPolicy = { hostId: 'host', provider: 'codex', enabled: true, days: 30 };
 assert.deepEqual(validateSettings({ ...base(), cleanup: [cleanupPolicy] }).cleanup, [cleanupPolicy]);
+const legacyJob = { id: 'nightly', name: 'Nightly', hostId: 'host', presetId: 'codex', prompt: 'Run tests', enabled: true, schedule: { type: 'interval', minutes: 60 } };
+const legacySettings = validateSettings({ ...base(), scheduledJobs: [legacyJob] });
+const omittedSettings = structuredClone(legacySettings);
+delete omittedSettings.scheduledJobs;
+assert.deepEqual(validateSettings(omittedSettings, legacySettings).scheduledJobs, [legacyJob], 'Legacy normalization retains current jobs');
+const peerData = { settings: legacySettings, workspace: { tabs: [], metadata: {} }, deletedSessions: [], attention: [] };
+const peerRecords = Object.fromEntries(Object.entries(extract(peerData)).map(([key, value]) => [key, { clock: 1, peer: 'a'.repeat(32), deleted: false, value }]));
+assert.deepEqual(project(peerData, peerRecords).settings.scheduledJobs, [legacyJob], 'Peer projection retains local scheduled jobs');
 for (const cleanup of [[{ ...cleanupPolicy, hostId: 'missing' }], [{ ...cleanupPolicy, provider: 'other' }], [{ ...cleanupPolicy, enabled: 1 }], [{ ...cleanupPolicy, days: 0 }], [cleanupPolicy, cleanupPolicy]]) rejectsSettings({ ...base(), cleanup }, /Cleanup policies/);
 assert.equal(validateSettings({ ...base(), roe: { version: 1, hostDefaults: { host: 'gated' } } }).roe.hostDefaults.host, 'gated');
 for (const roe of [{ version: 2, hostDefaults: {} }, { version: 1, hostDefaults: { missing: 'full' } }, { version: 1, hostDefaults: { host: 'invalid' } }]) rejectsSettings({ ...base(), roe }, /Rules of Engagement/);

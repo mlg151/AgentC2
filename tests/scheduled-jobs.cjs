@@ -6,6 +6,7 @@ const { EventEmitter } = require('node:events');
 const { Store, defaults, validateSettings } = require('../electron/config.cjs');
 const { Attention, appendAttention } = require('../electron/attention.cjs');
 const { createScheduledJobs, managedNameForLaunch, nextSchedule, validateSchedule, validateScheduledState } = require('../electron/scheduled-jobs.cjs');
+const legacyScheduledState = require('./fixtures/scheduled-jobs-legacy.json');
 
 assert.equal(nextSchedule({ type: 'interval', minutes: 30 }, new Date('2026-01-01T00:07:00Z')).toISOString(), '2026-01-01T00:37:00.000Z');
 assert.equal(nextSchedule({ type: 'cron', expression: '*/15 * * * *' }, new Date('2026-01-01T00:07:00Z')).toISOString(), '2026-01-01T00:15:00.000Z');
@@ -61,7 +62,7 @@ try {
   await scheduler.runDue();
   await new Promise((resolve) => setImmediate(resolve));
   run = scheduler.runs()[0];
-  assert.equal(run.status, 'failed'); assert.equal(run.exitCode, null); assert.match(run.error, /fixture launch refused/); assert.ok(inventoryCalls > 0);
+  assert.equal(run.status, 'failed'); assert.equal(run.exitCode, null); assert.equal(run.retryBlocked, false, 'Confirmed pre-dispatch failures remain retryable'); assert.match(run.error, /fixture launch refused/); assert.ok(inventoryCalls > 0);
   assert.ok(store.data.attention.some((item) => item.signature.startsWith('scheduled:') && item.kind === 'failed'), 'Launch failures use the attention inbox');
 
   const persisted = new Store(directory);
@@ -80,6 +81,7 @@ try {
   scheduler.observe([{ key: unconfirmed.sessionKey, transport: 'chat', state: 'exited', exitCode: null, events: [{ kind: 'failed' }] }]);
   assert.equal(scheduler.runs()[0].status, 'failed');
   assert.equal(scheduler.runs()[0].exitCode, 1);
+  assert.equal(scheduler.runs()[0].retryBlocked, false, 'Confirmed provider failures remain distinct from legacy uncertainty');
   assert.ok(store.data.attention.some((item) => item.signature === 'scheduled:unconfirmed:failed'), 'Later exit evidence reaches the inbox');
   await reviewRegressions();
 } finally { fs.rmSync(directory, { recursive: true, force: true }); }
@@ -343,6 +345,75 @@ async function reviewRegressions() {
     assert.notEqual(scheduler.state().nextRuns.nightly, new Date(0).toISOString());
   });
 
+  // The synthetic legacy fixture predates explicit retry classification. A
+  // failed row with a launch ID but no session key must not become a new launch.
+  await withStore(async (store) => {
+    const current = Date.parse('2026-01-01T00:00:00Z');
+    const legacy = structuredClone(legacyScheduledState.runs.find((run) => run.id === 'legacy-failed'));
+    const later = { ...job, id: 'later', name: 'Later eligible job' };
+    store.save('settings', validateSettings({ ...base(), scheduledJobs: [job, later] }));
+    store.save('scheduledState', { nextRuns: { nightly: new Date(0).toISOString(), later: new Date(current + 3600000).toISOString() }, runs: [legacy] });
+    let calls = 0; const titles = [];
+    const scheduler = schedulerFor(store, { now: () => current, create: async (input) => { calls++; titles.push(input.title); return { name: 'hq-0123456789ab' }; } });
+    scheduler.observe([]);
+    const migrated = scheduler.runs().find((run) => run.id === legacy.id);
+    assert.equal(migrated.status, 'unknown');
+    assert.equal(migrated.retryBlocked, true);
+    const withSession = validateScheduledState({ nextRuns: {}, runs: [{ ...legacy, sessionKey: `host/tmux:${managedNameForLaunch(legacy.launchId)}` }] });
+    assert.equal(withSession.runs[0].status, 'unknown', 'A persisted session key is not proof of a confirmed legacy outcome');
+    await scheduler.runDue();
+    assert.equal(calls, 0, 'A legacy uncertain failure never auto-replays');
+    const name = managedNameForLaunch(legacy.launchId);
+    scheduler.observe([{ key: `host/tmux:${name}`, id: name, transport: 'terminal', state: 'exited', exitCode: 0, events: [] }]);
+    assert.equal(scheduler.runs().find((run) => run.id === legacy.id).status, 'completed', 'Legacy reconciliation still accepts session evidence');
+    store.data.scheduledState.nextRuns.nightly = new Date(current + 3600000).toISOString();
+    store.data.scheduledState.nextRuns.later = new Date(0).toISOString();
+    await scheduler.runDue();
+    assert.equal(calls, 1);
+    assert.match(titles[0], /Later eligible job/);
+  });
+
+  // A legacy running row has no owner marker. A fresh start is protected, but
+  // the started-at lease bounds a restart without blocking other jobs.
+  await withStore(async (store) => {
+    let current = Date.parse('2026-01-01T00:00:00Z');
+    const legacy = structuredClone(legacyScheduledState.runs.find((run) => run.id === 'legacy-running'));
+    legacy.startedAt = new Date(current).toISOString();
+    const later = { ...job, id: 'later', name: 'Later eligible job' };
+    store.save('settings', validateSettings({ ...base(), scheduledJobs: [job, later] }));
+    store.save('scheduledState', { nextRuns: { nightly: new Date(current + 3600000).toISOString(), later: new Date(current + 3600000).toISOString() }, runs: [legacy] });
+    let calls = 0; const titles = [];
+    const scheduler = schedulerFor(store, { now: () => current, create: async (input) => { calls++; titles.push(input.title); return { name: 'hq-0123456789ab' }; } });
+    scheduler.observe([]);
+    assert.equal(scheduler.runs()[0].status, 'running', 'A fresh legacy launch remains protected');
+    current += 5 * 60_000 + 1;
+    scheduler.observe([]);
+    assert.equal(scheduler.runs()[0].status, 'uncertain');
+    assert.equal(scheduler.runs()[0].retryBlocked, true);
+    store.data.scheduledState.nextRuns.nightly = new Date(0).toISOString();
+    store.data.scheduledState.nextRuns.later = new Date(0).toISOString();
+    await scheduler.runDue();
+    assert.equal(calls, 1);
+    assert.match(titles[0], /Later eligible job/);
+    assert.equal(scheduler.runs().find((run) => run.id === legacy.id).status, 'uncertain');
+  });
+
+  // A lease-only owner marker is also retained and protects the launch until
+  // its explicit expiry, even when the legacy launching bit is absent.
+  await withStore(async (store) => {
+    let current = Date.parse('2026-01-01T00:00:00Z');
+    const leased = row('leased-legacy', { startedAt: new Date(current - 600000).toISOString(), launchId: 'e'.repeat(32), launchLeaseUntil: new Date(current + 60000).toISOString() });
+    store.save('scheduledState', { nextRuns: {}, runs: [leased] });
+    const scheduler = schedulerFor(store, { now: () => current });
+    scheduler.observe([]);
+    assert.equal(scheduler.runs()[0].status, 'running');
+    assert.equal(scheduler.runs()[0].launchLeaseUntil, leased.launchLeaseUntil);
+    current += 60001;
+    scheduler.observe([]);
+    assert.equal(scheduler.runs()[0].status, 'uncertain');
+    assert.equal(scheduler.runs()[0].retryBlocked, true);
+  });
+
   // IDs which are also Object prototype properties must get own schedule entries.
   await withStore(async (store) => {
     const ids = ['__proto__', 'constructor', 'toString'];
@@ -359,5 +430,5 @@ async function reviewRegressions() {
     for (const id of ids) assert.ok(Object.hasOwn(scheduler.state().nextRuns, id));
     assert.equal({}.polluted, undefined);
   });
-  console.log('PASS seven scheduled-jobs review regressions');
+  console.log('PASS scheduled-jobs review regressions');
 }

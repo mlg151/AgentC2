@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const { serviceFixture } = require('./fixtures/service-boundaries.cjs');
 const { contract } = require('../electron/chat-protocol.cjs');
 const { managedNameForLaunch } = require('../electron/scheduled-jobs.cjs');
@@ -320,6 +321,24 @@ async function scheduledLaunchSafety() {
   } finally { fixture.close(); }
 }
 
+async function legacySettingsPreservation() {
+  const job = { id: 'nightly', name: 'Nightly fixture', hostId: 'default', presetId: 'codex', prompt: 'Run the fixture checks.', enabled: true, schedule: { type: 'interval', minutes: 60 } };
+  const fixture = serviceFixture((store) => store.save('settings', { ...store.data.settings, scheduledJobs: [job] }));
+  const { service } = fixture;
+  try {
+    const legacy = structuredClone(service.store.data.settings);
+    delete legacy.scheduledJobs;
+    const saved = await service.saveSettings(legacy);
+    assert.deepEqual(saved.scheduledJobs, [job], 'An omitted legacy field is not a deletion');
+    assert.deepEqual(service.store.data.settings.scheduledJobs, [job]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(service.store.file, 'utf8')).settings.scheduledJobs, [job], 'The retained jobs reach disk');
+    const clear = structuredClone(service.store.data.settings);
+    clear.scheduledJobs = [];
+    await service.saveSettings(clear);
+    assert.deepEqual(service.store.data.settings.scheduledJobs, [], 'An explicit empty array still clears jobs');
+  } finally { fixture.close(); }
+}
+
 async function settingsGuards() {
   const fixture = serviceFixture(), { service } = fixture;
   const current = () => structuredClone(service.store.data.settings);
@@ -351,4 +370,4 @@ async function settingsGuards() {
   } finally { fixture.close(); }
 }
 
-(async () => { await health(); await transport(); await previews(); await launchAdmission(); await permissionsAndDiffs(); await scheduledLaunchSafety(); await settingsGuards(); console.log('PASS service health coalescing/deltas/GPU freshness/channel evidence, reconnect uncertainty, scoped host/launch/permission/diff admission, active-view settings guards, child errors/exit races, bounded helper output/timeouts, embedded payloads, read-only cached previews, bounded mixed chat/terminal history search, and scheduled dispatch retry protection'); })().catch((error) => { console.error(error); process.exitCode = 1; });
+(async () => { await health(); await transport(); await previews(); await launchAdmission(); await permissionsAndDiffs(); await scheduledLaunchSafety(); await legacySettingsPreservation(); await settingsGuards(); console.log('PASS service health coalescing/deltas/GPU freshness/channel evidence, reconnect uncertainty, scoped host/launch/permission/diff admission, active-view settings guards, legacy scheduled-job preservation, child errors/exit races, bounded helper output/timeouts, embedded payloads, read-only cached previews, bounded mixed chat/terminal history search, and scheduled dispatch retry protection'); })().catch((error) => { console.error(error); process.exitCode = 1; });

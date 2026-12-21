@@ -107,7 +107,12 @@ function validateScheduledState(value) {
   }
   const runs = value.runs.map((run) => {
     if (!run || typeof run !== 'object' || Array.isArray(run) || !ID.test(run.id) || !ID.test(run.jobId) || !ID.test(run.hostId) || !PROVIDERS.includes(run.provider) || !['running', 'unknown', 'uncertain', 'completed', 'failed'].includes(run.status) || !validDate(run.startedAt) || (run.finishedAt !== null && !validDate(run.finishedAt)) || (run.exitCode !== null && (!Number.isInteger(run.exitCode) || run.exitCode < 0 || run.exitCode > 255)) || (run.durationMs !== null && (!Number.isSafeInteger(run.durationMs) || run.durationMs < 0)) || (run.sessionKey !== null && (typeof run.sessionKey !== 'string' || run.sessionKey.length > 300)) || (run.launchId !== undefined && !/^[a-f0-9]{32}$/.test(run.launchId)) || (run.retryBlocked !== undefined && typeof run.retryBlocked !== 'boolean') || (run.launching !== undefined && typeof run.launching !== 'boolean') || (run.launchLeaseUntil !== undefined && !validDate(run.launchLeaseUntil))) throw new Error('Invalid saved scheduled job run');
-    return { id: run.id, jobId: run.jobId, jobName: text(run.jobName, 100), hostId: run.hostId, provider: run.provider, sessionKey: run.sessionKey, status: run.status, exitCode: run.exitCode, startedAt: run.startedAt, finishedAt: run.finishedAt, durationMs: run.durationMs, error: text(run.error || '', 500), ...(run.launchId === undefined ? {} : { launchId: run.launchId }), ...(run.retryBlocked ? { retryBlocked: true } : {}), ...(run.launching ? { launching: true, ...(run.launchLeaseUntil ? { launchLeaseUntil: run.launchLeaseUntil } : {}) } : {}) };
+    // Older workers could persist a failed create without recording whether
+    // dispatch was certain. Without an explicit classification there is no
+    // confirmation to distinguish that case from a lost response, so fail
+    // closed for retry even when a session key was persisted.
+    const legacyUncertain = run.status === 'failed' && run.launchId && run.retryBlocked === undefined;
+    return { id: run.id, jobId: run.jobId, jobName: text(run.jobName, 100), hostId: run.hostId, provider: run.provider, sessionKey: run.sessionKey, status: legacyUncertain ? 'unknown' : run.status, exitCode: run.exitCode, startedAt: run.startedAt, finishedAt: run.finishedAt, durationMs: run.durationMs, error: text(run.error || '', 500), ...(run.launchId === undefined ? {} : { launchId: run.launchId }), ...(legacyUncertain ? { retryBlocked: true } : run.retryBlocked === undefined ? {} : { retryBlocked: run.retryBlocked }), ...(run.launching && !legacyUncertain ? { launching: true } : {}), ...(run.launchLeaseUntil && !legacyUncertain ? { launchLeaseUntil: run.launchLeaseUntil } : {}) };
   });
   if (runs.filter((run) => !activeRun(run)).length > 200) throw new Error('Invalid saved scheduled job state');
   // Object.fromEntries creates own data properties, including for __proto__.
@@ -128,7 +133,13 @@ function createScheduledJobs({ store, events, create, inventory, getHost, now = 
     store.update((data) => {
       const current = validateScheduledState(data.scheduledState || { nextRuns: {}, runs: [] });
       const next = mutator(current, data);
-      if (next === null) return null;
+      if (next === null) {
+        // Persist validation migrations even when reconciliation makes no other
+        // change, so every process sees the conservative classification.
+        if (JSON.stringify(current) === JSON.stringify(data.scheduledState)) return null;
+        result = validateScheduledState({ ...current, runs: trimRuns(current.runs) });
+        return { scheduledState: result };
+      }
       result = validateScheduledState({ ...next, runs: trimRuns(next.runs) });
       return { scheduledState: result };
     });
@@ -172,7 +183,7 @@ function createScheduledJobs({ store, events, create, inventory, getHost, now = 
   }
   function finishLaunch(run, status, cause) {
     const finishedMs = now(), error = String(cause?.message || cause).slice(0, 500);
-    const updated = updateRun(run.id, { status, exitCode: null, finishedAt: new Date(finishedMs).toISOString(), durationMs: Math.max(0, finishedMs - Date.parse(run.startedAt)), error, retryBlocked: status === 'uncertain' ? true : undefined, launching: false, launchLeaseUntil: undefined }, true);
+    const updated = updateRun(run.id, { status, exitCode: null, finishedAt: new Date(finishedMs).toISOString(), durationMs: Math.max(0, finishedMs - Date.parse(run.startedAt)), error, retryBlocked: status === 'uncertain' ? true : false, launching: false, launchLeaseUntil: undefined }, true);
     if (updated) notifyOutcome(updated, status, error);
   }
   async function runJob(job, run) {
@@ -270,7 +281,10 @@ function createScheduledJobs({ store, events, create, inventory, getHost, now = 
         // expired marker without a local flight is safe to recover after a
         // restart; a peer's fresh marker remains protected.
         const leaseEnds = run.launchLeaseUntil ? Date.parse(run.launchLeaseUntil) : Date.parse(run.startedAt) + LAUNCH_LEASE_MS;
-        const staleLaunch = run.launching === true && currentMs >= leaseEnds && !flights.has(run.jobId);
+        // Legacy running rows have no marker; their start time is the only
+        // lease evidence. Explicit owner leases still protect fresh peer work.
+        const launchCandidate = run.launching === true || (run.status === 'running' && !run.sessionKey && run.launchId);
+        const staleLaunch = launchCandidate && currentMs >= leaseEnds && !flights.has(run.jobId);
         if (!session && staleLaunch) {
           const recovered = { ...run, status: 'uncertain', exitCode: null, finishedAt: new Date(currentMs).toISOString(), durationMs: Math.max(0, currentMs - Date.parse(run.startedAt)), error: 'Scheduled launch was interrupted; inspect the session inventory before retrying', retryBlocked: true, launching: false, launchLeaseUntil: undefined };
           finished.push(recovered); changed = true;
@@ -281,7 +295,8 @@ function createScheduledJobs({ store, events, create, inventory, getHost, now = 
         // a confirmed absence. Session evidence still reconciles the run.
         const launchInFlight = !staleLaunch && (run.launching === true || (flights.has(run.jobId) && ['running', 'unknown'].includes(run.status)) || (run.status === 'running' && !run.sessionKey && run.launchId));
         if (!session && launchInFlight && !['uncertain', 'failed'].includes(run.status)) return run;
-        if (!session && ['uncertain', 'failed'].includes(run.status)) return run;
+        const unknownLaunch = run.status === 'unknown' && run.retryBlocked && run.launchId;
+        if (!session && (['uncertain', 'failed'].includes(run.status) || unknownLaunch)) return run;
         if (!session) {
           const failed = { ...run, status: 'failed', exitCode: null, finishedAt: new Date(currentMs).toISOString(), durationMs: Math.max(0, currentMs - Date.parse(run.startedAt)), error: 'Scheduled run has no session in the latest inventory; inspect before retrying', retryBlocked: true, launching: false, launchLeaseUntil: undefined };
           finished.push(failed); changed = true;
@@ -308,7 +323,7 @@ function createScheduledJobs({ store, events, create, inventory, getHost, now = 
           finished.push(unknownRun); changed = true;
           return unknownRun;
         }
-        const finishedRun = { ...currentRun, ...outcome, finishedAt: new Date(currentMs).toISOString(), durationMs: Math.max(0, currentMs - Date.parse(currentRun.startedAt)), error: outcome.status === 'failed' ? outcome.error || (currentRun.status === 'unknown' ? 'Provider reported a failed turn' : currentRun.error) || 'Provider reported a failed turn' : '', retryBlocked: undefined, launching: false, launchLeaseUntil: undefined };
+        const finishedRun = { ...currentRun, ...outcome, finishedAt: new Date(currentMs).toISOString(), durationMs: Math.max(0, currentMs - Date.parse(currentRun.startedAt)), error: outcome.status === 'failed' ? outcome.error || (currentRun.status === 'unknown' ? 'Provider reported a failed turn' : currentRun.error) || 'Provider reported a failed turn' : '', retryBlocked: outcome.status === 'failed' ? false : undefined, launching: false, launchLeaseUntil: undefined };
         finished.push(finishedRun); changed = true;
         return finishedRun;
       });

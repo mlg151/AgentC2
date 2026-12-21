@@ -1,0 +1,35 @@
+{
+  "nextRuns": {},
+  "runs": [
+    {
+      "id": "legacy-failed",
+      "jobId": "nightly",
+      "jobName": "Nightly tests",
+      "hostId": "host",
+      "provider": "codex",
+      "sessionKey": null,
+      "status": "failed",
+      "exitCode": null,
+      "startedAt": "2025-01-01T00:00:00.000Z",
+      "finishedAt": "2025-01-01T00:01:00.000Z",
+      "durationMs": 60000,
+      "error": "create response was lost",
+      "launchId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "id": "legacy-running",
+      "jobId": "nightly",
+      "jobName": "Nightly tests",
+      "hostId": "host",
+      "provider": "codex",
+      "sessionKey": null,
+      "status": "running",
+      "exitCode": null,
+      "startedAt": "2025-01-01T00:00:00.000Z",
+      "finishedAt": null,
+      "durationMs": null,
+      "error": "",
+      "launchId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ]
+}

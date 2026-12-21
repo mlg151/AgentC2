@@ -79,6 +79,6 @@ function project(data, records) {
   for (const field of ['anchorKey', 'targetKey']) if (deleted.has(workspace.situation[field])) workspace.situation[field] = null;
   const acknowledged = new Set(rows('ack').map(([id]) => id));
   const attention = data.attention.filter((item) => !deleted.has(item.sessionKey)).map((item) => acknowledged.has(ackKey(item)) ? { ...item, acknowledged: true } : item);
-  return { settings: validateSettings(settings), workspace: validateWorkspace(workspace), deletedSessions: [...deleted], attention };
+  return { settings: validateSettings(settings, data.settings), workspace: validateWorkspace(workspace), deletedSessions: [...deleted], attention };
 }
 module.exports = { extract, project, mergeRecords, validateRecords, keyFor, ackKey };

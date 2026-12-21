@@ -25,7 +25,7 @@ function defaults() {
     scheduledJobs: [],
   };
 }
-function validateSettings(input) {
+function validateSettings(input, currentSettings) {
   if (!input || !Array.isArray(input.hosts) || !input.hosts.length || input.hosts.length > 30 || !Array.isArray(input.presets) || input.presets.length > 100) throw new Error('Configure between 1 and 30 hosts and at most 100 presets');
   const ids = new Set();
   const hosts = input.hosts.map((h) => {
@@ -114,7 +114,7 @@ function validateSettings(input) {
     });
     return { version: 1, id: order.id, hostId: order.hostId, repository, enabled: Boolean(order.enabled), instructions, overrides: { codex: text(overrides.codex || '', 20000), claude: text(overrides.claude || '', 20000), antigravity: text(overrides.antigravity || '', 20000) }, mcp: servers };
   });
-  const scheduledJobs = input.scheduledJobs || [];
+  const scheduledJobs = input.scheduledJobs === undefined ? currentSettings?.scheduledJobs || [] : input.scheduledJobs;
   if (!Array.isArray(scheduledJobs) || scheduledJobs.length > 50) throw new Error('Invalid scheduled jobs');
   const jobIds = new Set();
   const validatedJobs = scheduledJobs.map((job) => {

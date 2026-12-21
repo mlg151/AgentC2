@@ -339,7 +339,9 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
     await healthFlight;
     if (expectedRevision && expectedRevision !== fingerprint(store.data.settings)) throw Object.assign(new Error('Configuration changed before persistence; review again'), { beforeMutation: true });
     if (terminals.opening.size) throw new Error('Wait for terminal connections before changing settings');
-    const settings = validateSettings(input);
+    // Legacy clients omit scheduledJobs; retain the current jobs rather than
+    // interpreting an omitted field as an explicit request to delete them.
+    const settings = validateSettings(input, store.data.settings);
     for (const order of settings.opOrders) {
       if (!order.enabled) continue;
       const previous = store.data.settings.opOrders?.find((item) => item.id === order.id);
