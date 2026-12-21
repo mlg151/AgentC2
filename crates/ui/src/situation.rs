@@ -61,7 +61,7 @@ impl Default for Situation {
     }
 }
 
-/// One roster row: a live inventory row, a cached unit, or both merged.
+/// A live inventory row enriched with matching workspace metadata.
 /// `key` is the workspace session key (`hostId/sessionName`), the same key
 /// the deployed app uses for tabs, metadata, and callsigns.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,7 +175,7 @@ pub fn resolve_slots(
 
 /// The deployed `openInPane`: the key joins the tabs, the tab cap evicts
 /// everything except the anchor and the new key, and the slot the key lands
-/// in follows the requested pane (or the anchor when both slots are empty).
+/// in preserves the anchor until the user explicitly promotes or unpins.
 pub fn open_in_pane(
     tabs: &[String],
     situation: &Situation,
@@ -203,7 +203,9 @@ pub fn open_in_pane(
         situation.focused_pane = Pane::Anchor;
         return (tabs, situation);
     }
-    let pane = if situation.anchor_key.is_none() && situation.target_key.is_none() {
+    let pane = if situation.anchor_key.is_some() || situation.target_key.as_deref() == Some(key) {
+        Pane::Target
+    } else if situation.target_key.is_none() {
         Pane::Anchor
     } else {
         pane
@@ -238,6 +240,7 @@ pub fn close_tab(tabs: &[String], situation: &Situation, key: &str) -> (Vec<Stri
     if targeted || anchored {
         situation.target_key = None;
     }
+    let (situation, _, _) = resolve_slots(&tabs, &situation);
     (tabs, situation)
 }
 
@@ -312,8 +315,6 @@ fn haystack(unit: &RosterUnit) -> String {
 pub struct RosterFilter<'a> {
     pub query: &'a str,
     pub provider: &'a str,
-    /// `all`, `live`, or `saved` (the deployed state filter).
-    pub state: &'a str,
     pub pinned_only: bool,
     /// `all` or a host name (the deployed theater filter).
     pub host: &'a str,
@@ -346,12 +347,6 @@ pub fn roster_view(
             filter.provider.is_empty()
                 || filter.provider == "all"
                 || unit.provider == filter.provider
-        })
-        .filter(|unit| match filter.state {
-            "" | "all" => true,
-            "live" => unit.state == "live",
-            "saved" => unit.state != "live",
-            _ => true,
         })
         .filter(|unit| !filter.pinned_only || unit.pinned)
         .cloned()
@@ -392,8 +387,10 @@ pub fn cycle_target(units: &[RosterUnit], situation: &Situation, direction: i32)
         .collect();
     candidates.sort_by(|a, b| {
         let number = |unit: &&RosterUnit| {
-            unit.callsign
-                .as_deref()
+            situation
+                .callsigns
+                .get(&unit.key)
+                .or(unit.callsign.as_ref())
                 .and_then(|value| value.parse::<u8>().ok())
                 .unwrap_or(100)
         };
@@ -405,7 +402,13 @@ pub fn cycle_target(units: &[RosterUnit], situation: &Situation, direction: i32)
     let index = candidates
         .iter()
         .position(|unit| Some(unit.key.as_str()) == situation.target_key.as_deref())
-        .unwrap_or(0);
+        .unwrap_or_else(|| {
+            if direction >= 0 {
+                candidates.len() - 1
+            } else {
+                0
+            }
+        });
     let step = if direction >= 0 { 1 } else { -1 };
     let next = (index as i64 + step as i64).rem_euclid(candidates.len() as i64) as usize;
     Some(candidates[next].key.clone())
@@ -481,87 +484,29 @@ pub struct LiveRow {
     pub activity: Vec<usize>,
 }
 
-/// One cached workspace unit, as the snapshot reports it, with its host's
-/// staleness already applied.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CachedRow {
-    pub key: String,
-    pub id: String,
-    pub provider: String,
-    pub kind: String,
-    pub title: String,
-    pub state: String,
-    pub stale: bool,
-}
-
-/// Merge the live inventory over the cached roster, the way the deployed app
-/// reconciles a host refresh: a live row replaces its cached unit (matched by
-/// the workspace key suffix after the host id), a cached unit the live route
-/// does not cover keeps its last known state, and a live row with no cached
-/// unit joins with its own key. Metadata (pinned/project) lands on the merged
-/// unit; callsigns are merged later by `roster_view`.
+/// Only the current inventory establishes membership. A cached title can
+/// decorate a verified key, but never revive an absent session or assign a
+/// bare tmux name to a different host.
 pub fn merge_roster(
     live: &[LiveRow],
-    cached: &[CachedRow],
+    titles: &BTreeMap<String, String>,
     metadata: &BTreeMap<String, (bool, String)>,
 ) -> Vec<RosterUnit> {
-    let mut units: Vec<RosterUnit> = cached
-        .iter()
-        .map(|unit| RosterUnit {
-            key: unit.key.clone(),
-            id: unit.id.clone(),
-            title: unit.title.clone(),
-            provider: unit.provider.clone(),
-            kind: unit.kind.clone(),
-            state: unit.state.clone(),
-            host: unit
-                .key
-                .split_once('/')
-                .map_or(String::new(), |(host, _)| host.to_owned()),
-            managed: unit.kind == "managed",
-            stale: unit.stale,
-            missing: false,
-            attached: false,
-            exit_code: None,
-            activity: Vec::new(),
-            pinned: metadata.get(&unit.key).is_some_and(|(pinned, _)| *pinned),
-            project: metadata
-                .get(&unit.key)
-                .map_or(String::new(), |(_, project)| project.clone()),
-            callsign: None,
-        })
-        .collect();
-    for row in live {
-        // Production rows carry the complete workspace key. The explicit
-        // terminal preview also accepts its older unqualified inventory rows.
-        let matched = units.iter_mut().find(|unit| {
-            unit.key == row.key
-                || unit
-                    .key
-                    .rsplit_once('/')
-                    .is_some_and(|(_, suffix)| suffix == row.key)
-        });
-        match matched {
-            Some(unit) => {
-                unit.id = row.id.clone();
-                unit.title = if row.title.is_empty() {
-                    unit.title.clone()
-                } else {
-                    row.title.clone()
-                };
-                unit.provider = row.provider.clone();
-                unit.kind = row.kind.clone();
-                unit.state = row.state.clone();
-                unit.attached = row.attached;
-                unit.exit_code = row.exit_code;
-                unit.activity = row.activity.clone();
-                unit.managed = row.kind == "managed";
-                unit.stale = false;
-            }
-            None => units.push(RosterUnit {
+    live.iter()
+        .filter(|row| row.state == "live" && row.exit_code.is_none())
+        .map(|row| {
+            let title = if row.title.is_empty() {
+                titles
+                    .get(&row.key)
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or(&row.id)
+            } else {
+                &row.title
+            };
+            RosterUnit {
                 key: row.key.clone(),
                 id: row.id.clone(),
-                title: row.title.clone(),
+                title: title.clone(),
                 provider: row.provider.clone(),
                 kind: row.kind.clone(),
                 state: row.state.clone(),
@@ -581,8 +526,7 @@ pub fn merge_roster(
                     .get(&row.key)
                     .map_or(String::new(), |(_, project)| project.clone()),
                 callsign: None,
-            }),
-        }
-    }
-    units
+            }
+        })
+        .collect()
 }

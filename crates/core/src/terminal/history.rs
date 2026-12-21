@@ -26,6 +26,12 @@ impl TerminalHistory {
         Ok(Self::from_command(history_command(route, name, home)?))
     }
 
+    /// Read-only panes need the visible screen, never the history drawer's
+    /// 50,000-line capture. tmux line zero is the top of the viewport.
+    pub fn preview(route: Route<'_>, name: &str, home: &Path) -> io::Result<Self> {
+        Ok(Self::from_command(capture_command(route, name, home, "0")?))
+    }
+
     pub(crate) fn bound(
         route: Route<'_>,
         identity: &TmuxIdentity,
@@ -78,6 +84,15 @@ pub(super) fn history_command(
     name: &str,
     home: &Path,
 ) -> io::Result<CommandBuilder> {
+    capture_command(route, name, home, "-50000")
+}
+
+fn capture_command(
+    route: Route<'_>,
+    name: &str,
+    home: &Path,
+    start: &str,
+) -> io::Result<CommandBuilder> {
     validate_name(name)?;
     if name.contains(':') {
         return Err(io::Error::new(
@@ -98,7 +113,7 @@ pub(super) fn history_command(
             "-t",
             &format!("={name}:"),
             "-S",
-            "-50000",
+            start,
         ],
     )
 }

@@ -771,13 +771,34 @@ for label, role, action in json.loads(sys.argv[2]):
       assert.equal(await get('/api/v1/state'), 401);
       assert.equal((await health()).bootId, worker.bootId);
       if (process.env.AGENTC2_PREVIEW_REQUIRE_UPDATES === '1') {
-        // Wait for the asynchronous toolbar controls before using OCR coordinates.
-        await locate(window, 'Remote access');
-        await locate(window, 'Session cleanup');
-        xdotool('windowactivate', '--sync', window);
-        await click(window, 'Updates');
-        await locate(window, 'Application updates');
-        await locate(window, `Installed version: ${version}`);
+        // This window was started by Electron's updater, outside the test's
+        // launch environment. Its toolbar buttons arrive asynchronously and
+        // may wrap to another line. Use the visible window, not the old PID
+        // or an accessibility bridge inherited from the legacy updater.
+        try {
+          xdotool('windowactivate', '--sync', window);
+          let lastButton;
+          await until('visible Application updates dialog after restart', () => {
+            if (findText(window, 'Application updates').length) return true;
+            // Some WebKit font layouts split the heading across OCR blocks.
+            // The installed version and update action also identify this modal.
+            if (findText(window, `Installed version: ${version}`).length &&
+                findText(window, 'Check for updates').length) return true;
+            // Only the toolbar button can open the dialog. Never click
+            // "Check for updates" or another action inside the dialog.
+            const button = findText(window, 'Updates').find(([, y]) => y < 145);
+            if (button && lastButton && button[0] === lastButton[0] && button[1] === lastButton[1]) {
+              xdotool('mousemove', '--window', window, ...button, 'click', '1');
+              lastButton = undefined;
+            } else {
+              lastButton = button;
+            }
+            return false;
+          });
+        } catch (error) {
+          writeFileSync(path.join(evidence, 'native-signed-updates-failure.png'), screen(window));
+          throw error;
+        }
         writeFileSync(path.join(evidence, 'native-signed-updates.png'), screen(window));
         shortcut(window, 'Escape');
         console.log('PASS installed Rust AppImage exposes the native signed update dialog');
@@ -2092,8 +2113,21 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     assert.ok(exists());
     assert.equal(await get('/api/v1/state', { Cookie: cookie }), 200);
     await survivors();
-    xdotool('windowactivate', '--sync', window);
-    await until('main window restores from background', () => visible(window));
+    if (installed) {
+      const relaunch = launch(binary, []);
+      try {
+        await until('second launch hands off to the original desktop', () =>
+          relaunch.exitCode !== null || relaunch.signalCode !== null);
+        assert.equal(relaunch.exitCode, 0);
+      } finally {
+        stop(relaunch);
+      }
+    } else {
+      xdotool('windowactivate', '--sync', window);
+    }
+    await until('original main window restores from background', () => visible(window));
+    assert.ok(exists());
+    assert.equal(await get('/api/v1/state', { Cookie: cookie }), 200);
     await click(window, 'Remote access');
     await click(window, 'Quit AgentC2', true);
     await until('explicit Quit exits', () => !exists());

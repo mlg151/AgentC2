@@ -8,7 +8,9 @@ const { createCoverageMap } = require('istanbul-lib-coverage');
 const SHARDS = {
   'desktop-win-x64': { platform: 'win32', arch: 'x64', groups: ['core', 'desktop', 'updater', 'windows', 'packaged'] },
   'desktop-linux-x64': { platform: 'linux', arch: 'x64', groups: ['core', 'desktop', 'updater', 'packaged'] },
-  'linux-ssh': { platform: 'linux', arch: 'x64', groups: ['linux-python', 'linux-web', 'linux-chat', 'linux-ui'] },
+  'linux-ssh': { platform: 'linux', arch: 'x64', groups: ['linux-python'] },
+  'linux-chat': { platform: 'linux', arch: 'x64', groups: ['linux-chat'] },
+  'linux-ui': { platform: 'linux', arch: 'x64', groups: ['linux-web', 'linux-ui'] },
   'linux-cleanup': { platform: 'linux', arch: 'x64', groups: ['cleanup'] },
 };
 
@@ -142,7 +144,7 @@ function mergeArtifacts(artifacts, expected, inventory, expectedJavascript) {
     if (seen.has(artifact.label)) throw Error(`Duplicate coverage shard: ${artifact.label}`);
     seen.add(artifact.label);
   }
-  if (!isDeepStrictEqual([...seen].sort(), Object.keys(SHARDS).sort())) throw Error('Coverage from all four required native and isolated jobs is required (macOS coverage is deferred with macOS CI)');
+  for (const label of Object.keys(SHARDS)) if (!seen.has(label)) throw Error(`Missing coverage shard: ${label}`);
   return require('./source-coverage.cjs').merge(artifacts.map((artifact) => artifact.javascript), expectedJavascript);
 }
 

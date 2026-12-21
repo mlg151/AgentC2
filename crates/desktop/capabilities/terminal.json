@@ -24,6 +24,7 @@
     "allow-exercise-tool",
     "allow-terminal-inventory",
     "allow-terminal-attach",
+    "allow-terminal-focus",
     "allow-terminal-detach",
     "allow-terminal-reconnect",
     "allow-terminal-history",
