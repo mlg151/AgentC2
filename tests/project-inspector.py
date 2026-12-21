@@ -1,6 +1,7 @@
 """Disposable project inspector security and round-trip tests."""
 import json
 from pathlib import Path
+import stat
 import tempfile
 import threading
 import unittest
@@ -431,6 +432,161 @@ class ProjectInspector(unittest.TestCase):
         finally:
             scope["tempfile"].mkstemp = original_mkstemp
         self.assertEqual(agents.read_text(), "Concurrent remote edit\n")
+
+    def test_toml_dotted_keys_and_escaped_comments_fail_closed(self):
+        original_tomllib = scope["tomllib"]
+        self.addCleanup(scope.__setitem__, "tomllib", original_tomllib)
+        config = self.repo / ".codex" / "config.toml"
+        config.parent.mkdir()
+        secret = "DO_NOT_SHOW_THIS_TOML_CREDENTIAL"
+        fixtures = (
+            'api.key = "' + secret + '"\ncommand = "docs-server"\n',
+            '# api.key = "' + secret + '"\ncommand = "docs-server"\n',
+            r'# api\u005fkey = "' + secret + '"' + '\ncommand = "docs-server"\n',
+            r'# "api\u002ekey" = "' + secret + '"' + '\ncommand = "docs-server"\n',
+            r'# api\uZZZZkey = "' + secret + '"' + '\ncommand = "docs-server"\n',
+        )
+        for fallback in (False, True):
+            scope["tomllib"] = None if fallback else original_tomllib
+            for text in fixtures:
+                with self.subTest(fallback=fallback, text=text[:30]):
+                    config.write_text(text)
+                    result = self.inspect(".codex/config.toml")["file"]
+                    self.assertTrue(result["readOnly"])
+                    self.assertNotIn(secret, json.dumps(result))
+                    self.assertIn("redacted", result["content"])
+                    with self.assertRaises(ValueError):
+                        self.save(".codex/config.toml", 'command = "safe"\n', result["revision"])
+                    self.assertEqual(config.read_text(), text)
+
+        for fallback in (False, True):
+            scope["tomllib"] = None if fallback else original_tomllib
+            safe = 'api.key = "${API_KEY}"\ncommand = "docs-server"\n'
+            config.write_text(safe)
+            result = self.inspect(".codex/config.toml")["file"]
+            self.assertFalse(result["readOnly"])
+            updated = safe.replace("docs-server", "docs-updated")
+            self.save(".codex/config.toml", updated, result["revision"])
+            self.assertEqual(config.read_text(), updated)
+
+    def test_json_non_finite_numbers_are_redacted_and_rejected(self):
+        path = self.repo / ".mcp.json"
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            text = '{"value": ' + constant + '}'
+            path.write_text(text)
+            result = self.inspect(".mcp.json")["file"]
+            self.assertTrue(result["readOnly"])
+            self.assertIn("[redacted]", result["content"])
+            with self.assertRaises(ValueError):
+                self.save(".mcp.json", "{}", result["revision"])
+            self.assertEqual(path.read_text(), text)
+
+        safe = '{"value": 1}'
+        path.write_text(safe)
+        current = self.inspect(".mcp.json")["file"]
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(constant=constant):
+                with self.assertRaises(ValueError):
+                    self.save(".mcp.json", '{"value": ' + constant + '}', current["revision"])
+                self.assertEqual(path.read_text(), safe)
+
+    def test_missing_parent_creation_opens_existing_safe_prefixes(self):
+        (self.repo / ".agents").mkdir()
+        current = self.inspect(".agents/skills/docs/SKILL.md")["file"]
+        self.assertFalse(current["exists"])
+        saved = self.save(".agents/skills/docs/SKILL.md", "Created below an existing prefix\n", current["revision"])
+        self.assertEqual(saved["content"], "Created below an existing prefix\n")
+        self.assertEqual((self.repo / ".agents" / "skills" / "docs" / "SKILL.md").read_text(), "Created below an existing prefix\n")
+
+    def test_temporary_file_stays_private_through_write_and_fsync(self):
+        agents = self.repo / "AGENTS.md"
+        agents.write_text("Original guidance\n")
+        agents.chmod(0o644)
+        current = self.inspect("AGENTS.md")["file"]
+        events = []
+        original_fchmod = scope["os"].fchmod
+        original_fsync = scope["os"].fsync
+        original_replace = scope["os"].replace
+
+        def recording_fchmod(descriptor, mode):
+            events.append(("fchmod", mode, stat.S_IMODE(scope["os"].fstat(descriptor).st_mode)))
+            return original_fchmod(descriptor, mode)
+
+        def recording_fsync(descriptor):
+            events.append(("fsync", stat.S_IMODE(scope["os"].fstat(descriptor).st_mode)))
+            return original_fsync(descriptor)
+
+        def recording_replace(*args, **kwargs):
+            events.append(("replace",))
+            return original_replace(*args, **kwargs)
+
+        scope["os"].fchmod = recording_fchmod
+        scope["os"].fsync = recording_fsync
+        scope["os"].replace = recording_replace
+        try:
+            self.save("AGENTS.md", "Updated guidance\n", current["revision"])
+        finally:
+            scope["os"].fchmod = original_fchmod
+            scope["os"].fsync = original_fsync
+            scope["os"].replace = original_replace
+        self.assertEqual(events, [("fsync", 0o600), ("replace",), ("fchmod", 0o644, 0o600)])
+        self.assertEqual(stat.S_IMODE(agents.stat().st_mode), 0o644)
+
+    def test_parent_moved_outside_after_final_check_cannot_receive_replace(self):
+        outside = self.home / "outside"
+        outside.mkdir()
+        parent = self.repo / ".agents"
+        parent.mkdir()
+        target = parent / "mcp_config.json"
+        target.write_text("{}")
+        current = self.inspect(".agents/mcp_config.json")["file"]
+        original_replace = scope["os"].replace
+        moved = False
+
+        def move_parent(source, destination, **kwargs):
+            nonlocal moved
+            if not moved and kwargs.get("dst_dir_fd") is not None:
+                moved = True
+                parent.rename(outside / ".agents")
+            return original_replace(source, destination, **kwargs)
+
+        scope["os"].replace = move_parent
+        try:
+            with self.assertRaises(ValueError):
+                self.save(".agents/mcp_config.json", '{"updated": true}', current["revision"])
+        finally:
+            scope["os"].replace = original_replace
+        self.assertTrue(moved)
+        self.assertEqual((outside / ".agents" / "mcp_config.json").read_text(), "{}")
+        self.assertEqual(list((outside / ".agents").glob(".agentc2-inspector-*")), [])
+
+    def test_post_replace_readback_conflict_is_an_error(self):
+        agents = self.repo / "AGENTS.md"
+        agents.write_text("Original guidance\n")
+        current = self.inspect("AGENTS.md")["file"]
+        outside = self.home / "outside"
+        outside.mkdir()
+        replacement = outside / "replacement"
+        original_replace = scope["os"].replace
+        replaced = False
+
+        def replace_then_replace_target(source, destination, **kwargs):
+            nonlocal replaced
+            result = original_replace(source, destination, **kwargs)
+            if not replaced and kwargs.get("dst_dir_fd") is not None:
+                replaced = True
+                replacement.write_text("External replacement\n")
+                original_replace(replacement, agents)
+            return result
+
+        scope["os"].replace = replace_then_replace_target
+        try:
+            with self.assertRaisesRegex(ValueError, "changed remotely during save"):
+                self.save("AGENTS.md", "Inspector edit\n", current["revision"])
+        finally:
+            scope["os"].replace = original_replace
+        self.assertTrue(replaced)
+        self.assertEqual(agents.read_text(), "External replacement\n")
 
 
 if __name__ == "__main__":

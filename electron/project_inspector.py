@@ -29,6 +29,7 @@ PROJECT_TOML_ASSIGNMENT = re.compile(
     r"(?P<key>\"(?:[^\"\\]|\\.)*\"|'[^']*'|[A-Za-z0-9_.-]+)[ \t]*=[ \t]*"
     r"(?P<value>\"__AGENTC2_SAFE_REFERENCE__\"|'__AGENTC2_SAFE_REFERENCE__')"
 )
+PROJECT_TOML_ESCAPE = re.compile(r"\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|x([0-9A-Fa-f]{2})|(.))", re.S)
 
 
 def project_root(payload):
@@ -150,7 +151,23 @@ def project_open_directory(root, parts, create=False, created=None):
             following = None
             try:
                 if create:
-                    following, identity = project_create_directory(current, part)
+                    # Existing prefixes are safe only when the no-follow open,
+                    # path stat, and descriptor identity all agree. Verify the
+                    # preceding prefix again before creating a child below it.
+                    if created:
+                        project_verify_created(root, created)
+                    try:
+                        following = os.open(part, PROJECT_DIRECTORY_FLAGS, dir_fd=current)
+                    except FileNotFoundError:
+                        following, identity = project_create_directory(current, part)
+                    else:
+                        path_info = os.stat(part, dir_fd=current, follow_symlinks=False)
+                        info = os.fstat(following)
+                        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                                or not stat.S_ISDIR(path_info.st_mode)
+                                or project_directory_identity(path_info) != project_directory_identity(info)):
+                            raise ValueError("Project parent changed remotely; reload before saving")
+                        identity = project_directory_identity(info)
                     if created is not None:
                         created.append((tuple(parts[:index + 1]), identity))
                 else:
@@ -240,22 +257,40 @@ def project_sensitive_key(key):
     return any(word in normalized for word in ("token", "secret", "password", "apikey", "authorization", "credential", "privatekey", "accesskey"))
 
 
-def project_toml_safe(value):
+def project_toml_unescape(value):
+    def replace(match):
+        digits = match.group(1) or match.group(2) or match.group(3)
+        if digits:
+            try:
+                return chr(int(digits, 16))
+            except (ValueError, OverflowError):
+                return match.group(0)
+        escaped = match.group(4)
+        return {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r"}.get(escaped, escaped)
+    return PROJECT_TOML_ESCAPE.sub(replace, value)
+
+
+def project_toml_safe(value, path=(), dotted=True):
     if isinstance(value, dict):
         for key, item in value.items():
-            if project_sensitive_key(key) and not project_safe_reference(item):
+            key_path = path + (str(key),)
+            sensitive = project_sensitive_key(key) or (dotted and project_sensitive_key(".".join(key_path)))
+            if sensitive and not project_safe_reference(item):
                 return False
-            if not project_toml_safe(item):
+            if not project_toml_safe(item, key_path, dotted):
                 return False
     elif isinstance(value, list):
-        return all(project_toml_safe(item) for item in value)
+        return all(project_toml_safe(item, path, dotted) for item in value)
     elif isinstance(value, str) and not project_safe_reference(value):
         return not PROJECT_SENSITIVE_TEXT.search(value)
     return True
 
 
 def project_toml_sensitive(text):
-    return bool(PROJECT_SENSITIVE_TEXT.search(text) or PROJECT_SENSITIVE_TEXT.search(re.sub(r"\s+", "", text)))
+    decoded = project_toml_unescape(text)
+    return bool(PROJECT_SENSITIVE_TEXT.search(text)
+                or PROJECT_SENSITIVE_TEXT.search(re.sub(r"\s+", "", text))
+                or project_sensitive_key(decoded))
 
 
 def project_toml_comments(text):
@@ -296,16 +331,22 @@ def project_toml_comments(text):
 
 def project_toml_safe_text(text):
     comments = project_toml_comments(text)
-    if comments is None or any(project_toml_sensitive(comment) for comment in comments):
+    # A backslash in a comment is ambiguous on tomllib hosts; fail closed just
+    # as the Python 3.10 text fallback does rather than risking an escaped key.
+    if comments is None or any(project_toml_sensitive(comment) or "\\" in comment for comment in comments):
         return False
     masked = PROJECT_SAFE_REFERENCE.sub('"__AGENTC2_SAFE_REFERENCE__"', text)
 
     def mask_safe_assignment(match):
-        key = match.group("key").strip("\"'")
+        key = project_toml_unescape(match.group("key").strip("\"'"))
         return 'safe = ""' if project_sensitive_key(key) else match.group(0)
 
     masked = PROJECT_TOML_ASSIGNMENT.sub(mask_safe_assignment, masked)
     return not project_toml_sensitive(masked)
+
+
+def project_json_reject_constant(value):
+    raise ValueError("Non-finite JSON number")
 
 
 def project_json_loads(text):
@@ -316,7 +357,7 @@ def project_json_loads(text):
                 raise ValueError("Duplicate JSON key")
             result[key] = value
         return result
-    return json.loads(text, object_pairs_hook=unique_object)
+    return json.loads(text, object_pairs_hook=unique_object, parse_constant=project_json_reject_constant)
 
 
 def project_redact(text, path):
@@ -326,7 +367,7 @@ def project_redact(text, path):
             document = project_json_loads(text)
         except (TypeError, ValueError):
             return "[redacted]\n", True
-        if not project_toml_safe(document):
+        if not project_toml_safe(document, dotted=False):
             return "[redacted]\n", True
         return text, False
     if path.endswith(".toml"):
@@ -545,6 +586,7 @@ def project_save(payload):
     root = project_root(payload)
     parent = None
     temporary = None
+    temporary_path = None
     created = []
     try:
         # Cooperating inspectors use LOCK_SH and editors use LOCK_EX on this
@@ -585,34 +627,44 @@ def project_save(payload):
             if redacted:
                 raise ValueError("Do not write credentials or ambiguous MCP configuration; use environment variable references")
         if parent is None:
-            # The initial read proved this parent was missing. Require every
-            # component to be created by this call and retain its identity;
-            # accepting an already-existing replacement could escape the root.
+            # The initial read proved at least one parent was missing. Open and
+            # identity-check any existing safe prefix, creating only the missing
+            # components and retaining every prefix identity for revalidation.
             parent = project_open_directory(root, parts[:-1], create=True, created=created)
-            if not created:
-                raise ValueError("Project parent changed remotely; reload before saving")
             project_verify_created(root, created)
         # Check the path-backed location before even creating a temporary file.
         project_root_matches(root, payload["project"])
         project_parent_matches(root, parts, parent)
         mode = stat.S_IMODE(snapshot["info"].st_mode) if snapshot["info"] is not None else 0o644
         temporary, descriptor = project_temporary(parent)
+        temporary_path = "/".join(parts[:-1] + [temporary])
         with os.fdopen(descriptor, "wb") as stream:
-            os.fchmod(stream.fileno(), mode)
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        # Revalidate the target and every newly created parent after temp
-        # creation. Cooperating writers are excluded by the directory flock;
-        # a non-cooperating writer can still win after the final check, so this
-        # is deliberately not advertised as arbitrary-writer CAS.
-        project_verify_target(parent, parts[-1], snapshot)
-        project_verify_created(root, created)
-        project_root_matches(root, payload["project"])
-        project_parent_matches(root, parts, parent)
-        os.replace(temporary, parts[-1], src_dir_fd=parent, dst_dir_fd=parent)
-        temporary = None
+            # Revalidate the target and every newly created parent after temp
+            # creation. Cooperating writers are excluded by the directory flock;
+            # a non-cooperating writer can still win after the final check, so
+            # this is deliberately not advertised as arbitrary-writer CAS.
+            project_verify_target(parent, parts[-1], snapshot)
+            project_verify_created(root, created)
+            project_root_matches(root, payload["project"])
+            project_parent_matches(root, parts, parent)
+            # Resolve both names from the project descriptor, not from a parent
+            # directory that a non-cooperating writer may have moved outside it.
+            try:
+                os.replace(temporary_path, "/".join(parts), src_dir_fd=root, dst_dir_fd=root)
+            except OSError:
+                raise ValueError("Project file changed remotely or could not be replaced; reload before saving") from None
+            temporary = None
+            temporary_path = None
+            # The open descriptor still names our inode after the rename. Apply
+            # the final mode only now, after the content has left the staging
+            # name; the staging inode was 0600 through write and fsync.
+            os.fchmod(stream.fileno(), mode)
         result = project_read(root, value)
+        if result["revision"] != project_revision(data) or result.get("content") != content:
+            raise ValueError("Project file changed remotely during save; reload before saving")
         project_verify_created(root, created)
         project_root_matches(root, payload["project"])
         project_parent_matches(root, parts, parent)
@@ -620,8 +672,11 @@ def project_save(payload):
     finally:
         if temporary is not None and parent is not None:
             try:
+                # This fd still names the inode where our staging file was
+                # created, even if a non-cooperating writer moved that inode.
+                # Only unlink our random staging name, never the target path.
                 os.unlink(temporary, dir_fd=parent)
-            except FileNotFoundError:
+            except OSError:
                 pass
         if parent is not None:
             os.close(parent)
