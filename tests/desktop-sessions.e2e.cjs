@@ -27,21 +27,28 @@ const { startBrowserCoverage } = require('./fixtures/browser-coverage.cjs');
       const deleted = new Set(JSON.parse(localStorage.getItem('deleted') || '[]'));
       sessions = sessions.filter((session) => !deleted.has(session.key));
       const exerciseEmptyHosts = new URLSearchParams(location.search).has('exercise-empty-hosts');
-      const settings = { hosts: [{ id: 'default', name: 'QA host', target: 'fixture.invalid', enabled: !exerciseEmptyHosts, port: 22 }], presets: [], notifications: false };
+      let settings = { hosts: [{ id: 'default', name: 'QA host', target: 'fixture.invalid', enabled: !exerciseEmptyHosts, port: 22 }], presets: [], notifications: false };
       const emptyFixture = new URLSearchParams(location.search).has('empty');
+      const onboardingFixture = new URLSearchParams(location.search).has('onboarding');
       let workspace = { tabs: emptyFixture ? [] : ['default/tmux:process', 'default/tmux:missing'], selectedKey: null, splitKey: null, metadata: {} };
       const inventory = () => ({ hosts: [{ id: 'default', name: 'QA host', connected: true }], sessions, attention: [], faults: [] });
       let onDeleted = () => {};
       let onShared = () => {};
       const off = () => () => {};
-      window.qa = { previews: [], deleteCalls: 0, failDelete: false, createCalls: 0, failCreate: '', failInventoryAfterCreate: false };
+      window.qa = { previews: [], deleteCalls: 0, failDelete: false, createCalls: 0, failCreate: '', failInventoryAfterCreate: false, onboardingSaved: false, onboardingCompleted: 0 };
+      const local = { id: 'local', kind: 'local', name: 'This computer', target: 'localhost', port: 22, enabled: true, autoForward: false };
+      const remote = { id: 'ssh-alpha', kind: 'ssh', name: 'Alpha', target: 'alpha', port: 22, enabled: true, autoForward: false };
       window.agentHQ = {
-        getState: async () => ({ settings, workspace, attention: [] }), inventory: async () => {
+        getState: async () => ({ settings, workspace, attention: [], onboardingRequired: onboardingFixture }), inventory: async () => {
           if (emptyFixture && !window.qa.emptyReleased) await new Promise((resolve) => { window.qa.releaseInventory = resolve; });
           if (window.qa.failInventoryAfterCreate) { window.qa.failInventoryAfterCreate = false; throw new Error('Inventory failed after create'); }
           return inventory();
         },
         saveWorkspace: async (next) => { workspace = next; return next; },
+        saveSettings: async (next) => { settings = next; window.qa.onboardingSaved = true; return next; },
+        discoverOnboarding: async () => ({ local, hosts: [remote], omitted: 0 }),
+        verifyOnboarding: async (hosts) => hosts.map((host) => ({ host, tmux: { status: 'ok', detail: 'tmux 3.4' }, python: { status: 'ok', version: '3.11.8' }, providers: [] })),
+        completeOnboarding: async () => { window.qa.onboardingCompleted++; return true; },
         onSharedState: (callback) => { onShared = callback; return () => {}; },
         updateSessionMetadata: async (key, patch) => {
           if (window.qa.failMetadata) throw new Error('Fixture metadata save failed');
@@ -74,6 +81,11 @@ const { startBrowserCoverage } = require('./fixtures/browser-coverage.cjs');
     assert.equal(await page.title(), 'AgentC2'); assert.equal(page.url(), url);
     try { await page.locator('.session-row').filter({ hasText: 'Managed alpha' }).waitFor({timeout:10000}); } catch (cause) { console.error(errors, await page.locator('body').innerText()); throw cause; }
     assert.equal(await page.locator('.session-row').count(), 2);
+    await page.getByRole('button', { name: 'Settings', exact: true }).first().click();
+    const settingsDialog = page.getByRole('dialog', { name: 'Settings' });
+    await settingsDialog.getByRole('button', { name: 'Save settings', exact: true }).click();
+    await settingsDialog.waitFor({ state: 'hidden' });
+    assert.equal(await page.evaluate(() => window.qa.onboardingSaved), true);
     assert.equal(await page.getByRole('tablist', { name: 'Open sessions' }).count(), 0);
     await page.getByRole('combobox', { name: 'Split terminal', exact: true }).selectOption('default/tmux:missing');
     await page.getByRole('heading', { name: 'Session unavailable', exact: true }).waitFor();
@@ -224,6 +236,21 @@ const { startBrowserCoverage } = require('./fixtures/browser-coverage.cjs');
     await page.getByRole('heading', { name: 'Finding sessions…', exact: true }).waitFor();
     await page.evaluate(() => { window.qa.emptyReleased = true; window.qa.releaseInventory(); });
     await page.locator('.session-row').waitFor();
-    console.log('PASS built desktop managed-only ORBAT, project/search scopes, Overwatch preview isolation, saved-history access, delete cancel/error/success/reload, and narrow layout. Screenshots: ' + screenshots);
+    await stopCoverage?.();
+    stopCoverage = await startBrowserCoverage(page, 'desktop-onboarding-finish');
+    await page.goto(url + '?onboarding=finish');
+    await page.getByRole('dialog', { name: 'First-run setup' }).waitFor();
+    assert.equal(await page.evaluate(() => window.qa.onboardingSaved), false);
+    await page.getByRole('button', { name: 'Finish setup', exact: true }).click();
+    await page.getByRole('dialog', { name: 'First-run setup' }).waitFor({ state: 'hidden' });
+    assert.equal(await page.evaluate(() => window.qa.onboardingSaved), true);
+    await stopCoverage?.();
+    stopCoverage = await startBrowserCoverage(page, 'desktop-onboarding-skip');
+    await page.goto(url + '?onboarding=skip');
+    await page.getByRole('dialog', { name: 'First-run setup' }).waitFor();
+    await page.getByRole('button', { name: 'Skip for now', exact: true }).click();
+    await page.getByRole('dialog', { name: 'First-run setup' }).waitFor({ state: 'hidden' });
+    assert.equal(await page.evaluate(() => window.qa.onboardingCompleted), 1);
+    console.log('PASS built desktop managed-only ORBAT, project/search scopes, Overwatch preview isolation, saved-history access, delete cancel/error/success/reload, onboarding finish/skip, and narrow layout. Screenshots: ' + screenshots);
   } finally { await stopCoverage?.(); await browser?.close(); await new Promise((resolve) => server ? server.httpServer.close(resolve) : resolve()); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });
