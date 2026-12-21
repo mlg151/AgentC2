@@ -216,14 +216,9 @@
       "group": "linux-python"
     },
     {
-      "id": "project-inspector",
-      "file": "tests/project-inspector.cjs",
+      "id": "rust-project-inspector",
+      "file": "tests/rust-project-inspector.cjs",
       "group": "core"
-    },
-    {
-      "id": "project-inspector-python",
-      "file": "tests/project-inspector.py",
-      "group": "linux-python"
     },
     {
       "id": "chat-runtime-unit-python",
