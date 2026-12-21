@@ -69,13 +69,24 @@ const { compileTypeScript } = require('./fixtures/ts-coverage.cjs');
     { commandId: validId, text: 'second duplicate', status: 'review' },
     { commandId: validId2, text: 'independent', status: 'queued' },
   ]));
-  assert.deepEqual(queueModule.loadPromptQueue('host', 'session'), [{ commandId: validId2, text: 'independent', status: 'queued' }]);
-  const duplicates = [
+  assert.deepEqual(queueModule.loadPromptQueue('host', 'session'), [
     { commandId: validId, text: 'first duplicate', status: 'queued' },
     { commandId: validId, text: 'second duplicate', status: 'review' },
+    { commandId: validId2, text: 'independent', status: 'queued' },
+  ]);
+  const ambiguousStorage = values.get(key);
+  assert.equal(queueModule.queueHasDuplicateCommandIds(queueModule.loadPromptQueue('host', 'session')), true);
+  assert.equal(queueModule.savePromptQueue('host', 'session', [{ commandId: validId2, text: 'independent', status: 'queued' }]), false, 'A filtered save must not overwrite ambiguous storage');
+  assert.equal(values.get(key), ambiguousStorage, 'Blocked save changed the ambiguous queue');
+  const duplicates = [
+    { commandId: validId, text: 'first duplicate', status: 'queued' },
+    { commandId: validId, text: 'second duplicate', status: 'queued' },
   ];
   assert.strictEqual(queueModule.applyReceiptToQueue(duplicates, validId, 'completed'), duplicates);
   assert.strictEqual(queueModule.removeQueuedPrompt(duplicates, validId), duplicates);
+  assert.deepEqual(queueModule.removeQueuedPrompt(duplicates, validId, 0), [{ ...duplicates[1], status: 'review' }], 'Confirmed resolution removes one duplicate and requires review for the survivor');
+  const withIndependent = [...duplicates, { commandId: validId2, text: 'independent', status: 'queued' }];
+  assert.strictEqual(queueModule.removeQueuedPrompt(withIndependent, validId2, 2), withIndependent, 'Unrelated indexed removal cannot resolve the queue');
   const ordered = [
     { commandId: validId, text: 'first', status: 'queued' },
     { commandId: validId2, text: 'later review', status: 'review' },
@@ -83,7 +94,9 @@ const { compileTypeScript } = require('./fixtures/ts-coverage.cjs');
   assert.equal(queueModule.queueSubmissionBlocked(ordered, validId2, 'idle', 'send'), true, 'A later review retry must not overtake FIFO');
   assert.equal(queueModule.queueSubmissionBlocked(ordered, validId, 'idle', 'send'), true, 'A retained review must fence the queue');
   assert.equal(queueModule.queueSubmissionBlocked([ordered[0]], validId, 'idle', 'send'), false);
-  assert.equal(queueModule.queueSubmissionBlocked(ordered, validId2, 'running', 'send'), false);
+  assert.equal(queueModule.queueSubmissionBlocked(duplicates, validId, 'idle', 'send'), true, 'Duplicate IDs must fence dispatch');
+  assert.equal(queueModule.queueSubmissionBlocked(ordered, validId2, 'running', 'send'), true, 'Review/FIFO fencing must apply while running');
+  assert.equal(queueModule.queueSubmissionBlocked([], validId2, 'running', 'send'), true, 'A new send must not dispatch while running');
   assert.equal(queueModule.queueSubmissionBlocked(ordered, validId2, 'idle', 'interrupt'), false);
   values.set(key, JSON.stringify([{ commandId: validId, text: 'valid 😀', status: 'queued' }]));
   assert.equal(queueModule.loadPromptQueue('host', 'session')[0]?.text, 'valid 😀');

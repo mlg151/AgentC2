@@ -11,6 +11,18 @@ const storageKey = (hostId: string, sessionId: string) => `agentc2.prompt-queue.
 const commandId = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const wellFormed = (value: string) => !/[\uD800-\uDFFF]/.test(value.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, ''));
 
+export function queueHasDuplicateCommandIds(queue: readonly unknown[]): boolean {
+  const ids = new Set<string>();
+  for (const entry of queue) {
+    if (!entry || typeof entry !== 'object') continue;
+    const id = (entry as { commandId?: unknown }).commandId;
+    if (typeof id !== 'string') continue;
+    if (ids.has(id)) return true;
+    ids.add(id);
+  }
+  return false;
+}
+
 export function loadPromptQueue(hostId: string, sessionId: string): QueuedPrompt[] {
   try {
     const value: unknown = JSON.parse(localStorage.getItem(storageKey(hostId, sessionId)) || '[]');
@@ -23,15 +35,25 @@ export function loadPromptQueue(hostId: string, sessionId: string): QueuedPrompt
       // Keep its identity for receipt review instead of replaying it.
       return [{ commandId: candidate.commandId, text: candidate.text, status: candidate.status === 'dispatching' ? 'review' : candidate.status as QueuedPromptStatus }];
     });
-    const counts = new Map<string, number>();
-    for (const entry of entries) counts.set(entry.commandId, (counts.get(entry.commandId) || 0) + 1);
-    // An ambiguous duplicate must never be auto-dispatched or settled in bulk.
-    return entries.filter((entry) => counts.get(entry.commandId) === 1);
+    // Keep duplicate IDs visible and quarantined. Filtering them here would
+    // let a later entry dispatch and a subsequent save erase the evidence.
+    return entries;
   } catch { return []; }
 }
 
-export function savePromptQueue(hostId: string, sessionId: string, queue: QueuedPrompt[]): boolean {
-  try { localStorage.setItem(storageKey(hostId, sessionId), JSON.stringify(queue)); return true; } catch { return false; }
+export function savePromptQueue(hostId: string, sessionId: string, queue: QueuedPrompt[], resolveDuplicates = false): boolean {
+  try {
+    const key = storageKey(hostId, sessionId);
+    if (!resolveDuplicates) {
+      const raw = localStorage.getItem(key);
+      const current: unknown = raw ? JSON.parse(raw) : [];
+      // A normal write must not erase an ambiguous stored queue, even when
+      // the caller accidentally supplies a filtered replacement.
+      if ((Array.isArray(current) && queueHasDuplicateCommandIds(current)) || queueHasDuplicateCommandIds(queue)) return false;
+    }
+    localStorage.setItem(key, JSON.stringify(queue));
+    return true;
+  } catch { return false; }
 }
 
 export function queuedPromptCommand(sessionId: string, entry: QueuedPrompt): ChatCommand {
@@ -39,11 +61,22 @@ export function queuedPromptCommand(sessionId: string, entry: QueuedPrompt): Cha
 }
 
 export function queueSubmissionBlocked(queue: QueuedPrompt[], commandId: string, sessionState: string | undefined, operation: string): boolean {
-  return operation === 'send' && sessionState === 'idle' && queue.length > 0 &&
-    (queue[0].commandId !== commandId || queue.some((entry) => entry.status !== 'queued'));
+  return operation === 'send' && (sessionState !== 'idle' || queueHasDuplicateCommandIds(queue) ||
+    (queue.length > 0 && (queue[0].commandId !== commandId || queue.some((entry) => entry.status !== 'queued'))));
 }
 
-export function removeQueuedPrompt(queue: QueuedPrompt[], commandId: string): QueuedPrompt[] {
+export function removeQueuedPrompt(queue: QueuedPrompt[], commandId: string, index?: number): QueuedPrompt[] {
+  if (index !== undefined) {
+    const entry = queue[index];
+    // An indexed removal is only for an explicitly confirmed duplicate
+    // resolution; never remove a dispatching or unrelated entry.
+    if (!entry || entry.commandId !== commandId || entry.status === 'dispatching' ||
+      queue.filter((item) => item.commandId === commandId).length < 2) return queue;
+    const next = queue.filter((_, position) => position !== index);
+    // The surviving identity is still uncertain; require receipt review rather
+    // than auto-dispatching it as soon as the duplicate count reaches one.
+    return next.map((item) => item.commandId === commandId ? { ...item, status: 'review' as const } : item);
+  }
   const matches = queue.flatMap((entry, index) => entry.commandId === commandId ? [index] : []);
   if (matches.length !== 1) return queue;
   return queue.filter((_, index) => index !== matches[0]);

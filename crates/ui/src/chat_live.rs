@@ -579,8 +579,50 @@ pub fn cancel_prompt(queue: &mut Vec<Value>, command_id: &str, review_confirmed:
     true
 }
 
+/// Remove one duplicate only after the caller's explicit confirmation.
+pub fn cancel_prompt_at(
+    queue: &mut Vec<Value>,
+    index: usize,
+    command_id: &str,
+    review_confirmed: bool,
+) -> bool {
+    let Some(entry) = queue.get(index) else {
+        return false;
+    };
+    if entry["commandId"].as_str() != Some(command_id)
+        || entry["status"].as_str() == Some("dispatching")
+        || queue
+            .iter()
+            .filter(|entry| entry["commandId"].as_str() == Some(command_id))
+            .count()
+            < 2
+        || (entry["status"].as_str() == Some("review") && !review_confirmed)
+    {
+        return false;
+    }
+    queue.remove(index);
+    for entry in queue.iter_mut() {
+        if entry["commandId"].as_str() == Some(command_id) {
+            entry["status"] = json!("review");
+        }
+    }
+    true
+}
+
+/// Duplicate IDs quarantine the queue until a confirmed per-entry resolution.
+pub fn queue_has_duplicate_ids(queue: &[Value]) -> bool {
+    let mut ids = HashMap::new();
+    queue.iter().any(|entry| {
+        ids.insert(entry["commandId"].as_str().unwrap_or_default(), ())
+            .is_some()
+    })
+}
+
 /// Only the oldest ready entry dispatches, and only after the session is idle.
 pub fn next_queued_prompt(queue: &[Value], session_state: &str) -> Option<Value> {
+    if queue_has_duplicate_ids(queue) {
+        return None;
+    }
     let entry = queue.first()?;
     (session_state == "idle"
         && queue
@@ -589,14 +631,16 @@ pub fn next_queued_prompt(queue: &[Value], session_state: &str) -> Option<Value>
     .then(|| entry.clone())
 }
 
-/// Retry and first dispatch use the same review/FIFO fence.
+/// Retry and first dispatch use the same review/FIFO fence in every state.
 pub fn queue_blocked(queue: &[Value], command_id: &str, session_state: &str) -> bool {
-    session_state == "idle"
-        && !queue.is_empty()
-        && (queue[0]["commandId"].as_str() != Some(command_id)
-            || queue
-                .iter()
-                .any(|entry| entry["status"].as_str() != Some("queued")))
+    session_state != "idle"
+        || queue_has_duplicate_ids(queue)
+        || queue.first().is_some_and(|entry| {
+            entry["commandId"].as_str() != Some(command_id)
+                || queue
+                    .iter()
+                    .any(|entry| entry["status"].as_str() != Some("queued"))
+        })
 }
 
 /// Only an explicit terminal receipt settles an action. In particular, a

@@ -78,6 +78,17 @@ fn review_cancellation_requires_confirmation_and_preserves_recovery() {
     assert_eq!(duplicates.len(), 2, "Ambiguous cancellation must not remove every duplicate");
     assert!(!chat_live::settle_queued_prompt(&mut duplicates, id, "completed"));
     assert_eq!(duplicates.len(), 2, "Ambiguous receipt must not remove every duplicate");
+    assert!(chat_live::cancel_prompt_at(&mut duplicates, 0, id, true));
+    assert_eq!(
+        duplicates.len(),
+        1,
+        "Confirmed resolution removes one duplicate"
+    );
+    assert_eq!(
+        duplicates[0]["status"], "review",
+        "Surviving identity requires receipt review"
+    );
+    assert!(!chat_live::cancel_prompt_at(&mut duplicates, 0, id, true));
 }
 
 #[test]
@@ -93,5 +104,16 @@ fn a_later_review_entry_fences_queue_dispatch() {
     assert!(chat_live::queue_blocked(&queue, first_id, "idle"));
     let ready = vec![chat_live::queued_prompt(first_id, "ready")];
     assert!(!chat_live::queue_blocked(&ready, first_id, "idle"));
-    assert!(!chat_live::queue_blocked(&queue, later_id, "running"));
+    assert!(chat_live::queue_blocked(&queue, later_id, "running"));
+    assert!(chat_live::queue_blocked(&ready, first_id, "running"));
+
+    let duplicates = vec![
+        chat_live::queued_prompt(first_id, "first duplicate"),
+        chat_live::queued_prompt(first_id, "second duplicate"),
+        chat_live::queued_prompt(later_id, "independent"),
+    ];
+    assert!(chat_live::queue_has_duplicate_ids(&duplicates));
+    assert!(chat_live::next_queued_prompt(&duplicates, "idle").is_none());
+    assert!(chat_live::queue_blocked(&duplicates, later_id, "idle"));
+    assert!(chat_live::queue_blocked(&duplicates, later_id, "running"));
 }

@@ -142,8 +142,8 @@ fn queue_key(host_id: &str, session_id: &str) -> String {
     format!("agentc2.prompt-queue.v1.{host_id}.{session_id}")
 }
 
-/// Read only well-formed local entries with unique command IDs. An in-flight
-/// entry from a previous view needs receipt review; it is never replayed.
+/// Read well-formed local entries, preserving duplicate IDs for explicit
+/// quarantine. An in-flight entry needs receipt review and is never replayed.
 fn load_queue(host_id: &str, session_id: &str) -> Vec<Value> {
     let Some(storage) = queue_storage() else {
         return Vec::new();
@@ -195,16 +195,8 @@ fn load_queue(host_id: &str, session_id: &str) -> Vec<Value> {
             }))
         })
         .collect::<Vec<_>>();
-    let mut counts = BTreeMap::<String, usize>::new();
-    for entry in &entries {
-        *counts
-            .entry(entry["commandId"].as_str().unwrap_or_default().to_owned())
-            .or_default() += 1;
-    }
+    // Do not filter duplicates: a later save must not erase ambiguous storage.
     entries
-        .into_iter()
-        .filter(|entry| counts.get(entry["commandId"].as_str().unwrap_or_default()) == Some(&1))
-        .collect()
 }
 
 fn save_queue(open: &Open, queue: &[Value]) -> bool {
@@ -227,7 +219,21 @@ fn save_queue(open: &Open, queue: &[Value]) -> bool {
     .is_ok()
 }
 
-fn update_queue(open: &mut Open, next: Vec<Value>, failure: &str) -> bool {
+fn update_queue(
+    open: &mut Open,
+    next: Vec<Value>,
+    failure: &str,
+    resolve_duplicates: bool,
+) -> bool {
+    if !resolve_duplicates
+        && (chat_live::queue_has_duplicate_ids(&open.queue)
+            || chat_live::queue_has_duplicate_ids(&next))
+    {
+        open.error = Some(
+            "The prompt queue contains duplicate command IDs; explicitly resolve them before saving.".into(),
+        );
+        return false;
+    }
     if !save_queue(open, &next) {
         open.error = Some(failure.into());
         return false;
@@ -243,6 +249,7 @@ fn settle_queue(open: &mut Open, command_id: &str, receipt_state: &str) {
             open,
             next,
             "The prompt queue could not be persisted; the receipt was not applied.",
+            false,
         );
     }
 }
@@ -534,6 +541,16 @@ fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value)
             let same_uncertain = open.uncertain.as_ref().is_some_and(|uncertain| {
                 uncertain["command"]["commandId"].as_str() == Some(command_id.as_str())
             });
+            if same_uncertain
+                && command["operation"].as_str() == Some("send")
+                && !open.queue.is_empty()
+            {
+                open.error = Some(
+                    "Resolve the retained prompt queue and reconcile this action before retrying."
+                        .into(),
+                );
+                return None;
+            }
             let unresolved = open.uncertain.is_some() || !open.settling.is_empty();
             if !same_uncertain && !control && unresolved {
                 return None;
@@ -574,6 +591,7 @@ fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value)
                     open,
                     next,
                     "The prompt queue could not be persisted; this prompt was not sent.",
+                    false,
                 ) {
                     return None;
                 }
@@ -1431,6 +1449,7 @@ fn live_transcript(
     }
     let request_cards = request_cards;
     let mut queue_items: Vec<AnyView> = Vec::new();
+    let queue_ambiguous = chat_live::queue_has_duplicate_ids(&queue);
     for (index, entry) in queue.iter().enumerate() {
         let command_id = entry["commandId"].as_str().unwrap_or_default().to_owned();
         let text = entry["text"].as_str().unwrap_or_default().to_owned();
@@ -1449,6 +1468,7 @@ fn live_transcript(
                                 open,
                                 next,
                                 "The prompt queue could not be persisted; the reorder was not applied.",
+                                false,
                             );
                         }
                     }
@@ -1467,6 +1487,7 @@ fn live_transcript(
                                 open,
                                 next,
                                 "The prompt queue could not be persisted; the reorder was not applied.",
+                                false,
                             );
                         }
                     }
@@ -1476,19 +1497,28 @@ fn live_transcript(
         let cancel_id = command_id.clone();
         let cancel_review = review;
         let cancel = move |_| {
-            let confirmed = !cancel_review
-                || confirm("Remove this prompt without retrying its uncertain send?");
+            let confirmed = if queue_ambiguous {
+                confirm("Remove this duplicate entry to resolve the queue?")
+            } else {
+                !cancel_review || confirm("Remove this prompt without retrying its uncertain send?")
+            };
             if !confirmed {
                 return;
             }
             state.update(|live| {
                 if let Some(open) = live.open.as_mut() {
                     let mut next = open.queue.clone();
-                    if chat_live::cancel_prompt(&mut next, &cancel_id, confirmed) {
+                    let removed = if queue_ambiguous {
+                        chat_live::cancel_prompt_at(&mut next, index, &cancel_id, confirmed)
+                    } else {
+                        chat_live::cancel_prompt(&mut next, &cancel_id, confirmed)
+                    };
+                    if removed {
                         let _ = update_queue(
                             open,
                             next,
                             "The prompt queue could not be persisted; the cancellation was not applied.",
+                            queue_ambiguous,
                         );
                     }
                 }
@@ -1499,8 +1529,8 @@ fn live_transcript(
                 <span class="chat-queue-text" title=text.clone()>{text.clone()}</span>
                 {if review { view! { <small>"Review needed"</small> }.into_any() } else if status == "dispatching" { view! { <small>"Sending…"</small> }.into_any() } else { view! { <span></span> }.into_any() }}
                 <div class="chat-queue-actions">
-                    <button type="button" aria-label=format!("Move queued prompt {} up", index + 1) disabled=busy || !queued || index == 0 on:click=up>"↑"</button>
-                    <button type="button" aria-label=format!("Move queued prompt {} down", index + 1) disabled=busy || !queued || index + 1 == queue.len() on:click=down>"↓"</button>
+                    <button type="button" aria-label=format!("Move queued prompt {} up", index + 1) disabled=busy || queue_ambiguous || !queued || index == 0 on:click=up>"↑"</button>
+                    <button type="button" aria-label=format!("Move queued prompt {} down", index + 1) disabled=busy || queue_ambiguous || !queued || index + 1 == queue.len() on:click=down>"↓"</button>
                     {review.then(|| view! {
                         <button type="button" disabled=true title="The original send is uncertain; inspect the conversation and provider history before repeating it.">"Retry unavailable"</button>
                     })}
@@ -1514,8 +1544,11 @@ fn live_transcript(
     let rpc_send = rpc.clone();
     let composer_idle = session_state == "idle";
     let queue_blocked = !queue.is_empty();
-    let composer_queue =
-        writable && !busy && !unresolved && (active || session_state == "starting");
+    let composer_queue = writable
+        && !busy
+        && !unresolved
+        && !queue_ambiguous
+        && (active || session_state == "starting");
     let send_draft = move || {
         let text = composer_ref
             .get_untracked()
@@ -1524,7 +1557,12 @@ fn live_transcript(
             .trim()
             .to_string();
         draft.set(text.clone());
-        if text.is_empty() || busy || unresolved || (composer_idle && queue_blocked) {
+        if text.is_empty()
+            || busy
+            || unresolved
+            || queue_ambiguous
+            || (composer_idle && queue_blocked)
+        {
             return;
         }
         if composer_idle {
@@ -1542,6 +1580,7 @@ fn live_transcript(
                         open,
                         next,
                         "The prompt queue could not be persisted; your draft was kept.",
+                        false,
                     )
                 })
                 .unwrap_or(false);
@@ -1575,6 +1614,7 @@ fn live_transcript(
     let sendable = writable
         && !busy
         && !unresolved
+        && !queue_ambiguous
         && ((session_state == "idle" && !queue_blocked) || active || session_state == "starting");
     let stoppable = can_control && can_stop && session_state != "stopped" && !busy;
     let interruptable = can_control && active && interrupt_capable && !busy;
@@ -1598,6 +1638,8 @@ fn live_transcript(
                 let retry_command = uncertain["command"].clone();
                 let rpc_check = rpc_receipt;
                 let rpc_retry = rpc_retry;
+                let retry_blocked = retry_command["operation"].as_str() == Some("send")
+                    && (!writable || session_state != "idle" || queue_blocked);
                 view! {
                     <div class="chat-uncertain" role="alert">
                         <p>{error_text}</p>
@@ -1605,7 +1647,7 @@ fn live_transcript(
                         <button type="button" disabled=busy || receipt_busy on:click=move |_| {
                             live_receipt(state, rpc_check.clone(), generation);
                         }>"Check action status"</button>
-                        <button type="button" disabled=busy || receipt_busy on:click=move |_| {
+                        <button type="button" disabled=busy || receipt_busy || retry_blocked on:click=move |_| {
                             // Reuses the original action ID, so the journal
                             // deduplicates an accepted command.
                             submit(state, rpc_retry.clone(), generation, retry_command.clone());
@@ -1659,7 +1701,7 @@ fn live_transcript(
             {truncated.then(|| view! { <p>"Earlier history was pruned."</p> })}
             {(!queue_items.is_empty()).then(move || view! {
                 <div class="chat-queue" aria-label="Queued prompts">
-                    <div class="chat-queue-heading"><strong>"Up next"</strong><span>{format!("{} queued", queue_items.len())}</span></div>
+                    <div class="chat-queue-heading"><strong>"Up next"</strong><span>{if queue_ambiguous { "Resolve duplicate IDs".to_owned() } else { format!("{} queued", queue_items.len()) }}</span></div>
                     <ol>{queue_items}</ol>
                 </div>
             })}

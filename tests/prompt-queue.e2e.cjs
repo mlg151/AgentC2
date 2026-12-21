@@ -293,7 +293,38 @@ async function poll(check, label) { for (let i = 0; i < 100; i++) { if (await ch
     await page.waitForFunction(() => document.querySelector('.chat-live-state')?.textContent === 'Waiting for chat');
     assert.equal(await composer.getAttribute('placeholder'), 'Message your agent…');
 
+    // Duplicate IDs stay visible and quarantine the whole stored queue. An
+    // unrelated entry cannot be cancelled into an overwrite, while a confirmed
+    // duplicate removal is an explicit resolution.
+    const duplicateKey = `agentc2.prompt-queue.v1.fixture.${id}`;
+    const duplicateEntries = [
+      { commandId: '77777777-7777-4777-8777-777777777777', text: 'duplicate queued', status: 'queued' },
+      { commandId: '77777777-7777-4777-8777-777777777777', text: 'duplicate queued survivor', status: 'queued' },
+      { commandId: '88888888-8888-4888-8888-888888888888', text: 'independent queued', status: 'queued' },
+    ];
+    session.state = 'idle'; session.activeTurnId = null;
+    await page.evaluate(({ key, entries }) => localStorage.setItem(key, JSON.stringify(entries)), { key: duplicateKey, entries: duplicateEntries });
+    chats.disconnect('desktop');
+    await reloadPage();
+    await composer.waitFor();
+    await page.getByText('Resolve duplicate IDs', { exact: true }).waitFor();
+    const beforeDuplicate = commands.length;
+    const ambiguousRaw = await page.evaluate((key) => localStorage.getItem(key), duplicateKey);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(commands.length, beforeDuplicate, 'Duplicate queue auto-dispatched an entry');
+    await page.evaluate(() => { window.confirm = () => true; });
+    await page.getByRole('button', { name: 'Cancel queued prompt 3', exact: true }).click();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(await page.evaluate((key) => localStorage.getItem(key), duplicateKey), ambiguousRaw, 'Unrelated cancellation overwrote ambiguous storage');
+    assert.equal(commands.length, beforeDuplicate, 'Ambiguous queue dispatched during overwrite attempt');
+    await page.getByRole('button', { name: 'Cancel queued prompt 1', exact: true }).click();
+    await poll(async () => (await storedQueue()).length === 2, 'Confirmed duplicate resolution did not remove one entry');
+    assert.equal(commands.length, beforeDuplicate, 'Duplicate resolution auto-dispatched the remaining review queue');
+    await page.evaluate((key) => localStorage.setItem(key, '[]'), duplicateKey);
+    await reloadPage();
+    await composer.waitFor();
+
     assert.deepEqual(errors, []);
-    console.log(`PASS prompt queue editing, mobile layout, reload persistence, safe FIFO idle dispatch, receipt retention/review/settlement, fail-closed cancellation, and disabled uncertain retry. Screenshots: ${output}`);
+    console.log(`PASS prompt queue editing, mobile layout, reload persistence, safe FIFO idle dispatch, receipt retention/review/settlement, fail-closed cancellation, duplicate quarantine, and disabled uncertain retry. Screenshots: ${output}`);
   } finally { await stopCoverage?.(); chats.closeAll(); await browser?.close(); await server?.close(); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

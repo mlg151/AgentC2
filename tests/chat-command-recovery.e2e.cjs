@@ -93,6 +93,20 @@ async function reconnect(label) { const previous = current; await mount({ connec
     await page.getByRole('alert').filter({ hasText: 'Receipt remains unavailable' }).waitFor();
     const failed = commands().at(-1)[2]; before = commands().length;
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))); assert.equal(commands().length, before);
+    session.state = 'running'; session.activeTurnId = 'running-retry';
+    await publish('Running retry must be fenced');
+    const runningRetry = page.getByRole('button', { name: 'Retry same action', exact: true });
+    assert.equal(await runningRetry.isDisabled(), true, 'Running retry must require explicit reconciliation');
+    const beforeRunningRetry = commands().length;
+    await page.evaluate(() => {
+      const button = [...document.querySelectorAll('button')].find((node) => node.textContent === 'Retry same action');
+      button?.click();
+    });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(commands().length, beforeRunningRetry, 'Running retry submitted while the session was active');
+    session.state = 'idle'; session.activeTurnId = null;
+    await publish('Idle retry reconciliation');
+    assert.equal(await runningRetry.isEnabled(), true, 'Idle explicit retry should remain available');
     handlers.set('submit', async (_id, command) => receipt(command.commandId));
     handlers.set('receipt', async (_id, commandId) => receipt(commandId));
     await page.getByRole('button', { name: 'Retry same action', exact: true }).click(); await send.waitFor();
