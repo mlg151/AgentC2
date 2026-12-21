@@ -33,10 +33,14 @@ export function SessionPane({ session, visible, primary, focused, slot, callsign
   const [previewReload, setPreviewReload] = useState(0);
   const [previewBusy, setPreviewBusy] = useState(false);
   const previewTarget = isChat ? session.key : terminalId;
+  const canPreview = Boolean(previewTarget) && !session.stale && Boolean(window.agentHQ);
   const previewTargetRef = useRef<string | null>(null);
+  const previewCanRef = useRef(canPreview);
+  const previewOpenRef = useRef(previewOpen);
   const previewRequest = useRef(0);
   previewTargetRef.current = previewTarget;
-  const canPreview = Boolean(previewTarget) && !session.stale && Boolean(window.agentHQ);
+  previewCanRef.current = canPreview;
+  previewOpenRef.current = previewOpen;
   const idRef = useRef<string | null>(null);
   useEffect(() => {
     if (isChat || !wanted || !session.canAttach || !window.agentHQ) return;
@@ -62,6 +66,7 @@ export function SessionPane({ session, visible, primary, focused, slot, callsign
   useEffect(() => window.agentHQ?.onTerminalExit((id, code) => {
     if (id !== idRef.current) return;
     idRef.current = null; setTerminalId(null); setWanted(false);
+    previewRequest.current += 1; setPreviewBusy(false);
     void window.agentHQ?.closeTerminal(id);
     setError(`Terminal connection closed (${code}). Reattach to reconnect.`);
   }), []);
@@ -74,22 +79,29 @@ export function SessionPane({ session, visible, primary, focused, slot, callsign
   useEffect(() => {
     previewRequest.current += 1;
     setPreviewBusy(false); setPreviewSrc(''); setPreviewReload(0);
-  }, [previewTarget]);
+  }, [previewTarget, canPreview]);
   const showError = useCallback((cause: unknown) => setError(String(cause)), []);
   async function showPreview(raw = previewUrl) {
     const target = previewTarget;
-    if (!target || !window.agentHQ || previewBusy) return;
+    if (!target || !window.agentHQ || !canPreview || previewBusy) return;
     const request = ++previewRequest.current;
     setPreviewBusy(true); setError('');
     try {
       const mapped = await window.agentHQ.openDevUrl(target, raw, false);
-      if (previewRequest.current !== request || previewTargetRef.current !== target) return;
+      if (previewRequest.current !== request || previewTargetRef.current !== target || !previewCanRef.current || !previewOpenRef.current) return;
       setPreviewUrl(raw); setPreviewSrc(mapped); setPreviewReload((value) => value + 1); setPreviewOpen(true);
     } catch (cause) {
-      if (previewRequest.current === request && previewTargetRef.current === target) showError(cause);
+      if (previewRequest.current === request && previewTargetRef.current === target && previewCanRef.current && previewOpenRef.current) showError(cause);
     } finally {
       if (previewRequest.current === request) setPreviewBusy(false);
     }
+  }
+  function togglePreview() {
+    if (previewOpen) {
+      previewRequest.current += 1;
+      setPreviewBusy(false);
+    }
+    setPreviewOpen((value) => !value);
   }
   function editPreviewUrl(value: string) {
     setPreviewUrl(value);
@@ -126,7 +138,7 @@ export function SessionPane({ session, visible, primary, focused, slot, callsign
       {isManagedSession(session) ? <button className="toolbar-button danger" disabled={session.stale || session.missing || busy} onClick={() => onDeleteSession(session)}><Trash2 size={14} />Delete session</button> : null}
       {session.worktreeOperation ? <button className="toolbar-button" aria-pressed={diffOpen} onClick={onToggleDiff}>{diffOpen ? 'Hide diff' : 'Diff'}</button> : null}
       {devUrls.map((item) => <button key={item.url} className="toolbar-button" title={`${item.url}${item.error ? ` — ${item.error}` : ''}`} disabled={(!isChat && !terminalId) || session.stale || item.status === 'opening'} onClick={() => void window.agentHQ?.openDevUrl(isChat ? session.key : terminalId!, item.url).catch(showError)}><ExternalLink size={13} />{item.status === 'ready' ? 'Open' : item.status === 'opening' ? 'Opening' : item.status === 'failed' ? 'Retry' : 'Tunnel'} :{item.port}</button>)}
-      <button className="toolbar-button" aria-pressed={previewOpen} disabled={!canPreview} onClick={() => setPreviewOpen((value) => !value)}><ExternalLink size={13} />{previewOpen ? 'Hide preview' : 'Preview'}</button>
+      <button className="toolbar-button" aria-pressed={previewOpen} disabled={!canPreview && !previewOpen} onClick={togglePreview}><ExternalLink size={13} />{previewOpen ? 'Hide preview' : 'Preview'}</button>
     </div>
     {renameOpen ? <form className="rename-form" onSubmit={(event) => void rename(event)} onKeyDown={(event) => { if (event.key === 'Escape' && !busy) { event.stopPropagation(); setRenameOpen(false); } }}>
       <label className="rename-form-label">New name<input autoFocus className="rename-input" value={renameInput} maxLength={100} disabled={busy} onChange={(event) => setRenameInput(event.target.value)} aria-label="Session name" /></label>

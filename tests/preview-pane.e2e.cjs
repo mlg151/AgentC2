@@ -34,24 +34,32 @@ const { preview } = require('vite');
       const off = () => () => {};
       const session = { key: 'default/tmux:hq-111111111111', id: 'hq-111111111111', title: 'Preview fixture session', branch: 'preview', cwd: '/workspace/managed', provider: 'terminal', kind: 'managed', managed: true, canAttach: true, canStop: true, state: 'live', hostId: 'default', hostName: 'QA host', updatedAt: null };
       const settings = { hosts: [{ id: 'default', name: 'QA host', target: 'fixture.invalid', enabled: true, port: 22 }], presets: [], notifications: false };
+      const inventoryListeners = new Set(), terminalExitListeners = new Set();
+      const inventory = () => ({ hosts: [{ id: 'default', name: 'QA host', connected: true }], sessions: [session], attention: [], faults: [] });
       let workspace = { tabs: [session.key], selectedKey: session.key, splitKey: null, metadata: {} };
-      window.qa = { previewCalls: [], openTerminalCalls: 0 };
+      window.qa = { previewCalls: [], openTerminalCalls: 0, holdPreview: false, releasePreview: null };
+      window.qa.setStale = (stale) => { const next = inventory(); if (stale) next.sessions = []; for (const listener of inventoryListeners) listener(next); };
+      window.qa.exitTerminal = () => { for (const listener of terminalExitListeners) listener('terminal-handle', 1); };
       window.agentHQ = {
         getState: async () => ({ settings, workspace, attention: [] }),
-        inventory: async () => ({ hosts: [{ id: 'default', name: 'QA host', connected: true }], sessions: [session], attention: [], faults: [] }),
+        inventory: async () => inventory(),
         saveWorkspace: async (next) => { workspace = next; return next; },
         updateSessionMetadata: async (_key, patch) => ({ ...workspace.metadata, ...patch }),
-        onSharedState: off, onInventory: off, onSessionPinned: off, onSessionsDeleted: off, onAttentionOpen: off, onPeerSyncApplied: off,
+        onSharedState: off, onInventory: (listener) => { inventoryListeners.add(listener); return () => inventoryListeners.delete(listener); }, onSessionPinned: off, onSessionsDeleted: off, onAttentionOpen: off, onPeerSyncApplied: off,
         listFlashTraffic: async () => [], onHealth: off, health: async () => [], terminalPreviews: async () => [],
         devUrls: async () => [{ url: 'http://localhost:5173/detected?from=terminal', hostId: 'default', port: 5173, status: 'available', localUrl: null, error: null }], onDevUrls: off,
         openTerminal: async () => { window.qa.openTerminalCalls += 1; return 'terminal-handle'; }, closeTerminal: async () => {},
         readyTerminal: async () => ({ text: 'Ready at http://localhost:5173/detected?from=terminal', sequence: 1, cols: 100, rows: 32, state: { id: 'terminal-handle', canControl: true, connection: 'connected', cols: 100, rows: 32 } }),
         terminalState: async () => ({ id: 'terminal-handle', canControl: true, connection: 'connected', cols: 100, rows: 32 }),
         resizeTerminal: async () => {}, writeTerminal: async () => {}, scrollTerminal: async () => {}, takeTerminal: async () => ({}),
-        onTerminalExit: off, onTerminalData: off, onTerminalState: off,
+        onTerminalExit: (listener) => { terminalExitListeners.add(listener); return () => terminalExitListeners.delete(listener); }, onTerminalData: off, onTerminalState: off,
         readClipboard: async () => '', readClipboardForTerminal: async () => ({ kind: 'text', text: '' }), writeClipboard: async () => {}, terminalMenu: async () => null,
         openDevUrl: async (id, url, external) => {
           window.qa.previewCalls.push([id, url, external]);
+          if (window.qa.holdPreview) {
+            window.qa.holdPreview = false;
+            await new Promise((resolve) => { window.qa.releasePreview = resolve; });
+          }
           const source = new URL(url);
           return `http://127.0.0.1:${port}${source.pathname}${source.search}${source.hash}`;
         },
@@ -106,8 +114,54 @@ const { preview } = require('vite');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'Preview split must not overflow a narrow layout');
     assert.equal(await pane.locator('.session-content.has-preview').evaluate((element) => getComputedStyle(element).flexDirection), 'column');
     await page.screenshot({ path: path.join(screenshots, 'preview-pane-narrow.png') });
+
+    await urlInput.fill('http://localhost:4173/hold-hide');
+    await page.evaluate(() => { window.qa.holdPreview = true; });
+    await pane.getByRole('button', { name: 'Load', exact: true }).click();
+    await page.waitForFunction(() => window.qa.previewCalls.some((call) => call[1].includes('/hold-hide')));
+    await pane.getByRole('button', { name: 'Hide preview', exact: true }).click();
+    assert.equal(await pane.locator('.dev-preview').count(), 0);
+    await page.evaluate(() => window.qa.releasePreview());
+    await page.waitForTimeout(100);
+    assert.equal(await pane.locator('.dev-preview').count(), 0, 'A resolved load must not reopen a hidden preview');
+    assert.equal(await pane.locator('.dev-preview iframe').count(), 0);
+    assert.equal(await pane.getByRole('button', { name: 'Preview', exact: true }).isEnabled(), true);
+
+    await pane.getByRole('button', { name: 'Preview', exact: true }).click();
+    await pane.locator('.dev-preview').waitFor();
+    await urlInput.fill('http://localhost:4173/hold-stale');
+    await page.evaluate(() => { window.qa.holdPreview = true; });
+    await pane.getByRole('button', { name: 'Load', exact: true }).click();
+    await page.waitForFunction(() => window.qa.previewCalls.some((call) => call[1].includes('/hold-stale')));
+    await page.evaluate(() => window.qa.setStale(true));
+    await pane.locator('.dev-preview-placeholder').waitFor();
+    assert.equal(await pane.getByRole('button', { name: 'Hide preview', exact: true }).isEnabled(), true);
+    await page.evaluate(() => window.qa.releasePreview());
+    await page.waitForTimeout(100);
+    assert.equal(await pane.locator('.dev-preview iframe').count(), 0, 'A stale transition must reject a delayed iframe');
+    assert.equal(await pane.getByRole('button', { name: 'Hide preview', exact: true }).isEnabled(), true);
+    await pane.getByRole('button', { name: 'Hide preview', exact: true }).click();
+    assert.equal(await pane.locator('.dev-preview').count(), 0);
+    await page.evaluate(() => window.qa.setStale(false));
+
+    await pane.getByRole('button', { name: 'Preview', exact: true }).click();
+    await pane.locator('.dev-preview').waitFor();
+    await urlInput.fill('http://localhost:4173/hold-exit');
+    await page.evaluate(() => { window.qa.holdPreview = true; });
+    await pane.getByRole('button', { name: 'Load', exact: true }).click();
+    await page.waitForFunction(() => window.qa.previewCalls.some((call) => call[1].includes('/hold-exit')));
+    await page.evaluate(() => window.qa.exitTerminal());
+    await pane.locator('.dev-preview-placeholder').waitFor();
+    assert.equal(await pane.getByRole('button', { name: 'Hide preview', exact: true }).isEnabled(), true);
+    await pane.getByRole('button', { name: 'Hide preview', exact: true }).click();
+    await page.evaluate(() => window.qa.releasePreview());
+    await page.waitForTimeout(100);
+    assert.equal(await pane.locator('.dev-preview').count(), 0, 'A delayed load must not reopen after terminal exit');
+    assert.equal(await pane.locator('.dev-preview iframe').count(), 0);
+    assert.equal(await pane.getByRole('button', { name: 'Preview', exact: true }).isDisabled(), true);
+
     assert.deepEqual(errors, []);
-    console.log('PASS detected/manual preview URLs, mapped iframe reload, URL bar, session-preserving split toggle, screenshots, and narrow layout. Screenshots: ' + screenshots);
+    console.log('PASS detected/manual preview URLs, mapped iframe reload, URL bar, lifecycle invalidation, session-preserving split toggle, screenshots, and narrow layout. Screenshots: ' + screenshots);
   } finally {
     await browser?.close();
     await new Promise((resolve) => appServer ? appServer.httpServer.close(resolve) : resolve());
