@@ -79,6 +79,33 @@ async function poll(check, label) { for (let i = 0; i < 100; i++) { if (await ch
     assert.deepEqual(await page.locator('.chat-queue-text').allTextContents(), ['starting queued']);
     await page.getByRole('button', { name: 'Cancel queued prompt 1', exact: true }).click();
     assert.equal(await page.locator('.chat-queue-text').count(), 0);
+
+    // A failed initial queue write must not clear the draft or create an
+    // unpersisted entry that could be replayed after reload.
+    session.state = 'running'; session.activeTurnId = 'turn-storage-failure';
+    await page.waitForFunction(() => document.querySelector('.chat-live-state')?.textContent === 'running');
+    await composer.fill('storage failed draft');
+    await page.evaluate(() => {
+      const original = Storage.prototype.setItem;
+      window.qaRestoreQueueStorage = () => { Storage.prototype.setItem = original; };
+      Storage.prototype.setItem = function (key, value) {
+        if (String(key).startsWith('agentc2.prompt-queue.')) throw new Error('fixture storage blocked');
+        return original.call(this, key, value);
+      };
+    });
+    await page.getByRole('button', { name: 'Queue', exact: true }).click();
+    await page.getByText('The prompt queue could not be persisted; your draft was kept.', { exact: false }).waitFor();
+    assert.equal(await composer.inputValue(), 'storage failed draft', 'Failed queue persistence cleared the draft');
+    assert.equal(await page.locator('.chat-queue-text').count(), 0, 'Failed queue persistence created an in-memory entry');
+    await page.evaluate(() => window.qaRestoreQueueStorage());
+    await page.getByRole('button', { name: 'Queue', exact: true }).click();
+    await page.getByText('storage failed draft', { exact: true }).waitFor();
+    await reloadPage();
+    await composer.waitFor();
+    assert.deepEqual(await page.locator('.chat-queue-text').allTextContents(), ['storage failed draft'], 'Retried queue write did not survive reload');
+    await page.getByRole('button', { name: 'Cancel queued prompt 1', exact: true }).click();
+    await page.waitForFunction(() => document.querySelectorAll('.chat-queue-text').length === 0);
+
     session.state = 'running'; session.activeTurnId = 'turn-fixture';
     await page.waitForFunction(() => document.querySelector('.chat-live-state')?.textContent === 'running');
     await page.locator('form.chat-composer').evaluate((form) => form.requestSubmit());

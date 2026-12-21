@@ -560,10 +560,20 @@ pub fn move_prompt(queue: &mut Vec<Value>, from: usize, to: usize) -> bool {
     true
 }
 
-pub fn cancel_prompt(queue: &mut Vec<Value>, command_id: &str) -> bool {
-    let previous = queue.len();
+pub fn cancel_prompt(queue: &mut Vec<Value>, command_id: &str, review_confirmed: bool) -> bool {
+    let Some(entry) = queue
+        .iter()
+        .find(|entry| entry["commandId"].as_str() == Some(command_id))
+    else {
+        return false;
+    };
+    match entry["status"].as_str() {
+        Some("queued") => {}
+        Some("review") if review_confirmed => {}
+        _ => return false,
+    }
     queue.retain(|entry| entry["commandId"].as_str() != Some(command_id));
-    queue.len() != previous
+    true
 }
 
 /// Only the oldest ready entry dispatches, and only after the session is idle.
@@ -1046,7 +1056,7 @@ mod tests {
         assert!(move_prompt(&mut queue, 2, 0));
         assert_eq!(queue[0]["text"], "third");
         let cancel_id = queue[1]["commandId"].as_str().unwrap().to_owned();
-        assert!(cancel_prompt(&mut queue, &cancel_id));
+        assert!(cancel_prompt(&mut queue, &cancel_id, true));
         assert_eq!(queue.len(), 2);
         assert!(next_queued_prompt(&queue, "running").is_none());
         assert_eq!(next_queued_prompt(&queue, "idle").unwrap()["text"], "third");

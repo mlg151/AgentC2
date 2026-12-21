@@ -50,6 +50,28 @@ fn journal_pages_never_prove_terminal_receipt_settlement() {
 }
 
 #[test]
+fn review_cancellation_requires_confirmation_and_preserves_recovery() {
+    let id = "77777777-7777-4777-8777-777777777777";
+    let mut queue = vec![chat_live::queued_prompt(id, "review me")];
+    queue[0]["status"] = serde_json::json!("review");
+    assert!(!chat_live::cancel_prompt(&mut queue, id, false));
+    assert_eq!(
+        queue.len(),
+        1,
+        "Declining confirmation must retain the recovery entry"
+    );
+    queue[0]["status"] = serde_json::json!("dispatching");
+    assert!(!chat_live::cancel_prompt(&mut queue, id, true));
+    assert_eq!(queue.len(), 1, "Dispatching entries are not cancellable");
+    queue[0]["status"] = serde_json::json!("review");
+    assert!(chat_live::cancel_prompt(&mut queue, id, true));
+    assert!(queue.is_empty());
+    queue.push(chat_live::queued_prompt(id, "queued"));
+    assert!(chat_live::cancel_prompt(&mut queue, id, false));
+    assert!(queue.is_empty());
+}
+
+#[test]
 fn a_later_review_entry_fences_queue_dispatch() {
     let first = chat_live::queued_prompt("11111111-1111-4111-8111-111111111111", "first");
     let mut second = chat_live::queued_prompt("22222222-2222-4222-8222-222222222222", "second");

@@ -82,6 +82,7 @@ assert.equal(baseline({ release: false, run: (args) => { assert.equal(args[1], '
     fs.writeFileSync(path.join(cwd, 'dist/assets/app.js'), 'module.exports = 1;\n');
     assert.ok((await convertBrowser([{ url: 'https://example.test/assets/app.js', source: 'module.exports = 1;\n', functions }], cwd))[path.join(cwd, 'dist/assets/app.js')]);
     assert.ok(await convertBrowser([{ url: `file://${cwd}/src/new.js`, source: 'module.exports = 1;\n', functions }], cwd));
+    assert.equal(Object.keys(await convertBrowser([{ url: `https://example.test/@fs${path.resolve(cwd, '../outside.js')}` }], cwd)).length, 0, 'External Vite dependency caches must be ignored before source-map loading');
     assert.equal(Object.keys(await convertBrowser([{ url: 'file:///outside.js' }, { url: 'https://example.test/node_modules/x.js' }, { url: 'https://example.test/logo.png' }], cwd)).length, 0);
     await assert.rejects(convertBrowser([{ url: 'https://example.test/src/new.js' }], cwd), /Missing browser/);
     const nodeDir = path.join(cwd, 'coverage/node');

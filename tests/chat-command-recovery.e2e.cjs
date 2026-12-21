@@ -21,6 +21,7 @@ const receipt = (commandId, status = 'completed') => ({ commandId, sessionId, st
 const commands = () => calls.filter((call) => call[0] === 'submit');
 async function settled(name, id) { const count = calls.filter((call) => call[0] === name && call[1] === id).length; await page.waitForFunction(({ name, id, count }) => window.qaChatSettled.filter((call) => call.name === name && call.args[0] === id).length >= count, { name, id, count }); await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))); }
 async function settledSubmit(commandId, count = 1) { await page.waitForFunction(({ commandId, count }) => window.qaChatSettled.filter((call) => call.name === 'submit' && call.args[1]?.commandId === commandId).length >= count, { commandId, count }); await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))); }
+async function settledReceipt(commandId) { await page.waitForFunction((commandId) => window.qaChatSettled.some((call) => call.name === 'receipt' && call.args[1] === commandId), commandId); await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))); }
 async function publish(text) { await page.evaluate((value) => window.dispatchEvent(new CustomEvent('chat:events', { detail: value })), snapshot(text)); }
 async function mount(props) {
   await page.evaluate((props) => window.qaMountChat({ onRefresh: undefined, ...props }), props);
@@ -58,9 +59,32 @@ async function reconnect(label) { const previous = current; await mount({ connec
     page.once('dialog', (dialog) => dialog.dismiss()); await stop.click(); assert.equal(commands().length, before);
     page.once('dialog', (dialog) => dialog.accept()); await stop.click(); await until(() => commands().length === before + 1, 'Confirmed stop missing'); await settled('receipt', current);
     assert.equal(commands().at(-1)[2].operation, 'stop');
+
+    // An accepted steering receipt in this same view must not disable the
+    // managed safety controls while its outcome remains unresolved.
+    await page.evaluate(() => window.qaUnmountChat()); await mount({});
+    handlers.set('submit', async (_id, command) => receipt(command.commandId, 'accepted'));
+    let finishSteering;
+    handlers.set('receipt', async (_id, commandId) => new Promise((resolve) => { finishSteering = () => resolve(receipt(commandId)); }));
+    await draft.fill('Accepted steering keeps safety controls available');
+    await page.getByRole('button', { name: 'Send to active turn', exact: true }).click();
+    await until(() => commands().at(-1)?.[2]?.operation === 'steer', 'Accepted steering command missing');
+    const steering = commands().at(-1)[2];
+    await settledSubmit(steering.commandId);
+    await until(() => finishSteering, 'Accepted steering receipt poll missing');
+    pendingCommandSnapshot = [receipt(steering.commandId, 'accepted')];
+    await publish('Accepted steering is unresolved');
+    assert.equal(await interrupt.isEnabled(), true, 'Same-view unresolved steering must leave Interrupt available');
+    assert.equal(await stop.isEnabled(), true, 'Same-view unresolved steering must leave Stop available');
+    pendingCommandSnapshot = [];
+    handlers.set('receipt', async (_id, commandId) => receipt(commandId));
+    finishSteering();
+    await page.evaluate(() => window.qaUnmountChat()); await mount({});
+    handlers.set('submit', async (_id, command) => receipt(command.commandId));
     session.state = 'idle'; session.activeTurnId = null; await publish('Idle after stop fixture');
-    await draft.fill('   '); await draft.press('Enter'); assert.equal(commands().length, before + 1);
-    await draft.fill('Shift enters a new line'); await draft.press('Shift+Enter'); assert.equal(commands().length, before + 1); assert.ok((await draft.inputValue()).includes('\n'));
+    const beforeWhitespace = commands().length;
+    await draft.fill('   '); await draft.press('Enter'); assert.equal(commands().length, beforeWhitespace);
+    await draft.fill('Shift enters a new line'); await draft.press('Shift+Enter'); assert.equal(commands().length, beforeWhitespace); assert.ok((await draft.inputValue()).includes('\n'));
 
     // A transport failure permits an explicit retry of precisely the same ID.
     handlers.set('submit', async () => { throw Error('Submit acknowledgement lost'); });
@@ -118,12 +142,12 @@ async function reconnect(label) { const previous = current; await mount({ connec
     // Different retries are fenced; stale attempts cannot settle a newer
     // attempt that reuses the same command ID after reattachment.
     await page.evaluate((id) => localStorage.setItem(`agentc2.prompt-queue.v1.fixture.${id}`, JSON.stringify([{ commandId: '01234567-89ab-cdef-0123-456789abcdef', text: 'Queued review retry', status: 'review' }])), sessionId);
-    session.state = 'idle'; session.activeTurnId = null;
+    session.state = 'running'; session.activeTurnId = 'running-turn';
     await page.evaluate(() => window.qaUnmountChat()); await mount({}); await draft.waitFor(); await page.getByText('Review needed', { exact: true }).waitFor();
     await page.evaluate((id) => { window.qaBeforeSubmit = (command) => { if (command.payload.text === 'Queued review retry') { const queue = JSON.parse(localStorage.getItem(`agentc2.prompt-queue.v1.fixture.${id}`) || '[]'); window.qaDispatchingObservation = queue.find((entry) => entry.commandId === '01234567-89ab-cdef-0123-456789abcdef')?.status; } }; }, sessionId);
     const overlapping = [];
     handlers.set('submit', async (_id, command) => new Promise((resolve, reject) => { overlapping.push({ _id, command, resolve, reject }); }));
-    await draft.fill('Older deferred send'); await send.click();
+    await draft.fill('Older deferred send'); await page.getByRole('button', { name: 'Send to active turn', exact: true }).click();
     await until(() => overlapping.length === 1, 'Older deferred submit missing');
     assert.equal(await page.getByRole('button', { name: 'Retry', exact: true }).isDisabled(), true, 'A different command retry must be fenced');
     assert.equal(overlapping.length, 1, 'A different command retry overlapped the pending send');
@@ -146,6 +170,7 @@ async function reconnect(label) { const previous = current; await mount({ connec
     await page.getByText('Queued review retry', { exact: true }).waitFor({ state: 'detached' });
     older.resolve(receipt(older.command.commandId));
     await settledSubmit(older.command.commandId);
+    session.state = 'idle'; session.activeTurnId = null; await publish('Idle after deferred steering');
     const queueKey = `agentc2.prompt-queue.v1.fixture.${sessionId}`;
     const beforeStorageFailure = overlapping.length;
     await page.evaluate(({ key, commandId }) => {
@@ -189,9 +214,83 @@ async function reconnect(label) { const previous = current; await mount({ connec
     ])), { key: queueKey });
     await remount(); await new Promise((resolve) => setTimeout(resolve, 200));
     assert.equal(overlapping.length, beforeStorageFailure, 'Reload overtook a later review entry');
+    await draft.fill('Manual send cannot overtake retained review');
+    const beforeManual = commands().length;
+    await page.locator('form.chat-composer').evaluate((form) => form.requestSubmit());
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(commands().length, beforeManual, 'Manual idle Send overtook a retained queue entry');
+    assert.equal(await draft.inputValue(), 'Manual send cannot overtake retained review', 'Fenced manual Send cleared the draft');
+    assert.equal(await send.isDisabled(), true, 'Manual idle Send must be fenced while the queue is retained');
     await page.evaluate(({ key }) => localStorage.setItem(key, '[]'), { key: queueKey });
     await remount();
     assert.equal(overlapping.length, beforeStorageFailure);
+    await page.screenshot({ path: path.join(directory, 'chat-command-uncertainty.png') });
+    // Receipt polling must also cover refresh, draft preservation, and timer
+    // cleanup through the same public ChatApi used by the renderer.
+    pendingCommandSnapshot = [];
+    session.state = 'idle'; session.activeTurnId = null;
+    await page.evaluate(() => window.qaUnmountChat()); await page.evaluate(() => window.qaMountChat());
+    await publish('Refresh callback fixture');
+    handlers.set('submit', async (_id, command) => receipt(command.commandId));
+    handlers.set('receipt', async (_id, commandId) => receipt(commandId));
+    const refreshes = calls.filter((call) => call[0] === 'refresh').length;
+    await draft.fill('Refresh completed receipt'); await send.click();
+    await until(() => calls.filter((call) => call[0] === 'refresh').length > refreshes, 'Completed receipt did not refresh');
+    await page.evaluate(() => window.qaUnmountChat()); await mount({});
+
+    handlers.set('submit', async (_id, command) => receipt(command.commandId, 'accepted'));
+    let failReceipt;
+    handlers.set('receipt', async (_id, commandId) => new Promise((resolve) => { failReceipt = () => resolve(receipt(commandId, 'failed')); }));
+    await draft.fill('Original failed send'); await send.click();
+    const failedSend = commands().at(-1)[2]; await settledSubmit(failedSend.commandId);
+    await until(() => failReceipt, 'Failed receipt poll missing');
+    await draft.fill('Edited before failed receipt'); failReceipt();
+    await page.getByRole('alert').filter({ hasText: 'The provider did not confirm this action' }).waitFor();
+    assert.equal(await draft.inputValue(), 'Edited before failed receipt', 'Failed receipt overwrote an edited draft');
+
+    let restoreReceipt;
+    handlers.set('receipt', async (_id, commandId) => new Promise((resolve) => { restoreReceipt = () => resolve(receipt(commandId, 'failed')); }));
+    await draft.fill('Restore failed draft'); await send.click();
+    const restoreSend = commands().at(-1)[2]; await settledSubmit(restoreSend.commandId);
+    await until(() => restoreReceipt, 'Draft restoration receipt poll missing');
+    await draft.fill(''); restoreReceipt(); await settledReceipt(restoreSend.commandId);
+    assert.equal(await draft.inputValue(), 'Restore failed draft', 'Failed receipt did not restore a cleared draft');
+
+    await page.evaluate(() => window.qaUnmountChat()); await mount({});
+    handlers.set('submit', async (_id, command) => receipt(command.commandId, 'accepted'));
+    handlers.set('receipt', async (_id, commandId) => receipt(commandId, 'accepted'));
+    await draft.fill('Unmount with an accepted poll'); await send.click();
+    const cleanupSend = commands().at(-1)[2]; await settledSubmit(cleanupSend.commandId);
+    await settledReceipt(cleanupSend.commandId);
+    await page.evaluate(() => window.qaUnmountChat());
+    await mount({});
+
+    // Two safety commands may be in flight together. Their receipts must update
+    // only the matching entry and preserve the other entry's recovery state.
+    pendingCommandSnapshot = [];
+    session.state = 'running'; session.activeTurnId = 'running-turn';
+    await page.evaluate(() => window.qaUnmountChat()); await mount({}); await publish('Concurrent control fixture');
+    const deferredReceipts = new Map();
+    handlers.set('submit', async (_id, command) => receipt(command.commandId, 'accepted'));
+    handlers.set('receipt', async (_id, commandId) => new Promise((resolve, reject) => {
+      const pending = deferredReceipts.get(commandId) || [];
+      pending.push({ resolve, reject }); deferredReceipts.set(commandId, pending);
+    }));
+    await interrupt.click();
+    const firstControl = commands().at(-1)[2]; await settledSubmit(firstControl.commandId);
+    await until(() => (deferredReceipts.get(firstControl.commandId) || []).length === 1, 'First concurrent receipt poll missing');
+    page.once('dialog', (dialog) => dialog.accept()); await stop.click();
+    const secondControl = commands().at(-1)[2]; await settledSubmit(secondControl.commandId);
+    await until(() => (deferredReceipts.get(firstControl.commandId) || []).length >= 2 && (deferredReceipts.get(secondControl.commandId) || []).length >= 1, 'Concurrent receipt polls missing');
+    handlers.set('receipt', async (_id, commandId) => {
+      if (commandId === firstControl.commandId) return receipt(commandId, 'unknown');
+      throw Error('Concurrent receipt failure');
+    });
+    deferredReceipts.get(firstControl.commandId).at(-1).resolve(receipt(firstControl.commandId, 'accepted'));
+    await settledReceipt(firstControl.commandId);
+    await page.getByRole('alert').filter({ hasText: 'Concurrent receipt failure' }).waitFor();
+    assert.equal(await page.getByRole('status').filter({ hasText: 'A previous action has an uncertain outcome.' }).count(), 1, 'Concurrent unknown receipt lost its recovery state');
+
     await page.screenshot({ path: path.join(directory, 'chat-command-uncertainty.png') });
     await page.evaluate(() => window.qaUnmountChat()); await page.getByText('Chat fixture unmounted', { exact: true }).waitFor();
     assert.deepEqual(errors, []);

@@ -88,6 +88,7 @@ export function ChatView({ api, sessionId, hostId, enabled = true, connected = t
     return next;
   }, []);
   const pending = pendingList.at(-1) ?? null;
+  const controlBusy = pendingList.some((entry) => entry.phase === 'submitting');
   const pendingKey = pendingList.map((entry) => `${entry.id}:${entry.phase}`).join(',');
   const unresolvedCommands = pendingCommands.some((receipt) => ['accepted', 'dispatching', 'unknown'].includes(receipt.state));
   const canControl = connected && wanted && control?.canControl && control.connection === 'connected';
@@ -95,7 +96,7 @@ export function ChatView({ api, sessionId, hostId, enabled = true, connected = t
   const active = session?.state === 'running' || session?.state === 'waiting';
   const queuing = writable && ['starting', 'running', 'waiting'].includes(session?.state || '') && !pending;
   const canQueue = queuing && Boolean(draft.trim());
-  const sendable = writable && session?.state === 'idle' && !pending && !unresolvedCommands && Boolean(draft.trim());
+  const sendable = writable && session?.state === 'idle' && queue.length === 0 && !pending && !unresolvedCommands && Boolean(draft.trim());
   const queueLocked = pendingList.some((item) => queue.some((entry) => entry.commandId === item.command.commandId));
 
   useEffect(() => {
@@ -211,6 +212,9 @@ export function ChatView({ api, sessionId, hostId, enabled = true, connected = t
       : !control)) return;
     const epoch = generation.current;
     const queued = queueRef.current.some((entry) => entry.commandId === command.commandId);
+    const queueBlocked = command.operation === 'send' && session?.state === 'idle' && !retry && queueRef.current.length > 0 &&
+      (queueRef.current[0].commandId !== command.commandId || queueRef.current.some((entry) => entry.status !== 'queued'));
+    if (queueBlocked) return;
     if (queued) {
       const next = applyReceiptToQueue(queueRef.current, command.commandId, 'dispatching');
       // Persist before the RPC so a crash cannot reload an in-flight entry as queued.
@@ -239,7 +243,13 @@ export function ChatView({ api, sessionId, hostId, enabled = true, connected = t
   }
 
   function queueDraft() {
-    updateQueue((current) => [...current, { commandId: chatCommandId(), text: draft, status: 'queued' }]);
+    const entry: QueuedPrompt = { commandId: chatCommandId(), text: draft, status: 'queued' };
+    const next = [...queueRef.current, entry];
+    if (!savePromptQueue(hostId, sessionId, next)) {
+      setError('The prompt queue could not be persisted; your draft was kept.');
+      return;
+    }
+    updateQueue(() => next);
     setDraft('');
   }
 
@@ -295,7 +305,7 @@ export function ChatView({ api, sessionId, hostId, enabled = true, connected = t
 
   const unknown = pendingCommands.filter((receipt) => receipt.state === 'unknown');
   return <div className="structured-chat" aria-label="Structured agent chat">
-    <div className="chat-controls"><span className="chat-live-state" role="status">{!wanted ? 'Detached' : !connected || control?.connection === 'reconnecting' ? 'Reconnecting' : connecting ? 'Connecting…' : session?.state || 'Waiting for chat'}</span><span className="chat-controller">{control?.canControl ? 'You control this chat' : control?.controller ? `${control.controller.name} has control` : 'Read only'}</span><div className="chat-control-buttons">{!wanted || (!connecting && !control && connected) ? <button onClick={() => { setWanted(true); setAttempt((value) => value + 1); }}>Attach chat</button> : null}{wanted && !control?.canControl ? <button disabled={!connected || !control || control.connection !== 'connected' || taking} onClick={() => void takeControl()}>Take control</button> : null}<button disabled={!canControl || !active || !session?.capabilities.interrupt || Boolean(pending)} onClick={() => void submit({ protocolVersion: 1, commandId: chatCommandId(), operation: 'interrupt', sessionId, payload: {} })}><Zap size={14} />Interrupt</button><button disabled={!control || !wanted} onClick={() => { setWanted(false); setControl(null); }}><Link2Off size={14} />Detach</button><button className="danger" disabled={!canControl || !session || session.canStop === false || session.state === 'stopped' || (Boolean(pending) && pending?.phase !== 'uncertain')} onClick={() => { if (window.confirm(`Stop “${session?.title}”? This ends its managed remote process.`)) void submit({ protocolVersion: 1, commandId: chatCommandId(), operation: 'stop', sessionId, payload: {} }); }}><Square size={13} />Stop</button></div></div>
+    <div className="chat-controls"><span className="chat-live-state" role="status">{!wanted ? 'Detached' : !connected || control?.connection === 'reconnecting' ? 'Reconnecting' : connecting ? 'Connecting…' : session?.state || 'Waiting for chat'}</span><span className="chat-controller">{control?.canControl ? 'You control this chat' : control?.controller ? `${control.controller.name} has control` : 'Read only'}</span><div className="chat-control-buttons">{!wanted || (!connecting && !control && connected) ? <button onClick={() => { setWanted(true); setAttempt((value) => value + 1); }}>Attach chat</button> : null}{wanted && !control?.canControl ? <button disabled={!connected || !control || control.connection !== 'connected' || taking} onClick={() => void takeControl()}>Take control</button> : null}<button disabled={!canControl || !active || !session?.capabilities.interrupt || controlBusy} onClick={() => void submit({ protocolVersion: 1, commandId: chatCommandId(), operation: 'interrupt', sessionId, payload: {} })}><Zap size={14} />Interrupt</button><button disabled={!control || !wanted} onClick={() => { setWanted(false); setControl(null); }}><Link2Off size={14} />Detach</button><button className="danger" disabled={!canControl || !session || session.canStop === false || session.state === 'stopped' || controlBusy} onClick={() => { if (window.confirm(`Stop “${session?.title}”? This ends its managed remote process.`)) void submit({ protocolVersion: 1, commandId: chatCommandId(), operation: 'stop', sessionId, payload: {} }); }}><Square size={13} />Stop</button></div></div>
     {error ? <p className="chat-local-error" role="alert">{error}<button aria-label="Dismiss chat error" onClick={() => setError('')}>×</button></p> : null}
     {receiptError ? <div className="chat-uncertain" role="alert"><p>{receiptError}</p><button disabled={!connected || !control} onClick={() => setReceiptAttempt((value) => value + 1)}>Check action status</button><small>The prompt will not be resent automatically.</small>{pending?.phase === 'uncertain' && pending.receipt?.state !== 'unknown' ? <button disabled={!canControl} title="Reuses the original action ID so an accepted command is deduplicated" onClick={() => void submit(pending.command, true)}>Retry same action</button> : null}</div> : null}
     {unknown.length || pendingList.some((item) => item.receipt?.state === 'unknown') ? <div className="chat-uncertain" role="status"><strong>A previous action has an uncertain outcome.</strong><p>Review this conversation and native provider history before repeating the action.</p></div> : null}

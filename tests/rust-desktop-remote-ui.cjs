@@ -214,6 +214,21 @@ async function main() {
     });
     await chat.screenshot({ path: path.join(output, 'live-chat-renamed.png') });
     await chat.getByRole('button', { name: 'Close', exact: true }).click();
+    await chat.waitFor({ state: 'hidden' });
+    await page.evaluate(() => localStorage.setItem('agentc2.prompt-queue.v1.local.chat-00000000000000000000000000000001', JSON.stringify([{ commandId: '88888888-8888-4888-8888-888888888888', text: 'Retained review recovery', status: 'review' }])));
+    await page.getByRole('button', { name: 'Load live sessions' }).click();
+    await page.getByRole('button', { name: 'Renamed fixture chat', exact: true }).click();
+    const recoveryChat = page.getByRole('region', { name: 'Structured agent chat' });
+    await recoveryChat.locator('.chat-queue-text').waitFor({ state: 'attached' });
+    const cancelReview = recoveryChat.getByRole('button', { name: 'Cancel queued prompt 1', exact: true });
+    page.once('dialog', (dialog) => dialog.dismiss());
+    await cancelReview.click();
+    assert.equal(await recoveryChat.locator('.chat-queue-text').count(), 1, 'Declining review cancellation discarded the recovery entry');
+    page.once('dialog', (dialog) => dialog.accept());
+    await cancelReview.click();
+    await recoveryChat.locator('.chat-queue-text').waitFor({ state: 'detached' });
+    await recoveryChat.getByRole('button', { name: 'Close', exact: true }).click();
+    await recoveryChat.waitFor({ state: 'hidden' });
     const open = page.getByRole('button', { name: 'Remote access', exact: true });
     try { await open.click({ timeout: 5000 }); }
     catch (error) { throw new Error(`Fixture shell did not mount: ${await page.locator('body').innerText()}`, { cause: error }); }

@@ -498,7 +498,10 @@ fn apply_reply(state: RwSignal<Live>, generation: u64, page: Value) {
 fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value) {
     let command_id = command["commandId"].as_str().unwrap_or_default().to_owned();
     // Stop and interrupt are safety controls, not retries of the unresolved action.
-    let control = matches!(command["operation"].as_str(), Some("stop") | Some("interrupt"));
+    let control = matches!(
+        command["operation"].as_str(),
+        Some("stop") | Some("interrupt")
+    );
     let submission = state
         .try_update(|live| {
             if live.generation != generation {
@@ -577,8 +580,12 @@ fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value)
                     // Only an explicit settled receipt resolves the action;
                     // accepted/dispatching still owe an outcome.
                     if preserve_uncertain {
-                        if !chat_live::receipt_settled(receipt["state"].as_str().unwrap_or("unknown"))
-                            && !open.settling.iter().any(|entry| entry["commandId"] == receipt["commandId"])
+                        if !chat_live::receipt_settled(
+                            receipt["state"].as_str().unwrap_or("unknown"),
+                        ) && !open
+                            .settling
+                            .iter()
+                            .any(|entry| entry["commandId"] == receipt["commandId"])
                         {
                             open.settling.push(receipt);
                         }
@@ -598,7 +605,11 @@ fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value)
                     }
                     if preserve_uncertain {
                         open.error = Some(error.clone());
-                        if !open.settling.iter().any(|entry| entry["commandId"].as_str() == Some(command_id.as_str())) {
+                        if !open
+                            .settling
+                            .iter()
+                            .any(|entry| entry["commandId"].as_str() == Some(command_id.as_str()))
+                        {
                             open.settling.push(json!({
                                 "commandId": command_id,
                                 "sessionId": command["sessionId"].clone(),
@@ -1412,10 +1423,13 @@ fn live_transcript(
             }
         };
         let cancel_id = command_id.clone();
+        let cancel_review = review;
         let cancel = move |_| {
+            let confirmed = !cancel_review
+                || confirm("Remove this prompt without retrying its uncertain send?");
             state.update(|live| {
                 if let Some(open) = live.open.as_mut()
-                    && chat_live::cancel_prompt(&mut open.queue, &cancel_id)
+                    && chat_live::cancel_prompt(&mut open.queue, &cancel_id, confirmed)
                 {
                     let _ = save_queue(open);
                 }
@@ -1451,6 +1465,7 @@ fn live_transcript(
     let model_ref = NodeRef::<html::Input>::new();
     let rpc_send = rpc.clone();
     let composer_idle = session_state == "idle";
+    let queue_blocked = !queue.is_empty();
     let composer_queue =
         writable && !busy && !unresolved && (active || session_state == "starting");
     let send_draft = move || {
@@ -1461,20 +1476,34 @@ fn live_transcript(
             .trim()
             .to_string();
         draft.set(text.clone());
-        if text.is_empty() || busy || unresolved {
+        if text.is_empty() || busy || unresolved || (composer_idle && queue_blocked) {
             return;
         }
         if composer_idle {
             live_send(state, rpc_send.clone(), generation, &text);
         } else if composer_queue {
             let command_id = chat_live::new_command_id();
-            state.update(|live| {
-                if let Some(open) = live.open.as_mut() {
+            let saved = state
+                .try_update(|live| {
+                    let Some(open) = live.open.as_mut() else {
+                        return false;
+                    };
                     open.queue
                         .push(chat_live::queued_prompt(&command_id, &text));
-                    let _ = save_queue(open);
-                }
-            });
+                    if save_queue(open) {
+                        true
+                    } else {
+                        open.queue.pop();
+                        open.error = Some(
+                            "The prompt queue could not be persisted; your draft was kept.".into(),
+                        );
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !saved {
+                return;
+            }
             draft.set(String::new());
             if let Some(field) = composer_ref.get_untracked() {
                 field.set_value("");
@@ -1502,7 +1531,7 @@ fn live_transcript(
     let sendable = writable
         && !busy
         && !unresolved
-        && (session_state == "idle" || active || session_state == "starting");
+        && ((session_state == "idle" && !queue_blocked) || active || session_state == "starting");
     let stoppable = can_control && can_stop && session_state != "stopped" && !busy;
     let interruptable = can_control && active && interrupt_capable && !busy;
     let takeable = !can_control && connection == "connected" && !busy;
