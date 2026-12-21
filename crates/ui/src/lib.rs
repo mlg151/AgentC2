@@ -13,6 +13,7 @@ mod commands;
 mod history_search;
 mod host_resources;
 mod overwatch;
+mod project_inspector;
 mod situation;
 mod situation_room;
 mod terminal_history;
@@ -22,7 +23,7 @@ mod worktree_ui;
 use attention::{Inbox, attention_panel};
 use chat::{ChatSnapshot, LiveChat, chat_panel};
 use workspace::{
-    Inventory, Session, Workspace, inventory_panel, refresh_inventory, workspace_panel,
+    Inventory, InventoryRequests, Session, Workspace, inventory_panel, workspace_panel,
 };
 
 enum TerminalAction {
@@ -101,11 +102,14 @@ fn submit_create(
                         .ok()
                         .and_then(|key| key.as_string());
                     on_created.run((name.clone(), key));
-                    if !attached {
-                        let error = js_sys::Reflect::get(&value, &JsValue::from_str("error"))
-                            .ok()
-                            .and_then(|error| error.as_string())
-                            .unwrap_or_else(|| "unknown error".to_owned());
+                    // The room mounts its destination pane after inventory
+                    // refresh. Only an actual attachment error warrants a warning.
+                    if !attached
+                        && let Some(error) =
+                            js_sys::Reflect::get(&value, &JsValue::from_str("error"))
+                                .ok()
+                                .and_then(|error| error.as_string())
+                    {
                         status.set(format!(
                             "Created {name}, but attaching failed: {error}. Select it in the inventory to attach it."
                         ));
@@ -137,8 +141,8 @@ struct CapabilityReport {
 async fn load_capability_reports(
     load_capabilities: Function,
     capabilities: RwSignal<Vec<CapabilityReport>>,
-    create_provider: RwSignal<String>,
-    create_transport: RwSignal<String>,
+    launch: RwSignal<String>,
+    generation: String,
 ) {
     let Ok(reply) = load_capabilities.call0(&JsValue::UNDEFINED) else {
         return;
@@ -152,16 +156,10 @@ async fn load_capability_reports(
     let Ok(reports) = serde_json::from_str::<Vec<CapabilityReport>>(&json) else {
         return;
     };
-    // The deployed default for a provider launch is chat; pick it only when
-    // the worker supports the provider.
-    if create_provider.get() != "terminal"
-        && reports
-            .iter()
-            .any(|report| report.provider == create_provider.get() && report.status == "supported")
-    {
-        create_transport.set(String::from("chat"));
+    // A delayed response from an earlier dialog must not change this launch.
+    if launch.get_untracked() == generation {
+        capabilities.set(reports);
     }
-    capabilities.set(reports);
 }
 
 /// The worktree RPC surface the JS side hands the preview: one invoke
@@ -280,14 +278,18 @@ fn create_request(
     if !title.is_empty() {
         set("title", title);
     }
-    if !instructions.is_empty() {
-        set("instructions", instructions);
-    }
-    if !conversation_id.is_empty() {
-        set("conversationId", conversation_id);
-    }
-    if !preset_id.is_empty() {
-        set("presetId", preset_id);
+    // The form retains drafts while switching providers. A plain login
+    // shell must never receive agent-only options, including on Enter.
+    if provider != "terminal" {
+        if !instructions.is_empty() {
+            set("instructions", instructions);
+        }
+        if !conversation_id.is_empty() {
+            set("conversationId", conversation_id);
+        }
+        if !preset_id.is_empty() {
+            set("presetId", preset_id);
+        }
     }
     // One operation identity: the backend derives the managed name from this,
     // so a retry of the same launch reconciles one session instead of
@@ -375,6 +377,7 @@ pub fn mount_preview(
         let status = RwSignal::new(String::from("Loading terminal preview…"));
         let terminal = NodeRef::<html::Div>::new();
         let inventory = RwSignal::new(Inventory::Idle);
+        let requests = InventoryRequests::new(inventory);
         let show_chat = RwSignal::new(chat.is_some());
         let can_attach = RwSignal::new(false);
         let can_detach = RwSignal::new(false);
@@ -408,7 +411,7 @@ pub fn mount_preview(
                 Closure::<dyn FnMut(bool)>::new(move |allowed| can_attach.set(allowed));
             let set_rows = Closure::<dyn FnMut(String)>::new(move |rows: String| {
                 if let Ok(sessions) = serde_json::from_str::<Vec<Session>>(&rows) {
-                    inventory.set(Inventory::Ready(sessions));
+                    inventory.set(Inventory::Ready(sessions, None));
                 }
             });
             let set_can_detach = Closure::<dyn FnMut(bool, bool)>::new(move |detach, reconnect| {
@@ -443,7 +446,7 @@ pub fn mount_preview(
                     <p role="status" id="status">{status}</p>
                     <button type="button"
                         disabled=move || inventory.with(|state| matches!(state, Inventory::Loading))
-                        on:click=move |_| refresh_inventory(inventory, &load_inventory)
+                        on:click=move |_| requests.refresh(&load_inventory)
                     >"List tmux sessions"</button>
                     {live.is_some().then(|| view! {
                         <button type="button" aria-controls="live-chat" aria-expanded=move || show_chat.get().to_string()
@@ -604,22 +607,24 @@ fn launch_form(
         spawn_local(load_capability_reports(
             load_capabilities.clone(),
             capabilities,
-            create_provider,
-            create_transport,
+            create_launch_id,
+            create_launch_id.get_untracked(),
         ));
     };
     let toggle = Callback::new(move |_| {
         let showing = create_open.get_untracked();
         create_open.set(!showing);
         if !showing {
-            fetch_capabilities();
             regenerate_launch_id();
+            capabilities.set(Vec::new());
+            create_transport.set("terminal".into());
+            fetch_capabilities();
         }
     });
     let form = view! {
         <div class="create-session" hidden=move || !create_open.get()>
             {let create = create_session.clone(); view! {
-            <select aria-label="Launch preset"
+            <select aria-label="Launch preset" prop:value=move || create_preset.get()
                 on:change=move |event| {
                     let preset_id = event_target_value(&event);
                     create_preset.set(preset_id.clone());
@@ -635,9 +640,9 @@ fn launch_form(
                         })
                     })
                     {
-                        if preset.provider != "terminal" {
-                            create_provider.set(preset.provider);
-                        }
+                        create_transport.set("terminal".into());
+                        create_conversation.set(String::new());
+                        create_provider.set(preset.provider);
                         create_cwd.set(preset.cwd);
                         create_instructions.set(preset.instructions);
                     }
@@ -654,13 +659,13 @@ fn launch_form(
                     })
                     .collect_view()}
             </select>
-            <select aria-label="Launch provider"
+            <select aria-label="Launch provider" prop:value=move || create_provider.get()
                 on:change=move |event| {
                     let provider = event_target_value(&event);
-                    // A terminal launch never offers structured chat.
-                    if provider == "terminal" {
-                        create_transport.set(String::from("terminal"));
-                    }
+                    // An explicit change cannot carry another provider's command or chat mode.
+                    create_preset.set(String::new());
+                    create_conversation.set(String::new());
+                    create_transport.set("terminal".into());
                     create_provider.set(provider);
                 }
             >
@@ -670,7 +675,7 @@ fn launch_form(
                 <option value="antigravity">"Antigravity"</option>
                 <option value="opencode">"OpenCode"</option>
             </select>
-            <select aria-label="Launch transport"
+            <select aria-label="Launch transport" prop:value=move || create_transport.get()
                 disabled=move || create_provider.get() == "terminal"
                 on:change=move |event| create_transport.set(event_target_value(&event))
             >
@@ -690,16 +695,18 @@ fn launch_form(
                 <option value="gated">"Gated"</option>
             </select>
             <input type="text" aria-label="Session title" maxlength="100"
-                placeholder="Title (optional)"
+                placeholder="Title (optional)" prop:value=move || create_title.get()
                 on:input=move |event| create_title.set(event_target_value(&event)) />
             <input type="text" aria-label="Starting instructions" maxlength="20000"
-                placeholder="Starting instructions (optional)"
+                disabled=move || create_provider.get() == "terminal"
+                placeholder="Starting instructions (optional)" prop:value=move || create_instructions.get()
                 on:input=move |event| create_instructions.set(event_target_value(&event)) />
             <input type="text" aria-label="Conversation ID to resume" maxlength="100"
-                placeholder="Resume conversation ID (optional)"
+                disabled=move || create_provider.get() == "terminal"
+                placeholder="Resume conversation ID (optional)" prop:value=move || create_conversation.get()
                 on:input=move |event| create_conversation.set(event_target_value(&event)) />
             <input type="text" class="create-session-cwd" maxlength="4096"
-                aria-label="Working directory for the new session"
+                aria-label="Working directory for the new session" prop:value=move || create_cwd.get()
                 placeholder="Working directory, then Enter (for example /tmp)"
                 on:input=move |event| create_cwd.set(event_target_value(&event))
                 on:keydown=move |event: leptos::ev::KeyboardEvent| {
@@ -1025,12 +1032,8 @@ pub fn mount_situation_room(
         .into_js_value(),
     );
     mount_to_body(move || {
-        let status = RwSignal::new(String::from("Loading situation room…"));
-        let terminal = NodeRef::<html::Div>::new();
+        let status = RwSignal::new(String::new());
         let inventory = RwSignal::new(Inventory::Idle);
-        let can_attach = RwSignal::new(false);
-        let can_detach = RwSignal::new(false);
-        let can_reconnect = RwSignal::new(false);
         let (mut initial_tabs, mut initial_situation, selected) =
             situation_room::restored_layout(&workspace.get_untracked());
         let selection = RwSignal::new(if !initial_session.is_empty() {
@@ -1045,47 +1048,6 @@ pub fn mount_situation_room(
             TerminalAction::Attach(selected)
         } else {
             TerminalAction::Open
-        });
-        refresh_inventory(inventory, &load_inventory);
-
-        // The same terminal effect the preview shell uses: the focused pane
-        // hosts the one live xterm attachment.
-        Effect::new(move |_| {
-            let Some(container) = terminal.get() else {
-                return;
-            };
-            let set_status = Closure::<dyn FnMut(String)>::new(move |message| status.set(message));
-            let set_can_attach =
-                Closure::<dyn FnMut(bool)>::new(move |allowed| can_attach.set(allowed));
-            let set_rows = Closure::<dyn FnMut(String)>::new(move |rows: String| {
-                if let Ok(sessions) = serde_json::from_str::<Vec<Session>>(&rows) {
-                    inventory.set(Inventory::Ready(sessions));
-                }
-            });
-            let set_can_detach = Closure::<dyn FnMut(bool, bool)>::new(move |detach, reconnect| {
-                can_detach.set(detach);
-                can_reconnect.set(reconnect);
-            });
-            let selected = selection.with(|action| match action {
-                TerminalAction::Open => JsValue::UNDEFINED,
-                TerminalAction::Detach => JsValue::NULL,
-                TerminalAction::Reconnect => JsValue::TRUE,
-                TerminalAction::Attach(id) => JsValue::from_str(id),
-            });
-            if start_terminal
-                .call6(
-                    &JsValue::UNDEFINED,
-                    container.as_ref(),
-                    &set_status.into_js_value(),
-                    &set_can_attach.into_js_value(),
-                    &set_can_detach.into_js_value(),
-                    &selected,
-                    &set_rows.into_js_value(),
-                )
-                .is_err()
-            {
-                status.set("Could not initialize xterm".into());
-            }
         });
 
         let bridge = situation_room::Bridge {
@@ -1108,7 +1070,6 @@ pub fn mount_situation_room(
             dirty: RwSignal::new(false),
             query: RwSignal::new(String::new()),
             provider: RwSignal::new(String::from("all")),
-            state: RwSignal::new(String::from("all")),
             pinned_only: RwSignal::new(false),
             host: RwSignal::new(String::new()),
             overwatch_open: RwSignal::new(false),
@@ -1128,12 +1089,8 @@ pub fn mount_situation_room(
         situation_room::situation_room(
             workspace,
             inventory,
-            terminal,
+            start_terminal,
             selection,
-            can_attach,
-            can_detach,
-            can_reconnect,
-            status,
             bridge,
             room,
         )

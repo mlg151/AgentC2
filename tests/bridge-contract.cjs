@@ -13,7 +13,7 @@ const commands = {
   checkForUpdates: 'updates:check', updateState: 'updates:state', downloadUpdate: 'updates:download', installUpdate: 'updates:install',
   overwatchWindowState: 'overwatch:state', undockOverwatch: 'overwatch:undock', dockOverwatch: 'overwatch:dock', selectOverwatchUnit: 'overwatch:select',
   getState: 'state:get', saveSettings: 'settings:save', discoverOnboarding: 'onboarding:discover', verifyOnboarding: 'onboarding:verify', completeOnboarding: 'onboarding:complete',
-  previewOpOrder: 'oporder:preview', enrollOpOrder: 'oporder:enroll',
+  previewOpOrder: 'oporder:preview', enrollOpOrder: 'oporder:enroll', inspectProject: 'project:inspect', saveProjectFile: 'project:save',
   previewSitrep: 'sitrep:preview', launchSitrep: 'sitrep:launch', githubRequest: 'github:request',
   listSpecops: 'specops:list', specopsDefinition: 'specops:definition', configureSpecops: 'specops:configure', launchSpecops: 'specops:launch', controlSpecops: 'specops:control',
   centcomState: 'centcom:state', configureCentcom: 'centcom:configure', startCentcom: 'centcom:start', submitCentcom: 'centcom:submit', interruptCentcom: 'centcom:interrupt',
