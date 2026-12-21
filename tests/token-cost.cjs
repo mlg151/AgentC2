@@ -53,6 +53,10 @@ assert.equal(isRateLimitAttention({ signature: 'hook:event-4', detail: 'Permissi
 assert.equal(isRateLimitAttention({ detail: 'Verified fixture approval' }), false, 'Legacy attention fixtures without signatures remain safe');
 assert.equal(isRateLimitAttention({ signature: 'api:rate_limit', detail: '' }), true);
 assert.equal(isRateLimitAttention({ detail: undefined }), false);
+assert.equal(isRateLimitAttention({ confidence: 'confirmed', signature: 'process:failed', detail: 'Process exited with code 429.' }), false, 'Confirmed process exits outrank numeric detail heuristics');
+assert.equal(isRateLimitAttention({ confidence: 'confirmed', signature: 'process:failed', detail: 'Process exited with code 429.', rateLimit: true }), true, 'Explicit provider rate-limit evidence is preserved');
+const boundedProject = collectUsageSamples([{ key: 'bounded', provider: 'codex', cwd: 'x'.repeat(10000), usageSamples: [{ at: '2026-10-22T00:00:00Z', totalTokens: 1 }] }], {})[0];
+assert.ok(boundedProject.project.length <= 500, 'Project fallback cannot inflate inventory responses');
 
 const edge = collectUsageSamples([{ key: 'edge', hostId: '', hostName: '', provider: '', cwd: '', usageSamples: [
   { at: 123, totalTokens: 1 },

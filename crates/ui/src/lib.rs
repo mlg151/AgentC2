@@ -17,6 +17,7 @@ mod project_inspector;
 mod situation;
 mod situation_room;
 mod terminal_history;
+mod telemetry;
 mod workspace;
 mod worktree_drawer;
 mod worktree_ui;

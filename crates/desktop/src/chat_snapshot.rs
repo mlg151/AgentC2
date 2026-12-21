@@ -115,6 +115,42 @@ pub(super) async fn chat_history(
 }
 
 #[tauri::command]
+pub(super) async fn chat_usage(
+    snapshot: tauri::State<'_, Option<ChatSnapshot>>,
+    session_id: String,
+) -> Result<serde_json::Value, String> {
+    let snapshot = snapshot
+        .inner()
+        .as_ref()
+        .ok_or("No chat backup was selected")?;
+    let db = snapshot.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = db.try_lock().map_err(|_| "A usage read is already in progress")?;
+        // Only numeric usage deltas and model provenance leave the native
+        // process. Raw transcript events and receipts never cross this IPC.
+        let first = journal::history(&db, &session_id, 0, 1)
+            .map_err(|_| "Could not read saved chat session")?;
+        let latest = first["latestCursor"].as_i64().ok_or("Invalid chat cursor")?;
+        let provider = first["session"]["provider"].clone();
+        let history = agentc2_core::telemetry::collect_usage_history(latest, |after| {
+            journal::transcript(&db, &session_id, after, 100)
+        })
+        .map_err(|_| "Could not read bounded usage history")?;
+        let page = serde_json::json!({"usageModels": history.models});
+        let chat = serde_json::json!({"provider": provider});
+        let samples = agentc2_core::telemetry::chat_usage_samples(
+            &history.events,
+            &chat,
+            &page,
+            history.complete,
+        );
+        Ok(serde_json::json!({"usageSamples": samples, "partial": !history.complete}))
+    })
+    .await
+    .map_err(|_| "Could not read bounded usage history")?
+}
+
+#[tauri::command]
 pub(super) async fn chat_rename_plan(
     snapshot: tauri::State<'_, Option<ChatSnapshot>>,
     session_id: String,

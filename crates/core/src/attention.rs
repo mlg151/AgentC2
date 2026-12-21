@@ -6,6 +6,8 @@ use serde::Serialize;
 
 pub const INFERRED_DETAIL: &str =
     "Recent terminal output looks like an input or approval prompt. Open the terminal to verify.";
+pub const RATE_LIMIT_INFERRED_DETAIL: &str =
+    "Recent terminal output mentions a rate limit. Verify it in the terminal; a separate preset/account session is optional.";
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Signal {
@@ -41,6 +43,13 @@ pub fn classify(
             kind: "input",
             confidence: "confirmed",
             detail: "The provider reports that this agent needs attention.",
+        });
+    }
+    if looks_like_rate_limit(output_tail) {
+        return Some(Signal {
+            kind: "failed",
+            confidence: "inferred",
+            detail: RATE_LIMIT_INFERRED_DETAIL,
         });
     }
     looks_like_prompt(output_tail).then_some(Signal {
@@ -87,6 +96,38 @@ fn looks_like_prompt(output_tail: &str) -> bool {
     tail.contains("[y/n]")
         || tail.contains("(y/n)")
         || MARKERS[2..].iter().any(|marker| tail.contains(marker))
+}
+
+fn looks_like_rate_limit(output_tail: &str) -> bool {
+    let stripped = strip_sgr(output_tail);
+    let lines: Vec<&str> = stripped
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let tail = lines[lines.len().saturating_sub(8)..]
+        .join("\n")
+        .to_lowercase();
+    if tail.contains("rate limit")
+        || tail.contains("rate_limit")
+        || tail.contains("rate-limit")
+        || tail.contains("ratelimit")
+        || tail.contains("too many requests")
+    {
+        return true;
+    }
+    // Word-boundary check for 429
+    let bytes = tail.as_bytes();
+    for (idx, window) in bytes.windows(3).enumerate() {
+        if window == b"429" {
+            let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+            let right_ok =
+                idx + 3 >= bytes.len() || !bytes[idx + 3].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Remove ANSI colour/attribute sequences, matching the deployed regex intent.
@@ -147,6 +188,15 @@ mod tests {
         );
         // A chat transport carries authoritative events, never an inference.
         assert_eq!(classify("chat", "live", None, "Allow this? [y/n]"), None);
+        let exit_429 = classify("terminal", "live", Some(429), "HTTP 429 Too Many Requests").unwrap();
+        assert_eq!((exit_429.kind, exit_429.confidence), ("failed", "confirmed"));
+    }
+
+    #[test]
+    fn terminal_rate_limit_text_is_only_an_inferred_signal() {
+        let signal = classify("terminal", "live", None, "HTTP 429 Too Many Requests").unwrap();
+        assert_eq!((signal.kind, signal.confidence), ("failed", "inferred"));
+        assert_eq!(signal.detail, RATE_LIMIT_INFERRED_DETAIL);
     }
 
     #[test]

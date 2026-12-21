@@ -5,7 +5,6 @@ import getpass
 import hashlib
 import fcntl
 import json
-import math
 import os
 import pwd
 from pathlib import Path
@@ -418,143 +417,6 @@ def chat_inventory_events(journal_events, chat):
     return events
 
 
-CHAT_USAGE_HISTORY_MAX_PAGES = 4
-CHAT_USAGE_HISTORY_MAX_EVENTS = 400
-CHAT_USAGE_HISTORY_MAX_BYTES = 4 * 1024 * 1024
-
-
-def chat_usage_history(payload, chat, latest):
-    """Collect retained usage metadata without an unbounded v1 transcript scan.
-
-    Deployed v1 workers have no metadata-only action. Their history responses
-    already have a per-page wire-byte limit; these aggregate caps bound the
-    number of full-event pages read for one chat. An incomplete scan is marked
-    partial by chat_usage_samples rather than presented as complete history.
-    """
-    events, models = [], {}
-    after = 0
-    complete = True
-    pages = event_count = byte_count = 0
-    while True:
-        if pages >= CHAT_USAGE_HISTORY_MAX_PAGES or event_count >= CHAT_USAGE_HISTORY_MAX_EVENTS or byte_count >= CHAT_USAGE_HISTORY_MAX_BYTES:
-            complete = False
-            break
-        page = chat_remote({**payload, "request": {"protocolVersion": 1, "action": "history", "sessionId": chat["id"], "after": after, "limit": 100}})
-        pages += 1
-        page_events = page.get("events")
-        overflow = not isinstance(page_events, list) or len(page_events) > CHAT_USAGE_HISTORY_MAX_EVENTS - event_count
-        if not overflow and any(not isinstance(event, dict) for event in page_events):
-            overflow = True
-        page_bytes = 0
-        if not overflow:
-            try:
-                page_bytes = len(json.dumps(page, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
-            except (TypeError, ValueError):
-                overflow = True
-            if not overflow and page_bytes > CHAT_USAGE_HISTORY_MAX_BYTES - byte_count:
-                overflow = True
-        if overflow:
-            complete = False
-            break
-        event_count += len(page_events)
-        byte_count += page_bytes
-        events.extend(event for event in page_events if event.get("type") in ("usage.updated", "session.updated"))
-        page_models = page.get("usageModels")
-        if isinstance(page_models, dict):
-            models.update(page_models)
-        complete = complete and not page.get("truncated") and page.get("retainedFrom") == 1
-        cursor = page.get("cursor", after)
-        if cursor >= latest or not page.get("hasMore"):
-            complete = complete and cursor >= latest
-            break
-        if cursor <= after:
-            complete = False
-            break
-        after = cursor
-    return events, models, complete
-
-
-def chat_usage_samples(journal_events, chat, page, complete=False):
-    """Turn cumulative v1 usage events into conservative per-model deltas.
-
-    New workers optionally provide usageModels keyed by event sequence. Deployed
-    v1 workers only provide model-change details; without retained evidence the
-    model remains unknown rather than being guessed from the current session.
-    """
-    usage_events = [event for event in journal_events if event.get("type") == "usage.updated"]
-    if not usage_events:
-        return []
-    prefix = "Model changed to "
-    switches = []
-    for event in journal_events:
-        if event.get("type") == "session.updated":
-            detail = (event.get("data") or {}).get("detail") or ""
-            if isinstance(detail, str) and detail.startswith(prefix):
-                switches.append((event["sequence"], detail[len(prefix):]))
-    known_models = page.get("usageModels") or {}
-    if not isinstance(known_models, dict):
-        known_models = {}
-
-    def model_at(event):
-        sequence = event["sequence"]
-        if str(sequence) in known_models:
-            return known_models[str(sequence)] or "unknown"
-        if sequence in known_models:
-            return known_models[sequence] or "unknown"
-        previous = [model for at, model in switches if at < sequence]
-        if previous:
-            return previous[-1] or "unknown"
-        return "unknown"
-
-    def metric(value):
-        return value if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0 else None
-
-    metrics = ("inputTokens", "outputTokens", "totalTokens", "costUsd")
-    previous, samples = {}, []
-    baseline_unknown = set(metrics)
-    partial = not complete
-    for index, event in enumerate(usage_events):
-        values = event.get("data") or {}
-        deltas = {}
-        for key in metrics:
-            current = metric(values.get(key))
-            old = previous.get(key)
-            if current is None:
-                previous[key] = None
-                baseline_unknown.add(key)
-                deltas[key] = None
-                partial = True
-                continue
-            if key in baseline_unknown:
-                previous[key] = current
-                baseline_unknown.remove(key)
-                deltas[key] = current if index == 0 and complete else None
-                if index != 0 or not complete:
-                    partial = True
-                continue
-            if current < old:
-                # A reset is a new baseline, not a full cumulative delta.
-                previous[key] = current
-                deltas[key] = None
-                partial = True
-                continue
-            deltas[key] = current - old
-            previous[key] = current
-        if not any(value is not None for value in deltas.values()):
-            continue
-        if index and not any(deltas.values()):
-            continue
-        sample = {
-            "at": event["timestamp"], "provider": chat["provider"],
-            "model": model_at(event),
-            **{key: deltas[key] for key in metrics},
-        }
-        if partial:
-            sample["partial"] = True
-        samples.append(sample)
-    return samples
-
-
 def require_tmux(payload=None):
     if shutil.which("tmux"):
         return
@@ -583,20 +445,13 @@ def inventory(payload=None):
                 sessions.append(session)
             page = chat_remote({**payload, "request": {"protocolVersion": 1, "action": "history", "sessionId": chat["id"], "after": 0, "limit": 1}})
             latest = page["latestCursor"]
-            history_after = max(0, latest - 60)
-            page = chat_remote({**payload, "request": {"protocolVersion": 1, "action": "history", "sessionId": chat["id"], "after": history_after, "limit": 100}})
-            usage_events, usage_models, usage_complete = chat_usage_history(payload, chat, latest)
+            page = chat_remote({**payload, "request": {"protocolVersion": 1, "action": "history", "sessionId": chat["id"], "after": max(0, latest - 60), "limit": 100}})
             events = chat_inventory_events(page["events"], chat)
-            session.update({"transport": "chat", "chatSessionId": chat["id"], "providerSessionId": chat["providerSessionId"], "provider": chat["provider"], "cwd": chat["cwd"], "title": chat["title"], "roeProfile": chat["roeProfile"], "state": "waiting_for_input" if chat["state"] == "waiting" else "exited" if chat["state"] in ("stopped", "failed") else "live", "chatState": chat["state"], "updatedAt": chat["updatedAt"], "startedAt": chat["createdAt"], "canAttach": True, "canStop": chat["canStop"] and chat["state"] != "stopped", "canInterrupt": chat["canStop"] and chat["state"] in ("running", "waiting") and chat["capabilities"]["interrupt"], "canResume": chat["state"] in ("stopped", "failed", "unknown") and bool(chat["providerSessionId"]) and chat["capabilities"]["resume"], "events": events, "outputTail": "", "exitCode": None, "model": chat.get("model")})
-            usage = next((event for event in reversed(usage_events) if event["type"] == "usage.updated"), None)
+            session.update({"transport": "chat", "chatSessionId": chat["id"], "providerSessionId": chat["providerSessionId"], "provider": chat["provider"], "cwd": chat["cwd"], "title": chat["title"], "roeProfile": chat["roeProfile"], "state": "waiting_for_input" if chat["state"] == "waiting" else "exited" if chat["state"] in ("stopped", "failed") else "live", "chatState": chat["state"], "updatedAt": chat["updatedAt"], "startedAt": chat["createdAt"], "canAttach": True, "canStop": chat["canStop"] and chat["state"] != "stopped", "canInterrupt": chat["canStop"] and chat["state"] in ("running", "waiting") and chat["capabilities"]["interrupt"], "canResume": chat["state"] in ("stopped", "failed", "unknown") and bool(chat["providerSessionId"]) and chat["capabilities"]["resume"], "events": events, "outputTail": "", "exitCode": None})
+            usage = next((event for event in reversed(page["events"]) if event["type"] == "usage.updated"), None)
             values = usage["data"] if usage else {}
             used, capacity = values.get("contextUsedTokens"), values.get("contextCapacityTokens")
             session["telemetry"] = {"status": "reported" if usage else "unknown", "sampledAt": usage["timestamp"] if usage else None, "source": "structured-chat", "context": {"usedTokens": used, "capacityTokens": capacity, "percent": min(100, used * 100 / capacity)} if used is not None and capacity else None, "totalTokens": values.get("totalTokens"), "tokensPerMinute": None, "costUsd": values.get("costUsd"), "costBasis": "provider estimate" if values.get("costUsd") is not None else None}
-            rate_limit = rate_limit_from_items(page["events"])
-            if rate_limit:
-                session["telemetry"]["rateLimit"] = rate_limit
-            if usage:
-                session["_usageSamples"] = chat_usage_samples(usage_events, chat, {"usageModels": usage_models}, usage_complete)
             session["resolvedRequestIds"] = [event["data"]["requestId"] for event in page["events"] if event["type"] == "request.resolved"]
             if chat["state"] in ("starting", "unknown"):
                 session["state"] = chat["state"]
@@ -605,22 +460,7 @@ def inventory(payload=None):
     repositories = {}
     for session in sessions:
         if "telemetry" not in session:
-            provider_session = session.get("providerSessionId")
-            if not provider_session and session.get("kind") in ("conversation", "background"):
-                provider_session = session.get("id")
-            session["telemetry"] = provider_telemetry(session.get("provider"), provider_session, HOME)
-        telemetry = session.get("telemetry")
-        samples = list(telemetry.pop("usageSamples", []) or []) if isinstance(telemetry, dict) else []
-        samples += list(session.pop("_usageSamples", []) or [])
-        if samples:
-            session["usageSamples"] = samples
-        for sample in samples:
-            if not isinstance(sample, dict):
-                continue
-            if not sample.get("project"):
-                sample["project"] = session.get("cwd") or ""
-            if not isinstance(sample.get("model"), str) or not sample["model"].strip():
-                sample["model"] = "unknown"
+            session["telemetry"] = provider_telemetry(session.get("provider"), None, HOME)
         if "roeProfile" not in session:
             session["roeProfile"] = "unknown"
         cwd = session.get("cwd")

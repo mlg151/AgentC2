@@ -78,10 +78,6 @@ class Journal:
                 event_sequence INTEGER NOT NULL, body TEXT NOT NULL, command_id TEXT,
                 PRIMARY KEY(session_id, id)
             );
-            CREATE TABLE IF NOT EXISTS usage_models (
-                session_id TEXT NOT NULL REFERENCES sessions(id), event_sequence INTEGER NOT NULL,
-                model TEXT, PRIMARY KEY(session_id, event_sequence)
-            );
         """)
         self.db.execute("PRAGMA user_version=" + str(CONTRACT["version"]))
         if "managed_name" not in {row[1] for row in self.db.execute("PRAGMA table_info(sessions)")}:
@@ -233,10 +229,6 @@ class Journal:
         at = now()
         event = validate_event(dict(protocolVersion=CONTRACT["version"], sessionId=identifier, sequence=session["last_sequence"] + 1, timestamp=at, provider=session["provider"], providerSessionId=session["provider_session_id"], turnId=turn_id, itemId=item_id, type=kind, data=data))
         self.db.execute("INSERT INTO events VALUES(?,?,?)", (identifier, event["sequence"], encoded(event)))
-        if kind == "usage.updated" and not historical:
-            # Keep provenance beside, not inside, the v1 event payload. Deployed
-            # v1 workers can ignore this table and continue reading the same log.
-            self.db.execute("INSERT INTO usage_models VALUES(?,?,?)", (identifier, event["sequence"], session["model"]))
         self.db.execute("UPDATE sessions SET last_sequence=?,updated_at=? WHERE id=?", (event["sequence"], at, identifier))
         if historical:
             return event
@@ -291,16 +283,7 @@ class Journal:
                 events.append(json.loads(row["body"]))
                 size += length
             pending = [self._receipt(row) for row in self.db.execute("SELECT * FROM commands WHERE session_id=? AND state IN ('accepted','dispatching','unknown') ORDER BY created_at", (identifier,))]
-            result = dict(session=self._view(session), events=events, cursor=events[-1]["sequence"] if events else max(after, session["retained_from"] - 1), latestCursor=session["last_sequence"], hasMore=len(rows) > len(events), retainedFrom=session["retained_from"], truncated=after < session["retained_from"] - 1, pendingCommands=pending)
-            if events:
-                sequences = [event["sequence"] for event in events]
-                placeholders = ",".join("?" for _ in sequences)
-                models = self.db.execute(f"SELECT event_sequence,model FROM usage_models WHERE session_id=? AND event_sequence IN ({placeholders})", (identifier, *sequences)).fetchall()
-                if models:
-                    # Optional v1 response metadata: old clients ignore it and
-                    # deployed v1 workers simply omit it.
-                    result["usageModels"] = {str(row["event_sequence"]): row["model"] for row in models}
-            return result
+            return dict(session=self._view(session), events=events, cursor=events[-1]["sequence"] if events else max(after, session["retained_from"] - 1), latestCursor=session["last_sequence"], hasMore=len(rows) > len(events), retainedFrom=session["retained_from"], truncated=after < session["retained_from"] - 1, pendingCommands=pending)
 
     def pending_requests(self, identifier):
         with self.lock:
@@ -326,7 +309,6 @@ class Journal:
                 raise ValueError("Wait for pending commands to settle before removing transcript content")
             self.db.execute("DELETE FROM events WHERE session_id=?", (identifier,))
             self.db.execute("DELETE FROM requests WHERE session_id=?", (identifier,))
-            self.db.execute("DELETE FROM usage_models WHERE session_id=?", (identifier,))
             self.db.execute("UPDATE sessions SET retained_from=last_sequence+1 WHERE id=?", (identifier,))
 
     def close(self):

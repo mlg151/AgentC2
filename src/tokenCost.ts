@@ -110,6 +110,8 @@ export function aggregateUsage(samples: CollectedUsageSample[]): UsageRow[] {
   })).sort((a, b) => (b.costUsd || 0) - (a.costUsd || 0) || a.hostName.localeCompare(b.hostName) || a.project.localeCompare(b.project) || a.model.localeCompare(b.model));
 }
 
-export function isRateLimitAttention(item: Pick<AttentionItem, 'signature' | 'detail' | 'rateLimit'>): boolean {
+export function isRateLimitAttention(item: Pick<AttentionItem, 'signature' | 'detail' | 'rateLimit' | 'confidence'>): boolean {
+  const confirmedProcessExit = item.confidence === 'confirmed' && (item.signature?.startsWith('process:') || /^Process exited with code \d+\.?$/i.test(item.detail || ''));
+  if (confirmedProcessExit) return Boolean(item.rateLimit) || item.signature === 'api:rate_limit' || item.signature?.startsWith('rate_limit:');
   return Boolean(item.rateLimit) || item.signature === 'api:rate_limit' || item.signature?.startsWith('rate_limit:') || /rate[ _-]?limit|too many requests|\b429\b/i.test(item.detail || '');
 }

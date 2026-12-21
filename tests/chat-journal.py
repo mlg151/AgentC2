@@ -125,38 +125,6 @@ class JournalTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=12) as pool:
             self.assertEqual(sum(pool.map(attempt, range(24))), 1)
 
-    def test_usage_model_provenance_is_optional_v1_metadata(self):
-        self.journal.set_model(self.identifier, "fixture-a")
-        first = self.journal.append(self.identifier, "usage.updated", dict(inputTokens=100, outputTokens=0, totalTokens=100, costUsd=1.0, contextUsedTokens=None, contextCapacityTokens=None))
-        self.journal.set_model(self.identifier, "fixture-b")
-        second = self.journal.append(self.identifier, "usage.updated", dict(inputTokens=150, outputTokens=0, totalTokens=150, costUsd=1.5, contextUsedTokens=None, contextCapacityTokens=None))
-        page = self.journal.history(self.identifier)
-        self.assertEqual(page["usageModels"], {str(first["sequence"]): "fixture-a", str(second["sequence"]): "fixture-b"})
-        self.journal.close()
-        self.journal = Journal(self.directory)
-        self.assertEqual(self.journal.history(self.identifier)["usageModels"], page["usageModels"])
-        self.journal.append(self.identifier, "session.updated", dict(state="stopped", detail="Stopped"))
-        self.journal.prune_transcript(self.identifier)
-        self.assertEqual(self.journal.db.execute("SELECT COUNT(*) FROM usage_models WHERE session_id=?", (self.identifier,)).fetchone()[0], 0)
-        self.assertNotIn("usageModels", self.journal.history(self.identifier))
-
-    def test_usage_event_survives_one_hundred_later_error_pages(self):
-        first = self.journal.append(self.identifier, "usage.updated", dict(inputTokens=150, outputTokens=0, totalTokens=150, costUsd=1.0, contextUsedTokens=None, contextCapacityTokens=None))
-        for _ in range(100):
-            self.journal.append(self.identifier, "error", dict(code="fixture", message="later", retryable=False))
-        pages, after = [], 0
-        while True:
-            page = self.journal.history(self.identifier, after=after, limit=100)
-            pages.append(page)
-            if not page["hasMore"]:
-                break
-            after = page["cursor"]
-        events = [event for page in pages for event in page["events"]]
-        self.assertEqual(len(pages), 2)
-        self.assertEqual([event["sequence"] for event in events if event["type"] == "usage.updated"], [first["sequence"]])
-        self.assertEqual(events[0]["sequence"], 1)
-        self.assertEqual(pages[-1]["cursor"], self.journal.history(self.identifier, limit=1)["latestCursor"])
-
     def test_pagination_sequences_and_host_provider_identity(self):
         for i in range(12):
             self.journal.append(self.identifier, "message.delta", dict(text=str(i)), "turn-one", "message-one")

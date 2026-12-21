@@ -166,6 +166,22 @@ const { isRateLimitAttention } = loadRenderer('tokenCost.ts');
   app.all().find((node) => node.type?.name === 'SessionList').props.onTelemetry(); app.render();
   dashboard = app.all().find((node) => node.type?.name === 'TokenCostDashboard'); dashboard.props.onClose(); app.render();
 
+  const terminalSession = { ...telemetrySession, key: 'alpha/tmux:hq-terminal', id: 'hq-terminal', title: 'Terminal rate limit', transport: 'terminal' };
+  const terminalAttention = attentionItem('rate-terminal', { sessionKey: terminalSession.key, title: terminalSession.title, signature: 'rate_limit:inferred', detail: 'Possible provider rate limit', rateLimit: true });
+  inventory.sessions = [...inventory.sessions, terminalSession];
+  attention.push(terminalAttention);
+  inventoryListener(inventory); sharedState({ ...state, attention }); app.render();
+  const terminalCard = app.all().find((node) => node.type === 'article' && app.text(node).includes('Terminal rate limit'));
+  assert.ok(terminalCard);
+  const hasSwitchButton = (node) => {
+    if (Array.isArray(node)) return node.some(hasSwitchButton);
+    if (!node || typeof node !== 'object') return false;
+    if (node.type === 'button' && app.text(node) === 'Switch preset/account') return true;
+    const children = node.props?.children;
+    return (Array.isArray(children) ? children : [children]).some(hasSwitchButton);
+  };
+  assert.equal(hasSwitchButton(terminalCard), false, 'Terminal sessions must not offer an invalid preset switch flow');
+
   app.all().find((node) => node.type === 'button' && app.text(node) === 'Switch preset/account').props.onClick(); app.render();
   const switchDialog = app.all().find((node) => node.type?.name === 'CreateDialog' && node.props.switchFrom);
   assert.equal(switchDialog.props.switchFrom.key, telemetrySession.key);

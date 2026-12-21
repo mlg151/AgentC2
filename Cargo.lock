@@ -114,6 +114,7 @@ dependencies = [
 name = "agentc2-ui"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "js-sys",
  "leptos",
  "pulldown-cmark",

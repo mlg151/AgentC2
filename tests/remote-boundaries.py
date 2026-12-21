@@ -26,7 +26,7 @@ class RemoteBoundaries(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.home = Path(self.directory.name)
         self.scope = {"__name__": "remote_boundary_fixture"}
-        exec_sources(self.scope, ROOT / "electron" / "provider_telemetry.py", ROOT / "electron" / "remote.py")
+        exec_sources(self.scope, ROOT / "electron" / "remote.py")
         self.scope.update(HOME=self.home, HOOK_ROOT=self.home / "hooks")
         self.commands = []
 
@@ -575,7 +575,7 @@ class RemoteBoundaries(unittest.TestCase):
             self.scope[provider + "_sessions"] = lambda: []
         def event(sequence, kind, data):
             return dict(sequence=sequence, timestamp="now", type=kind, data=data, itemId="tool")
-        events = [event(1, "usage.updated", dict(contextUsedTokens=300, contextCapacityTokens=200, costUsd=0, totalTokens=500)), event(2, "request.resolved", {"requestId": "r1"}), event(3, "question.requested", {}), event(4, "approval.requested", {}), event(5, "turn.completed", {"outcome": "failed"}), event(6, "tool.completed", {"name": "fixture", "isError": False}), event(7, "tool.completed", {"name": "fixture", "isError": True}), event(8, "session.updated", {"state": "idle"}), event(9, "error", {"code": "rate_limit"})]
+        events = [event(1, "usage.updated", dict(contextUsedTokens=300, contextCapacityTokens=200, costUsd=0, totalTokens=500)), event(2, "request.resolved", {"requestId": "r1"}), event(3, "question.requested", {}), event(4, "approval.requested", {}), event(5, "turn.completed", {"outcome": "failed"}), event(6, "tool.completed", {"name": "fixture", "isError": False}), event(7, "tool.completed", {"name": "fixture", "isError": True}), event(8, "session.updated", {"state": "idle"})]
         requests = []
         def remote(payload):
             request = payload["request"]
@@ -601,7 +601,6 @@ class RemoteBoundaries(unittest.TestCase):
         self.assertEqual([rows[name]["state"] for name in names], ["live", "waiting_for_input", "exited", "exited", "starting", "unknown", "live", "live", "exited"])
         self.assertEqual(rows[names[0]]["telemetry"]["context"]["percent"], 100)
         self.assertEqual(rows[names[0]]["telemetry"]["costBasis"], "provider estimate")
-        self.assertTrue(rows[names[0]]["telemetry"]["rateLimit"]["limited"])
         self.assertEqual(rows[names[0]]["resolvedRequestIds"], ["r1"])
         self.assertEqual([event["kind"] for event in rows[names[0]]["events"]], ["input", "input", "failed", "tool_ok", "tool_failed"])
         self.assertIsNone(rows[names[1]]["telemetry"]["context"])
@@ -616,7 +615,7 @@ class RemoteBoundaries(unittest.TestCase):
         self.assertIsNone(rows["external"]["repository"])
         self.assertNotIn("repository", rows["conversation"])
         history = [r for r in requests if r["action"] == "history" and r["limit"] == 100]
-        self.assertEqual({r["after"] for r in history}, {0, 40}, "Usage collection walks the journal from its first retained cursor")
+        self.assertEqual({r["after"] for r in history}, {40})
         sock.unlink()
         self.scope["tmux_sessions"] = lambda: []
         self.scope["unmanaged_processes"].return_value = [dict(id=str(i), cwd="/repo" + str(i), kind="external-tmux") for i in range(18)]
@@ -624,156 +623,6 @@ class RemoteBoundaries(unittest.TestCase):
         self.call("inventory")
         self.scope["unmanaged_processes"].assert_called_with(None)
         self.assertEqual(self.scope["run"].call_count, 16, "Repository inspection is bounded")
-
-    def test_chat_usage_samples_attribute_model_switches_without_guessing_v1(self):
-        chat = {"id": "chat-" + "0" * 32, "provider": "codex", "model": "model-b"}
-        def event(sequence, kind, data):
-            return {"sequence": sequence, "timestamp": f"2026-10-22T12:00:0{sequence}.000Z", "type": kind, "data": data}
-        def usage(total, cost):
-            return dict(inputTokens=total, outputTokens=0, totalTokens=total, costUsd=cost, contextUsedTokens=None, contextCapacityTokens=None)
-        events = [
-            event(1, "session.updated", {"state": "starting", "detail": "Starting"}),
-            event(2, "usage.updated", usage(150, 1.0)),
-            event(3, "session.updated", {"state": "idle", "detail": "Model changed to model-b"}),
-            event(4, "usage.updated", usage(250, 1.5)),
-        ]
-        page = {"session": {"model": "model-b"}, "usageModels": {"2": "model-a", "4": "model-b"}}
-        samples = self.call("chat_usage_samples", events, chat, page, True)
-        self.assertEqual([sample["model"] for sample in samples], ["model-a", "model-b"])
-        self.assertEqual([sample["totalTokens"] for sample in samples], [150, 100])
-        self.assertEqual([sample["costUsd"] for sample in samples], [1.0, 0.5])
-        legacy = self.call("chat_usage_samples", events, chat, {"session": {"model": "model-b"}}, True)
-        self.assertEqual([sample["model"] for sample in legacy], ["unknown", "model-b"])
-        self.assertEqual([sample["totalTokens"] for sample in legacy], [150, 100])
-        truncated = self.call("chat_usage_samples", events, chat, page, False)
-        self.assertEqual([sample["model"] for sample in truncated], ["model-b"])
-        self.assertEqual([sample["totalTokens"] for sample in truncated], [100])
-        self.assertEqual([sample["costUsd"] for sample in truncated], [0.5])
-        self.assertTrue(all(sample["partial"] for sample in truncated))
-        unretained = self.call("chat_usage_samples", [events[1], events[3]], chat, {"session": {"model": "model-b"}, "hasMore": True}, True)
-        self.assertEqual([sample["model"] for sample in unretained], ["unknown", "unknown"])
-        null_model = self.call("chat_usage_samples", [events[1]], chat, {"usageModels": {"2": None}}, True)
-        self.assertEqual(null_model[0]["model"], "unknown")
-
-    def test_chat_usage_samples_establish_baselines_after_gaps_and_resets(self):
-        chat = {"id": "chat-" + "0" * 32, "provider": "codex", "model": "current"}
-        def event(sequence, total, cost):
-            return {"sequence": sequence, "timestamp": f"2026-10-22T12:00:0{sequence}.000Z", "type": "usage.updated",
-                    "data": dict(inputTokens=total, outputTokens=0, totalTokens=total, costUsd=cost)}
-        reset = [event(1, 150, 1.0), event(2, 20, 0.2), event(3, 30, 0.3)]
-        samples = self.call("chat_usage_samples", reset, chat, {}, True)
-        self.assertEqual([sample["totalTokens"] for sample in samples], [150, 10])
-        self.assertNotIn(20, [sample["totalTokens"] for sample in samples])
-        self.assertTrue(samples[-1]["partial"])
-        missing = [event(1, 150, 1.0), event(2, None, None), event(3, 250, 1.5), event(4, 300, 2.0)]
-        samples = self.call("chat_usage_samples", missing, chat, {}, True)
-        self.assertEqual([sample["totalTokens"] for sample in samples], [150, 50])
-        self.assertNotIn(250, [sample["totalTokens"] for sample in samples])
-
-    def test_chat_inventory_accumulates_usage_across_journal_pages(self):
-        sock = self.home / ".cache" / "agentc2" / "chat-v1" / "worker.sock"
-        sock.parent.mkdir(parents=True)
-        sock.touch()
-        chat = dict(id="chat-" + "0" * 32, managedName=NAME, providerSessionId="native", provider="codex", cwd="/repo", title="Fixture", roeProfile="gated", state="idle", updatedAt="2026-10-22T12:02:00Z", createdAt="0", canStop=True, capabilities={"interrupt": True, "resume": True}, model="current")
-        def event(sequence, kind, data):
-            return {"sequence": sequence, "timestamp": f"2026-10-22T12:00:{sequence % 60:02d}.000Z", "type": kind, "data": data}
-        events = [event(1, "usage.updated", dict(inputTokens=150, outputTokens=0, totalTokens=150, costUsd=1.0, contextUsedTokens=None, contextCapacityTokens=None))]
-        events += [event(sequence, "error", {"code": "fixture"}) for sequence in range(2, 102)]
-        requests = []
-        def remote(payload):
-            request = payload["request"]
-            requests.append(request)
-            if request["action"] == "health":
-                return {"pid": 100}
-            if request["action"] == "list":
-                return [chat]
-            if request["limit"] == 1:
-                return {"latestCursor": 101}
-            after, limit = request["after"], request["limit"]
-            remaining = [item for item in events if item["sequence"] > after]
-            selected = remaining[:limit]
-            return {"session": chat, "events": selected, "cursor": selected[-1]["sequence"] if selected else after,
-                    "latestCursor": 101, "hasMore": len(remaining) > len(selected), "retainedFrom": 1, "truncated": False,
-                    "pendingRequests": [], "pendingCommands": []}
-        self.scope["chat_remote"] = remote
-        self.scope["tmux_sessions"] = lambda: []
-        for provider in ("codex", "claude", "antigravity", "opencode"):
-            self.scope[provider + "_sessions"] = lambda: []
-        self.scope["unmanaged_processes"] = Mock(return_value=[])
-        self.scope["require_tmux"] = Mock()
-        self.scope["run"] = Mock(return_value=self.result(stdout="/root/repo\nmain\nabcdef\n"))
-        rows = self.call("inventory", {"fixture": True})["sessions"]
-        self.assertEqual(len(rows), 1)
-        row = rows[0]
-        self.assertEqual(row["chatSessionId"], chat["id"])
-        self.assertEqual([sample["totalTokens"] for sample in row["usageSamples"]], [150])
-        self.assertEqual(row["usageSamples"][0]["at"], events[0]["timestamp"])
-        self.assertEqual(row["usageSamples"][0]["model"], "unknown")
-        self.assertEqual(row["telemetry"]["status"], "reported")
-        history = [request for request in requests if request["action"] == "history" and request["limit"] == 100]
-        self.assertEqual([request["after"] for request in history], [41, 0, 100])
-
-    def test_chat_usage_history_has_page_event_and_byte_bounds(self):
-        chat = {"id": "chat-" + "0" * 32, "provider": "codex"}
-        def event(sequence, kind="error", data=None):
-            return {"sequence": sequence, "timestamp": f"2026-10-22T12:00:{sequence % 60:02d}.000Z", "type": kind, "data": data or {}}
-        def page(after, count, latest=1000):
-            selected = [event(after + index) for index in range(1, count + 1)]
-            return {"events": selected, "cursor": after + count, "latestCursor": latest,
-                    "hasMore": after + count < latest, "retainedFrom": 1, "truncated": False}
-        calls = []
-        def remote(payload):
-            after = payload["request"]["after"]
-            calls.append(after)
-            return page(after, 100)
-        self.scope["chat_remote"] = remote
-        _, _, complete = self.call("chat_usage_history", {}, chat, 1000)
-        self.assertEqual(calls, [0, 100, 200, 300], "The page cap stops a long ordinary-history scan")
-        self.assertFalse(complete)
-
-        calls.clear()
-        def usage_event(sequence, total, cost):
-            return event(sequence, "usage.updated", dict(inputTokens=total, outputTokens=0, totalTokens=total, costUsd=cost))
-        def remote_events(payload):
-            after = payload["request"]["after"]
-            calls.append(after)
-            selected = [usage_event(after + 1, 100, 1.0), usage_event(after + 2, 150, 1.5)] if after == 0 else []
-            selected += [event(after + index) for index in range(3 if after == 0 else 1, 201)]
-            return {"events": selected, "cursor": after + 200, "latestCursor": 1000,
-                    "hasMore": after + 200 < 1000, "retainedFrom": 1, "truncated": False}
-        self.scope["chat_remote"] = remote_events
-        events, _, complete = self.call("chat_usage_history", {}, chat, 1000)
-        self.assertEqual(calls, [0, 200], "The event cap is enforced even if a worker returns oversized pages")
-        self.assertFalse(complete)
-        samples = self.call("chat_usage_samples", events, chat, {}, complete)
-        self.assertEqual([sample["totalTokens"] for sample in samples], [50])
-        self.assertTrue(samples[0]["partial"], "A bounded scan must mark retained samples partial")
-
-        calls.clear()
-        large = self.scope["CHAT_USAGE_HISTORY_MAX_BYTES"] // 3
-        def remote_bytes(payload):
-            after = payload["request"]["after"]
-            calls.append(after)
-            selected = [event(after + index, data={"text": "x" * large}) for index in (1, 2)]
-            return {"events": selected, "cursor": after + 2, "latestCursor": 6,
-                    "hasMore": after + 2 < 6, "retainedFrom": 1, "truncated": False}
-        self.scope["chat_remote"] = remote_bytes
-        _, _, complete = self.call("chat_usage_history", {}, chat, 6)
-        self.assertEqual(calls, [0, 2], "A later page crossing the cumulative byte budget stops the scan")
-        self.assertFalse(complete)
-
-    def test_inventory_preserves_unknown_provider_sample_model(self):
-        conversation = {"key": "codex:fixture", "id": "fixture", "provider": "codex", "providerSessionId": None, "kind": "conversation", "cwd": "", "model": "current"}
-        self.scope["require_tmux"] = Mock()
-        self.scope["tmux_sessions"] = lambda: []
-        self.scope["codex_sessions"] = lambda: [conversation]
-        for provider in ("claude", "antigravity", "opencode"):
-            self.scope[provider + "_sessions"] = lambda: []
-        self.scope["unmanaged_processes"] = Mock(return_value=[])
-        self.scope["provider_telemetry"] = lambda *_: {"status": "unknown", "usageSamples": [{"at": "2026-10-22T12:00:00Z", "totalTokens": 1, "model": None}]}
-        rows = self.call("inventory", {"fixture": True})["sessions"]
-        self.assertEqual(rows[0]["model"], "current")
-        self.assertEqual(rows[0]["usageSamples"][0]["model"], "unknown")
 
     def test_create_rejects_invalid_launches_before_allocating_a_session(self):
         self.scope["require_tmux"] = Mock()

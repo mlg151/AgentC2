@@ -30,6 +30,10 @@ pub enum Error {
     ManagedName,
     #[error("Chat history cursor is ahead of the journal")]
     Cursor,
+    #[error("Only confirmed stopped or failed sessions can be pruned")]
+    PruneState,
+    #[error("Wait for pending commands to settle before removing transcript content")]
+    PrunePending,
     #[error("Invalid chat journal sequence bounds")]
     SequenceBounds,
     #[error("Saved transcript event exceeds the preview size limit")]
@@ -262,6 +266,98 @@ pub fn transcript(db: &Connection, id: &str, after: i64, limit: u16) -> Result<V
     history_page(db, id, after, limit, false)
 }
 
+/// Collect the bounded, metadata-only usage history for one saved journal.
+/// The returned events are still untrusted worker data; renderers must apply
+/// the same event summarization as the live chat path.
+pub fn usage_history(
+    db: &Connection,
+    id: &str,
+) -> Result<agentc2_core::telemetry::UsageHistory, Error> {
+    let first = transcript(db, id, 0, 1)?;
+    let latest = first
+        .get("latestCursor")
+        .and_then(Value::as_i64)
+        .ok_or(Error::Cursor)?;
+    agentc2_core::telemetry::collect_usage_history(latest, |after| {
+        transcript(db, id, after, 100)
+    })
+}
+
+/// Record model provenance beside a usage event without putting transcript
+/// content in the optional v1 response field. The caller must own the writable
+/// worker journal; read-only desktop snapshots cannot use this operation.
+pub fn record_usage_model(
+    db: &Connection,
+    id: &str,
+    sequence: i64,
+    model: Option<&str>,
+) -> Result<(), Error> {
+    if !session_id(id) {
+        return Err(Error::SessionId);
+    }
+    if sequence < 1 {
+        return Err(Error::SequenceBounds);
+    }
+    let transaction = db.unchecked_transaction()?;
+    require_v1(&transaction)?;
+    let event_exists: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND sequence=?2)",
+        (id, sequence),
+        |row| row.get(0),
+    )?;
+    if !event_exists {
+        return Err(Error::EventSequence);
+    }
+    transaction.execute(
+        "INSERT INTO usage_models(session_id,event_sequence,model) VALUES(?1,?2,?3)",
+        (id, sequence, model),
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
+/// Explicit local-worker transcript pruning. Command receipts are deliberately
+/// retained, while transcript requests and model provenance are removed.
+pub fn prune_transcript(db: &Connection, id: &str) -> Result<(), Error> {
+    if !session_id(id) {
+        return Err(Error::SessionId);
+    }
+    let transaction = db.unchecked_transaction()?;
+    require_v1(&transaction)?;
+    let state: String = transaction
+        .query_row("SELECT state FROM sessions WHERE id=?1", [id], |row| row.get(0))
+        .optional()?
+        .ok_or(Error::MissingSession)?;
+    if state != "stopped" && state != "failed" {
+        return Err(Error::PruneState);
+    }
+    let pending: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM commands WHERE session_id=?1 AND state IN ('accepted','dispatching'))",
+        [id],
+        |row| row.get(0),
+    )?;
+    if pending {
+        return Err(Error::PrunePending);
+    }
+    transaction.execute("DELETE FROM events WHERE session_id=?1", [id])?;
+    transaction.execute("DELETE FROM requests WHERE session_id=?1", [id])?;
+    let has_usage_models: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_models')",
+            [],
+            |row| row.get(0),
+        )?;
+    if has_usage_models {
+        transaction.execute("DELETE FROM usage_models WHERE session_id=?1", [id])?;
+    }
+    transaction.execute(
+        "UPDATE sessions SET retained_from=last_sequence+1 WHERE id=?1",
+        [id],
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
 fn history_page(
     db: &Connection,
     id: &str,
@@ -344,6 +440,47 @@ fn history_page(
         "retainedFrom": retained,
         "truncated": after < retained - 1,
     });
+    if !events.is_empty() {
+        let has_usage_models: bool = snapshot
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'usage_models'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if has_usage_models {
+            let sequences: Vec<i64> = events
+                .iter()
+                .filter_map(|event| event["sequence"].as_i64())
+                .collect();
+            if !sequences.is_empty() {
+                let placeholders = vec!["?"; sequences.len()].join(",");
+                let sql = format!(
+                    "SELECT event_sequence, model FROM usage_models WHERE session_id = ?1 AND event_sequence IN ({placeholders})"
+                );
+                let mut stmt = snapshot.prepare(&sql)?;
+                let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + sequences.len());
+                params.push(&id);
+                for seq in &sequences {
+                    params.push(seq);
+                }
+                let mut rows = stmt.query(params.as_slice())?;
+                let mut models = serde_json::Map::new();
+                while let Some(row) = rows.next()? {
+                    let seq: i64 = row.get("event_sequence")?;
+                    let model: Option<String> = row.get("model")?;
+                    models.insert(
+                        seq.to_string(),
+                        model.map_or(Value::Null, Value::String),
+                    );
+                }
+                if !models.is_empty() {
+                    page["usageModels"] = Value::Object(models);
+                }
+            }
+        }
+    }
     if !full {
         return Ok(page);
     }
