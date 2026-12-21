@@ -13,7 +13,8 @@ assert.ok(fs.existsSync(file), 'Phone workflows need a typed companion API adapt
   const api = exports.createCompanionApi(client);
   const preload = fs.readFileSync(path.resolve(__dirname, '../electron/preload.cjs'), 'utf8');
   for (const [, name, parameters, channel] of preload.matchAll(/(\w+): \(([^\n]*?)\) => ipcRenderer.invoke\('([^']+)'/g)) {
-    if (['getState', 'saveWorkspace', 'readClipboard', 'readClipboardForTerminal', 'writeClipboard', 'terminalMenu'].includes(name)) continue;
+    // scheduledRuns is an optional desktop-only API; the phone dialog has no history bridge.
+    if (['getState', 'saveWorkspace', 'readClipboard', 'readClipboardForTerminal', 'writeClipboard', 'terminalMenu', 'scheduledRuns'].includes(name)) continue;
     const args = parameters ? parameters.split(',').map((_, index) => `arg${index}`) : [];
     assert.deepEqual(await api[name](...args), [channel, ...args], name);
   }
