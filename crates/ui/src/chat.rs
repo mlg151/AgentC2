@@ -1341,10 +1341,10 @@ fn live_transcript(
         let up = {
             move |_| {
                 state.update(|live| {
-                    if let Some(open) = live.open.as_mut() {
-                        if chat_live::move_prompt(&mut open.queue, index, index - 1) {
-                            save_queue(open);
-                        }
+                    if let Some(open) = live.open.as_mut()
+                        && chat_live::move_prompt(&mut open.queue, index, index - 1)
+                    {
+                        save_queue(open);
                     }
                 });
             }
@@ -1352,10 +1352,10 @@ fn live_transcript(
         let down = {
             move |_| {
                 state.update(|live| {
-                    if let Some(open) = live.open.as_mut() {
-                        if chat_live::move_prompt(&mut open.queue, index, index + 1) {
-                            save_queue(open);
-                        }
+                    if let Some(open) = live.open.as_mut()
+                        && chat_live::move_prompt(&mut open.queue, index, index + 1)
+                    {
+                        save_queue(open);
                     }
                 });
             }
@@ -1363,10 +1363,10 @@ fn live_transcript(
         let cancel_id = command_id.clone();
         let cancel = move |_| {
             state.update(|live| {
-                if let Some(open) = live.open.as_mut() {
-                    if chat_live::cancel_prompt(&mut open.queue, &cancel_id) {
-                        save_queue(open);
-                    }
+                if let Some(open) = live.open.as_mut()
+                    && chat_live::cancel_prompt(&mut open.queue, &cancel_id)
+                {
+                    save_queue(open);
                 }
             });
         };
