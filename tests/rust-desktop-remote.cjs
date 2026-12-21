@@ -706,6 +706,9 @@ for label, role, action in json.loads(sys.argv[2]):
       if (debian) run('dpkg-deb', '-x', packagePath, extracted);
       if (legacyPackage) run('dpkg-deb', '-x', legacyPackage, path.join(fixture, 'previous'));
     }
+    // Both releases install at the same path. Verify which binary is present.
+    const installedHash = () => createHash('sha256').update(readFileSync(binary)).digest('hex');
+    const previousHash = installed ? installedHash() : null;
     await reserve(0);
     port = reservation.address().port;
     await freePort();
@@ -899,6 +902,7 @@ while True:
       assert.equal((await health()).bootId, worker.bootId);
       if (debianUpgrade) installation.assertUpgradeWaitsForDesktop(packagePath);
       installCandidate();
+      assert.notEqual(installedHash(), previousHash, 'Upgrade must replace the previous executable');
     }
     for (const [flags, expected] of [
       [['--production-companion'], 'requires --discover-workspace --workspace-writable'],
@@ -2018,8 +2022,8 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
         switchAppImage(legacyPackage);
       } else if (debianUpgrade) {
         installation.install(legacyPackage, legacyVersion, '/usr/bin/agentc2-rust');
-        assert.equal(existsSync(binary), false);
       }
+      if (installed) assert.equal(installedHash(), previousHash, 'Rollback must restore the previous executable');
       await legacyRead('after Rust');
       const rolledBack = JSON.parse(readFileSync(workspacePath, 'utf8'));
       assert.ok(rolledBack.deletedSessions.includes(historyKey));

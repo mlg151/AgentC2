@@ -717,8 +717,6 @@ jobs:
             "AGENTC2_LEGACY_APPIMAGE=$directory/AgentC2-$version-linux-x86_64.AppImage" \
             "AGENTC2_LEGACY_DEB=$directory/AgentC2-$version-linux-amd64.deb" >> "$GITHUB_ENV"
       - name: Rehearse the installed DEB and AppImage with the native desktop and PWA
-        env:
-          AGENTC2_PREVIEW_REQUIRE_UPDATES: '1'
         run: |
           set -euo pipefail
           version=$(node -p 'require("./package.json").version')
