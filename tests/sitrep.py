@@ -9,8 +9,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 scope = {"__name__": "agentc2_sitrep_test"}
-exec_sources(scope, (ROOT / "electron" / "worktree-diff.py"))
-exec_sources(scope, (ROOT / "electron" / "sitrep.py"))
+exec_sources(scope, (ROOT / "workers" / "worktree-diff.py"))
+exec_sources(scope, (ROOT / "workers" / "sitrep.py"))
 
 
 class SitRep(unittest.TestCase):

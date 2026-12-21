@@ -37,12 +37,12 @@ function debianInstall(root) {
       return path.join(root, expectedBinary);
     },
     assertUpgradeWaitsForDesktop(file) {
-      // Mount a fixture process at the installed Electron executable path.
+      // Reproduce the pre-workspace-lock launcher in an ephemeral /opt.
       // The original executable stays in the private installation untouched.
       const legacy = '/opt/AgentC2/agentc2';
       const before = packageStatus();
       const result = spawnSync('bwrap', [...sandbox, ...packageInput(file),
-        '--ro-bind', '/usr/bin/bash', legacy, '/bin/sh', '-eu', '-c', `
+        '--tmpfs', '/opt', '--ro-bind', '/usr/bin/bash', legacy, '/bin/sh', '-eu', '-c', `
           "$1" -c 'sleep 60 & wait' &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT

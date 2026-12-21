@@ -12,7 +12,7 @@ import time
 import types
 import unittest
 
-SOURCE = Path(__file__).resolve().parents[1] / "electron"
+SOURCE = Path(__file__).resolve().parents[1] / "workers"
 
 
 class Flash(unittest.TestCase):

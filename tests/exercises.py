@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-ROOT = Path(__file__).resolve().parents[1] / "electron"
+ROOT = Path(__file__).resolve().parents[1] / "workers"
 scope = {"__name__": "exercise_fixture"}
 for name in ("worktrees.py", "worktree-diff.py", "sitrep.py", "exercises.py", "provider_telemetry.py", "remote.py"):
     exec_sources(scope, (ROOT / name))

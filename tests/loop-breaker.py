@@ -13,7 +13,7 @@ class LoopHook(unittest.TestCase):
             root = Path(directory)
             hook = root / "hq-aaaaaaaaaaaa" / "hook.py"
             hook.parent.mkdir()
-            shutil.copyfile(Path(__file__).resolve().parents[1] / "electron" / "session-hook.py", hook)
+            shutil.copyfile(Path(__file__).resolve().parents[1] / "workers" / "session-hook.py", hook)
 
             def invoke(event, tool_id, **extra):
                 payload = {"hook_event_name": event, "session_id": "session-1", "prompt_id": "turn-1",

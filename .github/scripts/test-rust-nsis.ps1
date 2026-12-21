@@ -159,23 +159,17 @@ Copy-Item -LiteralPath $packages[0].FullName -Destination $installer
 $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
 "$hash  $($packages[0].Name)`n" | Set-Content (Join-Path $retained 'SHA256SUMS.txt') -Encoding utf8 -NoNewline
 $install = Join-Path $env:RUNNER_TEMP "rust-nsis-$PID"
-$legacyKey = 'HKCU:\Software\cf6d1f6b-0024-5d00-b01f-5ec2a9df8b26'
 if ($LegacyInstaller) {
-  if (!$Candidate -or (Test-Path $legacyKey)) { throw 'Legacy migration requires a fresh Windows candidate runner' }
+  if (!$Candidate -or (Test-Path $install)) { throw 'Upgrade requires a fresh Windows candidate runner' }
   Invoke-Installer $LegacyInstaller "/S /D=$install"
-  $legacyAsar = Join-Path $install 'resources/app.asar'
-  if (!(Test-Path -LiteralPath $legacyAsar -PathType Leaf) -or (Get-ItemPropertyValue $legacyKey InstallLocation) -ne $install) {
-    throw 'The published Electron installer did not establish its recorded installation'
-  }
   $legacyHash = (Get-FileHash -LiteralPath (Join-Path $install 'AgentC2.exe') -Algorithm SHA256).Hash
-  # Electron's updater supplies --updated without a forced installation directory.
-  Invoke-Installer $installer '--updated /S'
-  if ((Test-Path -LiteralPath $legacyAsar) -or (Test-Path $legacyKey)) {
-    throw 'Rust upgrade did not retire the Electron installer registration and binaries'
+}
+Invoke-Installer $installer "/S /D=$install"
+if ($LegacyInstaller) {
+  if ((Get-FileHash -LiteralPath (Join-Path $install 'AgentC2.exe') -Algorithm SHA256).Hash -eq $legacyHash) {
+    throw 'The candidate did not replace the previous Rust executable'
   }
-  'PASS Rust NSIS replaced the registered Electron 0.4.20 installation in place' | Tee-Object -FilePath (Join-Path $evidence 'installer-transition.txt')
-} else {
-  Invoke-Installer $installer "/S /D=$install"
+  'PASS NSIS upgraded the installed Rust desktop in place' | Tee-Object -FilePath (Join-Path $evidence 'installer-transition.txt')
 }
 $title = if ($Candidate) { 'AgentC2' } else { 'AgentC2 Rust Preview' }
 $binaryName = if ($Candidate) { 'AgentC2.exe' } else { 'agentc2-rust-preview.exe' }
@@ -325,13 +319,11 @@ time.sleep(120)
     if (!$app.WaitForExit(10000)) { throw 'Rust app did not exit before rollback' }
     Invoke-Installer (Join-Path $install 'uninstall.exe') '/S'
     Invoke-Installer $LegacyInstaller "/S /D=$install"
-    if (!(Test-Path -LiteralPath $legacyAsar -PathType Leaf) -or
-        (Get-FileHash -LiteralPath $executable -Algorithm SHA256).Hash -ne $legacyHash -or
-        (Get-ItemPropertyValue $legacyKey InstallLocation) -ne $install -or
+    if ((Get-FileHash -LiteralPath $executable -Algorithm SHA256).Hash -ne $legacyHash -or
         (Invoke-WSL tmux display-message -p -t $paneId '#{session_name}') -ne $session) {
-      throw 'Rollback did not restore the same Electron executable and keep the live tmux session'
+      throw 'Rollback did not restore the previous Rust executable and keep the live tmux session'
     }
-    'PASS Electron 0.4.20 rollback restored the original executable with the same WSL tmux pane' |
+    'PASS Rust 0.5.1 rollback restored the original executable with the same WSL tmux pane' |
       Tee-Object -FilePath (Join-Path $evidence 'installer-transition.txt') -Append
   }
 } finally {

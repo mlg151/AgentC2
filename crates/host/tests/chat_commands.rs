@@ -127,7 +127,7 @@ fn matches_v1_command_shapes_and_wire_limits() {
             path::Path,
             process::{Command, Stdio},
         };
-        let python = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../electron");
+        let python = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workers");
         let mut child = Command::new("python3")
             .current_dir(python)
             .args([

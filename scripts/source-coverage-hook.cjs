@@ -20,13 +20,8 @@ function coverageState() {
 function canonicalSource(filename) {
   if (typeof filename !== 'string') return null;
   const resolved = path.resolve(filename);
-  let relative;
-  if (resolved.startsWith(root + path.sep)) relative = path.relative(root, resolved).replaceAll('\\', '/');
-  else {
-    const packaged = resolved.replaceAll('\\', '/').split('/app.asar/electron/');
-    if (packaged.length !== 2) return null;
-    relative = 'electron/' + packaged[1];
-  }
+  if (!resolved.startsWith(root + path.sep)) return null;
+  const relative = path.relative(root, resolved).replaceAll('\\', '/');
   if (!production.isSource(relative) || !/\.(cjs|mjs|js|tsx?)$/.test(relative)) return null;
   expected ||= new Set(production.javascriptFiles(root));
   return expected.has(relative) ? relative : null;

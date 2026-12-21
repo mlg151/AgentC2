@@ -77,7 +77,7 @@ const repository = 'owner/app', baseSha = 'a'.repeat(40), headSha = 'b'.repeat(4
   const workflow = yaml.load(fs.readFileSync(path.join(__dirname, '../.github/workflows/desktop.yml'), 'utf8'));
   assert.deepEqual(workflow.jobs.release.needs, ['quality-gate', 'release-plan']);
   assert.match(workflow.jobs.release.if, /github.event_name == 'push'/);
-  assert.match(workflow.jobs.release.if, /refs\/heads\/main/);
+  assert.equal(workflow.jobs.release.if, "github.event_name == 'push' && needs.release-plan.outputs.rust_release == 'true'");
   const versionWorkflow = yaml.load(fs.readFileSync(path.join(__dirname, '../.github/workflows/auto-version.yml'), 'utf8'));
   assert.match(versionWorkflow.jobs.version.steps[0].with.ref, /base.sha/);
   assert.equal(versionWorkflow.jobs.version.steps[0].with['persist-credentials'], false);

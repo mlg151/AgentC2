@@ -29,7 +29,7 @@ class CoverageSources(unittest.TestCase):
         self.plugin = self.module.CopiedSources()
 
     def test_original_and_identical_copy_use_the_same_tracer(self):
-        source = ROOT / "electron/chat_worker.py"
+        source = ROOT / "workers/chat_worker.py"
         self.assertEqual(self.plugin.file_tracer(str(source)).source_filename(), str(source))
         with tempfile.TemporaryDirectory(prefix="agentc2-coverage-source-") as directory:
             deployed = Path(directory) / source.name
@@ -43,7 +43,7 @@ class CoverageSources(unittest.TestCase):
     def test_hook_rename_unknown_files_and_read_errors(self):
         with tempfile.TemporaryDirectory(prefix="agentc2-coverage-source-") as directory:
             deployed = Path(directory) / "hook.py"
-            source = ROOT / "electron/session-hook.py"
+            source = ROOT / "workers/session-hook.py"
             shutil.copyfile(source, deployed)
             self.assertEqual(self.plugin.file_tracer(str(deployed)).source_filename(), str(source))
             with patch.object(self.module.Path, "read_bytes", side_effect=OSError("Unreadable fixture")):
@@ -59,7 +59,7 @@ class CoverageSources(unittest.TestCase):
         self.assertIsInstance(registered[0], self.module.CopiedSources)
 
     def test_ephemeral_upload_digest_identifies_the_executed_source(self):
-        source = ROOT / "electron/image-upload.py"
+        source = ROOT / "workers/image-upload.py"
         digest = hashlib.sha256(source.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
         filename = "agentc2-image-upload-" + digest + ".py"
         self.assertEqual(self.plugin.file_tracer(filename).source_filename(), str(source))

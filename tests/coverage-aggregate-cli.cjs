@@ -9,14 +9,14 @@ const { SHARDS, metadata } = require('../scripts/coverage-artifacts.cjs');
 const root = path.resolve(__dirname, '..');
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-aggregate-cli-'));
 try {
-  for (const name of ['electron', 'src', 'scripts', 'tests', 'inputs']) fs.mkdirSync(path.join(directory, name));
+  for (const name of ['workers', 'src', 'scripts', 'tests', 'inputs']) fs.mkdirSync(path.join(directory, name));
   fs.symlinkSync(path.join(root, 'node_modules'), path.join(directory, 'node_modules'), 'junction');
   fs.writeFileSync(path.join(directory, '.gitignore'), 'node_modules\ntest-results/\ninputs/\n');
-  fs.writeFileSync(path.join(directory, 'electron/fixture.cjs'), 'function fixture() { return 1; }\nmodule.exports = fixture;\n');
-  fs.writeFileSync(path.join(directory, 'electron/empty.cjs'), '"use strict";\n');
-  fs.writeFileSync(path.join(directory, 'electron/fixture.py'), 'fixture = 1\n');
+  fs.writeFileSync(path.join(directory, 'workers/fixture.cjs'), 'function fixture() { return 1; }\nmodule.exports = fixture;\n');
+  fs.writeFileSync(path.join(directory, 'workers/empty.cjs'), '"use strict";\n');
+  fs.writeFileSync(path.join(directory, 'workers/fixture.py'), 'fixture = 1\n');
   fs.writeFileSync(path.join(directory, 'src/types.ts'), 'export interface Fixture { value: string }\n');
-  fs.writeFileSync(path.join(directory, '.coveragerc'), '[run]\nbranch = True\ncore = ctrace\nsource = electron\nrelative_files = True\n[json]\npretty_print = True\n[html]\ndirectory = test-results/coverage/python/html\n');
+  fs.writeFileSync(path.join(directory, '.coveragerc'), '[run]\nbranch = True\ncore = ctrace\nsource = workers\nrelative_files = True\n[json]\npretty_print = True\n[html]\ndirectory = test-results/coverage/python/html\n');
   for (const file of ['coverage.cjs', 'coverage-artifacts.cjs', 'source-coverage.cjs', 'production-sources.cjs', 'coverage-data.py', 'normalize-coverage.py']) fs.copyFileSync(path.join(root, 'scripts', file), path.join(directory, 'scripts', file));
   const groups = [...new Set(Object.values(SHARDS).flatMap((shard) => shard.groups))];
   const suites = groups.map((group) => ({ id: group === 'linux-python' ? 'chat-upgrade-python' : group + '-fixture', group }));
@@ -25,14 +25,14 @@ try {
   git('init', '-q'); git('add', '.'); git('commit', '-qm', 'Verifier fixture');
   const stamp = metadata(directory);
   assert.equal(stamp.dirty, false);
-  const file = 'electron/fixture.cjs';
+  const file = 'workers/fixture.cjs';
   const source = require('../scripts/source-coverage.cjs');
   const measured = source.manifest(directory);
-  const fixture = measured[file], empty = 'electron/empty.cjs';
+  const fixture = measured[file], empty = 'workers/empty.cjs';
   const artifacts = Object.entries(SHARDS).map(([label, policy], index) => ({ version: 2, javascriptMeasurement: { format: source.format, instrumenter: source.version }, label, platform: policy.platform, arch: policy.arch, metadata: stamp,
     suites: Object.fromEntries(policy.groups.map((group) => [group, suites.filter((suite) => suite.group === group).map(({ id }) => ({ id, status: 'success', code: 0, signal: null, durationSeconds: 0.1, skips: [] }))])),
     javascript: { [empty]: { ...measured[empty], all: index !== 0 }, [file]: { ...fixture, all: false, s: Object.fromEntries(Object.keys(fixture.s).map((id) => [id, index === 0 ? 1 : 0])), f: Object.fromEntries(Object.keys(fixture.f).map((id) => [id, index === 0 ? 1 : 0])) } },
-    python: { version: '7.16.0', branchCoverage: true, processReports: label === 'linux-cleanup' ? 0 : 1, files: label === 'linux-ssh' ? { 'electron/fixture.py': { fixture: [[-1, 1], [1, -1]] } } : {} },
+    python: { version: '7.16.0', branchCoverage: true, processReports: 1, files: label === 'linux-ssh' ? { 'workers/fixture.py': { fixture: [[-1, 1], [1, -1]] } } : {} },
   }));
   const write = () => { for (const artifact of artifacts) fs.writeFileSync(path.join(directory, 'inputs', artifact.label + '.json'), JSON.stringify(artifact)); };
   // This disposable repository is verifier input, not application execution.
@@ -40,8 +40,25 @@ try {
   // filename to the parent repository when this suite itself runs in coverage CI.
   const inheritedDirectory = process.env.COVERAGE_FILE && path.dirname(process.env.COVERAGE_FILE);
   const inheritedFiles = inheritedDirectory && fs.existsSync(inheritedDirectory) ? new Set(fs.readdirSync(inheritedDirectory)) : new Set();
-  const environment = { ...process.env, AGENTC2_COVERAGE: '0', COVERAGE_PROCESS_START: '', COVERAGE_FILE: path.join(directory, 'test-results/verifier-python/.coverage'), NODE_V8_COVERAGE: path.join(directory, 'test-results/verifier-v8') };
-  const run = (...flags) => spawnSync(process.execPath, ['scripts/coverage.cjs', 'aggregate', 'inputs', ...flags], { cwd: directory, encoding: 'utf8', env: environment });
+  const environment = { ...process.env, AGENTC2_COVERAGE: '0', COVERAGE_PROCESS_START: '', COVERAGE_FILE: path.join(directory, 'test-results/verifier-python/.coverage'), NODE_V8_COVERAGE: process.env.NODE_V8_COVERAGE || path.join(directory, 'test-results/verifier-v8') };
+  const cli = (...args) => spawnSync(process.execPath, [path.join(root, 'scripts/coverage.cjs'), ...args], { cwd: directory, encoding: 'utf8', env: environment });
+  const run = (...flags) => cli('aggregate', 'inputs', ...flags);
+  const output = path.join(directory, 'test-results/coverage');
+  require('../scripts/coverage-artifacts.cjs').collection(directory, output);
+  source.snapshot(artifacts[0].javascript, Object.fromEntries(Object.entries(measured).map(([file, entry]) => [file, entry.sourceHash])), 'fixture', path.join(output, 'source'));
+  fs.mkdirSync(path.join(output, 'python'), { recursive: true });
+  execFileSync(process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3'), ['-m', 'coverage', 'run', '--parallel-mode', 'workers/fixture.py'], {
+    cwd: directory, env: { ...environment, COVERAGE_FILE: path.join(output, 'python/.coverage') },
+  });
+  // A failed function report must fail collection even when line data is complete.
+  const lambdaFile = path.join(output, 'python/lambdas.json');
+  fs.mkdirSync(lambdaFile);
+  const blocked = cli('report');
+  assert.equal(blocked.status, 1);
+  assert.match(blocked.stderr, /lambdas\.json/);
+  fs.rmdirSync(lambdaFile);
+  const local = cli('report');
+  assert.equal(local.status, 0, local.stdout + local.stderr);
   write();
   const pass = run();
   assert.equal(pass.status, 0, pass.stdout + pass.stderr);
@@ -82,7 +99,7 @@ try {
     const script = [
       'from coverage import CoverageData; import json,sys',
       'for filename in json.loads(sys.argv[1]):',
-      ' data=CoverageData(basename=filename); data.read(); assert "electron/fixture.py" not in data.measured_files(), filename',
+      ' data=CoverageData(basename=filename); data.read(); assert "workers/fixture.py" not in data.measured_files(), filename',
     ].join('\n');
     const probe = spawnSync(process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3'), ['-c', script, JSON.stringify(reports)], { env: environment, encoding: 'utf8' });
     assert.equal(probe.status, 0, probe.stdout + probe.stderr);

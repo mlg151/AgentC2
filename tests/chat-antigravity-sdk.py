@@ -12,7 +12,7 @@ import time
 import unittest
 import uuid
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'electron'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'workers'))
 from chat_antigravity import AntigravityAdapter
 from chat_adapters import ProviderRejected
 from chat_journal import Journal

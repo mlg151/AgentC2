@@ -14,7 +14,7 @@ from unittest.mock import patch
 root = Path(__file__).resolve().parents[1]
 scope = {"__name__": "agentc2_opencode_test"}
 for name in ("antigravity-cleanup.py", "session-cleanup.py", "oporders.py", "provider_telemetry.py", "remote.py"):
-    exec_sources(scope, (root / "electron" / name))
+    exec_sources(scope, (root / "workers" / name))
 
 
 class OpenCodeHelperTests(unittest.TestCase):

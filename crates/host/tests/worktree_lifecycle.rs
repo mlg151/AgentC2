@@ -41,7 +41,7 @@ fn v1_generic_retry_cannot_launch_a_rust_exercise_worktree() {
             .unwrap_err()
             .contains("Operation ID belongs")
     );
-    if let Some(source) = std::env::var_os("AGENTC2_V1_ELECTRON_SOURCE") {
+    if let Some(source) = std::env::var_os("AGENTC2_V1_WORKER_SOURCE") {
         for phase in ["ready", "provisioning"] {
             let mut snapshot = ready.clone();
             snapshot["state"] = json!(phase);

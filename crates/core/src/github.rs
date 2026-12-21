@@ -1,4 +1,4 @@
-//! Host-scoped GitHub CLI bridge (Rust port of `electron/github.py`).
+//! Host-scoped GitHub CLI bridge (Rust port of `workers/github.py`).
 //!
 //! Credentials remain in the host's authenticated `gh` environment. Commands
 //! use argv arrays, explicit repository scope, and redacted error messages.

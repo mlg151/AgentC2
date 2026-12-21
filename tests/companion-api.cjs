@@ -11,10 +11,8 @@ assert.ok(fs.existsSync(file), 'Phone workflows need a typed companion API adapt
   const calls = [], listeners = new Map();
   const client = { request: async (...args) => { calls.push(args); return args[0] === 'state:get' ? { settings: {}, metadata: { key: { notes: 'shared' } }, attention: [] } : args; }, on: (event, listener) => { listeners.set(event, listener); return () => listeners.delete(event); } };
   const api = exports.createCompanionApi(client);
-  const preload = fs.readFileSync(path.resolve(__dirname, '../electron/preload.cjs'), 'utf8');
-  for (const [, name, parameters, channel] of preload.matchAll(/(\w+): \(([^\n]*?)\) => ipcRenderer.invoke\('([^']+)'/g)) {
-    if (['getState', 'saveWorkspace', 'readClipboard', 'readClipboardForTerminal', 'writeClipboard', 'terminalMenu'].includes(name)) continue;
-    const args = parameters ? parameters.split(',').map((_, index) => `arg${index}`) : [];
+  for (const [name, channel, arity] of require('./fixtures/companion-methods.json')) {
+    const args = Array.from({ length: arity }, (_, index) => 'arg' + index);
     assert.deepEqual(await api[name](...args), [channel, ...args], name);
   }
   assert.deepEqual(await api.getState(), { settings: {}, attention: [], workspace: { tabs: [], selectedKey: null, splitKey: null, metadata: { key: { notes: 'shared' } } } });
@@ -43,5 +41,5 @@ assert.ok(fs.existsSync(file), 'Phone workflows need a typed companion API adapt
   for (const [name, [event, value, expected]] of Object.entries(eventCases)) {
     let received; const off = api[name]((...args) => { received = args; }); listeners.get(event)(value); assert.deepEqual(received, expected, name); off(); assert.equal(listeners.has(event), false);
   }
-  console.log('PASS phone API covers every preload RPC, translates event arguments, and keeps clipboard/workspace local');
+  console.log('PASS phone API covers the companion RPC contract, translates event arguments, and keeps clipboard/workspace local');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

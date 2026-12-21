@@ -15,7 +15,7 @@ import types
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
-HELPER = ROOT / "electron/image-upload.py"
+HELPER = ROOT / "workers/image-upload.py"
 
 
 def chunk(kind, data):

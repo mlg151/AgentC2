@@ -49,13 +49,13 @@ fn helper() -> &'static str {
     static HELPER: OnceLock<String> = OnceLock::new();
     HELPER.get_or_init(|| {
         agentc2_host::chat_remote::helper_source(
-            include_str!("../../../electron/chat_remote.py"),
-            include_str!("../../../electron/remote.py"),
+            include_str!("../../../workers/chat_remote.py"),
+            include_str!("../../../workers/remote.py"),
         )
     })
 }
 
-/// The deployed v1 worker bundle, embedded at build time from `electron/` so
+/// The deployed v1 worker bundle, embedded at build time from `workers/` so
 /// the app offers exactly the worker it would run. Cached once per process.
 pub(crate) fn worker_bundle() -> &'static BTreeMap<String, String> {
     static BUNDLE: OnceLock<BTreeMap<String, String>> = OnceLock::new();
@@ -63,67 +63,67 @@ pub(crate) fn worker_bundle() -> &'static BTreeMap<String, String> {
         let mut files = BTreeMap::new();
         files.insert(
             "chat_worker.py".to_string(),
-            include_str!("../../../electron/chat_worker.py").to_string(),
+            include_str!("../../../workers/chat_worker.py").to_string(),
         );
         files.insert(
             "chat_runtime.py".to_string(),
-            include_str!("../../../electron/chat_runtime.py").to_string(),
+            include_str!("../../../workers/chat_runtime.py").to_string(),
         );
         files.insert(
             "chat_protocol.py".to_string(),
-            include_str!("../../../electron/chat_protocol.py").to_string(),
+            include_str!("../../../workers/chat_protocol.py").to_string(),
         );
         files.insert(
             "chat_journal.py".to_string(),
-            include_str!("../../../electron/chat_journal.py").to_string(),
+            include_str!("../../../workers/chat_journal.py").to_string(),
         );
         files.insert(
             "chat_adapters.py".to_string(),
-            include_str!("../../../electron/chat_adapters.py").to_string(),
+            include_str!("../../../workers/chat_adapters.py").to_string(),
         );
         files.insert(
             "chat-protocol.json".to_string(),
-            include_str!("../../../electron/chat-protocol.json").to_string(),
+            include_str!("../../../workers/chat-protocol.json").to_string(),
         );
         files.insert(
             "chat_format.py".to_string(),
-            include_str!("../../../electron/chat_format.py").to_string(),
+            include_str!("../../../workers/chat_format.py").to_string(),
         );
         files.insert(
             "chat_codex.py".to_string(),
-            include_str!("../../../electron/chat_codex.py").to_string(),
+            include_str!("../../../workers/chat_codex.py").to_string(),
         );
         files.insert(
             "chat_codex_schema.py".to_string(),
-            include_str!("../../../electron/chat_codex_schema.py").to_string(),
+            include_str!("../../../workers/chat_codex_schema.py").to_string(),
         );
         files.insert(
             "chat-codex-schema.json".to_string(),
-            include_str!("../../../electron/chat-codex-schema.json").to_string(),
+            include_str!("../../../workers/chat-codex-schema.json").to_string(),
         );
         files.insert(
             "chat_antigravity.py".to_string(),
-            include_str!("../../../electron/chat_antigravity.py").to_string(),
+            include_str!("../../../workers/chat_antigravity.py").to_string(),
         );
         files.insert(
             "chat_antigravity_cli.py".to_string(),
-            include_str!("../../../electron/chat_antigravity_cli.py").to_string(),
+            include_str!("../../../workers/chat_antigravity_cli.py").to_string(),
         );
         files.insert(
             "chat_claude.py".to_string(),
-            include_str!("../../../electron/chat_claude.py").to_string(),
+            include_str!("../../../workers/chat_claude.py").to_string(),
         );
         files.insert(
             "chat_claude_history.py".to_string(),
-            include_str!("../../../electron/chat_claude_history.py").to_string(),
+            include_str!("../../../workers/chat_claude_history.py").to_string(),
         );
         files.insert(
             "chat_launcher.py".to_string(),
-            include_str!("../../../electron/chat_launcher.py").to_string(),
+            include_str!("../../../workers/chat_launcher.py").to_string(),
         );
         files.insert(
             "chat_opencode.py".to_string(),
-            include_str!("../../../electron/chat_opencode.py").to_string(),
+            include_str!("../../../workers/chat_opencode.py").to_string(),
         );
         files
     })

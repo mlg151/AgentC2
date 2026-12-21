@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'electron'))
+sys.path.insert(0, str(ROOT / 'workers'))
 from chat_remote import CHAT_WORKER_FILES, chat_remote
 from chat_runtime import SDK_PACKAGES, runtime_python
 from chat_protocol import CONTRACT
@@ -24,7 +24,7 @@ class RuntimeTests(unittest.TestCase):
     def test_private_runtime_without_system_sdk_and_automatic_provider_setup(self):
         with tempfile.TemporaryDirectory(prefix='agentc2-runtime-') as temporary:
             directory = Path(temporary)
-            files = {name: (ROOT / 'electron' / name).read_text() for name in CHAT_WORKER_FILES}
+            files = {name: (ROOT / 'workers' / name).read_text() for name in CHAT_WORKER_FILES}
             health = None
             class Handler(BaseHTTPRequestHandler):
                 def log_message(self, *args):
