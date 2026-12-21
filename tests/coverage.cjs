@@ -83,6 +83,11 @@ assert.equal(baseline({ release: false, run: (args) => { assert.equal(args[1], '
     assert.ok((await convertBrowser([{ url: 'https://example.test/assets/app.js', source: 'module.exports = 1;\n', functions }], cwd))[path.join(cwd, 'dist/assets/app.js')]);
     assert.ok(await convertBrowser([{ url: `file://${cwd}/src/new.js`, source: 'module.exports = 1;\n', functions }], cwd));
     assert.equal(Object.keys(await convertBrowser([{ url: 'file:///outside.js' }, { url: 'https://example.test/@fs/outside.js', source: 'module.exports = 1;\n', functions }, { url: 'https://example.test/node_modules/x.js' }, { url: 'https://example.test/logo.png' }], cwd)).length, 0);
+    const traversalCwd = path.join(cwd, 'repo');
+    fs.mkdirSync(traversalCwd);
+    fs.writeFileSync(path.join(cwd, 'outside.js'), 'module.exports = 1;\n');
+    const traversalUrl = `https://example.test/@fs${traversalCwd}/%2E%2E%2Foutside.js`;
+    assert.equal(Object.keys(await convertBrowser([{ url: traversalUrl, source: 'module.exports = 1;\n', functions }], traversalCwd)).length, 0);
     await assert.rejects(convertBrowser([{ url: 'https://example.test/src/new.js' }], cwd), /Missing browser/);
     const nodeDir = path.join(cwd, 'coverage/node');
     fs.mkdirSync(nodeDir);
