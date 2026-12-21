@@ -20,7 +20,7 @@ assert.equal(baseline({ explicit: 'abc', release: false, run: () => assert.fail(
 assert.equal(baseline({ release: false, run: (args) => args[0] === 'merge-base' ? 'base\n' : assert.fail() }), 'base');
 assert.equal(baseline({ release: true, run: () => 'v0.4.16\n' }), 'v0.4.16');
 console.log('Coverage gate fixtures passed');
-const { convertBrowser, mergeReports, jacocoRecords } = require('../scripts/coverage-collect.cjs');
+const { convertBrowser, mergeReports, jacocoRecords, resolveBrowserFile } = require('../scripts/coverage-collect.cjs');
 assert.deepEqual(jacocoRecords('<report/>', '/repo'), {});
 const kotlin = jacocoRecords('<report><package name="com/agentc2"><sourcefile name="Policy.kt"><line nr="3" mi="0" ci="2" mb="1" cb="1"/></sourcefile></package></report>', '/repo', ['android/app/src/main/java/com/agentc2/Policy.kt']);
 assert.equal(kotlin['/repo/android/app/src/main/java/com/agentc2/Policy.kt'].s[3], 1);
@@ -29,6 +29,14 @@ assert.throws(() => jacocoRecords('<report><package name="x"><sourcefile name="M
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const windowsRoot = 'C:\\agentc2';
+const windowsFile = 'C:\\agentc2\\src\\new file.js';
+assert.equal(resolveBrowserFile('https://example.test/@fs/C:/agentc2/src/new%20file.js', windowsRoot, path.win32), windowsFile);
+assert.equal(resolveBrowserFile(windowsFile, windowsRoot, path.win32), windowsFile);
+assert.equal(resolveBrowserFile('file:///C:/agentc2/src/new%20file.js', windowsRoot, path.win32), windowsFile);
+assert.equal(resolveBrowserFile('https://example.test/@fs/C:%5Cagentc2%5Csrc%5Cnew%20file.js', windowsRoot, path.win32), windowsFile);
+assert.equal(resolveBrowserFile('https://example.test/@fs/C:/agentc2/src/%2E%2E/%2E%2E/outside.js', windowsRoot, path.win32), 'C:\\outside.js');
+assert.equal(resolveBrowserFile('https://example.test/@fs/home/matthew/repo/src/new%20file.js', '/home/matthew/repo', path.posix), '/home/matthew/repo/src/new file.js');
 const { execFileSync, spawnSync } = require('node:child_process');
 const { check, main: checkMain } = require('../scripts/coverage-check.cjs');
 const { collect, main: collectMain } = require('../scripts/coverage-collect.cjs');

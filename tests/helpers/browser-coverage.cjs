@@ -1,19 +1,13 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { fileURLToPath, pathToFileURL } = require('node:url');
+const { resolveBrowserFile } = require('../../scripts/coverage-collect.cjs');
 const root = path.resolve(__dirname, '../..');
 let sequence = 0;
 const contexts = new WeakSet();
 
-function localFile(url) {
-  if (path.isAbsolute(url)) return path.resolve(url);
-  let parsed;
-  try { parsed = new URL(url); } catch { return null; }
-  if (parsed.protocol === 'file:') return path.resolve(fileURLToPath(parsed));
-  if (!['http:', 'https:'].includes(parsed.protocol)) return null;
-  const relative = decodeURIComponent(parsed.pathname).replace(/^\//, '');
-  if (relative.startsWith('@fs/')) return path.resolve(relative.slice(3));
-  return path.resolve(root, relative.startsWith('assets/') ? `dist/${relative}` : relative);
+function localFile(url, pathModule = path, rootDirectory = root) {
+  return resolveBrowserFile(url, rootDirectory, pathModule, 'dist');
 }
 
 function normalize(entries) {
