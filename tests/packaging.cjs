@@ -1,6 +1,10 @@
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { packageNative } = require('../scripts/package-native.cjs');
+const { signLinuxPackages } = require('../scripts/sign-linux-packages.cjs');
 
 // Inspect the actual child environment and electron-builder's certificate lookup,
 // without requiring certificates, a keychain, or a macOS machine.
@@ -47,3 +51,39 @@ for (const requirement of [...FpmTarget.prototype.getDefaultDepends('deb'), 'tmu
   assert.ok(dependencies.includes(requirement), `Debian package must require ${requirement}`);
 }
 console.log('PASS Debian local-session requirements preserve Electron runtime dependencies');
+
+const linuxSigned = { ...process.env, LINUX_GPG_PRIVATE_KEY: 'fixture-private-key', LINUX_GPG_KEY_PASSWORD: 'fixture-password' };
+let linuxCalls = 0;
+assert.equal(packageNative(['--linux'], linuxSigned, (_file, args, options) => {
+  linuxCalls++;
+  if (linuxCalls === 2) {
+    assert.ok(args[0].endsWith('sign-linux-packages.cjs'));
+    assert.equal(options.env.LINUX_GPG_PRIVATE_KEY, 'fixture-private-key');
+  }
+  if (linuxCalls === 3) assert.ok(args[0].endsWith('record-package.cjs'));
+  return { status: 0 };
+}), 0);
+assert.equal(linuxCalls, 3, 'Signed Linux packages are signed before signature reporting');
+
+const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-linux-signing-'));
+try {
+  fs.writeFileSync(path.join(directory, 'fixture.AppImage'), 'fixture');
+  fs.writeFileSync(path.join(directory, 'fixture.deb'), 'fixture');
+  const calls = [];
+  const result = signLinuxPackages({ directory, env: linuxSigned, execute: (file, args, options) => {
+    calls.push({ file, args, options });
+    return { status: 0, stderr: '' };
+  } });
+  assert.equal(result.signed, true);
+  assert.equal(result.files.length, 2);
+  assert.equal(calls.length, 5, 'Import once, then sign and verify each package');
+  assert.equal(calls[0].options.input, 'fixture-private-key');
+  for (const call of calls) {
+    assert.equal(call.file, 'gpg');
+    assert.equal(call.options.env.LINUX_GPG_PRIVATE_KEY, undefined);
+    assert.equal(call.options.env.LINUX_GPG_KEY_PASSWORD, undefined);
+  }
+  assert.ok(calls.some((call) => call.args.includes('--detach-sign')));
+  assert.equal(calls.filter((call) => call.args.includes('--verify')).length, 2);
+} finally { fs.rmSync(directory, { recursive: true, force: true }); }
+console.log('PASS credential-free Linux detached-signature orchestration and secret isolation');

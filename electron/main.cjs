@@ -179,7 +179,7 @@ app.whenReady().then(async () => {
     if (quitting || !mainWindow || mainWindow.isDestroyed()) throw new Error('Main window is unavailable');
     showWindow(); send('overwatch:selected', key);
   });
-  handle('state:get', () => ({ ...service.store.data, peerEpoch }));
+  handle('state:get', () => ({ ...service.store.data, peerEpoch, onboardingRequired: service.store.data.onboardingComplete === false }));
   const assertPeerEpoch = (epoch) => { if (epoch !== peerEpoch) throw new Error('Desktop sync updated this workspace. Review the latest state before saving.'); };
   handle('peer-sync:status', () => peerSync.status());
   handle('peer-sync:save', (input) => peerSync.configure(input));
@@ -188,6 +188,9 @@ app.whenReady().then(async () => {
   handle('peer-sync:revoke', (id) => peerSync.revoke(id));
   handle('peer-sync:pull-tabs', (id) => peerSync.pullTabs(id));
   handle('settings:save', (input, epoch) => { assertPeerEpoch(epoch); return service.saveSettings(input); });
+  handle('onboarding:discover', () => service.onboarding.discover());
+  handle('onboarding:verify', (hosts) => service.onboarding.verify(hosts));
+  handle('onboarding:complete', () => service.completeOnboarding());
   handle('oporder:preview', (order) => service.previewOpOrder(order));
   handle('oporder:enroll', (order, revision) => service.enrollOpOrder(order, revision));
   handle('sitrep:preview', (input) => service.previewSitrep(desktop, input));

@@ -201,6 +201,11 @@
       "group": "core"
     },
     {
+      "id": "onboarding",
+      "file": "tests/onboarding.cjs",
+      "group": "core"
+    },
+    {
       "id": "remote-boundaries-python",
       "file": "tests/remote-boundaries.py",
       "group": "linux-python"

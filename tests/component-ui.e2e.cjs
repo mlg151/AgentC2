@@ -263,6 +263,41 @@ async function projectOrders(page) {
   await page.getByRole('button', { name: 'Remove', exact: true }).click(); await page.getByText('Create an OpOrder to enroll a project.', { exact: true }).waitFor(); assert.deepEqual(current.opOrders, []); await close(page);
 }
 
+async function onboarding(page) {
+  const local = { id: 'local', kind: 'local', name: 'This computer', target: 'localhost', port: 22, enabled: true, autoForward: false };
+  const remote = { id: 'ssh-alpha', kind: 'ssh', name: 'Alpha alias', target: 'alpha', port: 2222, enabled: true, autoForward: false };
+  let failed = false, saved, completed = false;
+  const report = (host) => ({ host, tmux: { status: 'ok', detail: 'tmux 3.4' }, python: { status: 'ok', version: '3.11.8' }, providers: [
+    { id: 'codex', commands: ['codex'], status: 'present', path: '/usr/bin/codex' },
+    { id: 'claude', commands: ['claude', 'claude3'], status: 'missing', path: null },
+    { id: 'antigravity', commands: ['agy'], status: 'missing', path: null },
+    { id: 'opencode', commands: ['opencode'], status: 'present', path: '/usr/bin/opencode' },
+  ] });
+  handlers.set('discoverOnboarding', async () => ({ local, hosts: [remote] }));
+  handlers.set('verifyOnboarding', async (hosts) => hosts.map((host) => failed && host.id === remote.id ? { ...report(host), error: 'unknown host key' } : report(host)));
+  handlers.set('saveSettings', async (input) => { saved = input; return input; });
+  handlers.set('completeOnboarding', async () => { completed = true; });
+  const props = { settings: settings() };
+  await mount(page, 'onboarding', props);
+  await page.getByText(/tmux: ready/).first().waitFor();
+  await page.getByText(/codex found/).first().waitFor();
+  await page.screenshot({ path: path.join(directory, 'onboarding-ready.png') });
+  failed = true;
+  await page.getByRole('button', { name: 'Check again', exact: true }).click();
+  await page.getByRole('alert').filter({ hasText: 'unknown host key' }).waitFor();
+  await page.screenshot({ path: path.join(directory, 'onboarding-failed.png') });
+  failed = false;
+  await page.getByRole('button', { name: 'Check again', exact: true }).click();
+  await page.getByText(/tmux: ready/).first().waitFor();
+  await page.getByRole('button', { name: 'Finish setup', exact: true }).click();
+  await page.getByText('Dialog closed', { exact: true }).waitFor();
+  assert.ok(saved.hosts.some((host) => host.target === 'alpha' && host.port === 2222));
+  await mount(page, 'onboarding', props);
+  await page.getByRole('button', { name: 'Skip for now', exact: true }).click();
+  await page.getByText('Dialog closed', { exact: true }).waitFor();
+  assert.equal(completed, true);
+}
+
 (async () => {
   try {
     fs.mkdirSync(directory, { recursive: true });
@@ -276,9 +311,9 @@ async function projectOrders(page) {
     await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/component-ui.html`);
     assert.equal(await page.title(), 'AgentC2 Component QA'); await page.getByRole('button', { name: 'Fixture focus anchor', exact: true }).waitFor();
     assert.equal(await page.locator('vite-error-overlay').count(), 0);
-    await history(page); await configuration(page); await remoteAccess(page); await peerSettings(page); await projectOrders(page); await commander(page); await commanderDraft(page);
+    await history(page); await configuration(page); await onboarding(page); await remoteAccess(page); await peerSettings(page); await projectOrders(page); await commander(page); await commanderDraft(page);
     await page.setViewportSize({ width: 960, height: 800 }); await mount(page, 'settings', { settings: settings() }); await page.screenshot({ path: path.join(directory, 'settings-narrow.png') }); await close(page);
     assert.deepEqual(errors, []);
-    console.log('PASS rendered history/search cancellation, settings persistence/error recovery, pairing/revocation, exact CENTCOM decisions/configuration/reset confirmation, focus restoration, and narrow layout');
+    console.log('PASS rendered onboarding discovery/retry/screenshots, history/search cancellation, settings persistence/error recovery, pairing/revocation, exact CENTCOM decisions/configuration/reset confirmation, focus restoration, and narrow layout');
   } finally { await browser?.close(); await server?.close(); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });
