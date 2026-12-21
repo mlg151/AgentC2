@@ -711,11 +711,12 @@ for label, role, action in json.loads(sys.argv[2]):
     const asset = `AgentC2-${version}-linux-x86_64.AppImage`;
     const sha512 = await appImageChecksum(packagePath);
     const size = statSync(packagePath).size;
+    const blockMapSize = readFileSync(packagePath).subarray(size - 4).readUInt32BE(0);
     let finishedDownloads = 0;
     const feed = http.createServer((request, response) => {
       const pathname = (request.url || '').split('?')[0];
       if (pathname === '/latest-linux.yml') {
-        response.end(JSON.stringify({ version, path: asset, sha512, files: [{ url: asset, size, sha512 }] }));
+        response.end(JSON.stringify({ version, path: asset, sha512, files: [{ url: asset, size, sha512, blockMapSize }] }));
       } else if (pathname === `/${asset}` && !request.headers.range) {
         response.writeHead(200, { 'Content-Length': size });
         response.once('finish', () => { finishedDownloads++; });

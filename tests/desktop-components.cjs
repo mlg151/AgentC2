@@ -45,6 +45,9 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   ]) { view = pane({ session: { pullRequest: { ...pullRequest, statusCheckRollup } } }); assert.match(view.text(view.tree), new RegExp(label)); view.close(); }
   for (const [exitCode, label] of [[0, 'Exited (0)'], [null, 'Exited (?)']]) { view = pane({ session: { state: 'exited', exitCode } }); assert.ok(view.text(view.tree).includes(label)); view.close(); }
   for (const worktreeOperation of ['operation', '']) { view = pane({ diffOpen: true, session: { worktreeOperation } }); if (worktreeOperation) assert.ok(view.component('DiffDrawer')); view.close(); }
+  api.githubRequest = async () => { throw new Error('offline'); };
+  view = pane({ session: { pullRequest } }); await view.flush();
+  assert.equal(view.find((node) => node.props?.['aria-label'] === 'Open pull request 7').props.href, pullRequest.url); view.close();
   let resolveGithub;
   api.githubRequest = () => new Promise((resolve) => { resolveGithub = resolve; });
   view = pane({ session: { pullRequest } }); view.close(); resolveGithub({ url: 'https://example.test/cancelled' }); await new Promise(setImmediate);
