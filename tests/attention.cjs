@@ -59,4 +59,7 @@ assert.equal(stale.store.data.attentionCursors[key].at, '2026-10-21T18:00:00.000
 const chatInput = fixture().attention.update([{ ...session, transport: 'chat', events: [{ id: 'input', kind: 'input', at: '2026-10-21T18:00:00Z' }] }]);
 assert.equal(chatInput[0].detail, 'The provider needs your input. Open chat to review the exact request.');
 for (const event of [{ kind: 'unsupported', id: 'one' }, { kind: 'completed', id: 3 }]) assert.deepEqual(fixture().attention.update([{ ...session, events: [event] }]), []);
-console.log('PASS legacy cursor migration, malformed/missing event timestamps, confirmed failure alerts, recent-only terminal prompts, structured lifecycle isolation, and idempotent request resolution');
+const acknowledged = fixture({ attention: [{ id: 'one', acknowledged: false }, { id: 'two', acknowledged: false }] });
+assert.deepEqual(acknowledged.attention.acknowledge('one').map((item) => item.acknowledged), [true, false]);
+assert.deepEqual(acknowledged.attention.acknowledge('all').map((item) => item.acknowledged), [true, true]);
+console.log('PASS legacy cursor migration, malformed/missing event timestamps, confirmed failure alerts, recent-only terminal prompts, structured lifecycle isolation, acknowledgment, and idempotent request resolution');

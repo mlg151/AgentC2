@@ -11,7 +11,8 @@ assert.equal(nextSchedule({ type: 'interval', minutes: 30 }, new Date('2026-01-0
 assert.equal(nextSchedule({ type: 'cron', expression: '*/15 * * * *' }, new Date('2026-01-01T00:07:00Z')).toISOString(), '2026-01-01T00:15:00.000Z');
 assert.equal(nextSchedule({ type: 'cron', expression: '0 2 * * *' }, new Date('2026-01-01T02:00:00Z')).toISOString(), '2026-01-02T02:00:00.000Z');
 assert.equal(nextSchedule({ type: 'cron', expression: '0 0 * * 0' }, new Date('2026-01-01T00:00:00Z')).toISOString(), '2026-01-04T00:00:00.000Z');
-for (const schedule of [{ type: 'interval', minutes: 0 }, { type: 'interval', minutes: 1.5 }, { type: 'cron', expression: '* * * *' }, { type: 'cron', expression: '61 * * * *' }, { type: 'cron', expression: '*/0 * * * *' }, { type: 'other' }]) assert.throws(() => validateSchedule(schedule));
+for (const schedule of [{ type: 'interval', minutes: 0 }, { type: 'interval', minutes: 1.5 }, { type: 'cron', expression: '* * * *' }, { type: 'cron', expression: '61 * * * *' }, { type: 'cron', expression: '*/0 * * * *' }, { type: 'cron', expression: 'x * * * *' }, { type: 'cron', expression: '5-2 * * * *' }, { type: 'other' }]) assert.throws(() => validateSchedule(schedule));
+assert.deepEqual(validateSchedule({ type: 'cron', expression: '5-10 * * * *' }), { type: 'cron', expression: '5-10 * * * *' });
 assert.deepEqual(validateSchedule({ type: 'cron', expression: ' 0   2 * * * ' }), { type: 'cron', expression: '0 2 * * *' });
 assert.equal(nextSchedule({ type: 'cron', expression: '0 0 29 2 *' }, new Date('2026-03-01T00:00:00Z')).toISOString(), '2028-02-29T00:00:00.000Z');
 assert.equal(nextSchedule({ type: 'cron', expression: '0 0 29 2 *' }, new Date('2096-03-01T00:00:00Z')).toISOString(), '2104-02-29T00:00:00.000Z');
@@ -144,6 +145,53 @@ async function reviewRegressions() {
     assert.ok(!storeA.data.attention.some((item) => item.signature?.startsWith('scheduled:') && item.kind === 'failed'));
   });
 
+  // A restart must not leave a crashed launch permanently active. A fresh
+  // marker is protected, while an expired marker becomes uncertain and can
+  // still be reconciled when its deterministic session appears.
+  await withStore(async (store) => {
+    let current = Date.parse('2026-01-01T00:00:00Z'), calls = 0;
+    const crashed = row('crashed-launch', { startedAt: new Date(current).toISOString(), launchId: 'c'.repeat(32), launching: true });
+    store.save('scheduledState', { nextRuns: { nightly: new Date(0).toISOString() }, runs: [crashed] });
+    const scheduler = schedulerFor(store, { now: () => current, create: async () => { calls++; return { name: 'hq-0123456789ab' }; } });
+    scheduler.observe([]);
+    assert.equal(scheduler.runs()[0].status, 'running', 'A fresh launch marker is not cleared unconditionally');
+    assert.equal(scheduler.runs()[0].launching, true);
+    current += 5 * 60_000 + 1;
+    scheduler.observe([]);
+    const recovered = scheduler.runs()[0];
+    assert.equal(recovered.status, 'uncertain');
+    assert.equal(recovered.retryBlocked, true);
+    assert.equal(recovered.launching, undefined);
+    assert.equal(recovered.launchLeaseUntil, undefined);
+    assert.ok(store.data.attention.some((item) => item.signature === `scheduled:${recovered.id}:uncertain`));
+    store.data.scheduledState.nextRuns.nightly = new Date(current - 1).toISOString();
+    await scheduler.runDue();
+    assert.equal(calls, 0, 'An interrupted launch is not replayed before reconciliation');
+    const name = managedNameForLaunch(crashed.launchId);
+    scheduler.observe([{ key: `host/tmux:${name}`, id: name, transport: 'terminal', state: 'exited', exitCode: 0, events: [] }]);
+    assert.equal(scheduler.runs()[0].status, 'completed');
+    store.data.scheduledState.nextRuns.nightly = new Date(current - 1).toISOString();
+    await scheduler.runDue();
+    assert.equal(calls, 1, 'A reconciled run permits the next schedule');
+  });
+
+  // An uncertain crashed job must not starve other eligible schedules.
+  await withStore(async (store) => {
+    const current = Date.parse('2026-01-01T00:00:00Z');
+    const crashed = row('crashed-later', { startedAt: new Date(current - 600000).toISOString(), launchId: 'd'.repeat(32), launching: true });
+    const later = { ...job, id: 'later', name: 'Later eligible job' };
+    store.save('settings', validateSettings({ ...base(), scheduledJobs: [job, later] }));
+    store.save('scheduledState', { nextRuns: { nightly: new Date(0).toISOString(), later: new Date(0).toISOString() }, runs: [crashed] });
+    const titles = [];
+    const scheduler = schedulerFor(store, { now: () => current, create: async (input) => { titles.push(input.title); return { name: 'hq-0123456789ab' }; } });
+    scheduler.observe([]);
+    await scheduler.runDue();
+    assert.equal(titles.length, 1);
+    assert.match(titles[0], /Later eligible job/);
+    assert.equal(scheduler.runs().find((run) => run.jobId === 'nightly').status, 'uncertain');
+    assert.equal(scheduler.runs().find((run) => run.jobId === 'later').status, 'running');
+  });
+
   // A lost create response is uncertain, is not retried, and can be reconciled
   // when the deterministic chat session appears in inventory.
   await withStore(async (store) => {
@@ -257,6 +305,42 @@ async function reviewRegressions() {
     await scheduler.runDue();
     assert.equal(calls, 1);
     assert.ok(scheduler.runs().some((run) => run.jobId === 'valid'));
+  });
+
+  // Lease renewal keeps a live cross-process launch protected, and schedule
+  // edits invalidate only the affected due entry.
+  await withStore(async (store) => {
+    const originalSetInterval = global.setInterval, originalClearInterval = global.clearInterval;
+    let heartbeat, cleared = 0, release, current = Date.parse('2026-01-01T00:00:00Z');
+    global.setInterval = (callback, delay) => {
+      heartbeat = callback;
+      assert.equal(delay, 100000);
+      return { unref() {} };
+    };
+    global.clearInterval = () => { cleared++; };
+    try {
+      const scheduler = schedulerFor(store, { now: () => current, create: () => new Promise((resolve) => { release = resolve; }) });
+      store.save('scheduledState', { nextRuns: { nightly: new Date(0).toISOString() }, runs: [] });
+      const running = scheduler.runDue();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(typeof heartbeat, 'function');
+      current += 1000;
+      heartbeat();
+      assert.equal(scheduler.runs()[0].launchLeaseUntil, new Date(current + 300000).toISOString());
+      release({ name: 'hq-0123456789ab' });
+      await running;
+      assert.equal(cleared, 1);
+    } finally { global.setInterval = originalSetInterval; global.clearInterval = originalClearInterval; }
+  });
+
+  await withStore(async (store) => {
+    let calls = 0;
+    const scheduler = schedulerFor(store, { create: async () => { calls++; return { name: 'hq-0123456789ab' }; } });
+    store.save('scheduledState', { nextRuns: { nightly: new Date(0).toISOString() }, runs: [] });
+    store.save('settings', validateSettings({ ...base(), scheduledJobs: [{ ...job, prompt: 'Changed prompt' }] }));
+    await scheduler.runDue();
+    assert.equal(calls, 0, 'A schedule edit must not run with stale admission state');
+    assert.notEqual(scheduler.state().nextRuns.nightly, new Date(0).toISOString());
   });
 
   // IDs which are also Object prototype properties must get own schedule entries.

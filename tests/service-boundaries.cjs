@@ -42,6 +42,13 @@ async function transport() {
   const fixture = serviceFixture(), { service } = fixture;
   try {
     assert.equal(service.hostId(), 'default');
+    const cyclic = { hostId: 'default' }; cyclic.self = cyclic;
+    await assert.rejects(service.github(cyclic), (error) => {
+      assert.equal(error.beforeMutation, true, 'Encoding failures precede remote dispatch');
+      assert.notEqual(error.uncertain, true);
+      return true;
+    });
+    assert.equal(fixture.calls.length, 0);
     for (const id of ['unknown', 'disabled']) assert.throws(() => service.hostId(id), /Host is unavailable/);
     for (const [hostId, message] of [['default', /SSH connection failed/], ['local', /Local execution failed/]]) {
       fixture.setHandler((request) => request.fail(1));
@@ -55,13 +62,41 @@ async function transport() {
     }
     fixture.setHandler((request) => { request.child.emit('error', Object.assign(Error('Python missing'), { code: 'ENOENT' })); request.child.emit('close', 1); });
     await assert.rejects(service.worktrees('local'), /Local execution requires Python/);
-    await assert.rejects(service.worktrees('default'), /Python missing/);
-    fixture.setHandler((request) => { request.child.stdin.emit('error', Error('Broken pipe')); request.child.stdout.emit('data', 'x'.repeat(20000001)); });
+    await assert.rejects(service.worktrees('default'), (error) => {
+      assert.match(error.message, /Python missing/);
+      assert.equal(error.uncertain, true, 'A post-dispatch child error is uncertain');
+      assert.notEqual(error.beforeMutation, true, 'A post-dispatch error must not look pre-spawn');
+      return true;
+    });
+    fixture.setHandler((request) => { request.child.stdout.emit('data', 'x'.repeat(20000001)); });
     await assert.rejects(service.worktrees('default'), /SSH connection failed/); assert.equal(fixture.calls.at(-1).kills, 1);
+    fixture.setHandler((request) => { request.child.stdin.emit('error', Error('Broken pipe')); });
+    await assert.rejects(service.worktrees('default'), (error) => {
+      assert.match(error.message, /Broken pipe/);
+      assert.equal(error.uncertain, true);
+      assert.notEqual(error.beforeMutation, true);
+      return true;
+    });
+    fixture.setHandler((request) => {
+      request.child.kill = () => { throw new Error('kill failed'); };
+      request.child.stdout.emit('data', 'x'.repeat(20000001));
+    });
+    await assert.rejects(service.worktrees('default'), (error) => {
+      assert.match(error.message, /kill failed/);
+      assert.equal(error.uncertain, true);
+      assert.notEqual(error.beforeMutation, true);
+      return true;
+    });
     fixture.setHandler(() => {});
     const timed = service.worktrees('default'); await new Promise((resolve) => setImmediate(resolve));
     const timer = [...fixture.timers.values()].find((timer) => timer.delay === 40000); assert.ok(timer); timer.callback();
-    await assert.rejects(timed, /Remote helper timed out after 40 seconds/); assert.equal(fixture.timers.size, 0);
+    await assert.rejects(timed, (error) => {
+      assert.match(error.message, /Remote helper timed out after 40 seconds/);
+      assert.equal(error.uncertain, true);
+      assert.notEqual(error.beforeMutation, true);
+      return true;
+    });
+    assert.equal(fixture.timers.size, 0);
     const largeSync = service.github({ hostId: 'default', fixture: 'x'.repeat(65000) });
     await new Promise((resolve) => setImmediate(resolve));
     const largeTimer = [...fixture.timers.values()].find((timer) => timer.delay === 120000);
@@ -254,6 +289,37 @@ async function permissionsAndDiffs() {
   } finally { fixture.close(); }
 }
 
+async function scheduledLaunchSafety() {
+  const job = { id: 'nightly', name: 'Nightly fixture', hostId: 'default', presetId: 'codex', prompt: 'Run the fixture checks.', enabled: true, schedule: { type: 'interval', minutes: 60 } };
+  const fixture = serviceFixture((store) => {
+    store.save('settings', { ...store.data.settings, scheduledJobs: [job] });
+    store.save('scheduledState', { nextRuns: { nightly: new Date(0).toISOString() }, runs: [] });
+  });
+  const { service } = fixture;
+  try {
+    service.chats.capabilities = async () => [{ provider: 'codex', status: 'supported' }];
+    let creates = 0;
+    fixture.setHandler((request) => {
+      if (request.payload.action === 'create') {
+        creates++;
+        request.child.emit('error', Object.assign(new Error('dispatch connection lost'), { code: 'EPIPE' }));
+        request.child.emit('close', 1);
+        return;
+      }
+      request.respond(request.payload.action === 'inventory' ? { user: 'fixture', sessions: [] } : {});
+    });
+    await service.scheduledJobs.runDue();
+    const run = service.scheduledJobs.runs()[0];
+    assert.equal(creates, 1);
+    assert.equal(run.status, 'uncertain');
+    assert.equal(run.retryBlocked, true);
+    assert.equal(run.launching, undefined);
+    service.store.data.scheduledState.nextRuns.nightly = new Date(0).toISOString();
+    await service.scheduledJobs.runDue();
+    assert.equal(creates, 1, 'A dispatch error must block another scheduled launch');
+  } finally { fixture.close(); }
+}
+
 async function settingsGuards() {
   const fixture = serviceFixture(), { service } = fixture;
   const current = () => structuredClone(service.store.data.settings);
@@ -285,4 +351,4 @@ async function settingsGuards() {
   } finally { fixture.close(); }
 }
 
-(async () => { await health(); await transport(); await previews(); await launchAdmission(); await permissionsAndDiffs(); await settingsGuards(); console.log('PASS service health coalescing/deltas/GPU freshness/channel evidence, reconnect uncertainty, scoped host/launch/permission/diff admission, active-view settings guards, child errors/exit races, bounded helper output/timeouts, embedded payloads, read-only cached previews, and bounded mixed chat/terminal history search'); })().catch((error) => { console.error(error); process.exitCode = 1; });
+(async () => { await health(); await transport(); await previews(); await launchAdmission(); await permissionsAndDiffs(); await scheduledLaunchSafety(); await settingsGuards(); console.log('PASS service health coalescing/deltas/GPU freshness/channel evidence, reconnect uncertainty, scoped host/launch/permission/diff admission, active-view settings guards, child errors/exit races, bounded helper output/timeouts, embedded payloads, read-only cached previews, bounded mixed chat/terminal history search, and scheduled dispatch retry protection'); })().catch((error) => { console.error(error); process.exitCode = 1; });

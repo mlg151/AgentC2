@@ -4,6 +4,7 @@ const { updateAttention } = require('./attention.cjs');
 const ID = /^[a-zA-Z0-9_-]{1,80}$/;
 const PROVIDERS = ['codex', 'claude', 'antigravity', 'opencode'];
 const MINUTE = 60_000;
+const LAUNCH_LEASE_MS = 5 * MINUTE;
 
 function text(value, max = 4096) {
   if (typeof value !== 'string' || value.length > max || value.includes('\0')) throw new Error('Invalid scheduled job text');
@@ -105,8 +106,8 @@ function validateScheduledState(value) {
     entries.push([id, at]);
   }
   const runs = value.runs.map((run) => {
-    if (!run || typeof run !== 'object' || Array.isArray(run) || !ID.test(run.id) || !ID.test(run.jobId) || !ID.test(run.hostId) || !PROVIDERS.includes(run.provider) || !['running', 'unknown', 'uncertain', 'completed', 'failed'].includes(run.status) || !validDate(run.startedAt) || (run.finishedAt !== null && !validDate(run.finishedAt)) || (run.exitCode !== null && (!Number.isInteger(run.exitCode) || run.exitCode < 0 || run.exitCode > 255)) || (run.durationMs !== null && (!Number.isSafeInteger(run.durationMs) || run.durationMs < 0)) || (run.sessionKey !== null && (typeof run.sessionKey !== 'string' || run.sessionKey.length > 300)) || (run.launchId !== undefined && !/^[a-f0-9]{32}$/.test(run.launchId)) || (run.retryBlocked !== undefined && typeof run.retryBlocked !== 'boolean') || (run.launching !== undefined && typeof run.launching !== 'boolean')) throw new Error('Invalid saved scheduled job run');
-    return { id: run.id, jobId: run.jobId, jobName: text(run.jobName, 100), hostId: run.hostId, provider: run.provider, sessionKey: run.sessionKey, status: run.status, exitCode: run.exitCode, startedAt: run.startedAt, finishedAt: run.finishedAt, durationMs: run.durationMs, error: text(run.error || '', 500), ...(run.launchId === undefined ? {} : { launchId: run.launchId }), ...(run.retryBlocked ? { retryBlocked: true } : {}), ...(run.launching ? { launching: true } : {}) };
+    if (!run || typeof run !== 'object' || Array.isArray(run) || !ID.test(run.id) || !ID.test(run.jobId) || !ID.test(run.hostId) || !PROVIDERS.includes(run.provider) || !['running', 'unknown', 'uncertain', 'completed', 'failed'].includes(run.status) || !validDate(run.startedAt) || (run.finishedAt !== null && !validDate(run.finishedAt)) || (run.exitCode !== null && (!Number.isInteger(run.exitCode) || run.exitCode < 0 || run.exitCode > 255)) || (run.durationMs !== null && (!Number.isSafeInteger(run.durationMs) || run.durationMs < 0)) || (run.sessionKey !== null && (typeof run.sessionKey !== 'string' || run.sessionKey.length > 300)) || (run.launchId !== undefined && !/^[a-f0-9]{32}$/.test(run.launchId)) || (run.retryBlocked !== undefined && typeof run.retryBlocked !== 'boolean') || (run.launching !== undefined && typeof run.launching !== 'boolean') || (run.launchLeaseUntil !== undefined && !validDate(run.launchLeaseUntil))) throw new Error('Invalid saved scheduled job run');
+    return { id: run.id, jobId: run.jobId, jobName: text(run.jobName, 100), hostId: run.hostId, provider: run.provider, sessionKey: run.sessionKey, status: run.status, exitCode: run.exitCode, startedAt: run.startedAt, finishedAt: run.finishedAt, durationMs: run.durationMs, error: text(run.error || '', 500), ...(run.launchId === undefined ? {} : { launchId: run.launchId }), ...(run.retryBlocked ? { retryBlocked: true } : {}), ...(run.launching ? { launching: true, ...(run.launchLeaseUntil ? { launchLeaseUntil: run.launchLeaseUntil } : {}) } : {}) };
   });
   if (runs.filter((run) => !activeRun(run)).length > 200) throw new Error('Invalid saved scheduled job state');
   // Object.fromEntries creates own data properties, including for __proto__.
@@ -167,16 +168,29 @@ function createScheduledJobs({ store, events, create, inventory, getHost, now = 
   }
   function newRun(job, startedMs) {
     const preset = store.data.settings.presets.find((item) => item.id === job.presetId);
-    return { id: crypto.randomUUID(), jobId: job.id, jobName: job.name, hostId: job.hostId, provider: preset?.provider || 'codex', sessionKey: null, status: 'running', exitCode: null, startedAt: new Date(startedMs).toISOString(), finishedAt: null, durationMs: null, error: '', launchId: crypto.randomBytes(16).toString('hex'), launching: true };
+    return { id: crypto.randomUUID(), jobId: job.id, jobName: job.name, hostId: job.hostId, provider: preset?.provider || 'codex', sessionKey: null, status: 'running', exitCode: null, startedAt: new Date(startedMs).toISOString(), finishedAt: null, durationMs: null, error: '', launchId: crypto.randomBytes(16).toString('hex'), launching: true, launchLeaseUntil: new Date(startedMs + LAUNCH_LEASE_MS).toISOString() };
   }
   function finishLaunch(run, status, cause) {
     const finishedMs = now(), error = String(cause?.message || cause).slice(0, 500);
-    const updated = updateRun(run.id, { status, exitCode: null, finishedAt: new Date(finishedMs).toISOString(), durationMs: Math.max(0, finishedMs - Date.parse(run.startedAt)), error, retryBlocked: status === 'uncertain' ? true : undefined, launching: false }, true);
+    const updated = updateRun(run.id, { status, exitCode: null, finishedAt: new Date(finishedMs).toISOString(), durationMs: Math.max(0, finishedMs - Date.parse(run.startedAt)), error, retryBlocked: status === 'uncertain' ? true : undefined, launching: false, launchLeaseUntil: undefined }, true);
     if (updated) notifyOutcome(updated, status, error);
   }
   async function runJob(job, run) {
     if (flights.has(job.id)) return;
     flights.add(job.id);
+    const heartbeat = setInterval(() => {
+      if (!flights.has(job.id)) return;
+      updateState((current) => {
+        let found = false;
+        const runs = current.runs.map((item) => {
+          if (item.id !== run.id || !item.launching) return item;
+          found = true;
+          return { ...item, launchLeaseUntil: new Date(now() + LAUNCH_LEASE_MS).toISOString() };
+        });
+        return found ? { ...current, runs } : null;
+      });
+    }, LAUNCH_LEASE_MS / 3);
+    heartbeat.unref?.();
     try {
       let preset;
       try {
@@ -189,12 +203,12 @@ function createScheduledJobs({ store, events, create, inventory, getHost, now = 
       try {
         const created = await create({ provider: preset.provider, presetId: job.presetId, hostId: job.hostId, cwd: preset.cwd, title: `${job.name} · ${run.startedAt}`, instructions: job.prompt, launchId: run.launchId });
         if (!created?.name || !/^hq-[a-f0-9]{12}$/.test(created.name)) throw new Error('Remote launch did not return a managed session');
-        updateRun(run.id, { sessionKey: `${job.hostId}/tmux:${created.name}`, launching: false }, true);
+        updateRun(run.id, { sessionKey: `${job.hostId}/tmux:${created.name}`, launching: false, launchLeaseUntil: undefined }, true);
       } catch (cause) {
         const uncertain = cause?.uncertain === true || !cause?.beforeMutation;
         finishLaunch(run, uncertain ? 'uncertain' : 'failed', cause);
       }
-    } finally { flights.delete(job.id); }
+    } finally { clearInterval(heartbeat); flights.delete(job.id); }
   }
   async function runDue() {
     if (tick) return tick;
@@ -252,20 +266,30 @@ function createScheduledJobs({ store, events, create, inventory, getHost, now = 
         const expectedKey = expectedName ? `${run.hostId}/tmux:${expectedName}` : null;
         let session = run.sessionKey ? fresh.find((item) => item.key === run.sessionKey) : expectedKey ? fresh.find((item) => item.key === expectedKey || item.id === expectedName) : null;
         if (!session && ((run.sessionKey && sessions.some((item) => item.key === run.sessionKey && item.stale)) || (expectedName && sessions.some((item) => item.stale && (item.key === expectedKey || item.id === expectedName))))) return run;
+        // A live owner renews this lease while create is pending. Only an
+        // expired marker without a local flight is safe to recover after a
+        // restart; a peer's fresh marker remains protected.
+        const leaseEnds = run.launchLeaseUntil ? Date.parse(run.launchLeaseUntil) : Date.parse(run.startedAt) + LAUNCH_LEASE_MS;
+        const staleLaunch = run.launching === true && currentMs >= leaseEnds && !flights.has(run.jobId);
+        if (!session && staleLaunch) {
+          const recovered = { ...run, status: 'uncertain', exitCode: null, finishedAt: new Date(currentMs).toISOString(), durationMs: Math.max(0, currentMs - Date.parse(run.startedAt)), error: 'Scheduled launch was interrupted; inspect the session inventory before retrying', retryBlocked: true, launching: false, launchLeaseUntil: undefined };
+          finished.push(recovered); changed = true;
+          return recovered;
+        }
         // The persisted flight marker, like the launch ID fallback for older
         // state, prevents another process from treating an in-flight create as
         // a confirmed absence. Session evidence still reconciles the run.
-        const launchInFlight = run.launching === true || (flights.has(run.jobId) && ['running', 'unknown'].includes(run.status)) || (run.status === 'running' && !run.sessionKey && run.launchId);
+        const launchInFlight = !staleLaunch && (run.launching === true || (flights.has(run.jobId) && ['running', 'unknown'].includes(run.status)) || (run.status === 'running' && !run.sessionKey && run.launchId));
         if (!session && launchInFlight && !['uncertain', 'failed'].includes(run.status)) return run;
         if (!session && ['uncertain', 'failed'].includes(run.status)) return run;
         if (!session) {
-          const failed = { ...run, status: 'failed', exitCode: null, finishedAt: new Date(currentMs).toISOString(), durationMs: Math.max(0, currentMs - Date.parse(run.startedAt)), error: 'Scheduled run has no session in the latest inventory; inspect before retrying', retryBlocked: true, launching: false };
+          const failed = { ...run, status: 'failed', exitCode: null, finishedAt: new Date(currentMs).toISOString(), durationMs: Math.max(0, currentMs - Date.parse(run.startedAt)), error: 'Scheduled run has no session in the latest inventory; inspect before retrying', retryBlocked: true, launching: false, launchLeaseUntil: undefined };
           finished.push(failed); changed = true;
           return failed;
         }
         let currentRun = run;
-        if (!run.sessionKey || run.status === 'failed' || run.status === 'uncertain' || (run.status === 'unknown' && session.state !== 'exited')) {
-          currentRun = { ...run, sessionKey: session.key, status: 'running', retryBlocked: undefined, error: '', finishedAt: null, durationMs: null };
+        if (!run.sessionKey || run.launching || run.status === 'failed' || run.status === 'uncertain' || (run.status === 'unknown' && session.state !== 'exited')) {
+          currentRun = { ...run, sessionKey: session.key, status: 'running', retryBlocked: undefined, error: '', finishedAt: null, durationMs: null, launching: false, launchLeaseUntil: undefined };
           changed = true;
         }
         let outcome = null;
@@ -280,11 +304,11 @@ function createScheduledJobs({ store, events, create, inventory, getHost, now = 
         if (!outcome) return currentRun;
         if (outcome.status === 'unknown') {
           if (currentRun === run && run.status === 'unknown' && run.error === outcome.error && run.retryBlocked) return run;
-          const unknownRun = { ...currentRun, ...outcome, finishedAt: null, durationMs: null, retryBlocked: true, launching: false };
+          const unknownRun = { ...currentRun, ...outcome, finishedAt: null, durationMs: null, retryBlocked: true, launching: false, launchLeaseUntil: undefined };
           finished.push(unknownRun); changed = true;
           return unknownRun;
         }
-        const finishedRun = { ...currentRun, ...outcome, finishedAt: new Date(currentMs).toISOString(), durationMs: Math.max(0, currentMs - Date.parse(currentRun.startedAt)), error: outcome.status === 'failed' ? outcome.error || (currentRun.status === 'unknown' ? 'Provider reported a failed turn' : currentRun.error) || 'Provider reported a failed turn' : '', retryBlocked: undefined, launching: false };
+        const finishedRun = { ...currentRun, ...outcome, finishedAt: new Date(currentMs).toISOString(), durationMs: Math.max(0, currentMs - Date.parse(currentRun.startedAt)), error: outcome.status === 'failed' ? outcome.error || (currentRun.status === 'unknown' ? 'Provider reported a failed turn' : currentRun.error) || 'Provider reported a failed turn' : '', retryBlocked: undefined, launching: false, launchLeaseUntil: undefined };
         finished.push(finishedRun); changed = true;
         return finishedRun;
       });

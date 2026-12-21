@@ -164,6 +164,13 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
   function markBeforeMutation(cause) {
     if (cause && typeof cause === 'object') cause.beforeMutation = true;
   }
+  function markUncertain(cause) {
+    if (cause && typeof cause === 'object') {
+      cause.uncertain = true;
+      delete cause.beforeMutation;
+    }
+    return cause;
+  }
 
   async function runRemote(payload, hostId) {
     let host;
@@ -174,16 +181,20 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
       payload = assertDispatchScope(getHost(hostId), payload, store.data.settings);
     } catch (cause) { markBeforeMutation(cause); throw cause; }
     return new Promise((resolve, reject) => {
-      const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
-      // Windows limits the complete CreateProcess command line to 32767 UTF-16
-      // characters. Leave room for executable, SSH/WSL arguments, and quoting.
-      const embedded = encoded.length > (process.platform === 'win32' ? 24000 : 60000);
-      const execution = host.kind === 'local' ? localCommand('python3', ['-', ...(embedded ? [] : [encoded])]) : { binary: SSH_BINARY, args: [...sshArgs(host), host.target, 'python3', '-', ...(embedded ? [] : [encoded])], env: process.env };
-      const child = spawn(execution.binary, execution.args, {
-        windowsHide: true,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        env: execution.env,
-      });
+      let child, execution, encoded, embedded;
+      let dispatched = false;
+      try {
+        encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
+        // Windows limits the complete CreateProcess command line to 32767 UTF-16
+        // characters. Leave room for executable, SSH/WSL arguments, and quoting.
+        embedded = encoded.length > (process.platform === 'win32' ? 24000 : 60000);
+        execution = host.kind === 'local' ? localCommand('python3', ['-', ...(embedded ? [] : [encoded])]) : { binary: SSH_BINARY, args: [...sshArgs(host), host.target, 'python3', '-', ...(embedded ? [] : [encoded])], env: process.env };
+        child = spawn(execution.binary, execution.args, {
+          windowsHide: true,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          env: execution.env,
+        });
+      } catch (cause) { markBeforeMutation(cause); reject(cause); return; }
       let output = '';
       let errors = '';
       let settled = false;
@@ -191,36 +202,57 @@ function createService({ directory, home, specopsDirectory, centcomDirectory }) 
       // context. Keep them bounded without treating them as short SSH probes.
       const deadlineMs = payload.request?.prepareProvider ? 330000 : payload.action === 'cleanup_delete' && payload.provider === 'antigravity' ? 300000 : embedded ? 120000 : 40000;
       let timedOut = false;
-      const timeout = setTimeout(() => { timedOut = true; child.kill(); }, deadlineMs);
+      function killChild() {
+        try { child.kill(); }
+        catch (cause) {
+          if (settled) return;
+          settled = true; clearTimeout(timeout);
+          reject(markUncertain(cause));
+        }
+      }
+      const timeout = setTimeout(() => { timedOut = true; killChild(); }, deadlineMs);
 
       child.stdout.on('data', (chunk) => {
         output += chunk.toString();
-        if (output.length > 20_000_000) child.kill();
+        if (output.length > 20_000_000) killChild();
       });
       child.stderr.on('data', (chunk) => { errors += chunk.toString(); });
-      child.stdin.on('error', () => {});
+      child.stdin.on('error', (error) => {
+        if (settled) return;
+        settled = true; clearTimeout(timeout);
+        if (dispatched) markUncertain(error); else markBeforeMutation(error);
+        reject(error);
+      });
       child.on('error', (error) => {
         if (!settled) {
           settled = true; clearTimeout(timeout);
           const failure = host.kind === 'local' && error.code === 'ENOENT' ? new Error('Local execution requires Python 3.10+ and tmux. Install them on this computer (inside the default WSL distribution on Windows), then retry.', { cause: error }) : error;
-          markBeforeMutation(failure); reject(failure);
+          if (dispatched) markUncertain(failure);
+          else markBeforeMutation(failure);
+          reject(failure);
         }
       });
       child.on('close', (code) => {
         if (settled) return;
         settled = true;
         clearTimeout(timeout);
-        if (timedOut) return reject(new Error(`Remote helper timed out after ${deadlineMs / 1000} seconds; command delivery is unconfirmed. Inspect state before resubmitting.`));
-        if (code !== 0) return reject(new Error(errors.trim() || (host.kind === 'local' ? 'Local execution failed. Install Python 3 and tmux (inside the default WSL distribution on Windows).' : 'SSH connection failed')));
+        if (timedOut) return reject(markUncertain(new Error(`Remote helper timed out after ${deadlineMs / 1000} seconds; command delivery is unconfirmed. Inspect state before resubmitting.`)));
+        if (code !== 0) return reject(markUncertain(new Error(errors.trim() || (host.kind === 'local' ? 'Local execution failed. Install Python 3 and tmux (inside the default WSL distribution on Windows).' : 'SSH connection failed'))));
         try {
           const response = JSON.parse(output.trim());
-          if (!response.ok) return reject(new Error(response.error || 'Remote action failed'));
+          if (!response.ok) return reject(markUncertain(new Error(response.error || 'Remote action failed')));
           resolve(response.result);
         } catch (error) {
-          reject(new Error(`Invalid response from remote host: ${error.message}`));
+          reject(markUncertain(new Error(`Invalid response from remote host: ${error.message}`)));
         }
       });
-      child.stdin.end(embedded ? `AGENTC2_PAYLOAD_B64 = '${encoded}'\n${helperSource}` : helperSource);
+      dispatched = true;
+      try { child.stdin.end(embedded ? `AGENTC2_PAYLOAD_B64 = '${encoded}'\n${helperSource}` : helperSource); }
+      catch (cause) {
+        if (settled) return;
+        settled = true; clearTimeout(timeout);
+        reject(markUncertain(cause));
+      }
     });
   }
 

@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { Store, defaults, validateSettings, validateWorkspace } = require('../electron/config.cjs');
+const { Store, defaults, validateSettings, validateWorkspace, resolveRoeProfile, validateRoeLaunch, validateSessionTitle } = require('../electron/config.cjs');
 
 assert.deepEqual(validateWorkspace({ tabs: [], metadata: {}, situation: { collapsedGroups: ['host:alpha', 'host:alpha', 'repo:fixture'] } }).situation.collapsedGroups, ['host:alpha', 'repo:fixture']);
 assert.equal(validateWorkspace({ tabs: [], metadata: {}, situation: { groupBy: 'repository' } }).situation.groupBy, 'repository', 'Repository grouping must survive normalization and save');
@@ -10,6 +10,23 @@ const base = () => ({ ...defaults(), hosts: [{ id: 'host', name: 'Fixture', targ
 const order = () => ({ version: 1, id: 'order', hostId: 'host', repository: '/repository', enabled: false, instructions: '', overrides: {}, mcp: [] });
 const server = () => ({ name: 'fixture', transport: 'stdio', command: 'fixture', providers: ['codex'] });
 const rejectsSettings = (input, message) => assert.throws(() => validateSettings(input), message);
+const cleanupPolicy = { hostId: 'host', provider: 'codex', enabled: true, days: 30 };
+assert.deepEqual(validateSettings({ ...base(), cleanup: [cleanupPolicy] }).cleanup, [cleanupPolicy]);
+for (const cleanup of [[{ ...cleanupPolicy, hostId: 'missing' }], [{ ...cleanupPolicy, provider: 'other' }], [{ ...cleanupPolicy, enabled: 1 }], [{ ...cleanupPolicy, days: 0 }], [cleanupPolicy, cleanupPolicy]]) rejectsSettings({ ...base(), cleanup }, /Cleanup policies/);
+assert.equal(validateSettings({ ...base(), roe: { version: 1, hostDefaults: { host: 'gated' } } }).roe.hostDefaults.host, 'gated');
+for (const roe of [{ version: 2, hostDefaults: {} }, { version: 1, hostDefaults: { missing: 'full' } }, { version: 1, hostDefaults: { host: 'invalid' } }]) rejectsSettings({ ...base(), roe }, /Rules of Engagement/);
+const roePreset = { roeProfile: 'gated', fullPermissions: true };
+assert.equal(resolveRoeProfile({ roe: { hostDefaults: { host: 'full' } } }, 'host', roePreset), 'gated');
+assert.equal(resolveRoeProfile({ roe: { hostDefaults: { host: 'full' } } }, 'host', roePreset, 'provider-default'), 'provider-default');
+assert.equal(resolveRoeProfile({}, 'host', { fullPermissions: false }), 'provider-default');
+assert.equal(resolveRoeProfile({}, 'host', { fullPermissions: true }), 'full');
+assert.throws(() => resolveRoeProfile({}, 'host', roePreset, 'invalid'), /Rules of Engagement/);
+assert.doesNotThrow(() => validateRoeLaunch('codex', { command: 'codex', args: '' }, 'full'));
+assert.throws(() => validateRoeLaunch('terminal', {}, 'gated'), /no verified/);
+assert.throws(() => validateRoeLaunch('codex', { command: 'custom', args: '' }, 'gated'), /standard provider/);
+assert.throws(() => validateRoeLaunch('codex', { command: 'codex', args: '--dangerously-bypass-approvals' }, 'gated'), /standard provider/);
+assert.equal(validateSessionTitle('  Fixture title  '), 'Fixture title');
+for (const title of ['', 'x'.repeat(101), 'bad\u0000title']) assert.throws(() => validateSessionTitle(title), /session title/);
 
 for (const input of [null, {}, { hosts: [], presets: [] }, { hosts: Array(31).fill({}), presets: [] }, { hosts: [{}], presets: null }, { hosts: [{}], presets: Array(101).fill({}) }]) rejectsSettings(input, /Configure between/);
 for (const change of [{ name: 1 }, { name: 'x'.repeat(101) }, { name: 'bad\0' }]) rejectsSettings({ ...base(), hosts: [{ ...base().hosts[0], ...change }] }, /configuration text/);
@@ -69,6 +86,23 @@ try {
   assert.equal(sanitized.data.exercises.length, 1); assert.deepEqual(sanitized.data.flashResolved, ['b'.repeat(32)]);
   assert.deepEqual(Object.keys(sanitized.data.loopState), ['host/tmux:hq-123456abcdef']); assert.deepEqual(Object.keys(sanitized.data.opOrderConflicts), ['order']);
   for (const value of [[], 'text']) { const store = reopen({ exercises: value, flashResolved: value, loopState: value, opOrderConflicts: value }); assert.deepEqual(store.data.loopState, {}); assert.deepEqual(store.data.opOrderConflicts, {}); }
+  const migratedStore = reopen({ settings: { ...base(), presets: base().presets.filter((preset) => preset.provider !== 'opencode') }, openCodePresetMigrated: false });
+  assert.equal(migratedStore.data.openCodePresetMigrated, true);
+  assert.ok(migratedStore.data.settings.presets.some((preset) => preset.provider === 'opencode'));
+  const unreadable = reopen();
+  fs.writeFileSync(file, 'not json');
+  unreadable.save('notifications', true);
+  assert.equal(unreadable.data.notifications, true, 'An unreadable external file must not discard cached updates');
+  const locked = reopen();
+  const lock = locked.file + '.commit.lock';
+  fs.writeFileSync(lock, '');
+  const old = new Date(Date.now() - 11000);
+  fs.utimesSync(lock, old, old);
+  locked.save('notifications', false);
+  assert.equal(locked.data.notifications, false, 'A stale commit lock is recovered');
+  const pinned = reopen();
+  assert.equal(pinned.setSessionPinned('host/tmux:one', true), true);
+  assert.equal(pinned.data.workspace.metadata['host/tmux:one'].pinned, true);
   const store = reopen();
   for (const [host, sessions] of [['bad!', []], ['host', {}]]) assert.throws(() => store.cacheUnits(host, sessions), /host inventory/);
   store.cacheUnits('host', [chat]);
