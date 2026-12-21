@@ -36,7 +36,7 @@ async function until(check, label) { for (let i = 0; i < 150; i++) { if (await c
     await page.exposeFunction('invokeBridge', async (name, ...args) => { calls.push([name, ...args]); if (!handlers[name]) throw Error('Unexpected IPC ' + name); return handlers[name](...args); });
     await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/component-ui.html`);
     const session = { key: 'alpha/tmux:hq-111111111111', id: 'hq-111111111111', title: 'Review fixture', hostId: 'alpha', hostName: 'Alpha', provider: 'terminal', transport: 'terminal', kind: 'managed', managed: true, state: 'live', cwd: '/fixture/worktree', branch: 'agentc2/review-fixture', repository: '/fixture/repo', worktreeOperation: 'a'.repeat(32), headCommit: previousHead, canAttach: false, canStop: false, canInterrupt: false, canResume: false, updatedAt: null, startedAt: null };
-    await page.evaluate((session) => window.qaMount('session', { session, visible: true, primary: true, focused: true, slot: 'anchor', diffOpen: true }), session);
+    await page.evaluate((session) => window.qaMount('session', { key: 'review-fixture', session, visible: true, primary: true, focused: true, slot: 'anchor', diffOpen: true }), session);
     await page.getByRole('region', { name: 'Worktree diff', exact: true }).waitFor();
     await page.getByText('changes.txt', { exact: true }).first().waitFor();
     await page.getByRole('button', { name: 'Unstage hunk', exact: true }).click();
@@ -48,6 +48,9 @@ async function until(check, label) { for (let i = 0; i < 150; i++) { if (await c
     await until(() => calls.some((call) => call[0] === 'diffHunk' && call[1].operation === 'commit'), 'Commit IPC missing');
     await page.getByRole('button', { name: 'Push branch', exact: true }).click();
     await until(() => calls.some((call) => call[0] === 'diffHunk' && call[1].operation === 'push'), 'Push IPC missing');
+    await page.evaluate((session) => window.qaMount('session', { key: 'review-fixture', session, visible: true, primary: true, focused: true, slot: 'anchor', diffOpen: true }), { ...session, headCommit: head });
+    await until(async () => (await page.getByRole('button', { name: 'Open PR', exact: true }).isEnabled()) && !(await page.getByRole('button', { name: 'Push branch', exact: true }).isEnabled()), 'Equivalent inventory refresh lost pushed state');
+    await page.getByText('Branch pushed. Open a PR when ready.', { exact: true }).waitFor();
     await page.getByRole('button', { name: 'Open PR', exact: true }).click();
     await until(() => calls.some((call) => call[0] === 'diffHunk' && call[1].operation === 'pr'), 'PR IPC missing');
     await page.locator(`.session-pr a[href="${url}"]`).waitFor();
@@ -73,6 +76,14 @@ async function until(check, label) { for (let i = 0; i < 150; i++) { if (await c
     await page.locator('.ci-badge[aria-label="CI passing"]').waitFor();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth && document.querySelector('.pane-heading').scrollWidth <= document.querySelector('.pane-heading').clientWidth), true, 'The compact header badge overflowed the narrow layout');
     await page.screenshot({ path: path.join(directory, 'worktree-review-narrow-header.png'), fullPage: true });
+    const freshSession = { ...session, headCommit: head };
+    await page.evaluate((session) => window.qaMount('diff', { key: 'new-head-fixture', session, visible: true, onClose: () => {} }), freshSession);
+    await page.getByLabel('Commit message', { exact: true }).fill('Review fixture');
+    await page.getByRole('button', { name: 'Push branch', exact: true }).click();
+    await until(() => calls.filter((call) => call[0] === 'diffHunk' && call[1].operation === 'push').length === 2, 'Second push IPC missing');
+    await page.evaluate((session) => window.qaMount('diff', { key: 'new-head-fixture', session, visible: true, onClose: () => {} }), { ...freshSession, headCommit: 'd'.repeat(40) });
+    await until(async () => !(await page.getByRole('button', { name: 'Open PR', exact: true }).isEnabled()) && (await page.getByRole('button', { name: 'Push branch', exact: true }).isEnabled()), 'A new HEAD did not reset pushed state');
+    assert.equal(await page.getByText('Branch pushed. Open a PR when ready.', { exact: true }).count(), 0);
     assert.deepEqual(errors, []);
     console.log('PASS mocked reviewed-HEAD commit/push/PR, repo recording, compact session CI badge, narrow drawer/header layout, and screenshots');
   } finally { await browser?.close(); await server?.close(); }

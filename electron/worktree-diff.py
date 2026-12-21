@@ -250,11 +250,10 @@ def review_action(payload):
         raise ValueError("Enter a pull request title between 1 and 250 characters")
     if not isinstance(body, str) or len(body) > 20000 or "\0" in body or not isinstance(base, str) or len(base) > 250 or "\0" in base:
         raise ValueError("Invalid pull request body or base branch")
-    origin = diff_git(record, ["remote", "get-url", "origin"], limit=4000).decode("utf-8", "replace").strip().removesuffix(".git")
-    match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+/[^/]+)", origin)
-    if not match:
+    origin = diff_git(record, ["remote", "get-url", "origin"], limit=4000).decode("utf-8", "replace").strip()
+    repo = github_repository(origin)
+    if not repo:
         raise ValueError("The worktree origin must be a GitHub repository")
-    repo = match[1]
     result = github_request({"repo": repo, "operation": "pr_create", "repository": record["path"], "branch": record["branch"], "base": base, "title": title.strip(), "body": body, "headCommit": head, "name": record["name"], "operationId": record["operationId"]})
     published = result.get("headRefOid")
     if not isinstance(published, str) or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", published) or published != head:

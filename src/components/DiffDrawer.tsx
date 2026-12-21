@@ -36,11 +36,24 @@ export function DiffDrawer({ session, visible, onClose, readOnly = false, inspec
   const [confirmRestore, setConfirmRestore] = useState('');
   const [checkpointTick, setCheckpointTick] = useState(0);
   const drawer = useRef<HTMLElement>(null);
+  const pushedHead = useRef('');
+  const drawerSession = useRef(session.key);
   const scope = { hostId: session.hostId, name: session.id, operationId: session.worktreeOperation || '' };
   const checkpointSupported = !readOnly && window.agentHQ?.platform !== 'android' && typeof window.agentHQ?.listCheckpoints === 'function' && typeof window.agentHQ?.createCheckpoint === 'function' && typeof window.agentHQ?.restoreCheckpoint === 'function';
   useEffect(() => { drawer.current?.focus(); }, []);
   useEffect(() => {
-    setHeadCommit(session.headCommit || ''); setPushed(false); setPullRequest(session.pullRequest);
+    const nextHead = session.headCommit || '';
+    const keyChanged = drawerSession.current !== session.key;
+    if (keyChanged) {
+      drawerSession.current = session.key;
+      pushedHead.current = '';
+    }
+    setHeadCommit(nextHead);
+    if (nextHead !== pushedHead.current) {
+      setPushed(false);
+      if (pushedHead.current || keyChanged) setReviewMessage('');
+    }
+    setPullRequest(session.pullRequest);
   }, [session.key, session.headCommit, session.pullRequest]);
   useEffect(() => {
     if (!visible || session.stale || !session.worktreeOperation) { setStale(true); setInspection(null); return; }
@@ -117,10 +130,10 @@ export function DiffDrawer({ session, visible, onClose, readOnly = false, inspec
       if (operation === 'commit') {
         const result = await client.diffHunk({ ...scope, operation, message: commitMessage.trim(), headCommit });
         if (result.headCommit) setHeadCommit(result.headCommit);
-        setPushed(false); setReviewMessage('Commit created. Review the new HEAD before pushing.'); setRevisionTick((value) => value + 1);
+        pushedHead.current = ''; setPushed(false); setReviewMessage('Commit created. Review the new HEAD before pushing.'); setRevisionTick((value) => value + 1);
       } else if (operation === 'push') {
         const result = await client.diffHunk({ ...scope, operation, headCommit });
-        if (result.pushed) setPushed(true);
+        if (result.pushed) { pushedHead.current = headCommit; setPushed(true); }
         setReviewMessage('Branch pushed. Open a PR when ready.');
       } else {
         const result = await client.diffHunk({ ...scope, operation, headCommit, base: baseBranch.trim() || undefined, title: commitMessage.trim().split('\n')[0], body: commitMessage.trim() });

@@ -24,21 +24,31 @@ def remote_url(repository_path, push=False):
 def github_repository(url):
     if not isinstance(url, str):
         return None
-    value = url.strip().removesuffix("/").removesuffix(".git")
-    match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+/[^/]+)", value)
+    value = url.strip().rstrip("/")
+    if value.endswith(".git"):
+        value = value[:-4]
+    match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", value)
     return match[1] if match else None
+
+
+def repository_identity(url):
+    repo = github_repository(url)
+    if repo:
+        return ("github", repo.lower())
+    if not isinstance(url, str):
+        return None
+    value = url.strip()
+    return ("other", value.rstrip("/") or value) if value else None
 
 
 def assert_matching_remotes(repository_path):
     fetch = remote_url(repository_path)
     push = remote_url(repository_path, True)
-    fetch_repo = github_repository(fetch)
-    push_repo = github_repository(push)
-    fetch_key = fetch_repo.lower() if fetch_repo else fetch.removesuffix("/").removesuffix(".git")
-    push_key = push_repo.lower() if push_repo else push.removesuffix("/").removesuffix(".git")
-    if fetch_key != push_key:
+    fetch_key = repository_identity(fetch)
+    push_key = repository_identity(push)
+    if not fetch_key or fetch_key != push_key:
         raise ValueError("Fetch and push origins must identify the same repository")
-    return fetch_repo
+    return github_repository(fetch)
 
 
 def remote_branch_head(repository_path, branch):
@@ -90,9 +100,8 @@ def github_request(payload):
             if not isinstance(repository_path, str) or not Path(repository_path).is_absolute():
                 raise ValueError("Choose an absolute repository path")
             origin = subprocess.run(["git", "-C", repository_path, "remote", "get-url", "origin"], capture_output=True, text=True, timeout=10)
-            remote = origin.stdout.strip().removesuffix(".git")
-            match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+/[^/]+)", remote)
-            if origin.returncode or not match or match[1].lower() != repo.lower():
+            remote = github_repository(origin.stdout.strip()) if origin.returncode == 0 else None
+            if not remote or remote.lower() != repo.lower():
                 raise ValueError("Selected checkout origin must match the GitHub repository")
         identity = gh("api", "user")
         repository = gh("api", "repos/" + repo)

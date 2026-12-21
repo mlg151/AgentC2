@@ -20,13 +20,14 @@ spec.loader.exec_module(github)
 class ReviewActions(unittest.TestCase):
     def setUp(self):
         self.scope = {"__name__": "review_fixture"}
-        exec_sources(self.scope, root / "electron/worktree-diff.py")
+        exec_sources(self.scope, root / "electron/github.py", root / "electron/worktree-diff.py")
         self.record = {"operationId": "a" * 32, "name": "hq-111111111111", "path": "/fixture/worktree", "repository": "/fixture/repo", "branch": "agentc2/review-fixture"}
         self.scope["diff_unit"] = lambda _payload: self.record
         self.scope["worktree_save"] = Mock()
         self.scope["github_request"] = Mock(return_value={"number": 7, "url": "https://github.com/owner/repo/pull/7", "state": "OPEN", "headRefOid": "c" * 40, "headCommit": "c" * 40, "statusCheckRollup": []})
         self.calls = []
         self.head = "c" * 40
+        self.origin = "git@github.com:owner/repo.git"
         self.scope["remote_branch_head"] = Mock(return_value=self.head)
         self.scope["assert_matching_remotes"] = Mock(return_value="owner/repo")
         def git(_record, args, *_positional, **_kwargs):
@@ -36,7 +37,7 @@ class ReviewActions(unittest.TestCase):
             if args[0] == "rev-parse":
                 return self.head.encode() + b"\n"
             if args[0] == "remote":
-                return b"git@github.com:owner/repo.git\n"
+                return self.origin.encode() + b"\n"
             return b""
         self.scope["diff_git"] = git
 
@@ -60,6 +61,18 @@ class ReviewActions(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "HEAD changed"):
             self.request("push", headCommit="d" * 40)
         self.assertEqual(len(self.calls), before + 1, "A stale HEAD is rejected before any push")
+
+    def test_pr_accepts_normalized_github_origin_forms(self):
+        for origin in (
+            "https://github.com/owner/repo.git/",
+            "git@github.com:owner/repo.git/",
+            "ssh://git@github.com/owner/repo.git/",
+        ):
+            with self.subTest(origin=origin):
+                self.origin = origin
+                self.scope["github_request"].reset_mock()
+                result = self.request("pr", headCommit=self.head, title="Review fixture")
+                self.assertEqual(result["repo"], "owner/repo")
 
     def test_empty_staged_diff_and_invalid_messages_do_not_commit(self):
         self.scope["diff_git"] = lambda _record, args, *_args, **_kwargs: b"" if args[0] == "diff" else b""
