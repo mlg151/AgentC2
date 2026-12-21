@@ -37,6 +37,13 @@ assert.equal(resolveBrowserFile('file:///C:/agentc2/src/new%20file.js', windowsR
 assert.equal(resolveBrowserFile('https://example.test/@fs/C:%5Cagentc2%5Csrc%5Cnew%20file.js', windowsRoot, path.win32), windowsFile);
 assert.equal(resolveBrowserFile('https://example.test/@fs/C:/agentc2/src/%2E%2E/%2E%2E/outside.js', windowsRoot, path.win32), 'C:\\outside.js');
 assert.equal(resolveBrowserFile('https://example.test/@fs/home/matthew/repo/src/new%20file.js', '/home/matthew/repo', path.posix), '/home/matthew/repo/src/new file.js');
+assert.equal(resolveBrowserFile('not a valid URL', windowsRoot, path.win32), null);
+assert.equal(resolveBrowserFile('file://example.com/tmp/new.js', windowsRoot, path.win32), null);
+assert.equal(resolveBrowserFile('data:text/plain,fixture', windowsRoot, path.win32), null);
+assert.equal(resolveBrowserFile('https://example.test/@fs/C:/agentc2/src/%E0%A4%A.js', windowsRoot, path.win32), null);
+assert.equal(resolveBrowserFile('https://example.test/@fs/C:/agentc2/src/new.js', windowsRoot, path.posix), null);
+assert.equal(resolveBrowserFile('https://example.test/src/new.js', windowsRoot, path.win32, 'dist'), 'C:\\agentc2\\src\\new.js');
+assert.equal(resolveBrowserFile('https://example.test/assets/new.js', windowsRoot, path.win32, 'dist'), 'C:\\agentc2\\dist\\assets\\new.js');
 const { execFileSync, spawnSync } = require('node:child_process');
 const { check, main: checkMain } = require('../scripts/coverage-check.cjs');
 const { collect, main: collectMain } = require('../scripts/coverage-collect.cjs');
@@ -91,6 +98,9 @@ assert.equal(baseline({ release: false, run: (args) => { assert.equal(args[1], '
     assert.ok((await convertBrowser([{ url: 'https://example.test/assets/app.js', source: 'module.exports = 1;\n', functions }], cwd))[path.join(cwd, 'dist/assets/app.js')]);
     assert.ok(await convertBrowser([{ url: `file://${cwd}/src/new.js`, source: 'module.exports = 1;\n', functions }], cwd));
     assert.ok(await convertBrowser([{ url: `https://example.test/@fs${path.join(cwd, 'src/new.js')}`, source: 'module.exports = 1;\n', functions }], cwd));
+    const nativeReport = await convertBrowser([{ url: path.join(cwd, 'src/new.js'), source: 'module.exports = 1;\n', functions }, { url: 'data:text/plain,fixture', source: 'module.exports = 1;\n', functions }], cwd);
+    assert.ok(nativeReport[path.join(cwd, 'src/new.js')]);
+    assert.equal(Object.keys(nativeReport).length, 1);
     assert.equal(Object.keys(await convertBrowser([{ url: 'file:///outside.js' }, { url: 'https://example.test/@fs/outside.js', source: 'module.exports = 1;\n', functions }, { url: 'https://example.test/node_modules/x.js' }, { url: 'https://example.test/logo.png' }], cwd)).length, 0);
     const traversalCwd = path.join(cwd, 'repo');
     fs.mkdirSync(traversalCwd);
