@@ -242,6 +242,31 @@ async function peerSettings(page) {
   await close(page);
 }
 
+async function projectInspector(page) {
+  const revision = 'a'.repeat(64), savedRevision = 'c'.repeat(64);
+  handlers.set('inspectProject', async (input) => ({ hostId: input.hostId, project: input.project, files: [{ path: 'AGENTS.md', kind: 'guidance', exists: true }], file: { path: input.path, kind: 'guidance', exists: true, content: 'Original fixture guidance\n', revision, readOnly: false } }));
+  handlers.set('saveProjectFile', async (input) => ({ path: input.path, kind: 'guidance', exists: true, content: input.content, revision: savedRevision, readOnly: false }));
+  await mount(page, 'settings', { settings: settings(), projects: [{ hostId: 'alpha', project: '/fixture/project' }] });
+  await page.getByRole('button', { name: 'Project inspector', exact: true }).click();
+  await page.getByRole('button', { name: 'Inspect project', exact: true }).click();
+  const editor = page.getByLabel('Project file content');
+  await editor.waitFor();
+  assert.deepEqual(last('inspectProject')[1], { hostId: 'alpha', project: '/fixture/project', path: 'AGENTS.md' });
+  await editor.fill('Updated fixture guidance\n');
+  await page.getByRole('button', { name: 'Save remote file', exact: true }).click();
+  await page.getByText('Saved AGENTS.md on the remote host.', { exact: true }).waitFor();
+  assert.deepEqual(last('saveProjectFile')[1], { hostId: 'alpha', project: '/fixture/project', path: 'AGENTS.md', content: 'Updated fixture guidance\n', revision });
+  await page.screenshot({ path: path.join(directory, 'project-inspector.png') });
+  await page.setViewportSize({ width: 960, height: 800 });
+  const fileList = await page.locator('.project-file-list').boundingBox();
+  const narrowEditor = await page.locator('.project-editor').boundingBox();
+  assert(fileList && narrowEditor && narrowEditor.y >= fileList.y + fileList.height, 'Narrow inspector stacks files above the editor');
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, 'Narrow inspector has no page-level horizontal overflow');
+  await page.screenshot({ path: path.join(directory, 'project-inspector-narrow.png') });
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await close(page);
+}
+
 async function projectOrders(page) {
   let current = settings(), failure = '', ready = false;
   const revision = 'b'.repeat(64);
@@ -451,7 +476,7 @@ async function onboardingEdges(page) {
     await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/component-ui.html`);
     assert.equal(await page.title(), 'AgentC2 Component QA'); await page.getByRole('button', { name: 'Fixture focus anchor', exact: true }).waitFor();
     assert.equal(await page.locator('vite-error-overlay').count(), 0);
-    await history(page); await configuration(page); await onboarding(page); await onboardingEdges(page); await remoteAccess(page); await peerSettings(page); await projectOrders(page); await commander(page); await commanderDraft(page);
+    await history(page); await configuration(page); await onboarding(page); await onboardingEdges(page); await remoteAccess(page); await peerSettings(page); await projectInspector(page); await projectOrders(page); await commander(page); await commanderDraft(page);
     await page.setViewportSize({ width: 960, height: 800 }); await mount(page, 'settings', { settings: settings() }); await page.screenshot({ path: path.join(directory, 'settings-narrow.png') }); await close(page);
     assert.deepEqual(errors, []);
     console.log('PASS rendered onboarding discovery/retry/screenshots, history/search cancellation, settings persistence/error recovery, pairing/revocation, exact CENTCOM decisions/configuration/reset confirmation, focus restoration, and narrow layout');

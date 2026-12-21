@@ -1,5 +1,146 @@
 const assert = require('node:assert/strict');
 const { phoneComponent } = require('./fixtures/phone-component.cjs');
+
+async function projectInspectorBranches() {
+  const revision = 'a'.repeat(64), savedRevision = 'b'.repeat(64);
+  const alpha = { id: 'alpha', name: 'Alpha', enabled: true }, beta = { id: 'beta', name: 'Beta', enabled: false }, gamma = { id: 'gamma', name: 'Gamma', enabled: true };
+  const settings = { hosts: [alpha, beta, gamma], opOrders: [{ hostId: 'alpha', repository: '/order' }, { hostId: 'beta', repository: '/two' }] };
+  const projects = [{ hostId: 'alpha', project: '/one' }, { hostId: 'alpha', project: '/one' }, { hostId: 'beta', project: '/two' }, { hostId: 'gamma', project: '/three' }];
+  const files = () => [{ path: 'AGENTS.md', kind: 'guidance', exists: true }, { path: 'CLAUDE.md', kind: 'guidance', exists: false }];
+  const inspectedFile = (path = 'AGENTS.md', extra = {}) => ({ path, kind: 'guidance', exists: true, content: 'original', revision, readOnly: false, ...extra });
+  const deferred = () => { let resolve, reject; const promise = new Promise((res, rej) => { resolve = res; reject = rej; }); return { promise, resolve, reject }; };
+  const mount = (api, props = {}, present = true) => phoneComponent('../components/ProjectInspector.tsx', { settings, projects, ...props }, { window: { agentHQ: present ? api : undefined } });
+  const button = (view, label) => view.all().find((node) => node.type === 'button' && view.text(node) === label);
+  const fileButton = (view, path) => view.all().find((node) => node.type === 'button' && view.text(node).includes(path));
+  const edit = (view, value) => { view.find((node) => node.type === 'textarea').props.onChange({ target: { value } }); view.render(); };
+  const changeProject = (view, value) => { view.find((node) => node.type === 'input' && node.props['aria-label'] === 'Remote project directory').props.onChange({ target: { value } }); view.render(); };
+  const changeHost = (view, value) => { view.find((node) => node.type === 'select').props.onChange({ target: { value } }); view.render(); };
+
+  // Empty/default props, missing bridge, and disabled inspection controls.
+  const emptyApi = { inspectProject: async () => ({ files: [], file: null }), saveProjectFile: async () => { throw Error('unexpected save'); } };
+  const empty = mount(emptyApi, { settings: { hosts: [] }, projects: undefined });
+  assert.equal(empty.button('Inspect project').props.disabled, true);
+  empty.button('Inspect project').props.onClick(); await empty.flush();
+  assert.equal(empty.all().some((node) => node.type === 'textarea'), false);
+  empty.close();
+  const noFile = mount({ inspectProject: async () => ({ files: files(), file: null }), saveProjectFile: async () => { throw Error('unexpected save'); } });
+  noFile.button('Inspect project').props.onClick(); await noFile.flush();
+  assert.match(noFile.text(noFile.tree), /Select a project file/);
+  noFile.close();
+  const noBridge = mount(null, { settings: { hosts: [] } }, false);
+  noBridge.button('Inspect project').props.onClick(); await noBridge.flush();
+  assert.match(noBridge.text(noBridge.tree), /Open AgentC2 as a desktop app/);
+  noBridge.close();
+
+  // Choice filtering, host/project changes, and all initial suggestion branches.
+  let inspectImpl = async (input) => ({ files: files(), file: inspectedFile(input.path) });
+  let saveImpl = async (input) => inspectedFile(input.path, { content: input.content, revision: savedRevision });
+  const api = { inspectProject: (input) => inspectImpl(input), saveProjectFile: (input) => saveImpl(input) };
+  const view = mount(api);
+  assert.equal(view.find((node) => node.type === 'input' && node.props['aria-label'] === 'Remote project directory').props.value, '/one');
+  changeHost(view, 'beta'); assert.equal(view.find((node) => node.type === 'input').props.value, '');
+  assert.equal(view.button('Inspect project').props.disabled, true);
+  changeHost(view, 'gamma'); assert.equal(view.find((node) => node.type === 'input').props.value, '/three');
+  changeProject(view, '/typed'); assert.equal(view.find((node) => node.type === 'input').props.value, '/typed');
+  changeHost(view, 'alpha'); changeProject(view, '/one');
+
+  // Normal inspection, file selection, default reload, and list updates.
+  view.button('Inspect project').props.onClick(); await view.flush();
+  assert.equal(view.button('Refresh project').props.disabled, false);
+  assert(fileButton(view, 'CLAUDE.md'));
+  fileButton(view, 'CLAUDE.md').props.onClick(); await view.flush();
+  assert.equal(view.find((node) => node.type === 'textarea').props.value, 'original');
+  view.button('Reload CLAUDE.md').props.onClick(); await view.flush();
+  inspectImpl = async (input) => ({ files: files(), file: inspectedFile(input.path, { content: '' }) });
+  fileButton(view, 'AGENTS.md').props.onClick(); await view.flush();
+  assert.equal(view.find((node) => node.type === 'textarea').props.value, '');
+  const emptySave = button(view, 'Save remote file'); emptySave.props.onClick(); await view.flush();
+  assert.match(view.text(view.tree), /Saved AGENTS.md/);
+  edit(view, 'updated'); assert.match(view.text(view.tree), /Unsaved changes/);
+  view.button('Save remote file').props.onClick(); await view.flush();
+  assert.doesNotMatch(view.text(view.tree), /Unsaved changes/);
+
+  // A busy reload and a busy save exercise the conditional editor chrome.
+  const reload = deferred(); inspectImpl = () => reload.promise;
+  view.button('Refresh project').props.onClick(); view.render();
+  assert.match(view.text(view.tree), /Reading remote project/);
+  reload.resolve({ files: files(), file: inspectedFile('AGENTS.md') }); await view.flush();
+  edit(view, 'busy save');
+  const saving = deferred(); saveImpl = () => saving.promise;
+  view.button('Save remote file').props.onClick(); view.render();
+  assert.match(view.text(view.tree), /Working…/);
+  assert.equal(view.find((node) => node.type === 'textarea').props.readOnly, true);
+  saving.resolve(inspectedFile('AGENTS.md', { content: 'busy save', revision: savedRevision })); await view.flush();
+
+  // Read-only and missing-revision files keep their controls safe.
+  const readOnly = mount({ inspectProject: async (input) => ({ files: files(), file: inspectedFile(input.path, { readOnly: true }) }), saveProjectFile: async () => { throw Error('unexpected save'); } });
+  readOnly.button('Inspect project').props.onClick(); await readOnly.flush();
+  assert.match(readOnly.text(readOnly.tree), /MCP values are hidden/);
+  assert.equal(readOnly.find((node) => node.type === 'textarea').props.readOnly, true);
+  assert.equal(readOnly.button('Save remote file').props.disabled, true);
+  readOnly.close();
+  let saveCalls = 0;
+  const noRevision = mount({ inspectProject: async (input) => ({ files: files(), file: inspectedFile(input.path, { revision: '' }) }), saveProjectFile: async () => { saveCalls++; } });
+  noRevision.button('Inspect project').props.onClick(); await noRevision.flush();
+  noRevision.button('Save remote file').props.onClick(); await noRevision.flush();
+  assert.equal(saveCalls, 0); noRevision.close();
+
+  // Saving without a bridge returns without clearing the draft.
+  edit(view, 'keep draft'); view.window.agentHQ = undefined;
+  button(view, 'Save remote file').props.onClick(); await view.flush();
+  assert.match(view.text(view.tree), /Unsaved changes/);
+  view.window.agentHQ = api;
+
+  // Current and stale load failures/successes, including stale finally handlers.
+  const loadView = mount(api, { settings: { hosts: [alpha] }, projects: [{ hostId: 'alpha', project: '/one' }] });
+  let load = deferred(); inspectImpl = () => load.promise;
+  loadView.button('Inspect project').props.onClick(); loadView.render(); load.resolve({ files: [], file: null }); await loadView.flush();
+  load = deferred(); inspectImpl = () => load.promise;
+  loadView.button('Inspect project').props.onClick(); load.reject(Error('current load failure')); await loadView.flush();
+  assert.match(loadView.text(loadView.tree), /current load failure/);
+  for (const reject of [false, true]) {
+    load = deferred(); inspectImpl = () => load.promise;
+    loadView.button('Inspect project').props.onClick();
+    changeProject(loadView, '/stale'); load[reject ? 'reject' : 'resolve'](reject ? Error('stale load failure') : { files: files(), file: inspectedFile() });
+    await loadView.flush();
+    assert.doesNotMatch(loadView.text(loadView.tree), /stale load failure/);
+    assert.equal(loadView.all().some((node) => node.type === 'textarea'), false);
+  }
+  loadView.close();
+
+  // Current save conflict preserves dirty; stale save outcomes are ignored.
+  const saveView = mount(api, { settings: { hosts: [alpha] }, projects: [{ hostId: 'alpha', project: '/one' }] });
+  inspectImpl = async (input) => ({ files: files(), file: inspectedFile(input.path) });
+  saveView.button('Inspect project').props.onClick(); await saveView.flush(); edit(saveView, 'draft');
+  let save = deferred(); saveImpl = () => save.promise;
+  saveView.button('Save remote file').props.onClick(); save.reject(Error('save conflict')); await saveView.flush();
+  assert.match(saveView.text(saveView.tree), /save conflict/); assert.match(saveView.text(saveView.tree), /Unsaved changes/);
+  for (const reject of [false, true]) {
+    if (!saveView.all().some((node) => node.type === 'textarea')) {
+      saveView.button('Inspect project').props.onClick(); await saveView.flush();
+    }
+    if (!saveView.text(saveView.tree).includes('Unsaved changes')) edit(saveView, 'draft again');
+    save = deferred(); saveImpl = () => save.promise;
+    saveView.button('Save remote file').props.onClick(); changeProject(saveView, '/stale-save');
+    save[reject ? 'reject' : 'resolve'](reject ? Error('stale save failure') : inspectedFile('AGENTS.md', { content: 'stale', revision: savedRevision }));
+    await saveView.flush();
+    assert.doesNotMatch(saveView.text(saveView.tree), /stale save failure/);
+  }
+  saveView.close();
+
+  // A newly discovered skill is appended when a refresh omits it from the list.
+  const skillPath = '.agents/skills/docs/SKILL.md';
+  const append = mount({
+    inspectProject: async (input) => input.path === skillPath
+      ? { files: [files()[0]], file: inspectedFile(skillPath, { kind: 'skill', exists: false, content: '' }) }
+      : { files: [files()[0], { path: skillPath, kind: 'skill', exists: false }], file: inspectedFile(input.path) },
+    saveProjectFile: async (input) => inspectedFile(input.path, { kind: 'skill', content: input.content, revision: savedRevision }),
+  });
+  append.button('Inspect project').props.onClick(); await append.flush(); fileButton(append, skillPath).props.onClick(); await append.flush(); edit(append, 'append'); append.button('Save remote file').props.onClick(); await append.flush();
+  assert(fileButton(append, skillPath)); append.close();
+  view.close();
+}
+
 (async () => {
   const calls = [], responses = new Map(), selected = [], settingsApplied = [];
   const session = { key: 'default/tmux:hq-111111111111', id: 'hq-111111111111', hostId: 'default', title: 'Alpha', canAttach: true, worktreeOperation: 'op' };
@@ -367,6 +508,12 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   assert(buttonLabels(restrictedSettings).includes('Hosts'));
   for (const label of ['OpOrders', 'Remote access', 'Desktop sync', 'SPECOPS ranks and workflows']) assert.equal(buttonLabels(restrictedSettings).includes(label), false, `${label} must be hidden without its RPCs`);
   restrictedSettings.close();
+  const inspectorSettings = phoneComponent('../components/SettingsDialog.tsx', { ...settingsProps, capabilities: ['settings:save', 'project:inspect', 'project:save'] });
+  inspectorSettings.button('Project inspector').props.onClick(); inspectorSettings.render();
+  assert(inspectorSettings.all().some((node) => node.type?.name === 'ProjectInspector'));
+  inspectorSettings.render({ ...settingsProps, capabilities: ['settings:save'] });
+  assert(!inspectorSettings.all().some((node) => node.type?.name === 'ProjectInspector'), 'Removing inspector capabilities must restore the hosts section');
+  inspectorSettings.close();
   const legacySettings = phoneComponent('../components/SettingsDialog.tsx', settingsProps);
   for (const label of ['OpOrders', 'Remote access', 'Desktop sync', 'SPECOPS ranks and workflows']) assert(buttonLabels(legacySettings).includes(label), `${label} remains available to legacy Electron`);
   for (const [label, component] of [['OpOrders', 'OpOrdersSettings'], ['Desktop sync', 'PeerSyncSettings']]) {
@@ -553,6 +700,7 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   assert.equal(hasBoardButton(withoutBoard), false);
   assert.equal(hasBoardButton(withBoard), true);
 
+  await projectInspectorBranches();
   rust.close();
   console.log('PASS phone workflows, private metadata reads and drafts, desktop-only controls, and permission decisions');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

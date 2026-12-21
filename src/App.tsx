@@ -190,6 +190,13 @@ export default function App() {
   }), [known, openSession]);
 
   const projects = useMemo(() => [...new Set(managedSessions.map((s) => projectFor(s, workspace.metadata)))].sort(), [managedSessions, workspace.metadata]);
+  const inspectorProjects = useMemo(() => {
+    const choices = [
+      ...managedSessions.filter((session) => session.cwd.startsWith('/')).map((session) => ({ hostId: session.hostId, project: session.cwd })),
+      ...(settings?.opOrders || []).map((order) => ({ hostId: order.hostId, project: order.repository })),
+    ];
+    return choices.filter((choice, index) => choices.findIndex((other) => other.hostId === choice.hostId && other.project === choice.project) === index);
+  }, [managedSessions, settings]);
   const scoped = useMemo(() => managedSessions.filter((s) => (hostFilter === 'all' || s.hostId === hostFilter) && (!projectFilter || projectFor(s, workspace.metadata) === projectFilter) && (!pinnedOnly || workspace.metadata[s.key]?.pinned)), [managedSessions, hostFilter, projectFilter, pinnedOnly, workspace.metadata]);
   function updateMetadata(key: string, patch: Partial<Pick<Workspace['metadata'][string], 'project' | 'notes'>>) {
     setWorkspace((w) => ({ ...w, metadata: { ...w.metadata, [key]: { ...emptyMetadata, ...w.metadata[key], ...patch } } }));
@@ -392,7 +399,7 @@ export default function App() {
     {settings && showTelemetry ? <TokenCostDashboard sessions={sessions} metadata={workspace.metadata} rateLimitCount={rateLimits.length} onReviewRateLimits={() => { setShowTelemetry(false); setInbox(true); }} onClose={() => setShowTelemetry(false)} /> : null}
     {settings && switchTarget ? <CreateDialog resume={null} switchFrom={switchTarget} presetsOnly settings={settings} hostId={switchTarget.hostId} onClose={() => setSwitchTarget(null)} onSubmit={(input) => void create(input)} busy={busy} error={createError} /> : null}
     {settings && dialog !== undefined ? <CreateDialog resume={dialog} settings={settings} hostId={hostFilter === 'all' ? settings.hosts.find((h) => h.enabled)?.id || '' : hostFilter} onClose={closeCreate} onSubmit={(input) => void create(input)} busy={busy} error={createError} /> : null}
-    {settings && showSettings ? <SettingsDialog onSpecops={() => { setShowSettings(false); setShowSpecops(true); }} settings={settings} onSave={saveSettings} onExternalSettings={(updated) => { setSettings(updated); void refresh(); }} onClose={closeSettings} /> : null}
+    {settings && showSettings ? <SettingsDialog onSpecops={() => { setShowSettings(false); setShowSpecops(true); }} settings={settings} projects={inspectorProjects} onSave={saveSettings} onExternalSettings={(updated) => { setSettings(updated); void refresh(); }} onClose={closeSettings} /> : null}
     {settings && sitrepSource ? <SitRepDialog source={sitrepSource} settings={settings} initialSummary={workspace.metadata[sitrepSource.key]?.notes || ''} onLaunched={async (name, hostId) => { if (!window.agentHQ) throw new Error('Desktop bridge unavailable'); for (let attempt = 0; attempt < 6; attempt++) { const next = await window.agentHQ.inventory(); acceptInventory(next); const unit = next.sessions.find((item) => item.id === name && item.hostId === hostId); if (unit) { openSession(unit); return; } await new Promise((resolve) => setTimeout(resolve, 350)); } throw new Error('Recipient launched but has not appeared in inventory; refresh to find it.'); }} onClose={() => setSitrepSource(null)} /> : null}
     {settings && showSpecops ? <SpecopsDialog settings={settings} onBoard={() => { setShowSpecops(false); setShowBoard(true); }} onClose={() => setShowSpecops(false)} /> : null}
     {settings && showCentcom ? <CentcomDialog settings={settings} onClose={() => setShowCentcom(false)} /> : null}
