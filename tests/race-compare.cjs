@@ -1,5 +1,7 @@
 const assert = require('node:assert/strict');
 const { phoneComponent } = require('./fixtures/phone-component.cjs');
+const { loadRenderer } = require('./helpers/load-renderer.cjs');
+const { isRateLimitAttention } = loadRenderer('tokenCost.ts');
 
 (async () => {
   const winnerId = 'a'.repeat(32), loserId = 'b'.repeat(32), raceId = 'c'.repeat(32);
@@ -81,19 +83,20 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   assert.ok(normal.button('Race / Compare'));
   normal.close();
 
-  let commandActions, sharedState;
+  let commandActions, sharedState, inventoryListener, commandBindingValue = 'F1';
   const room = { anchorKey: null, targetKey: null, focusedPane: 'anchor', callsigns: {}, shortcuts: {}, rosterCollapsed: false, zen: false, ligatures: false };
   const state = { settings: { hosts: [{ id: 'alpha', name: 'Alpha', enabled: true }], presets: [] }, workspace: { tabs: [], selectedKey: null, splitKey: null, metadata: {} }, attention: [], metadata: {} };
   const inventory = { sessions: [], attention: [], internalSessionKeys: [], hosts: [{ id: 'alpha', name: 'Alpha', connected: true }], missions: [], faults: [] };
   const agentHQ = {
     getState: async () => state, inventory: async () => inventory, saveWorkspace: async () => {}, listFlashTraffic: async () => [],
-    onSharedState: (callback) => { sharedState = callback; return () => {}; }, onSessionsDeleted: () => () => {}, onSessionPinned: () => () => {}, onInventory: () => () => {}, onAttentionOpen: () => () => {},
+    onSharedState: (callback) => { sharedState = callback; return () => {}; }, onSessionsDeleted: () => () => {}, onSessionPinned: () => () => {}, onInventory: (callback) => { inventoryListener = callback; return () => {}; }, onAttentionOpen: () => () => {},
   };
   const app = phoneComponent('../App.tsx', {}, {
     window: { agentHQ },
     modules: {
       './useCommandKeys': { useCommandKeys: (input) => { commandActions = input.actions; return { prefix: null, status: '' }; } },
-      './commands': { commandBinding: () => 'F1' },
+      './commands': { commandBinding: () => commandBindingValue },
+      './tokenCost': { isRateLimitAttention },
       './workspace': {
         situationFor: () => room, isManagedSession: () => false, openInPane: (workspace) => workspace, projectFor: () => '',
         updateSituation: (workspace) => workspace, closeWorkspaceTab: (workspace) => workspace, assignCallsigns: (workspace) => workspace,
@@ -119,6 +122,63 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   assert.equal(dialogs[0].props.race, true); assert.equal(dialogs[0].props.hostId, 'alpha');
   dialogs[0].props.onModeChange(false); app.render();
   assert.equal(app.all().find((node) => node.type?.name === 'ExerciseDialog').props.hostId, 'alpha');
+
+  const telemetrySession = { key: 'alpha/tmux:hq-000000000001', id: 'hq-000000000001', hostId: 'alpha', hostName: 'Alpha', provider: 'codex', title: 'Rate limited', cwd: '/repo', transport: 'chat', state: 'live', kind: 'managed', presetId: 'one', usageSamples: [] };
+  const attentionItem = (id, patch) => ({ id, sessionKey: telemetrySession.key, hostId: 'alpha', title: id, provider: 'codex', createdAt: '2026-10-21T18:00:00Z', acknowledged: false, ...patch });
+  const attention = [
+    attentionItem('rate-confirmed', { kind: 'failed', confidence: 'confirmed', signature: 'rate_limit:confirmed', detail: 'Provider rate limit', rateLimit: true }),
+    attentionItem('rate-inferred', { kind: 'failed', confidence: 'inferred', signature: 'rate_limit:inferred', detail: 'Possible provider rate limit', rateLimit: true }),
+    attentionItem('input-inferred', { kind: 'input', confidence: 'inferred', signature: 'input:inferred', detail: 'Permission required' }),
+    attentionItem('input-confirmed', { kind: 'input', confidence: 'confirmed', signature: 'input:confirmed', detail: 'Permission required' }),
+    attentionItem('failed-hook', { kind: 'failed', confidence: 'confirmed', signature: 'hook:failed', detail: 'Failed' }),
+    attentionItem('failed-process', { kind: 'failed', confidence: 'confirmed', signature: 'process:failed', detail: 'Failed' }),
+    attentionItem('completed-hook', { kind: 'completed', confidence: 'confirmed', signature: 'hook:completed', detail: 'Done' }),
+    attentionItem('completed-process', { kind: 'completed', confidence: 'confirmed', signature: 'process:completed', detail: 'Done', acknowledged: true }),
+    attentionItem('rate-missing', { sessionKey: 'missing', hostId: 'missing', kind: 'failed', confidence: 'confirmed', signature: 'rate_limit:missing', detail: 'Provider rate limit', rateLimit: true }),
+  ];
+  state.settings = { ...state.settings, presets: [
+    { id: 'one', name: 'One', provider: 'codex', command: 'codex', args: '', hostId: 'alpha', cwd: '/repo', instructions: '' },
+    { id: 'two', name: 'Two', provider: 'codex', command: 'codex', args: '', hostId: 'alpha', cwd: '/repo', instructions: '' },
+  ] };
+  inventory.sessions = [telemetrySession]; inventory.attention = attention;
+  assert.equal(typeof inventoryListener, 'function');
+  inventoryListener(inventory); sharedState({ ...state, attention }); app.render();
+  app.all().find((node) => node.type?.name === 'SituationHeader').props.onHostFilter('all'); app.render();
+  app.all().find((node) => node.props?.['aria-label'] === 'Review rate limit alerts').props.onClick(); app.render();
+  const acknowledgedToggle = app.all().find((node) => node.type === 'input' && node.props.type === 'checkbox');
+  acknowledgedToggle.props.onChange({ target: { checked: true } }); app.render();
+  assert.ok(app.all().some((node) => node.type === 'article' && app.text(node).includes('Possible rate limit')));
+  assert.ok(app.all().some((node) => node.type === 'article' && app.text(node).includes('Turn failed')));
+  assert.ok(app.all().some((node) => node.type === 'article' && app.text(node).includes('Process completed')));
+  assert.ok(app.all().some((node) => node.type === 'button' && app.text(node) === 'Acknowledged'));
+  app.all().find((node) => node.type?.name === 'SituationHeader').props.onHostFilter('alpha'); app.render();
+  app.all().find((node) => node.type?.name === 'SituationHeader').props.onHostFilter('beta'); app.render();
+  assert.ok(app.all().some((node) => node.type === 'h2' && app.text(node) === 'You’re caught up'));
+  app.all().find((node) => node.type?.name === 'SituationHeader').props.onHostFilter('all'); app.render();
+
+  app.all().find((node) => node.type?.name === 'SessionList').props.onTelemetry(); app.render();
+  let dashboard = app.all().find((node) => node.type?.name === 'TokenCostDashboard');
+  assert.equal(dashboard.props.rateLimitCount, 3);
+  dashboard.props.onReviewRateLimits(); app.render();
+  app.all().find((node) => node.type?.name === 'SessionList').props.onTelemetry(); app.render();
+  dashboard = app.all().find((node) => node.type?.name === 'TokenCostDashboard'); dashboard.props.onClose(); app.render();
+
+  app.all().find((node) => node.type === 'button' && app.text(node) === 'Switch preset/account').props.onClick(); app.render();
+  const switchDialog = app.all().find((node) => node.type?.name === 'CreateDialog' && node.props.switchFrom);
+  assert.equal(switchDialog.props.switchFrom.key, telemetrySession.key);
+  agentHQ.create = async () => ({ name: 'hq-000000000001' });
+  switchDialog.props.onSubmit({ hostId: 'alpha', provider: 'codex', presetId: 'two', cwd: '/repo', title: 'Alternate' });
+  await app.flush(); await app.flush();
+  assert.equal(app.all().some((node) => node.type?.name === 'CreateDialog' && node.props.switchFrom), false);
+
+  agentHQ.create = async () => { throw Error('Fixture create failure'); };
+  app.all().find((node) => node.type?.name === 'SessionList').props.onNew(); app.render();
+  const normalDialog = app.all().find((node) => node.type?.name === 'CreateDialog' && !node.props.switchFrom);
+  normalDialog.props.onSubmit({ hostId: 'alpha', provider: 'codex', cwd: '/repo', title: 'Failed' });
+  await app.flush();
+  assert.ok(app.all().some((node) => node.type?.name === 'CreateDialog' && !node.props.switchFrom));
+  commandBindingValue = ''; app.render();
+  assert.match(app.text(app.tree), /F1/);
   app.close();
   console.log('PASS race compare, shared inspection, winner selection, confirmed loser archive, and App mode routing');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

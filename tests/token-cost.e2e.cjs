@@ -31,6 +31,7 @@ const errors = [];
     await context.addInitScript(installAppBridge, { settings, commander: commanderDefaults() });
     page = await context.newPage();
     page.setDefaultTimeout(10000);
+    page.setDefaultNavigationTimeout(60000);
     page.on('pageerror', (error) => errors.push(error.stack || error.message));
     page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
     await page.route('**/favicon.ico', (route) => route.fulfill({ status: 204 }));

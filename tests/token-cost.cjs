@@ -51,4 +51,40 @@ assert.equal(isRateLimitAttention({ signature: 'hook:event-2', detail: 'Failed',
 assert.equal(isRateLimitAttention({ signature: 'hook:event-3', detail: 'Too many requests' }), true);
 assert.equal(isRateLimitAttention({ signature: 'hook:event-4', detail: 'Permission required' }), false);
 assert.equal(isRateLimitAttention({ detail: 'Verified fixture approval' }), false, 'Legacy attention fixtures without signatures remain safe');
+assert.equal(isRateLimitAttention({ signature: 'api:rate_limit', detail: '' }), true);
+assert.equal(isRateLimitAttention({ detail: undefined }), false);
+
+const edge = collectUsageSamples([{ key: 'edge', hostId: '', hostName: '', provider: '', cwd: '', usageSamples: [
+  { at: 123, totalTokens: 1 },
+  { at: '2026-10-22T00:00:00Z', inputTokens: 5 },
+  { at: '2026-10-22T01:00:00Z', outputTokens: 7 },
+  { at: '2026-10-22T02:00:00Z', totalTokens: null, costUsd: 0 },
+  { at: '2026-10-22T03:00:00Z', totalTokens: -2 },
+] }], {});
+assert.equal(edge.length, 3, 'Non-string dates and samples without valid metrics are ignored');
+assert.equal(edge[0].totalTokens, 5);
+assert.equal(edge[1].totalTokens, 7);
+assert.equal(edge[0].hostId, 'unknown');
+assert.equal(edge[0].hostName, 'Unknown host');
+assert.equal(edge[0].provider, 'unknown');
+assert.equal(edge[0].model, 'Provider default');
+assert.equal(edge[0].project, 'Ungrouped');
+assert.deepEqual(collectUsageSamples([{ key: 'empty', hostId: 'alpha', hostName: 'Alpha', provider: 'codex', cwd: '' }], {}), []);
+const sampleProject = collectUsageSamples([{ key: 'project', hostId: 'alpha', hostName: 'Alpha', provider: 'codex', cwd: '/fallback', usageSamples: [{ at: '2026-10-22T00:00:00Z', totalTokens: 1, project: 'Sample project' }] }], {})[0];
+assert.equal(sampleProject.project, 'Sample project');
+const cwdProject = collectUsageSamples([{ key: 'cwd', hostId: 'alpha', hostName: 'Alpha', provider: 'codex', cwd: '/fallback', usageSamples: [{ at: '2026-10-22T00:00:00Z', totalTokens: 1, project: '' }] }], {})[0];
+assert.equal(cwdProject.project, '/fallback');
+assert.equal(filterUsageSamples(samples, { from: '2026-10-21T00:00:00Z', to: '2026-10-21T23:59:59Z' }).length, 2);
+assert.equal(filterUsageSamples(samples, { from: 'invalid', to: 'invalid' }).length, samples.length);
+const noTokens = aggregateUsage([{ ...samples[0], totalTokens: null }])[0];
+assert.equal(noTokens.totalTokens, null);
+assert.equal(noTokens.tokenPartial, true);
+const tied = aggregateUsage([
+  { ...samples[0], hostId: 'b', hostName: 'Same', project: 'Z', model: 'b', costUsd: 1 },
+  { ...samples[0], hostId: 'a', hostName: 'Same', project: 'Z', model: 'a', costUsd: 1 },
+  { ...samples[0], hostId: 'c', hostName: 'Same', project: 'A', model: 'z', costUsd: 1 },
+  { ...samples[0], hostId: 'd', hostName: 'A', project: 'Z', model: 'z', costUsd: 1 },
+  { ...samples[0], hostId: 'e', hostName: 'A', project: 'A', model: 'z', costUsd: null, totalTokens: null },
+]);
+assert.deepEqual(tied.map((row) => row.hostId), ['d', 'c', 'a', 'b', 'e']);
 console.log('PASS per-host/project/model UTC time filters, partial token/cost aggregation, and rate-limit classification');

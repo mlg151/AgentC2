@@ -69,4 +69,13 @@ assert.equal(stale.store.data.attentionCursors[key].at, '2026-10-21T18:00:00.000
 const chatInput = fixture().attention.update([{ ...session, transport: 'chat', events: [{ id: 'input', kind: 'input', at: '2026-10-21T18:00:00Z' }] }]);
 assert.equal(chatInput[0].detail, 'The provider needs your input. Open chat to review the exact request.');
 for (const event of [{ kind: 'unsupported', id: 'one' }, { kind: 'completed', id: 3 }]) assert.deepEqual(fixture().attention.update([{ ...session, events: [event] }]), []);
+const resetLimit = classify({ ...session, telemetry: { rateLimit: { limited: true, resetAt: '2026-10-21T19:00:00Z' } } });
+assert.match(resetLimit.detail, /Reset reported 2026-10-21T19:00:00Z/);
+assert.match(classify({ ...session, telemetry: { rateLimit: { limited: true } } }).detail, /Provider usage headers report a rate limit\./);
+const signalLimit = fixture().attention.update([{ ...session, telemetry: { rateLimit: { limited: true } } }]);
+assert.equal(signalLimit[0].signature, 'rate_limit:confirmed');
+const signalInput = fixture().attention.update([{ ...session, outputTail: 'Permission required' }]);
+assert.equal(signalInput[0].signature, 'input:inferred:Recent terminal output looks like an input or approval prompt. Open the terminal to verify.');
+const legacyUnlabeled = fixture({ attention: [{ sessionKey: key, createdAt: '2026-10-21T17:59:00Z' }] });
+legacyUnlabeled.attention.update([{ ...session, events: [{ id: 'new', kind: 'failed', at: '2026-10-21T18:00:00Z' }] }]);
 console.log('PASS legacy cursor migration, malformed/missing event timestamps, confirmed and inferred rate-limit alerts, recent-only terminal prompts, structured lifecycle isolation, and idempotent request resolution');

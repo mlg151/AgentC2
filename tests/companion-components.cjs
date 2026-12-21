@@ -496,6 +496,34 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
     resume.close();
   }
 
+  const backupPreset = { ...standardPreset, id: 'backup', name: 'Backup Codex', cwd: '/backup', instructions: 'Backup instructions' };
+  const switchSubject = { ...conversation, presetId: 'standard', transport: 'chat', title: 'Rate limited', cwd: '/original' };
+  const switchLaunch = phoneComponent('../components/CreateDialog.tsx', { ...launchProps, resume: null, switchFrom: switchSubject, settings: { ...standard, presets: [standardPreset, backupPreset] }, presetsOnly: true }, { modules: launchModules });
+  assert.equal(switchLaunch.find((node) => node.type === 'select' && node.props.value === 'backup').props.value, 'backup');
+  assert.equal(switchLaunch.button('Start alternate session').props.disabled, false);
+  switchLaunch.find((node) => node.type === 'form').props.onSubmit({ preventDefault() {} });
+  assert.equal(submitted.at(-1).presetId, 'backup');
+  assert.equal(submitted.at(-1).conversationId, undefined);
+  switchLaunch.find((node) => node.type === 'select' && node.props.value === 'backup').props.onChange({ target: { value: 'standard' } });
+  switchLaunch.render();
+  assert.equal(switchLaunch.button('Start alternate session').props.disabled, true);
+  assert.match(switchLaunch.text(switchLaunch.tree), /Select a different preset before starting/);
+  switchLaunch.find((node) => node.type === 'select' && node.props.value === 'standard').props.onChange({ target: { value: 'backup' } });
+  switchLaunch.render();
+  assert.equal(switchLaunch.button('Start alternate session').props.disabled, false);
+  switchLaunch.close();
+
+  const emptySwitch = phoneComponent('../components/CreateDialog.tsx', { ...launchProps, resume: null, switchFrom: { ...switchSubject, hostId: '', provider: '', cwd: '', title: '', presetId: 'missing' }, settings: standard, hostId: 'default', presetsOnly: true }, { modules: launchModules });
+  assert.equal(emptySwitch.button('Start alternate session').props.disabled, true);
+  assert.match(emptySwitch.text(emptySwitch.tree), /Save an agent launch preset/);
+  emptySwitch.close();
+  const presetsOnly = phoneComponent('../components/CreateDialog.tsx', { ...launchProps, settings: { ...standard, presets: [], hosts: [{ id: 'disabled', name: 'Disabled', enabled: false }] }, presetsOnly: true }, { modules: launchModules });
+  assert.equal(presetsOnly.button('Start session').props.disabled, true);
+  assert.match(presetsOnly.text(presetsOnly.tree), /Save an agent launch preset/);
+  presetsOnly.render({ ...launchProps, settings: { ...standard, presets: [], hosts: standard.hosts }, presetsOnly: true, busy: true });
+  assert.equal(presetsOnly.button('Starting…').props.disabled, true);
+  presetsOnly.close();
+
   const refresh = () => rust.render({ ...scoped, state: { ...scoped.state, metadata: {} } });
   refresh(); const stale = pending.shift();
   refresh(); const cancelled = pending.shift();
