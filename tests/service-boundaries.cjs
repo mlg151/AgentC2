@@ -240,6 +240,15 @@ async function permissionsAndDiffs() {
       assert.equal(Object.hasOwn(payload, 'fileId'), action !== 'diff_files');
       assert.equal(Object.hasOwn(payload, 'revision'), action === 'diff_hunk');
     }
+    const review = { hostId: 'default', name, operationId, operation: 'commit', headCommit: 'e'.repeat(40), message: 'Review fixture' };
+    const reviewRequest = (patch = {}) => adapters.diffRequest(desktop, { ...review, ...patch }, 'diff_hunk');
+    assert.deepEqual(await reviewRequest(), { accepted: true });
+    assert.deepEqual(await reviewRequest({ headCommit: 'f'.repeat(64) }), { accepted: true });
+    for (const patch of [{ headCommit: undefined }, { headCommit: 'bad' }, { message: undefined }, { message: '' }, { message: 'x'.repeat(4001) }, { message: 'bad\0' }]) assert.throws(() => reviewRequest(patch), /Invalid worktree review request/);
+    assert.deepEqual(await reviewRequest({ operation: 'push', message: undefined }), { accepted: true });
+    for (const patch of [{ operation: 'pr', title: undefined }, { operation: 'pr', title: '' }, { operation: 'pr', title: 'x'.repeat(251) }, { operation: 'pr', title: 'bad\0' }, { operation: 'pr', body: null }, { operation: 'pr', body: 'x'.repeat(20001) }, { operation: 'pr', body: 'bad\0' }, { operation: 'pr', base: null }, { operation: 'pr', base: 'x'.repeat(251) }, { operation: 'pr', base: 'bad\0' }]) assert.throws(() => reviewRequest(patch), /Invalid worktree review request/);
+    assert.deepEqual(await reviewRequest({ operation: 'pr', title: 'Review fixture', body: undefined, base: undefined }), { accepted: true });
+    assert.deepEqual(await reviewRequest({ operation: 'pr', title: 'Review fixture', body: 'Reviewed', base: 'main' }), { accepted: true });
     const prCreate = { hostId: 'default', name, operationId, operation: 'pr_create', headCommit: 'e'.repeat(40), title: 'Review fixture', body: 'Reviewed fixture' };
     assert.throws(() => service.github(prCreate), /managed worktree review/);
     assert.throws(() => service.github(prCreate, observer), /Take control/);

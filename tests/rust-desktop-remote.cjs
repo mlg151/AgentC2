@@ -1774,8 +1774,7 @@ while True:
     }
     await survivors();
     await click(window, 'Pair a device');
-    const [linkX, linkY] = await locate(window, 'Pairing link');
-    xdotool('mousemove', '--window', window, linkX, linkY + 26, 'click', '1', 'key', '--clearmodifiers', 'ctrl+a', 'ctrl+c');
+    await click(window, 'Copy pairing link');
     // GTK is already required by WebKit. Read the fixture-only clipboard
     // without another package or retaining any QR image or bearer token.
     const token = await until('pairing link on the isolated clipboard', () => run('python3', '-c', `

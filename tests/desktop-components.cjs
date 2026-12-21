@@ -4,7 +4,7 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   const calls = [];
   const api = { openTerminal: async () => new Promise(() => {}), closeTerminal: async () => {}, devUrls: async () => [], onTerminalExit: () => () => {}, onDevUrls: () => () => {} };
   const base = { session: { key: 'host/tmux:hq-111111111111', id: 'hq-111111111111', title: 'Alpha', hostId: 'host', hostName: 'Host', provider: 'terminal', kind: 'managed', cwd: '/project' }, visible: true, primary: true, focused: true, slot: 'anchor', callsign: '01', diffOpen: false, onToggleDiff() {}, onFocus: () => calls.push('focus'), onAnchor: () => calls.push('anchor'), onCycle: (value) => calls.push(value), onResume() {}, onRefresh() {}, onDeleteHistory() {}, onDeleteSession() {}, onCloseView: () => calls.push('close') };
-  const environment = { window: { agentHQ: api }, modules: { '../workspace': { isManagedSession: (session) => session.kind === 'managed' } } };
+  const environment = { window: { agentHQ: api, setInterval: () => 1, clearInterval: () => {} }, modules: { '../workspace': { isManagedSession: (session) => session.kind === 'managed' } } };
   function pane(patch = {}) { return phoneComponent('../components/SessionPane.tsx', { ...base, ...patch, session: { ...base.session, ...patch.session } }, environment); }
   let view = pane();
   assert.match(view.text(view.tree), /PINNED ANCHOR01/); assert.equal(view.tree.props.style.order, 0);
@@ -30,5 +30,23 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
     await view.flush(); view.close();
   }
   api.openTerminal = async () => 'terminal-handle'; view = pane({ session: { canAttach: true } }); await view.flush(); assert.equal(view.all().some((node) => node.type === 'h2'), false); assert.equal(view.component('TerminalView').props.terminalId, 'terminal-handle'); view.close();
-  console.log('PASS desktop pane anchor/target controls, callbacks, callsigns, and every detached/attaching placeholder');
+  const pullRequest = { repo: 'owner/repo', number: 7, url: 'https://example.test/pr/7', statusCheckRollup: [] };
+  api.githubRequest = undefined;
+  for (const session of [{ pullRequest: { ...pullRequest, repo: '' } }, { pullRequest: { ...pullRequest, number: 0 } }, { pullRequest }]) { view = pane({ session }); view.close(); }
+  api.githubRequest = async () => ({ url: 'https://example.test/pr/7-updated', statusCheckRollup: [{ state: 'SUCCESS' }] });
+  view = pane({ session: { pullRequest, cwd: '' } }); await view.flush();
+  assert.match(view.text(view.tree), /PR #7/); assert.match(view.text(view.tree), /CI pass/); assert.match(view.text(view.tree), /Working directory unavailable/); view.close();
+  api.githubRequest = async () => ({ url: 42 });
+  view = pane({ session: { pullRequest } }); await view.flush();
+  assert.equal(view.find((node) => node.props?.['aria-label'] === 'Open pull request 7').props.href, pullRequest.url); view.close();
+  for (const [statusCheckRollup, label] of [
+    [undefined, 'CI wait'], [[], 'CI wait'], [[{ state: 'FAILURE' }], 'CI fail'], [[{ state: 'SUCCESS' }], 'CI pass'],
+    [[{ status: 'IN_PROGRESS' }], 'CI run'], [[{ status: 'COMPLETED', conclusion: 'SUCCESS' }], 'CI pass'], [[{}], 'CI run'],
+  ]) { view = pane({ session: { pullRequest: { ...pullRequest, statusCheckRollup } } }); assert.match(view.text(view.tree), new RegExp(label)); view.close(); }
+  for (const [exitCode, label] of [[0, 'Exited (0)'], [null, 'Exited (?)']]) { view = pane({ session: { state: 'exited', exitCode } }); assert.ok(view.text(view.tree).includes(label)); view.close(); }
+  for (const worktreeOperation of ['operation', '']) { view = pane({ diffOpen: true, session: { worktreeOperation } }); if (worktreeOperation) assert.ok(view.component('DiffDrawer')); view.close(); }
+  let resolveGithub;
+  api.githubRequest = () => new Promise((resolve) => { resolveGithub = resolve; });
+  view = pane({ session: { pullRequest } }); view.close(); resolveGithub({ url: 'https://example.test/cancelled' }); await new Promise(setImmediate);
+  console.log('PASS desktop pane anchor/target controls, callbacks, callsigns, PR state, and every detached/attaching placeholder');
 })().catch((error) => { console.error(error); process.exitCode = 1; });
