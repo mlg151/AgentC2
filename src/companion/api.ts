@@ -48,8 +48,6 @@ export function createCompanionApi(client: Pick<CompanionClient, 'request' | 'on
     saveSettings: (settings) => client.request('settings:save', settings),
     previewOpOrder: (order) => client.request('oporder:preview', order),
     enrollOpOrder: (order, revision) => client.request('oporder:enroll', order, revision),
-    inspectProject: (input) => client.request('project:inspect', input),
-    saveProjectFile: (input) => client.request('project:save', input),
     previewSitrep: (input) => client.request('sitrep:preview', input),
     launchSitrep: (input) => client.request('sitrep:launch', input),
     listExercises: () => client.request('exercise:list'),

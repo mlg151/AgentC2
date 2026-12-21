@@ -23,6 +23,8 @@
     "allow-loop-tool",
     "allow-exercise-tool",
     "allow-terminal-inventory",
+    "allow-inspect-project",
+    "allow-save-project-file",
     "allow-terminal-attach",
     "allow-terminal-focus",
     "allow-terminal-detach",
