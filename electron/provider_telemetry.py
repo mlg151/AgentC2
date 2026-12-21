@@ -206,10 +206,15 @@ def usage_samples(items, provider):
     previous_total = None
     previous_cost = None
     cost_baseline_unknown = False
+    token_baseline_unknown = False
     for item in items:
         if not isinstance(item, dict):
             continue
         kind = item.get("type")
+        if kind == "agentc2.tail-truncated":
+            previous_total = previous_cost = None
+            cost_baseline_unknown = token_baseline_unknown = True
+            continue
         if kind == "cost-state":
             cost = number(item.get("totalCostUSD")) if item.get("hasUnknownModelCost") is False else None
             at = _timestamp(_first(item, ("timestamp", "at", "created_at", "createdAt")))
@@ -246,6 +251,10 @@ def usage_samples(items, provider):
             total = number(_dict(info.get("total_token_usage")).get("total_tokens"))
             has_last = bool(_dict(info.get("last_token_usage")))
             if total is not None and not has_last:
+                if token_baseline_unknown:
+                    previous_total = total
+                    token_baseline_unknown = False
+                    continue
                 delta = total if previous_total is None else total - previous_total
                 previous_total = total
                 if delta <= 0:
@@ -254,6 +263,7 @@ def usage_samples(items, provider):
                 sample["totalTokens"] = delta
             elif total is not None:
                 previous_total = total
+                token_baseline_unknown = False
         samples.append(sample)
     samples.sort(key=lambda sample: sample["at"] or "")
     return samples[-MAX_USAGE_SAMPLES:]
@@ -300,6 +310,9 @@ def tail_json(path):
         stream.seek(max(0, size - MAX_TAIL))
         if size > MAX_TAIL:
             stream.readline()
+            # A cumulative counter before this point has no retained baseline.
+            # usage_samples uses this marker to establish, not emit, that baseline.
+            yield {"type": "agentc2.tail-truncated"}
         for raw in stream:
             if len(raw) > 256000:
                 continue

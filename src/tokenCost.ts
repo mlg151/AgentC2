@@ -97,15 +97,15 @@ export function aggregateUsage(samples: CollectedUsageSample[]): UsageRow[] {
     };
     row.samples += 1;
     if (sample.totalTokens != null) { row.tokens += sample.totalTokens; row.tokenSamples += 1; }
-    else row.tokenPartial = true;
     if (sample.costUsd != null) { row.cost += sample.costUsd; row.costSamples += 1; }
-    else row.costPartial = true;
     groups.set(key, row);
   }
   return [...groups.values()].map(({ tokens, cost, tokenSamples, costSamples, ...row }) => ({
     ...row,
     totalTokens: tokenSamples ? tokens : null,
     costUsd: costSamples ? cost : null,
+    tokenPartial: tokenSamples > 0 && tokenSamples < row.samples,
+    costPartial: costSamples > 0 && costSamples < row.samples,
   })).sort((a, b) => (b.costUsd || 0) - (a.costUsd || 0) || a.hostName.localeCompare(b.hostName) || a.project.localeCompare(b.project) || a.model.localeCompare(b.model));
 }
 

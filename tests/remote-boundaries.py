@@ -625,6 +625,30 @@ class RemoteBoundaries(unittest.TestCase):
         self.scope["unmanaged_processes"].assert_called_with(None)
         self.assertEqual(self.scope["run"].call_count, 16, "Repository inspection is bounded")
 
+    def test_chat_usage_samples_attribute_model_switches_without_guessing_v1(self):
+        chat = {"id": "chat-" + "0" * 32, "provider": "codex", "model": "model-b"}
+        def event(sequence, kind, data):
+            return {"sequence": sequence, "timestamp": f"2026-10-22T12:00:0{sequence}.000Z", "type": kind, "data": data}
+        def usage(total, cost):
+            return dict(inputTokens=total, outputTokens=0, totalTokens=total, costUsd=cost, contextUsedTokens=None, contextCapacityTokens=None)
+        events = [
+            event(1, "session.updated", {"state": "starting", "detail": "Starting"}),
+            event(2, "usage.updated", usage(150, 1.0)),
+            event(3, "session.updated", {"state": "idle", "detail": "Model changed to model-b"}),
+            event(4, "usage.updated", usage(250, 1.5)),
+        ]
+        page = {"session": {"model": "model-b"}, "usageModels": {"2": "model-a", "4": "model-b"}}
+        samples = self.call("chat_usage_samples", events, chat, page, True)
+        self.assertEqual([sample["model"] for sample in samples], ["model-a", "model-b"])
+        self.assertEqual([sample["totalTokens"] for sample in samples], [150, 100])
+        self.assertEqual([sample["costUsd"] for sample in samples], [1.0, 0.5])
+        legacy = self.call("chat_usage_samples", events, chat, {"session": {"model": "model-b"}}, True)
+        self.assertEqual([sample["model"] for sample in legacy], ["unknown", "model-b"])
+        self.assertEqual([sample["totalTokens"] for sample in legacy], [150, 100])
+        truncated = self.call("chat_usage_samples", events, chat, page, False)
+        self.assertEqual([sample["model"] for sample in truncated], ["unknown", "model-b"])
+        self.assertEqual([sample["totalTokens"] for sample in truncated], [150, 100])
+
     def test_create_rejects_invalid_launches_before_allocating_a_session(self):
         self.scope["require_tmux"] = Mock()
         self.scope["run"] = Mock(side_effect=AssertionError("Unexpected launch"))

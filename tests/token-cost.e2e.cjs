@@ -37,6 +37,7 @@ const errors = [];
     await page.route('**/favicon.ico', (route) => route.fulfill({ status: 204 }));
     await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/`);
     await page.locator('.session-row').filter({ hasText: 'Alpha unit' }).waitFor();
+    await page.clock.setFixedTime(new Date('2026-10-23T12:00:00Z'));
 
     await page.evaluate(() => {
       const first = window.qa.units[0];
@@ -49,6 +50,14 @@ const errors = [];
       second.key = second.key.replace('alpha/', 'beta/');
       second.hostId = 'beta'; second.hostName = 'Beta theater'; second.presetId = 'codex';
       second.usageSamples = [{ at: '2026-10-21T13:00:00Z', totalTokens: 300, costUsd: 1.25, model: 'fixture-model-b' }];
+      first.usageSamples.push(
+        { at: '2026-10-22T11:59:59.999Z', totalTokens: 10, costUsd: null, model: 'fixture-model-a' },
+        { at: '2026-10-22T12:00:00.000Z', totalTokens: 20, costUsd: null, model: 'fixture-model-a' },
+        { at: '2026-10-23T12:00:00.000Z', totalTokens: 30, costUsd: null, model: 'fixture-model-a' },
+        { at: '2026-10-16T11:59:59.999Z', totalTokens: 40, costUsd: null, model: 'fixture-model-a' },
+        { at: '2026-10-16T12:00:00.000Z', totalTokens: 50, costUsd: null, model: 'fixture-model-a' },
+        { at: '2026-10-21T10:00:00.000Z', totalTokens: 60, costUsd: null, model: 'unknown-cost-model' },
+      );
       window.qa.workspace.metadata[first.key] = { pinned: false, project: 'Project Alpha', notes: '' };
       window.qa.workspace.metadata[second.key] = { pinned: false, project: 'Project Beta', notes: '' };
       window.qa.attention = [{ id: 'rate-1', sessionKey: first.key, hostId: 'alpha', title: first.title, provider: 'codex', createdAt: '2026-10-21T14:00:00Z', acknowledged: false, signature: 'rate_limit:event-1', kind: 'failed', confidence: 'confirmed', detail: 'Provider reported a rate limit. Wait for reset or start a separate session with another preset/account.', rateLimit: true }];
@@ -58,9 +67,19 @@ const errors = [];
 
     await page.getByRole('button', { name: 'Token costs', exact: true }).click();
     await page.getByRole('dialog', { name: 'Token cost telemetry' }).waitFor();
-    assert.equal(await page.locator('.token-cost-table tbody tr').count(), 2);
+    assert.equal(await page.locator('.token-cost-table tbody tr').count(), 3);
     assert.match(await page.locator('.token-cost-summary').innerText(), /\$2\.0000/);
     assert.match(await page.locator('.rate-limit-banner').innerText(), /Rate limit alert · 1/);
+    const unknownRow = page.locator('.token-cost-table tbody tr').filter({ hasText: 'unknown-cost-model' });
+    assert.doesNotMatch(await unknownRow.innerText(), /known · partial/);
+    const partialRow = page.locator('.token-cost-table tbody tr').filter({ hasText: 'fixture-model-a' });
+    assert.match(await partialRow.innerText(), /known · partial/);
+    await page.locator('.token-cost-filters select').nth(2).selectOption('unknown-cost-model');
+    const unknownSummary = await page.locator('.token-cost-summary').innerText();
+    assert.match(unknownSummary, /unknown/);
+    assert.doesNotMatch(unknownSummary, /partial/);
+    assert.doesNotMatch(await page.locator('.token-cost-table').innerText(), /known · partial/);
+    await page.locator('.token-cost-filters select').nth(2).selectOption('');
     await page.screenshot({ path: path.join(screenshots, 'token-cost-dashboard.png') });
 
     await page.getByLabel('Telemetry host').selectOption('beta');
@@ -68,6 +87,12 @@ const errors = [];
     assert.match(await page.locator('.token-cost-table').innerText(), /Beta theater/);
     assert.doesNotMatch(await page.locator('.token-cost-table').innerText(), /Alpha theater/);
     await page.getByLabel('Telemetry host').selectOption('all');
+    const rangeSamples = page.locator('.token-cost-summary > div').nth(2).locator('strong');
+    await page.getByRole('button', { name: '24 hours', exact: true }).click();
+    assert.equal(await rangeSamples.innerText(), '2', '24 hours is an exact rolling UTC window');
+    await page.getByRole('button', { name: '7 days', exact: true }).click();
+    assert.equal(await rangeSamples.innerText(), '8', '7 days excludes samples before the exact rolling boundary');
+    await page.getByRole('button', { name: 'All time', exact: true }).click();
     await page.getByLabel('Usage from').fill('2026-10-21');
     await page.getByLabel('Usage to').fill('2026-10-21');
     assert.match(await page.locator('.token-cost-summary').innerText(), /\$1\.7500/);

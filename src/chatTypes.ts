@@ -78,7 +78,7 @@ export type ChatPendingRequest = { requestId: string; turnId: string | null; ite
   | Extract<ChatEventData, { type: 'approval.requested' }>
   | Extract<ChatEventData, { type: 'question.requested' }>
 );
-export interface ChatPage { session: ChatSession; events: ChatEvent[]; cursor: number; latestCursor: number; hasMore: boolean; retainedFrom: number; truncated: boolean; pendingRequests: ChatPendingRequest[]; pendingCommands: ChatReceipt[] }
+export interface ChatPage { session: ChatSession; events: ChatEvent[]; cursor: number; latestCursor: number; hasMore: boolean; retainedFrom: number; truncated: boolean; pendingRequests: ChatPendingRequest[]; pendingCommands: ChatReceipt[]; usageModels?: Record<string, string | null> }
 export interface ChatClientState { id: string; sessionId: string; controller: { id: string; name: string } | null; canControl: boolean; connection: 'connected' | 'reconnecting' }
 export type ChatSnapshot = ChatPage & { state: ChatClientState };
 export type ChatUpdate = ChatSnapshot & { id: string };

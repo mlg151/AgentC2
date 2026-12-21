@@ -34,7 +34,7 @@ const alpha = rows.find((row) => row.hostId === 'alpha');
 const beta = rows.find((row) => row.hostId === 'beta');
 assert.equal(alpha.totalTokens, 300);
 assert.equal(alpha.costUsd, null, 'Unknown cost is not converted to zero');
-assert.equal(alpha.costPartial, true);
+assert.equal(alpha.costPartial, false, 'An entirely unknown cost is unknown, not a partial known total');
 assert.equal(beta.costUsd, 1.25);
 assert.equal(beta.costPartial, false);
 assert.deepEqual(filterUsageSamples(samples, { hostId: 'beta' }).map((sample) => sample.hostId), ['beta']);
@@ -78,7 +78,7 @@ assert.equal(filterUsageSamples(samples, { from: '2026-10-21T00:00:00Z', to: '20
 assert.equal(filterUsageSamples(samples, { from: 'invalid', to: 'invalid' }).length, samples.length);
 const noTokens = aggregateUsage([{ ...samples[0], totalTokens: null }])[0];
 assert.equal(noTokens.totalTokens, null);
-assert.equal(noTokens.tokenPartial, true);
+assert.equal(noTokens.tokenPartial, false, 'An entirely unknown token metric is not a partial known total');
 const tied = aggregateUsage([
   { ...samples[0], hostId: 'b', hostName: 'Same', project: 'Z', model: 'b', costUsd: 1 },
   { ...samples[0], hostId: 'a', hostName: 'Same', project: 'Z', model: 'a', costUsd: 1 },

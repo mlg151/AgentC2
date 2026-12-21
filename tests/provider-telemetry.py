@@ -118,6 +118,22 @@ class ProviderTelemetry(unittest.TestCase):
         nested = {"type": "provider.event", "data": {"payload": {"response": {"status": 429, "headers": {"X-RateLimit-Remaining": "2"}}}}}
         self.assertTrue(telemetry.rate_limit_from_items([nested])["limited"])
 
+    def test_tail_truncation_establishes_cumulative_baselines(self):
+        now = time.time()
+        def cumulative(at, total):
+            return {"type": "event_msg", "timestamp": iso(at), "payload": {"type": "token_count", "info": {"total_token_usage": {"total_tokens": total}}}}
+        def cost(at, value):
+            return {"type": "cost-state", "timestamp": iso(at), "hasUnknownModelCost": False, "totalCostUSD": value}
+        rows = [cumulative(now - 40, 10000), cost(now - 30, 100), cumulative(now - 20, 10100), cost(now - 10, 100.50)]
+        path = self.home / "truncated.jsonl"
+        filler = json.dumps({"type": "filler", "data": "x" * (telemetry.MAX_TAIL + 1000)})
+        path.write_text(filler + "\n" + "\n".join(json.dumps(row) for row in rows) + "\n")
+        samples = telemetry.usage_samples(list(telemetry.tail_json(path)), "claude")
+        self.assertEqual([sample["totalTokens"] for sample in samples if sample["totalTokens"] is not None], [100])
+        self.assertEqual([sample["costUsd"] for sample in samples if sample["costUsd"] is not None], [0.5])
+        path.write_text(filler + "\n" + "\n".join(json.dumps(row) for row in rows[2:]) + "\n")
+        self.assertEqual(telemetry.usage_samples(list(telemetry.tail_json(path)), "claude"), [])
+
     def test_hook_events_are_minimal_and_deduplicated(self):
         script = self.home / "hook.py"
         shutil.copy2(ROOT / "electron" / "session-hook.py", script)

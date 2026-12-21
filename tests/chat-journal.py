@@ -125,6 +125,17 @@ class JournalTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=12) as pool:
             self.assertEqual(sum(pool.map(attempt, range(24))), 1)
 
+    def test_usage_model_provenance_is_optional_v1_metadata(self):
+        self.journal.set_model(self.identifier, "fixture-a")
+        first = self.journal.append(self.identifier, "usage.updated", dict(inputTokens=100, outputTokens=0, totalTokens=100, costUsd=1.0, contextUsedTokens=None, contextCapacityTokens=None))
+        self.journal.set_model(self.identifier, "fixture-b")
+        second = self.journal.append(self.identifier, "usage.updated", dict(inputTokens=150, outputTokens=0, totalTokens=150, costUsd=1.5, contextUsedTokens=None, contextCapacityTokens=None))
+        page = self.journal.history(self.identifier)
+        self.assertEqual(page["usageModels"], {str(first["sequence"]): "fixture-a", str(second["sequence"]): "fixture-b"})
+        self.journal.close()
+        self.journal = Journal(self.directory)
+        self.assertEqual(self.journal.history(self.identifier)["usageModels"], page["usageModels"])
+
     def test_pagination_sequences_and_host_provider_identity(self):
         for i in range(12):
             self.journal.append(self.identifier, "message.delta", dict(text=str(i)), "turn-one", "message-one")

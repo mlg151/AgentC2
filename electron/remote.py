@@ -417,6 +417,74 @@ def chat_inventory_events(journal_events, chat):
     return events
 
 
+def chat_usage_samples(journal_events, chat, page, complete=False):
+    """Turn cumulative v1 usage events into conservative per-model deltas.
+
+    New workers optionally provide usageModels keyed by event sequence. Deployed
+    v1 workers only provide model-change details, so an initial interval with no
+    evidence is labelled unknown rather than guessed from the current model.
+    """
+    usage_events = [event for event in journal_events if event.get("type") == "usage.updated"]
+    if not usage_events:
+        return []
+    prefix = "Model changed to "
+    switches = []
+    for event in journal_events:
+        if event.get("type") == "session.updated":
+            detail = (event.get("data") or {}).get("detail") or ""
+            if detail.startswith(prefix):
+                switches.append((event["sequence"], detail[len(prefix):]))
+    known_models = page.get("usageModels") or {}
+    current_model = (page.get("session") or {}).get("model", chat.get("model"))
+
+    def model_at(event):
+        sequence = event["sequence"]
+        if str(sequence) in known_models:
+            return known_models[str(sequence)] or "Provider default"
+        if sequence in known_models:
+            return known_models[sequence] or "Provider default"
+        previous = [model for at, model in switches if at < sequence]
+        if previous:
+            return previous[-1] or "Provider default"
+        if switches or known_models:
+            return "unknown"
+        return current_model or "Provider default"
+
+    def metric(value):
+        return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    metrics = ("inputTokens", "outputTokens", "totalTokens", "costUsd")
+    previous, samples = {}, []
+    for index, event in enumerate(usage_events):
+        values = event.get("data") or {}
+        deltas, uncertain = {}, index == 0 and not complete
+        for key in metrics:
+            current = metric(values.get(key))
+            if current is None:
+                previous[key] = None
+                deltas[key] = None
+                continue
+            old = previous.get(key)
+            if index == 0 and complete and old is None:
+                delta = current
+            elif old is None or current < old:
+                delta, uncertain = current, True
+            else:
+                delta = current - old
+            deltas[key] = delta
+            previous[key] = current
+        if not any(value is not None for value in deltas.values()):
+            continue
+        if index and not any(deltas.values()):
+            continue
+        samples.append({
+            "at": event["timestamp"], "provider": chat["provider"],
+            "model": "unknown" if uncertain else model_at(event),
+            **{key: deltas[key] for key in metrics},
+        })
+    return samples
+
+
 def require_tmux(payload=None):
     if shutil.which("tmux"):
         return
@@ -445,7 +513,8 @@ def inventory(payload=None):
                 sessions.append(session)
             page = chat_remote({**payload, "request": {"protocolVersion": 1, "action": "history", "sessionId": chat["id"], "after": 0, "limit": 1}})
             latest = page["latestCursor"]
-            page = chat_remote({**payload, "request": {"protocolVersion": 1, "action": "history", "sessionId": chat["id"], "after": max(0, latest - 60), "limit": 100}})
+            history_after = max(0, latest - 60)
+            page = chat_remote({**payload, "request": {"protocolVersion": 1, "action": "history", "sessionId": chat["id"], "after": history_after, "limit": 100}})
             events = chat_inventory_events(page["events"], chat)
             session.update({"transport": "chat", "chatSessionId": chat["id"], "providerSessionId": chat["providerSessionId"], "provider": chat["provider"], "cwd": chat["cwd"], "title": chat["title"], "roeProfile": chat["roeProfile"], "state": "waiting_for_input" if chat["state"] == "waiting" else "exited" if chat["state"] in ("stopped", "failed") else "live", "chatState": chat["state"], "updatedAt": chat["updatedAt"], "startedAt": chat["createdAt"], "canAttach": True, "canStop": chat["canStop"] and chat["state"] != "stopped", "canInterrupt": chat["canStop"] and chat["state"] in ("running", "waiting") and chat["capabilities"]["interrupt"], "canResume": chat["state"] in ("stopped", "failed", "unknown") and bool(chat["providerSessionId"]) and chat["capabilities"]["resume"], "events": events, "outputTail": "", "exitCode": None, "model": chat.get("model")})
             usage = next((event for event in reversed(page["events"]) if event["type"] == "usage.updated"), None)
@@ -456,11 +525,8 @@ def inventory(payload=None):
             if rate_limit:
                 session["telemetry"]["rateLimit"] = rate_limit
             if usage:
-                session["_usageSamples"] = [{
-                    "at": usage["timestamp"], "provider": chat["provider"], "model": chat.get("model"),
-                    "inputTokens": values.get("inputTokens"), "outputTokens": values.get("outputTokens"),
-                    "totalTokens": values.get("totalTokens"), "costUsd": values.get("costUsd"),
-                }]
+                complete = history_after == 0 and not page.get("hasMore") and page.get("retainedFrom", 1) == 1
+                session["_usageSamples"] = chat_usage_samples(page["events"], chat, page, complete)
             session["resolvedRequestIds"] = [event["data"]["requestId"] for event in page["events"] if event["type"] == "request.resolved"]
             if chat["state"] in ("starting", "unknown"):
                 session["state"] = chat["state"]
