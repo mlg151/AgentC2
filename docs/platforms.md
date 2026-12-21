@@ -19,6 +19,8 @@ Quit the installed desktop before running the native installer for your architec
 
 The installed Rust desktop opens the Situation Room. It restores the saved panes and opens the focused session on its configured host. The focused pane owns the live terminal. The second pane shows a read-only snapshot. The Settings dialog edits the same workspace hosts and presets as the previous desktop.
 
+If AgentC2 is running in the background, open it again from the application launcher to restore the existing window. This keeps the original workspace owner and phone connections active. If an older build still holds the workspace, use the window switcher to find it and choose **Quit AgentC2** before launching the new build.
+
 Rust Linux installers target glibc 2.35 and use WebKitGTK 4.1. The published Electron v0.4.19 and v0.4.20 Linux packages require glibc 2.42 for their native PTY module. Use a compatible Linux system when rehearsing either direction with those Electron packages.
 
 ## Linux installation

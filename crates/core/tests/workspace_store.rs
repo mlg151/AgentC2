@@ -511,6 +511,7 @@ fn a_second_store_cannot_open_while_the_first_is_alive() {
     let path = write_file(dir.path(), FULL);
     let first = WorkspaceStore::open(&path).unwrap();
     let second = WorkspaceStore::open(&path).err().unwrap();
+    assert_eq!(second.kind(), std::io::ErrorKind::WouldBlock);
     assert!(
         second.to_string().contains("Another process"),
         "single-writer boundary must name the conflict: {second}"

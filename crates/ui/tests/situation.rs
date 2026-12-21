@@ -173,7 +173,6 @@ fn roster_view_filters_groups_and_sorts_like_the_deployed_list() {
         RosterFilter {
             query: "",
             provider: "all",
-            state: "all",
             pinned_only: false,
             host: "all",
         },
@@ -198,7 +197,6 @@ fn roster_view_filters_groups_and_sorts_like_the_deployed_list() {
         RosterFilter {
             query: "01",
             provider: "all",
-            state: "all",
             pinned_only: false,
             host: "all",
         },
@@ -207,21 +205,6 @@ fn roster_view_filters_groups_and_sorts_like_the_deployed_list() {
     );
     assert_eq!(total, 1);
     assert_eq!(groups[0].units[0].id, "alpha");
-    // The state filter separates live from saved.
-    let (_, total, _) = roster_view(
-        &units,
-        &situation,
-        RosterFilter {
-            query: "",
-            provider: "all",
-            state: "live",
-            pinned_only: false,
-            host: "all",
-        },
-        |_| false,
-        150,
-    );
-    assert_eq!(total, 4); // the faulted unit is still listed live by state
     // Urgent-first floats confirmed faults to the top.
     situation.urgent_first = true;
     let (groups, _, _) = roster_view(
@@ -230,7 +213,6 @@ fn roster_view_filters_groups_and_sorts_like_the_deployed_list() {
         RosterFilter {
             query: "",
             provider: "all",
-            state: "all",
             pinned_only: false,
             host: "all",
         },
@@ -248,7 +230,6 @@ fn roster_view_filters_groups_and_sorts_like_the_deployed_list() {
         RosterFilter {
             query: "",
             provider: "all",
-            state: "all",
             pinned_only: false,
             host: "all",
         },
@@ -263,7 +244,6 @@ fn roster_view_filters_groups_and_sorts_like_the_deployed_list() {
         RosterFilter {
             query: "",
             provider: "all",
-            state: "all",
             pinned_only: false,
             host: "all",
         },
@@ -310,6 +290,7 @@ fn cycling_promote_and_unpin_follow_the_deployed_actions() {
         cycle_target(&units, &situation, -1).as_deref(),
         Some("h/tmux:two")
     );
+    situation.callsigns = callsigns(&[("h/tmux:two", "02"), ("h/tmux:three", "03")]);
     situation.target_key = Some(String::from("h/tmux:one")); // the anchor cannot be a target
     assert_eq!(
         cycle_target(&units, &situation, 1).as_deref(),
@@ -366,88 +347,68 @@ fn mission_clock_matches_the_deployed_format_and_guards_the_future() {
 }
 
 #[test]
-fn roster_merge_replaces_cached_units_and_keeps_uncovered_ones_stale() {
-    use situation::{CachedRow, LiveRow, merge_roster};
-    let cached = vec![
-        CachedRow {
-            key: String::from("primary/tmux:hq-aaa"),
-            id: String::from("hq-aaa"),
-            provider: String::from("codex"),
-            kind: String::from("managed"),
-            title: String::from("Saved title"),
-            state: String::from("live"),
-            stale: true,
-        },
-        CachedRow {
-            key: String::from("backup/tmux:hq-bbb"),
-            id: String::from("hq-bbb"),
-            provider: String::from("claude"),
-            kind: String::from("managed"),
-            title: String::new(),
-            state: String::from("live"),
-            stale: true,
-        },
-    ];
-    let live = vec![LiveRow {
-        id: String::from("hq-aaa"),
-        key: String::from("tmux:hq-aaa"),
-        provider: String::from("codex"),
-        kind: String::from("managed"),
-        state: String::from("exited"),
-        attached: true,
-        exit_code: Some(0),
-        title: String::from("Renamed title"),
+fn orbat_requires_live_inventory_and_preserves_only_matching_metadata() {
+    let row = LiveRow {
+        id: "hq-aaa".into(),
+        key: "primary/tmux:hq-aaa".into(),
+        provider: "codex".into(),
+        kind: "managed".into(),
+        state: "live".into(),
+        attached: false,
+        exit_code: None,
+        title: String::new(),
         activity: vec![1, 2, 3],
-    }];
-    let mut metadata = BTreeMap::new();
-    metadata.insert(
-        String::from("primary/tmux:hq-aaa"),
-        (true, String::from("repo-x")),
+    };
+    let titles = BTreeMap::from([
+        (row.key.clone(), "Saved title".into()),
+        ("backup/tmux:hq-aaa".into(), "Other host".into()),
+        (
+            "primary/conversation:old".into(),
+            "Saved conversation".into(),
+        ),
+    ]);
+    let metadata = BTreeMap::from([(row.key.clone(), (true, "repo-x".into()))]);
+    let merge = |rows: &[LiveRow]| merge_roster(rows, &titles, &metadata);
+    assert!(merge(&[]).is_empty());
+    let units = merge(std::slice::from_ref(&row));
+    assert_eq!(units.len(), 1);
+    assert_eq!(units[0].title, "Saved title");
+    assert!(units[0].pinned);
+    assert_eq!(units[0].project, "repo-x");
+    assert!(!units[0].attached); // Detached tmux sessions are still running.
+    assert_eq!(units[0].activity, vec![1, 2, 3]);
+    for state in ["exited", "saved", "unknown"] {
+        assert!(
+            merge(&[LiveRow {
+                state: state.into(),
+                ..row.clone()
+            }])
+            .is_empty()
+        );
+    }
+    assert!(
+        merge(&[LiveRow {
+            exit_code: Some(0),
+            ..row.clone()
+        }])
+        .is_empty()
     );
-    let units = merge_roster(&live, &cached, &metadata);
-    assert_eq!(units.len(), 2);
-    let refreshed = units
-        .iter()
-        .find(|unit| unit.key == "primary/tmux:hq-aaa")
-        .expect("cached unit refreshed");
-    // The live row replaces the cached state, keeps the workspace key, and
-    // the unit is no longer stale.
-    assert_eq!(refreshed.state, "exited");
-    assert_eq!(refreshed.exit_code, Some(0));
-    assert!(refreshed.attached);
-    assert!(!refreshed.stale);
-    assert_eq!(refreshed.title, "Renamed title");
-    assert_eq!(refreshed.activity, vec![1, 2, 3]);
-    assert!(refreshed.pinned);
-    assert_eq!(refreshed.project, "repo-x");
-    // The host the live route does not cover keeps its last known state.
-    let covered = units
-        .iter()
-        .find(|unit| unit.key == "backup/tmux:hq-bbb")
-        .expect("uncovered unit kept");
-    assert!(covered.stale);
-    assert_eq!(covered.state, "live");
-    // An empty live title keeps the cached one; a live-only row joins under
-    // its own key.
-    assert_eq!(covered.title, String::new());
-    let live_only = merge_roster(
-        &[LiveRow {
-            id: String::from("scratch"),
-            key: String::from("tmux:scratch"),
-            provider: String::from("terminal"),
-            kind: String::from("external"),
-            state: String::from("live"),
-            attached: false,
-            exit_code: None,
-            title: String::from("scratch"),
-            activity: Vec::new(),
-        }],
-        &[],
-        &BTreeMap::new(),
+    let external = merge(&[LiveRow {
+        key: "tmux:hq-aaa".into(),
+        kind: "external-tmux".into(),
+        ..row.clone()
+    }]);
+    assert_eq!(external[0].title, row.id);
+    assert!(!external[0].pinned);
+    assert!(!external[0].is_managed());
+    assert_eq!(
+        merge(&[LiveRow {
+            title: "New title".into(),
+            ..row
+        }])[0]
+            .title,
+        "New title"
     );
-    assert_eq!(live_only.len(), 1);
-    assert_eq!(live_only[0].key, "tmux:scratch");
-    assert!(!live_only[0].is_managed());
 }
 
 #[test]
@@ -470,4 +431,26 @@ fn capture_fixture_situation_deserializes() {
     let situation: crate::situation::Situation =
         serde_json::from_str(json).expect("situation deserialized");
     assert_eq!(situation.anchor_key.as_deref(), Some("local/hq-alpha"));
+}
+
+#[test]
+fn roster_clicks_keep_the_anchor_and_cycle_in_callsign_order() {
+    let (tabs, first) = open_in_pane(&[], &Situation::default(), "a", Pane::Anchor);
+    let (tabs, mut pair) = open_in_pane(&tabs, &first, "b", Pane::Anchor);
+    assert_eq!(pair.anchor_key.as_deref(), Some("a"));
+    assert_eq!(pair.target_key.as_deref(), Some("b"));
+    assert_eq!(pair.focused_pane, Pane::Target);
+    pair.callsigns = callsigns(&[("d", "01"), ("a", "02"), ("c", "03"), ("b", "04")]);
+    let rows = [
+        unit("a", "a"),
+        unit("b", "b"),
+        unit("c", "c"),
+        unit("d", "d"),
+    ];
+    assert_eq!(cycle_target(&rows, &pair, 1).as_deref(), Some("d"));
+    assert_eq!(cycle_target(&rows, &pair, -1).as_deref(), Some("c"));
+    let (_, closed) = close_tab(&tabs, &pair, "b");
+    assert_eq!(closed.focused_pane, Pane::Anchor);
+    assert_eq!(cycle_target(&rows, &closed, 1).as_deref(), Some("d"));
+    assert_eq!(cycle_target(&rows, &closed, -1).as_deref(), Some("b"));
 }

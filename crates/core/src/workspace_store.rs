@@ -1663,13 +1663,13 @@ fn acquire_lock(directory: &Path) -> io::Result<File> {
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(error) => {
-                let error: std::io::Error = error.into();
-                let contention = error.kind() == std::io::ErrorKind::WouldBlock;
                 if Instant::now() >= deadline {
-                    return Err(if contention {
-                        io::Error::other("Another process already owns this workspace file")
-                    } else {
-                        error
+                    return Err(match error {
+                        std::fs::TryLockError::WouldBlock => io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "Another process already owns this workspace file",
+                        ),
+                        std::fs::TryLockError::Error(error) => error,
                     });
                 }
                 std::thread::sleep(Duration::from_millis(25));
