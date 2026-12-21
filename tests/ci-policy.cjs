@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { check } = require('../scripts/quality-gate.cjs');
 const { validate } = require('../scripts/run-tests.cjs');
-const success = Object.fromEntries(['release-plan', 'desktop', 'linux-ssh', 'linux-cleanup', 'coverage', 'rust-platforms', 'rust-packaged-native', 'android', 'companion-coverage'].map((name) => [name, { result: 'success' }]));
+const success = Object.fromEntries(['release-plan', 'desktop', 'electron-macos', 'linux-ssh', 'linux-cleanup', 'coverage', 'rust-platforms', 'rust-packaged-native', 'android', 'companion-coverage'].map((name) => [name, { result: 'success' }]));
 assert.doesNotThrow(() => check(success));
 for (const name of Object.keys(success)) {
   for (const result of ['failure', 'cancelled', 'skipped', 'pending', undefined]) assert.throws(() => check({ ...success, [name]: { result } }));
@@ -18,6 +18,11 @@ assert.doesNotThrow(() => check(rustSuccess, { rust: true }));
 assert.doesNotThrow(() => check({ ...success, [linux]: { result: 'skipped' }, [mac]: { result: 'skipped' } }));
 assert.throws(() => check(success, { rust: true }), /rust-linux-candidate: missing/);
 assert.throws(() => check({ ...rustSuccess, [mac]: { result: 'skipped' } }, { rust: true }), /rust-macos-candidate: skipped/);
+const rustWithoutLegacy = { ...rustSuccess }; delete rustWithoutLegacy['electron-macos'];
+assert.doesNotThrow(() => check(rustWithoutLegacy, { rust: true }));
+assert.doesNotThrow(() => check({ ...rustSuccess, 'electron-macos': { result: 'skipped' } }, { rust: true }));
+const legacyWithoutMac = { ...success }; delete legacyWithoutMac['electron-macos'];
+assert.throws(() => check(legacyWithoutMac), /electron-macos: missing/);
 assert.throws(() => check(rustSuccess, { rust: true, partial: true }), /every desktop target/);
 assert.throws(() => check({ ...rustSuccess, [linux]: { result: 'failure' } }), /rust-linux-candidate: failure/);
 const runGate = ({ needs, rust, partial }) => spawnSync(process.execPath, [path.resolve(__dirname, '../scripts/quality-gate.cjs')], {
