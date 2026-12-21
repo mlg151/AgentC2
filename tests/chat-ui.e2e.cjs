@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { startBrowserCoverage } = require('./fixtures/browser-coverage.cjs');
 const id = 'chat-0123456789abcdef0123456789abcdef';
 const timestamp = '2026-10-22T12:00:00.000Z';
 const provider = process.env.AGENTC2_CHAT_UI_PROVIDER || 'codex';
@@ -60,6 +61,7 @@ function request(type, data) {
 }
 (async () => {
   let server, browser;
+  const coverageStops = [];
   const directory = process.env.AGENTC2_QA_SCREENSHOT_DIR || fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-chat-ui-'));
   try {
     server = await createServer({ root: path.resolve(__dirname, '..'), server: { port: 0, strictPort: false, host: '127.0.0.1' } }); await server.listen();
@@ -67,6 +69,7 @@ function request(type, data) {
     browser = await chromium.launch({ executablePath: process.env.AGENTC2_CHROMIUM || chromium.executablePath(), headless: true, args: ['--no-sandbox'] });
     async function pageFor(client, viewport) {
       const context = await browser.newContext({ viewport }); const page = await context.newPage(); views.set(client.id,page);
+      coverageStops.push(await startBrowserCoverage(page, `chat-ui-${client.id}`));
       page.on('pageerror', (error)=>errors.push(error.message)); page.on('console',(message)=>{if(message.type()==='error') errors.push(message.text());});
       await context.route('https://**/*', (route) => { errors.push('Unexpected remote request: '+route.request().url()); return route.abort(); });
       await page.exposeFunction('invoke', (method,...args) => chats[method](client,...args));
@@ -140,5 +143,5 @@ function request(type, data) {
     await phone.getByText('Earlier transcript content was removed under the retention policy.').waitFor();
     assert.equal(await phone.getByText('Streamed final answer', { exact: true }).count(), 0);
     assert.deepEqual(errors,[]); console.log(`PASS desktop/mobile Markdown, streaming identity, history, request decisions, ownership, safe content, delayed acknowledgements, and explicit deduplicated retry. Screenshots: ${directory}`);
-  } finally { chats.closeAll(); await browser?.close(); await server?.close(); }
+  } finally { for (const stop of coverageStops) await stop(); chats.closeAll(); await browser?.close(); await server?.close(); }
 })().catch((error)=>{console.error(error);process.exitCode=1;});

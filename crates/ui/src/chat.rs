@@ -497,6 +497,8 @@ fn apply_reply(state: RwSignal<Live>, generation: u64, page: Value) {
 /// retry (the journal deduplicates it), and a fresh one is never invented.
 fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value) {
     let command_id = command["commandId"].as_str().unwrap_or_default().to_owned();
+    // Stop and interrupt are safety controls, not retries of the unresolved action.
+    let control = matches!(command["operation"].as_str(), Some("stop") | Some("interrupt"));
     let submission = state
         .try_update(|live| {
             if live.generation != generation {
@@ -509,9 +511,12 @@ fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value)
             let same_uncertain = open.uncertain.as_ref().is_some_and(|uncertain| {
                 uncertain["command"]["commandId"].as_str() == Some(command_id.as_str())
             });
-            if !same_uncertain && (open.uncertain.is_some() || !open.settling.is_empty()) {
+            let unresolved = open.uncertain.is_some() || !open.settling.is_empty();
+            if !same_uncertain && !control && unresolved {
                 return None;
             }
+            // A control result must not erase the earlier action's recovery state.
+            let preserve_uncertain = control && !same_uncertain && unresolved;
             let handle = open.handle.clone();
             let queued = open
                 .queue
@@ -536,10 +541,10 @@ fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value)
                 }
             }
             open.busy = true;
-            Some((handle, queued))
+            Some((handle, queued, preserve_uncertain))
         })
         .flatten();
-    let Some((handle, queued)) = submission else {
+    let Some((handle, queued, preserve_uncertain)) = submission else {
         return;
     };
     let submit = rpc.submit.clone();
@@ -571,19 +576,40 @@ fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value)
                     }
                     // Only an explicit settled receipt resolves the action;
                     // accepted/dispatching still owe an outcome.
-                    open.uncertain = if chat_live::receipt_settled(
-                        receipt["state"].as_str().unwrap_or("unknown"),
-                    ) {
-                        None
+                    if preserve_uncertain {
+                        if !chat_live::receipt_settled(receipt["state"].as_str().unwrap_or("unknown"))
+                            && !open.settling.iter().any(|entry| entry["commandId"] == receipt["commandId"])
+                        {
+                            open.settling.push(receipt);
+                        }
                     } else {
-                        Some(json!({"command": command, "error": Value::Null}))
-                    };
+                        open.uncertain = if chat_live::receipt_settled(
+                            receipt["state"].as_str().unwrap_or("unknown"),
+                        ) {
+                            None
+                        } else {
+                            Some(json!({"command": command, "error": Value::Null}))
+                        };
+                    }
                 }
                 Err(error) => {
                     if queued {
                         settle_queue(open, &command_id, "unknown");
                     }
-                    open.uncertain = Some(json!({"command": command, "error": error}));
+                    if preserve_uncertain {
+                        open.error = Some(error.clone());
+                        if !open.settling.iter().any(|entry| entry["commandId"].as_str() == Some(command_id.as_str())) {
+                            open.settling.push(json!({
+                                "commandId": command_id,
+                                "sessionId": command["sessionId"].clone(),
+                                "state": "unknown",
+                                "result": Value::Null,
+                                "error": error,
+                            }));
+                        }
+                    } else {
+                        open.uncertain = Some(json!({"command": command, "error": error}));
+                    }
                 }
             }
         });
@@ -1477,8 +1503,8 @@ fn live_transcript(
         && !busy
         && !unresolved
         && (session_state == "idle" || active || session_state == "starting");
-    let stoppable = can_control && can_stop && session_state != "stopped" && !busy && !unresolved;
-    let interruptable = can_control && active && interrupt_capable && !busy && !unresolved;
+    let stoppable = can_control && can_stop && session_state != "stopped" && !busy;
+    let interruptable = can_control && active && interrupt_capable && !busy;
     let takeable = !can_control && connection == "connected" && !busy;
     let controller_line = if can_control {
         "You control this chat".to_owned()

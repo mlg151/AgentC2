@@ -31,11 +31,12 @@ async function main() {
         cleanup: [],
       };
       const history = { key: 'local/claude:fixture-history', id: 'fixture-history', kind: 'conversation', provider: 'claude', title: 'Fixture conversation' };
-      const chat = { id: 'chat-00000000000000000000000000000001', provider: 'codex', title: 'Fixture live chat', state: 'idle', managedName: 'hq-000000000001' };
+      const chat = { id: 'chat-00000000000000000000000000000001', provider: 'codex', title: 'Fixture live chat', state: 'running', activeTurnId: 'turn-fixture', canStop: true, capabilities: { interrupt: true }, managedName: 'hq-000000000001' };
       let tailscale = Promise.withResolvers();
       let held;
       window.__test = {
         polls: 0,
+        chatCommands: [],
         restartProbe: () => { tailscale = Promise.withResolvers(); },
         tailscale: (error = '') => tailscale.resolve({ state: 'Running', url: origin, error }),
         recover: () => Object.assign(status, { running: true, error: '', writeBlocked: null }),
@@ -86,7 +87,10 @@ async function main() {
           case 'chat_live_capabilities': return [{ provider: 'codex', status: 'supported' }];
           case 'chat_live_list': return [chat];
           case 'chat_live_open': return { handle: 'fixture-live-handle' };
-          case 'chat_live_ready': return { session: chat, state: { canControl: true }, events: [] };
+          case 'chat_live_ready': return { session: chat, state: { canControl: true }, events: [], pendingCommands: [{ commandId: '22222222-2222-4222-8222-222222222222', sessionId: chat.id, state: 'unknown', result: {}, error: null }] };
+          case 'chat_live_submit':
+            window.__test.chatCommands.push(args.command);
+            return { commandId: args.command.commandId, sessionId: chat.id, state: 'completed', result: {}, error: null };
           case 'chat_live_rename':
             window.__test.chatRename = args;
             chat.title = args.title;
@@ -193,6 +197,15 @@ async function main() {
     await page.getByRole('button', { name: 'Fixture live chat' }).click();
     const chat = page.getByRole('region', { name: 'Structured agent chat' });
     await chat.getByRole('heading', { name: 'Live chat: Fixture live chat' }).waitFor();
+    await chat.getByText(/You control this chat/).waitFor();
+    assert.equal(await chat.getByRole('button', { name: 'Interrupt', exact: true }).isEnabled(), true, 'Running session with an unresolved receipt must keep Interrupt available');
+    assert.equal(await chat.getByRole('button', { name: 'Stop', exact: true }).isEnabled(), true, 'Running session with an unresolved receipt must keep Stop available');
+    await chat.getByRole('button', { name: 'Interrupt', exact: true }).click();
+    await page.waitForFunction(() => window.__test.chatCommands.some((command) => command.operation === 'interrupt'));
+    page.once('dialog', (dialog) => dialog.accept());
+    await chat.getByRole('button', { name: 'Stop', exact: true }).click();
+    await page.waitForFunction(() => window.__test.chatCommands.some((command) => command.operation === 'stop'));
+    assert.deepEqual(await page.evaluate(() => window.__test.chatCommands.map((command) => command.operation)), ['interrupt', 'stop']);
     page.once('dialog', prompt => prompt.accept('Renamed fixture chat'));
     await chat.getByRole('button', { name: 'Rename chat' }).click();
     await chat.getByRole('heading', { name: 'Live chat: Renamed fixture chat' }).waitFor();

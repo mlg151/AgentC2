@@ -91,7 +91,7 @@ export function ChatView({ api, sessionId, hostId, enabled = true, connected = t
   const pendingKey = pendingList.map((entry) => `${entry.id}:${entry.phase}`).join(',');
   const unresolvedCommands = pendingCommands.some((receipt) => ['accepted', 'dispatching', 'unknown'].includes(receipt.state));
   const canControl = connected && wanted && control?.canControl && control.connection === 'connected';
-  const writable = Boolean(canControl && session && !['starting', 'unknown', 'stopped', 'failed'].includes(session.state));
+  const writable = Boolean(canControl && session && !['unknown', 'stopped', 'failed'].includes(session.state));
   const active = session?.state === 'running' || session?.state === 'waiting';
   const queuing = writable && ['starting', 'running', 'waiting'].includes(session?.state || '') && !pending;
   const canQueue = queuing && Boolean(draft.trim());
@@ -202,12 +202,13 @@ export function ChatView({ api, sessionId, hostId, enabled = true, connected = t
     const id = handle.current;
     if (!id || !canControl) return;
     const currentPending = pendingRef.current;
+    const control = command.operation === 'stop' || command.operation === 'interrupt';
     if (currentPending.length && (retry
       ? currentPending.some((item) => item.command.commandId !== command.commandId)
-      : command.operation !== 'stop')) return;
+      : !control)) return;
     if (unresolvedCommands && (retry
       ? pendingCommands.some((receipt) => receipt.commandId !== command.commandId)
-      : command.operation !== 'stop')) return;
+      : !control)) return;
     const epoch = generation.current;
     const queued = queueRef.current.some((entry) => entry.commandId === command.commandId);
     if (queued) {

@@ -7,6 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { startBrowserCoverage } = require('./fixtures/browser-coverage.cjs');
 const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-vite-prompt-queue-'));
 
 const id = 'chat-0123456789abcdef0123456789abcdef';
@@ -46,7 +47,7 @@ const chats = new Chats({ resolveHost: () => 'fixture', interval: 40, emit: (cli
 async function poll(check, label) { for (let i = 0; i < 100; i++) { if (await check()) return; await new Promise((resolve) => setTimeout(resolve, 50)); } throw new Error(label); }
 
 (async () => {
-  let server, browser;
+  let server, browser, stopCoverage;
   const output = process.env.AGENTC2_QA_SCREENSHOT_DIR || fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-prompt-queue-'));
   fs.mkdirSync(output, { recursive: true });
   try {
@@ -56,6 +57,7 @@ async function poll(check, label) { for (let i = 0; i < 100; i++) { if (await ch
     browser = await chromium.launch({ executablePath: process.env.AGENTC2_CHROMIUM || chromium.executablePath(), headless: true, args: ['--no-sandbox'] });
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     const page = await context.newPage(); views.set('desktop', page);
+    stopCoverage = await startBrowserCoverage(page, 'prompt-queue');
     page.on('pageerror', (error) => errors.push(error.message));
     page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
     await context.route('https://**/*', (route) => { errors.push(`Unexpected remote request: ${route.request().url()}`); return route.abort(); });
@@ -63,6 +65,20 @@ async function poll(check, label) { for (let i = 0; i < 100; i++) { if (await ch
     await page.goto(`http://127.0.0.1:${address.port}/tests/fixtures/chat-ui.html`);
     const composer = page.getByRole('textbox', { name: 'Message to agent' });
     await composer.waitFor();
+    async function reloadPage() {
+      await stopCoverage?.();
+      stopCoverage = await startBrowserCoverage(page, 'prompt-queue-reload');
+      await page.reload();
+    }
+    session.state = 'starting'; session.activeTurnId = null;
+    await page.waitForFunction(() => document.querySelector('.chat-live-state')?.textContent === 'starting');
+    await composer.fill('starting queued');
+    assert.equal(await composer.isEnabled(), true, 'Starting session must accept a queued draft');
+    await poll(async () => await page.getByRole('button', { name: 'Queue', exact: true }).isEnabled(), 'Starting session did not enable Queue');
+    await page.getByRole('button', { name: 'Queue', exact: true }).click();
+    assert.deepEqual(await page.locator('.chat-queue-text').allTextContents(), ['starting queued']);
+    await page.getByRole('button', { name: 'Cancel queued prompt 1', exact: true }).click();
+    assert.equal(await page.locator('.chat-queue-text').count(), 0);
     session.state = 'running'; session.activeTurnId = 'turn-fixture';
     await page.waitForFunction(() => document.querySelector('.chat-live-state')?.textContent === 'running');
     await page.locator('form.chat-composer').evaluate((form) => form.requestSubmit());
@@ -90,7 +106,7 @@ async function poll(check, label) { for (let i = 0; i < 100; i++) { if (await ch
 
     // A fresh view reads the same per-session local queue, not component memory.
     chats.disconnect('desktop');
-    await page.reload();
+    await reloadPage();
     await composer.waitFor();
     assert.deepEqual(await page.locator('.chat-queue-text').allTextContents(), ['first queued', 'third queued']);
     assert.equal(commands.length, 0, 'Reload must not replay a busy-session queue');
@@ -114,7 +130,7 @@ async function poll(check, label) { for (let i = 0; i < 100; i++) { if (await ch
     }, id);
     chats.disconnect('desktop');
     session.state = 'idle'; session.activeTurnId = null;
-    await page.reload();
+    await reloadPage();
     await composer.waitFor();
     await page.getByText('Review needed', { exact: true }).waitFor();
     await page.evaluate(() => { window.confirm = () => false; });
@@ -197,7 +213,7 @@ async function poll(check, label) { for (let i = 0; i < 100; i++) { if (await ch
     await queueForReceipt('cancel reviewed prompt', 'unknown');
     await poll(() => commands.length === beforeCancel + 1, 'Review cancellation fixture did not dispatch');
     chats.disconnect('desktop');
-    await page.reload();
+    await reloadPage();
     await composer.waitFor();
     await page.getByText('Review needed', { exact: true }).waitFor();
     await page.evaluate(() => { window.confirm = () => true; });
@@ -215,7 +231,7 @@ async function poll(check, label) { for (let i = 0; i < 100; i++) { if (await ch
     await poll(async () => (await storedQueue()).some((entry) => entry.text === 'queued failure' && entry.status === 'review'), 'Queued submit failure did not require review');
     assert.equal(commands.length, beforeFailure + 1, 'Queued submit failure was replayed');
     chats.disconnect('desktop');
-    await page.reload();
+    await reloadPage();
     await composer.waitFor();
 
     session.state = 'unknown'; session.activeTurnId = null;
@@ -227,5 +243,5 @@ async function poll(check, label) { for (let i = 0; i < 100; i++) { if (await ch
 
     assert.deepEqual(errors, []);
     console.log(`PASS prompt queue editing, mobile layout, reload persistence, safe FIFO idle dispatch, receipt retention/review/settlement, review cancellation, and explicit uncertain retry. Screenshots: ${output}`);
-  } finally { chats.closeAll(); await browser?.close(); await server?.close(); }
+  } finally { await stopCoverage?.(); chats.closeAll(); await browser?.close(); await server?.close(); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });
