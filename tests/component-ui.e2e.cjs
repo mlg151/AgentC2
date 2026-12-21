@@ -256,6 +256,13 @@ async function projectInspector(page) {
   await page.getByText('Saved AGENTS.md on the remote host.', { exact: true }).waitFor();
   assert.deepEqual(last('saveProjectFile')[1], { hostId: 'alpha', project: '/fixture/project', path: 'AGENTS.md', content: 'Updated fixture guidance\n', revision });
   await page.screenshot({ path: path.join(directory, 'project-inspector.png') });
+  await page.setViewportSize({ width: 960, height: 800 });
+  const fileList = await page.locator('.project-file-list').boundingBox();
+  const narrowEditor = await page.locator('.project-editor').boundingBox();
+  assert(fileList && narrowEditor && narrowEditor.y >= fileList.y + fileList.height, 'Narrow inspector stacks files above the editor');
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, 'Narrow inspector has no page-level horizontal overflow');
+  await page.screenshot({ path: path.join(directory, 'project-inspector-narrow.png') });
+  await page.setViewportSize({ width: 1440, height: 1000 });
   await close(page);
 }
 
