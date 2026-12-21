@@ -122,6 +122,8 @@ struct Open {
     settling: Vec<Value>,
     queue: Vec<Value>,
     busy: bool,
+    // Receipt readback is not a mutation and must not disable Stop/Interrupt.
+    receipt_busy: bool,
     error: Option<String>,
     // The last submit whose outcome is uncertain: the same command ID can be
     // retried (the journal deduplicates) but never a new one.
@@ -140,8 +142,8 @@ fn queue_key(host_id: &str, session_id: &str) -> String {
     format!("agentc2.prompt-queue.v1.{host_id}.{session_id}")
 }
 
-/// Read only well-formed local entries. An in-flight entry from a previous view
-/// needs explicit review; its command ID is retained for deduplicated retry.
+/// Read only well-formed local entries with unique command IDs. An in-flight
+/// entry from a previous view needs receipt review; it is never replayed.
 fn load_queue(host_id: &str, session_id: &str) -> Vec<Value> {
     let Some(storage) = queue_storage() else {
         return Vec::new();
@@ -169,7 +171,7 @@ fn load_queue(host_id: &str, session_id: &str) -> Vec<Value> {
     let Ok(value) = serde_json::from_str::<Value>(&raw) else {
         return Vec::new();
     };
-    value
+    let entries = value
         .as_array()
         .into_iter()
         .flatten()
@@ -192,10 +194,20 @@ fn load_queue(host_id: &str, session_id: &str) -> Vec<Value> {
                 "status": if status == "dispatching" { "review" } else { status },
             }))
         })
+        .collect::<Vec<_>>();
+    let mut counts = BTreeMap::<String, usize>::new();
+    for entry in &entries {
+        *counts
+            .entry(entry["commandId"].as_str().unwrap_or_default().to_owned())
+            .or_default() += 1;
+    }
+    entries
+        .into_iter()
+        .filter(|entry| counts.get(entry["commandId"].as_str().unwrap_or_default()) == Some(&1))
         .collect()
 }
 
-fn save_queue(open: &Open) -> bool {
+fn save_queue(open: &Open, queue: &[Value]) -> bool {
     let Some(storage) = queue_storage() else {
         return false;
     };
@@ -204,7 +216,7 @@ fn save_queue(open: &Open) -> bool {
     else {
         return false;
     };
-    let Ok(body) = serde_json::to_string(&open.queue) else {
+    let Ok(body) = serde_json::to_string(queue) else {
         return false;
     };
     set.call2(
@@ -215,16 +227,24 @@ fn save_queue(open: &Open) -> bool {
     .is_ok()
 }
 
-fn settle_queue(open: &mut Open, command_id: &str, receipt_state: &str) {
-    if !open
-        .queue
-        .iter()
-        .any(|entry| entry["commandId"].as_str() == Some(command_id))
-    {
-        return;
+fn update_queue(open: &mut Open, next: Vec<Value>, failure: &str) -> bool {
+    if !save_queue(open, &next) {
+        open.error = Some(failure.into());
+        return false;
     }
-    chat_live::settle_queued_prompt(&mut open.queue, command_id, receipt_state);
-    let _ = save_queue(open);
+    open.queue = next;
+    true
+}
+
+fn settle_queue(open: &mut Open, command_id: &str, receipt_state: &str) {
+    let mut next = open.queue.clone();
+    if chat_live::settle_queued_prompt(&mut next, command_id, receipt_state) {
+        update_queue(
+            open,
+            next,
+            "The prompt queue could not be persisted; the receipt was not applied.",
+        );
+    }
 }
 
 #[derive(Default)]
@@ -508,7 +528,7 @@ fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value)
                 return None;
             }
             let open = live.open.as_mut()?;
-            if open.busy {
+            if open.busy || (open.receipt_busy && !control) {
                 return None;
             }
             let same_uncertain = open.uncertain.as_ref().is_some_and(|uncertain| {
@@ -521,25 +541,40 @@ fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value)
             // A control result must not erase the earlier action's recovery state.
             let preserve_uncertain = control && !same_uncertain && unresolved;
             let handle = open.handle.clone();
-            let queued = open
+            let queued_indices = open
                 .queue
                 .iter()
-                .any(|entry| entry["commandId"].as_str() == Some(command_id.as_str()));
-            if queued {
-                for entry in &mut open.queue {
-                    if entry["commandId"].as_str() == Some(command_id.as_str()) {
-                        entry["status"] = json!("dispatching");
-                    }
-                }
-                if !save_queue(open) {
-                    for entry in &mut open.queue {
-                        if entry["commandId"].as_str() == Some(command_id.as_str()) {
-                            entry["status"] = json!("review");
-                        }
-                    }
-                    open.error = Some(
-                        "The prompt queue could not be persisted; this prompt was not sent.".into(),
-                    );
+                .enumerate()
+                .filter(|(_, entry)| entry["commandId"].as_str() == Some(command_id.as_str()))
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>();
+            if queued_indices.len() > 1 {
+                open.error = Some(
+                    "The prompt queue contains duplicate command IDs; reconcile it before sending.".into(),
+                );
+                return None;
+            }
+            if command["operation"].as_str() == Some("send")
+                && chat_live::queue_blocked(
+                    &open.queue,
+                    &command_id,
+                    open.session["state"].as_str().unwrap_or("unknown"),
+                )
+            {
+                open.error = Some(
+                    "Earlier queued or review prompts must be resolved before this action.".into(),
+                );
+                return None;
+            }
+            let queued = !queued_indices.is_empty();
+            if let Some(index) = queued_indices.first().copied() {
+                let mut next = open.queue.clone();
+                next[index]["status"] = json!("dispatching");
+                if !update_queue(
+                    open,
+                    next,
+                    "The prompt queue could not be persisted; this prompt was not sent.",
+                ) {
                     return None;
                 }
             }
@@ -673,6 +708,7 @@ fn live_open(state: RwSignal<Live>, rpc: LiveChat, session: LiveSession) {
             settling: Vec::new(),
             queue: load_queue(&session.host_id, &session.id),
             busy: true,
+            receipt_busy: false,
             error: None,
             uncertain: None,
         });
@@ -986,10 +1022,10 @@ fn live_receipt(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
             let Some(open) = live.open.as_mut() else {
                 return false;
             };
-            if open.busy {
+            if open.busy || open.receipt_busy {
                 return false;
             }
-            open.busy = true;
+            open.receipt_busy = true;
             true
         })
         .unwrap_or(false);
@@ -1010,7 +1046,7 @@ fn live_receipt(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
             let Some(open) = live.open.as_mut() else {
                 return;
             };
-            open.busy = false;
+            open.receipt_busy = false;
             match result {
                 Ok(receipt) => {
                     settle_queue(open, &command_id, receipt["state"].as_str().unwrap_or("unknown"));
@@ -1179,6 +1215,7 @@ fn live_transcript(
         settling,
         queue,
         busy,
+        receipt_busy,
         error,
         uncertain,
         ..
@@ -1404,9 +1441,16 @@ fn live_transcript(
             move |_| {
                 state.update(|live| {
                     if let Some(open) = live.open.as_mut()
-                        && chat_live::move_prompt(&mut open.queue, index, index - 1)
+                        && index > 0
                     {
-                        let _ = save_queue(open);
+                        let mut next = open.queue.clone();
+                        if chat_live::move_prompt(&mut next, index, index - 1) {
+                            let _ = update_queue(
+                                open,
+                                next,
+                                "The prompt queue could not be persisted; the reorder was not applied.",
+                            );
+                        }
                     }
                 });
             }
@@ -1415,9 +1459,16 @@ fn live_transcript(
             move |_| {
                 state.update(|live| {
                     if let Some(open) = live.open.as_mut()
-                        && chat_live::move_prompt(&mut open.queue, index, index + 1)
+                        && index + 1 < open.queue.len()
                     {
-                        let _ = save_queue(open);
+                        let mut next = open.queue.clone();
+                        if chat_live::move_prompt(&mut next, index, index + 1) {
+                            let _ = update_queue(
+                                open,
+                                next,
+                                "The prompt queue could not be persisted; the reorder was not applied.",
+                            );
+                        }
                     }
                 });
             }
@@ -1427,24 +1478,21 @@ fn live_transcript(
         let cancel = move |_| {
             let confirmed = !cancel_review
                 || confirm("Remove this prompt without retrying its uncertain send?");
+            if !confirmed {
+                return;
+            }
             state.update(|live| {
-                if let Some(open) = live.open.as_mut()
-                    && chat_live::cancel_prompt(&mut open.queue, &cancel_id, confirmed)
-                {
-                    let _ = save_queue(open);
+                if let Some(open) = live.open.as_mut() {
+                    let mut next = open.queue.clone();
+                    if chat_live::cancel_prompt(&mut next, &cancel_id, confirmed) {
+                        let _ = update_queue(
+                            open,
+                            next,
+                            "The prompt queue could not be persisted; the cancellation was not applied.",
+                        );
+                    }
                 }
             });
-        };
-        let retry_entry = entry.clone();
-        let retry_id = session_id.clone();
-        let rpc_retry_queue = rpc.clone();
-        let retry = move |_| {
-            submit(
-                state,
-                rpc_retry_queue.clone(),
-                generation,
-                chat_live::prompt_command(&retry_id, &retry_entry),
-            );
         };
         queue_items.push(view! {
             <li class="chat-queue-item" data-status=status.clone()>
@@ -1453,8 +1501,8 @@ fn live_transcript(
                 <div class="chat-queue-actions">
                     <button type="button" aria-label=format!("Move queued prompt {} up", index + 1) disabled=busy || !queued || index == 0 on:click=up>"↑"</button>
                     <button type="button" aria-label=format!("Move queued prompt {} down", index + 1) disabled=busy || !queued || index + 1 == queue.len() on:click=down>"↓"</button>
-                    {review.then(move || view! {
-                        <button type="button" disabled=busy || unresolved || !writable on:click=retry>"Retry"</button>
+                    {review.then(|| view! {
+                        <button type="button" disabled=true title="The original send is uncertain; inspect the conversation and provider history before repeating it.">"Retry unavailable"</button>
                     })}
                     <button type="button" aria-label=format!("Cancel queued prompt {}", index + 1) disabled=busy || status == "dispatching" on:click=cancel>"×"</button>
                 </div>
@@ -1488,17 +1536,13 @@ fn live_transcript(
                     let Some(open) = live.open.as_mut() else {
                         return false;
                     };
-                    open.queue
-                        .push(chat_live::queued_prompt(&command_id, &text));
-                    if save_queue(open) {
-                        true
-                    } else {
-                        open.queue.pop();
-                        open.error = Some(
-                            "The prompt queue could not be persisted; your draft was kept.".into(),
-                        );
-                        false
-                    }
+                    let mut next = open.queue.clone();
+                    next.push(chat_live::queued_prompt(&command_id, &text));
+                    update_queue(
+                        open,
+                        next,
+                        "The prompt queue could not be persisted; your draft was kept.",
+                    )
                 })
                 .unwrap_or(false);
             if !saved {
@@ -1558,10 +1602,10 @@ fn live_transcript(
                     <div class="chat-uncertain" role="alert">
                         <p>{error_text}</p>
                         <small>"The prompt will not be resent automatically."</small>
-                        <button type="button" disabled=busy on:click=move |_| {
+                        <button type="button" disabled=busy || receipt_busy on:click=move |_| {
                             live_receipt(state, rpc_check.clone(), generation);
                         }>"Check action status"</button>
-                        <button type="button" disabled=busy on:click=move |_| {
+                        <button type="button" disabled=busy || receipt_busy on:click=move |_| {
                             // Reuses the original action ID, so the journal
                             // deduplicates an accepted command.
                             submit(state, rpc_retry.clone(), generation, retry_command.clone());
@@ -1694,24 +1738,23 @@ fn markdown(text: &str) -> String {
     chat_live::markdown_html(text)
 }
 
-/// The deployed `window.confirm`, reached through `js_sys`; a headless build
-/// without a window answers "yes", the same way a missing timer disables the
-/// drain rather than crashing the panel.
+/// Destructive actions require an explicit browser confirmation. A headless or
+/// restricted global has no confirmation to authorize one, so the answer is no.
 fn confirm(message: &str) -> bool {
     let Ok(window) = js_sys::global().dyn_into::<js_sys::Object>() else {
-        return true;
+        return false;
     };
     let Ok(confirm) = js_sys::Reflect::get(&window, &JsValue::from_str("confirm")) else {
-        return true;
+        return false;
     };
     let Ok(confirm) = confirm.dyn_into::<js_sys::Function>() else {
-        return true;
+        return false;
     };
     confirm
         .call1(&JsValue::UNDEFINED, &JsValue::from_str(message))
         .ok()
         .and_then(|value| value.as_bool())
-        .unwrap_or(true)
+        .unwrap_or(false)
 }
 
 /// The live chat panel: capability-gated session list, one open view with

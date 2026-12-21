@@ -193,6 +193,13 @@ async function main() {
         holdNext: () => { held = Promise.withResolvers(); window.__test.held = false; return true; },
         releaseStale: () => held.resolve({ ...status, port: 65533, writeBlocked: 'stale dialog' }),
         conflict: () => Object.assign(status, { running: false, writeBlocked: 'Remote access settings changed on disk; restart required.' }),
+        includeUnknown: true,
+        submitState: 'completed',
+        receiptState: 'unknown',
+        receiptHold: null,
+        receiptCommands: [],
+        holdReceipt: () => { window.__test.receiptHold = Promise.withResolvers(); },
+        releaseReceipt: (state = 'completed') => { window.__test.receiptState = state; window.__test.receiptHold?.resolve(); window.__test.receiptHold = null; },
       };
       window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
         switch (command) {
@@ -237,10 +244,17 @@ async function main() {
           case 'chat_live_capabilities': return [{ provider: 'codex', status: 'supported' }];
           case 'chat_live_list': return [chat];
           case 'chat_live_open': return { handle: 'fixture-live-handle' };
-          case 'chat_live_ready': return { session: chat, state: { canControl: true }, events: [], pendingCommands: [{ commandId: '22222222-2222-4222-8222-222222222222', sessionId: chat.id, state: 'unknown', result: {}, error: null }] };
-          case 'chat_live_submit':
+          case 'chat_live_ready': return { session: chat, state: { canControl: true }, events: [], pendingCommands: window.__test.includeUnknown ? [{ commandId: '22222222-2222-4222-8222-222222222222', sessionId: chat.id, state: 'unknown', result: {}, error: null }] : [] };
+          case 'chat_live_submit': {
             window.__test.chatCommands.push(args.command);
-            return { commandId: args.command.commandId, sessionId: chat.id, state: 'completed', result: {}, error: null };
+            const state = window.__test.submitState;
+            window.__test.submitState = 'completed';
+            return { commandId: args.command.commandId, sessionId: chat.id, state, result: {}, error: null };
+          }
+          case 'chat_live_receipt':
+            window.__test.receiptCommands.push(args.commandId);
+            if (window.__test.receiptHold) await window.__test.receiptHold.promise;
+            return { commandId: args.commandId, sessionId: chat.id, state: window.__test.receiptState, result: {}, error: null };
           case 'chat_live_rename':
             window.__test.chatRename = args;
             chat.title = args.title;
@@ -371,6 +385,10 @@ async function main() {
     const recoveryChat = page.getByRole('region', { name: 'Structured agent chat' });
     await recoveryChat.locator('.chat-queue-text').waitFor({ state: 'attached' });
     const cancelReview = recoveryChat.getByRole('button', { name: 'Cancel queued prompt 1', exact: true });
+    await page.evaluate(() => { window.__test.savedConfirm = window.confirm; window.confirm = undefined; });
+    await cancelReview.click();
+    assert.equal(await recoveryChat.locator('.chat-queue-text').count(), 1, 'Missing confirmation authorized destructive review removal');
+    await page.evaluate(() => { window.confirm = window.__test.savedConfirm; });
     page.once('dialog', (dialog) => dialog.dismiss());
     await cancelReview.click();
     assert.equal(await recoveryChat.locator('.chat-queue-text').count(), 1, 'Declining review cancellation discarded the recovery entry');
@@ -379,6 +397,30 @@ async function main() {
     await recoveryChat.locator('.chat-queue-text').waitFor({ state: 'detached' });
     await recoveryChat.getByRole('button', { name: 'Close', exact: true }).click();
     await recoveryChat.waitFor({ state: 'hidden' });
+
+    // Receipt readback is deferred without turning into a global mutation lock.
+    await page.evaluate(() => {
+      window.__test.includeUnknown = false;
+      window.__test.submitState = 'unknown';
+      window.__test.holdReceipt();
+      localStorage.setItem('agentc2.prompt-queue.v1.local.chat-00000000000000000000000000000001', '[]');
+    });
+    await page.getByRole('button', { name: 'Load live sessions' }).click();
+    await page.getByRole('button', { name: 'Renamed fixture chat', exact: true }).click();
+    const deferredChat = page.getByRole('region', { name: 'Structured agent chat' });
+    await deferredChat.locator('textarea').fill('deferred receipt fixture');
+    await deferredChat.getByRole('button', { name: 'Send', exact: true }).click();
+    const checkReceipt = deferredChat.getByRole('button', { name: 'Check action status', exact: true });
+    await checkReceipt.waitFor();
+    await checkReceipt.click();
+    await page.waitForFunction(() => window.__test.receiptCommands.length === 1);
+    assert.equal(await deferredChat.getByRole('button', { name: 'Interrupt', exact: true }).isEnabled(), true, 'Deferred receipt disabled Interrupt');
+    assert.equal(await deferredChat.getByRole('button', { name: 'Stop', exact: true }).isEnabled(), true, 'Deferred receipt disabled Stop');
+    await page.evaluate(() => window.__test.releaseReceipt());
+    await checkReceipt.waitFor({ state: 'detached' });
+    await deferredChat.getByRole('button', { name: 'Close', exact: true }).click();
+    await deferredChat.waitFor({ state: 'hidden' });
+
     const open = page.getByRole('button', { name: 'Remote access', exact: true });
     try { await open.click({ timeout: 5000 }); }
     catch (error) { throw new Error(`Fixture shell did not mount: ${await page.locator('body').innerText()}`, { cause: error }); }

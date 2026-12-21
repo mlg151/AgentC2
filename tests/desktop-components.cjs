@@ -39,6 +39,7 @@ const { compileTypeScript } = require('./fixtures/ts-coverage.cjs');
   const queueModule = {};
   compileTypeScript(path.resolve(__dirname, '../src/promptQueue.ts'), ['exports', 'require', 'localStorage'])(queueModule, require, localStorage);
   const key = 'agentc2.prompt-queue.v1.host.session', validId = '01234567-89ab-cdef-0123-456789abcdef';
+  const validId2 = '11111111-1111-4111-8111-111111111111', validId3 = '22222222-2222-4222-8222-222222222222';
   assert.equal(JSON.stringify(queueModule.loadPromptQueue('host', 'session')), '[]');
   values.set(key, '{}'); assert.equal(JSON.stringify(queueModule.loadPromptQueue('host', 'session')), '[]');
   values.set(key, '{'); assert.equal(JSON.stringify(queueModule.loadPromptQueue('host', 'session')), '[]');
@@ -55,14 +56,35 @@ const { compileTypeScript } = require('./fixtures/ts-coverage.cjs');
     { commandId: validId, text: 'bad\ud800text', status: 'queued' },
     { commandId: validId, text: 'bad\udc00text', status: 'queued' },
     { commandId: validId, text: 'queued', status: 'queued' },
-    { commandId: validId, text: 'dispatching', status: 'dispatching' },
-    { commandId: validId, text: 'review', status: 'review' },
+    { commandId: validId2, text: 'dispatching', status: 'dispatching' },
+    { commandId: validId3, text: 'review', status: 'review' },
   ]));
   assert.equal(JSON.stringify(queueModule.loadPromptQueue('host', 'session')), JSON.stringify([
     { commandId: validId, text: 'queued', status: 'queued' },
-    { commandId: validId, text: 'dispatching', status: 'review' },
-    { commandId: validId, text: 'review', status: 'review' },
+    { commandId: validId2, text: 'dispatching', status: 'review' },
+    { commandId: validId3, text: 'review', status: 'review' },
   ]));
+  values.set(key, JSON.stringify([
+    { commandId: validId, text: 'first duplicate', status: 'queued' },
+    { commandId: validId, text: 'second duplicate', status: 'review' },
+    { commandId: validId2, text: 'independent', status: 'queued' },
+  ]));
+  assert.deepEqual(queueModule.loadPromptQueue('host', 'session'), [{ commandId: validId2, text: 'independent', status: 'queued' }]);
+  const duplicates = [
+    { commandId: validId, text: 'first duplicate', status: 'queued' },
+    { commandId: validId, text: 'second duplicate', status: 'review' },
+  ];
+  assert.strictEqual(queueModule.applyReceiptToQueue(duplicates, validId, 'completed'), duplicates);
+  assert.strictEqual(queueModule.removeQueuedPrompt(duplicates, validId), duplicates);
+  const ordered = [
+    { commandId: validId, text: 'first', status: 'queued' },
+    { commandId: validId2, text: 'later review', status: 'review' },
+  ];
+  assert.equal(queueModule.queueSubmissionBlocked(ordered, validId2, 'idle', 'send'), true, 'A later review retry must not overtake FIFO');
+  assert.equal(queueModule.queueSubmissionBlocked(ordered, validId, 'idle', 'send'), true, 'A retained review must fence the queue');
+  assert.equal(queueModule.queueSubmissionBlocked([ordered[0]], validId, 'idle', 'send'), false);
+  assert.equal(queueModule.queueSubmissionBlocked(ordered, validId2, 'running', 'send'), false);
+  assert.equal(queueModule.queueSubmissionBlocked(ordered, validId2, 'idle', 'interrupt'), false);
   values.set(key, JSON.stringify([{ commandId: validId, text: 'valid 😀', status: 'queued' }]));
   assert.equal(queueModule.loadPromptQueue('host', 'session')[0]?.text, 'valid 😀');
   const getItem = localStorage.getItem;

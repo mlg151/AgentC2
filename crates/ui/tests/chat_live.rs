@@ -69,6 +69,15 @@ fn review_cancellation_requires_confirmation_and_preserves_recovery() {
     queue.push(chat_live::queued_prompt(id, "queued"));
     assert!(chat_live::cancel_prompt(&mut queue, id, false));
     assert!(queue.is_empty());
+
+    let mut duplicates = vec![
+        chat_live::queued_prompt(id, "first"),
+        chat_live::queued_prompt(id, "second"),
+    ];
+    assert!(!chat_live::cancel_prompt(&mut duplicates, id, false));
+    assert_eq!(duplicates.len(), 2, "Ambiguous cancellation must not remove every duplicate");
+    assert!(!chat_live::settle_queued_prompt(&mut duplicates, id, "completed"));
+    assert_eq!(duplicates.len(), 2, "Ambiguous receipt must not remove every duplicate");
 }
 
 #[test]
@@ -78,4 +87,11 @@ fn a_later_review_entry_fences_queue_dispatch() {
     second["status"] = serde_json::json!("review");
     let queue = vec![first, second];
     assert!(chat_live::next_queued_prompt(&queue, "idle").is_none());
+    let first_id = queue[0]["commandId"].as_str().unwrap();
+    let later_id = queue[1]["commandId"].as_str().unwrap();
+    assert!(chat_live::queue_blocked(&queue, later_id, "idle"));
+    assert!(chat_live::queue_blocked(&queue, first_id, "idle"));
+    let ready = vec![chat_live::queued_prompt(first_id, "ready")];
+    assert!(!chat_live::queue_blocked(&ready, first_id, "idle"));
+    assert!(!chat_live::queue_blocked(&queue, later_id, "running"));
 }

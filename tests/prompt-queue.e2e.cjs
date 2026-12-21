@@ -106,6 +106,28 @@ async function poll(check, label) { for (let i = 0; i < 100; i++) { if (await ch
     await page.getByRole('button', { name: 'Cancel queued prompt 1', exact: true }).click();
     await page.waitForFunction(() => document.querySelectorAll('.chat-queue-text').length === 0);
 
+    // A blocked cancellation is reverted, not silently discarded in memory.
+    await composer.fill('blocked cancel reload');
+    await page.getByRole('button', { name: 'Queue', exact: true }).click();
+    await page.evaluate(() => {
+      const original = Storage.prototype.setItem;
+      window.qaRestoreQueueStorage = () => { Storage.prototype.setItem = original; };
+      Storage.prototype.setItem = function (key, value) {
+        if (String(key).startsWith('agentc2.prompt-queue.')) throw new Error('fixture storage blocked');
+        return original.call(this, key, value);
+      };
+    });
+    await page.getByRole('button', { name: 'Cancel queued prompt 1', exact: true }).click();
+    await page.getByText('The prompt queue could not be persisted; the cancellation was not applied.', { exact: false }).waitFor();
+    assert.deepEqual(await page.locator('.chat-queue-text').allTextContents(), ['blocked cancel reload']);
+    await page.evaluate(() => window.qaRestoreQueueStorage());
+    await reloadPage();
+    await composer.waitFor();
+    assert.deepEqual(await page.locator('.chat-queue-text').allTextContents(), ['blocked cancel reload']);
+    assert.equal(commands.length, 0, 'Busy-session reload replayed the retained prompt');
+    await page.getByRole('button', { name: 'Cancel queued prompt 1', exact: true }).click();
+    await page.waitForFunction(() => document.querySelectorAll('.chat-queue-text').length === 0);
+
     session.state = 'running'; session.activeTurnId = 'turn-fixture';
     await page.waitForFunction(() => document.querySelector('.chat-live-state')?.textContent === 'running');
     await page.locator('form.chat-composer').evaluate((form) => form.requestSubmit());
@@ -139,7 +161,7 @@ async function poll(check, label) { for (let i = 0; i < 100; i++) { if (await ch
     assert.equal(commands.length, 0, 'Reload must not replay a busy-session queue');
     session.state = 'idle'; session.activeTurnId = null;
     await poll(async () => commands.length === 2, 'Queued prompts did not dispatch on idle');
-    await poll(async () => await page.locator('.chat-queue-item').count() === 0, 'Dispatched prompts stayed in the strip');
+    await poll(async () => await page.locator('.chat-queue li').count() === 0, 'Dispatched prompts stayed in the strip');
     assert.deepEqual(commands.map((command) => command.payload.text), ['first queued', 'third queued']);
     await new Promise((resolve) => setTimeout(resolve, 250));
     assert.equal(commands.length, 2, 'Idle transitions duplicated a queued prompt');
@@ -166,10 +188,12 @@ async function poll(check, label) { for (let i = 0; i < 100; i++) { if (await ch
     await page.evaluate(() => { window.confirm = () => true; });
     await new Promise((resolve) => setTimeout(resolve, 250));
     assert.equal(commands.length, 2, 'An uncertain dispatch was automatically replayed');
-    await page.getByRole('button', { name: 'Retry', exact: true }).click();
-    await poll(async () => commands.length === 3, 'Explicit queued retry did not dispatch');
-    assert.equal(commands.at(-1).commandId, uncertainId);
-    assert.equal(commands.at(-1).payload.text, 'uncertain queued');
+    const uncertainRetry = page.getByRole('button', { name: 'Retry unavailable', exact: true });
+    assert.equal(await uncertainRetry.isDisabled(), true, 'Unknown queued retry must be disabled');
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.equal(commands.length, 2, 'Unknown queued retry must not submit or replay');
+    await page.getByRole('button', { name: 'Cancel queued prompt 1', exact: true }).click();
+    await poll(async () => await page.evaluate((sessionId) => JSON.parse(localStorage.getItem(`agentc2.prompt-queue.v1.fixture.${sessionId}`) || '[]').length === 0, id), 'Reviewed uncertain prompt could not be cancelled');
 
     const storedQueue = () => page.evaluate((sessionId) => {
       const key = `agentc2.prompt-queue.v1.fixture.${sessionId}`;
@@ -213,12 +237,13 @@ async function poll(check, label) { for (let i = 0; i < 100; i++) { if (await ch
     assert.equal(commands.length, acceptedBefore + 1, 'Unknown receipt automatically replayed the prompt');
     assert.equal(receiptCalls.filter((commandId) => commandId === acceptedId).length, unknownCalls, 'Unknown receipt kept polling');
 
-    // Only an explicit retry reuses the reviewed command ID.
-    submitStates.set('accepted then unknown', 'completed');
-    await page.getByRole('button', { name: 'Retry', exact: true }).click();
-    await poll(() => commands.length === acceptedBefore + 2, 'Explicit review retry did not dispatch');
-    assert.equal(commands.at(-1).commandId, acceptedId);
-    await poll(async () => (await storedQueue()).length === 0, 'Completed retry did not remove the queue entry');
+    // Unknown receipts are reconciled, never replayed through Retry.
+    assert.equal(await page.getByRole('button', { name: 'Retry unavailable', exact: true }).isDisabled(), true);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.equal(commands.length, acceptedBefore + 1, 'Unknown receipt retry submitted a duplicate command');
+    receiptStates.set(acceptedId, 'completed');
+    await page.getByRole('button', { name: 'Check action status', exact: true }).click();
+    await poll(async () => (await storedQueue()).length === 0, 'Explicit receipt reconciliation did not settle the reviewed entry');
 
     // Polling completed and failed receipts remove entries; neither replays.
     for (const [text, initialState, finalState] of [
@@ -269,6 +294,6 @@ async function poll(check, label) { for (let i = 0; i < 100; i++) { if (await ch
     assert.equal(await composer.getAttribute('placeholder'), 'Message your agent…');
 
     assert.deepEqual(errors, []);
-    console.log(`PASS prompt queue editing, mobile layout, reload persistence, safe FIFO idle dispatch, receipt retention/review/settlement, review cancellation, and explicit uncertain retry. Screenshots: ${output}`);
+    console.log(`PASS prompt queue editing, mobile layout, reload persistence, safe FIFO idle dispatch, receipt retention/review/settlement, fail-closed cancellation, and disabled uncertain retry. Screenshots: ${output}`);
   } finally { await stopCoverage?.(); chats.closeAll(); await browser?.close(); await server?.close(); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

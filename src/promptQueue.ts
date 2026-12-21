@@ -15,14 +15,18 @@ export function loadPromptQueue(hostId: string, sessionId: string): QueuedPrompt
   try {
     const value: unknown = JSON.parse(localStorage.getItem(storageKey(hostId, sessionId)) || '[]');
     if (!Array.isArray(value)) return [];
-    return value.flatMap((entry): QueuedPrompt[] => {
+    const entries = value.flatMap((entry): QueuedPrompt[] => {
       if (!entry || typeof entry !== 'object') return [];
       const candidate = entry as Partial<QueuedPrompt>;
       if (typeof candidate.commandId !== 'string' || !commandId.test(candidate.commandId) || typeof candidate.text !== 'string' || !wellFormed(candidate.text) || candidate.text.includes('\0') || !candidate.text.trim() || candidate.text.length > 200000 || !['queued', 'dispatching', 'review'].includes(candidate.status || '')) return [];
       // A new view cannot know whether an earlier dispatch was acknowledged.
-      // Keep its identity, but require an explicit retry instead of replaying it.
+      // Keep its identity for receipt review instead of replaying it.
       return [{ commandId: candidate.commandId, text: candidate.text, status: candidate.status === 'dispatching' ? 'review' : candidate.status as QueuedPromptStatus }];
     });
+    const counts = new Map<string, number>();
+    for (const entry of entries) counts.set(entry.commandId, (counts.get(entry.commandId) || 0) + 1);
+    // An ambiguous duplicate must never be auto-dispatched or settled in bulk.
+    return entries.filter((entry) => counts.get(entry.commandId) === 1);
   } catch { return []; }
 }
 
@@ -34,18 +38,24 @@ export function queuedPromptCommand(sessionId: string, entry: QueuedPrompt): Cha
   return { protocolVersion: 1, commandId: entry.commandId, operation: 'send', sessionId, payload: { text: entry.text } };
 }
 
+export function queueSubmissionBlocked(queue: QueuedPrompt[], commandId: string, sessionState: string | undefined, operation: string): boolean {
+  return operation === 'send' && sessionState === 'idle' && queue.length > 0 &&
+    (queue[0].commandId !== commandId || queue.some((entry) => entry.status !== 'queued'));
+}
+
+export function removeQueuedPrompt(queue: QueuedPrompt[], commandId: string): QueuedPrompt[] {
+  const matches = queue.flatMap((entry, index) => entry.commandId === commandId ? [index] : []);
+  if (matches.length !== 1) return queue;
+  return queue.filter((_, index) => index !== matches[0]);
+}
+
 export function applyReceiptToQueue(queue: QueuedPrompt[], commandId: string, receiptState: ChatCommandState): QueuedPrompt[] {
-  let changed = false;
-  const next = queue.flatMap((entry): QueuedPrompt[] => {
-    if (entry.commandId !== commandId) return [entry];
-    if (receiptState === 'completed' || receiptState === 'failed') {
-      changed = true;
-      return [];
-    }
-    const status: QueuedPromptStatus = receiptState === 'accepted' || receiptState === 'dispatching' ? 'dispatching' : 'review';
-    if (entry.status === status) return [entry];
-    changed = true;
-    return [{ ...entry, status }];
-  });
-  return changed ? next : queue;
+  const matches = queue.flatMap((entry, index) => entry.commandId === commandId ? [index] : []);
+  if (matches.length !== 1) return queue;
+  const index = matches[0];
+  const entry = queue[index];
+  if (receiptState === 'completed' || receiptState === 'failed') return queue.filter((_, position) => position !== index);
+  const status: QueuedPromptStatus = receiptState === 'accepted' || receiptState === 'dispatching' ? 'dispatching' : 'review';
+  if (entry.status === status) return queue;
+  return queue.map((item, position) => position === index ? { ...item, status } : item);
 }

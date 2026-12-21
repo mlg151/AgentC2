@@ -561,18 +561,21 @@ pub fn move_prompt(queue: &mut Vec<Value>, from: usize, to: usize) -> bool {
 }
 
 pub fn cancel_prompt(queue: &mut Vec<Value>, command_id: &str, review_confirmed: bool) -> bool {
-    let Some(entry) = queue
-        .iter()
-        .find(|entry| entry["commandId"].as_str() == Some(command_id))
-    else {
+    let mut matches = queue.iter().enumerate().filter(|(_, entry)| {
+        entry["commandId"].as_str() == Some(command_id)
+    });
+    let Some((index, entry)) = matches.next() else {
         return false;
     };
+    if matches.next().is_some() {
+        return false;
+    }
     match entry["status"].as_str() {
         Some("queued") => {}
         Some("review") if review_confirmed => {}
         _ => return false,
     }
-    queue.retain(|entry| entry["commandId"].as_str() != Some(command_id));
+    queue.remove(index);
     true
 }
 
@@ -586,6 +589,16 @@ pub fn next_queued_prompt(queue: &[Value], session_state: &str) -> Option<Value>
     .then(|| entry.clone())
 }
 
+/// Retry and first dispatch use the same review/FIFO fence.
+pub fn queue_blocked(queue: &[Value], command_id: &str, session_state: &str) -> bool {
+    session_state == "idle"
+        && !queue.is_empty()
+        && (queue[0]["commandId"].as_str() != Some(command_id)
+            || queue
+                .iter()
+                .any(|entry| entry["status"].as_str() != Some("queued")))
+}
+
 /// Only an explicit terminal receipt settles an action. In particular, a
 /// journal page omits settled commands and therefore cannot prove completion.
 pub fn receipt_settled(state: &str) -> bool {
@@ -593,22 +606,34 @@ pub fn receipt_settled(state: &str) -> bool {
 }
 
 /// Apply a receipt without losing an unsettled prompt or replaying it.
-pub fn settle_queued_prompt(queue: &mut Vec<Value>, command_id: &str, receipt_state: &str) {
+pub fn settle_queued_prompt(
+    queue: &mut Vec<Value>,
+    command_id: &str,
+    receipt_state: &str,
+) -> bool {
+    let mut matches = queue.iter().enumerate().filter(|(_, entry)| {
+        entry["commandId"].as_str() == Some(command_id)
+    });
+    let Some((index, _)) = matches.next() else {
+        return false;
+    };
+    if matches.next().is_some() {
+        return false;
+    }
     if matches!(receipt_state, "completed" | "failed") {
-        queue.retain(|entry| entry["commandId"].as_str() != Some(command_id));
-        return;
+        queue.remove(index);
+        return true;
     }
     let status = if matches!(receipt_state, "accepted" | "dispatching") {
         "dispatching"
     } else {
         "review"
     };
-    for entry in queue
-        .iter_mut()
-        .filter(|entry| entry["commandId"].as_str() == Some(command_id))
-    {
-        entry["status"] = json!(status);
+    if queue[index]["status"].as_str() == Some(status) {
+        return false;
     }
+    queue[index]["status"] = json!(status);
+    true
 }
 
 #[cfg(test)]
