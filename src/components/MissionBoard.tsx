@@ -35,7 +35,7 @@ export function MissionBoard({ settings, inventory, attention, columns, onColumn
       try {
         const records = await listSpecops();
         if (active) setRuns(records);
-      } catch {}
+      } catch { if (active) setRuns(null); }
       if (active) timer = setTimeout(() => void poll(), 2000);
     }
     void poll();

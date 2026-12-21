@@ -44,6 +44,14 @@ function installAppBridge({ settings, commander }) {
     undockOverwatch: () => { qa.undocked = true; qa.emit('onOverwatchWindowState', { undocked: true }); return { undocked: true }; },
     terminalPreviews: (keys) => keys.map((key) => ({ key, text: 'Fixture terminal snapshot', sampledAt: Date.now(), error: false })),
     specopsDefinition: () => ({ profiles: [], workflows: [], yaml: '', directory: '/fixture/specops' }), listSpecops: () => clone(qa.specopsRuns),
+    controlSpecops: (id, action) => {
+      const run = qa.specopsRuns.find((item) => item.id === id);
+      if (run) {
+        run.state = action === 'resume' ? 'running' : 'advancing'; run.error = ''; run.canResume = false; run.canRetry = false;
+        qa.missions = qa.missions.map((mission) => mission.id === id ? clone(run) : mission);
+      }
+      return clone(run);
+    },
     listExercises: () => [], exerciseCapabilities: () => ({ codex: true, claude: true, antigravity: true, opencode: true }),
     cleanupState: () => ({ results: [], lastRuns: {} }),
     updateState: () => ({ status: 'current', version: '0.4.11', target: null, percent: null, error: '', source: false, mainAhead: false }),

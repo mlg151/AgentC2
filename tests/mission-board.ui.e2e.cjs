@@ -57,6 +57,7 @@ async function openBoard() {
       window.qa.worktrees = [
         { operationId, hostId: 'alpha', repository: '/srv/project', baseRef: 'HEAD', slug: 'oporder', provider: 'codex', transport: 'chat', state: 'ready', status: { owned: true, active: false, dirty: false, merged: false } },
         missionWorktree(specopsOperationId), missionWorktree(terminalSpecopsOperationId),
+        { ...missionWorktree('f'.repeat(32)), title: 'Unknown worktree', repository: '/srv/unknown' },
       ];
       window.qa.units.push({ ...alpha, key: 'unknown/tmux:hq-unknown', id: 'hq-unknown', hostId: 'unknown', hostName: 'Unknown host', title: 'Unknown host card', worktreeOperation: 'unknown-operation', repository: '', cwd: '', branch: '', specops: undefined });
       window.qa.emit('onInventory', window.qa.inventory());
@@ -87,6 +88,32 @@ async function openBoard() {
     await page.setViewportSize({ width: 940, height: 800 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, 'The minimum narrow layout must not overflow');
     await page.setViewportSize({ width: 1440, height: 1000 });
+
+    const unknownWorktreeCard = board.locator('.mission-card').filter({ hasText: 'Unknown worktree' });
+    await unknownWorktreeCard.waitFor();
+    const unknownCreateCount = (await calls('create')).length;
+    await unknownWorktreeCard.getByRole('button', { name: 'Start / assign', exact: true }).click();
+    await page.getByRole('alert').filter({ hasText: 'Only OpOrder cards can launch a session from this board.' }).waitFor();
+    assert.equal((await calls('create')).length, unknownCreateCount, 'Unknown worktree cards must not use generic launch');
+
+    const terminalCard = board.locator(`[data-card-id="specops:${terminalSpecopsOperationId}"]`);
+    await page.evaluate((id) => {
+      const run = window.qa.specopsRuns.find((item) => item.id === id);
+      run.state = 'running'; run.stage = 'implement'; run.error = '';
+    }, terminalSpecopsOperationId);
+    await terminalCard.filter({ hasText: 'ENG' }).waitFor();
+    await page.evaluate((id) => {
+      window.qa.fail.listSpecops = 'poll failed';
+      const mission = window.qa.missions.find((item) => item.id === id);
+      mission.state = 'completed'; mission.stage = 'COMPLETE'; mission.error = '';
+      window.qa.emit('onInventory', window.qa.inventory());
+    }, terminalSpecopsOperationId);
+    await terminalCard.filter({ hasText: 'DONE' }).waitFor();
+    await page.evaluate((id) => {
+      delete window.qa.fail.listSpecops;
+      const run = window.qa.specopsRuns.find((item) => item.id === id);
+      run.state = 'completed'; run.stage = 'COMPLETE'; run.error = '';
+    }, terminalSpecopsOperationId);
 
     const specopsCard = board.locator(`[data-card-id="specops:${specopsOperationId}"]`);
     await page.evaluate((id) => {
@@ -145,6 +172,33 @@ async function openBoard() {
     assert.equal((await calls('create')).length, created.length, 'Assigning an existing session must not launch another session');
     await alphaCard.getByRole('button', { name: 'Open session', exact: true }).click();
     await board.waitFor({ state: 'hidden' });
+
+    await openBoard(); await board.waitFor();
+    await page.getByRole('button', { name: /^SPECOPS/ }).click();
+    const specopsDialog = page.getByRole('dialog', { name: 'SPECOPS and GitHub' });
+    await specopsDialog.waitFor();
+    assert.equal(await board.isVisible(), false, 'Opening SPECOPS must unmount the board poller');
+    await specopsDialog.getByRole('button', { name: 'Close', exact: true }).click();
+    await specopsDialog.waitFor({ state: 'hidden' });
+    await page.waitForTimeout(100);
+    const pollCount = (await calls('listSpecops')).length;
+    await page.waitForTimeout(2300);
+    assert.equal((await calls('listSpecops')).length, pollCount, 'Closing SPECOPS must clean up polling');
+
+    await openBoard(); await board.waitFor();
+    const recoverableCard = board.locator(`[data-card-id="specops:${specopsOperationId}"]`);
+    await page.evaluate((id) => {
+      const run = window.qa.specopsRuns.find((item) => item.id === id);
+      run.state = 'halted'; run.error = 'Review required'; run.canResume = true; run.canRetry = false;
+    }, specopsOperationId);
+    await recoverableCard.filter({ hasText: 'ATTENTION' }).waitFor();
+    const recoveryCreateCount = (await calls('create')).length;
+    await recoverableCard.getByRole('button', { name: 'Start / assign', exact: true }).click();
+    await board.waitFor({ state: 'hidden' });
+    const recovery = (await calls('controlSpecops')).at(-1);
+    assert.equal(recovery[1], specopsOperationId);
+    assert.equal(recovery[2], 'resume');
+    assert.equal((await calls('create')).length, recoveryCreateCount, 'Recoverable SPECOPS must use controlSpecops, not create');
     assert.deepEqual(errors, []);
     console.log('PASS Situation Room mission board columns, statuses, OpOrder SSH worktree launch, session assignment, review/done moves, drag/drop, responsive screenshots');
   } finally {
