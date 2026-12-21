@@ -344,6 +344,7 @@ fn reconcile(
 }
 
 /// Validate the UUID shape used by persisted queue entries and v1 commands.
+#[cfg(target_arch = "wasm32")]
 pub fn valid_command_id(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(index, byte)| {
@@ -546,8 +547,7 @@ pub fn cancel_prompt(queue: &mut Vec<Value>, command_id: &str) -> bool {
 /// Only the oldest ready entry dispatches, and only after the session is idle.
 pub fn next_queued_prompt(queue: &[Value], session_state: &str) -> Option<Value> {
     let entry = queue.first()?;
-    (session_state == "idle" && entry["status"].as_str() == Some("queued"))
-        .then(|| entry.clone())
+    (session_state == "idle" && entry["status"].as_str() == Some("queued")).then(|| entry.clone())
 }
 
 /// Apply a receipt without losing an unsettled prompt or replaying it.
@@ -1036,7 +1036,10 @@ mod tests {
     fn queued_prompt_receipts_keep_unsettled_entries_out_of_auto_dispatch() {
         let first = "55555555-5555-4555-8555-555555555555";
         let second = "66666666-6666-4666-8666-666666666666";
-        let mut queue = vec![queued_prompt(first, "first"), queued_prompt(second, "second")];
+        let mut queue = vec![
+            queued_prompt(first, "first"),
+            queued_prompt(second, "second"),
+        ];
         for state in ["accepted", "dispatching"] {
             queue[0]["status"] = json!("queued");
             settle_queued_prompt(&mut queue, first, state);
@@ -1048,7 +1051,10 @@ mod tests {
         assert!(next_queued_prompt(&queue, "idle").is_none());
         settle_queued_prompt(&mut queue, first, "completed");
         assert_eq!(queue.len(), 1);
-        assert_eq!(next_queued_prompt(&queue, "idle").unwrap()["commandId"], second);
+        assert_eq!(
+            next_queued_prompt(&queue, "idle").unwrap()["commandId"],
+            second
+        );
 
         settle_queued_prompt(&mut queue, second, "accepted");
         assert_eq!(queue[0]["status"], "dispatching");

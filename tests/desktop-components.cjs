@@ -1,5 +1,7 @@
 const assert = require('node:assert/strict');
+const path = require('node:path');
 const { phoneComponent } = require('./fixtures/phone-component.cjs');
+const { compileTypeScript } = require('./fixtures/ts-coverage.cjs');
 (async () => {
   const calls = [];
   const api = { openTerminal: async () => new Promise(() => {}), closeTerminal: async () => {}, devUrls: async () => [], onTerminalExit: () => () => {}, onDevUrls: () => () => {} };
@@ -30,5 +32,41 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
     await view.flush(); view.close();
   }
   api.openTerminal = async () => 'terminal-handle'; view = pane({ session: { canAttach: true } }); await view.flush(); assert.equal(view.all().some((node) => node.type === 'h2'), false); assert.equal(view.component('TerminalView').props.terminalId, 'terminal-handle'); view.close();
-  console.log('PASS desktop pane anchor/target controls, callbacks, callsigns, and every detached/attaching placeholder');
+  const centcom = phoneComponent('../components/CentcomDialog.tsx', { settings: { hosts: [], presets: [] }, onClose() {} }, { window: { agentHQ: { centcomState: async () => ({ session: { hostId: 'host', chatSessionId: 'chat-id', provider: 'codex', model: 'fixture' }, config: { authority: 'gated', hostId: 'host' }, directives: [], automations: [], status: 'idle' }), onCentcomState: () => () => {} } } });
+  await centcom.flush(); assert.equal(centcom.component('Lazy').props.sessionId, 'chat-id'); centcom.close();
+  const values = new Map();
+  const localStorage = { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, String(value)) };
+  const queueModule = {};
+  compileTypeScript(path.resolve(__dirname, '../src/promptQueue.ts'), ['exports', 'require', 'localStorage'])(queueModule, require, localStorage);
+  const key = 'agentc2.prompt-queue.v1.host.session', validId = '01234567-89ab-cdef-0123-456789abcdef';
+  assert.equal(JSON.stringify(queueModule.loadPromptQueue('host', 'session')), '[]');
+  values.set(key, '{}'); assert.equal(JSON.stringify(queueModule.loadPromptQueue('host', 'session')), '[]');
+  values.set(key, '{'); assert.equal(JSON.stringify(queueModule.loadPromptQueue('host', 'session')), '[]');
+  values.set(key, JSON.stringify([
+    null, 7,
+    { commandId: 7, text: 'bad', status: 'queued' },
+    { commandId: 'bad', text: 'bad', status: 'queued' },
+    { commandId: validId, text: 7, status: 'queued' },
+    { commandId: validId, text: ' ', status: 'queued' },
+    { commandId: validId, text: 'x'.repeat(200001), status: 'queued' },
+    { commandId: validId, text: 'missing status' },
+    { commandId: validId, text: 'bad status', status: 'invalid' },
+    { commandId: validId, text: 'queued', status: 'queued' },
+    { commandId: validId, text: 'dispatching', status: 'dispatching' },
+    { commandId: validId, text: 'review', status: 'review' },
+  ]));
+  assert.equal(JSON.stringify(queueModule.loadPromptQueue('host', 'session')), JSON.stringify([
+    { commandId: validId, text: 'queued', status: 'queued' },
+    { commandId: validId, text: 'dispatching', status: 'review' },
+    { commandId: validId, text: 'review', status: 'review' },
+  ]));
+  const getItem = localStorage.getItem;
+  localStorage.getItem = () => { throw new Error('storage blocked'); };
+  assert.equal(JSON.stringify(queueModule.loadPromptQueue('host', 'session')), '[]');
+  localStorage.getItem = getItem;
+  const setItem = localStorage.setItem;
+  localStorage.setItem = () => { throw new Error('storage blocked'); };
+  assert.doesNotThrow(() => queueModule.savePromptQueue('host', 'session', []));
+  localStorage.setItem = setItem;
+  console.log('PASS desktop pane anchor/target controls, callbacks, callsigns, CENTCOM chat identity, queue storage validation, and every detached/attaching placeholder');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

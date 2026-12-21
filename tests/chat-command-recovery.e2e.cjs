@@ -19,6 +19,7 @@ function snapshot(text = 'Current command attachment') { return { id: current, s
 const receipt = (commandId, status = 'completed') => ({ commandId, sessionId, state: status, result: {}, error: null });
 const commands = () => calls.filter((call) => call[0] === 'submit');
 async function settled(name, id) { const count = calls.filter((call) => call[0] === name && call[1] === id).length; await page.waitForFunction(({ name, id, count }) => window.qaChatSettled.filter((call) => call.name === name && call.args[0] === id).length >= count, { name, id, count }); await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))); }
+async function settledSubmit(commandId) { await page.waitForFunction((commandId) => window.qaChatSettled.some((call) => call.name === 'submit' && call.args[1]?.commandId === commandId), commandId); await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))); }
 async function publish(text) { await page.evaluate((value) => window.dispatchEvent(new CustomEvent('chat:events', { detail: value })), snapshot(text)); }
 async function mount(props) {
   await page.evaluate((props) => window.qaMountChat({ onRefresh: undefined, ...props }), props);
@@ -111,6 +112,26 @@ async function reconnect(label) { const previous = current; await mount({ connec
     await page.getByRole('status').filter({ hasText: 'A previous action has an uncertain outcome.' }).waitFor();
     assert.equal(await page.getByRole('button', { name: 'Retry same action', exact: true }).count(), 0);
     assert.equal(calls.filter((call) => call[0] === 'receipt').length, receiptsBefore);
+
+    // A queued review Retry can overlap a separate deferred send through public controls.
+    await page.evaluate((id) => localStorage.setItem(`agentc2.prompt-queue.v1.fixture.${id}`, JSON.stringify([{ commandId: '01234567-89ab-cdef-0123-456789abcdef', text: 'Queued review retry', status: 'review' }])), sessionId);
+    session.state = 'idle'; session.activeTurnId = null;
+    await page.reload(); await draft.waitFor(); await page.getByText('Review needed', { exact: true }).waitFor();
+    await page.evaluate((id) => { window.qaBeforeSubmit = (command) => { if (command.payload.text === 'Queued review retry') { const queue = JSON.parse(localStorage.getItem(`agentc2.prompt-queue.v1.fixture.${id}`) || '[]'); window.qaDispatchingObservation = queue.find((entry) => entry.commandId === '01234567-89ab-cdef-0123-456789abcdef')?.status; } }; }, sessionId);
+    const overlapping = [];
+    handlers.set('submit', async (_id, command) => new Promise((resolve, reject) => { overlapping.push({ _id, command, resolve, reject }); }));
+    await draft.fill('Older deferred send'); await send.click();
+    await until(() => overlapping.length === 1, 'Older deferred submit missing');
+    await page.getByRole('button', { name: 'Retry', exact: true }).click();
+    await until(() => overlapping.length === 2, 'Queued review retry did not overlap the pending send');
+    assert.equal(await page.evaluate(() => window.qaDispatchingObservation), 'dispatching', 'Queue was not persisted as dispatching before the RPC boundary');
+    const [older, newer] = overlapping;
+    assert.equal(newer.command.commandId, '01234567-89ab-cdef-0123-456789abcdef');
+    older.reject(Error('Older overlapping submit failed'));
+    await settledSubmit(older.command.commandId);
+    handlers.set('receipt', async (_id, commandId) => receipt(commandId));
+    newer.resolve(receipt(newer.command.commandId));
+    await settledSubmit(newer.command.commandId);
     await page.screenshot({ path: path.join(directory, 'chat-command-uncertainty.png') });
     await page.evaluate(() => window.qaUnmountChat()); await page.getByText('Chat fixture unmounted', { exact: true }).waitFor();
     assert.deepEqual(errors, []);

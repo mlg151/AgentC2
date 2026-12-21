@@ -12,6 +12,7 @@ const listen = (name, callback) => {
 };
 window.qaChatSettled = [];
 const api = Object.fromEntries(['open', 'ready', 'history', 'take', 'submit', 'receipt', 'close', 'prune'].map((name) => [name, async (...args) => {
+  if (name === 'submit' && window.qaBeforeSubmit) window.qaBeforeSubmit(args[1]);
   try { return await window.invokeChat(name, ...args); }
   finally { window.qaChatSettled.push({ name, args }); }
 }]));

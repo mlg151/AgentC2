@@ -152,7 +152,10 @@ fn load_queue(host_id: &str, session_id: &str) -> Vec<Value> {
         return Vec::new();
     };
     let Ok(raw) = get
-        .call1(storage.as_ref(), &JsValue::from_str(&queue_key(host_id, session_id)))
+        .call1(
+            storage.as_ref(),
+            &JsValue::from_str(&queue_key(host_id, session_id)),
+        )
         .and_then(|value| value.as_string().ok_or(JsValue::NULL))
     else {
         return Vec::new();
@@ -206,7 +209,11 @@ fn save_queue(open: &Open) {
 }
 
 fn settle_queue(open: &mut Open, command_id: &str, receipt_state: &str) {
-    if !open.queue.iter().any(|entry| entry["commandId"].as_str() == Some(command_id)) {
+    if !open
+        .queue
+        .iter()
+        .any(|entry| entry["commandId"].as_str() == Some(command_id))
+    {
         return;
     }
     chat_live::settle_queued_prompt(&mut open.queue, command_id, receipt_state);
@@ -627,11 +634,7 @@ fn live_open(state: RwSignal<Live>, rpc: LiveChat, session: LiveSession) {
         live.generation += 1;
     });
     let generation = state.with_untracked(|live| live.generation);
-    let (open_rpc, ready, close) = (
-        rpc.open.clone(),
-        rpc.ready.clone(),
-        rpc.close.clone(),
-    );
+    let (open_rpc, ready, close) = (rpc.open.clone(), rpc.ready.clone(), rpc.close.clone());
     spawn_local(async move {
         let opened = call_rpc(
             &open_rpc,
@@ -1444,7 +1447,8 @@ fn live_transcript(
     let rpc_receipt = rpc.clone();
     let rpc_retry = rpc.clone();
     let rpc_model = rpc.clone();
-    let sendable = writable && !busy && (session_state == "idle" || active || session_state == "starting");
+    let sendable =
+        writable && !busy && (session_state == "idle" || active || session_state == "starting");
     let stoppable = can_control && can_stop && session_state != "stopped" && !busy;
     let interruptable = can_control && active && interrupt_capable && !busy;
     let takeable = !can_control && connection == "connected" && !busy;

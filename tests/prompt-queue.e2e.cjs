@@ -5,14 +5,16 @@ const { Chats } = require('../electron/chat.cjs');
 const { contract } = require('../electron/chat-protocol.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
+const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-vite-prompt-queue-'));
 
 const id = 'chat-0123456789abcdef0123456789abcdef';
 const timestamp = '2026-10-22T12:00:00.000Z';
 const provider = 'codex';
 const caps = { provider, version: 'fixture', status: 'supported', reason: null, ...Object.fromEntries(contract.capabilities.map((name) => [name, true])) };
 const session = { id, canStop: true, provider, providerSessionId: 'native-fixture', title: 'Queue review', cwd: '/workspace/agentc2', roeProfile: 'gated', state: 'idle', activeTurnId: null, createdAt: timestamp, updatedAt: timestamp, capabilities: caps };
-const commands = [], receipts = new Map(), receiptStates = new Map(), submitStates = new Map(), receiptCalls = [], views = new Map(), errors = [];
+const commands = [], receipts = new Map(), receiptStates = new Map(), submitStates = new Map(), submitErrors = new Set(), receiptCalls = [], views = new Map(), errors = [];
 const chats = new Chats({ resolveHost: () => 'fixture', interval: 40, emit: (client, event, value) => { const page = views.get(client); if (page && !page.isClosed()) void page.evaluate(({ event, value }) => window.dispatchEvent(new CustomEvent(event, { detail: value })), { event, value }).catch(() => {}); }, remote: async (_host, request) => {
   if (request.action === 'history') return { session: structuredClone(session), events: [], cursor: 0, latestCursor: 0, retainedFrom: 1, hasMore: false, truncated: false, pendingRequests: [], pendingCommands: [] };
   if (request.action === 'receipt') {
@@ -24,14 +26,18 @@ const chats = new Chats({ resolveHost: () => 'fixture', interval: 40, emit: (cli
   if (request.action === 'command') {
     const command = request.command;
     commands.push(command);
+    if (submitErrors.delete(command.payload.text)) throw new Error('Fixture submit failure');
     const state = submitStates.get(command.payload.text) || 'completed';
     submitStates.delete(command.payload.text);
     const receipt = { commandId: command.commandId, sessionId: id, state, result: {}, error: null };
     receipts.set(command.commandId, receipt);
     receiptStates.delete(command.commandId);
     if (command.operation === 'send') {
-      session.state = 'running'; session.activeTurnId = `turn-${commands.length}`;
-      if (state === 'completed') setTimeout(() => { session.state = 'idle'; session.activeTurnId = null; }, 120);
+      const turnId = `turn-${commands.length}`;
+      session.state = 'running'; session.activeTurnId = turnId;
+      if (state === 'completed') setTimeout(() => {
+        if (session.activeTurnId === turnId) { session.state = 'idle'; session.activeTurnId = null; }
+      }, 120);
     }
     return receipt;
   }
@@ -41,10 +47,10 @@ async function poll(check, label) { for (let i = 0; i < 100; i++) { if (await ch
 
 (async () => {
   let server, browser;
-  const output = process.env.AGENTC2_QA_SCREENSHOT_DIR || path.resolve('test-results/prompt-queue');
+  const output = process.env.AGENTC2_QA_SCREENSHOT_DIR || fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-prompt-queue-'));
   fs.mkdirSync(output, { recursive: true });
   try {
-    server = await createServer({ root: path.resolve(__dirname, '..'), server: { port: 0, strictPort: false, host: '127.0.0.1' } });
+    server = await createServer({ root: path.resolve(__dirname, '..'), cacheDir: cache, server: { port: 0, strictPort: false, host: '127.0.0.1' } });
     await server.listen();
     const address = server.httpServer.address();
     browser = await chromium.launch({ executablePath: process.env.AGENTC2_CHROMIUM || chromium.executablePath(), headless: true, args: ['--no-sandbox'] });
@@ -59,12 +65,20 @@ async function poll(check, label) { for (let i = 0; i < 100; i++) { if (await ch
     await composer.waitFor();
     session.state = 'running'; session.activeTurnId = 'turn-fixture';
     await page.waitForFunction(() => document.querySelector('.chat-live-state')?.textContent === 'running');
+    await page.locator('form.chat-composer').evaluate((form) => form.requestSubmit());
+    await composer.press('Control+Enter');
+    assert.equal(commands.length, 0, 'Empty busy-session draft submitted a command');
+    assert.equal(await page.locator('.chat-queue-text').count(), 0, 'Empty busy-session draft was queued');
     for (const text of ['first queued', 'second queued', 'third queued']) {
       await composer.fill(text);
       await poll(async () => await page.getByRole('button', { name: 'Queue', exact: true }).isEnabled(), 'Queue action did not become available');
       await page.getByRole('button', { name: 'Queue', exact: true }).click();
     }
     assert.equal(commands.length, 0, 'Queuing must not send while busy');
+    await page.getByRole('button', { name: 'Move queued prompt 1 down', exact: true }).click();
+    assert.deepEqual(await page.locator('.chat-queue-text').allTextContents(), ['second queued', 'first queued', 'third queued']);
+    await page.getByRole('button', { name: 'Move queued prompt 2 up', exact: true }).click();
+    assert.deepEqual(await page.locator('.chat-queue-text').allTextContents(), ['first queued', 'second queued', 'third queued']);
     await page.getByRole('button', { name: 'Move queued prompt 3 up', exact: true }).click();
     await page.getByRole('button', { name: 'Cancel queued prompt 3', exact: true }).click();
     assert.deepEqual(await page.locator('.chat-queue-text').allTextContents(), ['first queued', 'third queued']);
@@ -103,6 +117,10 @@ async function poll(check, label) { for (let i = 0; i < 100; i++) { if (await ch
     await page.reload();
     await composer.waitFor();
     await page.getByText('Review needed', { exact: true }).waitFor();
+    await page.evaluate(() => { window.confirm = () => false; });
+    await page.getByRole('button', { name: 'Cancel queued prompt 1', exact: true }).click();
+    assert.equal(await page.locator('.chat-queue-text').count(), 1, 'Declined review cancellation removed the prompt');
+    await page.evaluate(() => { window.confirm = () => true; });
     await new Promise((resolve) => setTimeout(resolve, 250));
     assert.equal(commands.length, 2, 'An uncertain dispatch was automatically replayed');
     await page.getByRole('button', { name: 'Retry', exact: true }).click();
@@ -132,6 +150,8 @@ async function poll(check, label) { for (let i = 0; i < 100; i++) { if (await ch
     await queueForReceipt('accepted then unknown', 'accepted');
     await poll(() => commands.length === acceptedBefore + 1, 'Accepted queued prompt did not dispatch once');
     const acceptedId = commands.at(-1).commandId;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(commands.length, acceptedBefore + 1, 'Accepted queued prompt dispatched more than once');
     receiptStates.set(acceptedId, 'dispatching');
     await waitQueueStatus(acceptedId, 'dispatching');
     await poll(() => receiptCalls.filter((commandId) => commandId === acceptedId).length >= 2, 'Dispatching receipt was not polled');
@@ -173,7 +193,39 @@ async function poll(check, label) { for (let i = 0; i < 100; i++) { if (await ch
       assert.equal(commands.length, before + 1, `${finalState} receipt replayed the prompt`);
     }
 
+    const beforeCancel = commands.length;
+    await queueForReceipt('cancel reviewed prompt', 'unknown');
+    await poll(() => commands.length === beforeCancel + 1, 'Review cancellation fixture did not dispatch');
+    chats.disconnect('desktop');
+    await page.reload();
+    await composer.waitFor();
+    await page.getByText('Review needed', { exact: true }).waitFor();
+    await page.evaluate(() => { window.confirm = () => true; });
+    await page.getByRole('button', { name: 'Cancel queued prompt 1', exact: true }).click();
+    await poll(async () => (await storedQueue()).length === 0, 'Confirmed review cancellation did not remove the prompt');
+    assert.equal(commands.length, beforeCancel + 1, 'Review cancellation replayed the prompt');
+
+    const beforeFailure = commands.length;
+    session.state = 'running'; session.activeTurnId = 'turn-failure';
+    await page.waitForFunction(() => document.querySelector('.chat-live-state')?.textContent === 'running');
+    await composer.fill('queued failure');
+    submitErrors.add('queued failure');
+    await page.getByRole('button', { name: 'Queue', exact: true }).click();
+    session.state = 'idle'; session.activeTurnId = null;
+    await poll(async () => (await storedQueue()).some((entry) => entry.text === 'queued failure' && entry.status === 'review'), 'Queued submit failure did not require review');
+    assert.equal(commands.length, beforeFailure + 1, 'Queued submit failure was replayed');
+    chats.disconnect('desktop');
+    await page.reload();
+    await composer.waitFor();
+
+    session.state = 'unknown'; session.activeTurnId = null;
+    await page.waitForFunction(() => document.querySelector('.chat-live-state')?.textContent === 'unknown');
+    assert.equal(await composer.getAttribute('placeholder'), 'Inspect the uncertain session before resuming');
+    session.state = undefined; session.activeTurnId = null;
+    await page.waitForFunction(() => document.querySelector('.chat-live-state')?.textContent === 'Waiting for chat');
+    assert.equal(await composer.getAttribute('placeholder'), 'Message your agent…');
+
     assert.deepEqual(errors, []);
-    console.log(`PASS prompt queue editing, mobile layout, reload persistence, safe FIFO idle dispatch, receipt retention/review/settlement, and explicit uncertain retry. Screenshots: ${output}`);
+    console.log(`PASS prompt queue editing, mobile layout, reload persistence, safe FIFO idle dispatch, receipt retention/review/settlement, review cancellation, and explicit uncertain retry. Screenshots: ${output}`);
   } finally { chats.closeAll(); await browser?.close(); await server?.close(); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

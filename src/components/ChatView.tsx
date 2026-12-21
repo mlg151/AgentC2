@@ -159,7 +159,12 @@ export function ChatView({ api, sessionId, hostId, enabled = true, connected = t
     if (!handle.current || !canControl || (pending && !retry && command.operation !== 'stop')) return;
     const epoch = generation.current;
     const queued = queue.some((entry) => entry.commandId === command.commandId);
-    if (queued) setQueue((current) => current.map((entry) => entry.commandId === command.commandId ? { ...entry, status: 'dispatching' } : entry));
+    if (queued) {
+      const next = applyReceiptToQueue(queue, command.commandId, 'dispatching');
+      // Persist before the RPC so a crash cannot reload an in-flight entry as queued.
+      savePromptQueue(hostId, sessionId, next);
+      setQueue(next);
+    }
     setPending({ command, phase: 'submitting' }); setError(''); setReceiptError('');
     try {
       const receipt = await api.submit(handle.current, command);
@@ -175,7 +180,6 @@ export function ChatView({ api, sessionId, hostId, enabled = true, connected = t
   }
 
   function queueDraft() {
-    if (!canQueue) return;
     setQueue((current) => [...current, { commandId: chatCommandId(), text: draft, status: 'queued' }]);
     setDraft('');
   }
