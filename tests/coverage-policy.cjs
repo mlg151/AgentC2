@@ -72,7 +72,8 @@ try {
   const repository = path.resolve(__dirname, '..');
   const relative = path.relative(repository, outside).split(path.sep).join('/');
   const encodedRelative = relative.split('/').map((part) => part === '..' ? '%2E%2E' : part).join('%2F');
-  const traversalUrl = viteFsUrl(repository, `/${encodedRelative}`);
+  const traversalRelative = path.isAbsolute(relative) ? `${'%2E%2E%2F'.repeat(8)}outside.js` : encodedRelative;
+  const traversalUrl = viteFsUrl(repository, `/${traversalRelative}`);
   const normalized = normalize([{ url: traversalUrl, source: 'module.exports = 1;\n', functions: [] }]);
   assert.equal(normalized.result.length, 0, 'Encoded @fs traversal must not emit an outside file URL');
   assert.deepEqual(normalized['source-map-cache'], {});

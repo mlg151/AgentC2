@@ -38,7 +38,7 @@ assert.equal(resolveBrowserFile('https://example.test/@fs/C:%5Cagentc2%5Csrc%5Cn
 assert.equal(resolveBrowserFile('https://example.test/@fs/C:/agentc2/src/%2E%2E/%2E%2E/outside.js', windowsRoot, path.win32), 'C:\\outside.js');
 assert.equal(resolveBrowserFile('https://example.test/@fs/home/matthew/repo/src/new%20file.js', '/home/matthew/repo', path.posix), '/home/matthew/repo/src/new file.js');
 assert.equal(resolveBrowserFile('not a valid URL', windowsRoot, path.win32), null);
-assert.equal(resolveBrowserFile('file://example.com/tmp/new.js', windowsRoot, path.win32), null);
+assert.equal(resolveBrowserFile('file:///C:/agentc2/src/%2Fnew.js', windowsRoot, path.win32), null);
 assert.equal(resolveBrowserFile('data:text/plain,fixture', windowsRoot, path.win32), null);
 assert.equal(resolveBrowserFile('https://example.test/@fs/C:/agentc2/src/%E0%A4%A.js', windowsRoot, path.win32), null);
 assert.equal(resolveBrowserFile('https://example.test/@fs/C:/agentc2/src/new.js', windowsRoot, path.posix), null);
