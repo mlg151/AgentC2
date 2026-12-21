@@ -11,6 +11,7 @@ mod dev_tunnel;
 mod exercises;
 mod loop_breaker;
 mod oporders;
+mod project_inspector;
 mod orchestration;
 mod peer_guard;
 mod reopen;
@@ -166,6 +167,8 @@ fn with_terminal<R: tauri::Runtime>(
             terminal_interrupt,
             terminal_rename,
             terminal_previews,
+            project_inspector::inspect_project,
+            project_inspector::save_project_file,
             overwatch_undock,
             overwatch_dock,
             workspace_snapshot,

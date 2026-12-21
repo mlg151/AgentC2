@@ -14,6 +14,7 @@ pub mod launch;
 pub mod loop_breaker;
 pub mod peer_state;
 pub mod peer_sync;
+pub mod project_inspector;
 pub mod readiness;
 pub mod remote_access;
 pub mod scheduled_jobs;

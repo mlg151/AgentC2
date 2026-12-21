@@ -102,6 +102,9 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
     },
   });
   await app.flush(); await app.flush();
+  app.all().find((node) => node.type?.name === 'SituationHeader').props.onSettings(); app.render();
+  assert.equal(app.all().filter((node) => node.type?.name === 'SettingsDialog').length, 1);
+  app.all().find((node) => node.type?.name === 'SettingsDialog').props.onClose(); app.render();
   commandActions.exercise.run(); app.render();
   let dialogs = app.all().filter((node) => node.type?.name === 'ExerciseDialog');
   assert.equal(dialogs.length, 1); assert.equal(dialogs[0].props.race, undefined);
