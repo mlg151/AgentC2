@@ -97,7 +97,7 @@ const errors = [];
     await page.screenshot({ path: path.join(screenshots, 'token-cost-fallback.png') });
     await page.evaluate(() => { window.qa.fail.create = 'Fixture create refused'; });
     await page.getByRole('button', { name: 'Start alternate session', exact: true }).click();
-    await page.getByRole('alert').filter({ hasText: 'Fixture create refused' }).waitFor();
+    await page.getByRole('dialog', { name: 'Switch preset/account' }).getByRole('alert').filter({ hasText: 'Fixture create refused' }).waitFor();
     assert.equal(await page.getByRole('dialog', { name: 'Switch preset/account' }).count(), 1, 'A failed fallback remains reviewable');
     await page.evaluate(() => { delete window.qa.fail.create; });
     await page.getByRole('button', { name: 'Start alternate session', exact: true }).click();

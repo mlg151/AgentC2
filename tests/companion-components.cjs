@@ -545,6 +545,14 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   refresh(); pending.shift().reject(new Error('Private read offline')); await rust.flush();
   assert.match(rust.text(rust.tree), /Private read offline/);
 
+  const specopsWindow = { agentHQ: { specopsDefinition: async () => ({ workflows: [], profiles: [], yaml: '', directory: '' }), listSpecops: async () => [] } };
+  const withoutBoard = phoneComponent('../components/SpecopsDialog.tsx', { settings: { hosts: [], presets: [] }, onClose() {} }, { window: specopsWindow });
+  const withBoard = phoneComponent('../components/SpecopsDialog.tsx', { settings: { hosts: [], presets: [] }, onClose() {}, onBoard() {} }, { window: specopsWindow });
+  await withoutBoard.flush(); await withBoard.flush();
+  const hasBoardButton = (component) => component.all().some((node) => node.type === 'button' && node.props.children === 'Mission board');
+  assert.equal(hasBoardButton(withoutBoard), false);
+  assert.equal(hasBoardButton(withBoard), true);
+
   rust.close();
   console.log('PASS phone workflows, private metadata reads and drafts, desktop-only controls, and permission decisions');
 })().catch((error) => { console.error(error); process.exitCode = 1; });
