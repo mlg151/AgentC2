@@ -3,11 +3,12 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync, spawn } = require('node:child_process');
+const { execFile, execFileSync } = require('node:child_process');
 const { _electron } = require('playwright-core');
 const { Store, defaults } = require('../electron/config.cjs');
 const { createService } = require('../electron/service.cjs');
 const { sshBinary } = require('../electron/platform.cjs');
+const { pressFlashShortcut } = require('./helpers/flash-shortcut.cjs');
 
 const host = process.env.AGENTC2_HOST;
 if (!host) throw new Error('Set AGENTC2_HOST to an isolated SSH test host');
@@ -18,17 +19,26 @@ function remote(source, name) {
   return execFileSync(sshBinary(), [...sshArgs, 'python3', '-', name], { input: source, encoding: 'utf8', timeout: 20000 }).trim();
 }
 function startHook(name, command) {
-  const process = spawn(sshBinary(), [...sshArgs, 'python3', String.raw`~/.cache/agent-hq/${name}/hook.py`, 'claude', 'hook'], { stdio: ['pipe', 'pipe', 'pipe'] });
-  let stdout = '', stderr = '';
-  process.stdout.on('data', (chunk) => { stdout += chunk; });
-  process.stderr.on('data', (chunk) => { stderr += chunk; });
-  const done = new Promise((resolve, reject) => process.on('close', (code) => code === 0 ? resolve(stdout.trim()) : reject(new Error(stderr || `Hook exited ${code}`))));
-  process.stdin.end(JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: 'qa-session', prompt_id: 'qa-turn', tool_name: 'Bash', tool_input: { command } }));
-  return { process, done };
+  // Bound the fixture independently of the provider's five-minute expiry.
+  const { promise, resolve } = Promise.withResolvers();
+  const child = execFile(sshBinary(), [...sshArgs, 'timeout', '60', 'python3', `~/.cache/agent-hq/${name}/hook.py`, 'claude', 'hook'],
+    { timeout: 75000 }, (error, stdout) => resolve({ error, stdout }));
+  child.stdin.end(JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: 'qa-session', prompt_id: 'qa-turn', tool_name: 'Bash', tool_input: { command } }));
+  return {
+    child,
+    async decide(page, decision) {
+      await pressFlashShortcut(page, JSON.stringify({ command }), decision);
+      assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('xterm-helper-textarea')), true, 'Foreground terminal keeps focus');
+      const { error, stdout } = await promise;
+      assert.ifError(error);
+      assert.ok(stdout.trim(), `Hook returned no decision for ${command}`);
+      assert.equal(JSON.parse(stdout).hookSpecificOutput.decision.behavior, decision);
+    },
+  };
 }
 
 (async () => {
-  let app, service, foreground, background;
+  let app, service, foreground, background, first, second;
   try {
     const settings = defaults();
     settings.hosts[0].target = host;
@@ -47,9 +57,9 @@ function startHook(name, command) {
     await page.locator('.session-row').filter({ hasText: 'Flash foreground QA' }).first().click();
     const terminal = page.locator('.session-pane:not(.pane-hidden) .xterm-helper-textarea').first();
     await terminal.waitFor({ state: 'attached' });
-    const first = startHook(background.name, 'echo FIRST_EXACT_ACTION');
+    first = startHook(background.name, 'echo FIRST_EXACT_ACTION');
     await page.waitForFunction((name) => window.agentHQ.listFlashTraffic().then((items) => items.some((item) => item.state === 'pending' && item.name === name && item.action.includes('FIRST_EXACT_ACTION'))), background.name, { timeout: 15000 });
-    const second = startHook(background.name, 'echo SECOND_EXACT_ACTION');
+    second = startHook(background.name, 'echo SECOND_EXACT_ACTION');
     await page.waitForFunction((name) => window.agentHQ.listFlashTraffic().then((items) => items.filter((item) => item.state === 'pending' && item.name === name).length >= 2), background.name, { timeout: 15000 });
     await page.getByRole('button', { name: /FLASH TRAFFIC 2/ }).click();
     const queue = page.getByLabel('Flash Traffic permission queue');
@@ -59,21 +69,18 @@ function startHook(name, command) {
       await page.screenshot({ path: path.join(process.env.AGENTC2_QA_SCREENSHOT_DIR, 'flash-traffic.png') });
     }
     await terminal.evaluate((element) => element.focus());
-    await page.keyboard.press('Alt+y');
-    assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('xterm-helper-textarea')), true, 'Foreground terminal keeps focus');
-    const firstResult = JSON.parse(await first.done);
-    assert.equal(firstResult.hookSpecificOutput.decision.behavior, 'allow');
+    await first.decide(page, 'allow');
     const queued = await page.evaluate(() => window.agentHQ.listFlashTraffic());
     assert.equal(queued.filter((item) => item.name === background.name && item.state === 'pending').length, 1);
-    await page.keyboard.press('Alt+n');
-    const secondResult = JSON.parse(await second.done);
-    assert.equal(secondResult.hookSpecificOutput.decision.behavior, 'deny');
+    await second.decide(page, 'deny');
+    await queue.getByRole('option').first().waitFor({ state: 'detached', timeout: 15000 });
     const completed = await page.evaluate(() => window.agentHQ.listFlashTraffic());
     assert.equal(completed.filter((item) => item.name === background.name && item.state === 'resolved').length, 2);
-    await assert.rejects(page.evaluate(({ name, id }) => window.agentHQ.decideFlashTraffic({ hostId: 'default', name, id, decision: 'allow' }), { name: background.name, id: completed.find((item) => item.decision === 'deny').id }), /different decision/);
+    await assert.rejects(page.evaluate(({ name, id }) => window.agentHQ.decideFlashTraffic({ hostId: 'default', name, id, decision: 'allow' }), { name: background.name, id: completed.find((item) => item.name === background.name && item.decision === 'deny').id }), /different decision/);
     assert.deepEqual(errors, []);
     console.log('PASS live SSH/Electron Flash Traffic exact-action queue, scoped one-shot allow/deny, foreground focus, and duplicate rejection');
   } finally {
+    for (const hook of [first, second]) if (hook?.child.exitCode === null && hook.child.signalCode === null) hook.child.kill();
     if (app) await app.close();
     for (const item of [background, foreground]) if (service && item) { try { await service.action({ id: 'desktop' }, 'stop', item.name, 'default'); } catch (_) { /* Fixture may have exited. */ } }
     fs.rmSync(directory, { recursive: true, force: true });

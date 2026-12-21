@@ -8,6 +8,7 @@ const { createServer } = require('vite');
 const { defaults } = require('../electron/config.cjs');
 const { defaults: commanderDefaults } = require('../electron/centcom.cjs');
 const { installAppBridge } = require('./fixtures/app-bridge.cjs');
+const { pressFlashShortcut } = require('./helpers/flash-shortcut.cjs');
 const screenshots = process.env.AGENTC2_SUITE_ARTIFACTS || fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-app-workflows-'));
 const viteCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-vite-qa-'));
 let server, browser, page;
@@ -149,6 +150,19 @@ async function closeDialog(page) { await page.keyboard.press('Escape'); await pa
     assert.deepEqual((await call(page, 'decideFlashTraffic')).at(-1)[1], { hostId: 'alpha', name: 'hq-000000000001', id: '1'.repeat(32), decision: 'allow' });
     await flash.getByRole('option').nth(1).click(); await flash.getByRole('button', { name: 'Deny' }).click();
     await until(page, () => window.qa.flash[1].decision === 'deny');
+    // A hook can resolve before the next renderer poll. The previous action
+    // is still selected and disabled when the next shortcut is requested.
+    await flash.getByRole('option', { selected: true }).filter({ hasText: 'submitted' }).waitFor();
+    const before = (await call(page, 'decideFlashTraffic')).length;
+    await page.evaluate(() => {
+      for (const item of window.qa.flash) item.state = 'resolved';
+      window.qa.flash.push({ ...window.qa.flash[1], id: '3'.repeat(32), action: 'echo reviewed-fixture-3', state: 'pending', decision: null });
+    });
+    await pressFlashShortcut(page, 'echo reviewed-fixture-3', 'deny');
+    await until(page, () => window.qa.flash[2].decision === 'deny');
+    assert.deepEqual((await call(page, 'decideFlashTraffic')).slice(before), [
+      ['decideFlashTraffic', { hostId: 'alpha', name: 'hq-000000000009', id: '3'.repeat(32), decision: 'deny' }],
+    ]);
     await page.evaluate(() => { window.qa.fail.listFlashTraffic = 'Flash polling fixture refused'; });
     await flash.getByRole('option').first().filter({ hasText: 'disconnected' }).waitFor();
     await page.screenshot({ path: path.join(screenshots, 'app-flash-disconnected.png') });
