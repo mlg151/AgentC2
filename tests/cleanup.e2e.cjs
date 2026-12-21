@@ -69,6 +69,7 @@ async function launch() {
   try {
     await remote('setup');
     const store = new Store(directory);
+    store.completeOnboarding();
     store.save('workspace', { tabs: [key(0), key(1)], selectedKey: key(0), splitKey: null, metadata: { [key(0)]: { pinned: true, project: 'Cleanup QA', notes: 'First fixture' }, [key(1)]: { pinned: false, project: 'Cleanup QA', notes: 'Preserve failed history' } } });
     await launch();
     await page.getByRole('region', { name: `Session ${marker} 0`, exact: true }).getByRole('button', { name: 'Delete history', exact: true }).click();

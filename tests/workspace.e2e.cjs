@@ -98,7 +98,9 @@ async function select(index) { await page.locator('.session-row').filter({ hasTe
   try {
     const { Store } = require('../electron/config.cjs');
     const firstKey = `default/tmux:${names[0]}`;
-    new Store(directory).save('workspace', { tabs: [firstKey], selectedKey: firstKey, splitKey: null, metadata: {} });
+    const store = new Store(directory);
+    store.completeOnboarding();
+    store.save('workspace', { tabs: [firstKey], selectedKey: firstKey, splitKey: null, metadata: {} });
     await remote('setup'); await launch();
     assert.equal(await page.title(), 'AgentC2');
     assert.ok((await page.url()).includes('/dist/index.html'));
