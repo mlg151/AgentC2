@@ -71,14 +71,20 @@ const { preview } = require('vite');
     await page.screenshot({ path: path.join(screenshots, 'preview-pane-desktop.png') });
 
     const urlInput = pane.getByRole('textbox', { name: 'Preview URL', exact: true });
+    const portInput = pane.getByRole('spinbutton', { name: 'Remote development port', exact: true });
     await urlInput.fill('https://localhost:8443/custom?q=1');
-    assert.equal(await pane.getByRole('spinbutton', { name: 'Remote development port', exact: true }).inputValue(), '8443');
+    assert.equal(await portInput.inputValue(), '8443');
     await pane.getByRole('button', { name: 'Load', exact: true }).click();
     await page.waitForFunction(() => document.querySelector('.dev-preview iframe')?.getAttribute('src')?.includes('/custom'));
     assert.equal(await page.frameLocator('.dev-preview iframe').locator('#preview-path').innerText(), '/custom?q=1');
 
-    await pane.getByRole('spinbutton', { name: 'Remote development port', exact: true }).fill('4173');
+    await urlInput.fill('https://example.com:8443/custom');
+    assert.equal(await portInput.inputValue(), '8443', 'A non-loopback URL must not change the explicit port');
+    await portInput.fill('4173');
     assert.equal(await urlInput.inputValue(), 'http://localhost:4173');
+    await portInput.fill('');
+    assert.equal(await urlInput.inputValue(), '', 'Clearing the port must clear the preview URL');
+    await portInput.fill('4173');
     await pane.getByRole('button', { name: 'Load', exact: true }).click();
     await page.waitForFunction(() => !document.querySelector('.dev-preview iframe')?.getAttribute('src')?.includes('/custom'));
     assert.equal(await page.frameLocator('.dev-preview iframe').locator('#preview-path').innerText(), '/');
