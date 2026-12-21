@@ -1,10 +1,21 @@
-use std::io;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use agentc2_core::scheduled_jobs::{
-    ObservedSession, ScheduledJob, ScheduledJobsEngine, ScheduledRun,
+use std::{
+    collections::HashMap,
+    io,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use agentc2_core::workspace_store::WorkspaceStore;
+
+use agentc2_core::{
+    companion_gateway::{ChatHosts, ConfiguredRoute},
+    scheduled_jobs::{
+        DispatchError, ObservedSession, ScheduledJob, ScheduledJobsEngine, ScheduledRun,
+    },
+    terminal::list_sessions,
+    workspace_store::WorkspaceStore,
+};
+use serde_json::{Value, json};
+use tauri::State;
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -13,17 +24,262 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-pub fn reconcile_and_claim_due(
-    engine: &mut ScheduledJobsEngine,
-    store: &WorkspaceStore,
-) -> io::Result<Vec<(ScheduledJob, ScheduledRun)>> {
-    engine.reconcile_and_claim_due(store, now_ms())
+/// The writable desktop's scheduler and the services needed to dispatch and
+/// observe its runs. The same instance is shared by Tauri and the periodic
+/// reconciliation task.
+pub struct ScheduledJobs {
+    engine: Mutex<ScheduledJobsEngine>,
+    store: Arc<WorkspaceStore>,
+    cleanup: Option<Arc<agentc2_core::cleanup::CleanupService>>,
+    home: PathBuf,
+    chats: Option<Arc<ChatHosts>>,
 }
 
-pub fn observe_sessions(
-    engine: &ScheduledJobsEngine,
-    store: &WorkspaceStore,
-    sessions: &[ObservedSession],
-) -> io::Result<Vec<ScheduledRun>> {
-    engine.observe(store, sessions, now_ms())
+impl ScheduledJobs {
+    pub fn new(
+        store: Arc<WorkspaceStore>,
+        cleanup: Option<Arc<agentc2_core::cleanup::CleanupService>>,
+        home: PathBuf,
+        chats: Option<Arc<ChatHosts>>,
+    ) -> io::Result<Arc<Self>> {
+        let snapshot = store.snapshot()?;
+        let jobs: Vec<ScheduledJob> = match snapshot.settings.get("scheduledJobs") {
+            Some(value) => serde_json::from_value(value.clone())
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+            None => Vec::new(),
+        };
+        Ok(Arc::new(Self {
+            engine: Mutex::new(ScheduledJobsEngine::new(&jobs)),
+            store,
+            cleanup,
+            home,
+            chats,
+        }))
+    }
+
+    pub fn runs(&self) -> io::Result<Value> {
+        Ok(self
+            .store
+            .document()?
+            .get("scheduledState")
+            .and_then(|state| state.get("runs"))
+            .cloned()
+            .unwrap_or_else(|| json!([])))
+    }
+
+    /// Claim due work, dispatch each claim once, then reconcile the latest
+    /// terminal and structured-chat inventory. A failed dispatch is recorded
+    /// as uncertain: the launch API does not expose whether a remote response
+    /// was lost, so it must never be replayed automatically.
+    pub async fn run_once(self: &Arc<Self>) -> io::Result<()> {
+        let claimed = {
+            let this = Arc::clone(self);
+            tauri::async_runtime::spawn_blocking(move || {
+                let mut engine = this
+                    .engine
+                    .lock()
+                    .map_err(|_| io::Error::other("Scheduled jobs lock poisoned"))?;
+                engine.reconcile_and_claim_due(&this.store, now_ms())
+            })
+            .await
+            .map_err(|error| io::Error::other(error.to_string()))??
+        };
+        for (job, run) in claimed {
+            self.launch(job, run).await;
+        }
+
+        let sessions = self.observe().await?;
+        let this = Arc::clone(self);
+        tauri::async_runtime::spawn_blocking(move || {
+            let engine = this
+                .engine
+                .lock()
+                .map_err(|_| io::Error::other("Scheduled jobs lock poisoned"))?;
+            engine.observe(&this.store, &sessions, now_ms())?;
+            Ok::<(), io::Error>(())
+        })
+        .await
+        .map_err(|error| io::Error::other(error.to_string()))??;
+        Ok(())
+    }
+
+    async fn launch(self: &Arc<Self>, job: ScheduledJob, run: ScheduledRun) {
+        let job_id = job.id.clone();
+        if let Ok(mut engine) = self.engine.lock() {
+            engine.flights.insert(job_id.clone());
+        }
+        let heartbeat_this = Arc::clone(self);
+        let heartbeat_job = job_id.clone();
+        let heartbeat_run = run.id.clone();
+        let heartbeat = tauri::async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Ok(engine) = heartbeat_this.engine.lock() else {
+                    break;
+                };
+                if !engine.flights.contains(&heartbeat_job) {
+                    break;
+                }
+                let _ = engine.heartbeat_lease(&heartbeat_this.store, &heartbeat_run, now_ms());
+            }
+        });
+
+        // ponytail: all launch errors are conservatively uncertain because
+        // launch_session returns a string rather than a dispatch-stage error;
+        // add typed stage errors if automatic pre-dispatch retries are needed.
+        let result = self.create(&job, &run).await;
+        heartbeat.abort();
+        let error = result
+            .as_ref()
+            .err()
+            .map(|message| DispatchError::uncertain(message.clone()));
+        let session_key = result
+            .ok()
+            .map(|name| format!("{}/tmux:{name}", job.host_id));
+        if let Ok(mut engine) = self.engine.lock() {
+            engine.flights.remove(&job.id);
+            if let Err(error) = engine.finish_launch(
+                &self.store,
+                &run.id,
+                error.as_ref(),
+                session_key,
+                now_ms(),
+            ) {
+                eprintln!("Could not finish scheduled run {}: {error}", run.id);
+            }
+        }
+    }
+
+    async fn create(&self, job: &ScheduledJob, run: &ScheduledRun) -> Result<String, String> {
+        let snapshot = self.store.snapshot().map_err(|error| error.to_string())?;
+        let hosts = snapshot.settings["hosts"].as_array().cloned().unwrap_or_default();
+        let route = ConfiguredRoute::enabled(&hosts)
+            .into_iter()
+            .find(|route| route.id == job.host_id)
+            .ok_or("Scheduled job host is disabled or unavailable")?;
+        let preview = crate::terminal::Preview::new(
+            crate::terminal::Startup {
+                ssh: route.ssh.clone(),
+                name: None,
+            },
+            self.home.clone(),
+        );
+        let workspace = Some(crate::WorkspaceHandle::Store(Arc::clone(&self.store)));
+        let request = crate::session_ops::CreateRequest {
+            provider: Some(run.provider.clone()),
+            preset_id: Some(job.preset_id.clone()),
+            cwd: String::new(),
+            title: Some(job.name.clone()),
+            instructions: Some(job.prompt.clone()),
+            launch_id: run.launch_id.clone(),
+            ..Default::default()
+        };
+        crate::terminal::launch_session(
+            &preview,
+            &workspace,
+            self.cleanup.as_deref(),
+            request,
+            None,
+            || Ok(()),
+            false,
+        )
+        .await
+        .map(|result| result.name)
+    }
+
+    async fn observe(&self) -> io::Result<Vec<ObservedSession>> {
+        let snapshot = self.store.snapshot()?;
+        let hosts = snapshot.settings["hosts"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let mut sessions = HashMap::new();
+        for route in ConfiguredRoute::enabled(&hosts) {
+            let terminal_sessions = list_sessions(route.route(), &self.home)
+                .await
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            for session in terminal_sessions {
+                let key = format!("{}/{}", route.id, session.key);
+                sessions.insert(
+                    key.clone(),
+                    ObservedSession {
+                        key,
+                        id: session.id,
+                        stale: false,
+                        state: session.state.to_owned(),
+                        exit_code: session.exit_code,
+                        transport: "terminal".to_owned(),
+                        events: Vec::new(),
+                    },
+                );
+            }
+            if let Some(chats) = &self.chats {
+                let host_chats = chats
+                    .for_host(&route.id)
+                    .map_err(|error| io::Error::other(error))?;
+                let rows = host_chats
+                    .roster()
+                    .await
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+                for row in rows {
+                    let Some(key) = row["key"].as_str() else {
+                        continue;
+                    };
+                    let events = row["events"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                    sessions.insert(
+                        key.to_owned(),
+                        ObservedSession {
+                            key: key.to_owned(),
+                            id: row["id"].as_str().unwrap_or(key).to_owned(),
+                            stale: false,
+                            state: row["state"].as_str().unwrap_or("unknown").to_owned(),
+                            exit_code: row["exitCode"].as_u64().and_then(|code| code.try_into().ok()),
+                            transport: row["transport"].as_str().unwrap_or("chat").to_owned(),
+                            events,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(sessions.into_values().collect())
+    }
+}
+
+#[tauri::command]
+pub async fn scheduled_runs(
+    jobs: State<'_, Option<Arc<ScheduledJobs>>>,
+) -> Result<Value, String> {
+    let jobs = jobs
+        .inner()
+        .as_ref()
+        .ok_or("Scheduled jobs require a writable workspace")?;
+    let jobs = Arc::clone(jobs);
+    tauri::async_runtime::spawn_blocking(move || jobs.runs())
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn scheduled_reconcile(
+    jobs: State<'_, Option<Arc<ScheduledJobs>>>,
+) -> Result<Value, String> {
+    let jobs = jobs
+        .inner()
+        .as_ref()
+        .ok_or("Scheduled jobs require a writable workspace")?;
+    let jobs = Arc::clone(jobs);
+    jobs.run_once().await.map_err(|error| error.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || jobs.runs())
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
 }

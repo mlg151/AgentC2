@@ -213,6 +213,8 @@ fn with_terminal<R: tauri::Runtime>(
             cleanup_preview,
             cleanup_execute,
             cleanup_state,
+            scheduled_jobs::scheduled_runs,
+            scheduled_jobs::scheduled_reconcile,
             remote_status,
             remote_save,
             remote_pair,
@@ -1768,6 +1770,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(chat_connect::WorkerChatBackend::new(host))
             })
         });
+    let scheduled_jobs = companion_workspace
+        .as_ref()
+        .map(|store| {
+            scheduled_jobs::ScheduledJobs::new(
+                Arc::clone(store),
+                cleanup_service.clone(),
+                home.clone(),
+                production_chats.clone(),
+            )
+        })
+        .transpose()?;
+    if production_companion && let Some(jobs) = scheduled_jobs.clone() {
+        async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if let Err(error) = jobs.run_once().await {
+                    eprintln!("Scheduled jobs reconciliation failed: {error}");
+                }
+            }
+        });
+    }
     let chats = if let Some(hosts) = &production_chats {
         let route = match preview.selected_chat_host() {
             Some((target, port)) => ChatRoute::Ssh { target, port },
@@ -1872,6 +1897,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cleanup_service.clone(),
         peer_sync,
     )
+    .manage(scheduled_jobs)
     .manage(orchestration)
     .on_window_event(|window, event| {
         if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {

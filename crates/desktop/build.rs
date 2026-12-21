@@ -70,6 +70,8 @@ fn main() {
             "cleanup_preview",
             "cleanup_execute",
             "cleanup_state",
+            "scheduled_runs",
+            "scheduled_reconcile",
             "remote_status",
             "remote_save",
             "remote_pair",

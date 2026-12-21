@@ -71,6 +71,7 @@ export function createCompanionApi(client: Pick<CompanionClient, 'request' | 'on
     previewCleanup: (input) => client.request('cleanup:preview', input),
     executeCleanup: (token, keys) => client.request('cleanup:execute', token, keys),
     cleanupState: () => client.request('cleanup:state'),
+    scheduledRuns: () => client.request('scheduled:runs'),
     terminalPreviews: (keys) => client.request('terminal:previews', keys),
     searchHistory: (query, keys) => client.request('terminal:search', query, keys),
     acknowledge: (id) => client.request('attention:ack', id),

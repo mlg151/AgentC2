@@ -1243,6 +1243,7 @@ async fn serve_inner(
         (cleanup.is_some(), "cleanup:preview"),
         (cleanup.is_some(), "cleanup:execute"),
         (cleanup.is_some(), "cleanup:state"),
+        (workspace.is_some(), "scheduled:runs"),
         (
             cleanup.is_some() && workspace.is_some() && control.is_some(),
             "cleanup:save-retention",
@@ -2576,6 +2577,33 @@ async fn connection_session(
                         false
                     }
                     sent = handle_chat_request(&mut socket, &request, chats, chat_views, &client_id) => sent,
+                }
+            }
+            Ok(request) if request.method == "scheduled:runs" => {
+                let result = match (workspace, request.args.as_slice()) {
+                    (Some(store), []) => store
+                        .document()
+                        .map(|document| {
+                            document
+                                .get("scheduledState")
+                                .and_then(|state| state.get("runs"))
+                                .cloned()
+                                .unwrap_or_else(|| json!([]))
+                        })
+                        .map(Some)
+                        .map_err(|error| error.to_string()),
+                    (None, _) => Err("Scheduled job history requires a writable workspace".into()),
+                    _ => Err("Invalid scheduled job history request".into()),
+                };
+                match result {
+                    Ok(result) => {
+                        let reply: Message<'_, Value> = Message::Reply {
+                            id: &request.id,
+                            result,
+                        };
+                        send_json(&mut socket, reply).await
+                    }
+                    Err(error) => send_json_error(&mut socket, Some(&request.id), &error).await,
                 }
             }
             Ok(request) if request.method == "settings:save" => {
