@@ -136,30 +136,53 @@ async fn load_listing(load: &Function) -> Inventory {
     }
 }
 
-/// Poll only the installed fleet. Keep the previous verified list during a
-/// background read, and let explicit refreshes supersede it.
-pub(super) async fn poll_inventory(inventory: RwSignal<Inventory>, load: &Function) {
-    if inventory
-        .with_untracked(|state| matches!(state, Inventory::Ready(_, Some(_)) | Inventory::Failed))
-    {
-        let updated = load_listing(load).await;
-        if !inventory.with_untracked(|state| matches!(state, Inventory::Loading)) {
-            inventory.set(updated);
-        }
-    }
+/// Keep the verified fleet visible during refresh. A user action (including a
+/// launch) supersedes any pending probe, even one started by the timer.
+#[derive(Clone, Copy)]
+pub(super) struct InventoryRequests {
+    inventory: RwSignal<Inventory>,
+    generation: RwSignal<u64>,
+    pending: RwSignal<bool>,
 }
 
-pub(super) fn refresh_inventory(inventory: RwSignal<Inventory>, load: &Function) {
-    if inventory.with_untracked(|state| matches!(state, Inventory::Loading)) {
-        return;
+impl InventoryRequests {
+    pub fn new(inventory: RwSignal<Inventory>) -> Self {
+        Self {
+            inventory,
+            generation: RwSignal::new(0),
+            pending: RwSignal::new(false),
+        }
     }
-    if !inventory.with_untracked(|state| matches!(state, Inventory::Ready(_, Some(_)))) {
-        inventory.set(Inventory::Loading);
+
+    pub fn poll(self, load: &Function) {
+        if !self.pending.get_untracked()
+            && self.inventory.with_untracked(|state| {
+                matches!(state, Inventory::Ready(_, Some(_)) | Inventory::Failed)
+            })
+        {
+            self.refresh(load);
+        }
     }
-    let load = load.clone();
-    spawn_local(async move {
-        inventory.set(load_listing(&load).await);
-    });
+
+    pub fn refresh(self, load: &Function) {
+        let generation = self.generation.get_untracked() + 1;
+        self.generation.set(generation);
+        self.pending.set(true);
+        if !self
+            .inventory
+            .with_untracked(|state| matches!(state, Inventory::Ready(_, Some(_))))
+        {
+            self.inventory.set(Inventory::Loading);
+        }
+        let load = load.clone();
+        spawn_local(async move {
+            let result = load_listing(&load).await;
+            if self.generation.try_get_untracked() == Some(generation) {
+                self.pending.set(false);
+                self.inventory.set(result);
+            }
+        });
+    }
 }
 
 pub(super) fn inventory_panel(

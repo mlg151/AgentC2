@@ -20,7 +20,7 @@ use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use super::situation::{self, GroupBy, LiveRow, Pane, RosterFilter, RosterUnit, Situation};
-use super::workspace::{Inventory, Session, Workspace, refresh_inventory};
+use super::workspace::{Inventory, InventoryRequests, Session, Workspace};
 use crate::commands::{self, CommandDef, CommandMode, KeyEvent, ModeEvent};
 use crate::overwatch::{self, SnapshotState};
 
@@ -243,12 +243,15 @@ fn step_page_signal(sig: RwSignal<usize>, pages: usize, delta: i32) {
 }
 
 /// The deployed grid order over managed units.
-fn managed_sorted(units: &[RosterUnit]) -> Vec<RosterUnit> {
+fn managed_sorted(units: &[RosterUnit], layout: &Situation) -> Vec<RosterUnit> {
     let mut ordered: Vec<RosterUnit> = units
         .iter()
         .filter(|unit| unit.is_managed())
         .cloned()
         .collect();
+    for unit in &mut ordered {
+        unit.callsign = layout.callsigns.get(&unit.key).cloned();
+    }
     overwatch::grid_order(
         &mut ordered,
         |unit| unit.callsign.as_deref(),
@@ -394,6 +397,11 @@ pub(super) fn situation_room(
         situation::roster_view(&units.get(), &situation.get(), filter, |_| false, 150)
     });
 
+    // The snapshot request, visible cards and jump keys must agree on order.
+    let grid_units = Memo::new(move |_| {
+        units.with(|rows| situation.with(|layout| managed_sorted(rows, layout)))
+    });
+
     // Auto-assign callsigns to managed sessions, as the deployed inventory
     // sync does; the assignment persists with the next layout save.
     Effect::new(move |_| {
@@ -463,14 +471,14 @@ pub(super) fn situation_room(
     });
 
     // Each occupied slot owns its viewer. Focus only selects the keyboard and tools.
-    let open_unit = {
-        move |key: String, pane: Pane| {
-            let (next_tabs, next) = situation::open_in_pane(
-                &tabs.get_untracked(),
-                &situation.get_untracked(),
-                &key,
-                pane,
-            );
+    let show_unit = {
+        move |key: String, pane: Pane, keep_focus: bool| {
+            let current = situation.get_untracked();
+            let (next_tabs, mut next) =
+                situation::open_in_pane(&tabs.get_untracked(), &current, &key, pane);
+            if keep_focus {
+                next.focused_pane = current.focused_pane;
+            }
             let (next, selected, _) = situation::resolve_slots(&next_tabs, &next);
             tabs.set(next_tabs);
             situation.set(next);
@@ -482,6 +490,11 @@ pub(super) fn situation_room(
         }
     };
 
+    let open_unit = move |key, pane| show_unit(key, pane, false);
+    let select_card = move |key| {
+        overwatch_open.set(false);
+        open_unit(key, situation.get_untracked().focused_pane);
+    };
     let cycle_target = {
         move |direction: i32| {
             let next = situation::cycle_target(
@@ -490,7 +503,7 @@ pub(super) fn situation_room(
                 direction,
             );
             match next {
-                Some(key) => open_unit(key, Pane::Target),
+                Some(key) => show_unit(key, Pane::Target, true),
                 None => status.set("No other unit to cycle to.".to_owned()),
             }
         }
@@ -547,7 +560,9 @@ pub(super) fn situation_room(
         }
     };
     let live_chat = NodeRef::<html::Dialog>::new();
+    let requests = InventoryRequests::new(inventory);
     let load_inventory = bridge.load_inventory.clone();
+    requests.refresh(&load_inventory);
     let (toggle_launch, launch_form) = crate::launch_form(
         Some(workspace),
         RwSignal::new(bridge.worktree.clone()),
@@ -558,7 +573,7 @@ pub(super) fn situation_room(
             move |(name, key): (String, Option<String>)| {
                 let key = key.unwrap_or(name);
                 open_unit(key, situation.get_untracked().focused_pane);
-                refresh_inventory(inventory, &load_inventory);
+                requests.refresh(&load_inventory);
             }
         }),
         status,
@@ -694,16 +709,14 @@ pub(super) fn situation_room(
             // Overwatch jump keys and paging keep working even while a field
             // inside the grid has focus, exactly as the deployed overlay does.
             if overwatch_open.get_untracked() {
-                let ordered = managed_sorted(&units.get_untracked());
+                let ordered = grid_units.get_untracked();
                 let size = grid_size(overwatch_grid.get_untracked());
                 let (visible, _, pages) =
                     overwatch::page(&ordered, overwatch_page.get_untracked(), size);
                 if let Some(index) = overwatch::jump(&visible, &event.key)
                     && let Some(unit) = visible.get(index)
                 {
-                    let pane = situation.get_untracked().focused_pane;
-                    let key = unit.key.clone();
-                    open_unit(key, pane);
+                    select_card(unit.key.clone());
                     return true;
                 }
                 match event.key.as_str() {
@@ -779,7 +792,7 @@ pub(super) fn situation_room(
     spawn_local(async move {
         loop {
             sleep_ms(20_000).await;
-            super::workspace::poll_inventory(inventory, &roster_loader).await;
+            requests.poll(&roster_loader);
         }
     });
 
@@ -796,7 +809,7 @@ pub(super) fn situation_room(
                 let mut keys: Vec<String> = Vec::new();
                 if overwatch_open.get_untracked() {
                     let size = grid_size(overwatch_grid.get_untracked());
-                    let ordered = managed_sorted(&units.get_untracked());
+                    let ordered = grid_units.get_untracked();
                     let (visible, _, _) =
                         overwatch::page(&ordered, overwatch_page.get_untracked(), size);
                     keys.extend(visible.iter().map(|unit| unit.key.clone()));
@@ -978,7 +991,7 @@ pub(super) fn situation_room(
                             {move || roster.get().0.iter().map(|group| group.units.len()).sum::<usize>().to_string()}
                         </span>
                         <button type="button" class="rail-refresh" aria-label="List tmux sessions"
-                            on:click=move |_| refresh_inventory(inventory, &load_inventory)>"⟳"</button>
+                            on:click=move |_| requests.refresh(&load_inventory)>"⟳"</button>
                     </div>
                     <input class="rail-search" type="search" aria-label="Search the ORBAT roster"
                         placeholder="Search callsigns, titles, hosts…" maxlength="120"
@@ -1104,7 +1117,7 @@ pub(super) fn situation_room(
                     </div>
                 </aside>
                 <section class="room-main">
-                    <div class="pane-grid" aria-label="Situation Room panes">
+                    <div class="pane-grid" aria-label="Situation Room panes" prop:inert=move || overwatch_open.get()>
                         <For
                             each=move || {
                                 let layout = situation.get();
@@ -1176,7 +1189,7 @@ pub(super) fn situation_room(
                                     }
                                 });
                                 Effect::new(move |_| {
-                                    if control.get().is_some() && focused.get() {
+                                    if control.get().is_some() && focused.get() && !overwatch_open.get() {
                                         command("focus");
                                     }
                                 });
@@ -1242,14 +1255,13 @@ pub(super) fn situation_room(
                         />
                     </div>
                     {move || overwatch_open.get().then(|| {
-                        let ordered = managed_sorted(&units.get());
+                        let ordered = grid_units.get();
                         let size = grid_size(overwatch_grid.get());
                         let (visible, page, pages) = overwatch::page(&ordered, overwatch_page.get(), size);
                         let first_page = page == 0;
                         let last_page = page + 1 >= pages;
                         let preview_map = previews.get();
                         let clock = now.get();
-                        let focused_pane = situation.get().focused_pane;
                         let undock = undock_overwatch.clone();
                         view! {
                             <div class="overwatch-overlay" role="dialog" aria-label="Overwatch snapshots">
@@ -1282,13 +1294,12 @@ pub(super) fn situation_room(
                                         let error = row.and_then(|row| row.error.clone());
                                         let sampled = row.map(|row| row.sampled_at);
                                         let preview_state = overwatch::snapshot_state(sampled, unit.stale, error.is_some(), clock);
-                                        let open = open_unit;
                                         let key = unit.key.clone();
                                         view! {
                                             <article class="overwatch-card" data-state=tone title=label>
                                                 <kbd class="hint">{hint}</kbd>
                                                 <button type="button" class="card-body"
-                                                    on:click=move |_| open(key.clone(), focused_pane)>
+                                                    on:click=move |_| select_card(key.clone())>
                                                     <header>
                                                         <span class="callsign">{callsign}</span>
                                                         <span class="provider-mark">{provider_mark(&unit.provider)}</span>

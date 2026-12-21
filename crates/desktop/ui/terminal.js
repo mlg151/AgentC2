@@ -215,7 +215,12 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
     pendingInput = 0;
   }
 
+  // WebKit can deliver text and paste to the previously focused textarea
+  // even after Overwatch makes the pane inert. Guard the PTY boundary too.
+  const paneInert = () => container.closest?.('.pane-grid')?.inert;
+
   function input(bytes) {
+    if (paneInert()) return;
     if (signal.aborted || !acceptingInput || inputFailed) {
       noteInput(`dropped: aborted=${signal.aborted} accepting=${acceptingInput} failed=${inputFailed} bytes=${bytes.length}`);
       return;
@@ -288,7 +293,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
 
   let uploadingImage = false;
   async function pasteImage(event) {
-    if (!event.isTrusted || signal.aborted || !acceptingInput || inputFailed) return;
+    if (!event.isTrusted || signal.aborted || !acceptingInput || inputFailed || paneInert()) return;
     const clipboard = event.clipboardData;
     const image = [...(clipboard?.files || [])].find(file => ['image/png', 'image/jpeg'].includes(file.type))
       || [...(clipboard?.items || [])].find(item => ['image/png', 'image/jpeg'].includes(item.type))?.getAsFile();
