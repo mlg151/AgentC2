@@ -15,6 +15,7 @@ pub async fn terminal_paste_image(
         return Err("Clipboard PNG exceeds 8 MB".into());
     }
     let (selection, selected) = preview.tool_scope(true).await?;
+    let preview = preview.for_attachment()?;
     if selected != name {
         return Err("Selected terminal changed; no image was uploaded".into());
     }
@@ -97,6 +98,7 @@ pub async fn flash_tool(
     request: Option<Value>,
 ) -> Result<Value, String> {
     let (_selection, name) = preview.tool_scope(request.is_some()).await?;
+    let preview = preview.for_attachment()?;
     let attachment = preview.tool_attachment()?;
     let expected = attachment.as_str().to_owned();
     let expected_name = name.clone();
