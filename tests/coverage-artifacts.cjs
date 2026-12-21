@@ -41,7 +41,15 @@ const crlf = structuredClone(coverage(0, 0, 0)), lf = coverage(1, 1, 1);
 crlf.statementMap[0].end.column++;
 const newlineUnion = artifacts.mergeJavascript([{ [file]: crlf }, { [file]: lf }]).getCoverageSummary();
 assert.equal(newlineUnion.statements.total, 1); assert.equal(newlineUnion.statements.covered, 1, 'C8 line statements must not duplicate because of CRLF trailing columns');
-assert.throws(() => merge(valid.slice(1)), /all four/);
+assert.deepEqual(artifacts.SHARDS['linux-ssh'].groups, ['linux-python']);
+assert.deepEqual(artifacts.SHARDS['linux-chat'].groups, ['linux-chat']);
+assert.deepEqual(artifacts.SHARDS['linux-ui'].groups, ['linux-web', 'linux-ui']);
+for (const item of valid) {
+  assert.throws(() => merge(valid.filter(other => other !== item)), /Missing coverage shard/);
+  const failed = structuredClone(valid);
+  Object.values(failed.find(shard => shard.label === item.label).suites)[0][0].status = 'failure';
+  assert.throws(() => merge(failed), /Unsuccessful/);
+}
 assert.throws(() => merge([...valid, valid[0]]), /Duplicate coverage shard/);
 for (const mutate of [
   (item) => { item.metadata.revision = 'e'.repeat(40); },

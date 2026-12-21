@@ -16,6 +16,14 @@ The concept's sample tests, diff drawer, and Flash Traffic card are illustrative
 For local visual QA, `tests/workspace.e2e.cjs` captures the three implementation screenshots under the OS temporary directory. It checks the 1000px viewport for page and pane overflow and header-control overlap. The same suite checks that cycling B preserves A's focus and dimensions, command keys do not reach the PTY, read-only previews preserve control and size, shortcuts and pane assignments survive restart, and an unavailable host leaves the working host usable.
 
 In v0.4.17 the session tab strip is removed. Navigate through the roster, Quick Switcher, cycling, or Overwatch. **Close view** removes a session from the workspace without stopping it; saved workspace session lists remain compatible.
+## Live panes in the Rust desktop app
+
+The ORBAT roster lists sessions confirmed live by the current host inventory. Open a session in A, then select a second session for B. Both terminals stream output. Click inside a pane to direct keyboard input to it. Cycling B keeps A pinned. **Pin to A** promotes B and moves the previous anchor into B. **Close view** detaches that viewer and leaves the remote session running.
+
+Opening a long-running session starts at the current terminal screen. Use **Terminal history** to load earlier output for the focused pane.
+
+![Two live panes with the same tmux name on separate fixture hosts](screenshots/rust-live-panes.png)
+
 ## Undock Overwatch
 
 Open Overwatch with Ctrl+G or the footer button, then choose **Undock window** to move the snapshot grid to its own native window. The Situation Room remains interactive. Selecting a card or its jump key opens that unit in the main window while Overwatch stays open; opening Overwatch again focuses the existing window. **Dock to main window** returns to the full-window overlay. Closing the detached window closes only Overwatch. Closing the main window, including its background/tray action, closes detached Overwatch too.
