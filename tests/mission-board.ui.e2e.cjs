@@ -3,19 +3,19 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { chromium } = require('playwright-core');
-const { createServer } = require('vite');
+const { preview } = require('vite');
 const { defaults } = require('../electron/config.cjs');
 const { defaults: commanderDefaults } = require('../electron/centcom.cjs');
 const { installAppBridge } = require('./fixtures/app-bridge.cjs');
+const { startBrowserCoverage } = require('./fixtures/browser-coverage.cjs');
 
 const artifacts = process.env.AGENTC2_SUITE_ARTIFACTS || fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-mission-board-'));
-const viteCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-mission-board-vite-'));
 const orderId = '123e4567-e89b-12d3-a456-426614174000';
 const operationId = '123e4567e89b12d3a456426614174000';
 const settings = defaults();
 settings.hosts = [{ id: 'alpha', name: 'Alpha theater', target: 'alpha.invalid', port: 22, enabled: true }];
 settings.opOrders = [{ version: 1, id: orderId, hostId: 'alpha', repository: '/srv/project', enabled: false, instructions: 'Implement the reviewed OpOrder.', overrides: { codex: '', claude: '', antigravity: '' }, mcp: [] }];
-let server, browser, page;
+let server, browser, page, stopCoverage;
 const errors = [];
 const calls = (name) => page.evaluate((name) => window.qa.calls.filter((row) => row[0] === name), name);
 async function openBoard() {
@@ -27,12 +27,12 @@ async function openBoard() {
 (async () => {
   try {
     fs.mkdirSync(artifacts, { recursive: true });
-    server = await createServer({ root: path.resolve(__dirname, '..'), cacheDir: viteCache, server: { host: '127.0.0.1', port: 0, strictPort: false } });
-    await server.listen();
+    server = await preview({ root: path.resolve(__dirname, '..'), preview: { host: '127.0.0.1', port: 0 } });
     browser = await chromium.launch({ executablePath: process.env.AGENTC2_CHROMIUM || chromium.executablePath(), headless: true, args: ['--no-sandbox'] });
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
     await context.addInitScript(installAppBridge, { settings, commander: commanderDefaults() });
     page = await context.newPage(); page.setDefaultTimeout(10000);
+    stopCoverage = await startBrowserCoverage(page, 'mission-board');
     page.on('pageerror', (error) => errors.push(error.message));
     await page.route('**/favicon.ico', (route) => route.fulfill({ status: 204 }));
     await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/`);
@@ -49,9 +49,10 @@ async function openBoard() {
         { id: 'd'.repeat(32), hostId: 'alpha', repo: 'owner/project', state: 'running', stage: 'implement', error: '', workflow, visits: [], costUsd: 0, costKnown: true, canResume: false, canRetry: false },
         { id: 'e'.repeat(32), hostId: 'alpha', repo: 'owner/project', state: 'completed', stage: 'COMPLETE', error: '', workflow, visits: [], costUsd: 0, costKnown: true, canResume: false, canRetry: false },
       ];
-      window.qa.specopsRuns = window.qa.missions.map((mission, index) => index === 0 ? { ...mission, sourceLinks: [{ key: 'issue-123', kind: 'issue', externalId: '123', repository: 'fork/project' }] } : mission);
+      window.qa.specopsRuns = window.qa.missions.map((mission, index) => index === 0 ? { ...mission, sourceLinks: [{ key: 'issue-123', kind: 'issue', externalId: '123', repository: 'fork/project' }, { key: 'issue-124', kind: 'issue', externalId: '124' }] } : mission);
       window.qa.hosts = [{ id: 'alpha', name: 'Alpha theater', target: 'alpha.invalid', connected: true }];
       window.qa.worktrees = [{ operationId, hostId: 'alpha', repository: '/srv/project', baseRef: 'HEAD', slug: 'oporder', provider: 'codex', transport: 'chat', state: 'ready', status: { owned: true, active: false, dirty: false, merged: false } }];
+      window.qa.units.push({ ...alpha, key: 'unknown/tmux:hq-unknown', id: 'hq-unknown', hostId: 'unknown', hostName: 'Unknown host', title: 'Unknown host card', worktreeOperation: 'unknown-operation', repository: '', cwd: '', branch: '', specops: undefined });
       window.qa.emit('onInventory', window.qa.inventory());
     }, { orderId, operationId });
     await openBoard();
@@ -67,6 +68,11 @@ async function openBoard() {
     assert.equal(await board.getByRole('heading', { name: 'Done', exact: true }).locator('..').locator('..').getByText('Issue to PR · owner/project', { exact: true }).count(), 1);
     const issueLink = board.getByRole('link', { name: 'GitHub issue #123', exact: true });
     await issueLink.waitFor();
+    const unknownCard = board.locator('.mission-card').filter({ hasText: 'Unknown host card' });
+    await unknownCard.waitFor();
+    assert.match(await unknownCard.innerText(), /unknown/);
+    assert.equal(await unknownCard.locator('code').count(), 0);
+    assert.equal(await board.getByRole('link', { name: 'GitHub issue #124', exact: true }).getAttribute('href'), 'https://github.com/owner/project/issues/124');
     assert.equal(await issueLink.getAttribute('href'), 'https://github.com/fork/project/issues/123');
     await page.screenshot({ path: path.join(artifacts, 'mission-board.png'), timeout: 60000 });
     await page.setViewportSize({ width: 960, height: 800 });
@@ -97,6 +103,12 @@ async function openBoard() {
     await review.getByText('Alpha unit', { exact: true }).waitFor();
     assert.equal((await calls('create')).length, created.length, 'Review-only moves must not launch another session');
     const bravoCard = board.locator('[data-card-id^="worktree:"]').filter({ hasText: 'Bravo unit' });
+    await bravoCard.evaluate(async (card) => {
+      const column = card.closest('.mission-column');
+      card.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: new DataTransfer() }));
+      await new Promise(requestAnimationFrame);
+      column.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: new DataTransfer() }));
+    });
     await bravoCard.dragTo(board.getByRole('region', { name: 'Done column', exact: true }));
     await board.getByRole('region', { name: 'Done column', exact: true }).getByText('Bravo unit', { exact: true }).waitFor();
     await alphaCard.getByLabel('Move Alpha unit to column').selectOption('in-progress');
@@ -111,8 +123,11 @@ async function openBoard() {
     assert.deepEqual(errors, []);
     console.log('PASS Situation Room mission board columns, statuses, OpOrder SSH worktree launch, session assignment, review/done moves, drag/drop, responsive screenshots');
   } finally {
-    if (browser) await browser.close(); if (server) await server.close();
-    fs.rmSync(viteCache, { recursive: true, force: true });
-    if (!process.env.AGENTC2_SUITE_ARTIFACTS) fs.rmSync(artifacts, { recursive: true, force: true });
+    try { if (stopCoverage) await stopCoverage(); }
+    finally {
+      if (browser) await browser.close();
+      if (server) await new Promise((resolve) => server.httpServer.close(resolve));
+      if (!process.env.AGENTC2_SUITE_ARTIFACTS) fs.rmSync(artifacts, { recursive: true, force: true });
+    }
   }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

@@ -55,8 +55,7 @@ function missionColumn(mission: SpecopsRun, session: Session | undefined, worktr
   return 'in-progress';
 }
 
-function worktreeColumn(worktree: BoardWorktree, session: Session | undefined, attention: AttentionItem[]): MissionColumn {
-  if (session) return sessionColumn(session, worktree, attention);
+function worktreeColumn(worktree: BoardWorktree): MissionColumn {
   if (worktree.status?.merged) return 'done';
   return worktree.status?.active ? 'in-progress' : 'backlog';
 }
@@ -77,8 +76,8 @@ export function missionCards(settings: Settings, inventory: Inventory | null, at
     const sessionCards: (Session | undefined)[] = orderSessions.length ? orderSessions : [undefined];
     const orderWorktree = findWorktree(worktrees, order.hostId, operationId);
     for (const session of sessionCards) {
-      const worktree = session ? findWorktree(worktrees, session.hostId, session.worktreeOperation || operationId) || orderWorktree : orderWorktree;
-      cards.push({ id: `oporder:${order.id}${session ? `:${session.key}` : ''}`, kind: 'oporder', title: session?.title || `OpOrder · ${order.repository.split('/').filter(Boolean).at(-1) || order.id}`, hostId: order.hostId, repository: order.repository, operationId, order, session, worktree, column: session ? sessionColumn(session, worktree, attention) : worktree ? worktreeColumn(worktree, undefined, attention) : 'backlog' });
+      const worktree = session ? findWorktree(worktrees, session.hostId, operationId) : orderWorktree;
+      cards.push({ id: `oporder:${order.id}${session ? `:${session.key}` : ''}`, kind: 'oporder', title: session?.title || `OpOrder · ${order.repository.split('/').filter(Boolean).at(-1) || order.id}`, hostId: order.hostId, repository: order.repository, operationId, order, session, worktree, column: session ? sessionColumn(session, worktree, attention) : worktree ? worktreeColumn(worktree) : 'backlog' });
       if (session) { claimedSessions.add(session.key); if (session.worktreeOperation) claimed.add(session.worktreeOperation); }
     }
     claimed.add(operationId);
@@ -105,8 +104,7 @@ export function missionCards(settings: Settings, inventory: Inventory | null, at
   }
   for (const worktree of worktrees) {
     if (claimed.has(worktree.operationId) || worktree.state === 'archived') continue;
-    const session = findSessions(sessions, worktree.hostId || '', worktree.operationId)[0];
-    cards.push({ id: `worktree:${worktree.hostId || 'unknown'}:${worktree.operationId}`, kind: 'worktree', title: worktree.title || worktree.branch || worktree.operationId, hostId: worktree.hostId || session?.hostId || '', repository: worktree.repository || session?.cwd || '', operationId: worktree.operationId, session, worktree, column: worktreeColumn(worktree, session, attention) });
+    cards.push({ id: `worktree:${worktree.hostId || 'unknown'}:${worktree.operationId}`, kind: 'worktree', title: worktree.title || worktree.branch || worktree.operationId, hostId: worktree.hostId || '', repository: worktree.repository || '', operationId: worktree.operationId, worktree, column: worktreeColumn(worktree) });
     claimed.add(worktree.operationId);
   }
   return cards;

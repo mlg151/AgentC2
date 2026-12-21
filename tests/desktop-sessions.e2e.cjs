@@ -26,17 +26,19 @@ const { startBrowserCoverage } = require('./fixtures/browser-coverage.cjs');
       let sessions = [unit('hq-111111111111', 'Managed alpha'), unit('hq-222222222222', 'Managed beta'), unit('external', 'External tmux', { kind: 'external-tmux', managed: false, cwd: '/external-only' }), unit('process', 'Unmanaged process', { kind: 'unmanaged', managed: false }), unit('background', 'Background process', { kind: 'background', managed: false }), unit('saved', 'Saved conversation', { key: 'default/codex:saved', kind: 'conversation', managed: false, canResume: true, canStop: false })];
       const deleted = new Set(JSON.parse(localStorage.getItem('deleted') || '[]'));
       sessions = sessions.filter((session) => !deleted.has(session.key));
-      const settings = { hosts: [{ id: 'default', name: 'QA host', target: 'fixture.invalid', enabled: true, port: 22 }], presets: [], notifications: false };
+      const exerciseEmptyHosts = new URLSearchParams(location.search).has('exercise-empty-hosts');
+      const settings = { hosts: [{ id: 'default', name: 'QA host', target: 'fixture.invalid', enabled: !exerciseEmptyHosts, port: 22 }], presets: [], notifications: false };
       const emptyFixture = new URLSearchParams(location.search).has('empty');
       let workspace = { tabs: emptyFixture ? [] : ['default/tmux:process', 'default/tmux:missing'], selectedKey: null, splitKey: null, metadata: {} };
       const inventory = () => ({ hosts: [{ id: 'default', name: 'QA host', connected: true }], sessions, attention: [], faults: [] });
       let onDeleted = () => {};
       let onShared = () => {};
       const off = () => () => {};
-      window.qa = { previews: [], deleteCalls: 0, failDelete: false };
+      window.qa = { previews: [], deleteCalls: 0, failDelete: false, createCalls: 0, failCreate: '', failInventoryAfterCreate: false };
       window.agentHQ = {
         getState: async () => ({ settings, workspace, attention: [] }), inventory: async () => {
           if (emptyFixture && !window.qa.emptyReleased) await new Promise((resolve) => { window.qa.releaseInventory = resolve; });
+          if (window.qa.failInventoryAfterCreate) { window.qa.failInventoryAfterCreate = false; throw new Error('Inventory failed after create'); }
           return inventory();
         },
         saveWorkspace: async (next) => { workspace = next; return next; },
@@ -49,8 +51,16 @@ const { startBrowserCoverage } = require('./fixtures/browser-coverage.cjs');
         },
         onInventory: off, onSessionPinned: off, onSessionsDeleted: (listener) => { onDeleted = listener; return () => {}; }, onAttentionOpen: off,
         listFlashTraffic: async () => [], onHealth: off, health: async () => [],
+        listExercises: async () => [], exerciseCapabilities: async () => ({ codex: true, claude: true, antigravity: false, opencode: false }),
         devUrls: async () => [], onDevUrls: off, onTerminalExit: off, onTerminalData: off, onTerminalState: off,
         terminalPreviews: async (keys) => { window.qa.previews.push(...keys); return keys.map((key) => ({ key, text: 'Managed snapshot', sampledAt: Date.now(), error: false })); },
+        create: async (input) => {
+          window.qa.createCalls++;
+          if (window.qa.failCreate) throw new Error(window.qa.failCreate);
+          const id = 'hq-created-' + window.qa.createCalls;
+          sessions.push(unit(id, input.title, { hostId: input.hostId, cwd: input.cwd }));
+          return { name: id };
+        },
         deleteSession: async (key) => {
           window.qa.deleteCalls++;
           if (window.qa.failDelete) throw new Error('Take control before deleting this session');
@@ -146,10 +156,68 @@ const { startBrowserCoverage } = require('./fixtures/browser-coverage.cjs');
     await page.reload(); await page.locator('.session-row').waitFor();
     assert.equal(await page.locator('.session-row').count(), 1);
     assert.equal(await page.locator('.session-row').filter({ hasText: 'Managed alpha' }).count(), 0);
+    await page.getByRole('button', { name: 'Search units, hosts, and repositories' }).click();
+    await page.locator('input[aria-label="Quick switcher search"]').fill('Joint Exercise');
+    await page.getByRole('option').filter({ hasText: 'Joint Exercise' }).click();
+    const exerciseDialog = page.getByRole('dialog', { name: 'Joint Exercises' });
+    await exerciseDialog.waitFor();
+    await exerciseDialog.getByRole('button', { name: 'Close', exact: true }).last().click();
+    await exerciseDialog.waitFor({ state: 'hidden' });
+    await page.getByRole('combobox', { name: 'Filter SSH host' }).selectOption('default');
+    await page.getByRole('button', { name: 'Search units, hosts, and repositories' }).click();
+    await page.locator('input[aria-label="Quick switcher search"]').fill('Joint Exercise');
+    await page.getByRole('option').filter({ hasText: 'Joint Exercise' }).click();
+    await exerciseDialog.waitFor();
+    assert.equal(await exerciseDialog.locator('select').nth(1).inputValue(), 'default');
+    await exerciseDialog.getByRole('button', { name: 'Close', exact: true }).last().click();
+    await exerciseDialog.waitFor({ state: 'hidden' });
+    const createDialog = page.getByRole('dialog', { name: 'New session', exact: true });
+    await page.getByRole('button', { name: 'New unit', exact: true }).click();
+    await createDialog.getByLabel('Session name', { exact: true }).fill('Coverage refused');
+    await page.evaluate(() => { window.qa.failCreate = 'Coverage launch refused'; });
+    await createDialog.getByRole('button', { name: 'Start session', exact: true }).click();
+    await createDialog.getByRole('alert').filter({ hasText: 'Coverage launch refused' }).waitFor();
+    assert.equal(await page.evaluate(() => window.qa.createCalls), 1);
+    await page.evaluate(() => { window.qa.failCreate = ''; });
+    await createDialog.getByLabel('Session name', { exact: true }).fill('Coverage created');
+    await createDialog.getByRole('button', { name: 'Start session', exact: true }).click();
+    await createDialog.waitFor({ state: 'hidden' });
+    await page.locator('.pane-heading').filter({ hasText: 'Coverage created' }).waitFor();
+    assert.equal(await page.evaluate(() => window.qa.createCalls), 2);
+    await page.getByRole('button', { name: 'New unit', exact: true }).click();
+    await createDialog.getByLabel('Session name', { exact: true }).fill('Coverage acknowledged');
+    await page.evaluate(() => { window.qa.failInventoryAfterCreate = true; });
+    await createDialog.getByRole('button', { name: 'Start session', exact: true }).click();
+    await createDialog.waitFor({ state: 'hidden' });
+    await page.getByRole('alert').filter({ hasText: 'Inventory failed after create' }).waitFor();
+    assert.equal(await page.evaluate(() => window.qa.createCalls), 3);
+    await page.getByRole('button', { name: 'Dismiss error', exact: true }).click();
+    await page.getByRole('button', { name: 'New unit', exact: true }).click();
+    await page.evaluate(() => { window.agentHQ = undefined; });
+    await createDialog.getByLabel('Session name', { exact: true }).fill('Coverage no bridge');
+    await createDialog.getByRole('button', { name: 'Start session', exact: true }).click();
+    await createDialog.getByRole('alert').filter({ hasText: 'Desktop bridge unavailable' }).waitFor();
+    assert.equal(await page.evaluate(() => window.qa.createCalls), 3);
     await page.setViewportSize({ width: 1000, height: 800 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     assert.equal(await page.locator('vite-error-overlay').count(), 0); assert.deepEqual(errors, []);
     await page.screenshot({ path: path.join(screenshots, 'managed-roster-after-delete.png') });
+    await stopCoverage?.();
+    await page.goto(url + '?exercise-empty-hosts=1');
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await page.locator('.session-row').waitFor();
+    stopCoverage = await startBrowserCoverage(page, 'desktop-exercise-empty-hosts');
+    await page.reload();
+    await page.locator('.session-row').waitFor();
+    await page.locator('button[aria-label="Search units, hosts, and repositories"]').click();
+    await page.locator('input[aria-label="Quick switcher search"]').fill('Joint Exercise');
+    await page.getByRole('option').filter({ hasText: 'Joint Exercise' }).click();
+    await exerciseDialog.waitFor();
+    assert.equal(await page.getByRole('combobox', { name: 'Filter SSH host' }).inputValue(), 'all');
+    assert.equal(await exerciseDialog.locator('select').nth(1).inputValue(), '');
+    await exerciseDialog.getByRole('button', { name: 'Close', exact: true }).last().click();
+    await exerciseDialog.waitFor({ state: 'hidden' });
+    assert.deepEqual(errors, []);
     await stopCoverage?.();
     stopCoverage = await startBrowserCoverage(page, 'desktop-empty-loading');
     await page.goto(url + '?empty=1');

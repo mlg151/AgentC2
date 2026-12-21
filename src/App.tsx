@@ -214,11 +214,15 @@ export default function App() {
   function unpinAnchor() {
     setWorkspace((current) => { const room = situationFor(current); return updateSituation(current, { anchorKey: null, targetKey: room.targetKey || room.anchorKey, focusedPane: 'target' }); });
   }
-  async function create(input: CreateInput, reportError = false): Promise<boolean> {
-    if (!window.agentHQ) return false;
+  async function create(input: CreateInput): Promise<boolean> {
+    if (!window.agentHQ) {
+      const message = 'Desktop bridge unavailable';
+      setError(message); setCreateError(message);
+      return false;
+    }
     setBusy(true);
     setCreateError('');
-    if (reportError) setError('');
+    setError('');
     let started = false;
     try {
       const result = await window.agentHQ.create(input);
@@ -234,7 +238,7 @@ export default function App() {
       }
       if (session) openSession(session);
       else setError('The session started but has not appeared in inventory. Refresh to find it.');
-    } catch (cause) { const message = String(cause); if (started || reportError) setError(message); if (!started) setCreateError(message); }
+    } catch (cause) { const message = String(cause); setError(message); if (!started) setCreateError(message); }
     finally { if (started) setDialog(undefined); setBusy(false); }
     return started;
   }
@@ -342,6 +346,7 @@ export default function App() {
     if (!session) return `No available unit has callsign ${callsign}`;
     setInbox(false); setWorkspace((current) => openInPane(current, session.key, situationFor(current).focusedPane)); return requestFocus(session.key);
   } });
+  const exerciseHostId = hostFilter === 'all' ? settings?.hosts.find((host) => host.enabled)?.id || '' : hostFilter;
 
   return <div className={`app-shell situation-room${situation.rosterCollapsed || situation.zen ? ' roster-hidden' : ''}${situation.zen ? ' is-zen' : ''}${situation.ligatures ? ' font-ligatures' : ''}`}>
     {(inventory?.missions || []).filter((r) => r.state === 'halted').length ? <button className="specops-escalation" onClick={() => setShowSpecops(true)}>Immediate Flash Traffic · [!HALT] {(inventory?.missions || []).filter((r) => r.state === 'halted').length} SPECOPS missions require arbitration</button> : null}
@@ -351,7 +356,7 @@ export default function App() {
       <SessionList sessions={scoped} selectedKey={workspace.selectedKey} onSelect={openSession} providerFilter={providerFilter} onProviderFilter={setProviderFilter} stateFilter={stateFilter} onStateFilter={setStateFilter} onRefresh={() => void refresh()} onNew={() => setDialog(null)} loading={loading} metadata={workspace.metadata} pinning={pinning} onPin={(session) => void togglePin(session)} situation={situation} onSituation={changeSituation} attention={attention} projects={projects} projectFilter={projectFilter} onProjectFilter={setProjectFilter} pinnedOnly={pinnedOnly} onPinnedOnly={() => setPinnedOnly((value) => !value)} onInbox={() => setInbox((value) => !value)} onCleanup={() => setCleanupTarget(null)} onSettings={() => setShowSettings(true)} />
       <main className="detail-panel">
         {inventory?.hosts.some((h) => !h.connected) ? <div className="host-errors" role="status">{inventory.hosts.filter((h) => !h.connected).map((h) => <span key={h.id} title={h.error}>{h.name}: {h.error}</span>)}<button className="text-button" onClick={() => void refresh()}>Retry</button></div> : null}
-        {settings && showBoard ? <MissionBoard settings={settings} inventory={inventory} attention={attention} columns={boardColumns} onColumnChange={(id, column) => setBoardColumns((current) => ({ ...current, [id]: column }))} onOpenSession={(session) => { openSession(session); setShowBoard(false); }} onCreate={(input) => create(input, true)} onRefresh={refresh} onClose={() => setShowBoard(false)} /> : <>
+        {settings && showBoard ? <MissionBoard settings={settings} inventory={inventory} attention={attention} columns={boardColumns} onColumnChange={(id, column) => setBoardColumns((current) => ({ ...current, [id]: column }))} onOpenSession={(session) => { openSession(session); setShowBoard(false); }} onCreate={create} onRefresh={refresh} onClose={() => setShowBoard(false)} /> : <>
         {inbox ? <section className="attention-inbox"><div className="inbox-heading"><div><h1>Attention inbox</h1><p>Provider turn events, process results, and possible input requests across your hosts.</p></div><button className="button-secondary" disabled={!unread.length} onClick={() => void acknowledge('all')}>Acknowledge all</button></div><label className="checkbox-label"><input type="checkbox" checked={showAcknowledged} onChange={(e) => setShowAcknowledged(e.target.checked)} />Show acknowledged</label>
           {inventory?.faults?.length ? <div className="attention-list"><div className="inbox-heading"><h2>Confirmed repeated failures</h2><button className="button-secondary" disabled={!inventory.faults.some((item) => ['review', 'failed', 'unknown'].includes(item.status))} onClick={() => commands.faultStop?.run()}>Interrupt eligible units <kbd>X</kbd></button></div>{inventory.faults.filter((item) => hostFilter === 'all' || item.sessionKey.startsWith(`${hostFilter}/`)).map((fault) => <article className="attention-card failed" key={fault.sessionKey}><div className="attention-card-heading"><strong>{known[fault.sessionKey]?.title || fault.sessionKey}</strong><span className="signal-tag">{fault.status}</span></div><p>{fault.detail}: {fault.label}</p><small>{new Date(fault.at).toLocaleString()} · {fault.result || 'Review before resuming'}</small><div className="inline-actions"><button className="button-secondary" disabled={!known[fault.sessionKey]} onClick={() => { const session = known[fault.sessionKey]; if (session) openSession(session); }}>Review unit</button><button className="text-button" onClick={() => { void window.agentHQ?.resetFault(fault.sessionKey).then(() => refresh()).catch((cause) => setFaultResult(String(cause))); }}>Reset fault</button></div></article>)}{faultResult ? <p role="status">{faultResult}</p> : null}</div> : null}
           <div className="attention-list">{attention.filter((a) => (showAcknowledged || !a.acknowledged) && (hostFilter === 'all' || a.hostId === hostFilter)).slice().reverse().map((a) => <article className={`attention-card ${a.kind}`} key={a.id}><div className="attention-card-heading"><strong>{a.kind === 'input' ? a.confidence === 'inferred' ? 'Possible input needed' : 'Input needed' : a.kind === 'failed' ? a.signature?.startsWith('hook:') ? 'Turn failed' : 'Process failed' : a.signature?.startsWith('hook:') ? 'Turn finished' : 'Process completed'}</strong><span className="signal-tag">{a.confidence}</span></div><h3>{a.title}</h3><p>{a.detail}</p><small>{settings?.hosts.find((h) => h.id === a.hostId)?.name || a.hostId} · {new Date(a.createdAt).toLocaleString()}</small><div className="inline-actions"><button className="button-secondary" disabled={!known[a.sessionKey]} onClick={() => { if (known[a.sessionKey]) openSession(known[a.sessionKey]); }}>Open session</button><button className="text-button" disabled={a.acknowledged} onClick={() => void acknowledge(a.id)}>{a.acknowledged ? 'Acknowledged' : 'Acknowledge'}</button></div></article>)}{!attention.some((a) => (showAcknowledged || !a.acknowledged) && (hostFilter === 'all' || a.hostId === hostFilter)) ? <div className="no-selection"><Bell size={32} /><h2>You’re caught up</h2><p>New provider events and process exits will appear here. Quiet output alone never counts as completion.</p></div> : null}</div>
@@ -373,7 +378,7 @@ export default function App() {
     {settings && sitrepSource ? <SitRepDialog source={sitrepSource} settings={settings} initialSummary={workspace.metadata[sitrepSource.key]?.notes || ''} onLaunched={async (name, hostId) => { if (!window.agentHQ) throw new Error('Desktop bridge unavailable'); for (let attempt = 0; attempt < 6; attempt++) { const next = await window.agentHQ.inventory(); acceptInventory(next); const unit = next.sessions.find((item) => item.id === name && item.hostId === hostId); if (unit) { openSession(unit); return; } await new Promise((resolve) => setTimeout(resolve, 350)); } throw new Error('Recipient launched but has not appeared in inventory; refresh to find it.'); }} onClose={() => setSitrepSource(null)} /> : null}
     {settings && showSpecops ? <SpecopsDialog settings={settings} onBoard={() => { setShowSpecops(false); setShowBoard(true); }} onClose={() => setShowSpecops(false)} /> : null}
     {settings && showCentcom ? <CentcomDialog settings={settings} onClose={() => setShowCentcom(false)} /> : null}
-    {settings && showExercises ? <ExerciseDialog settings={settings} hostId={hostFilter === 'all' ? settings.hosts.find((host) => host.enabled)?.id || '' : hostFilter} onLaunched={() => void refresh()} onClose={() => setShowExercises(false)} /> : null}
+    {settings && showExercises ? <ExerciseDialog settings={settings} hostId={exerciseHostId} onLaunched={() => void refresh()} onClose={() => setShowExercises(false)} /> : null}
     {showFlash ? <FlashTraffic requests={flashPending} selectedId={flashSelectedId} busy={flashBusy} error={flashError} onSelect={setFlashSelectedId} onDecide={(decision) => void decideFlash(decision)} onJump={jumpFlash} onClose={() => setShowFlash(false)} /> : null}
     {settings && cleanupTarget !== undefined ? <SessionCleanupDialog settings={settings} target={cleanupTarget} onSave={saveSettings} onClose={closeCleanup} /> : null}
     {deleteTarget ? <DeleteSessionDialog session={deleteTarget} onClose={closeDelete} onDeleted={() => { const keys = new Set([deleteTarget.key]); setWorkspace((current) => withoutSessions(current, keys)); setKnown((current) => Object.fromEntries(Object.entries(current).filter(([key]) => !keys.has(key)))); setDeleteTarget(null); void refresh(); }} /> : null}
