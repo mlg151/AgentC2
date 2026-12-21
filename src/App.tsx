@@ -56,6 +56,7 @@ export default function App() {
   const [showCentcom, setShowCentcom] = useState(false);
   const [centcomState, setCentcomState] = useState<CentcomState | null>(null);
   const [showExercises, setShowExercises] = useState(false);
+  const [showRace, setShowRace] = useState(false);
   const [flashRequests, setFlashRequests] = useState<FlashRequest[]>([]);
   const [flashSelectedId, setFlashSelectedId] = useState('');
   const [showFlash, setShowFlash] = useState(false);
@@ -368,7 +369,8 @@ export default function App() {
     {settings && sitrepSource ? <SitRepDialog source={sitrepSource} settings={settings} initialSummary={workspace.metadata[sitrepSource.key]?.notes || ''} onLaunched={async (name, hostId) => { if (!window.agentHQ) throw new Error('Desktop bridge unavailable'); for (let attempt = 0; attempt < 6; attempt++) { const next = await window.agentHQ.inventory(); acceptInventory(next); const unit = next.sessions.find((item) => item.id === name && item.hostId === hostId); if (unit) { openSession(unit); return; } await new Promise((resolve) => setTimeout(resolve, 350)); } throw new Error('Recipient launched but has not appeared in inventory; refresh to find it.'); }} onClose={() => setSitrepSource(null)} /> : null}
     {settings && showSpecops ? <SpecopsDialog settings={settings} onClose={() => setShowSpecops(false)} /> : null}
     {settings && showCentcom ? <CentcomDialog settings={settings} onClose={() => setShowCentcom(false)} /> : null}
-    {settings && showExercises ? <ExerciseDialog settings={settings} hostId={hostFilter === 'all' ? settings.hosts.find((host) => host.enabled)?.id || '' : hostFilter} onLaunched={() => void refresh()} onClose={() => setShowExercises(false)} /> : null}
+    {settings && showExercises ? <ExerciseDialog settings={settings} hostId={hostFilter === 'all' ? settings.hosts.find((host) => host.enabled)?.id || '' : hostFilter} onLaunched={() => void refresh()} onModeChange={(race) => { setShowExercises(!race); setShowRace(race); }} onClose={() => setShowExercises(false)} /> : null}
+    {settings && showRace ? <ExerciseDialog race settings={settings} hostId={hostFilter === 'all' ? settings.hosts.find((host) => host.enabled)?.id || '' : hostFilter} onLaunched={() => void refresh()} onModeChange={(race) => { setShowExercises(!race); setShowRace(race); }} onClose={() => setShowRace(false)} /> : null}
     {showFlash ? <FlashTraffic requests={flashPending} selectedId={flashSelectedId} busy={flashBusy} error={flashError} onSelect={setFlashSelectedId} onDecide={(decision) => void decideFlash(decision)} onJump={jumpFlash} onClose={() => setShowFlash(false)} /> : null}
     {settings && cleanupTarget !== undefined ? <SessionCleanupDialog settings={settings} target={cleanupTarget} onSave={saveSettings} onClose={closeCleanup} /> : null}
     {deleteTarget ? <DeleteSessionDialog session={deleteTarget} onClose={closeDelete} onDeleted={() => { const keys = new Set([deleteTarget.key]); setWorkspace((current) => withoutSessions(current, keys)); setKnown((current) => Object.fromEntries(Object.entries(current).filter(([key]) => !keys.has(key)))); setDeleteTarget(null); void refresh(); }} /> : null}
