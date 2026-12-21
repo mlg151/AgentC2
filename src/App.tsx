@@ -4,6 +4,7 @@ import { SessionList, type ProviderFilter, type StateFilter } from './components
 import { SessionPane } from './components/SessionPane';
 import { CreateDialog } from './components/CreateDialog';
 import { SettingsDialog } from './components/SettingsDialog';
+import { FirstRunWizard } from './components/FirstRunWizard';
 import { SitRepDialog } from './components/SitRepDialog';
 import { SpecopsDialog } from './components/SpecopsDialog';
 import { CentcomDialog } from './components/CentcomDialog';
@@ -51,6 +52,7 @@ export default function App() {
   const [inbox, setInbox] = useState(false);
   const [showAcknowledged, setShowAcknowledged] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [onboardingRequired, setOnboardingRequired] = useState(false);
   const [sitrepSource, setSitrepSource] = useState<Session | null>(null);
   const [showSpecops, setShowSpecops] = useState(false);
   const [showBoard, setShowBoard] = useState(false);
@@ -134,8 +136,9 @@ export default function App() {
       for (const [key, pinned] of pins) state.workspace = applyPin(state.workspace, key, pinned);
       if (deleted.size) state.workspace = withoutSessions(state.workspace, deleted);
       setSettings(state.settings); setWorkspace(state.workspace); setAttention(state.attention);
+      setOnboardingRequired(state.onboardingRequired === true);
       initialized.current = true;
-      await refresh();
+      if (!state.onboardingRequired) await refresh();
     }).catch((cause) => { if (!cancelled) setError(String(cause)); });
     const off = window.agentHQ.onInventory(acceptInventory);
     return () => { cancelled = true; off(); offPins(); offDeleted(); offPeerSync?.(); offShared(); };
@@ -253,8 +256,15 @@ export default function App() {
   async function saveSettings(next: Settings) {
     if (!window.agentHQ) return;
     setSettings(await window.agentHQ.saveSettings(next));
+    setOnboardingRequired(false);
     setHostFilter('all');
     void refresh();
+  }
+  async function completeOnboarding() {
+    if (!window.agentHQ) return;
+    await window.agentHQ.completeOnboarding!();
+    setOnboardingRequired(false);
+    await refresh();
   }
   async function acknowledge(id: string) {
     try { const next = await window.agentHQ?.acknowledge(id); if (next) setAttention(next); }
@@ -394,5 +404,6 @@ export default function App() {
     {showSwitcher ? <QuickSwitcher sessions={sessions.filter((s) => isManagedSession(s) || s.kind === 'conversation' && s.canResume).map((s) => ({ ...s, cwd: `${s.cwd} ${projectFor(s, workspace.metadata)}` }))} callsigns={situation.callsigns} actions={commands} overrides={situation.shortcuts} onSelect={(s) => { openSession(known[s.key] || s); requestFocus(s.key); }} onSettings={() => setShowSettings(true)} onInbox={() => setInbox(true)} onClose={closeSwitcher} /> : null}
     {showKeyboardHelp ? <KeyboardHelp overrides={situation.shortcuts} actions={commands} onSave={(shortcuts) => changeSituation({ shortcuts })} onClose={closeKeyboardHelp} /> : null}
     {showOverwatch && !overwatchUndocked ? <Overwatch onUndock={() => { void window.agentHQ?.undockOverwatch().catch((cause) => setError(String(cause))); }} sessions={managedSessions} situation={situation} attention={attention} onSelect={(session) => { setShowOverwatch(false); openSession(session); requestFocus(session.key); }} onClose={closeOverwatch} /> : null}
+    {onboardingRequired && settings ? <FirstRunWizard settings={settings} onSave={saveSettings} onComplete={completeOnboarding} onClose={() => setOnboardingRequired(false)} /> : null}
   </div>;
 }
