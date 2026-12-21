@@ -9,6 +9,7 @@ export interface QueuedPrompt {
 
 const storageKey = (hostId: string, sessionId: string) => `agentc2.prompt-queue.v1.${hostId}.${sessionId}`;
 const commandId = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+const wellFormed = (value: string) => !/[\uD800-\uDFFF]/.test(value.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, ''));
 
 export function loadPromptQueue(hostId: string, sessionId: string): QueuedPrompt[] {
   try {
@@ -17,7 +18,7 @@ export function loadPromptQueue(hostId: string, sessionId: string): QueuedPrompt
     return value.flatMap((entry): QueuedPrompt[] => {
       if (!entry || typeof entry !== 'object') return [];
       const candidate = entry as Partial<QueuedPrompt>;
-      if (typeof candidate.commandId !== 'string' || !commandId.test(candidate.commandId) || typeof candidate.text !== 'string' || !candidate.text.trim() || candidate.text.length > 200000 || !['queued', 'dispatching', 'review'].includes(candidate.status || '')) return [];
+      if (typeof candidate.commandId !== 'string' || !commandId.test(candidate.commandId) || typeof candidate.text !== 'string' || !wellFormed(candidate.text) || candidate.text.includes('\0') || !candidate.text.trim() || candidate.text.length > 200000 || !['queued', 'dispatching', 'review'].includes(candidate.status || '')) return [];
       // A new view cannot know whether an earlier dispatch was acknowledged.
       // Keep its identity, but require an explicit retry instead of replaying it.
       return [{ commandId: candidate.commandId, text: candidate.text, status: candidate.status === 'dispatching' ? 'review' : candidate.status as QueuedPromptStatus }];
@@ -25,8 +26,8 @@ export function loadPromptQueue(hostId: string, sessionId: string): QueuedPrompt
   } catch { return []; }
 }
 
-export function savePromptQueue(hostId: string, sessionId: string, queue: QueuedPrompt[]) {
-  try { localStorage.setItem(storageKey(hostId, sessionId), JSON.stringify(queue)); } catch { /* In-memory queue still works when storage is unavailable. */ }
+export function savePromptQueue(hostId: string, sessionId: string, queue: QueuedPrompt[]): boolean {
+  try { localStorage.setItem(storageKey(hostId, sessionId), JSON.stringify(queue)); return true; } catch { return false; }
 }
 
 export function queuedPromptCommand(sessionId: string, entry: QueuedPrompt): ChatCommand {

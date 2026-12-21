@@ -51,6 +51,9 @@ const { compileTypeScript } = require('./fixtures/ts-coverage.cjs');
     { commandId: validId, text: 'x'.repeat(200001), status: 'queued' },
     { commandId: validId, text: 'missing status' },
     { commandId: validId, text: 'bad status', status: 'invalid' },
+    { commandId: validId, text: 'bad\0text', status: 'queued' },
+    { commandId: validId, text: 'bad\ud800text', status: 'queued' },
+    { commandId: validId, text: 'bad\udc00text', status: 'queued' },
     { commandId: validId, text: 'queued', status: 'queued' },
     { commandId: validId, text: 'dispatching', status: 'dispatching' },
     { commandId: validId, text: 'review', status: 'review' },
@@ -60,13 +63,16 @@ const { compileTypeScript } = require('./fixtures/ts-coverage.cjs');
     { commandId: validId, text: 'dispatching', status: 'review' },
     { commandId: validId, text: 'review', status: 'review' },
   ]));
+  values.set(key, JSON.stringify([{ commandId: validId, text: 'valid 😀', status: 'queued' }]));
+  assert.equal(queueModule.loadPromptQueue('host', 'session')[0]?.text, 'valid 😀');
   const getItem = localStorage.getItem;
   localStorage.getItem = () => { throw new Error('storage blocked'); };
   assert.equal(JSON.stringify(queueModule.loadPromptQueue('host', 'session')), '[]');
   localStorage.getItem = getItem;
+  assert.equal(queueModule.savePromptQueue('host', 'session', []), true);
   const setItem = localStorage.setItem;
   localStorage.setItem = () => { throw new Error('storage blocked'); };
-  assert.doesNotThrow(() => queueModule.savePromptQueue('host', 'session', []));
+  assert.equal(queueModule.savePromptQueue('host', 'session', []), false);
   localStorage.setItem = setItem;
   console.log('PASS desktop pane anchor/target controls, callbacks, callsigns, CENTCOM chat identity, queue storage validation, and every detached/attaching placeholder');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

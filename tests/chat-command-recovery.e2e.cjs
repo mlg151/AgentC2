@@ -13,13 +13,13 @@ const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-vite-chat-command-'
 const sessionId = 'chat-0123456789abcdef0123456789abcdef', timestamp = '2026-01-01T00:00:00Z';
 const session = { id: sessionId, provider: 'codex', providerSessionId: null, title: 'Command recovery fixture', state: 'idle', cwd: '/fixture', roeProfile: 'gated', activeTurnId: null, createdAt: timestamp, updatedAt: timestamp, capabilities: { provider: 'codex', version: 'fixture', status: 'supported', reason: null, ...Object.fromEntries(contract.capabilities.map((key) => [key, true])) } };
 const calls = [], errors = [], handlers = new Map();
-let server, browser, page, current, counter = 0, sequence = 300;
+let server, browser, page, current, counter = 0, sequence = 300, pendingCommandSnapshot = [];
 const state = (id = current) => ({ id, sessionId, canControl: true, controller: { id: 'desktop', name: 'Desktop' }, connection: 'connected' });
-function snapshot(text = 'Current command attachment') { return { id: current, session: structuredClone(session), events: [{ protocolVersion: 1, sessionId, sequence: ++sequence, timestamp, provider: 'codex', providerSessionId: null, itemId: text, turnId: null, type: 'message.completed', data: { role: 'assistant', text } }], cursor: sequence, latestCursor: sequence, retainedFrom: 1, hasMore: false, truncated: false, pendingRequests: [], pendingCommands: [], state: state() }; }
+function snapshot(text = 'Current command attachment') { return { id: current, session: structuredClone(session), events: [{ protocolVersion: 1, sessionId, sequence: ++sequence, timestamp, provider: 'codex', providerSessionId: null, itemId: text, turnId: null, type: 'message.completed', data: { role: 'assistant', text } }], cursor: sequence, latestCursor: sequence, retainedFrom: 1, hasMore: false, truncated: false, pendingRequests: [], pendingCommands: structuredClone(pendingCommandSnapshot), state: state() }; }
 const receipt = (commandId, status = 'completed') => ({ commandId, sessionId, state: status, result: {}, error: null });
 const commands = () => calls.filter((call) => call[0] === 'submit');
 async function settled(name, id) { const count = calls.filter((call) => call[0] === name && call[1] === id).length; await page.waitForFunction(({ name, id, count }) => window.qaChatSettled.filter((call) => call.name === name && call.args[0] === id).length >= count, { name, id, count }); await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))); }
-async function settledSubmit(commandId) { await page.waitForFunction((commandId) => window.qaChatSettled.some((call) => call.name === 'submit' && call.args[1]?.commandId === commandId), commandId); await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))); }
+async function settledSubmit(commandId, count = 1) { await page.waitForFunction(({ commandId, count }) => window.qaChatSettled.filter((call) => call.name === 'submit' && call.args[1]?.commandId === commandId).length >= count, { commandId, count }); await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))); }
 async function publish(text) { await page.evaluate((value) => window.dispatchEvent(new CustomEvent('chat:events', { detail: value })), snapshot(text)); }
 async function mount(props) {
   await page.evaluate((props) => window.qaMountChat({ onRefresh: undefined, ...props }), props);
@@ -113,29 +113,70 @@ async function reconnect(label) { const previous = current; await mount({ connec
     assert.equal(await page.getByRole('button', { name: 'Retry same action', exact: true }).count(), 0);
     assert.equal(calls.filter((call) => call[0] === 'receipt').length, receiptsBefore);
 
-    // A queued review Retry can overlap a separate deferred send through public controls.
+    // Different retries are fenced; stale attempts cannot settle a newer
+    // attempt that reuses the same command ID after reattachment.
     await page.evaluate((id) => localStorage.setItem(`agentc2.prompt-queue.v1.fixture.${id}`, JSON.stringify([{ commandId: '01234567-89ab-cdef-0123-456789abcdef', text: 'Queued review retry', status: 'review' }])), sessionId);
     session.state = 'idle'; session.activeTurnId = null;
-    await page.reload(); await draft.waitFor(); await page.getByText('Review needed', { exact: true }).waitFor();
+    await page.evaluate(() => window.qaUnmountChat()); await mount({}); await draft.waitFor(); await page.getByText('Review needed', { exact: true }).waitFor();
     await page.evaluate((id) => { window.qaBeforeSubmit = (command) => { if (command.payload.text === 'Queued review retry') { const queue = JSON.parse(localStorage.getItem(`agentc2.prompt-queue.v1.fixture.${id}`) || '[]'); window.qaDispatchingObservation = queue.find((entry) => entry.commandId === '01234567-89ab-cdef-0123-456789abcdef')?.status; } }; }, sessionId);
     const overlapping = [];
     handlers.set('submit', async (_id, command) => new Promise((resolve, reject) => { overlapping.push({ _id, command, resolve, reject }); }));
     await draft.fill('Older deferred send'); await send.click();
     await until(() => overlapping.length === 1, 'Older deferred submit missing');
+    assert.equal(await page.getByRole('button', { name: 'Retry', exact: true }).isDisabled(), true, 'A different command retry must be fenced');
+    assert.equal(overlapping.length, 1, 'A different command retry overlapped the pending send');
+    await page.evaluate(() => window.qaUnmountChat()); await mount({}); await page.getByText('Review needed', { exact: true }).waitFor();
     await page.getByRole('button', { name: 'Retry', exact: true }).click();
-    await until(() => overlapping.length === 2, 'Queued review retry did not overlap the pending send');
+    await until(() => overlapping.length === 2, 'First queued retry was not submitted');
     assert.equal(await page.evaluate(() => window.qaDispatchingObservation), 'dispatching', 'Queue was not persisted as dispatching before the RPC boundary');
-    const [older, newer] = overlapping;
-    assert.equal(newer.command.commandId, '01234567-89ab-cdef-0123-456789abcdef');
-    older.reject(Error('Older overlapping submit failed'));
-    await settledSubmit(older.command.commandId);
+    await page.evaluate(() => window.qaUnmountChat()); await mount({}); await page.getByText('Review needed', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Retry', exact: true }).click();
+    await until(() => overlapping.length === 3, 'Second queued retry was not submitted');
+    const [older, first, newer] = overlapping;
+    assert.equal(first.command.commandId, newer.command.commandId);
     handlers.set('receipt', async (_id, commandId) => receipt(commandId));
+    first.reject(Error('Stale queued submit failed'));
+    await settledSubmit(first.command.commandId);
+    assert.equal(await page.getByRole('button', { name: 'Retry same action', exact: true }).count(), 0, 'Stale failure changed the newer pending state');
+    assert.equal(await page.evaluate(({ commandId, sessionId }) => JSON.parse(localStorage.getItem(`agentc2.prompt-queue.v1.fixture.${sessionId}`)).find((entry) => entry.commandId === commandId)?.status, { commandId: first.command.commandId, sessionId }), 'dispatching', 'Stale failure changed the newer queue state');
     newer.resolve(receipt(newer.command.commandId));
-    await settledSubmit(newer.command.commandId);
+    await settledSubmit(newer.command.commandId, 2);
+    await page.getByText('Queued review retry', { exact: true }).waitFor({ state: 'detached' });
+    older.resolve(receipt(older.command.commandId));
+    await settledSubmit(older.command.commandId);
+    const queueKey = `agentc2.prompt-queue.v1.fixture.${sessionId}`;
+    const beforeStorageFailure = overlapping.length;
+    await page.evaluate(({ key, commandId }) => {
+      localStorage.setItem(key, JSON.stringify([{ commandId, text: 'storage blocked retry', status: 'review' }]));
+      const original = Storage.prototype.setItem;
+      window.qaRestoreStorage = () => { Storage.prototype.setItem = original; };
+      Storage.prototype.setItem = function (key, value) { if (key.startsWith('agentc2.prompt-queue.')) throw new Error('fixture storage blocked'); return original.call(this, key, value); };
+    }, { key: queueKey, commandId: '11111111-1111-4111-8111-111111111111' });
+    await page.evaluate(() => window.qaUnmountChat()); await mount({}); await page.getByText('storage blocked retry', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Retry', exact: true }).click();
+    await page.getByText('The prompt queue could not be persisted', { exact: false }).waitFor();
+    assert.equal(overlapping.length, beforeStorageFailure, 'Storage failure dispatched a queued command');
+    await page.evaluate(() => window.qaRestoreStorage());
+
+    const remount = async () => { await page.evaluate(() => window.qaUnmountChat()); await mount({}); await draft.waitFor(); await page.waitForFunction(() => document.querySelector('.chat-live-state')?.textContent === 'idle'); };
+    pendingCommandSnapshot = [receipt('22222222-2222-4222-8222-222222222222', 'unknown')];
+    await page.evaluate(({ key }) => localStorage.setItem(key, JSON.stringify([{ commandId: '33333333-3333-4333-8333-333333333333', text: 'reload unresolved', status: 'queued' }])), { key: queueKey });
+    await remount(); await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(overlapping.length, beforeStorageFailure, 'Reload dispatched over an unresolved journal receipt');
+    pendingCommandSnapshot = [];
+    await page.evaluate(({ key }) => localStorage.setItem(key, JSON.stringify([
+      { commandId: '44444444-4444-4444-8444-444444444444', text: 'reload first', status: 'queued' },
+      { commandId: '55555555-5555-4555-8555-555555555555', text: 'reload later review', status: 'review' },
+    ])), { key: queueKey });
+    await remount(); await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(overlapping.length, beforeStorageFailure, 'Reload overtook a later review entry');
+    await page.evaluate(({ key }) => localStorage.setItem(key, '[]'), { key: queueKey });
+    await remount();
+    assert.equal(overlapping.length, beforeStorageFailure);
     await page.screenshot({ path: path.join(directory, 'chat-command-uncertainty.png') });
     await page.evaluate(() => window.qaUnmountChat()); await page.getByText('Chat fixture unmounted', { exact: true }).waitFor();
     assert.deepEqual(errors, []);
-    console.log('PASS exact stop/interrupt commands, foreign-handle rejection, keyboard guards, explicit same-ID retry, late submit/draft preservation, stale poll cancellation and unknown-submit fencing');
+    console.log('PASS exact commands, retry/generation fencing, stale-result isolation, fail-closed storage, unresolved reload fencing, and unknown-submit handling');
   } catch (error) { if (page && !page.isClosed()) { await page.screenshot({ path: path.join(directory, 'chat-command-failure.png') }).catch(() => {}); fs.writeFileSync(path.join(directory, 'failure-body.txt'), await page.locator('body').innerText().catch(() => 'Page unavailable')); } throw error; }
   finally { await browser?.close(); await server?.close(); fs.rmSync(cache, { recursive: true, force: true }); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

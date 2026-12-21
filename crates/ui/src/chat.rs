@@ -151,12 +151,18 @@ fn load_queue(host_id: &str, session_id: &str) -> Vec<Value> {
     else {
         return Vec::new();
     };
-    let Ok(raw) = get
-        .call1(
-            storage.as_ref(),
-            &JsValue::from_str(&queue_key(host_id, session_id)),
-        )
-        .and_then(|value| value.as_string().ok_or(JsValue::NULL))
+    let Ok(raw) = get.call1(
+        storage.as_ref(),
+        &JsValue::from_str(&queue_key(host_id, session_id)),
+    ) else {
+        return Vec::new();
+    };
+    // Stringify the JS string before UTF-8 conversion so literal lone
+    // surrogates remain escaped and serde_json rejects them.
+    let Some(raw) = js_sys::JSON::stringify(&raw)
+        .ok()
+        .and_then(|value| value.as_string())
+        .and_then(|body| serde_json::from_str::<String>(&body).ok())
     else {
         return Vec::new();
     };
@@ -173,7 +179,7 @@ fn load_queue(host_id: &str, session_id: &str) -> Vec<Value> {
                 return None;
             }
             let text = entry["text"].as_str()?;
-            if text.trim().is_empty() || text.encode_utf16().count() > 200_000 {
+            if !chat_live::valid_prompt_text(text) {
                 return None;
             }
             let status = entry["status"].as_str()?;
@@ -189,23 +195,24 @@ fn load_queue(host_id: &str, session_id: &str) -> Vec<Value> {
         .collect()
 }
 
-fn save_queue(open: &Open) {
+fn save_queue(open: &Open) -> bool {
     let Some(storage) = queue_storage() else {
-        return;
+        return false;
     };
     let Ok(set) = js_sys::Reflect::get(storage.as_ref(), &JsValue::from_str("setItem"))
         .and_then(|value| value.dyn_into::<Function>().map_err(|_| JsValue::NULL))
     else {
-        return;
+        return false;
     };
     let Ok(body) = serde_json::to_string(&open.queue) else {
-        return;
+        return false;
     };
-    let _ = set.call2(
+    set.call2(
         storage.as_ref(),
         &JsValue::from_str(&queue_key(&open.host_id, &open.session_id)),
         &JsValue::from_str(&body),
-    );
+    )
+    .is_ok()
 }
 
 fn settle_queue(open: &mut Open, command_id: &str, receipt_state: &str) {
@@ -217,7 +224,7 @@ fn settle_queue(open: &mut Open, command_id: &str, receipt_state: &str) {
         return;
     }
     chat_live::settle_queued_prompt(&mut open.queue, command_id, receipt_state);
-    save_queue(open);
+    let _ = save_queue(open);
 }
 
 #[derive(Default)]
@@ -356,26 +363,9 @@ fn global_function(name: &str) -> Option<js_sys::Function> {
 /// control state, and pending requests/commands replace the view's.
 fn apply_page(open: &mut Open, page: &Value) {
     chat_live::reduce_page(&mut open.timeline, page);
-    // The journal is the source of truth for unsettled commands: a page
-    // resolves uncertainty only with a settled receipt, never by arrival.
-    if let Some(uncertain) = open.uncertain.as_ref()
-        && let Some(command_id) = uncertain["command"]["commandId"].as_str()
-    {
-        let settled = page["pendingCommands"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|receipt| {
-                receipt["commandId"].as_str() == Some(command_id)
-                    && matches!(
-                        receipt["state"].as_str(),
-                        Some("completed") | Some("failed")
-                    )
-            });
-        if settled {
-            open.uncertain = None;
-        }
-    }
+    // pendingCommands contains only accepted/dispatching/unknown receipts.
+    // Terminal receipts require the explicit receipt RPC; absence is not proof
+    // of completion and must never clear uncertainty here.
     open.has_earlier = open.has_earlier || page["hasMore"].as_bool().unwrap_or(false);
     open.truncated = page["truncated"].as_bool().unwrap_or(open.truncated);
     if let Some(session) = page["session"].as_object() {
@@ -506,36 +496,52 @@ fn apply_reply(state: RwSignal<Live>, generation: u64, page: Value) {
 /// reported as uncertain — the same command ID stays available for an explicit
 /// retry (the journal deduplicates it), and a fresh one is never invented.
 fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value) {
-    let handle = state.with_untracked(|live| {
-        if live.generation != generation {
-            return None;
-        }
-        live.open.as_ref().map(|open| open.handle.clone())
-    });
-    let Some(handle) = handle else {
-        return;
-    };
     let command_id = command["commandId"].as_str().unwrap_or_default().to_owned();
-    let queued = state.with_untracked(|live| {
-        live.open.as_ref().is_some_and(|open| {
-            open.queue
+    let submission = state
+        .try_update(|live| {
+            if live.generation != generation {
+                return None;
+            }
+            let open = live.open.as_mut()?;
+            if open.busy {
+                return None;
+            }
+            let same_uncertain = open.uncertain.as_ref().is_some_and(|uncertain| {
+                uncertain["command"]["commandId"].as_str() == Some(command_id.as_str())
+            });
+            if !same_uncertain && (open.uncertain.is_some() || !open.settling.is_empty()) {
+                return None;
+            }
+            let handle = open.handle.clone();
+            let queued = open
+                .queue
                 .iter()
-                .any(|entry| entry["commandId"].as_str() == Some(command_id.as_str()))
-        })
-    });
-    state.update(|live| {
-        if let Some(open) = live.open.as_mut() {
+                .any(|entry| entry["commandId"].as_str() == Some(command_id.as_str()));
             if queued {
                 for entry in &mut open.queue {
                     if entry["commandId"].as_str() == Some(command_id.as_str()) {
                         entry["status"] = json!("dispatching");
                     }
                 }
-                save_queue(open);
+                if !save_queue(open) {
+                    for entry in &mut open.queue {
+                        if entry["commandId"].as_str() == Some(command_id.as_str()) {
+                            entry["status"] = json!("review");
+                        }
+                    }
+                    open.error = Some(
+                        "The prompt queue could not be persisted; this prompt was not sent.".into(),
+                    );
+                    return None;
+                }
             }
             open.busy = true;
-        }
-    });
+            Some((handle, queued))
+        })
+        .flatten();
+    let Some((handle, queued)) = submission else {
+        return;
+    };
     let submit = rpc.submit.clone();
     spawn_local(async move {
         let result = call_rpc(
@@ -563,13 +569,15 @@ fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value)
                             receipt["state"].as_str().unwrap_or("unknown"),
                         );
                     }
-                    open.uncertain = match receipt["state"].as_str() {
-                        // Only a settled receipt resolves the action; accepted and
-                        // dispatching still owe an outcome, so the panel keeps the
-                        // command visibly pending instead of inventing a resend.
-                        Some("completed") | Some("failed") => None,
-                        _ => Some(json!({"command": command, "error": Value::Null})),
-                    }
+                    // Only an explicit settled receipt resolves the action;
+                    // accepted/dispatching still owe an outcome.
+                    open.uncertain = if chat_live::receipt_settled(
+                        receipt["state"].as_str().unwrap_or("unknown"),
+                    ) {
+                        None
+                    } else {
+                        Some(json!({"command": command, "error": Value::Null}))
+                    };
                 }
                 Err(error) => {
                     if queued {
@@ -933,6 +941,24 @@ fn live_receipt(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
     let Some((handle, command_id)) = pending else {
         return;
     };
+    let acquired = state
+        .try_update(|live| {
+            if live.generation != generation {
+                return false;
+            }
+            let Some(open) = live.open.as_mut() else {
+                return false;
+            };
+            if open.busy {
+                return false;
+            }
+            open.busy = true;
+            true
+        })
+        .unwrap_or(false);
+    if !acquired {
+        return;
+    }
     let receipt = rpc.receipt.clone();
     spawn_local(async move {
         let result = call_rpc(
@@ -947,16 +973,14 @@ fn live_receipt(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
             let Some(open) = live.open.as_mut() else {
                 return;
             };
+            open.busy = false;
             match result {
                 Ok(receipt) => {
                     settle_queue(open, &command_id, receipt["state"].as_str().unwrap_or("unknown"));
                     // Only a settled receipt clears the uncertainty; accepted and
                     // dispatching still owe an outcome, and an unknown one stays
                     // visible. None of them is ever retried automatically.
-                    if matches!(
-                        receipt["state"].as_str(),
-                        Some("completed") | Some("failed")
-                    ) {
+                    if chat_live::receipt_settled(receipt["state"].as_str().unwrap_or("unknown")) {
                         open.uncertain = None
                     } else if let Some(uncertain) = open.uncertain.as_mut() {
                         uncertain["error"] =
@@ -1130,6 +1154,7 @@ fn live_transcript(
     let active_turn = session["activeTurnId"].as_str().map(str::to_owned);
     let active = session_state == "running" || session_state == "waiting";
     let writable = can_control && connection == "connected";
+    let unresolved = uncertain.is_some() || !settling.is_empty();
     let unknown_settling = settling
         .iter()
         .any(|command| command["state"].as_str() == Some("unknown"));
@@ -1344,7 +1369,7 @@ fn live_transcript(
                     if let Some(open) = live.open.as_mut()
                         && chat_live::move_prompt(&mut open.queue, index, index - 1)
                     {
-                        save_queue(open);
+                        let _ = save_queue(open);
                     }
                 });
             }
@@ -1355,7 +1380,7 @@ fn live_transcript(
                     if let Some(open) = live.open.as_mut()
                         && chat_live::move_prompt(&mut open.queue, index, index + 1)
                     {
-                        save_queue(open);
+                        let _ = save_queue(open);
                     }
                 });
             }
@@ -1366,7 +1391,7 @@ fn live_transcript(
                 if let Some(open) = live.open.as_mut()
                     && chat_live::cancel_prompt(&mut open.queue, &cancel_id)
                 {
-                    save_queue(open);
+                    let _ = save_queue(open);
                 }
             });
         };
@@ -1389,7 +1414,7 @@ fn live_transcript(
                     <button type="button" aria-label=format!("Move queued prompt {} up", index + 1) disabled=busy || !queued || index == 0 on:click=up>"↑"</button>
                     <button type="button" aria-label=format!("Move queued prompt {} down", index + 1) disabled=busy || !queued || index + 1 == queue.len() on:click=down>"↓"</button>
                     {review.then(move || view! {
-                        <button type="button" disabled=busy || !writable on:click=retry>"Retry"</button>
+                        <button type="button" disabled=busy || unresolved || !writable on:click=retry>"Retry"</button>
                     })}
                     <button type="button" aria-label=format!("Cancel queued prompt {}", index + 1) disabled=busy || status == "dispatching" on:click=cancel>"×"</button>
                 </div>
@@ -1400,7 +1425,8 @@ fn live_transcript(
     let model_ref = NodeRef::<html::Input>::new();
     let rpc_send = rpc.clone();
     let composer_idle = session_state == "idle";
-    let composer_queue = writable && !busy && (active || session_state == "starting");
+    let composer_queue =
+        writable && !busy && !unresolved && (active || session_state == "starting");
     let send_draft = move || {
         let text = composer_ref
             .get_untracked()
@@ -1409,7 +1435,7 @@ fn live_transcript(
             .trim()
             .to_string();
         draft.set(text.clone());
-        if text.is_empty() || busy {
+        if text.is_empty() || busy || unresolved {
             return;
         }
         if composer_idle {
@@ -1420,7 +1446,7 @@ fn live_transcript(
                 if let Some(open) = live.open.as_mut() {
                     open.queue
                         .push(chat_live::queued_prompt(&command_id, &text));
-                    save_queue(open);
+                    let _ = save_queue(open);
                 }
             });
             draft.set(String::new());
@@ -1447,10 +1473,12 @@ fn live_transcript(
     let rpc_receipt = rpc.clone();
     let rpc_retry = rpc.clone();
     let rpc_model = rpc.clone();
-    let sendable =
-        writable && !busy && (session_state == "idle" || active || session_state == "starting");
-    let stoppable = can_control && can_stop && session_state != "stopped" && !busy;
-    let interruptable = can_control && active && interrupt_capable && !busy;
+    let sendable = writable
+        && !busy
+        && !unresolved
+        && (session_state == "idle" || active || session_state == "starting");
+    let stoppable = can_control && can_stop && session_state != "stopped" && !busy && !unresolved;
+    let interruptable = can_control && active && interrupt_capable && !busy && !unresolved;
     let takeable = !can_control && connection == "connected" && !busy;
     let controller_line = if can_control {
         "You control this chat".to_owned()
@@ -1475,10 +1503,10 @@ fn live_transcript(
                     <div class="chat-uncertain" role="alert">
                         <p>{error_text}</p>
                         <small>"The prompt will not be resent automatically."</small>
-                        <button type="button" on:click=move |_| {
+                        <button type="button" disabled=busy on:click=move |_| {
                             live_receipt(state, rpc_check.clone(), generation);
                         }>"Check action status"</button>
-                        <button type="button" on:click=move |_| {
+                        <button type="button" disabled=busy on:click=move |_| {
                             // Reuses the original action ID, so the journal
                             // deduplicates an accepted command.
                             submit(state, rpc_retry.clone(), generation, retry_command.clone());

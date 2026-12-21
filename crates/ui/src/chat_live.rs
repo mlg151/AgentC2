@@ -356,6 +356,28 @@ pub fn valid_command_id(value: &str) -> bool {
         })
 }
 
+/// Match the v1 text boundary for persisted prompt entries. Rust strings are
+/// UTF-8, so the UTF-16 surrogate check also documents the wire invariant.
+pub fn valid_prompt_text(value: &str) -> bool {
+    if value.trim().is_empty() || value.encode_utf16().count() > 200_000 || value.contains('\0') {
+        return false;
+    }
+    let mut units = value.encode_utf16();
+    while let Some(unit) = units.next() {
+        if (0xD800..=0xDBFF).contains(&unit) {
+            if !units
+                .next()
+                .is_some_and(|next| (0xDC00..=0xDFFF).contains(&next))
+            {
+                return false;
+            }
+        } else if (0xDC00..=0xDFFF).contains(&unit) {
+            return false;
+        }
+    }
+    true
+}
+
 /// A fresh v4 command ID. The gateway validates the UUID shape before
 /// dispatch, so every action carries a protocol-shaped ID from birth.
 pub fn new_command_id() -> String {
@@ -547,7 +569,17 @@ pub fn cancel_prompt(queue: &mut Vec<Value>, command_id: &str) -> bool {
 /// Only the oldest ready entry dispatches, and only after the session is idle.
 pub fn next_queued_prompt(queue: &[Value], session_state: &str) -> Option<Value> {
     let entry = queue.first()?;
-    (session_state == "idle" && entry["status"].as_str() == Some("queued")).then(|| entry.clone())
+    (session_state == "idle"
+        && queue
+            .iter()
+            .all(|entry| entry["status"].as_str() == Some("queued")))
+    .then(|| entry.clone())
+}
+
+/// Only an explicit terminal receipt settles an action. In particular, a
+/// journal page omits settled commands and therefore cannot prove completion.
+pub fn receipt_settled(state: &str) -> bool {
+    matches!(state, "completed" | "failed")
 }
 
 /// Apply a receipt without losing an unsettled prompt or replaying it.

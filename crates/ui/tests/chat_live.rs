@@ -24,3 +24,36 @@ fn command_ids_are_protocol_shaped_v4_uuids() {
         );
     }
 }
+
+#[test]
+fn persisted_prompt_text_matches_the_wire_boundary() {
+    assert!(chat_live::valid_prompt_text("hello 😀"));
+    assert!(!chat_live::valid_prompt_text("bad\0text"));
+    assert!(!chat_live::valid_prompt_text("  "));
+    assert!(!chat_live::valid_prompt_text(&"x".repeat(200_001)));
+    // serde_json rejects an escaped lone surrogate instead of replacing it.
+    assert!(serde_json::from_str::<serde_json::Value>(r#"{"text":"\ud800"}"#).is_err());
+    assert!(serde_json::from_str::<serde_json::Value>(r#"{"text":"\udc00"}"#).is_err());
+}
+
+#[test]
+fn journal_pages_never_prove_terminal_receipt_settlement() {
+    for state in ["accepted", "dispatching", "unknown"] {
+        let page = serde_json::json!({"pendingCommands": [{"commandId": "c1", "state": state}]});
+        assert_eq!(chat_live::pending_commands(&page).len(), 1);
+        assert!(!chat_live::receipt_settled(state));
+    }
+    let absent = serde_json::json!({"pendingCommands": []});
+    assert!(chat_live::pending_commands(&absent).is_empty());
+    assert!(chat_live::receipt_settled("completed"));
+    assert!(chat_live::receipt_settled("failed"));
+}
+
+#[test]
+fn a_later_review_entry_fences_queue_dispatch() {
+    let first = chat_live::queued_prompt("11111111-1111-4111-8111-111111111111", "first");
+    let mut second = chat_live::queued_prompt("22222222-2222-4222-8222-222222222222", "second");
+    second["status"] = serde_json::json!("review");
+    let queue = vec![first, second];
+    assert!(chat_live::next_queued_prompt(&queue, "idle").is_none());
+}
