@@ -86,6 +86,12 @@ const loadCleanup = workspace => {
       .catch(error => console.error('Could not load session cleanup:', error));
   }
 };
+const loadScheduledJobs = workspace => {
+  if (workspace?.writable) {
+    void import('./scheduled_jobs.js').then(({ installScheduledJobs }) => installScheduledJobs(invoke))
+      .catch(error => console.error('Could not load scheduled jobs:', error));
+  }
+};
 
 function appendSessionTool(panel) {
   const main = document.querySelector('main');
@@ -745,6 +751,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     loadRemoteAccess();
     loadUpdates();
     loadCleanup(workspace);
+    loadScheduledJobs(workspace);
     void establishChatWorker();
     // The same shared-snapshot poll keeps the room synced with edits from
     // another device while the room itself is not mid-save.

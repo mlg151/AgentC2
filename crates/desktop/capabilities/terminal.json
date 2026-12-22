@@ -66,6 +66,8 @@
     "allow-cleanup-preview",
     "allow-cleanup-execute",
     "allow-cleanup-state",
+    "allow-scheduled-runs",
+    "allow-scheduled-reconcile",
     "allow-remote-status",
     "allow-remote-save",
     "allow-remote-pair",

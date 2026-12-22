@@ -1404,6 +1404,12 @@ async fn phone_settings_save_shares_workspace_validation_and_ledger() {
             .unwrap()
             .contains(&json!("settings:save"))
     );
+    assert!(
+        connected["value"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("scheduled:runs"))
+    );
 
     let previous = store.document().unwrap()["settings"].clone();
     let mut draft = previous.clone();
@@ -1460,6 +1466,13 @@ async fn phone_settings_save_shares_workspace_validation_and_ledger() {
         invalid["error"],
         "Settings save requires a draft and its previous baseline"
     );
+
+    let runs = send_request(
+        &mut socket,
+        json!({"id":"scheduled-runs", "method":"scheduled:runs", "args":[]}),
+    )
+    .await;
+    assert_eq!(runs["result"], json!([]));
 }
 
 #[tokio::test]
@@ -1961,6 +1974,7 @@ async fn production_remote_methods_configure_pair_and_revoke() {
             "remote:pair",
             "remote:revoke",
             "remote:tailscale",
+            "scheduled:runs",
             "session:pin",
             "session-tools:desktop-only",
             "metadata:read",

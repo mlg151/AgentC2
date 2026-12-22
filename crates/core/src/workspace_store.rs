@@ -63,6 +63,7 @@ use std::{
 
 use serde_json::{Map, Value, json};
 
+use crate::scheduled_jobs::{ScheduledJob, validate_scheduled_job};
 use crate::workspace_snapshot::{
     WorkspaceSnapshot, read_workspace_with_limit, valid_id, valid_text,
 };
@@ -169,6 +170,19 @@ pub struct WorkspaceStore {
     settings_save_guard: RwLock<Option<SettingsSaveGuard>>,
     pub(crate) loop_action_lock: tokio::sync::Mutex<()>,
     exercise_dispatch: tokio::sync::Mutex<()>,
+}
+
+/// An omitted scheduled-jobs field is not a request to delete saved jobs.
+/// Explicit arrays, including an empty array, remain the caller's intent.
+fn settings_with_preserved_jobs(settings: &Value, existing: &Value) -> Value {
+    let mut next = settings.clone();
+    if next.get("scheduledJobs").is_none()
+        && let Some(existing_jobs) = existing.get("scheduledJobs").cloned()
+        && let Some(object) = next.as_object_mut()
+    {
+        object.insert("scheduledJobs".to_string(), existing_jobs);
+    }
+    next
 }
 
 impl WorkspaceStore {
@@ -542,7 +556,9 @@ impl WorkspaceStore {
     pub fn save_settings(&self, settings: &Value) -> io::Result<()> {
         validate_settings(settings)?;
         self.commit(|document| {
-            document["settings"] = settings.clone();
+            let next = settings_with_preserved_jobs(settings, &document["settings"]);
+            validate_settings(&next)?;
+            document["settings"] = next;
             if document.get("onboardingComplete").is_some() {
                 document["onboardingComplete"] = json!(true);
             }
@@ -1036,8 +1052,10 @@ impl WorkspaceStore {
             if &document["settings"] != previous {
                 return Err(invalid_input("Workspace settings changed; preview again"));
             }
-            retain_cached_units_for_settings(document, Some(previous), Some(settings));
-            document["settings"] = settings.clone();
+            let next = settings_with_preserved_jobs(settings, &document["settings"]);
+            validate_settings(&next)?;
+            retain_cached_units_for_settings(document, Some(previous), Some(&next));
+            document["settings"] = next;
             if document.get("onboardingComplete").is_some() {
                 document["onboardingComplete"] = json!(true);
             }
@@ -1424,7 +1442,10 @@ impl WorkspaceStore {
         CommitLockGuard::acquire(&self.file)
     }
 
-    fn commit(&self, mutate: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Result<()> {
+    pub(crate) fn commit(
+        &self,
+        mutate: impl FnOnce(&mut Value) -> io::Result<()>,
+    ) -> io::Result<()> {
         let mut state = self
             .state
             .lock()
@@ -1485,6 +1506,12 @@ impl WorkspaceStore {
             Ok(bytes) => match parse_json_lossy(&bytes) {
                 Ok(document) => match validate_document(&document) {
                     Ok(()) => {
+                        let settings = settings_with_preserved_jobs(
+                            &document["settings"],
+                            &state.document["settings"],
+                        );
+                        let mut document = document;
+                        document["settings"] = settings;
                         state.document = document;
                         state.recovered = false;
                         state.identity = Some(current);
@@ -1498,6 +1525,12 @@ impl WorkspaceStore {
                 // Corruption: the backup generation is the safe rebase.
                 Err(_) => match load_backup(&self.directory.join(BACKUP_FILE))? {
                     Some(document) => {
+                        let settings = settings_with_preserved_jobs(
+                            &document["settings"],
+                            &state.document["settings"],
+                        );
+                        let mut document = document;
+                        document["settings"] = settings;
                         state.document = document;
                         state.recovered = true;
                         state.identity = Some(current);
@@ -2664,6 +2697,7 @@ pub(crate) fn validate_settings(settings: &Value) -> io::Result<()> {
     // presets: a host and a preset may share an id (both named `codex`, for
     // instance) because they are separate namespaces.
     ids.clear();
+    let mut preset_providers = HashMap::new();
     for preset in presets {
         let preset = preset
             .as_object()
@@ -2681,6 +2715,7 @@ pub(crate) fn validate_settings(settings: &Value) -> io::Result<()> {
             .and_then(Value::as_str)
             .filter(|provider| PROVIDERS.contains(provider))
             .ok_or_else(|| invalid_data("Invalid launch preset"))?;
+        preset_providers.insert(id.to_string(), provider.to_string());
         let command = preset
             .get("command")
             .and_then(Value::as_str)
@@ -2751,6 +2786,19 @@ pub(crate) fn validate_settings(settings: &Value) -> io::Result<()> {
                 return Err(invalid_data(
                     "Automatic failure interrupt requires an enabled detector",
                 ));
+            }
+        }
+    }
+    if let Some(value) = object.get("scheduledJobs") {
+        let jobs: Vec<ScheduledJob> = serde_json::from_value(value.clone())
+            .map_err(|error| invalid_data(&format!("Invalid scheduled jobs: {error}")))?;
+        let owned_hosts: HashSet<String> = host_ids.iter().map(|id| (*id).to_string()).collect();
+        let mut job_ids = HashSet::new();
+        for job in jobs {
+            validate_scheduled_job(&job, &owned_hosts, &preset_providers)
+                .map_err(|error| invalid_data(&format!("Invalid scheduled job: {error}")))?;
+            if !job_ids.insert(job.id) {
+                return Err(invalid_data("Scheduled job IDs must be unique"));
             }
         }
     }
