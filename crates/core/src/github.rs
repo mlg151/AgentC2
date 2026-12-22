@@ -264,6 +264,64 @@ fn create_pull_request(
             "Published branch does not match the reviewed commit",
         ));
     }
+    // The host holds the per-worktree lease across this function. Recheck
+    // both heads at the mutation boundary as well; the explicit reviewed OID
+    // is still verified after creation because GitHub's branch-based PR create
+    // cannot atomically pin a branch to an OID.
+    let checked = runner.git(path, &["rev-parse", "HEAD", &branch_commit])?;
+    if checked.lines().collect::<Vec<_>>() != [head, head] {
+        return Err(GhError::new(
+            "The reviewed commit changed before pull request creation",
+        ));
+    }
+    if remote_branch_head(runner, path, branch)? != head {
+        return Err(GhError::new(
+            "Published branch changed before pull request creation",
+        ));
+    }
+    let verify = |created: Value| -> Result<Value, GhError> {
+        let number = created["number"].as_i64();
+        let url = created["url"].as_str().unwrap_or_default();
+        let Some(number) = number.filter(|number| *number > 0 && *number < 1_000_000_000) else {
+            return Err(GhError::new("GitHub returned an invalid pull request"));
+        };
+        if url != format!("https://github.com/{repo}/pull/{number}") {
+            return Err(GhError::new("GitHub returned an invalid pull request"));
+        }
+        let number_text = number.to_string();
+        let mut published = gh_json(
+            runner,
+            &[
+                "pr".into(),
+                "view".into(),
+                number_text,
+                "--repo".into(),
+                repo.into(),
+                "--json".into(),
+                "number,url,state,isDraft,headRefOid,headRefName,baseRefName,statusCheckRollup"
+                    .into(),
+            ],
+        )?;
+        let published_head = remote_branch_head(runner, path, branch)?;
+        if published_head != head
+            || published["headRefOid"].as_str() != Some(published_head.as_str())
+            || published["headRefName"].as_str() != Some(branch)
+            || published["number"].as_i64() != Some(number)
+            || published["url"].as_str() != Some(url)
+            || published["state"].as_str() != Some("OPEN")
+            || published["isDraft"].as_bool() != Some(false)
+            || published["baseRefName"].as_str() != Some(base)
+        {
+            return Err(GhError::new(format!(
+                "Pull request {number} ({url}) or published branch changed; expected reviewed head {head}, found {}; review before retrying",
+                published["headRefOid"].as_str().unwrap_or("unknown")
+            )));
+        }
+        published["repo"] = json!(repo);
+        published["headRefOid"] = json!(published_head);
+        published["headCommit"] = json!(published["headRefOid"].clone());
+        Ok(published)
+    };
     let created = gh_json(
         runner,
         &[
@@ -282,46 +340,60 @@ fn create_pull_request(
             "--json".into(),
             "url,number".into(),
         ],
-    )?;
-    let number = created["number"].as_i64();
-    let url = created["url"].as_str().unwrap_or_default();
-    let Some(number) = number.filter(|number| *number > 0 && *number < 1_000_000_000) else {
-        return Err(GhError::new("GitHub returned an invalid pull request"));
-    };
-    if url != format!("https://github.com/{repo}/pull/{number}") {
-        return Err(GhError::new("GitHub returned an invalid pull request"));
+    );
+    match created {
+        Ok(created) => verify(created),
+        Err(create_error) => {
+            // A timeout can hide a successful create. Reconcile by listing the
+            // exact branch/head once; never replay the create blindly.
+            let recovered = gh_json(
+                runner,
+                &[
+                    "pr".into(),
+                    "list".into(),
+                    "--repo".into(),
+                    repo.into(),
+                    "--head".into(),
+                    branch.into(),
+                    "--state".into(),
+                    "all".into(),
+                    "--limit".into(),
+                    "20".into(),
+                    "--json".into(),
+                    "number,url,headRefOid,headRefName,state,isDraft,baseRefName,statusCheckRollup"
+                        .into(),
+                ],
+            );
+            match recovered {
+                Ok(list) => {
+                    let candidates: Vec<Value> = list
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|pr| {
+                            pr["headRefOid"].as_str() == Some(head)
+                                && pr["headRefName"].as_str() == Some(branch)
+                        })
+                        .cloned()
+                        .collect();
+                    if candidates.len() == 1 {
+                        verify(candidates[0].clone()).map_err(|error| {
+                            GhError::new(format!(
+                                "{create_error}; recovered pull request verification failed: {error}"
+                            ))
+                        })
+                    } else {
+                        Err(GhError::new(format!(
+                            "{create_error}; PR creation outcome is uncertain and no unique reviewed PR was found; inspect GitHub before retrying"
+                        )))
+                    }
+                }
+                Err(recovery_error) => Err(GhError::new(format!(
+                    "{create_error}; PR creation outcome is uncertain; could not reconcile it: {recovery_error}"
+                ))),
+            }
+        }
     }
-    let number_text = number.to_string();
-    let mut published = gh_json(
-        runner,
-        &[
-            "pr".into(),
-            "view".into(),
-            number_text,
-            "--repo".into(),
-            repo.into(),
-            "--json".into(),
-            "number,url,state,isDraft,headRefOid,headRefName,baseRefName,statusCheckRollup".into(),
-        ],
-    )?;
-    let published_head = remote_branch_head(runner, path, branch)?;
-    if published_head != head
-        || published["headRefOid"].as_str() != Some(published_head.as_str())
-        || published["headRefName"].as_str() != Some(branch)
-        || published["number"].as_i64() != Some(number)
-        || published["url"].as_str() != Some(url)
-        || published["state"].as_str() != Some("OPEN")
-        || published["isDraft"].as_bool() != Some(false)
-        || published["baseRefName"].as_str() != Some(base)
-    {
-        return Err(GhError::new(
-            "Pull request or published branch changed; review before retrying",
-        ));
-    }
-    published["repo"] = json!(repo);
-    published["headRefOid"] = json!(published_head);
-    published["headCommit"] = json!(published["headRefOid"].clone());
-    Ok(published)
 }
 
 fn parse_issue_input(repo: &str, issue: &Value) -> Result<String, GhError> {
@@ -874,6 +946,158 @@ mod tests {
         assert_eq!(result["repo"], json!("owner/repo"));
         assert_eq!(result["headCommit"], json!(head));
         assert_eq!(result["url"], json!(url));
+    }
+
+    #[test]
+    fn pr_create_rechecks_reviewed_head_at_mutation_boundary() {
+        let args = |value: &str| value.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        let head = "a".repeat(40);
+        let other = "b".repeat(40);
+        let inner = FakeRunner::new(vec![
+            (
+                args("remote get-url origin"),
+                ok("https://github.com/owner/repo.git/"),
+            ),
+            (
+                args("remote get-url --push origin"),
+                ok("git@github.com:owner/repo.git"),
+            ),
+            (
+                args("ls-remote git@github.com:owner/repo.git refs/heads/feature/review"),
+                ok(&format!("{head}\trefs/heads/feature/review")),
+            ),
+            (
+                args("rev-parse HEAD feature/review^{commit}"),
+                ok(&format!("{head}\n{head}")),
+            ),
+            (
+                args("api repos/owner/repo"),
+                ok(r#"{"default_branch":"main"}"#),
+            ),
+        ]);
+        struct AdvanceOnSecondCheck<F> {
+            inner: F,
+            checks: Mutex<usize>,
+            other: String,
+        }
+        impl<F: GhRunner> GhRunner for AdvanceOnSecondCheck<F> {
+            fn gh(&self, args: &[String]) -> Result<String, GhError> {
+                self.inner.gh(args)
+            }
+            fn git(&self, dir: &Path, args: &[&str]) -> Result<String, GhError> {
+                if args.first() == Some(&"rev-parse") && args.get(1) == Some(&"HEAD") {
+                    let mut checks = self.checks.lock().unwrap();
+                    *checks += 1;
+                    if *checks == 2 {
+                        return Ok(format!("{0}\n{0}", self.other));
+                    }
+                }
+                self.inner.git(dir, args)
+            }
+            fn worktree_identity(&self, payload: &Value) -> Result<(), GhError> {
+                self.inner.worktree_identity(payload)
+            }
+        }
+        let runner = AdvanceOnSecondCheck {
+            inner,
+            checks: Mutex::new(0),
+            other,
+        };
+        let error = github_request(
+            &json!({
+                "repo": "owner/repo", "operation": "pr_create", "repository": "/tmp/repo",
+                "branch": "feature/review", "base": "", "title": "Review", "body": "Body",
+                "headCommit": head, "name": "hq-111111111111", "operationId": "a".repeat(32),
+            }),
+            &runner,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("changed before pull request creation"),
+            "{error}"
+        );
+        assert!(
+            !runner
+                .inner
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call.starts_with("gh pr create"))
+        );
+    }
+
+    #[test]
+    fn pr_create_reconciles_an_uncertain_create_without_replaying_it() {
+        let args = |value: &str| value.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        let head = "a".repeat(40);
+        let url = "https://github.com/owner/repo/pull/7";
+        let runner = FakeRunner::new(vec![
+            (
+                args("remote get-url origin"),
+                ok("https://github.com/owner/repo.git/"),
+            ),
+            (
+                args("remote get-url --push origin"),
+                ok("git@github.com:owner/repo.git"),
+            ),
+            (
+                args("ls-remote git@github.com:owner/repo.git refs/heads/feature/review"),
+                ok(&format!("{head}\trefs/heads/feature/review")),
+            ),
+            (
+                args("rev-parse HEAD feature/review^{commit}"),
+                ok(&format!("{head}\n{head}")),
+            ),
+            (
+                args("api repos/owner/repo"),
+                ok(r#"{"default_branch":"main"}"#),
+            ),
+            (
+                args(
+                    "pr create --repo owner/repo --base main --head feature/review --title Review --body Body --json url,number",
+                ),
+                Err("timeout after create".into()),
+            ),
+            (
+                args(
+                    "pr list --repo owner/repo --head feature/review --state all --limit 20 --json number,url,headRefOid,headRefName,state,isDraft,baseRefName,statusCheckRollup",
+                ),
+                ok(&format!(
+                    r#"[{{"number":7,"url":"{url}","headRefOid":"{head}","headRefName":"feature/review","state":"OPEN","isDraft":false,"baseRefName":"main","statusCheckRollup":[]}}]"#
+                )),
+            ),
+            (
+                args(
+                    "pr view 7 --repo owner/repo --json number,url,state,isDraft,headRefOid,headRefName,baseRefName,statusCheckRollup",
+                ),
+                ok(&format!(
+                    r#"{{"number":7,"url":"{url}","state":"OPEN","isDraft":false,"headRefOid":"{head}","headRefName":"feature/review","baseRefName":"main","statusCheckRollup":[]}}"#
+                )),
+            ),
+        ]);
+        let result = github_request(
+            &json!({
+                "repo": "owner/repo", "operation": "pr_create", "repository": "/tmp/repo",
+                "branch": "feature/review", "base": "", "title": "Review", "body": "Body",
+                "headCommit": head, "name": "hq-111111111111", "operationId": "a".repeat(32),
+            }),
+            &runner,
+        )
+        .unwrap();
+        assert_eq!(result["url"], json!(url));
+        assert_eq!(result["headCommit"], json!(head));
+        let calls = runner.calls.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.starts_with("gh pr create"))
+                .count(),
+            1
+        );
+        assert!(calls.iter().any(|call| call.starts_with("gh pr list")));
     }
 
     #[test]

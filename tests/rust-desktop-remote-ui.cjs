@@ -74,7 +74,14 @@ async function checkSituationRoom(page, origin, output) {
           const input = JSON.parse(args.payload);
           window.room.reviewCalls ??= [];
           window.room.reviewCalls.push(input);
-          if (input.operation === 'commit') sessions[0].headCommit = head;
+          if (input.operation === 'commit' && window.room.deferCommit) {
+            window.room.deferCommit = false;
+            await new Promise(resolve => { window.room.releaseCommit = resolve; });
+          }
+          if (input.operation === 'commit') {
+            sessions[0].headCommit = head;
+            window.room.commitReturned = (window.room.commitReturned || 0) + 1;
+          }
           if (input.operation === 'pr') sessions[0].pullRequest = pullRequest;
           if (input.operation === 'pr') return pullRequest;
           return { changed: true, pushed: input.operation === 'push', headCommit: head };
@@ -180,6 +187,42 @@ async function checkSituationRoom(page, origin, output) {
   const drawer = page.getByRole('dialog', { name: 'Worktree diff', exact: true });
   await drawer.waitFor();
   await drawer.getByRole('heading', { name: 'changes.txt', exact: true }).waitFor();
+  await page.setViewportSize({ width: 375, height: 667 });
+  const narrow = await page.evaluate(() => {
+    const rect = selector => {
+      const box = document.querySelector(selector).getBoundingClientRect();
+      return { left: box.left, right: box.right, top: box.top, bottom: box.bottom };
+    };
+    return {
+      viewport: { width: innerWidth, height: innerHeight },
+      documentWidth: document.documentElement.scrollWidth,
+      room: rect('.room-main'), pane: rect('.pane-grid'), drawer: rect('.diff-drawer'),
+      toolbar: document.querySelector('.pane-toolbar') ? rect('.pane-toolbar') : null,
+    };
+  });
+  assert.ok(narrow.documentWidth <= narrow.viewport.width, `horizontal overflow: ${JSON.stringify(narrow)}`);
+  assert.ok(narrow.drawer.left >= 0 && narrow.drawer.right <= narrow.viewport.width, 'drawer escaped horizontally');
+  assert.ok(narrow.drawer.top >= 0 && narrow.drawer.bottom <= narrow.viewport.height + 1, 'drawer escaped vertically');
+  assert.ok(narrow.drawer.top >= narrow.pane.bottom - 1, 'drawer overlaps the panes');
+  assert.ok(narrow.drawer.bottom <= narrow.room.bottom + 1, 'drawer escapes the room');
+  if (narrow.toolbar) assert.ok(narrow.toolbar.bottom <= narrow.drawer.top + 1, 'drawer overlaps the pane toolbar');
+  for (const name of ['Commit', 'Push branch', 'Open PR']) {
+    const control = drawer.getByRole('button', { name, exact: true });
+    await control.scrollIntoViewIfNeeded();
+    assert.ok(await control.isVisible(), `${name} is not visible in the narrow drawer`);
+    assert.ok(await control.evaluate(node => {
+      const box = node.getBoundingClientRect();
+      const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+      return hit === node || node.contains(hit);
+    }), `${name} is covered or clipped in the narrow drawer`);
+  }
+  const scrolled = await page.evaluate(() => {
+    const drawer = document.querySelector('.diff-drawer').getBoundingClientRect();
+    const pane = document.querySelector('.pane-grid').getBoundingClientRect();
+    return { drawerTop: drawer.top, drawerBottom: drawer.bottom, paneBottom: pane.bottom, viewport: innerHeight };
+  });
+  assert.ok(scrolled.drawerTop >= scrolled.paneBottom - 1 && scrolled.drawerBottom <= scrolled.viewport + 1, 'scrolling controls reintroduced drawer overlap');
+  await page.screenshot({ path: path.join(output, 'worktree-review-narrow.png') });
   await drawer.getByRole('button', { name: 'Unstage hunk', exact: true }).click();
   await page.waitForFunction(() => window.room.reviewCalls?.some(call => call.operation === 'unstage'));
   await drawer.getByRole('button', { name: 'Stage hunk', exact: true }).first().click();
@@ -206,6 +249,20 @@ async function checkSituationRoom(page, origin, output) {
   await page.locator('.pane-pr a[href="https://github.com/owner/repo/pull/7"]').waitFor();
   assert.equal(await page.locator('.ci-badge').textContent(), 'CI pass');
   assert.equal(await page.evaluate(() => window.room.sessions[0].pullRequest.repo), 'owner/repo');
+  const refreshBadge = async (checks, expected, stale = false) => {
+    await page.evaluate(({ checks, stale }) => {
+      window.room.sessions[0].pullRequest.statusCheckRollup = checks;
+      window.room.sessions[0].pullRequest.statusStale = stale;
+    }, { checks, stale });
+    await button('List tmux sessions').click();
+    await page.waitForFunction(expected => document.querySelector('.ci-badge')?.textContent === expected, expected);
+  };
+  await refreshBadge([{ name: 'done', state: 'SUCCESS' }, { name: 'queued', status: 'QUEUED' }], 'CI run');
+  await refreshBadge([{ name: 'done', state: 'SUCCESS' }, { name: 'broken', state: 'ERROR' }], 'CI fail');
+  await refreshBadge([{ name: 'done', status: 'COMPLETED', conclusion: 'SUCCESS' }, { name: 'optional', status: 'COMPLETED', conclusion: 'SKIPPED' }], 'CI pass');
+  await refreshBadge([{ name: 'done', state: 'SUCCESS' }], 'CI wait', true);
+  await refreshBadge([{ name: 'done', state: 'SUCCESS' }], 'CI pass');
+  await page.setViewportSize({ width: 1120, height: 1140 });
   const reviewCalls = await page.evaluate(() => window.room.reviewCalls);
   assert.deepEqual(reviewCalls.map(call => call.operation), ['unstage', 'stage', 'commit', 'push', 'pr']);
   assert.equal(reviewCalls.find(call => call.operation === 'commit').headCommit, 'b'.repeat(40));
@@ -214,6 +271,22 @@ async function checkSituationRoom(page, origin, output) {
   }
   await page.screenshot({ path: path.join(output, 'worktree-review-native.png'), fullPage: true });
   await page.screenshot({ path: path.join(output, 'situation-room.png') });
+  // A late commit response must not publish into a newly focused target.
+  if (!(await drawer.isVisible())) {
+    await terminal('A').focus();
+    await page.keyboard.press('Alt+d');
+  }
+  await drawer.waitFor();
+  await drawer.getByRole('heading', { name: 'changes.txt', exact: true }).waitFor();
+  await drawer.getByLabel('Commit message', { exact: true }).fill('Late commit must not publish');
+  await page.evaluate(() => { window.room.deferCommit = true; });
+  await drawer.getByRole('button', { name: 'Commit', exact: true }).click();
+  await page.waitForFunction(() => !!window.room.releaseCommit);
+  await page.locator('.pane-grid .session-pane').nth(1).getByRole('button', { name: 'Focus pane', exact: true }).click();
+  await page.evaluate(() => window.room.releaseCommit());
+  await page.waitForFunction(() => window.room.commitReturned === 2);
+  assert.equal(await drawer.getByText('Commit created. Review the new HEAD before pushing.', { exact: false }).count(), 0, 'late commit response leaked into another target');
+  await drawer.getByRole('button', { name: 'Close worktree diff', exact: true }).click();
   console.log('PASS Situation Room roster, native worktree review/publication, CI badge, shortcuts, terminal isolation, Overwatch, presets and two-pane launch');
 }
 

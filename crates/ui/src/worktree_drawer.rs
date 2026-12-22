@@ -17,7 +17,9 @@ use crate::situation_room::sleep_ms;
 #[derive(Clone)]
 pub struct WorktreeDrawer {
     pub open: RwSignal<bool>,
+    selection: RwSignal<crate::TerminalAction>,
     diff_generation: RwSignal<u64>,
+    diff_action: RwSignal<u64>,
     diff_files: RwSignal<Vec<Value>>,
     diff_file_id: RwSignal<String>,
     diff_detail: RwSignal<Option<Value>>,
@@ -54,8 +56,10 @@ impl WorktreeDrawer {
     ) -> Self {
         let drawer = Self {
             open: RwSignal::new(false),
+            selection,
             worktree_api,
             diff_generation: RwSignal::new(0u64),
+            diff_action: RwSignal::new(0u64),
             diff_files: RwSignal::new(Vec::new()),
             diff_file_id: RwSignal::new(String::new()),
             diff_detail: RwSignal::new(None),
@@ -93,6 +97,9 @@ impl WorktreeDrawer {
     pub fn toggle(&self) {
         let open = !self.open.get_untracked();
         self.open.set(open);
+        self.diff_action.update(|action| *action += 1);
+        self.diff_busy.set(false);
+        self.diff_generation.update(|generation| *generation += 1);
         if open {
             self.diff_stale.set(true);
             self.diff_loading.set(true);
@@ -109,7 +116,6 @@ impl WorktreeDrawer {
             self.diff_confirm.set(String::new());
             self.diff_snapshot.set(None);
             self.diff_scope_key.set(String::new());
-            self.diff_generation.update(|generation| *generation += 1);
         }
     }
 
@@ -127,6 +133,8 @@ impl WorktreeDrawer {
         let open = self.open;
         let worktree_api = self.worktree_api;
         let diff_generation = self.diff_generation;
+        let diff_action = self.diff_action;
+        let diff_busy = self.diff_busy;
         let diff_files = self.diff_files;
         let diff_file_id = self.diff_file_id;
         let diff_detail = self.diff_detail;
@@ -155,6 +163,8 @@ impl WorktreeDrawer {
                 diff_review_message.set(String::new());
                 diff_pull_request.set(None);
                 diff_snapshot.set(None);
+                diff_action.update(|action| *action += 1);
+                diff_busy.set(false);
                 diff_generation.update(|generation| *generation += 1);
             }
         });
@@ -350,7 +360,9 @@ impl WorktreeDrawer {
     pub fn view(self) -> impl IntoView {
         let Self {
             open,
+            selection,
             worktree_api,
+            diff_action,
             diff_files,
             diff_detail,
             diff_file_id,
@@ -429,10 +441,17 @@ impl WorktreeDrawer {
                                         on:click=move |_| {
                                             // A manual refresh retires the current
                                             // loop and restarts it immediately.
+                                            diff_action.update(|action| *action += 1);
+                                            diff_busy.set(false);
                                             diff_generation.update(|generation| *generation += 1);
                                         }>"Refresh"</button>
                                     <button type="button" aria-label="Close worktree diff"
-                                        on:click=move |_| open.set(false)>"×"</button>
+                                        on:click=move |_| {
+                                            open.set(false);
+                                            diff_action.update(|action| *action += 1);
+                                            diff_busy.set(false);
+                                            diff_generation.update(|generation| *generation += 1);
+                                        }>"×"</button>
                                 </header>
                                 <div class="diff-files" aria-label="Changed files">
                                     {files.into_iter().map(|entry| {
@@ -453,6 +472,8 @@ impl WorktreeDrawer {
                                                     let id = id.clone();
                                                     move |_| {
                                                         diff_file_id.set(id.clone());
+                                                        diff_action.update(|action| *action += 1);
+                                                        diff_busy.set(false);
                                                         diff_generation
                                                             .update(|generation| *generation += 1);
                                                     }
@@ -542,7 +563,7 @@ impl WorktreeDrawer {
                                                                                         let api = api.clone();
                                                                                         let hunk_id = hunk_id.clone();
                                                                                         move |_| if let Some(api) = api.clone() {
-                                                                                            diff_change(api, diff_snapshot, diff_detail, diff_busy, diff_stale, diff_error, diff_generation, diff_confirm, hunk_id.clone(), "unstage");
+                                                                                            diff_change(api, open, selection, inventory, diff_snapshot, diff_file_id, diff_detail, diff_hunk, diff_busy, diff_stale, diff_error, diff_generation, diff_action, diff_confirm, hunk_id.clone(), "unstage");
                                                                                         }
                                                                                     }>"Unstage hunk"</button>
                                                                             </div>
@@ -578,7 +599,12 @@ impl WorktreeDrawer {
                                                                                     <button type="button" class="diff-hunk-select"
                                                                                         on:click={
                                                                                             let hunk_id = hunk_id.clone();
-                                                                                            move |_| diff_hunk.set(hunk_id.clone())
+                                                                                            move |_| {
+                                diff_hunk.set(hunk_id.clone());
+                                diff_action.update(|action| *action += 1);
+                                diff_busy.set(false);
+                                diff_generation.update(|generation| *generation += 1);
+                            }
                                                                                         }>"Select hunk"</button>
                                                                                     <pre>{text}</pre>
                                                                                     {if actionable {
@@ -590,7 +616,7 @@ impl WorktreeDrawer {
                                                                                                         let hunk_id = hunk_id.clone();
                                                                                                         move |_| {
                                                                                                             if let Some(api) = api.clone() {
-                                                                                                                diff_change(api, diff_snapshot, diff_detail, diff_busy, diff_stale, diff_error, diff_generation, diff_confirm, hunk_id.clone(), "stage");
+                                                                                                                diff_change(api, open, selection, inventory, diff_snapshot, diff_file_id, diff_detail, diff_hunk, diff_busy, diff_stale, diff_error, diff_generation, diff_action, diff_confirm, hunk_id.clone(), "stage");
                                                                                                             }
                                                                                                         }
                                                                                                     }>"Stage hunk"</button>
@@ -609,7 +635,7 @@ impl WorktreeDrawer {
                                                                                                                     let hunk_id = hunk_id.clone();
                                                                                                                     move |_| {
                                                                                                                         if let Some(api) = api.clone() {
-                                                                                                                            diff_change(api, diff_snapshot, diff_detail, diff_busy, diff_stale, diff_error, diff_generation, diff_confirm, hunk_id.clone(), "revert");
+                                                                                                                            diff_change(api, open, selection, inventory, diff_snapshot, diff_file_id, diff_detail, diff_hunk, diff_busy, diff_stale, diff_error, diff_generation, diff_action, diff_confirm, hunk_id.clone(), "revert");
                                                                                                                         }
                                                                                                                     }
                                                                                                                 }>"Confirm revert"</button>
@@ -665,21 +691,21 @@ impl WorktreeDrawer {
                                                     on:click={
                                                         let api = api.clone();
                                                         move |_| if let Some(api) = api.clone() {
-                                                            diff_review(api, inventory, diff_snapshot, diff_generation, diff_commit_message, diff_base_branch, diff_pushed_head, diff_review_message, diff_pull_request, diff_busy, diff_stale, diff_error, "commit");
+                                                            diff_review(api, open, selection, inventory, diff_snapshot, diff_file_id, diff_generation, diff_action, diff_commit_message, diff_base_branch, diff_pushed_head, diff_review_message, diff_pull_request, diff_busy, diff_stale, diff_error, "commit");
                                                         }
                                                     }>"Commit"</button>
                                                 <button type="button" disabled=busy || stale || review_head.is_empty() || (!pushed_head.is_empty() && pushed_head == review_head)
                                                     on:click={
                                                         let api = api.clone();
                                                         move |_| if let Some(api) = api.clone() {
-                                                            diff_review(api, inventory, diff_snapshot, diff_generation, diff_commit_message, diff_base_branch, diff_pushed_head, diff_review_message, diff_pull_request, diff_busy, diff_stale, diff_error, "push");
+                                                            diff_review(api, open, selection, inventory, diff_snapshot, diff_file_id, diff_generation, diff_action, diff_commit_message, diff_base_branch, diff_pushed_head, diff_review_message, diff_pull_request, diff_busy, diff_stale, diff_error, "push");
                                                         }
                                                     }>"Push branch"</button>
                                                 <button type="button" disabled=busy || stale || pushed_head != review_head || review_head.is_empty() || commit_message.trim().is_empty() || pull_request.is_some()
                                                     on:click={
                                                         let api = api.clone();
                                                         move |_| if let Some(api) = api.clone() {
-                                                            diff_review(api, inventory, diff_snapshot, diff_generation, diff_commit_message, diff_base_branch, diff_pushed_head, diff_review_message, diff_pull_request, diff_busy, diff_stale, diff_error, "pr");
+                                                            diff_review(api, open, selection, inventory, diff_snapshot, diff_file_id, diff_generation, diff_action, diff_commit_message, diff_base_branch, diff_pushed_head, diff_review_message, diff_pull_request, diff_busy, diff_stale, diff_error, "pr");
                                                         }
                                                     }>"Open PR"</button>
                                             </div>
@@ -737,11 +763,22 @@ fn diff_target(
     let Some((host, name)) = crate::worktree_ui::review_selection(&key, ssh_read_only) else {
         return (None, String::new(), String::new(), Value::Null);
     };
+    let host = host
+        .map(str::to_owned)
+        .or_else(|| (!ssh_read_only).then(|| "local".to_owned()));
     let (operation, head_commit, pull_request) = match inventory.get_untracked() {
         crate::workspace::Inventory::Ready(sessions, _) => sessions
             .iter()
             .find(|session| {
-                session.id() == name && (!key.contains('/') || session.inventory_key() == key)
+                session.id() == name
+                    && if key.contains('/') {
+                        session.inventory_key() == key
+                    } else {
+                        match host.as_deref() {
+                            Some(host) => session.host_id() == Some(host),
+                            None => session.host_id().is_none(),
+                        }
+                    }
             })
             .map(|session| {
                 (
@@ -754,12 +791,7 @@ fn diff_target(
         _ => Default::default(),
     };
     let metadata = serde_json::json!({"headCommit": head_commit, "pullRequest": pull_request});
-    (
-        host.map(str::to_owned),
-        name.to_owned(),
-        operation,
-        metadata,
-    )
+    (host, name.to_owned(), operation, metadata)
 }
 
 fn generated_message(files: &[Value]) -> String {
@@ -792,11 +824,57 @@ fn generated_message(files: &[Value]) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn completion_current(
+    open: RwSignal<bool>,
+    selection: RwSignal<crate::TerminalAction>,
+    inventory: RwSignal<crate::workspace::Inventory>,
+    diff_generation: RwSignal<u64>,
+    diff_snapshot: RwSignal<Option<(Value, String)>>,
+    current_file: RwSignal<String>,
+    read_only: bool,
+    generation: u64,
+    host: &Option<String>,
+    name: &str,
+    operation: &str,
+    file_id: &str,
+) -> bool {
+    if !open.get_untracked() || diff_generation.get_untracked() != generation {
+        return false;
+    }
+    let (fresh_host, fresh_name, fresh_operation, _) = diff_target(selection, inventory, read_only);
+    if fresh_host.as_deref() != host.as_deref()
+        || fresh_name != name
+        || fresh_operation != operation
+    {
+        return false;
+    }
+    current_file.get_untracked() == file_id
+        && diff_snapshot
+            .get_untracked()
+            .is_some_and(|(scope, current_file)| {
+                current_file == file_id
+                    && scope["hostId"].as_str() == host.as_deref()
+                    && scope["name"].as_str() == Some(name)
+                    && scope["operationId"].as_str() == Some(operation)
+            })
+}
+
+fn finish_action(diff_action: RwSignal<u64>, diff_busy: RwSignal<bool>, action_id: u64) {
+    if diff_action.get_untracked() == action_id {
+        diff_busy.set(false);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn diff_review(
     api: crate::WorktreeApi,
+    open: RwSignal<bool>,
+    selection: RwSignal<crate::TerminalAction>,
     inventory: RwSignal<crate::workspace::Inventory>,
     diff_snapshot: RwSignal<Option<(Value, String)>>,
+    diff_file_id: RwSignal<String>,
     diff_generation: RwSignal<u64>,
+    diff_action: RwSignal<u64>,
     diff_commit_message: RwSignal<String>,
     diff_base_branch: RwSignal<String>,
     diff_pushed_head: RwSignal<String>,
@@ -810,7 +888,7 @@ fn diff_review(
     if diff_busy.get_untracked() {
         return;
     }
-    let Some((scope, _)) = diff_snapshot.get_untracked() else {
+    let Some((scope, file_id)) = diff_snapshot.get_untracked() else {
         diff_error.set("The review is still loading; refresh before acting".into());
         return;
     };
@@ -824,6 +902,12 @@ fn diff_review(
         diff_error.set("Push the reviewed branch before opening a PR".into());
         return;
     }
+    let generation = diff_generation.get_untracked();
+    let action_id = diff_action.get_untracked().wrapping_add(1);
+    diff_action.set(action_id);
+    diff_busy.set(true);
+    diff_error.set(String::new());
+    diff_review_message.set(String::new());
     let mut payload = scope;
     payload["operation"] = serde_json::json!(operation);
     payload["headCommit"] = serde_json::json!(head);
@@ -834,20 +918,25 @@ fn diff_review(
         payload["title"] = serde_json::json!(message.trim().lines().next().unwrap_or_default());
         payload["body"] = serde_json::json!(message.trim());
     }
-    diff_busy.set(true);
-    diff_error.set(String::new());
-    diff_review_message.set(String::new());
+    let review_host = payload["hostId"].as_str().map(str::to_owned);
     let review_name = payload["name"].as_str().unwrap_or_default().to_owned();
     let review_operation = payload["operationId"]
         .as_str()
         .unwrap_or_default()
         .to_owned();
+    let inventory_host = review_host.clone();
+    let inventory_name = review_name.clone();
+    let inventory_operation = review_operation.clone();
     let record_inventory = move |head: Option<&str>, pull_request: Option<Value>| {
         let mut listing = inventory.get_untracked();
         if let crate::workspace::Inventory::Ready(sessions, _) = &mut listing
             && let Some(session) = sessions.iter_mut().find(|session| {
-                session.id() == review_name.as_str()
-                    && session.worktree_operation() == review_operation.as_str()
+                session.id() == inventory_name.as_str()
+                    && session.worktree_operation() == inventory_operation.as_str()
+                    && match inventory_host.as_deref() {
+                        Some(host) => session.host_id() == Some(host),
+                        None => !session.inventory_key().contains('/'),
+                    }
             })
         {
             if let Some(head) = head {
@@ -859,9 +948,26 @@ fn diff_review(
         }
         inventory.set(listing);
     };
+    let read_only = api.read_only;
     spawn_local(async move {
+        let current = || {
+            completion_current(
+                open,
+                selection,
+                inventory,
+                diff_generation,
+                diff_snapshot,
+                diff_file_id,
+                read_only,
+                generation,
+                &review_host,
+                &review_name,
+                &review_operation,
+                &file_id,
+            )
+        };
         match api.call(4, &payload).await {
-            Ok(result) => {
+            Ok(result) if current() => {
                 diff_stale.set(false);
                 diff_generation.update(|generation| *generation += 1);
                 match operation {
@@ -898,12 +1004,14 @@ fn diff_review(
                     _ => {}
                 }
             }
-            Err(error) => {
+            Ok(_) => {}
+            Err(error) if current() => {
                 diff_error.set(error);
                 diff_stale.set(true);
             }
+            Err(_) => {}
         }
-        diff_busy.set(false);
+        finish_action(diff_action, diff_busy, action_id);
     });
 }
 
@@ -919,21 +1027,28 @@ fn diff_review(
 #[allow(clippy::too_many_arguments)]
 fn diff_change(
     api: crate::WorktreeApi,
+    open: RwSignal<bool>,
+    selection: RwSignal<crate::TerminalAction>,
+    inventory: RwSignal<crate::workspace::Inventory>,
     diff_snapshot: RwSignal<Option<(Value, String)>>,
+    diff_file_id: RwSignal<String>,
     diff_detail: RwSignal<Option<Value>>,
+    diff_hunk: RwSignal<String>,
     diff_busy: RwSignal<bool>,
     diff_stale: RwSignal<bool>,
     diff_error: RwSignal<String>,
     diff_generation: RwSignal<u64>,
+    diff_action: RwSignal<u64>,
     diff_confirm: RwSignal<String>,
     hunk_id: String,
     operation: &'static str,
 ) {
-    diff_busy.set(true);
+    if diff_busy.get_untracked() {
+        return;
+    }
     let Some((scope, file_id)) = diff_snapshot.get_untracked() else {
         // Nothing was rendered to bind to: refuse rather than guess a
         // target from the current selection.
-        diff_busy.set(false);
         diff_confirm.set(String::new());
         diff_error.set("The review is still loading; refresh before acting".to_owned());
         return;
@@ -945,21 +1060,57 @@ fn diff_change(
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_owned();
+    let generation = diff_generation.get_untracked();
+    let action_id = diff_action.get_untracked().wrapping_add(1);
+    diff_action.set(action_id);
+    diff_busy.set(true);
     let payload =
         crate::worktree_ui::hunk_payload(&scope, &file_id, &revision, &hunk_id, operation);
+    let review_host = payload["hostId"].as_str().map(str::to_owned);
+    let review_name = payload["name"].as_str().unwrap_or_default().to_owned();
+    let review_operation = payload["operationId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let read_only = api.read_only;
     spawn_local(async move {
+        let current = || {
+            completion_current(
+                open,
+                selection,
+                inventory,
+                diff_generation,
+                diff_snapshot,
+                diff_file_id,
+                read_only,
+                generation,
+                &review_host,
+                &review_name,
+                &review_operation,
+                &file_id,
+            ) && diff_detail
+                .get_untracked()
+                .as_ref()
+                .and_then(|detail| detail.get("revision").and_then(serde_json::Value::as_str))
+                == Some(revision.as_str())
+                && (operation == "unstage" || diff_hunk.get_untracked() == hunk_id)
+        };
         match api.call(4, &payload).await {
-            Ok(_) => {
+            Ok(_) if current() => {
                 diff_error.set(String::new());
                 diff_stale.set(false);
                 diff_generation.update(|generation| *generation += 1);
             }
-            Err(error) => {
+            Ok(_) => {}
+            Err(error) if current() => {
                 diff_error.set(error);
                 diff_stale.set(true);
             }
+            Err(_) => {}
         }
-        diff_busy.set(false);
-        diff_confirm.set(String::new());
+        if diff_action.get_untracked() == action_id {
+            diff_confirm.set(String::new());
+        }
+        finish_action(diff_action, diff_busy, action_id);
     });
 }

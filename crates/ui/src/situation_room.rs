@@ -88,30 +88,62 @@ fn pull_request_badge(pr: Option<&Value>) -> Option<(String, String, String, Str
     let url = pr["url"].as_str()?.to_owned();
     let number = pr["number"].as_i64().filter(|number| *number > 0)?;
     let checks = pr["statusCheckRollup"].as_array();
-    let running = checks.is_some_and(|checks| {
-        checks
-            .iter()
-            .any(|check| check["status"].as_str() == Some("IN_PROGRESS"))
-    });
-    let failing = checks.is_some_and(|checks| {
-        checks.iter().any(|check| {
-            matches!(check["state"].as_str(), Some("FAILURE" | "CANCELLED"))
-                || (check["status"].as_str() == Some("COMPLETED")
-                    && check["conclusion"].as_str() != Some("SUCCESS"))
-        })
-    });
-    let passing = checks.is_some_and(|checks| {
-        checks.iter().any(|check| {
-            check["state"].as_str() == Some("SUCCESS")
-                || (check["status"].as_str() == Some("COMPLETED")
-                    && check["conclusion"].as_str() == Some("SUCCESS"))
-        })
-    });
-    let (label, class) = if running {
-        ("CI run", "running")
-    } else if failing {
+    let mut failing = false;
+    let mut running = false;
+    let mut unknown = false;
+    let mut successful = false;
+    let mut all_success_or_neutral = true;
+    if pr["statusStale"].as_bool() == Some(true) {
+        unknown = true;
+    } else if let Some(checks) = checks {
+        if checks.is_empty() {
+            unknown = true;
+        }
+        for check in checks {
+            let state = check["state"].as_str();
+            let status = check["status"].as_str();
+            let conclusion = check["conclusion"].as_str();
+            if matches!(state, Some("FAILURE" | "ERROR" | "CANCELLED"))
+                || matches!(
+                    conclusion,
+                    Some(
+                        "FAILURE"
+                            | "ERROR"
+                            | "CANCELLED"
+                            | "TIMED_OUT"
+                            | "ACTION_REQUIRED"
+                            | "STARTUP_FAILURE"
+                    )
+                )
+            {
+                failing = true;
+            }
+            if matches!(state, Some("PENDING" | "EXPECTED"))
+                || matches!(status, Some("QUEUED" | "IN_PROGRESS" | "PENDING"))
+            {
+                running = true;
+            }
+            let success = state == Some("SUCCESS")
+                || (status == Some("COMPLETED") && conclusion == Some("SUCCESS"));
+            let neutral =
+                status == Some("COMPLETED") && matches!(conclusion, Some("SKIPPED" | "NEUTRAL"));
+            if success {
+                successful = true;
+            } else if !neutral {
+                all_success_or_neutral = false;
+                if !running && !failing {
+                    unknown = true;
+                }
+            }
+        }
+    } else {
+        unknown = true;
+    }
+    let (label, class) = if failing {
         ("CI fail", "failing")
-    } else if passing {
+    } else if running {
+        ("CI run", "running")
+    } else if successful && all_success_or_neutral && !unknown {
         ("CI pass", "passing")
     } else {
         ("CI wait", "pending")

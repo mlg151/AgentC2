@@ -941,6 +941,42 @@ impl Service {
         }))
     }
 
+    /// Refresh the saved PR through `gh pr view` on the execution host. A
+    /// failed refresh is explicitly stale instead of leaving a creation-time
+    /// green rollup looking current forever.
+    fn refresh_pull_request(&self, record: &mut Value) {
+        let Some(pr) = record.get("pullRequest").filter(|pr| pr.is_object()) else {
+            return;
+        };
+        let repo = pr["repo"].as_str().unwrap_or_default().to_owned();
+        let number = pr["number"].as_i64().unwrap_or_default();
+        if repo.is_empty() || number <= 0 {
+            record["pullRequest"]["statusStale"] = json!(true);
+            record["pullRequest"]["statusCheckRollup"] = json!([]);
+            return;
+        }
+        let refreshed = agentc2_core::github::github_request(
+            &json!({"repo": repo, "operation": "pr", "number": number}),
+            &HostGhRunner { service: self },
+        );
+        match refreshed {
+            Ok(mut fresh) => {
+                fresh["repo"] = json!(repo);
+                fresh["headCommit"] = fresh["headRefOid"].clone();
+                if let Some(object) = fresh.as_object_mut() {
+                    object.remove("statusStale");
+                }
+                record["pullRequest"] = fresh;
+                let _ = self.save_record(record);
+            }
+            Err(_) => {
+                record["pullRequest"]["statusStale"] = json!(true);
+                record["pullRequest"]["statusCheckRollup"] = json!([]);
+                let _ = self.save_record(record);
+            }
+        }
+    }
+
     /// The deployed `worktree_list`: readable records with their status,
     /// unreadable ones as placeholders, capped at the first 200 records.
     pub fn list(&self) -> Result<Vec<Value>, String> {
@@ -976,6 +1012,7 @@ impl Service {
                 Ok(Some(mut record)) => match self.state(&record, true) {
                     Ok(status) => {
                         record["status"] = status;
+                        self.refresh_pull_request(&mut record);
                         record
                     }
                     Err(_) => unreadable_record(operation_id),
@@ -2081,7 +2118,19 @@ impl Service {
     }
 
     /// Commit, push, or open a PR for the same owned worktree reviewed above.
+    /// The per-worktree lease is shared with hunk writers; the reviewed OID is
+    /// also carried into each Git/GitHub boundary rather than trusting a
+    /// check-then-act branch name.
     pub fn review_action(&self, payload: &Value) -> Result<Value, String> {
+        let operation_id = payload
+            .get("operationId")
+            .and_then(Value::as_str)
+            .filter(|id| wt::valid_operation_id(id))
+            .ok_or("Invalid worktree operation ID")?;
+        self.with_lock(operation_id, || self.review_action_locked(payload))
+    }
+
+    fn review_action_locked(&self, payload: &Value) -> Result<Value, String> {
         let operation = payload
             .get("operation")
             .and_then(Value::as_str)
@@ -2160,41 +2209,84 @@ impl Service {
         }
         if operation == "commit" {
             let message = commit_message.as_deref().unwrap_or_default();
-            diff_git(
+            let committed = diff_git(
                 self.git_program(),
                 OsStr::new(&path),
                 &[OsStr::new("commit"), OsStr::new("-m"), OsStr::new(message)],
                 None,
                 10_000,
-            )?;
-            let head = current_head()?;
-            return Ok(json!({"changed": true, "headCommit": head}));
+            );
+            let new_head = current_head().map_err(|error| {
+                format!("Commit outcome is uncertain; could not read HEAD: {error}")
+            })?;
+            match committed {
+                Ok(_) => {
+                    let parent = diff_git(
+                        self.git_program(),
+                        OsStr::new(&path),
+                        &[OsStr::new("rev-parse"), OsStr::new("HEAD^")],
+                        None,
+                        1000,
+                    )
+                    .map_err(|error| {
+                        format!(
+                            "Commit outcome is uncertain at HEAD {new_head}; could not verify its parent: {error}"
+                        )
+                    })?;
+                    let parent = String::from_utf8_lossy(&parent).trim().to_owned();
+                    if parent != reviewed {
+                        return Err(format!(
+                            "Commit outcome changed: HEAD {new_head} has parent {parent}, not reviewed {reviewed}; review before pushing"
+                        ));
+                    }
+                    return Ok(json!({"changed": true, "headCommit": new_head}));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "{error}; commit outcome is uncertain at HEAD {new_head}; inspect the actual commit before retrying"
+                    ));
+                }
+            }
         }
         let runner = HostGhRunner { service: self };
         if operation == "push" {
             agentc2_core::github::assert_matching_remotes_for_path(&runner, Path::new(&path))
                 .map_err(|error| error.to_string())?;
-            diff_git(
+            // Push the reviewed object, not the mutable branch name. A local
+            // branch advance after the check therefore cannot publish a
+            // different, unreviewed commit.
+            let refspec = format!("{reviewed}:refs/heads/{branch}");
+            let pushed = diff_git(
                 self.git_program(),
                 OsStr::new(&path),
                 &[
                     OsStr::new("push"),
                     OsStr::new("--set-upstream"),
                     OsStr::new("origin"),
-                    OsStr::new(&branch),
+                    OsStr::new(&refspec),
                 ],
                 None,
                 10_000,
-            )?;
+            );
             let published =
-                agentc2_core::github::remote_branch_head(&runner, Path::new(&path), &branch)
-                    .map_err(|error| error.to_string())?;
-            if published != head {
-                return Err(
-                    "Published branch changed during push; inspect it before retrying".into(),
-                );
-            }
-            return Ok(json!({"changed": true, "pushed": true, "headCommit": published}));
+                agentc2_core::github::remote_branch_head(&runner, Path::new(&path), &branch);
+            return match (pushed, published) {
+                (Ok(_), Ok(published)) if published == reviewed => {
+                    Ok(json!({"changed": true, "pushed": true, "headCommit": published}))
+                }
+                (Ok(_), Ok(published)) => Err(format!(
+                    "Published branch changed during push: expected {reviewed}, found {published}; inspect it before retrying"
+                )),
+                (Ok(_), Err(error)) => Err(format!(
+                    "Push outcome is uncertain; could not verify published branch: {error}"
+                )),
+                (Err(error), Ok(published)) => Err(format!(
+                    "{error}; push outcome is uncertain; published branch is {published}; inspect before retrying"
+                )),
+                (Err(error), Err(remote_error)) => Err(format!(
+                    "{error}; push outcome is uncertain; could not verify published branch: {remote_error}"
+                )),
+            };
         }
         let title = payload
             .get("title")
@@ -2259,6 +2351,15 @@ impl Service {
         ) {
             return self.review_action(payload);
         }
+        let operation_id = payload
+            .get("operationId")
+            .and_then(Value::as_str)
+            .filter(|id| wt::valid_operation_id(id))
+            .ok_or("Invalid worktree operation ID")?;
+        self.with_lock(operation_id, || self.hunk_action_locked(payload))
+    }
+
+    fn hunk_action_locked(&self, payload: &Value) -> Result<Value, String> {
         let action = payload
             .get("operation")
             .and_then(Value::as_str)

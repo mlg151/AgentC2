@@ -40,6 +40,8 @@ pub(super) struct Session {
     #[serde(default)]
     worktree_operation: Option<String>,
     #[serde(default)]
+    host_id: Option<String>,
+    #[serde(default)]
     head_commit: Option<String>,
     #[serde(default)]
     pull_request: Option<Value>,
@@ -68,6 +70,12 @@ impl Session {
 
     pub(super) fn worktree_operation(&self) -> &str {
         self.worktree_operation.as_deref().unwrap_or_default()
+    }
+
+    pub(super) fn host_id(&self) -> Option<&str> {
+        self.host_id
+            .as_deref()
+            .or_else(|| self.key.split_once('/').map(|(host, _)| host))
     }
 
     pub(super) fn head_commit(&self) -> &str {

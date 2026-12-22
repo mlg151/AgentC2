@@ -346,6 +346,38 @@ fn commit_and_push_use_the_owned_reviewed_head() {
     let head = committed["headCommit"].as_str().unwrap().to_owned();
     assert_ne!(head, before);
     let branch = git(&fixture.worktree, &["branch", "--show-current"]);
+    // Advance the mutable branch from a pre-push hook. The push must still
+    // publish the reviewed OID named by the refspec, not this newer local HEAD.
+    let unreviewed = git(
+        &fixture.worktree,
+        &[
+            "commit-tree",
+            &format!("{head}^{{tree}}"),
+            "-p",
+            &head,
+            "-m",
+            "Unreviewed concurrent commit",
+        ],
+    );
+    let hook = PathBuf::from(git(
+        &fixture.worktree,
+        &["rev-parse", "--git-path", "hooks/pre-push"],
+    ));
+    let hook = if hook.is_absolute() {
+        hook
+    } else {
+        fixture.worktree.join(hook)
+    };
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nset -eu\ngit update-ref refs/heads/$(git symbolic-ref --short HEAD) {unreviewed}\n"
+        ),
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&hook).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&hook, permissions).unwrap();
     let pushed = fixture
         .service
         .review_action(&json!({
@@ -358,6 +390,7 @@ fn commit_and_push_use_the_owned_reviewed_head() {
         git(&remote, &["rev-parse", &format!("refs/heads/{branch}")]),
         head
     );
+    assert_eq!(git(&fixture.worktree, &["rev-parse", "HEAD"]), unreviewed);
 }
 
 #[test]

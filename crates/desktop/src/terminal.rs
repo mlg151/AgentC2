@@ -1725,7 +1725,11 @@ pub(super) async fn terminal_inventory(
     let mut rows = serde_json::to_value(sessions).map_err(|error| error.to_string())?;
     #[cfg(target_os = "linux")]
     if let Some(rows) = rows.as_array_mut() {
-        super::worktree_ops::enrich_inventory(rows, preview.selected_chat_host()).await;
+        let host = preview.inventory_host();
+        let host = host
+            .as_deref()
+            .or_else(|| preview.selected_chat_host().is_none().then_some("local"));
+        super::worktree_ops::enrich_inventory(rows, preview.selected_chat_host(), host).await;
     }
     Ok(rows)
 }

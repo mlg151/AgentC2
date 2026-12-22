@@ -139,8 +139,16 @@ fn service() -> Result<agentc2_host::worktree::Service, String> {
 /// Add the reviewed HEAD and PR record to inventory rows without trusting
 /// renderer-supplied metadata. Each route reads its own owned host records.
 #[cfg(target_os = "linux")]
-fn apply_inventory_records(rows: &mut [Value], records: &[Value]) {
+fn apply_inventory_records(rows: &mut [Value], records: &[Value], host: Option<&str>) {
     for row in rows {
+        let row_host = row["hostId"].as_str().or_else(|| {
+            row["key"]
+                .as_str()
+                .and_then(|key| key.split_once('/').map(|(host, _)| host))
+        });
+        if row_host.is_some() && row_host != host {
+            continue;
+        }
         let operation = row["worktreeOperation"].as_str().unwrap_or_default();
         let name = row["id"].as_str().unwrap_or_default();
         let Some(record) = records.iter().find(|record| {
@@ -151,6 +159,9 @@ fn apply_inventory_records(rows: &mut [Value], records: &[Value]) {
         };
         row["headCommit"] = record["status"]["headCommit"].clone();
         row["pullRequest"] = record.get("pullRequest").cloned().unwrap_or(Value::Null);
+        if let Some(host) = host {
+            row["hostId"] = json!(host);
+        }
     }
 }
 
@@ -164,9 +175,13 @@ async fn inventory_records(ssh: Option<(String, u16)>) -> Option<Vec<Value>> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) async fn enrich_inventory(rows: &mut [Value], ssh: Option<(String, u16)>) {
+pub(super) async fn enrich_inventory(
+    rows: &mut [Value],
+    ssh: Option<(String, u16)>,
+    host: Option<&str>,
+) {
     if let Some(records) = inventory_records(ssh).await {
-        apply_inventory_records(rows, &records);
+        apply_inventory_records(rows, &records, host);
     }
 }
 
@@ -194,7 +209,8 @@ pub(super) async fn enrich_fleet_inventory(
         let Some(records) = records_by_host.get(row["hostId"].as_str().unwrap_or_default()) else {
             continue;
         };
-        apply_inventory_records(std::slice::from_mut(row), records);
+        let host = row["hostId"].as_str().map(str::to_owned);
+        apply_inventory_records(std::slice::from_mut(row), records, host.as_deref());
     }
 }
 
@@ -395,6 +411,7 @@ mod ownership_proof {
         let mut rows = vec![
             json!({"id":"hq-one","worktreeOperation":"op-one"}),
             json!({"id":"hq-two","worktreeOperation":"op-two"}),
+            json!({"id":"hq-one","worktreeOperation":"op-one","hostId":"ssh","headCommit":"ssh-head"}),
         ];
         let records = vec![json!({
             "operationId":"op-one",
@@ -402,11 +419,13 @@ mod ownership_proof {
             "status":{"headCommit":"abc123"},
             "pullRequest":{"number":7}
         })];
-        apply_inventory_records(&mut rows, &records);
+        apply_inventory_records(&mut rows, &records, Some("local"));
         assert_eq!(rows[0]["headCommit"], "abc123");
         assert_eq!(rows[0]["pullRequest"]["number"], 7);
         assert!(rows[1]["headCommit"].is_null());
         assert!(rows[1]["pullRequest"].is_null());
+        assert_eq!(rows[2]["headCommit"], "ssh-head");
+        assert!(rows[2]["pullRequest"].is_null());
     }
 
     #[test]
