@@ -690,7 +690,7 @@ mod tests {
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].host.id, "local");
         assert!(reports[0].error.is_none(), "{:?}", reports[0].error);
-        assert_eq!(reports[0].tmux.status.len() > 0, true);
+        assert!(!reports[0].tmux.status.is_empty());
     }
 
     #[cfg(unix)]
