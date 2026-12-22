@@ -39,4 +39,98 @@ assert.deepEqual(queue.applyReceiptToQueue(receipts, id, 'completed'), []);
 receipts = [entry()];
 assert.deepEqual(queue.applyReceiptToQueue(receipts, id, 'failed'), []);
 
-console.log('PASS prompt queue raw duplicate guard, explicit duplicate resolution, and receipt settlement');
+// Load validation retains valid evidence while rejecting every unsafe shape.
+values.clear();
+assert.deepEqual(queue.loadPromptQueue('host', 'session'), []);
+localStorage.setItem(key, '{}');
+assert.deepEqual(queue.loadPromptQueue('host', 'session'), []);
+localStorage.setItem(key, '{bad json');
+assert.deepEqual(queue.loadPromptQueue('host', 'session'), []);
+assert.equal(queue.queueHasDuplicateCommandIds([null, 1, 'bad', {}, { commandId: 7 }, entry('unique')]), false);
+assert.equal(queue.queueHasDuplicateCommandIds([entry('one'), entry('two')]), true);
+const other = '22222222-2222-4222-8222-222222222222';
+const pair = 'pair \uD83D\uDE00';
+localStorage.setItem(key, JSON.stringify([
+  null, 1,
+  { commandId: 1, text: 'ok', status: 'queued' },
+  { commandId: 'bad', text: 'ok', status: 'queued' },
+  { commandId: id, text: 1, status: 'queued' },
+  { commandId: id, text: '\uD800', status: 'queued' },
+  { commandId: id, text: 'bad\0text', status: 'queued' },
+  { commandId: id, text: '   ', status: 'queued' },
+  { commandId: id, text: 'x'.repeat(200001), status: 'queued' },
+  { commandId: id, text: 'missing status' },
+  { commandId: id, text: 'bad status', status: 'bad' },
+  { commandId: other, text: pair, status: 'dispatching' },
+  { commandId: id, text: 'reviewed', status: 'review' },
+  { commandId: id, text: 'queued', status: 'queued' },
+]));
+assert.deepEqual(queue.loadPromptQueue('host', 'session'), [
+  { commandId: other, text: pair, status: 'review' },
+  { commandId: id, text: 'reviewed', status: 'review' },
+  { commandId: id, text: 'queued', status: 'queued' },
+]);
+
+// Normal saves inspect both raw and incoming duplicates; explicit resolution is
+// the only bypass, and storage/parse failures fail closed.
+values.clear();
+assert.equal(queue.savePromptQueue('host', 'session', [entry('fresh')]), true);
+assert.equal(queue.savePromptQueue('host', 'session', [entry('fresh')]), true);
+localStorage.setItem(key, '{}');
+assert.equal(queue.savePromptQueue('host', 'session', [entry('fresh')]), true);
+const stored = JSON.stringify([entry('stored')]);
+localStorage.setItem(key, stored);
+assert.equal(queue.savePromptQueue('host', 'session', [entry('incoming'), entry('incoming')]), false);
+assert.equal(localStorage.getItem(key), stored);
+localStorage.setItem(key, '{bad json');
+assert.equal(queue.savePromptQueue('host', 'session', [entry('fresh')]), false);
+values.clear();
+const setItem = localStorage.setItem;
+localStorage.setItem = () => { throw Error('storage blocked'); };
+assert.equal(queue.savePromptQueue('host', 'session', [entry('fresh')]), false);
+localStorage.setItem = setItem;
+assert.deepEqual(queue.queuedPromptCommand('session', entry('hello')), {
+  protocolVersion: 1, commandId: id, operation: 'send', sessionId: 'session', payload: { text: 'hello' },
+});
+
+// Queue submission fencing covers every short-circuit and queued/review state.
+const queued = [entry('first')];
+const unrelated = { ...entry('other'), commandId: other };
+assert.equal(queue.queueSubmissionBlocked(queued, id, 'idle', 'interrupt'), false);
+assert.equal(queue.queueSubmissionBlocked(queued, id, 'running', 'send'), true);
+assert.equal(queue.queueSubmissionBlocked([entry(), entry()], id, 'idle', 'send'), true);
+assert.equal(queue.queueSubmissionBlocked([], id, 'idle', 'send'), false);
+assert.equal(queue.queueSubmissionBlocked(queued, other, 'idle', 'send'), true);
+assert.equal(queue.queueSubmissionBlocked([entry('review', 'review')], id, 'idle', 'send'), true);
+assert.equal(queue.queueSubmissionBlocked(queued, id, 'idle', 'send'), false);
+
+// Indexed duplicate resolution is fail-closed; ordinary removal needs one match.
+const single = [entry()];
+assert.strictEqual(queue.removeQueuedPrompt(single, id, 0), single);
+assert.strictEqual(queue.removeQueuedPrompt(single, id, 1), single);
+assert.strictEqual(queue.removeQueuedPrompt(single, other, 0), single);
+const dispatching = [{ ...entry('dispatching'), status: 'dispatching' }, entry('queued')];
+assert.strictEqual(queue.removeQueuedPrompt(dispatching, id, 0), dispatching);
+const duplicateResolved = queue.removeQueuedPrompt([entry('first'), unrelated, entry('second')], id, 0);
+assert.equal(duplicateResolved.length, 2);
+assert.strictEqual(duplicateResolved[0], unrelated);
+assert.equal(duplicateResolved[1].status, 'review');
+assert.deepEqual(queue.removeQueuedPrompt([entry('match'), unrelated], id), [unrelated]);
+const empty = [], duplicates = [entry(), entry()];
+assert.strictEqual(queue.removeQueuedPrompt(empty, id), empty);
+assert.strictEqual(queue.removeQueuedPrompt(duplicates, id), duplicates);
+
+// Every receipt state settles only its matching entry and preserves other work.
+const mixed = [entry('match'), unrelated];
+const accepted = queue.applyReceiptToQueue(mixed, id, 'accepted');
+assert.equal(accepted[0].status, 'dispatching');
+assert.strictEqual(accepted[1], unrelated);
+assert.strictEqual(queue.applyReceiptToQueue(accepted, id, 'dispatching'), accepted);
+const uncertain = queue.applyReceiptToQueue(accepted, id, 'unknown');
+assert.equal(uncertain[0].status, 'review');
+assert.deepEqual(queue.applyReceiptToQueue(uncertain, id, 'completed'), [unrelated]);
+assert.deepEqual(queue.applyReceiptToQueue([entry(), unrelated], id, 'failed'), [unrelated]);
+assert.strictEqual(queue.applyReceiptToQueue(empty, id, 'completed'), empty);
+assert.strictEqual(queue.applyReceiptToQueue(duplicates, id, 'unknown'), duplicates);
+
+console.log('PASS prompt queue validation, raw duplicate guard, explicit resolution, fencing, and all receipt settlements');

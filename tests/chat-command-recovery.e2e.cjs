@@ -7,13 +7,14 @@ const path = require('node:path');
 const { chromium } = require('playwright-core');
 const { createServer } = require('vite');
 const { poll: until } = require('./helpers/poll.cjs');
+const { startBrowserCoverage } = require('./fixtures/browser-coverage.cjs');
 const { contract, validateCommand } = require('./helpers/chat-contract.cjs');
 const directory = process.env.AGENTC2_SUITE_ARTIFACTS || fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-chat-commands-'));
 const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-vite-chat-command-'));
 const sessionId = 'chat-0123456789abcdef0123456789abcdef', timestamp = '2026-01-01T00:00:00Z';
 const session = { id: sessionId, provider: 'codex', providerSessionId: null, title: 'Command recovery fixture', state: 'idle', cwd: '/fixture', roeProfile: 'gated', activeTurnId: null, createdAt: timestamp, updatedAt: timestamp, capabilities: { provider: 'codex', version: 'fixture', status: 'supported', reason: null, ...Object.fromEntries(contract.capabilities.map((key) => [key, true])) } };
 const calls = [], errors = [], handlers = new Map();
-let server, browser, page, current, counter = 0, sequence = 300, pendingCommandSnapshot = [];
+let server, browser, page, stopCoverage, current, counter = 0, sequence = 300, pendingCommandSnapshot = [];
 const state = (id = current) => ({ id, sessionId, canControl: true, controller: { id: 'desktop', name: 'Desktop' }, connection: 'connected' });
 function snapshot(text = 'Current command attachment') { return { id: current, session: structuredClone(session), events: [{ protocolVersion: 1, sessionId, sequence: ++sequence, timestamp, provider: 'codex', providerSessionId: null, itemId: text, turnId: null, type: 'message.completed', data: { role: 'assistant', text } }], cursor: sequence, latestCursor: sequence, retainedFrom: 1, hasMore: false, truncated: false, pendingRequests: [], pendingCommands: structuredClone(pendingCommandSnapshot), state: state() }; }
 const receipt = (commandId, status = 'completed') => ({ commandId, sessionId, state: status, result: {}, error: null });
@@ -32,6 +33,7 @@ async function reconnect(label) { const previous = current; await mount({ connec
     browser = await chromium.launch({ executablePath: process.env.AGENTC2_CHROMIUM || chromium.executablePath(), headless: true, args: ['--no-sandbox'] });
     const context = await browser.newContext({ viewport: { width: 1100, height: 900 } });
     page = await context.newPage(); page.setDefaultTimeout(10000); page.setDefaultNavigationTimeout(60000);
+    stopCoverage = await startBrowserCoverage(page, 'chat-command-recovery');
     page.on('pageerror', (error) => errors.push(error.message)); page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
     await page.route('**/favicon.ico', (route) => route.fulfill({ status: 204 }));
     handlers.set('open', async () => { current = 'command-view-' + ++counter; return current; }); handlers.set('ready', async () => snapshot());
@@ -135,5 +137,5 @@ async function reconnect(label) { const previous = current; await mount({ connec
     assert.deepEqual(errors, []);
     console.log('PASS exact stop/interrupt commands, foreign-handle rejection, keyboard guards, explicit same-ID retry, late submit/draft preservation, stale poll cancellation, unknown-submit fencing, and empty-page receipt retention');
   } catch (error) { if (page && !page.isClosed()) { await page.screenshot({ path: path.join(directory, 'chat-command-failure.png') }).catch(() => {}); fs.writeFileSync(path.join(directory, 'failure-body.txt'), await page.locator('body').innerText().catch(() => 'Page unavailable')); } throw error; }
-  finally { await browser?.close(); await server?.close(); fs.rmSync(cache, { recursive: true, force: true }); }
+  finally { await stopCoverage?.(); await browser?.close(); await server?.close(); fs.rmSync(cache, { recursive: true, force: true }); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });
