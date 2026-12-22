@@ -13,9 +13,9 @@ const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-vite-chat-command-'
 const sessionId = 'chat-0123456789abcdef0123456789abcdef', timestamp = '2026-01-01T00:00:00Z';
 const session = { id: sessionId, provider: 'codex', providerSessionId: null, title: 'Command recovery fixture', state: 'idle', cwd: '/fixture', roeProfile: 'gated', activeTurnId: null, createdAt: timestamp, updatedAt: timestamp, capabilities: { provider: 'codex', version: 'fixture', status: 'supported', reason: null, ...Object.fromEntries(contract.capabilities.map((key) => [key, true])) } };
 const calls = [], errors = [], handlers = new Map();
-let server, browser, page, current, counter = 0, sequence = 300;
+let server, browser, page, current, counter = 0, sequence = 300, pendingCommandSnapshot = [];
 const state = (id = current) => ({ id, sessionId, canControl: true, controller: { id: 'desktop', name: 'Desktop' }, connection: 'connected' });
-function snapshot(text = 'Current command attachment') { return { id: current, session: structuredClone(session), events: [{ protocolVersion: 1, sessionId, sequence: ++sequence, timestamp, provider: 'codex', providerSessionId: null, itemId: text, turnId: null, type: 'message.completed', data: { role: 'assistant', text } }], cursor: sequence, latestCursor: sequence, retainedFrom: 1, hasMore: false, truncated: false, pendingRequests: [], pendingCommands: [], state: state() }; }
+function snapshot(text = 'Current command attachment') { return { id: current, session: structuredClone(session), events: [{ protocolVersion: 1, sessionId, sequence: ++sequence, timestamp, provider: 'codex', providerSessionId: null, itemId: text, turnId: null, type: 'message.completed', data: { role: 'assistant', text } }], cursor: sequence, latestCursor: sequence, retainedFrom: 1, hasMore: false, truncated: false, pendingRequests: [], pendingCommands: structuredClone(pendingCommandSnapshot), state: state() }; }
 const receipt = (commandId, status = 'completed') => ({ commandId, sessionId, state: status, result: {}, error: null });
 const commands = () => calls.filter((call) => call[0] === 'submit');
 async function settled(name, id) { const count = calls.filter((call) => call[0] === name && call[1] === id).length; await page.waitForFunction(({ name, id, count }) => window.qaChatSettled.filter((call) => call.name === name && call.args[0] === id).length >= count, { name, id, count }); await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))); }
@@ -111,10 +111,29 @@ async function reconnect(label) { const previous = current; await mount({ connec
     await page.getByRole('status').filter({ hasText: 'A previous action has an uncertain outcome.' }).waitFor();
     assert.equal(await page.getByRole('button', { name: 'Retry same action', exact: true }).count(), 0);
     assert.equal(calls.filter((call) => call[0] === 'receipt').length, receiptsBefore);
+    handlers.set('receipt', async (_id, commandId) => receipt(commandId, 'completed'));
+    await page.getByRole('button', { name: 'Check action status', exact: true }).click();
+    await page.getByRole('status').filter({ hasText: 'A previous action has an uncertain outcome.' }).waitFor({ state: 'hidden' });
+
+    // A journal-only unknown receipt survives an empty page and needs explicit
+    // reconciliation; checking it must never submit the command again.
+    const journalId = '22222222-2222-4222-8222-222222222222';
+    pendingCommandSnapshot = [receipt(journalId, 'unknown')];
+    await publish('Journal-only unknown');
+    const journalCheck = page.getByRole('button', { name: 'Check action status', exact: true });
+    await journalCheck.waitFor();
+    const beforeJournal = commands().length;
+    pendingCommandSnapshot = [];
+    await publish('Empty journal page');
+    assert.equal(await journalCheck.count(), 1, 'empty journal page cleared unresolved fencing');
+    assert.equal(commands().length, beforeJournal, 'empty journal page auto-dispatched a command');
+    await journalCheck.click();
+    await journalCheck.waitFor({ state: 'hidden' });
+    assert.equal(commands().length, beforeJournal, 'receipt reconciliation resubmitted the command');
     await page.screenshot({ path: path.join(directory, 'chat-command-uncertainty.png') });
     await page.evaluate(() => window.qaUnmountChat()); await page.getByText('Chat fixture unmounted', { exact: true }).waitFor();
     assert.deepEqual(errors, []);
-    console.log('PASS exact stop/interrupt commands, foreign-handle rejection, keyboard guards, explicit same-ID retry, late submit/draft preservation, stale poll cancellation and unknown-submit fencing');
+    console.log('PASS exact stop/interrupt commands, foreign-handle rejection, keyboard guards, explicit same-ID retry, late submit/draft preservation, stale poll cancellation, unknown-submit fencing, and empty-page receipt retention');
   } catch (error) { if (page && !page.isClosed()) { await page.screenshot({ path: path.join(directory, 'chat-command-failure.png') }).catch(() => {}); fs.writeFileSync(path.join(directory, 'failure-body.txt'), await page.locator('body').innerText().catch(() => 'Page unavailable')); } throw error; }
   finally { await browser?.close(); await server?.close(); fs.rmSync(cache, { recursive: true, force: true }); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

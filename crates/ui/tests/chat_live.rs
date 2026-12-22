@@ -24,3 +24,122 @@ fn command_ids_are_protocol_shaped_v4_uuids() {
         );
     }
 }
+
+#[test]
+fn persisted_prompt_text_matches_the_wire_boundary() {
+    assert!(chat_live::valid_prompt_text("hello 😀"));
+    assert!(!chat_live::valid_prompt_text("bad\0text"));
+    assert!(!chat_live::valid_prompt_text("  "));
+    assert!(!chat_live::valid_prompt_text(&"x".repeat(200_001)));
+    // serde_json rejects an escaped lone surrogate instead of replacing it.
+    assert!(serde_json::from_str::<serde_json::Value>(r#"{"text":"\ud800"}"#).is_err());
+    assert!(serde_json::from_str::<serde_json::Value>(r#"{"text":"\udc00"}"#).is_err());
+}
+
+#[test]
+fn journal_pages_never_prove_terminal_receipt_settlement() {
+    for state in ["accepted", "dispatching", "unknown"] {
+        let page = serde_json::json!({"pendingCommands": [{"commandId": "c1", "state": state}]});
+        assert_eq!(chat_live::pending_commands(&page).len(), 1);
+        assert!(!chat_live::receipt_settled(state));
+    }
+    let absent = serde_json::json!({"pendingCommands": []});
+    assert!(chat_live::pending_commands(&absent).is_empty());
+    assert!(chat_live::receipt_settled("completed"));
+    assert!(chat_live::receipt_settled("failed"));
+}
+
+#[test]
+fn empty_journal_pages_preserve_unresolved_receipts() {
+    let unknown = serde_json::json!({"commandId": "c1", "state": "unknown"});
+    let mut pending = vec![unknown.clone()];
+    chat_live::merge_pending_commands(&mut pending, &serde_json::json!({"pendingCommands": []}));
+    assert_eq!(pending, vec![unknown], "an empty page must not clear fencing");
+    chat_live::merge_pending_commands(&mut pending, &serde_json::json!({
+        "pendingCommands": [{"commandId": "c1", "state": "accepted"}]
+    }));
+    assert_eq!(pending[0]["state"], "unknown", "a journal page cannot authorize retry");
+    chat_live::merge_pending_commands(&mut pending, &serde_json::json!({}));
+    assert_eq!(pending.len(), 1, "a missing page field is not a receipt");
+}
+
+#[test]
+fn raw_duplicate_guard_uses_string_command_ids() {
+    let duplicates = serde_json::json!([
+        {"commandId": "same", "text": "one"},
+        {"commandId": "same", "text": "two"},
+        {"text": "malformed entries are not new identities"}
+    ]);
+    assert!(chat_live::queue_has_duplicate_ids(duplicates.as_array().unwrap()));
+    let malformed = serde_json::json!([{"text": "one"}, {"text": "two"}]);
+    assert!(!chat_live::queue_has_duplicate_ids(malformed.as_array().unwrap()));
+}
+
+#[test]
+fn review_cancellation_requires_confirmation_and_preserves_recovery() {
+    let id = "77777777-7777-4777-8777-777777777777";
+    let mut queue = vec![chat_live::queued_prompt(id, "review me")];
+    queue[0]["status"] = serde_json::json!("review");
+    assert!(!chat_live::cancel_prompt(&mut queue, id, false));
+    assert_eq!(
+        queue.len(),
+        1,
+        "Declining confirmation must retain the recovery entry"
+    );
+    queue[0]["status"] = serde_json::json!("dispatching");
+    assert!(!chat_live::cancel_prompt(&mut queue, id, true));
+    assert_eq!(queue.len(), 1, "Dispatching entries are not cancellable");
+    queue[0]["status"] = serde_json::json!("review");
+    assert!(chat_live::cancel_prompt(&mut queue, id, true));
+    assert!(queue.is_empty());
+    queue.push(chat_live::queued_prompt(id, "queued"));
+    assert!(chat_live::cancel_prompt(&mut queue, id, false));
+    assert!(queue.is_empty());
+
+    let mut duplicates = vec![
+        chat_live::queued_prompt(id, "first"),
+        chat_live::queued_prompt(id, "second"),
+    ];
+    assert!(!chat_live::cancel_prompt(&mut duplicates, id, false));
+    assert_eq!(duplicates.len(), 2, "Ambiguous cancellation must not remove every duplicate");
+    assert!(!chat_live::settle_queued_prompt(&mut duplicates, id, "completed"));
+    assert_eq!(duplicates.len(), 2, "Ambiguous receipt must not remove every duplicate");
+    assert!(chat_live::cancel_prompt_at(&mut duplicates, 0, id, true));
+    assert_eq!(
+        duplicates.len(),
+        1,
+        "Confirmed resolution removes one duplicate"
+    );
+    assert_eq!(
+        duplicates[0]["status"], "review",
+        "Surviving identity requires receipt review"
+    );
+    assert!(!chat_live::cancel_prompt_at(&mut duplicates, 0, id, true));
+}
+
+#[test]
+fn a_later_review_entry_fences_queue_dispatch() {
+    let first = chat_live::queued_prompt("11111111-1111-4111-8111-111111111111", "first");
+    let mut second = chat_live::queued_prompt("22222222-2222-4222-8222-222222222222", "second");
+    second["status"] = serde_json::json!("review");
+    let queue = vec![first, second];
+    assert!(chat_live::next_queued_prompt(&queue, "idle").is_none());
+    let first_id = queue[0]["commandId"].as_str().unwrap();
+    let later_id = queue[1]["commandId"].as_str().unwrap();
+    assert!(chat_live::queue_blocked(&queue, later_id, "idle"));
+    assert!(chat_live::queue_blocked(&queue, first_id, "idle"));
+    let ready = vec![chat_live::queued_prompt(first_id, "ready")];
+    assert!(!chat_live::queue_blocked(&ready, first_id, "idle"));
+    assert!(chat_live::queue_blocked(&queue, later_id, "running"));
+    assert!(chat_live::queue_blocked(&ready, first_id, "running"));
+
+    let duplicates = vec![
+        chat_live::queued_prompt(first_id, "first duplicate"),
+        chat_live::queued_prompt(first_id, "second duplicate"),
+        chat_live::queued_prompt(later_id, "independent"),
+    ];
+    assert!(chat_live::queue_has_duplicate_ids(&duplicates));
+    assert!(chat_live::next_queued_prompt(&duplicates, "idle").is_none());
+    assert!(chat_live::queue_blocked(&duplicates, later_id, "idle"));
+    assert!(chat_live::queue_blocked(&duplicates, later_id, "running"));
+}
