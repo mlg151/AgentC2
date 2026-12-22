@@ -10,6 +10,7 @@ mod desktop_remote;
 mod dev_tunnel;
 mod exercises;
 mod loop_breaker;
+mod onboarding;
 mod oporders;
 mod orchestration;
 mod peer_guard;
@@ -168,6 +169,9 @@ fn with_terminal<R: tauri::Runtime>(
             terminal_previews,
             project_inspector::inspect_project,
             project_inspector::save_project_file,
+            onboarding::onboarding_discover,
+            onboarding::onboarding_verify,
+            onboarding::onboarding_complete,
             overwatch_undock,
             overwatch_dock,
             workspace_snapshot,
@@ -605,6 +609,11 @@ fn workspace_snapshot(
             )
             .map_err(|_| "Workspace snapshot unavailable")?;
             data["writable"] = json!(true);
+            data["onboardingRequired"] = json!(
+                store
+                    .onboarding_required()
+                    .map_err(|_| "Workspace unavailable")?
+            );
             data
         }
         None => return Ok(Value::Null),

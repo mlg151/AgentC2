@@ -59,7 +59,7 @@ let server, browser;
     assert.equal((await fetchText('/assets/item-40.css')).text, 'fixture:/assets/item-40.css');
     await context.setOffline(false);
     await save(); await save();
-    // Reproduce Electron teardown ordering with real browser source counters:
+    // Reproduce Page teardown ordering with real browser source counters:
     // page lifecycle callbacks must tolerate removal of the transport binding,
     // and an explicit collector pull must still retain the executed document.
     await page.evaluate(() => {

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
-import type { DiffArtifact, DiffDetail, DiffFile, DiffScope, Session, WorktreeCheckpoint } from '../types';
+import type { DiffArtifact, DiffDetail, DiffFile, DiffScope, Session } from '../types';
 
 type Inspection = { fileId: string; diffRevision: string } & (
   { state: 'loading' } | { state: 'ready'; artifact: DiffArtifact } | { state: 'error'; error: string }
@@ -21,16 +21,8 @@ export function DiffDrawer({ session, visible, onClose, readOnly = false, inspec
   const [busy, setBusy] = useState(false);
   const [revisionTick, setRevisionTick] = useState(0);
   const [inspection, setInspection] = useState<Inspection | null>(null);
-  const [checkpoints, setCheckpoints] = useState<WorktreeCheckpoint[]>([]);
-  const [checkpointSummary, setCheckpointSummary] = useState('');
-  const [checkpointLoading, setCheckpointLoading] = useState(true);
-  const [checkpointBusy, setCheckpointBusy] = useState(false);
-  const [checkpointError, setCheckpointError] = useState('');
-  const [confirmRestore, setConfirmRestore] = useState('');
-  const [checkpointTick, setCheckpointTick] = useState(0);
   const drawer = useRef<HTMLElement>(null);
   const scope = { hostId: session.hostId, name: session.id, operationId: session.worktreeOperation || '' };
-  const checkpointSupported = !readOnly && window.agentHQ?.platform !== 'android' && typeof window.agentHQ?.listCheckpoints === 'function' && typeof window.agentHQ?.createCheckpoint === 'function' && typeof window.agentHQ?.restoreCheckpoint === 'function';
   useEffect(() => { drawer.current?.focus(); }, []);
   useEffect(() => {
     if (!visible || session.stale || !session.worktreeOperation) { setStale(true); setInspection(null); return; }
@@ -59,33 +51,6 @@ export function DiffDrawer({ session, visible, onClose, readOnly = false, inspec
     void load();
     return () => { cancelled = true; if (timer) clearTimeout(timer); };
   }, [visible, session.key, session.stale, session.worktreeOperation, fileId, revisionTick]);
-  useEffect(() => {
-    if (!visible || !session.worktreeOperation || !checkpointSupported) { setCheckpointLoading(false); return; }
-    let cancelled = false;
-    setCheckpointLoading(true); setCheckpointError('');
-    window.agentHQ!.listCheckpoints!(scope).then((items) => { if (!cancelled) setCheckpoints(items); }).catch((cause) => { if (!cancelled) setCheckpointError(String(cause)); }).finally(() => { if (!cancelled) setCheckpointLoading(false); });
-    return () => { cancelled = true; };
-  }, [visible, session.key, session.stale, session.worktreeOperation, checkpointSupported, checkpointTick]);
-  async function createCheckpoint() {
-    const client = window.agentHQ;
-    if (!checkpointSupported || checkpointBusy || !client) return;
-    setCheckpointBusy(true); setCheckpointError('');
-    try {
-      await client.createCheckpoint!({ ...scope, summary: checkpointSummary.trim() || 'Manual checkpoint' });
-      setCheckpointSummary(''); setCheckpointTick((value) => value + 1);
-    } catch (cause) { setCheckpointError(String(cause)); }
-    finally { setCheckpointBusy(false); }
-  }
-  async function restoreCheckpoint(checkpointId: string) {
-    const client = window.agentHQ;
-    if (!checkpointSupported || checkpointBusy || !client) return;
-    setCheckpointBusy(true); setCheckpointError('');
-    try {
-      await client.restoreCheckpoint!({ ...scope, checkpointId });
-      setConfirmRestore(''); setCheckpointTick((value) => value + 1);
-    } catch (cause) { setCheckpointError(String(cause)); }
-    finally { setCheckpointBusy(false); }
-  }
   async function change(hunkId: string, operation: 'stage' | 'revert') {
     const client = window.agentHQ;
     if (readOnly || !client || !detail || stale || busy) return;
@@ -158,12 +123,6 @@ export function DiffDrawer({ session, visible, onClose, readOnly = false, inspec
         </> : <p>{selected ? 'Reading diff…' : 'Select a changed file.'}</p>}
       </div>
     </div>
-    {checkpointSupported ? <section className="checkpoint-timeline" aria-label="Worktree checkpoints">
-      <div className="checkpoint-heading"><strong>CHECKPOINTS</strong><span>{checkpoints.length}</span></div>
-      <div className="checkpoint-actions"><input aria-label="Checkpoint summary" value={checkpointSummary} maxLength={200} disabled={checkpointBusy} placeholder="Before agent turn" onChange={(event) => setCheckpointSummary(event.target.value)} /><button disabled={checkpointBusy} onClick={() => void createCheckpoint()}>{checkpointBusy ? 'Working…' : 'Create checkpoint'}</button></div>
-      {checkpointError ? <p className="diff-error" role="alert">{checkpointError}</p> : null}
-      {checkpointLoading ? <p role="status">Loading checkpoints…</p> : checkpoints.length ? <ul>{checkpoints.map((item) => <li key={item.id} data-checkpoint-id={item.id}><div><time dateTime={item.createdAt}>{new Date(item.createdAt).toLocaleString()}</time><strong>{item.summary}</strong></div>{confirmRestore === item.id ? <span role="status">Restore this checkpoint? Current work is saved first; the managed session stays running. <button disabled={checkpointBusy} onClick={() => void restoreCheckpoint(item.id)}>Confirm restore</button><button onClick={() => setConfirmRestore('')}>Cancel</button></span> : <button disabled={checkpointBusy} onClick={() => setConfirmRestore(item.id)}>Restore checkpoint</button>}</li>)}</ul> : <p>No checkpoints yet.</p>}
-    </section> : null}
     {!readOnly ? <footer>j/k files · s stage selected hunk · r review revert · Alt+D close</footer> : null}
   </section>;
 }

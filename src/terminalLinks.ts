@@ -2,7 +2,6 @@ import type { Terminal } from '@xterm/xterm';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 
 // Use the same activation for detected URLs and explicit OSC 8 hyperlinks.
-// Electron routes these new-window requests to the system browser.
 function openLink(_event: MouseEvent, uri: string, openDevUrl?: (url: string) => void) {
   try {
     const url = new URL(uri);

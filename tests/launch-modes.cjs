@@ -3,8 +3,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
-const helper = Buffer.from(fs.readFileSync(path.join(__dirname, '..', 'electron', 'provider_telemetry.py'), 'utf8') + '\n' + fs.readFileSync(path.join(__dirname, '..', 'electron', 'remote.py'), 'utf8')).toString('base64');
-const hook = fs.readFileSync(path.join(__dirname, '..', 'electron', 'session-hook.py')).toString('base64');
+const helper = Buffer.from(fs.readFileSync(path.join(__dirname, '..', 'workers', 'provider_telemetry.py'), 'utf8') + '\n' + fs.readFileSync(path.join(__dirname, '..', 'workers', 'remote.py'), 'utf8')).toString('base64');
+const hook = fs.readFileSync(path.join(__dirname, '..', 'workers', 'session-hook.py')).toString('base64');
 const providerBinDir = process.env.AGENTC2_PROVIDER_BIN_DIR || '';
 const profiles = (process.env.AGENTC2_CLAUDE_PROFILES || 'claude3').split(',').filter(Boolean);
 if (profiles.some((command) => !/^[a-zA-Z0-9_-]+$/.test(command))) throw new Error('Claude profile commands must be executable or shell-function names');
@@ -106,11 +106,11 @@ for provider in ['codex','claude']:
   if name: scope['managed_action']({'name':name},'stop')
 print(json.dumps(results))
 `;
-const ssh = require('../electron/platform.cjs').sshBinary();
+const ssh = 'ssh';
 const host = process.env.AGENTC2_HOST || process.env.AGENT_HQ_HOST;
 const local = process.env.AGENTC2_LAUNCH_LOCAL === '1';
 if (!local && !host) throw new Error('Set AGENTC2_HOST to an explicitly configured SSH test host, or AGENTC2_LAUNCH_LOCAL=1');
-const execution = local ? require('../electron/local.cjs').localCommand('python3', ['-']) : { binary: ssh, args: ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', host, 'python3', '-'], env: process.env };
+const execution = local ? { binary: process.platform === 'win32' ? 'wsl.exe' : 'python3', args: process.platform === 'win32' ? ['--exec', 'python3', '-'] : ['-'], env: process.env } : { binary: ssh, args: ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', host, 'python3', '-'], env: process.env };
 const child = spawn(execution.binary, execution.args, { windowsHide: true, env: execution.env });
 child.stdout.pipe(process.stdout);
 child.stderr.pipe(process.stderr);

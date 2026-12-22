@@ -344,9 +344,9 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
     while (!signal.aborted) {
       setStatus('Waiting for tmux…');
       const deadline = performance.now() + 20_000;
-      let connected = false;
+      let started = false;
       const startup = (promise, stage) => {
-        if (connected) return promise;
+        if (started) return promise;
         if (frame.diagnostics) setStatus(`Waiting for tmux… ${stage}`);
         return awaitTerminalStartup(promise, deadline, stage);
       };
@@ -418,18 +418,22 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
           // The replacement needs a fresh snapshot and attachment generation.
           break;
         }
-        if (!connected && batch.ready && term.element) {
-          term.scrollToBottom();
-          term.element.style.visibility = '';
+        // A full poll batch can report ready=false while output is queued.
+        // Only a new snapshot starts a new startup deadline.
+        if (!started && batch.ready) {
+          started = true;
+          if (term.element) {
+            term.scrollToBottom();
+            term.element.style.visibility = '';
+          }
         }
-        connected = batch.ready;
-        const canTake = connected && readOnly;
+        const canTake = batch.ready && readOnly;
         if (canTake && takeControl.hidden) {
           inputFailed = false;
           setStatus(`Viewing tmux: ${frame.name}`);
         }
         takeControl.hidden = !canTake;
-        if (connected && !readOnly && !acceptingInput) {
+        if (batch.ready && !readOnly && !acceptingInput) {
           acceptingInput = true;
           term.options.disableStdin = inputFailed;
           if (!inputFailed) {
@@ -443,7 +447,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
           if (!container.dataset?.pane || container.id === 'terminal') term.focus();
           void resize();
         }
-        if (!connected && performance.now() >= deadline) throw new Error('Timed out waiting for tmux');
+        if (!started && performance.now() >= deadline) throw new Error('Timed out waiting for tmux');
         if (!batch.events.length) await delay(20);
       }
       stopInput();

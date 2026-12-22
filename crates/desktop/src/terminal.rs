@@ -619,7 +619,7 @@ async fn install_remote_hook(
         "preset": preset,
         "roeProfile": plan.roe_profile.as_str(),
         "agentId": request.agent_id.as_deref(),
-        "hookSource": include_str!("../../../electron/session-hook.py"),
+        "hookSource": include_str!("../../../workers/session-hook.py"),
     });
     let failure = |error: &str| format!("Could not install the Claude attention hook: {error}");
     let ssh = preview.selected_chat_host();

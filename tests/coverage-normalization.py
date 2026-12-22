@@ -17,7 +17,7 @@ class Normalization(unittest.TestCase):
     def test_lambda_definitions_need_actual_calls_and_ambiguous_lines_stay_unknown(self):
         with tempfile.TemporaryDirectory(prefix="agentc2-coverage-lambdas-") as directory:
             root = Path(directory)
-            source = root / "electron"
+            source = root / "workers"
             source.mkdir()
             file = source / "fixture.py"
             file.write_text('"Fixture"\nunused = lambda value: value + 1\nused = lambda value: value + 2\ndef owner(): return lambda: 3\npair = (lambda: 4, lambda: 5)\n')
@@ -35,7 +35,7 @@ class Normalization(unittest.TestCase):
                 collector.stop()
                 collector.save()
             self.assertIn(2, collector.get_data().lines(str(file)), 'The unused callback definition executed')
-            result = module.lambda_coverage(data_file, source)["electron/fixture.py"]
+            result = module.lambda_coverage(data_file, source)["workers/fixture.py"]
             self.assertEqual(result, {"total": 5, "covered": 1, "ambiguousLines": [4, 5]})
 
     def test_mixed_source_labels_reproduce_failure_and_preserve_all_arcs_contexts(self):

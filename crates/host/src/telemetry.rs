@@ -1,5 +1,5 @@
 //! Bounded provider telemetry metadata — usage, cost, and context — ported
-//! from the deployed `electron/provider_telemetry.py`. The reader never
+//! from the deployed `workers/provider_telemetry.py`. The reader never
 //! returns transcript contents: only aggregate numbers, a rate, and the
 //! freshness status derived from a 120-second window.
 //!

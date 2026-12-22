@@ -484,7 +484,7 @@ fn opens_a_deployed_provisioned_worktree_record() {
     // the lost-response case); the Rust service must read the v0.4.x record
     // format, reconcile it, and finish the lifecycle.
     let operation_id = "c".repeat(32);
-    let electron_dir = env!("CARGO_MANIFEST_DIR").to_string() + "/../../electron";
+    let worker_dir = env!("CARGO_MANIFEST_DIR").to_string() + "/../../workers";
     let script = fixture.root.path().join("provision.py");
     std::fs::write(
         &script,
@@ -492,7 +492,7 @@ fn opens_a_deployed_provisioned_worktree_record() {
 from pathlib import Path
 scope = {"__name__": "worktree_fixture"}
 for name in ("worktrees.py", "provider_telemetry.py", "remote.py"):
-    path = Path(os.environ["ELECTRON_DIR"]) / name
+    path = Path(os.environ["WORKER_DIR"]) / name
     exec(compile(path.read_text(), str(path), "exec"), scope)
 scope["WORKTREE_ROOT"] = Path(os.environ["WORKTREE_ROOT"])
 def fail(payload):
@@ -521,7 +521,7 @@ print(json.dumps({"ok": True, "state": result["worktree"]["state"]}))
     let output = Command::new("python3")
         .arg(&script)
         .arg(payload.to_string())
-        .env("ELECTRON_DIR", &electron_dir)
+        .env("WORKER_DIR", &worker_dir)
         .env("WORKTREE_ROOT", fixture.service.root())
         .output()
         .expect("python3 spawn");

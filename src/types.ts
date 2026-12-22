@@ -88,8 +88,6 @@ export interface ExerciseInspection { operationId: string; baseCommit: string; b
 export interface ExercisePromotionPreview { contestantId: string; target: string; branch: string; headCommit: string; revision: string; patchBytes: number; paths: number; ready: boolean; test: ExerciseTest | null }
 export interface FlashRequest { id: string; name: string; provider: 'claude'; tool: string; action: string; session: string; turn: string; createdAt: number; expiresAt: number; state: 'pending' | 'submitted' | 'resolved' | 'expired'; decision: 'allow' | 'deny' | null; resolvedAt?: number; hostId: string; hostName: string; connected: boolean; branch: string }
 export interface CleanupPolicy { hostId: string; provider: Exclude<Provider, 'terminal'>; enabled: boolean; days: number }
-export interface OnboardingDiscovery { hosts: HostConfig[]; local: HostConfig; omitted: number }
-export interface OnboardingReport { host: HostConfig; error?: string; tmux: { status: string; detail?: string }; python: { status: string; version: string | null }; providers: { id: Exclude<Provider, 'terminal'>; commands: string[]; status: string; path: string | null }[] }
 export interface Settings { hosts: HostConfig[]; presets: LaunchPreset[]; notifications: boolean; cleanup?: CleanupPolicy[]; roe?: { version: 1; hostDefaults: Record<string, RoeProfile> }; opOrders?: OpOrder[] }
 export interface CleanupInput { hostId: string; provider: Exclude<Provider, 'terminal'>; days: number; ids?: string[]; allowPinned?: boolean }
 export interface CleanupItem { key: string; id: string; provider: Provider; title: string; eligible: boolean; reason: string; bytes: number | null; updatedAt: string | null; files: string[]; estimated: boolean; missing?: boolean }
@@ -129,7 +127,6 @@ export interface CreateInput {
 
 export interface WorktreeRecord { transport?: 'chat' | 'terminal'; operationId: string; repository?: string; baseRef?: string; baseCommit?: string; branch?: string; path?: string; name?: string; provider?: Provider; slug?: string; title?: string; presetName?: string; hasInstructions?: boolean; sitrepSource?: { version: 1; hostId: string; operationId: string; name: string; repository: string; revision: string }; state: string; status: { exists?: boolean; active?: boolean; owned: boolean; dirty?: boolean | null; merged?: boolean | null } }
 export interface DiffScope { hostId: string; name: string; operationId: string }
-export interface WorktreeCheckpoint { id: string; operationId: string; createdAt: string; summary: string; commit: string }
 export interface DiffFile { id: string; path: string; staged: boolean; unstaged: boolean; untracked: boolean }
 export interface DiffHunk { id: string; text: string; actionable: boolean }
 export interface DiffDetail { revision: string; staged: DiffHunk[]; unstaged: DiffHunk[]; summary: string; binary: boolean; large: boolean }
@@ -298,12 +295,8 @@ export interface AgentHQApi {
   installUpdate(): Promise<AppUpdate>;
   onUpdateState(callback: (state: AppUpdate) => void): () => void;
   readonly platform: string;
-  getState(): Promise<{ settings: Settings; workspace: Workspace; attention: AttentionItem[]; onboardingRequired?: boolean }>;
+  getState(): Promise<{ settings: Settings; workspace: Workspace; attention: AttentionItem[] }>;
   saveSettings(settings: Settings): Promise<Settings>;
-  // Desktop-only onboarding must not become a companion RPC capability.
-  discoverOnboarding?(): Promise<OnboardingDiscovery>;
-  verifyOnboarding?(hosts: HostConfig[]): Promise<OnboardingReport[]>;
-  completeOnboarding?(): Promise<boolean>;
   previewOpOrder(order: OpOrder): Promise<OpOrderPreview>;
   enrollOpOrder(order: OpOrder, revision: string): Promise<Settings>;
   previewSitrep(input: SitrepPreviewInput): Promise<SitrepPreview>;
@@ -360,9 +353,6 @@ export interface AgentHQApi {
   diffFiles(input: DiffScope): Promise<DiffFile[]>;
   diffDetail(input: DiffScope & { fileId: string }): Promise<DiffDetail>;
   diffHunk(input: DiffScope & { fileId: string; revision: string; hunkId: string; operation: 'stage' | 'revert' }): Promise<{ changed: true }>;
-  listCheckpoints?(input: DiffScope): Promise<WorktreeCheckpoint[]>;
-  createCheckpoint?(input: DiffScope & { summary: string }): Promise<WorktreeCheckpoint>;
-  restoreCheckpoint?(input: DiffScope & { checkpointId: string }): Promise<{ restored: string; safetyCheckpoint: string; changed: true }>;
   interrupt(name: string, hostId?: string): Promise<void>;
   interruptFaults(): Promise<{ sessionKey: string; status: string; result?: string }[]>;
   resetFault(key: string): Promise<boolean>;

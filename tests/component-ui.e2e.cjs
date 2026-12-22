@@ -7,55 +7,25 @@ const { createServer } = require('vite');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { startBrowserCoverage } = require('./fixtures/browser-coverage.cjs');
-const { defaults, validateSettings } = require('../electron/config.cjs');
-const { defaults: centcomDefaults, validateConfig } = require('../electron/centcom.cjs');
+const { phoneFixture } = require('./fixtures/companion-browser.cjs');
+const centcomDefaults = hostId => ({
+  version: 1, hostId, provider: 'codex', model: 'gpt-6-astra', authority: 'gated', objective: '',
+  triggers: { onSpecopsHalt: true, onLoopFault: true, onFlashTraffic: true, onUnitFailed: true,
+    onUnitCompleted: true, onDependencyChange: true, fallbackSeconds: 600, cooldownSeconds: 60, maxAutoTurnsPerHour: 12 },
+  maxDirectivesPerTurn: 5, maxBudgetUsd: 10, turnDeadlineSeconds: 600, cancellationDeadlineSeconds: 10,
+});
 const directory = process.env.AGENTC2_SUITE_ARTIFACTS || fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-component-ui-'));
-const settings = () => ({ ...defaults(), hosts: [{ id: 'alpha', name: 'Alpha', target: 'fixture-alpha', port: 22, enabled: true }, { id: 'beta', name: 'Beta', target: 'fixture-beta', port: 22, enabled: true }], cleanup: [{ hostId: 'alpha', provider: 'codex', enabled: false, days: 30 }], roe: { version: 1, hostDefaults: { alpha: 'gated' } } });
+const settings = () => ({ ...phoneFixture().data.settings, hosts: [{ id: 'alpha', name: 'Alpha', target: 'fixture-alpha', port: 22, enabled: true }, { id: 'beta', name: 'Beta', target: 'fixture-beta', port: 22, enabled: true }], cleanup: [{ hostId: 'alpha', provider: 'codex', enabled: false, days: 30 }], roe: { version: 1, hostDefaults: { alpha: 'gated' } } });
 const calls = [], errors = [], handlers = new Map();
-let browser, server, stopCoverage;
+let browser, server;
 async function mount(page, name, props) { await page.evaluate(({ name, props }) => window.qaMount(name, props), { name, props }); await page.getByRole('dialog').waitFor(); }
 async function until(check, label) { for (let i = 0; i < 100; i++) { if (await check()) return; await new Promise((resolve) => setTimeout(resolve, 20)); } throw Error(label); }
 const last = (name) => calls.findLast((call) => call[0] === name);
 async function close(page) { await page.keyboard.press('Escape'); await page.getByText('Dialog closed', { exact: true }).waitFor(); }
 
-async function history(page) {
-  let outcome = { text: 'zero\nAlpha alpha ALPHA\nlast', truncated: false }, pending;
-  handlers.set('terminalHistory', async () => { if (outcome === 'pending') return new Promise((resolve, reject) => { pending = { resolve, reject }; }); if (outcome instanceof Error) throw outcome; return outcome; });
-  await page.locator('#launch').focus();
-  await mount(page, 'history', { terminalId: 'retained-view' });
-  await page.getByText('Snapshot of up to 50,000 retained lines.', { exact: true }).waitFor();
-  assert.deepEqual(last('terminalHistory'), ['terminalHistory', 'retained-view']);
-  await page.getByRole('status').filter({ hasText: 'Enter text to search' }).waitFor();
-  const input = page.getByRole('textbox', { name: 'Find in history' });
-  await input.fill('aLpHa'); await page.getByRole('status').filter({ hasText: '1 of 3 matches' }).waitFor();
-  assert.equal(await page.locator('mark').innerText(), 'Alpha');
-  await page.getByRole('button', { name: 'Next', exact: true }).click(); await page.getByRole('status').filter({ hasText: '2 of 3 matches' }).waitFor();
-  await input.press('Enter'); await page.getByRole('status').filter({ hasText: '3 of 3 matches' }).waitFor();
-  await input.press('Enter'); await page.getByRole('status').filter({ hasText: '1 of 3 matches' }).waitFor();
-  await input.press('Shift+Enter'); await page.getByRole('status').filter({ hasText: '3 of 3 matches' }).waitFor();
-  await page.getByRole('button', { name: 'Previous', exact: true }).click(); await page.getByRole('status').filter({ hasText: '2 of 3 matches' }).waitFor();
-  await input.press('ArrowLeft');
-  await input.fill('absent'); await input.press('Enter'); await page.getByRole('status').filter({ hasText: 'No matches' }).waitFor();
-  assert.equal(await page.getByRole('button', { name: 'Next', exact: true }).isDisabled(), true);
-  outcome = { text: 'x'.repeat(20005), truncated: true }; await page.getByRole('button', { name: 'Reload', exact: true }).click();
-  await page.getByText('Showing the most recent 4 million characters.', { exact: true }).waitFor();
-  assert.equal((await page.locator('.history-output').innerText()).length, 20000);
-  outcome = Error('History transport unavailable'); await page.getByRole('button', { name: 'Reload', exact: true }).click(); await page.getByText('Error: History transport unavailable', { exact: true }).waitFor();
-  await page.screenshot({ path: path.join(directory, 'history-error.png') });
-  await page.getByRole('button', { name: 'Close history search' }).click(); await page.getByText('Dialog closed', { exact: true }).waitFor();
-  assert.equal(await page.locator('#launch').evaluate((element) => element === document.activeElement), true, 'Dialog restores launch focus');
-  for (const reject of [false, true]) {
-    outcome = 'pending'; pending = null; await mount(page, 'history', { terminalId: 'pending-view' }); await until(() => pending, 'History request missing');
-    await close(page); if (reject) pending.reject(Error('Late failure')); else pending.resolve({ text: 'Late history', truncated: false });
-    await page.getByText('Dialog closed', { exact: true }).waitFor();
-    assert.equal(await page.getByRole('dialog').count(), 0);
-  }
-}
-
 async function configuration(page) {
   let saved, fail = false;
-  handlers.set('saveSettings', async (input) => { if (fail) throw Error('Settings write refused'); saved = validateSettings(input); });
+  handlers.set('saveSettings', async (input) => { if (fail) throw Error('Settings write refused'); saved = structuredClone(input); });
   const original = settings(); original.presets[0].hostId = 'alpha';
   await mount(page, 'settings', { settings: original });
   const alpha = page.locator('fieldset.host-editor').first();
@@ -147,7 +117,7 @@ async function commander(page) {
   handlers.set('centcomState', async () => state);
   handlers.set('submitCentcom', async () => { if (failure) throw Error('Commander request refused'); return state; });
   for (const method of ['startCentcom', 'interruptCentcom', 'resetCentcomSession', 'decideAllCentcomDirectives', 'decideCentcomDirective', 'applyCentcomAutomation']) handlers.set(method, async () => state);
-  handlers.set('configureCentcom', async (config) => { state = { ...state, config: validateConfig(config) }; return state; });
+  handlers.set('configureCentcom', async (config) => { state = { ...state, config: structuredClone(config) }; return state; });
   await mount(page, 'centcom', { settings: settings() }); await page.getByRole('button', { name: 'Initialize Commander Session', exact: true }).waitFor();
   await page.getByRole('button', { name: 'Initialize Commander Session', exact: true }).click(); await until(() => last('startCentcom'), 'Commander startup missing'); assert.deepEqual(last('startCentcom'), ['startCentcom']);
   failure = 'submit'; await page.getByRole('button', { name: 'Fleet SitRep & Readiness Brief', exact: true }).click(); await page.getByRole('alert').filter({ hasText: 'Commander request refused' }).waitFor(); failure = '';
@@ -188,7 +158,7 @@ async function commanderDraft(page) {
   const initial = { config: centcomDefaults('alpha'), session: null, status: 'idle', costUsd: 0, costKnown: true, directives: [], automations: [], auditLog: [] };
   let pending;
   handlers.set('centcomState', () => new Promise((resolve, reject) => { pending = { resolve, reject }; }));
-  handlers.set('configureCentcom', async (config) => ({ ...initial, config: validateConfig(config) }));
+  handlers.set('configureCentcom', async (config) => ({ ...initial, config: structuredClone(config) }));
   await mount(page, 'centcom', { settings: settings() }); await until(() => pending, 'Initial commander request missing');
   const live = { ...initial, config: { ...initial.config, model: 'event-model' }, status: 'running', costUsd: 3 };
   await page.evaluate((state) => window.qaEmit('onCentcomState', state), live);
@@ -245,9 +215,9 @@ async function peerSettings(page) {
 async function projectOrders(page) {
   let current = settings(), failure = '', ready = false;
   const revision = 'b'.repeat(64);
-  handlers.set('saveSettings', async (input) => { if (failure === 'save') throw Error('Order save refused'); current = validateSettings(input); });
+  handlers.set('saveSettings', async (input) => { if (failure === 'save') throw Error('Order save refused'); current = structuredClone(input); });
   handlers.set('previewOpOrder', async () => ({ ready, revision, unsupported: ready ? [] : ['Provider conversion requires review'], changes: [{ path: 'AGENTS.md', status: ready ? 'changed' : 'conflict', diff: 'Reviewed fixture diff', reason: ready ? '' : 'Fixture conflict' }] }));
-  handlers.set('enrollOpOrder', async (order, reviewed) => { assert.equal(reviewed, revision); if (failure === 'apply') throw Error('Reviewed order changed'); return current = validateSettings({ ...current, opOrders: [...(current.opOrders || []).filter((item) => item.id !== order.id), { ...order, enabled: true }] }); });
+  handlers.set('enrollOpOrder', async (order, reviewed) => { assert.equal(reviewed, revision); if (failure === 'apply') throw Error('Reviewed order changed'); return current = structuredClone({ ...current, opOrders: [...(current.opOrders || []).filter((item) => item.id !== order.id), { ...order, enabled: true }] }); });
   await mount(page, 'settings', { settings: current }); await page.getByRole('button', { name: 'OpOrders', exact: true }).click(); await page.getByText('Create an OpOrder to enroll a project.', { exact: true }).waitFor(); await page.getByRole('button', { name: 'Add OpOrder', exact: true }).click();
   await page.getByLabel(/^Host/).selectOption('beta'); await page.getByLabel('Remote Git worktree root', { exact: true }).fill('/fixture/repository'); await page.getByLabel(/^Shared instructions/).fill('Shared fixture guidance');
   await page.getByLabel(/^Claude override/).fill('Claude fixture'); await page.getByLabel(/^Antigravity override/).fill('Antigravity fixture'); await page.getByLabel(/^Codex-only override/).fill('Unsupported override');
@@ -264,179 +234,6 @@ async function projectOrders(page) {
   await page.getByRole('button', { name: 'Remove', exact: true }).click(); await page.getByText('Create an OpOrder to enroll a project.', { exact: true }).waitFor(); assert.deepEqual(current.opOrders, []); await close(page);
 }
 
-async function onboarding(page) {
-  const local = { id: 'local', kind: 'local', name: 'This computer', target: 'localhost', port: 22, enabled: true, autoForward: false };
-  const remote = { id: 'ssh-alpha', kind: 'ssh', name: 'Alpha alias', target: 'alpha', port: 2222, enabled: true, autoForward: false };
-  let failed = false, saved, completed = false;
-  const report = (host) => ({ host, tmux: { status: 'ok', detail: 'tmux 3.4' }, python: { status: 'ok', version: '3.11.8' }, providers: [
-    { id: 'codex', commands: ['codex'], status: 'present', path: '/usr/bin/codex' },
-    { id: 'claude', commands: ['claude', 'claude3'], status: 'missing', path: null },
-    { id: 'antigravity', commands: ['agy'], status: 'missing', path: null },
-    { id: 'opencode', commands: ['opencode'], status: 'present', path: '/usr/bin/opencode' },
-  ] });
-  handlers.set('discoverOnboarding', async () => ({ local, hosts: [remote], omitted: 0 }));
-  handlers.set('verifyOnboarding', async (hosts) => hosts.map((host) => failed && host.id === remote.id ? { ...report(host), error: 'unknown host key' } : report(host)));
-  handlers.set('saveSettings', async (input) => { saved = input; return input; });
-  handlers.set('completeOnboarding', async () => { completed = true; });
-  const props = { settings: settings() };
-  await mount(page, 'onboarding', props);
-  await page.getByText(/tmux: ready/).first().waitFor();
-  await page.getByText(/codex found/).first().waitFor();
-  await page.screenshot({ path: path.join(directory, 'onboarding-ready.png') });
-  failed = true;
-  await page.getByRole('button', { name: 'Check again', exact: true }).click();
-  await page.getByRole('alert').filter({ hasText: 'unknown host key' }).waitFor();
-  await page.screenshot({ path: path.join(directory, 'onboarding-failed.png') });
-  failed = false;
-  await page.getByRole('button', { name: 'Check again', exact: true }).click();
-  await page.getByText(/tmux: ready/).first().waitFor();
-  await page.getByRole('button', { name: 'Finish setup', exact: true }).click();
-  await page.getByText('Dialog closed', { exact: true }).waitFor();
-  assert.ok(saved.hosts.some((host) => host.target === 'alpha' && host.port === 2222));
-  await mount(page, 'onboarding', props);
-  await page.getByRole('button', { name: 'Skip for now', exact: true }).click();
-  await page.getByText('Dialog closed', { exact: true }).waitFor();
-  assert.equal(completed, true);
-}
-
-async function onboardingEdges(page) {
-  const local = { id: 'local', kind: 'local', name: 'This computer', target: 'localhost', port: 22, enabled: true, autoForward: false };
-  const remote = { id: 'ssh-alpha', kind: 'ssh', name: 'Alpha', target: 'alpha', port: 2222, enabled: true, autoForward: false };
-  const deferred = () => { let resolve, reject; const promise = new Promise((res, rej) => { resolve = res; reject = rej; }); return { promise, resolve, reject }; };
-  let discoveryHosts = [remote], discoveryError = '', verifyError = '', saveError = '', completeError = '';
-  let discoveryGate, verifyGate, reportPatch = {};
-  const report = (host, patch = {}) => ({
-    host,
-    tmux: { status: 'ok', detail: 'tmux 3.4', ...(patch.tmux || {}) },
-    python: { status: 'ok', version: '3.11.8', ...(patch.python || {}) },
-    providers: patch.providers || [{ id: 'codex', commands: ['codex'], status: 'present', path: '/usr/bin/codex' }],
-  });
-  handlers.set('discoverOnboarding', async () => {
-    if (discoveryError) throw Error(discoveryError);
-    if (discoveryGate) return discoveryGate.promise;
-    return { local, hosts: discoveryHosts, omitted: Math.max(0, discoveryHosts.length - 29) };
-  });
-  handlers.set('verifyOnboarding', async (hosts) => {
-    if (verifyError) throw Error(verifyError);
-    if (verifyGate) return verifyGate.promise;
-    return hosts.map((host) => report(host, reportPatch));
-  });
-  handlers.set('saveSettings', async (input) => { if (saveError) throw Error(saveError); return input; });
-  handlers.set('completeOnboarding', async () => { if (completeError) throw Error(completeError); return true; });
-  const props = { settings: settings() };
-  const settle = () => page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
-  const mountReady = async (custom = props) => { await mount(page, 'onboarding', custom); await page.getByText(/tmux: ready/).first().waitFor(); };
-
-  discoveryHosts = [];
-  await mountReady();
-  assert.equal(await page.getByRole('checkbox', { name: 'Use This computer' }).isChecked(), true);
-  await close(page);
-  discoveryHosts = [remote];
-
-  reportPatch = { tmux: { detail: '' }, python: { version: null, status: 'unsupported' }, providers: [{ id: 'codex', commands: ['codex'], status: 'degraded', path: null }] };
-  await mountReady();
-  await page.getByText('tmux: ready', { exact: true }).first().waitFor();
-  await page.getByText(/Python: needs Python 3\.10\+ · needs Python 3\.10\+/).first().waitFor();
-  await page.getByText(/codex degraded/).first().waitFor();
-  await close(page);
-  reportPatch = {};
-
-  discoveryHosts = Array.from({ length: 30 }, (_, index) => ({ ...remote, id: `ssh-alias-${index}`, target: `alias-${index}`, name: `Alias ${index}` }));
-  const capBefore = calls.length;
-  await mountReady();
-  await page.getByText(/Only the first 29 SSH aliases are shown \(1 more not checked\)/).waitFor();
-  const initialCheck = calls.slice(capBefore).findLast((call) => call[0] === 'verifyOnboarding');
-  assert.equal(initialCheck[1].length, 30, 'Initial discovery verification includes local within the 30-host bound');
-  assert.equal(initialCheck[1][0].kind, 'local');
-  await page.getByRole('button', { name: 'Check again', exact: true }).click();
-  await until(() => calls.slice(capBefore).filter((call) => call[0] === 'verifyOnboarding').length >= 2, 'Check again did not start');
-  await page.waitForFunction(() => [...document.querySelectorAll('button')].some((button) => button.textContent === 'Finish setup' && !button.disabled));
-  const repeatedCheck = calls.slice(capBefore).findLast((call) => call[0] === 'verifyOnboarding');
-  assert.equal(repeatedCheck[1].length, 30, 'Check again uses the same bounded candidates');
-  await close(page);
-  discoveryHosts = [remote];
-
-  await mountReady();
-  verifyError = 'verify refused';
-  await page.getByRole('button', { name: 'Check again', exact: true }).click();
-  await page.getByRole('alert').filter({ hasText: 'verify refused' }).waitFor();
-  verifyError = '';
-  await close(page);
-
-  discoveryError = 'discovery refused';
-  await mount(page, 'onboarding', props);
-  await page.getByRole('alert').filter({ hasText: 'discovery refused' }).waitFor();
-  discoveryError = '';
-  await close(page);
-
-  saveError = 'save refused';
-  await mountReady();
-  await page.getByRole('button', { name: 'Finish setup', exact: true }).click();
-  await page.getByRole('alert').filter({ hasText: 'save refused' }).waitFor();
-  assert.equal(await page.getByRole('button', { name: 'Finish setup', exact: true }).isEnabled(), true);
-  saveError = '';
-  await close(page);
-
-  completeError = 'complete refused';
-  await mountReady();
-  await page.getByRole('button', { name: 'Skip for now', exact: true }).click();
-  await page.getByRole('alert').filter({ hasText: 'complete refused' }).waitFor();
-  completeError = '';
-  await close(page);
-
-  await mountReady();
-  await page.getByRole('checkbox', { name: 'Use Alpha' }).uncheck();
-  await page.getByRole('button', { name: 'Finish setup', exact: true }).click();
-  await page.getByRole('alert').filter({ hasText: 'Select at least one host' }).waitFor();
-  await page.getByRole('checkbox', { name: 'Use Alpha' }).check();
-  await close(page);
-
-  remote.enabled = false;
-  await mountReady({ settings: { ...settings(), hosts: [] } });
-  await page.getByRole('button', { name: 'Finish setup', exact: true }).click();
-  await page.getByRole('alert').filter({ hasText: 'Enable at least one host' }).waitFor();
-  remote.enabled = true;
-  await close(page);
-
-  const existingHosts = Array.from({ length: 30 }, (_, index) => ({ id: `existing-${index}`, kind: 'ssh', name: `Existing ${index}`, target: `existing-${index}`, port: 22, enabled: true, autoForward: false }));
-  const overflowBefore = calls.length;
-  await mountReady({ settings: { ...settings(), hosts: existingHosts } });
-  await page.getByRole('button', { name: 'Finish setup', exact: true }).click();
-  await page.getByRole('alert').filter({ hasText: 'at most 30 hosts' }).waitFor();
-  assert.equal(calls.slice(overflowBefore).some((call) => call[0] === 'saveSettings'), false, 'Overflow is disclosed without dropping existing hosts');
-  await close(page);
-
-  const base = settings();
-  await mountReady({ settings: { ...base, hosts: [{ ...base.hosts[0], target: 'your-ssh-host' }, { ...base.hosts[1], kind: 'local' }, remote] } });
-  await page.getByRole('button', { name: 'Finish setup', exact: true }).click();
-  await page.getByText('Dialog closed', { exact: true }).waitFor();
-
-  let before = calls.length;
-  discoveryGate = deferred();
-  await mount(page, 'onboarding', props);
-  await until(() => calls.slice(before).some((call) => call[0] === 'discoverOnboarding'), 'Discovery did not start');
-  await page.evaluate(() => window.qaUnmount());
-  discoveryGate.resolve({ local, hosts: [remote], omitted: 0 }); discoveryGate = undefined;
-  await settle();
-
-  before = calls.length;
-  verifyGate = deferred();
-  await mount(page, 'onboarding', props);
-  await until(() => calls.slice(before).some((call) => call[0] === 'verifyOnboarding'), 'Verification did not start');
-  await page.getByText('Waiting for prerequisite checks…').first().waitFor();
-  await page.evaluate(() => window.qaUnmount());
-  verifyGate.resolve([report(local), report(remote)]); verifyGate = undefined;
-  await settle();
-
-  before = calls.length;
-  discoveryGate = deferred();
-  await mount(page, 'onboarding', props);
-  await until(() => calls.slice(before).some((call) => call[0] === 'discoverOnboarding'), 'Discovery did not start');
-  await page.evaluate(() => window.qaUnmount());
-  discoveryGate.reject(Error('late discovery')); discoveryGate = undefined;
-  await settle();
-}
-
 (async () => {
   try {
     fs.mkdirSync(directory, { recursive: true });
@@ -445,15 +242,16 @@ async function onboardingEdges(page) {
     server = await createServer({ root: path.resolve(__dirname, '..'), server: { port: 0, host: '127.0.0.1', strictPort: false } }); await server.listen();
     browser = await chromium.launch({ executablePath: process.env.AGENTC2_CHROMIUM || chromium.executablePath(), headless: true, args: ['--no-sandbox'] });
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } }); const page = await context.newPage();
-    stopCoverage = await startBrowserCoverage(page, 'component-ui');
-    page.setDefaultTimeout(process.env.AGENTC2_COVERAGE ? 30000 : 5000); page.on('pageerror', (error) => errors.push(error.message)); page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
+    // Give cold Vite transforms the browser navigation budget, separate from UI assertions.
+    page.setDefaultNavigationTimeout(30000);
+    page.setDefaultTimeout(5000); page.on('pageerror', (error) => errors.push(error.message)); page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
     await page.exposeFunction('invokeBridge', async (name, ...args) => { calls.push([name, ...args]); if (['closed', 'specops', 'externalSettings'].includes(name)) return; if (!handlers.has(name)) throw Error('Unexpected IPC ' + name); return handlers.get(name)(...args); });
     await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/component-ui.html`);
     assert.equal(await page.title(), 'AgentC2 Component QA'); await page.getByRole('button', { name: 'Fixture focus anchor', exact: true }).waitFor();
     assert.equal(await page.locator('vite-error-overlay').count(), 0);
-    await history(page); await configuration(page); await onboarding(page); await onboardingEdges(page); await remoteAccess(page); await peerSettings(page); await projectOrders(page); await commander(page); await commanderDraft(page);
+    await configuration(page); await remoteAccess(page); await peerSettings(page); await projectOrders(page); await commander(page); await commanderDraft(page);
     await page.setViewportSize({ width: 960, height: 800 }); await mount(page, 'settings', { settings: settings() }); await page.screenshot({ path: path.join(directory, 'settings-narrow.png') }); await close(page);
     assert.deepEqual(errors, []);
-    console.log('PASS rendered onboarding discovery/retry/screenshots, history/search cancellation, settings persistence/error recovery, pairing/revocation, exact CENTCOM decisions/configuration/reset confirmation, focus restoration, and narrow layout');
-  } finally { await stopCoverage?.(); await browser?.close(); await server?.close(); }
+    console.log('PASS rendered settings persistence/error recovery, pairing/revocation, exact CENTCOM decisions/configuration/reset confirmation, focus restoration, and narrow layout');
+  } finally { await browser?.close(); await server?.close(); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

@@ -3,10 +3,15 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
 (async () => {
   const calls = [], listeners = new Map(), opened = [], copied = [];
   let links, selection = true, uploadFailure, clipboardFailure, loopResult, confirmLoop = false;
+  const output = [], inputs = new Set();
+  const terminalLinks = require('./helpers/load-renderer.cjs').loadRenderer('terminalLinks.ts', {
+    '@xterm/addon-web-links': { WebLinksAddon: class { constructor(activate) { links = (url) => activate({}, url); } } },
+  });
   class Terminal {
     cols = 100; rows = 30; options = {};
-    loadAddon() {} open() {} resize(cols, rows) { this.cols = cols; this.rows = rows; } write() {} dispose() {}
-    onData() { return { dispose() {} }; }
+    loadAddon() {} open() {} resize(cols, rows) { this.cols = cols; this.rows = rows; } write(value) { output.push(value); } dispose() {}
+    onData(fn) { inputs.add(fn); return { dispose() { inputs.delete(fn); } }; }
+    paste(text) { for (const fn of inputs) fn(text); }
     hasSelection() { return selection; } getSelection() { return 'selected phone text'; }
   }
   class ResizeObserver { observe() {} disconnect() {} }
@@ -15,22 +20,54 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   const client = { on: (name, callback) => { listeners.set(name, callback); return () => listeners.delete(name); }, request: async (name, ...args) => {
     calls.push([name, ...args]);
     if (name === 'terminal:open') return 'handle';
-    if (name === 'terminal:ready') return { text: 'Phone fixture', sequence: 0, state };
+    if (name === 'terminal:ready') {
+      listeners.get('terminal:data')({ id: 'handle', sequence: 1, data: 'pending' });
+      return { text: 'Phone fixture', sequence: 0, state };
+    }
+    if (name === 'terminal:history') return { text: 'First line\nsecond LINE', truncated: false };
     if (name === 'terminal:take') return { ...state, canControl: true };
     if (name === 'image:upload') { if (uploadFailure) throw uploadFailure; return uploadPath; }
     if (name === 'tunnel:open') return 'https://desktop.ts.net:8443/handoff/once';
     if (name === 'loop:review') return loopResult;
   } };
-  const props = { client, session: { id: 'hq-111111111111', key: 'host/tmux:hq-111111111111', title: 'Phone fixture', hostId: 'host', hostName: 'Host', provider: 'codex', canAttach: true }, connected: true, onResume() {}, onRefresh() {} };
+  const props = { client, session: { id: 'hq-111111111111', key: 'host/tmux:hq-111111111111', title: 'Phone fixture', hostId: 'host', hostName: 'Host', provider: 'codex', canAttach: true, canStop: true, canInterrupt: true }, connected: true, onResume() {}, onRefresh() {} };
   const view = phoneComponent('PhoneTerminal.tsx', props, { element: { clientWidth: 390, clientHeight: 400 }, globals: { ResizeObserver }, window: { open: (...args) => opened.push(args), confirm: () => confirmLoop }, modules: {
     '@xterm/xterm': { Terminal }, '@xterm/addon-fit': { FitAddon: class { fit() {} } },
-    '../terminalLinks': { enableTerminalLinks: (_terminal, callback) => { links = callback; } },
+    '../terminalLinks': terminalLinks,
     '../terminalTouch': { enableTerminalTouchScroll: () => () => calls.push(['touchDisposed']) },
     './image': { imagePayload: async () => 'PNGDATA' },
     './clipboard': { readPhoneClipboard: async () => { if (clipboardFailure) throw clipboardFailure; return 'phone clipboard'; }, writePhoneClipboard: async (value) => { if (clipboardFailure) throw clipboardFailure; copied.push(value); } },
   } });
   links('http://localhost:5173'); assert.equal(calls.some(([name]) => name === 'tunnel:open'), false, 'An unbound terminal must not open previews');
   await view.flush();
+  const click = async (label) => { view.button(label).props.onClick(); await view.flush(); };
+  for (const url of ['file:///bad', 'broken']) links(url);
+  assert.equal(calls.some(([name]) => name === 'tunnel:open'), false);
+  for (const [id, sequence] of [['other', 2], ['handle', 1], ['handle', 2]]) {
+    listeners.get('terminal:data')({ id, sequence, data: 'stream' });
+  }
+  assert.deepEqual(output, ['Phone fixture', 'pending', 'stream']);
+  await click('Tab');
+  view.find((node) => node.type === 'textarea').props.onChange({ target: { value: 'first\nsecond' } });
+  view.render();
+  view.find((node) => node.type === 'form').props.onSubmit({ preventDefault() {} });
+  await view.flush();
+  assert.deepEqual(calls.filter(([name]) => name === 'terminal:write').map((call) => call[2]), ['\t', 'first\nsecond', '\r']);
+  assert.equal(view.find((node) => node.type === 'textarea').props.value, '');
+  await click('Find history');
+  view.find((node) => node.props['aria-label'] === 'Find in history').props.onChange({ target: { value: 'line' } });
+  view.render();
+  await click('Previous');
+  assert.equal(view.text(view.find((node) => node.type === 'mark')), 'LINE');
+  await click('Next');
+  assert.equal(view.text(view.find((node) => node.type === 'mark')), 'line');
+  await click('Reload');
+  assert.equal(calls.filter(([name]) => name === 'terminal:history').length, 2);
+  await click('Close history');
+  await click('Interrupt');
+  assert.deepEqual(calls.at(-1), ['interrupt', props.session.id, 'host']);
+  await click('Stop');
+  assert.ok(!calls.some(([name]) => name === 'stop'));
   const image = () => view.find((node) => node.type === 'input' && node.props.type === 'file');
   assert.equal(image().props.disabled, false);
   image().props.onChange({ target: { files: [{}], value: 'chosen' } }); await view.flush(); assert.ok(calls.some(([method, id, data]) => method === 'image:upload' && id === 'handle' && data === 'PNGDATA')); assert.equal(view.find((node) => node.type === 'textarea').props.value, "'/tmp/phone image.png'");
@@ -95,6 +132,15 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   reviewButton().props.onClick(); await view.flush();
   assert.match(view.text(view.tree), /Repeated failure/);
   assert.doesNotMatch(view.text(view.tree), /No current confirmed fault/);
+  view.render(props);
+  await click('Stop');
+  assert.deepEqual(calls.at(-1), ['stop', props.session.id, 'host']);
+  listeners.get('terminal:exit')({ id: 'handle', code: 3 });
+  view.render();
+  assert.match(view.text(view.tree), /connection closed \(3\)/);
+  await click('Detach');
+  assert.equal(inputs.size, 0);
+  assert.match(view.text(view.tree), /Remote sessions keep running/);
   view.close(); assert.ok(calls.some(([name]) => name === 'touchDisposed'));
   console.log('PASS phone terminal image receipts, clipboard, development previews, and scoped Loop Breaker approvals');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

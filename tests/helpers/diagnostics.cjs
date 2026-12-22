@@ -27,16 +27,6 @@ if (directory) {
     context.close = async (...args) => { try { await save(); } finally { await close(...args); } };
     return save;
   }
-  const electronLaunch = playwright._electron.launch.bind(playwright._electron);
-  playwright._electron.launch = async (...args) => {
-    const app = await electronLaunch(...args);
-    const save = await instrument(app.context());
-    const child = app.process();
-    for (const stream of [child.stdout, child.stderr]) stream?.on('data', (chunk) => fs.appendFileSync(path.join(directory, 'electron.log'), chunk));
-    const close = app.close.bind(app);
-    app.close = async (...values) => { try { await save(); } finally { await close(...values); } };
-    return app;
-  };
   for (const type of [playwright.chromium, playwright.firefox, playwright.webkit]) {
     const launch = type.launch.bind(type);
     type.launch = async (...args) => {

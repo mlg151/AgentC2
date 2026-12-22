@@ -5,7 +5,7 @@
   "identifier": "com.agentc2.desktop",
   "bundle": {
     "targets": ["nsis", "app", "dmg"],
-    "windows": { "nsis": { "installerHooks": "nsis/electron-transition.nsh" } },
+    "windows": { "nsis": { "installerHooks": "nsis/previous-install.nsh" } },
     "category": "DeveloperTool",
     "shortDescription": "Manage remote agent sessions over SSH"
   }

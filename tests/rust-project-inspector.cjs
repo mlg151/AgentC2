@@ -31,11 +31,6 @@ assert.equal(mountProjectInspector(async () => {}, () => { throw new Error('read
   const capabilities = JSON.parse(fs.readFileSync(path.join(root, 'crates/desktop/capabilities/terminal.json'), 'utf8'));
   assert(capabilities.permissions.includes('allow-inspect-project'));
   assert(capabilities.permissions.includes('allow-save-project-file'));
-  for (const file of ['electron/main.cjs', 'electron/preload.cjs', 'electron/companion-operations.cjs', 'src/companion/api.ts', 'src/types.ts']) {
-    const text = fs.readFileSync(path.join(root, file), 'utf8');
-    assert(!text.includes('project:inspect') && !text.includes('project:save'), `${file} retains an Electron project RPC`);
-  }
-  assert(!fs.existsSync(path.join(root, 'electron/project-inspector.cjs')));
-  assert(!fs.existsSync(path.join(root, 'electron/project_inspector.py')));
-  console.log('PASS native project inspector invokes Rust commands with permissions and no Electron RPCs');
+  assert.equal(fs.existsSync(path.join(root, 'electron')), false);
+  console.log('PASS native project inspector invokes Rust commands with permissions and no Electron tree');
 })().catch(error => { console.error(error); process.exitCode = 1; });

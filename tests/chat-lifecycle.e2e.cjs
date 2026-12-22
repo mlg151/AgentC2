@@ -7,7 +7,7 @@ const path = require('node:path');
 const { chromium } = require('playwright-core');
 const { createServer } = require('vite');
 const { poll: until } = require('./helpers/poll.cjs');
-const { contract } = require('../electron/chat-protocol.cjs');
+const { contract } = require('./helpers/chat-contract.cjs');
 const directory = process.env.AGENTC2_SUITE_ARTIFACTS || fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-chat-lifecycle-'));
 const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-vite-chat-life-'));
 const sessionId = 'chat-0123456789abcdef0123456789abcdef', timestamp = '2026-01-01T00:00:00Z';

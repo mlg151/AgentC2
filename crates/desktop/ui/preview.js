@@ -10,6 +10,9 @@ const loadUpdates = () => import('./updates.js').then(({ installUpdates }) => in
 const loadProjectInspector = workspace => import('./project_inspector.js')
   .then(({ mountProjectInspector }) => mountProjectInspector(invoke, appendSessionTool, workspace))
   .catch((error) => console.error('Could not open native Project inspector:', error));
+const loadOnboarding = workspace => import('./onboarding.js')
+  .then(({ mountOnboarding }) => mountOnboarding(invoke, workspace))
+  .catch((error) => console.error('Could not open desktop onboarding:', error));
 
 // The desktop's ordinary chat entry point: establish or recover the persistent
 // worker on the app's selected host before any chat interaction. The host is
@@ -737,6 +740,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     mountPeerSync(workspace);
     mountExercises(workspace);
     loadProjectInspector(workspace);
+    loadOnboarding(workspace);
     startup.remove();
     loadRemoteAccess();
     loadUpdates();
@@ -806,6 +810,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
   mountPeerSync(workspace);
   mountExercises(workspace);
   loadProjectInspector(workspace);
+  loadOnboarding(workspace);
   startup.remove();
   loadRemoteAccess();
   loadUpdates();

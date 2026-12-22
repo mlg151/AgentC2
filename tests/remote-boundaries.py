@@ -26,7 +26,7 @@ class RemoteBoundaries(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.home = Path(self.directory.name)
         self.scope = {"__name__": "remote_boundary_fixture"}
-        exec_sources(self.scope, ROOT / "electron" / "remote.py")
+        exec_sources(self.scope, ROOT / "workers" / "remote.py")
         self.scope.update(HOME=self.home, HOOK_ROOT=self.home / "hooks")
         self.commands = []
 
@@ -500,9 +500,9 @@ class RemoteBoundaries(unittest.TestCase):
         self.assertTrue(all("kill-session" not in call.args[0] and "stop" not in call.args[0] for call in run.call_args_list))
 
     def test_dispatch_routes_every_request_once_with_required_locks(self):
-        routes = {name: name for name in ("inventory", "github", "health", "chat", "launch_paths", "create", "worktree_list", "worktree_launch", "worktree_archive", "oporder_preview", "oporder_sync", "sitrep_source_preview", "sitrep_target_preview", "exercise_base", "exercise_capabilities", "exercise_inspect", "flash_list", "flash_decide", "diff_files", "artifact_read", "diff_detail", "checkpoint_list", "checkpoint_create", "checkpoint_restore", "cleanup_preview", "cleanup_delete", "centcom_sync", "rename", "history")}
+        routes = {name: name for name in ("inventory", "github", "health", "chat", "launch_paths", "create", "worktree_list", "worktree_launch", "worktree_archive", "oporder_preview", "oporder_sync", "sitrep_source_preview", "sitrep_target_preview", "exercise_base", "exercise_capabilities", "exercise_inspect", "flash_list", "flash_decide", "diff_files", "artifact_read", "diff_detail", "cleanup_preview", "cleanup_delete", "centcom_sync", "rename", "history")}
         routes.update(github="github_request", chat="chat_remote", configure="configure_session", scroll="scroll_session", exercise_target_preview="exercise_target", exercise_promote="exercise_target", diff_hunk="diff_hunk_action", interrupt="managed_action", stop="managed_action", cleanup_hook="cleanup_hook", hook_install="hook_install")
-        locked = {"create", "worktree_launch", "worktree_archive", "oporder_sync", "exercise_promote", "diff_hunk", "checkpoint_create", "checkpoint_restore", "centcom_sync", "cleanup_hook", "hook_install"}
+        locked = {"create", "worktree_launch", "worktree_archive", "oporder_sync", "exercise_promote", "diff_hunk", "centcom_sync", "cleanup_hook", "hook_install"}
         cleanup_lock = self.scope["cleanup_lock"]
         for action, target in routes.items():
             with self.subTest(action=action):
@@ -894,11 +894,11 @@ class RemoteBoundaries(unittest.TestCase):
 
     def test_real_entrypoint_emits_bounded_error_and_success_envelopes(self):
         with patch.object(self.scope["sys"], "argv", ["remote"]), redirect_stdout(io.StringIO()) as out:
-            runpy.run_path(str(ROOT / "electron" / "remote.py"), run_name="__main__")
+            runpy.run_path(str(ROOT / "workers" / "remote.py"), run_name="__main__")
         self.assertEqual(json.loads(out.getvalue()), {"ok": False, "error": "Missing remote request"})
         encoded = base64.b64encode(json.dumps({"action": "launch_paths", "cwd": str(self.home)}).encode()).decode()
         with patch.object(self.scope["sys"], "argv", ["remote", encoded]), redirect_stdout(io.StringIO()) as out:
-            runpy.run_path(str(ROOT / "electron" / "remote.py"), run_name="__main__")
+            runpy.run_path(str(ROOT / "workers" / "remote.py"), run_name="__main__")
         self.assertEqual(json.loads(out.getvalue())["result"], {"cwd": str(self.home), "paths": []})
 
 

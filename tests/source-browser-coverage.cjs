@@ -31,7 +31,7 @@ const { instrumentSourceCoverage } = require('./helpers/source-browser-coverage.
     const save = await instrumentSourceCoverage(context);
     assert.equal(await instrumentSourceCoverage(context), save, 'Instrumentation must remain idempotent');
     realm.exports.reduceChatTimeline(realm.exports.emptyChatTimeline, { events: [], cursor: 0, retainedFrom: 1, pendingRequests: [] });
-    // Electron teardown can remove Playwright bindings while the page and its
+    // Page teardown can remove Playwright bindings while the page and its
     // instrumented source counters remain alive. No counters may be lost.
     delete realm.__agentc2SourceCoverageSink;
     await save();

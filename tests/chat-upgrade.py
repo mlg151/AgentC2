@@ -16,7 +16,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "electron"))
+sys.path.insert(0, str(ROOT / "workers"))
 from chat_journal import Journal
 from chat_remote import CHAT_WORKER_FILES, chat_remote
 from chat_protocol import CONTRACT
@@ -87,7 +87,7 @@ class UpgradeTests(unittest.TestCase):
         self.log = open(Path(self.temp.name) / "worker.log", "w+")
         self.process = subprocess.Popen([sys.executable, __file__, "--serve-legacy", str(self.root)], stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log)
         self.health = poll(lambda: rpc(self.root, request("health")))
-        self.files = {name: (ROOT / "electron" / name).read_text() for name in CHAT_WORKER_FILES}
+        self.files = {name: (ROOT / "workers" / name).read_text() for name in CHAT_WORKER_FILES}
         self.digest = hashlib.sha256(json.dumps(self.files, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
     def tearDown(self):

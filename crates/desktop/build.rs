@@ -10,6 +10,7 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/remote.js");
     println!("cargo:rerun-if-changed=ui/updates.js");
     println!("cargo:rerun-if-changed=ui/project_inspector.js");
+    println!("cargo:rerun-if-changed=ui/onboarding.js");
     println!("cargo:rerun-if-changed=companion-dist");
     #[cfg(feature = "preview")]
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
@@ -45,6 +46,9 @@ fn main() {
             "terminal_previews",
             "inspect_project",
             "save_project_file",
+            "onboarding_discover",
+            "onboarding_verify",
+            "onboarding_complete",
             "overwatch_undock",
             "overwatch_dock",
             "chat_snapshot",

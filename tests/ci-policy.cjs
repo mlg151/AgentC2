@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { check } = require('../scripts/quality-gate.cjs');
 const { validate } = require('../scripts/run-tests.cjs');
-const success = Object.fromEntries(['release-plan', 'desktop', 'electron-macos', 'linux-ssh', 'linux-suites', 'linux-preview', 'linux-cleanup', 'coverage', 'rust-platforms', 'rust-packaged-native', 'android', 'companion-coverage'].map((name) => [name, { result: 'success' }]));
+const success = Object.fromEntries(['release-plan', 'desktop', 'linux-ssh', 'linux-suites', 'linux-preview', 'linux-cleanup', 'coverage', 'rust-platforms', 'rust-packaged-native', 'android', 'companion-coverage'].map((name) => [name, { result: 'success' }]));
 assert.doesNotThrow(() => check(success));
 for (const name of Object.keys(success)) {
   for (const result of ['failure', 'cancelled', 'skipped', 'pending', undefined]) assert.throws(() => check({ ...success, [name]: { result } }));
@@ -18,11 +18,6 @@ assert.doesNotThrow(() => check(rustSuccess, { rust: true }));
 assert.doesNotThrow(() => check({ ...success, [linux]: { result: 'skipped' }, [mac]: { result: 'skipped' } }));
 assert.throws(() => check(success, { rust: true }), /rust-linux-candidate: missing/);
 assert.throws(() => check({ ...rustSuccess, [mac]: { result: 'skipped' } }, { rust: true }), /rust-macos-candidate: skipped/);
-const rustWithoutLegacy = { ...rustSuccess }; delete rustWithoutLegacy['electron-macos'];
-assert.doesNotThrow(() => check(rustWithoutLegacy, { rust: true }));
-assert.doesNotThrow(() => check({ ...rustSuccess, 'electron-macos': { result: 'skipped' } }, { rust: true }));
-const legacyWithoutMac = { ...success }; delete legacyWithoutMac['electron-macos'];
-assert.throws(() => check(legacyWithoutMac), /electron-macos: missing/);
 assert.throws(() => check(rustSuccess, { rust: true, partial: true }), /every desktop target/);
 assert.throws(() => check({ ...rustSuccess, [linux]: { result: 'failure' } }), /rust-linux-candidate: failure/);
 const runGate = ({ needs, rust, partial }) => spawnSync(process.execPath, [path.resolve(__dirname, '../scripts/quality-gate.cjs')], {
@@ -50,24 +45,6 @@ try {
   assert.throws(() => validate(directory, { suites: [], nested: {}, optional: {} }), /Unregistered test entrypoint/);
 } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 console.log('PASS gate rejects non-success and missing dependencies; inventory rejects unregistered tests');
-// Reproduce the old Windows CI skip without needing a Windows host or WSL.
-const missingWsl = spawnSync(process.execPath, ['-e', `
-  Object.defineProperty(process, 'platform', { value: 'win32' });
-  process.env.CI = 'true';
-  const Module = require('node:module');
-  const original = Module._load;
-  Module._load = function(id, ...args) {
-    if (id === 'node:child_process') return { execFileSync() { throw Error('WSL prerequisite fixture unavailable'); } };
-    if (id === 'playwright-core') return {};
-    if (id === '../electron/config.cjs') return {};
-    if (id === '../electron/local.cjs') return { localCommand() { return { binary: 'wsl.exe', args: [] }; } };
-    return original.call(this, id, ...args);
-  };
-  require('./tests/windows-local.e2e.cjs');
-`], { cwd: path.resolve(__dirname, '..'), encoding: 'utf8' });
-assert.equal(missingWsl.status, 1, missingWsl.stdout + missingWsl.stderr);
-assert.match(missingWsl.stderr, /WSL prerequisite fixture unavailable/);
-console.log('PASS unavailable WSL prerequisites fail even with CI=true');
 const workflow = require('js-yaml').load(fs.readFileSync(path.join(__dirname, '../.github/workflows/desktop.yml'), 'utf8'));
 assert.equal(workflow.jobs['quality-gate'].if, 'always()');
 assert.deepEqual([...workflow.jobs['quality-gate'].needs].sort(), Object.keys(rustSuccess).sort());
@@ -130,8 +107,8 @@ for (const job of [suites, preview]) {
   assert.equal(diagnostics.with['retention-days'], 14);
 }
 assert.ok(suites.steps.some(step => step.with?.name === 'Coverage-${{ matrix.shard }}'));
-for (const [shard, command] of [['linux-chat', 'linux-chat'], ['linux-ui', 'linux-web'], ['linux-ui', 'test-linux-ssh.sh']]) {
-  assert.ok(suites.steps.some(step => step.if === `matrix.shard == '${shard}'` && step.run?.includes(command)));
+for (const [shard, command] of [['linux-chat', 'linux-chat'], ['linux-ui', 'linux-web']]) {
+  assert.ok(suites.steps.some(step => step.if === `matrix.shard == '${shard}'` && step.run?.includes('node scripts/run-tests.cjs ' + command)));
 }
 assert.ok(preview.steps.some(step => step.uses?.startsWith('actions/download-artifact@') && step.with.name === 'Rust-Packages-linux-x64'));
 assert.ok(preview.steps.some(step => step.run?.includes('sha256sum -c SHA256SUMS.txt')));
@@ -150,6 +127,8 @@ for (const name of ['desktop', 'linux-ssh', 'linux-suites', 'linux-cleanup']) {
   assert.ok(job.steps.some((step) => step.uses?.startsWith('actions/upload-artifact@') && step.with?.name?.startsWith('Coverage-') && step.with['if-no-files-found'] === 'error' && step.with['retention-days'] === 14));
 }
 for (const name of ['desktop', 'linux-ssh', 'linux-suites', 'linux-cleanup', 'coverage']) assert.ok(workflow.jobs[name].steps.some((step) => step.uses === 'actions/setup-python@v7.1.0' && step.with['python-version'] === '3.11'), 'Native collectors must use an explicit compatible Python interpreter');
-assert.ok(workflow.jobs.desktop.steps.some((step) => step.env?.AGENTC2_COVERAGE === '0' && step.run === 'npm run build'), 'Published packages must retain the optimized production build');
+assert.ok(workflow.jobs['rust-packaged-native'].steps.some(step => step.run?.includes('setup-windows-wsl.ps1')));
+assert.ok(workflow.jobs.desktop.steps.some(step => step.run === 'npm run test:ci'));
+assert.ok(!workflow.jobs['rust-linux-candidate'].env?.AGENTC2_COVERAGE);
 console.log('PASS all six native coverage shards feed the required complete coverage gate while release packages retain optimized builds');
 assert.match(workflow.jobs['companion-coverage'].steps.find((step) => step.name === 'Enforce coverage gate').env.RELEASE_BUILD, /refs\/heads\/main/, 'Main releases must compare changed coverage against the prior release tag');
