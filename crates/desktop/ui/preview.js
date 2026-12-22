@@ -74,6 +74,10 @@ window.agentc2Worktree = {
   checkpoints: (payload) => invoke('worktree_checkpoints', { payload }).then(JSON.stringify),
   createCheckpoint: (payload) => invoke('worktree_checkpoint_create', { payload }).then(JSON.stringify),
   restoreCheckpoint: (payload) => invoke('worktree_checkpoint_restore', { payload }).then(JSON.stringify),
+  exercise: (payload) => {
+    const { action, input } = JSON.parse(payload);
+    return invoke('exercise_tool', { action, input }).then(JSON.stringify);
+  },
 };
 
 window.agentc2Chat = {
