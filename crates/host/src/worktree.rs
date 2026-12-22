@@ -27,8 +27,10 @@ use std::{
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+use chrono::{DateTime, SecondsFormat, Utc};
 
 use rustix::{
     fs::{FlockOperation, Mode, OFlags, flock, open, openat},
@@ -58,6 +60,7 @@ const LONG_TIMEOUT: Duration = Duration::from_secs(30);
 const SHORT_TIMEOUT: Duration = Duration::from_secs(5);
 const STDERR_LIMIT: usize = 8192;
 const HUNK_APPLY_LIMIT: usize = 10_000;
+const CHECKPOINT_SUBJECT: &str = "AgentC2 checkpoint: ";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -137,6 +140,26 @@ fn run_capped(
     stdout_limit: usize,
     stderr_limit: usize,
 ) -> io::Result<Outcome> {
+    run_capped_env(
+        program,
+        args,
+        stdin,
+        timeout,
+        stdout_limit,
+        stderr_limit,
+        &[],
+    )
+}
+
+fn run_capped_env(
+    program: Program<'_>,
+    args: &[&OsStr],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    stdout_limit: usize,
+    stderr_limit: usize,
+    env: &[(&OsStr, &OsStr)],
+) -> io::Result<Outcome> {
     let sandbox = matches!(program, Program::Git(Some(_)));
     let mut command = match program {
         Program::Git(Some(sandbox)) => sandbox.command(),
@@ -159,6 +182,9 @@ fn run_capped(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (key, value) in env {
+        command.env(key, value);
+    }
     let mut child = command.spawn()?;
     if let Some(data) = stdin {
         let data = data.to_vec();
@@ -247,8 +273,25 @@ fn run_capped(
 /// The deployed `run`: a missing binary or a timeout never raises; it reads
 /// back as exit code 127/124 with a message on stderr.
 fn run_tolerant(program: Program<'_>, args: &[&str], timeout: Duration) -> (i32, Vec<u8>, Vec<u8>) {
+    run_tolerant_env(program, args, timeout, &[])
+}
+
+fn run_tolerant_env(
+    program: Program<'_>,
+    args: &[&str],
+    timeout: Duration,
+    env: &[(&OsStr, &OsStr)],
+) -> (i32, Vec<u8>, Vec<u8>) {
     let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
-    match run_capped(program, &args, None, timeout, 2 * 1024 * 1024, STDERR_LIMIT) {
+    match run_capped_env(
+        program,
+        &args,
+        None,
+        timeout,
+        2 * 1024 * 1024,
+        STDERR_LIMIT,
+        env,
+    ) {
         Ok(Outcome::Done {
             code,
             stdout,
@@ -275,7 +318,16 @@ fn run_tolerant(program: Program<'_>, args: &[&str], timeout: Duration) -> (i32,
 /// The deployed `worktree_git`: trimmed stdout on success, and on failure the
 /// first 500 characters of stderr (or stdout) as the error.
 fn git(program: Program<'_>, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let (code, stdout, stderr) = run_tolerant(program, args, timeout);
+    git_env(program, args, timeout, &[])
+}
+
+fn git_env(
+    program: Program<'_>,
+    args: &[&str],
+    timeout: Duration,
+    env: &[(&OsStr, &OsStr)],
+) -> Result<String, String> {
+    let (code, stdout, stderr) = run_tolerant_env(program, args, timeout, env);
     if code != 0 {
         let source = if stderr.is_empty() { &stdout } else { &stderr };
         let message = String::from_utf8_lossy(source)
@@ -566,6 +618,40 @@ impl Service {
                 .map_err(|error| format!("SSH Git isolation is unavailable: {error}"))?,
         );
         git(service.git_program(), &["--version"], SHORT_TIMEOUT)?;
+        Ok(service)
+    }
+
+    /// Checkpoint mutations use the same seccomp boundary as review, but
+    /// Landlock grants only the owned checkout, its Git admin/common dirs,
+    /// and this operation's lock directory. The alternate index lives in the
+    /// admin dir, so no broad temporary-directory write is needed.
+    pub(super) fn open_ssh_checkpoint(root: PathBuf, record: &Value) -> Result<Self, String> {
+        let mut service = Self::open_ssh_review(root)?;
+        let path = record
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("This unit has no owned worktree")?;
+        let admin = service.git_directory(path)?;
+        let common = admin
+            .parent()
+            .and_then(|parent| parent.parent())
+            .ok_or("Worktree Git common directory is unavailable")?
+            .to_path_buf();
+        let locks = service.root.join("locks");
+        fs::create_dir_all(&locks)
+            .map_err(|error| format!("Worktree lock directory is unavailable: {error}"))?;
+        let sandbox = service
+            .sandbox
+            .as_ref()
+            .ok_or("SSH checkpoint isolation is unavailable")?
+            .provision(&[
+                Path::new(path),
+                admin.as_path(),
+                common.as_path(),
+                locks.as_path(),
+            ])
+            .map_err(|error| format!("SSH checkpoint isolation is unavailable: {error}"))?;
+        service.sandbox = Some(sandbox);
         Ok(service)
     }
 
@@ -1862,6 +1948,422 @@ impl Service {
             wt::DIFF_LIMIT,
         )?;
         wt::diff_paths(&staged, &changed, &untracked)
+    }
+
+    /// Resolve the launched record and, when its session is active, bind it to
+    /// the exact tmux identity. Checkpoints may also be inspected while the
+    /// session is stopped, but never for an unowned or ambiguous worktree.
+    pub(super) fn checkpoint_unit(&self, payload: &Value) -> Result<Value, String> {
+        let operation_id = payload
+            .get("operationId")
+            .and_then(Value::as_str)
+            .ok_or("Invalid worktree operation ID")?;
+        if !wt::valid_operation_id(operation_id) {
+            return Err("Invalid worktree operation ID".to_owned());
+        }
+        let name = payload
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let record = self
+            .load_record(operation_id)?
+            .filter(|record| {
+                record.get("state") == Some(&json!("launched"))
+                    && record.get("name") == Some(&json!(name))
+            })
+            .ok_or("This unit has no owned worktree")?;
+        let status = self.state(&record, false)?;
+        if status.get("owned").and_then(Value::as_bool) != Some(true) {
+            return Err("Checkpoint requires an owned managed worktree".to_owned());
+        }
+        if status.get("active").and_then(Value::as_bool) == Some(true) {
+            let record_name = record
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let path = record
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !tmux_identity(record_name)?.is_some_and(|id| {
+                tmux_option(&id, "@hq_worktree") == operation_id
+                    && tmux_option(&id, "@hq_cwd") == path
+            }) {
+                return Err(
+                    "Unit/worktree association is unavailable; refresh inventory".to_owned(),
+                );
+            }
+        }
+        Ok(record)
+    }
+
+    fn checkpoint_ref(record: &Value, checkpoint_id: &str) -> Result<String, String> {
+        if !wt::valid_operation_id(checkpoint_id) {
+            return Err("Invalid checkpoint ID".to_owned());
+        }
+        let operation_id = record
+            .get("operationId")
+            .and_then(Value::as_str)
+            .ok_or("Invalid worktree operation ID")?;
+        Ok(format!(
+            "refs/agentc2/checkpoints/{operation_id}/{checkpoint_id}"
+        ))
+    }
+
+    fn checkpoint_id() -> Result<String, String> {
+        let mut bytes = [0u8; 16];
+        fs::File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(&mut bytes))
+            .map_err(|error| format!("Checkpoint ID could not be generated: {error}"))?;
+        Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
+    fn checkpoint_timestamp() -> Result<(String, i64), String> {
+        let duration = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| format!("Checkpoint clock is unavailable: {error}"))?;
+        let seconds = i64::try_from(duration.as_secs())
+            .map_err(|_| "Checkpoint clock is outside the supported range".to_owned())?;
+        let date = DateTime::<Utc>::from_timestamp(seconds, duration.subsec_nanos())
+            .ok_or("Checkpoint clock is outside the supported range")?;
+        Ok((date.to_rfc3339_opts(SecondsFormat::Millis, true), seconds))
+    }
+
+    fn checkpoint_summary(payload: &Value) -> Result<String, String> {
+        let summary = match payload.get("summary") {
+            None | Some(Value::Null) => "Manual checkpoint",
+            Some(Value::String(summary)) => summary,
+            Some(_) => return Err("Invalid checkpoint summary".to_owned()),
+        };
+        let normalized = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+        let normalized = normalized.chars().take(200).collect::<String>();
+        Ok(if normalized.is_empty() {
+            "Manual checkpoint".to_owned()
+        } else {
+            normalized
+        })
+    }
+
+    /// Build a commit with two parents: HEAD and the original index. The
+    /// alternate index captures staged, unstaged, and untracked files without
+    /// changing the user's real index or working tree.
+    fn checkpoint_create_record(&self, record: &Value, summary: &str) -> Result<Value, String> {
+        let path = record
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("This unit has no owned worktree")?;
+        let operation_id = record
+            .get("operationId")
+            .and_then(Value::as_str)
+            .ok_or("Invalid worktree operation ID")?;
+        let head = git(
+            self.git_program(),
+            &["-C", path, "rev-parse", "HEAD"],
+            LONG_TIMEOUT,
+        )?;
+        let index_tree = git(
+            self.git_program(),
+            &["-C", path, "write-tree"],
+            LONG_TIMEOUT,
+        )?;
+        let id = Self::checkpoint_id()?;
+        let temporary = self
+            .git_directory(path)?
+            .join(format!("agentc2-checkpoint-{id}"));
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(|error| format!("Checkpoint index could not be created: {error}"))?;
+        drop(file);
+        let result = (|| -> Result<Value, String> {
+            let index_env = [(OsStr::new("GIT_INDEX_FILE"), temporary.as_os_str())];
+            git_env(
+                self.git_program(),
+                &["-C", path, "read-tree", head.as_str()],
+                LONG_TIMEOUT,
+                &index_env,
+            )?;
+            git_env(
+                self.git_program(),
+                &["-C", path, "add", "-A"],
+                LONG_TIMEOUT,
+                &index_env,
+            )?;
+            let full_tree = git_env(
+                self.git_program(),
+                &["-C", path, "write-tree"],
+                LONG_TIMEOUT,
+                &index_env,
+            )?;
+            let (created_at, _) = Self::checkpoint_timestamp()?;
+            let identity = [
+                (OsStr::new("GIT_AUTHOR_NAME"), OsStr::new("AgentC2")),
+                (
+                    OsStr::new("GIT_AUTHOR_EMAIL"),
+                    OsStr::new("agentc2@localhost"),
+                ),
+                (OsStr::new("GIT_COMMITTER_NAME"), OsStr::new("AgentC2")),
+                (
+                    OsStr::new("GIT_COMMITTER_EMAIL"),
+                    OsStr::new("agentc2@localhost"),
+                ),
+                (
+                    OsStr::new("GIT_AUTHOR_DATE"),
+                    OsStr::new(created_at.as_str()),
+                ),
+                (
+                    OsStr::new("GIT_COMMITTER_DATE"),
+                    OsStr::new(created_at.as_str()),
+                ),
+            ];
+            let index_commit = git_env(
+                self.git_program(),
+                &[
+                    "-C",
+                    path,
+                    "commit-tree",
+                    index_tree.as_str(),
+                    "-p",
+                    head.as_str(),
+                    "-m",
+                    "AgentC2 checkpoint index",
+                ],
+                LONG_TIMEOUT,
+                &identity,
+            )?;
+            let subject = format!("{CHECKPOINT_SUBJECT}{summary}");
+            let commit = git_env(
+                self.git_program(),
+                &[
+                    "-C",
+                    path,
+                    "commit-tree",
+                    full_tree.as_str(),
+                    "-p",
+                    head.as_str(),
+                    "-p",
+                    index_commit.as_str(),
+                    "-m",
+                    subject.as_str(),
+                ],
+                LONG_TIMEOUT,
+                &identity,
+            )?;
+            let reference = Self::checkpoint_ref(record, &id)?;
+            git(
+                self.git_program(),
+                &[
+                    "-C",
+                    path,
+                    "update-ref",
+                    reference.as_str(),
+                    commit.as_str(),
+                ],
+                LONG_TIMEOUT,
+            )?;
+            Ok(json!({
+                "id": id,
+                "operationId": operation_id,
+                "createdAt": created_at,
+                "summary": summary,
+                "commit": commit,
+            }))
+        })();
+        let _ = fs::remove_file(&temporary);
+        result
+    }
+
+    pub fn create_checkpoint(&self, payload: &Value) -> Result<Value, String> {
+        let operation_id = payload
+            .get("operationId")
+            .and_then(Value::as_str)
+            .ok_or("Invalid worktree operation ID")?;
+        if !wt::valid_operation_id(operation_id) {
+            return Err("Invalid worktree operation ID".to_owned());
+        }
+        self.with_lock(operation_id, || {
+            let record = self.checkpoint_unit(payload)?;
+            let summary = Self::checkpoint_summary(payload)?;
+            self.checkpoint_create_record(&record, &summary)
+        })
+    }
+
+    pub fn checkpoints(&self, payload: &Value) -> Result<Value, String> {
+        let operation_id = payload
+            .get("operationId")
+            .and_then(Value::as_str)
+            .ok_or("Invalid worktree operation ID")?;
+        if !wt::valid_operation_id(operation_id) {
+            return Err("Invalid worktree operation ID".to_owned());
+        }
+        self.with_lock(operation_id, || {
+            let record = self.checkpoint_unit(payload)?;
+            let path = record
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("This unit has no owned worktree")?;
+            let prefix = format!("refs/agentc2/checkpoints/{operation_id}/");
+            let output = git(
+                self.git_program(),
+                &[
+                    "-C",
+                    path,
+                    "for-each-ref",
+                    "--format=%(refname)%00%(objectname)%00%(committerdate:unix)%00%(subject)",
+                    prefix.as_str(),
+                ],
+                LONG_TIMEOUT,
+            )?;
+            let mut entries = Vec::new();
+            for line in output.lines() {
+                let fields = line.split('\0').collect::<Vec<_>>();
+                if fields.len() != 4 {
+                    continue;
+                }
+                let Some(id) = fields[0].strip_prefix(&prefix) else {
+                    continue;
+                };
+                if !wt::valid_operation_id(id) || !fields[3].starts_with(CHECKPOINT_SUBJECT) {
+                    continue;
+                }
+                let Ok(timestamp) = fields[2].parse::<i64>() else {
+                    continue;
+                };
+                let Some(date) = DateTime::<Utc>::from_timestamp(timestamp, 0) else {
+                    continue;
+                };
+                let item = json!({
+                    "id": id,
+                    "operationId": operation_id,
+                    "createdAt": date.to_rfc3339_opts(SecondsFormat::Millis, true),
+                    "summary": &fields[3][CHECKPOINT_SUBJECT.len()..],
+                    "commit": fields[1],
+                });
+                entries.push((timestamp, id.to_owned(), item));
+            }
+            entries.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+            Ok(Value::Array(
+                entries
+                    .into_iter()
+                    .take(100)
+                    .map(|(_, _, item)| item)
+                    .collect(),
+            ))
+        })
+    }
+
+    pub fn restore_checkpoint(&self, payload: &Value) -> Result<Value, String> {
+        let operation_id = payload
+            .get("operationId")
+            .and_then(Value::as_str)
+            .ok_or("Invalid worktree operation ID")?;
+        if !wt::valid_operation_id(operation_id) {
+            return Err("Invalid worktree operation ID".to_owned());
+        }
+        let checkpoint_id = payload
+            .get("checkpointId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !wt::valid_operation_id(checkpoint_id) {
+            return Err("Invalid checkpoint ID".to_owned());
+        }
+        self.with_lock(operation_id, || {
+            let record = self.checkpoint_unit(payload)?;
+            let path = record
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("This unit has no owned worktree")?;
+            let reference = Self::checkpoint_ref(&record, checkpoint_id)?;
+            let commit = git(
+                self.git_program(),
+                &[
+                    "-C",
+                    path,
+                    "rev-parse",
+                    "--verify",
+                    format!("{reference}^{{commit}}").as_str(),
+                ],
+                LONG_TIMEOUT,
+            )?;
+            let subject = git(
+                self.git_program(),
+                &["-C", path, "show", "-s", "--format=%s", commit.as_str()],
+                LONG_TIMEOUT,
+            )?;
+            if !subject.starts_with(CHECKPOINT_SUBJECT) {
+                return Err("Checkpoint ref is not an AgentC2 checkpoint".to_owned());
+            }
+            git(
+                self.git_program(),
+                &[
+                    "-C",
+                    path,
+                    "rev-parse",
+                    "--verify",
+                    format!("{commit}^2").as_str(),
+                ],
+                LONG_TIMEOUT,
+            )?;
+            // The safety ref is written before the first destructive Git
+            // command, so even a partial restore remains recoverable.
+            let safety = self.checkpoint_create_record(
+                &record,
+                &format!("Before restore {}", &checkpoint_id[..8]),
+            )?;
+            let safety_id = safety["id"]
+                .as_str()
+                .ok_or("Safety checkpoint ID is invalid")?
+                .to_owned();
+            let safety_commit = safety["commit"]
+                .as_str()
+                .ok_or("Safety checkpoint commit is invalid")?
+                .to_owned();
+            let apply = |commit: &str| -> Result<(), String> {
+                git(
+                    self.git_program(),
+                    &[
+                        "-C",
+                        path,
+                        "restore",
+                        format!("--source={commit}").as_str(),
+                        "--staged",
+                        "--worktree",
+                        ":/",
+                    ],
+                    LONG_TIMEOUT,
+                )?;
+                // Unlike clean -fdx, this preserves ignored files. Files
+                // outside the owned worktree are never passed to Git clean.
+                git(
+                    self.git_program(),
+                    &["-C", path, "clean", "-fd"],
+                    LONG_TIMEOUT,
+                )?;
+                git(
+                    self.git_program(),
+                    &["-C", path, "read-tree", format!("{commit}^2").as_str()],
+                    LONG_TIMEOUT,
+                )?;
+                Ok(())
+            };
+            if let Err(error) = apply(&commit) {
+                return match apply(&safety_commit) {
+                    Ok(()) => Err(format!(
+                        "Restore failed; current work is preserved in safety checkpoint {safety_id}: {error}"
+                    )),
+                    Err(rollback) => Err(format!(
+                        "Restore failed and safety checkpoint {safety_id} could not be reapplied: {rollback}; original error: {error}"
+                    )),
+                };
+            }
+            Ok(json!({
+                "restored": checkpoint_id,
+                "safetyCheckpoint": safety_id,
+                "changed": true,
+            }))
+        })
     }
 
     /// The deployed `diff_files`: the changed-file list without raw bytes.

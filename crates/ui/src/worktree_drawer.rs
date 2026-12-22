@@ -33,6 +33,12 @@ pub struct WorktreeDrawer {
     /// The key of the last rendered scope; a change invalidates an open
     /// confirmation, whose hunk is no longer the one on screen.
     diff_scope_key: RwSignal<String>,
+    checkpoint_items: RwSignal<Vec<Value>>,
+    checkpoint_summary: RwSignal<String>,
+    checkpoint_loading: RwSignal<bool>,
+    checkpoint_busy: RwSignal<bool>,
+    checkpoint_error: RwSignal<String>,
+    checkpoint_confirm: RwSignal<String>,
     worktree_api: RwSignal<Option<crate::WorktreeApi>>,
     /// Bumped by command dispatch to request a toggle. Command execution
     /// must stay `Copy` to be shared by every key path, so the toggle is
@@ -61,6 +67,12 @@ impl WorktreeDrawer {
             diff_error: RwSignal::new(String::new()),
             diff_snapshot: RwSignal::new(None),
             diff_scope_key: RwSignal::new(String::new()),
+            checkpoint_items: RwSignal::new(Vec::new()),
+            checkpoint_summary: RwSignal::new(String::new()),
+            checkpoint_loading: RwSignal::new(false),
+            checkpoint_busy: RwSignal::new(false),
+            checkpoint_error: RwSignal::new(String::new()),
+            checkpoint_confirm: RwSignal::new(String::new()),
             toggle_request: RwSignal::new(0),
         };
         drawer.spawn_loop(selection, inventory);
@@ -92,6 +104,11 @@ impl WorktreeDrawer {
             self.diff_confirm.set(String::new());
             self.diff_snapshot.set(None);
             self.diff_scope_key.set(String::new());
+            self.checkpoint_items.set(Vec::new());
+            self.checkpoint_summary.set(String::new());
+            self.checkpoint_loading.set(false);
+            self.checkpoint_error.set(String::new());
+            self.checkpoint_confirm.set(String::new());
             self.diff_generation.update(|generation| *generation += 1);
         }
     }
@@ -120,6 +137,10 @@ impl WorktreeDrawer {
         let diff_error = self.diff_error;
         let diff_snapshot = self.diff_snapshot;
         let diff_scope_key = self.diff_scope_key;
+        let checkpoint_items = self.checkpoint_items;
+        let checkpoint_loading = self.checkpoint_loading;
+        let checkpoint_error = self.checkpoint_error;
+        let checkpoint_confirm = self.checkpoint_confirm;
         Effect::new(move |_| {
             selection.track();
             if open.get_untracked() {
@@ -128,6 +149,10 @@ impl WorktreeDrawer {
                 diff_detail.set(None);
                 diff_confirm.set(String::new());
                 diff_snapshot.set(None);
+                checkpoint_items.set(Vec::new());
+                checkpoint_loading.set(true);
+                checkpoint_error.set(String::new());
+                checkpoint_confirm.set(String::new());
                 diff_generation.update(|generation| *generation += 1);
             }
         });
@@ -281,6 +306,29 @@ impl WorktreeDrawer {
                                 diff_scope_key.set(scope_key);
                                 diff_snapshot.set(Some((scope.clone(), file_id.clone())));
                                 diff_error.set(String::new());
+                                checkpoint_loading.set(true);
+                                let checkpoint_result = if api.checkpoints.is_some() {
+                                    Some(api.call(6, &scope).await)
+                                } else {
+                                    None
+                                };
+                                if diff_generation.get_untracked() != generation
+                                    || !open.get_untracked()
+                                {
+                                    return;
+                                }
+                                match checkpoint_result {
+                                    Some(Ok(value)) => {
+                                        checkpoint_items
+                                            .set(value.as_array().cloned().unwrap_or_default());
+                                        checkpoint_error.set(String::new());
+                                    }
+                                    Some(Err(error)) => checkpoint_error.set(error),
+                                    None => {}
+                                }
+                                checkpoint_loading.set(false);
+                            } else {
+                                checkpoint_loading.set(false);
                             }
                             diff_files.set(listed);
                             diff_file_id.set(file_id);
@@ -299,6 +347,7 @@ impl WorktreeDrawer {
                             diff_error.set(error);
                             diff_stale.set(true);
                             diff_loading.set(false);
+                            checkpoint_loading.set(false);
                         }
                     }
                     delay = crate::worktree_ui::refresh_delay_ms(successful, delay);
@@ -324,6 +373,12 @@ impl WorktreeDrawer {
             diff_generation,
             diff_snapshot,
             diff_scope_key: _,
+            checkpoint_items,
+            checkpoint_summary,
+            checkpoint_loading,
+            checkpoint_busy,
+            checkpoint_error,
+            checkpoint_confirm,
             toggle_request: _,
         } = self;
         let artifact = RwSignal::new(None::<(u64, Value, String)>);
@@ -338,7 +393,19 @@ impl WorktreeDrawer {
                         let loading = diff_loading.get();
                         let busy = diff_busy.get();
                         let error = diff_error.get();
+                        let checkpoints = checkpoint_items.get();
+                        let checkpoint_is_loading = checkpoint_loading.get();
+                        let checkpoint_is_busy = checkpoint_busy.get();
+                        let checkpoint_failure = checkpoint_error.get();
+                        let confirm_checkpoint = checkpoint_confirm.get();
                         let api = worktree_api.get_untracked();
+                        let checkpoint_supported = api.as_ref().is_some_and(|api| {
+                            api.checkpoints.is_some()
+                                && api.create_checkpoint.is_some()
+                                && api.restore_checkpoint.is_some()
+                        });
+                        let checkpoint_create_api = api.clone();
+                        let checkpoint_restore_api = api.clone();
                         let selected_path = files
                             .iter()
                             .find(|entry| {
@@ -557,6 +624,65 @@ impl WorktreeDrawer {
                                         }.into_any(),
                                     }}
                                 </div>
+                                {if checkpoint_supported {
+                                    view! {
+                                        <section class="checkpoint-timeline" aria-label="Worktree checkpoints">
+                                            <div class="checkpoint-heading"><strong>"CHECKPOINTS"</strong><span>{checkpoints.len()}</span></div>
+                                            <div class="checkpoint-actions">
+                                                <input type="text" aria-label="Checkpoint summary" maxlength="200"
+                                                    placeholder="Before agent turn" disabled=checkpoint_is_busy
+                                                    prop:value=move || checkpoint_summary.get()
+                                                    on:input=move |event| checkpoint_summary.set(event_target_value(&event)) />
+                                                <button type="button" disabled=checkpoint_is_busy
+                                                    on:click=move |_| {
+                                                        if let Some(api) = checkpoint_create_api.clone() {
+                                                            checkpoint_create(api, diff_snapshot, checkpoint_summary, checkpoint_busy, checkpoint_error, diff_generation);
+                                                        }
+                                                    }>{if checkpoint_is_busy { "Working…" } else { "Create checkpoint" }}</button>
+                                            </div>
+                                            {if !checkpoint_failure.is_empty() {
+                                                view! { <p class="diff-error" role="alert">{checkpoint_failure}</p> }.into_any()
+                                            } else { ().into_any() }}
+                                            {if checkpoint_is_loading {
+                                                view! { <p role="status">"Loading checkpoints…"</p> }.into_any()
+                                            } else if checkpoints.is_empty() {
+                                                view! { <p>"No checkpoints yet."</p> }.into_any()
+                                            } else {
+                                                view! { <ul>{checkpoints.into_iter().map(|item| {
+                                                    let id = item.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+                                                    let created_at = item.get("createdAt").and_then(Value::as_str).unwrap_or_default().to_owned();
+                                                    let summary = item.get("summary").and_then(Value::as_str).unwrap_or_default().to_owned();
+                                                    let item_api = checkpoint_restore_api.clone();
+                                                    view! {
+                                                        <li data-checkpoint-id=id.clone()>
+                                                            <div><time datetime=created_at.clone()>{created_at.clone()}</time><strong>{summary}</strong></div>
+                                                            {if confirm_checkpoint == id.as_str() {
+                                                                view! { <span role="status">
+                                                                    "Restore this checkpoint? Current work is saved first; the managed session stays running. "
+                                                                    <button type="button" disabled=checkpoint_is_busy on:click={
+                                                                        let id = id.clone();
+                                                                        let item_api = item_api.clone();
+                                                                        move |_| {
+                                                                            if let Some(api) = item_api.clone() {
+                                                                                checkpoint_restore(api, diff_snapshot, id.clone(), checkpoint_busy, checkpoint_error, checkpoint_confirm, diff_generation);
+                                                                            }
+                                                                        }
+                                                                    }>"Confirm restore"</button>
+                                                                    <button type="button" on:click=move |_| checkpoint_confirm.set(String::new())>"Cancel"</button>
+                                                                </span> }.into_any()
+                                                            } else {
+                                                                view! { <button type="button" disabled=checkpoint_is_busy on:click={
+                                                                    let id = id.clone();
+                                                                    move |_| checkpoint_confirm.set(id.clone())
+                                                                }>"Restore checkpoint"</button> }.into_any()
+                                                            }}
+                                                        </li>
+                                                    }
+                                                }).collect_view()}</ul> }.into_any()
+                                            }}
+                                        </section>
+                                    }.into_any()
+                                } else { ().into_any() }}
                                 {if !error.is_empty() {
                                     view! { <p class="diff-error" role="status">{error}</p> }.into_any()
                                 } else {
@@ -567,6 +693,62 @@ impl WorktreeDrawer {
         })
         }
     }
+}
+
+fn checkpoint_create(
+    api: crate::WorktreeApi,
+    snapshot: RwSignal<Option<(Value, String)>>,
+    summary: RwSignal<String>,
+    busy: RwSignal<bool>,
+    error: RwSignal<String>,
+    generation: RwSignal<u64>,
+) {
+    busy.set(true);
+    error.set(String::new());
+    let Some((mut payload, _)) = snapshot.get_untracked() else {
+        busy.set(false);
+        error.set("The review is still loading; refresh before creating a checkpoint".into());
+        return;
+    };
+    payload["summary"] = serde_json::json!(summary.get_untracked());
+    spawn_local(async move {
+        match api.call(7, &payload).await {
+            Ok(_) => {
+                summary.set(String::new());
+                generation.update(|generation| *generation += 1);
+            }
+            Err(message) => error.set(message),
+        }
+        busy.set(false);
+    });
+}
+
+fn checkpoint_restore(
+    api: crate::WorktreeApi,
+    snapshot: RwSignal<Option<(Value, String)>>,
+    checkpoint_id: String,
+    busy: RwSignal<bool>,
+    error: RwSignal<String>,
+    confirm: RwSignal<String>,
+    generation: RwSignal<u64>,
+) {
+    busy.set(true);
+    error.set(String::new());
+    let Some((mut payload, _)) = snapshot.get_untracked() else {
+        busy.set(false);
+        error.set("The review is still loading; refresh before restoring a checkpoint".into());
+        return;
+    };
+    payload["checkpointId"] = serde_json::json!(checkpoint_id);
+    spawn_local(async move {
+        match api.call(8, &payload).await {
+            Ok(_) => confirm.set(String::new()),
+            Err(message) => error.set(message),
+        }
+        // A failed restore may already have written its safety checkpoint.
+        generation.update(|generation| *generation += 1);
+        busy.set(false);
+    });
 }
 
 /// The reviewed session: the attachment's roster key names the live session,

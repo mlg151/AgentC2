@@ -213,6 +213,9 @@ fn with_terminal<R: tauri::Runtime>(
             worktree_files,
             worktree_detail,
             worktree_artifact,
+            worktree_checkpoints,
+            worktree_checkpoint_create,
+            worktree_checkpoint_restore,
             cleanup_preview,
             cleanup_execute,
             cleanup_state,
@@ -569,6 +572,45 @@ async fn worktree_artifact(
     worktree_ops::request(
         &preview,
         worktree_ops::Action::Inspect,
+        worktree_payload(&payload)?,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn worktree_checkpoints(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
+    worktree_ops::request(
+        &preview,
+        worktree_ops::Action::Checkpoints,
+        worktree_payload(&payload)?,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn worktree_checkpoint_create(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
+    worktree_ops::request(
+        &preview,
+        worktree_ops::Action::CheckpointCreate,
+        worktree_payload(&payload)?,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn worktree_checkpoint_restore(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
+    worktree_ops::request(
+        &preview,
+        worktree_ops::Action::CheckpointRestore,
         worktree_payload(&payload)?,
     )
     .await

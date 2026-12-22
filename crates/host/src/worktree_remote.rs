@@ -50,6 +50,9 @@ pub enum Action {
     Detail,
     Hunk,
     Inspect,
+    Checkpoints,
+    CheckpointCreate,
+    CheckpointRestore,
 }
 
 impl Action {
@@ -61,6 +64,9 @@ impl Action {
             Self::Detail => "detail",
             Self::Hunk => "hunk",
             Self::Inspect => "inspect",
+            Self::Checkpoints => "checkpoints",
+            Self::CheckpointCreate => "checkpoint-create",
+            Self::CheckpointRestore => "checkpoint-restore",
         }
     }
 
@@ -429,16 +435,28 @@ pub fn serve(version: &str, action: &str, input: impl std::io::Read) -> Value {
             serde_json::from_slice(&bytes).map_err(|_| "Invalid worktree request".to_owned())?;
         match action {
             "archive" | "hunk" => return Err("SSH worktree review is read-only".to_owned()),
-            "list" | "files" | "detail" | "inspect" => {}
+            "list" | "files" | "detail" | "inspect" | "checkpoints" | "checkpoint-create"
+            | "checkpoint-restore" => {}
             _ => return Err("Unsupported SSH worktree action".to_owned()),
         }
         let root = crate::worktree::default_root().ok_or("Worktree storage is unavailable")?;
-        let service = crate::worktree::Service::open_ssh_review(root)?;
+        let service = crate::worktree::Service::open_ssh_review(root.clone())?;
         match action {
             "list" => Ok(Value::Array(service.list_bounded(OUTPUT_LIMIT / 2)?)),
             "files" => service.files(&payload),
             "detail" => service.detail(&payload),
             "inspect" => service.inspect(&payload),
+            "checkpoints" => service.checkpoints(&payload),
+            "checkpoint-create" => {
+                let record = service.checkpoint_unit(&payload)?;
+                crate::worktree::Service::open_ssh_checkpoint(root, &record)?
+                    .create_checkpoint(&payload)
+            }
+            "checkpoint-restore" => {
+                let record = service.checkpoint_unit(&payload)?;
+                crate::worktree::Service::open_ssh_checkpoint(root, &record)?
+                    .restore_checkpoint(&payload)
+            }
             _ => Err("Unsupported SSH worktree action".to_owned()),
         }
     };
