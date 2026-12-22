@@ -389,6 +389,11 @@
       "id": "worker-contracts",
       "file": "tests/worker-contracts.py",
       "group": "linux-python"
+    },
+    {
+      "id": "rust-ci-policy",
+      "file": "tests/rust-ci-policy.cjs",
+      "group": "core"
     }
   ],
   "nested": {
