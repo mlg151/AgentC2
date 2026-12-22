@@ -23,8 +23,8 @@ async function checkSituationRoom(page, origin, output) {
         id: 'review', name: 'Review', provider: 'codex', cwd: '/fixture', instructions: 'Review changes',
       }] },
     };
-    const attached = {};
-    window.room = { attached, sessions, input: [], focused: 'A' };
+    const attached = {}, previewCalls = [], externalPreviewCalls = [];
+    window.room = { attached, sessions, input: [], focused: 'A', previewCalls, externalPreviewCalls };
     window.__TAURI_INTERNALS__ = { invoke: async (method, args) => {
       switch (method) {
         case 'workspace_snapshot': return structuredClone(workspace);
@@ -47,6 +47,8 @@ async function checkSituationRoom(page, origin, output) {
         case 'terminal_poll': return { events: [], ready: true };
         case 'chat_worker_selected_host': return 'local';
         case 'chat_worker_capabilities': return [{ provider: 'codex', status: 'supported' }];
+        case 'terminal_dev_url': previewCalls.push({ command: method, args }); return 'http://127.0.0.1:41234/mapped';
+        case 'terminal_open_dev_url': externalPreviewCalls.push({ command: method, args }); return 'http://127.0.0.1:41234/external';
         case 'terminal_focus': window.room.focused = args.pane; return;
         case 'terminal_input': window.room.input.push([args.pane, ...args.bytes]); return;
         case 'terminal_create':
@@ -63,6 +65,18 @@ async function checkSituationRoom(page, origin, output) {
   const button = name => page.getByRole('button', { name, exact: true });
   await page.getByText('Connected to tmux: alpha', { exact: true }).waitFor();
   await page.getByText('Connected to tmux: bravo', { exact: true }).waitFor();
+  const paneA = page.locator('.session-pane[aria-label^="Pane A"]');
+  await paneA.getByRole('button', { name: 'Preview', exact: true }).click();
+  const preview = paneA.locator('.dev-preview');
+  await preview.getByLabel('Preview URL').fill('http://localhost:5173/room');
+  await preview.getByRole('button', { name: 'Load', exact: true }).click();
+  await page.waitForFunction(() => window.room.previewCalls.length === 1);
+  assert.deepEqual(await page.evaluate(() => window.room.previewCalls), [{
+    command: 'terminal_dev_url',
+    args: { name: 'alpha', attachment: 'local/tmux:alpha', url: 'http://localhost:5173/room' },
+  }]);
+  assert.deepEqual(await page.evaluate(() => window.room.externalPreviewCalls), []);
+  await paneA.getByRole('button', { name: 'Hide preview', exact: true }).click();
   const terminal = pane => page.locator(`[data-pane="${pane}"] .xterm-helper-textarea`);
   await terminal('A').focus();
   await page.keyboard.press('Alt+l');
