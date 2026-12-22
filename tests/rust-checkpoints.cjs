@@ -45,8 +45,12 @@ async function main() {
           case 'terminal_history': return [];
           case 'chat_worker_selected_host': return 'local';
           case 'chat_worker_capabilities': return [];
-          case 'worktree_files': return [];
-          case 'worktree_checkpoints': return structuredClone(checkpoints);
+          case 'worktree_files': throw new Error('heavily dirty diff is unavailable');
+          case 'worktree_detail': throw new Error('diff detail is unavailable');
+          case 'worktree_checkpoints': {
+            window.__checkpointCalls.push(['list', JSON.parse(args.payload)]);
+            return structuredClone(checkpoints);
+          }
           case 'worktree_checkpoint_create': {
             const payload = JSON.parse(args.payload);
             window.__checkpointCalls.push(['create', payload]);
@@ -95,14 +99,17 @@ async function main() {
     await item.getByRole('button', { name: 'Confirm restore', exact: true }).click();
     await page.waitForFunction(() => window.__checkpointCalls.some(([action]) => action === 'restore'));
     const calls = await page.evaluate(() => window.__checkpointCalls);
+    const list = calls.find(([action]) => action === 'list');
     const create = calls.find(([action]) => action === 'create');
     const restore = calls.find(([action]) => action === 'restore');
+    assert.ok(list, 'checkpoint listing must survive diff files/detail failures');
+    assert.equal(list[1].operationId, 'a'.repeat(32));
     assert.equal(create[1].summary, 'Before narrow restore');
     assert.equal(create[1].operationId, 'a'.repeat(32));
     assert.equal(create[1].name, 'alpha');
     assert.equal(restore[1].checkpointId, 'd'.repeat(32));
     assert.equal(restore[1].operationId, 'a'.repeat(32));
-    console.log('PASS Rust checkpoint timeline, create IPC, confirmation, restore IPC, and narrow evidence');
+    console.log('PASS Rust checkpoint independent loading, create/restore IPC, confirmation, and narrow evidence');
   } finally {
     await browser.close();
   }

@@ -10,6 +10,8 @@ use agentc2_core::worktree as wt;
 use agentc2_host::worktree::Service;
 use serde_json::{Value, json};
 
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn git(binary: &Path, dir: &Path, args: &[&str]) -> String {
     let output = Command::new(binary)
         .arg("-C")
@@ -25,6 +27,32 @@ fn git(binary: &Path, dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
+fn git_input(binary: &Path, dir: &Path, args: &[&str], input: &str) -> String {
+    use std::io::Write;
+    let mut child = Command::new(binary)
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("git spawn");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().expect("git output");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
 struct Fixture {
     _root: tempfile::TempDir,
     repo: PathBuf,
@@ -32,7 +60,7 @@ struct Fixture {
     service: Service,
     request: Value,
     real_git: PathBuf,
-    fail_clean: PathBuf,
+    fail_restore: PathBuf,
 }
 
 impl Fixture {
@@ -99,7 +127,7 @@ impl Fixture {
         service.save_record(&record).unwrap();
         let request = json!({"operationId": operation, "name": derived.name});
         // The fake tmux only reports this exact managed session. Git remains
-        // real; a second fake git can inject one clean failure below.
+        // real; a second fake git can inject one restore failure below.
         let bin = root.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         let tmux = bin.join("tmux");
@@ -107,8 +135,19 @@ impl Fixture {
             &tmux,
             r#"#!/bin/sh
 case "$1" in
-  has-session) exit 0 ;;
-  list-sessions) printf '$1|%s\n' "$AGENTC2_TEST_NAME" ;;
+  has-session)
+    case "$AGENTC2_TEST_TMUX_MODE" in
+      missing|timeout) exit 1 ;;
+      error) exit 2 ;;
+    esac
+    exit 0 ;;
+  list-sessions)
+    case "$AGENTC2_TEST_TMUX_MODE" in
+      missing) printf 'no server running on /tmp/agentc2-fixture\n' >&2; exit 1 ;;
+      error) printf 'fixture tmux failure\n' >&2; exit 2 ;;
+      timeout) sleep 5 ;;
+    esac
+    printf '$1|%s\n' "$AGENTC2_TEST_NAME" ;;
   show-options)
     case "$5" in
       @hq_worktree) printf '%s\n' "$AGENTC2_TEST_OPERATION" ;;
@@ -119,15 +158,15 @@ esac
 "#,
         )
         .unwrap();
-        let fail_clean = root.path().join("fail-clean");
+        let fail_restore = root.path().join("fail-clean");
         let fake_git = bin.join("git");
         std::fs::write(
             &fake_git,
             r#"#!/bin/sh
 for arg in "$@"; do
-  if [ "$arg" = clean ] && [ -f "$AGENTC2_TEST_FAIL_CLEAN" ]; then
-    rm -f "$AGENTC2_TEST_FAIL_CLEAN"
-    printf 'fixture clean failure\n' >&2
+  if [ "$arg" = restore ] && [ -f "$AGENTC2_TEST_FAIL_RESTORE" ]; then
+    rm -f "$AGENTC2_TEST_FAIL_RESTORE"
+    printf 'fixture restore failure\n' >&2
     exit 1
   fi
 done
@@ -144,13 +183,14 @@ exec "$AGENTC2_TEST_REAL_GIT" "$@"
             bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        // This integration-test binary has one test; restore the process
-        // environment through the guard at the end of the test.
+        // Tests in this binary are serialized because the fixture controls
+        // process-wide PATH, HOME, and tmux behavior.
         unsafe {
             std::env::set_var("PATH", path);
             std::env::set_var("HOME", &home);
             std::env::set_var("AGENTC2_TEST_REAL_GIT", &real_git);
-            std::env::set_var("AGENTC2_TEST_FAIL_CLEAN", &fail_clean);
+            std::env::set_var("AGENTC2_TEST_FAIL_RESTORE", &fail_restore);
+            std::env::set_var("AGENTC2_TEST_TMUX_MODE", "ready");
             std::env::set_var(
                 "AGENTC2_TEST_OPERATION",
                 request["operationId"].as_str().unwrap(),
@@ -168,7 +208,7 @@ exec "$AGENTC2_TEST_REAL_GIT" "$@"
             service,
             request,
             real_git,
-            fail_clean,
+            fail_restore,
         }
     }
 
@@ -185,6 +225,7 @@ exec "$AGENTC2_TEST_REAL_GIT" "$@"
 
 #[test]
 fn checkpoints_preserve_dirty_state_ignored_files_and_recovery() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let fixture = Fixture::new();
     std::fs::write(fixture.worktree.join("README.md"), "fixture\ncheckpoint\n").unwrap();
     std::fs::write(fixture.worktree.join("staged.txt"), "staged work\n").unwrap();
@@ -194,6 +235,12 @@ fn checkpoints_preserve_dirty_state_ignored_files_and_recovery() {
     let outside = fixture.repo.join("outside.txt");
     std::fs::write(&outside, "keep outside\n").unwrap();
     let before = fixture.status();
+    let before_index = git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &["ls-files", "--stage"],
+    );
+    let before_cached = git(&fixture.real_git, &fixture.worktree, &["diff", "--cached"]);
 
     let created = fixture
         .service
@@ -213,6 +260,12 @@ fn checkpoints_preserve_dirty_state_ignored_files_and_recovery() {
     std::fs::write(fixture.worktree.join("README.md"), "later work\n").unwrap();
     std::fs::write(fixture.worktree.join("untracked.txt"), "later untracked\n").unwrap();
     std::fs::write(fixture.worktree.join("later.txt"), "safety copy\n").unwrap();
+    std::fs::write(fixture.worktree.join(".gitignore"), "new-ignored.txt\n").unwrap();
+    std::fs::write(
+        fixture.worktree.join("new-ignored.txt"),
+        "keep new ignore\n",
+    )
+    .unwrap();
     let restored = fixture
         .service
         .restore_checkpoint(&fixture.with("checkpointId", created["id"].clone()))
@@ -224,15 +277,35 @@ fn checkpoints_preserve_dirty_state_ignored_files_and_recovery() {
     );
     assert_eq!(
         std::fs::read_to_string(fixture.worktree.join("untracked.txt")).unwrap(),
-        "untracked work\n"
+        "later untracked\n",
+        "restore preserves untracked files instead of cleaning them"
     );
-    assert!(!fixture.worktree.join("later.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.join("later.txt")).unwrap(),
+        "safety copy\n"
+    );
     assert_eq!(
         std::fs::read_to_string(fixture.worktree.join("ignored.txt")).unwrap(),
         "keep ignored\n"
     );
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.join("new-ignored.txt")).unwrap(),
+        "keep new ignore\n",
+        "changing .gitignore must not make an ignored file cleanable"
+    );
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep outside\n");
-    assert_eq!(fixture.status(), before);
+    assert_eq!(
+        git(
+            &fixture.real_git,
+            &fixture.worktree,
+            &["ls-files", "--stage"]
+        ),
+        before_index
+    );
+    assert_eq!(
+        git(&fixture.real_git, &fixture.worktree, &["diff", "--cached"]),
+        before_cached
+    );
     let safety = restored["safetyCheckpoint"].as_str().unwrap();
     assert!(
         fixture
@@ -251,10 +324,10 @@ fn checkpoints_preserve_dirty_state_ignored_files_and_recovery() {
         .unwrap_err();
     assert_eq!(error, "Invalid checkpoint ID");
 
-    // Inject one Git clean failure. Restore must reapply the pre-restore
+    // Inject one Git restore failure. Restore must reapply the pre-restore
     // safety checkpoint rather than leaving a half-reset worktree.
     std::fs::write(fixture.worktree.join("README.md"), "recovery work\n").unwrap();
-    std::fs::write(&fixture.fail_clean, "fail once").unwrap();
+    std::fs::write(&fixture.fail_restore, "fail once").unwrap();
     let error = fixture
         .service
         .restore_checkpoint(&fixture.with("checkpointId", created["id"].clone()))
@@ -306,5 +379,266 @@ fn checkpoints_preserve_dirty_state_ignored_files_and_recovery() {
     assert_eq!(
         std::fs::read_to_string(fixture.worktree.join("README.md")).unwrap(),
         "before remote restore\n"
+    );
+}
+
+#[test]
+fn checkpoint_mutations_require_live_ownership_proof() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let fixture = Fixture::new();
+    let created = fixture.service.create_checkpoint(&fixture.request).unwrap();
+    let original = std::fs::read_to_string(fixture.worktree.join("README.md")).unwrap();
+    for mode in ["missing", "error", "timeout"] {
+        unsafe { std::env::set_var("AGENTC2_TEST_TMUX_MODE", mode) };
+        let create_error = fixture
+            .service
+            .create_checkpoint(&fixture.request)
+            .unwrap_err();
+        assert!(
+            create_error.contains("managed session") || create_error.contains("ownership"),
+            "{mode}: {create_error}"
+        );
+        let restore_error = fixture
+            .service
+            .restore_checkpoint(&fixture.with("checkpointId", created["id"].clone()))
+            .unwrap_err();
+        assert!(
+            restore_error.contains("managed session") || restore_error.contains("ownership"),
+            "{mode}: {restore_error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.worktree.join("README.md")).unwrap(),
+            original
+        );
+    }
+    unsafe { std::env::set_var("AGENTC2_TEST_TMUX_MODE", "ready") };
+    assert_eq!(
+        fixture
+            .service
+            .checkpoints(&fixture.request)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "failed mutations must not create safety checkpoints"
+    );
+}
+
+#[test]
+fn checkpoint_list_is_read_only_and_ref_symlinks_fail_closed() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let fixture = Fixture::new();
+    let locks = fixture.service.root().join("locks");
+    assert!(!locks.exists());
+    let listed = agentc2_host::worktree_remote::serve(
+        agentc2_host::worktree_remote::protocol(),
+        "checkpoints",
+        serde_json::to_vec(&fixture.request).unwrap().as_slice(),
+    );
+    assert!(listed.get("error").is_none(), "{listed}");
+    assert!(listed["result"].is_array(), "{listed}");
+    assert!(!locks.exists(), "listing must not create a lock directory");
+
+    let common = git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
+    let outside = fixture.repo.join("outside-refs");
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, Path::new(&common).join("refs/agentc2")).unwrap();
+    let error = fixture
+        .service
+        .create_checkpoint(&fixture.request)
+        .unwrap_err();
+    assert!(error.contains("redirection is unsafe"), "{error}");
+    assert!(!outside.join("checkpoints").exists());
+}
+
+#[test]
+fn checkpoint_restore_preserves_collisions_and_rejects_symlinked_worktrees() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let fixture = Fixture::new();
+    let created = fixture.service.create_checkpoint(&fixture.request).unwrap();
+    git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &["rm", "--cached", "README.md"],
+    );
+    let error = fixture
+        .service
+        .restore_checkpoint(&fixture.with("checkpointId", created["id"].clone()))
+        .unwrap_err();
+    assert!(error.contains("untracked or ignored"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.join("README.md")).unwrap(),
+        "fixture\n"
+    );
+    git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &["reset", "-q", "HEAD", "--", "README.md"],
+    );
+
+    let real = fixture.worktree.with_extension("real");
+    std::fs::rename(&fixture.worktree, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &fixture.worktree).unwrap();
+    let error = fixture
+        .service
+        .restore_checkpoint(&fixture.with("checkpointId", created["id"].clone()))
+        .unwrap_err();
+    assert!(!error.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(real.join("README.md")).unwrap(),
+        "fixture\n"
+    );
+    let refs = git(
+        &fixture.real_git,
+        &real,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/agentc2/checkpoints",
+        ],
+    );
+    assert_eq!(
+        refs.lines().count(),
+        1,
+        "failed restores write no safety ref"
+    );
+}
+
+#[test]
+fn legacy_tree_only_checkpoint_fails_closed() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let fixture = Fixture::new();
+    let head = git(&fixture.real_git, &fixture.worktree, &["rev-parse", "HEAD"]);
+    let tree = git(&fixture.real_git, &fixture.worktree, &["write-tree"]);
+    let index = git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &head,
+            "-m",
+            "AgentC2 checkpoint index",
+        ],
+    );
+    let commit = git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &head,
+            "-p",
+            &index,
+            "-m",
+            "AgentC2 checkpoint: Legacy",
+        ],
+    );
+    let operation = fixture.request["operationId"].as_str().unwrap();
+    let id = "f".repeat(32);
+    git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &[
+            "update-ref",
+            "--no-deref",
+            &format!("refs/agentc2/checkpoints/{operation}/{id}"),
+            &commit,
+        ],
+    );
+    std::fs::write(fixture.worktree.join("README.md"), "do not lose\n").unwrap();
+    let error = fixture
+        .service
+        .restore_checkpoint(&fixture.with("checkpointId", json!(id)))
+        .unwrap_err();
+    assert!(error.contains("index snapshot is unsupported"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.join("README.md")).unwrap(),
+        "do not lose\n"
+    );
+}
+
+#[test]
+fn checkpoint_rejects_unsupported_index_states_without_writes() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let fixture = Fixture::new();
+    let created = fixture.service.create_checkpoint(&fixture.request).unwrap();
+    let restore = || {
+        fixture
+            .service
+            .restore_checkpoint(&fixture.with("checkpointId", created["id"].clone()))
+    };
+
+    std::fs::write(fixture.worktree.join("ita.txt"), "intent\n").unwrap();
+    git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &["add", "-N", "ita.txt"],
+    );
+    let error = fixture
+        .service
+        .create_checkpoint(&fixture.request)
+        .unwrap_err();
+    assert!(error.contains("intent-to-add"), "{error}");
+    assert!(restore().unwrap_err().contains("intent-to-add"));
+    git(&fixture.real_git, &fixture.worktree, &["reset", "-q"]);
+    std::fs::remove_file(fixture.worktree.join("ita.txt")).unwrap();
+
+    std::fs::write(fixture.worktree.join("skip.txt"), "skip\n").unwrap();
+    git(&fixture.real_git, &fixture.worktree, &["add", "skip.txt"]);
+    git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &["update-index", "--skip-worktree", "skip.txt"],
+    );
+    let error = fixture
+        .service
+        .create_checkpoint(&fixture.request)
+        .unwrap_err();
+    assert!(error.contains("skip-worktree"), "{error}");
+    assert!(restore().unwrap_err().contains("skip-worktree"));
+    git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &["update-index", "--no-skip-worktree", "skip.txt"],
+    );
+    git(&fixture.real_git, &fixture.worktree, &["reset", "-q"]);
+    std::fs::remove_file(fixture.worktree.join("skip.txt")).unwrap();
+
+    let oid = git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &["rev-parse", "HEAD:README.md"],
+    );
+    git_input(
+        &fixture.real_git,
+        &fixture.worktree,
+        &["update-index", "--index-info"],
+        &format!(
+            "100644 {oid} 1\tconflict.txt\n100644 {oid} 2\tconflict.txt\n100644 {oid} 3\tconflict.txt\n"
+        ),
+    );
+    let error = fixture
+        .service
+        .create_checkpoint(&fixture.request)
+        .unwrap_err();
+    assert!(error.contains("unmerged"), "{error}");
+    assert!(restore().unwrap_err().contains("unmerged"));
+    assert_eq!(
+        fixture
+            .service
+            .checkpoints(&fixture.request)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
     );
 }

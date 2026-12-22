@@ -123,6 +123,7 @@ pub(super) async fn request(
             Action::Detail => detail(&payload),
             Action::Hunk => hunk(&payload),
             Action::Inspect => inspect(&payload),
+            Action::Capabilities => Err("SSH capability negotiation is internal".to_owned()),
             Action::Checkpoints => checkpoints(&payload),
             Action::CheckpointCreate => create_checkpoint(&payload),
             Action::CheckpointRestore => restore_checkpoint(&payload),

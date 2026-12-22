@@ -34,6 +34,7 @@ pub struct WorktreeDrawer {
     /// confirmation, whose hunk is no longer the one on screen.
     diff_scope_key: RwSignal<String>,
     checkpoint_items: RwSignal<Vec<Value>>,
+    checkpoint_scope: RwSignal<Option<Value>>,
     checkpoint_summary: RwSignal<String>,
     checkpoint_loading: RwSignal<bool>,
     checkpoint_busy: RwSignal<bool>,
@@ -68,6 +69,7 @@ impl WorktreeDrawer {
             diff_snapshot: RwSignal::new(None),
             diff_scope_key: RwSignal::new(String::new()),
             checkpoint_items: RwSignal::new(Vec::new()),
+            checkpoint_scope: RwSignal::new(None),
             checkpoint_summary: RwSignal::new(String::new()),
             checkpoint_loading: RwSignal::new(false),
             checkpoint_busy: RwSignal::new(false),
@@ -105,6 +107,7 @@ impl WorktreeDrawer {
             self.diff_snapshot.set(None);
             self.diff_scope_key.set(String::new());
             self.checkpoint_items.set(Vec::new());
+            self.checkpoint_scope.set(None);
             self.checkpoint_summary.set(String::new());
             self.checkpoint_loading.set(false);
             self.checkpoint_error.set(String::new());
@@ -138,6 +141,7 @@ impl WorktreeDrawer {
         let diff_snapshot = self.diff_snapshot;
         let diff_scope_key = self.diff_scope_key;
         let checkpoint_items = self.checkpoint_items;
+        let checkpoint_scope = self.checkpoint_scope;
         let checkpoint_loading = self.checkpoint_loading;
         let checkpoint_error = self.checkpoint_error;
         let checkpoint_confirm = self.checkpoint_confirm;
@@ -150,6 +154,7 @@ impl WorktreeDrawer {
                 diff_confirm.set(String::new());
                 diff_snapshot.set(None);
                 checkpoint_items.set(Vec::new());
+                checkpoint_scope.set(None);
                 checkpoint_loading.set(true);
                 checkpoint_error.set(String::new());
                 checkpoint_confirm.set(String::new());
@@ -162,6 +167,7 @@ impl WorktreeDrawer {
             }
             let generation = diff_generation.get();
             let Some(api) = worktree_api.get_untracked() else {
+                checkpoint_scope.set(None);
                 diff_error.set("The worktree surface is unavailable in this build".into());
                 diff_stale.set(true);
                 diff_loading.set(false);
@@ -176,6 +182,9 @@ impl WorktreeDrawer {
                     let (host, name, operation_id) =
                         diff_target(selection, inventory, api.read_only);
                     if operation_id.is_empty() {
+                        checkpoint_scope.set(None);
+                        checkpoint_items.set(Vec::new());
+                        checkpoint_loading.set(false);
                         diff_stale.set(true);
                         diff_loading.set(false);
                         if matches!(
@@ -197,6 +206,28 @@ impl WorktreeDrawer {
                     if let Some(host) = &host {
                         scope["hostId"] = serde_json::json!(host);
                     }
+                    // Checkpoints have their own scope and load independently
+                    // of diff files/detail, which may be unavailable for a
+                    // heavily dirty or oversized worktree.
+                    checkpoint_scope.set(Some(scope.clone()));
+                    checkpoint_loading.set(true);
+                    let checkpoint_result = if api.checkpoints.is_some() {
+                        Some(api.call(6, &scope).await)
+                    } else {
+                        None
+                    };
+                    if diff_generation.get_untracked() != generation || !open.get_untracked() {
+                        return;
+                    }
+                    match checkpoint_result {
+                        Some(Ok(value)) => {
+                            checkpoint_items.set(value.as_array().cloned().unwrap_or_default());
+                            checkpoint_error.set(String::new());
+                        }
+                        Some(Err(error)) => checkpoint_error.set(error),
+                        None => {}
+                    }
+                    checkpoint_loading.set(false);
                     let mut successful = true;
                     match api.call(2, &scope).await {
                         Ok(value) => {
@@ -306,29 +337,6 @@ impl WorktreeDrawer {
                                 diff_scope_key.set(scope_key);
                                 diff_snapshot.set(Some((scope.clone(), file_id.clone())));
                                 diff_error.set(String::new());
-                                checkpoint_loading.set(true);
-                                let checkpoint_result = if api.checkpoints.is_some() {
-                                    Some(api.call(6, &scope).await)
-                                } else {
-                                    None
-                                };
-                                if diff_generation.get_untracked() != generation
-                                    || !open.get_untracked()
-                                {
-                                    return;
-                                }
-                                match checkpoint_result {
-                                    Some(Ok(value)) => {
-                                        checkpoint_items
-                                            .set(value.as_array().cloned().unwrap_or_default());
-                                        checkpoint_error.set(String::new());
-                                    }
-                                    Some(Err(error)) => checkpoint_error.set(error),
-                                    None => {}
-                                }
-                                checkpoint_loading.set(false);
-                            } else {
-                                checkpoint_loading.set(false);
                             }
                             diff_files.set(listed);
                             diff_file_id.set(file_id);
@@ -374,6 +382,7 @@ impl WorktreeDrawer {
             diff_snapshot,
             diff_scope_key: _,
             checkpoint_items,
+            checkpoint_scope,
             checkpoint_summary,
             checkpoint_loading,
             checkpoint_busy,
@@ -636,7 +645,7 @@ impl WorktreeDrawer {
                                                 <button type="button" disabled=checkpoint_is_busy
                                                     on:click=move |_| {
                                                         if let Some(api) = checkpoint_create_api.clone() {
-                                                            checkpoint_create(api, diff_snapshot, checkpoint_summary, checkpoint_busy, checkpoint_error, diff_generation);
+                                                            checkpoint_create(api, checkpoint_scope, checkpoint_summary, checkpoint_busy, checkpoint_error, diff_generation);
                                                         }
                                                     }>{if checkpoint_is_busy { "Working…" } else { "Create checkpoint" }}</button>
                                             </div>
@@ -664,7 +673,7 @@ impl WorktreeDrawer {
                                                                         let item_api = item_api.clone();
                                                                         move |_| {
                                                                             if let Some(api) = item_api.clone() {
-                                                                                checkpoint_restore(api, diff_snapshot, id.clone(), checkpoint_busy, checkpoint_error, checkpoint_confirm, diff_generation);
+                                                                                checkpoint_restore(api, checkpoint_scope, id.clone(), checkpoint_busy, checkpoint_error, checkpoint_confirm, diff_generation);
                                                                             }
                                                                         }
                                                                     }>"Confirm restore"</button>
@@ -697,7 +706,7 @@ impl WorktreeDrawer {
 
 fn checkpoint_create(
     api: crate::WorktreeApi,
-    snapshot: RwSignal<Option<(Value, String)>>,
+    scope: RwSignal<Option<Value>>,
     summary: RwSignal<String>,
     busy: RwSignal<bool>,
     error: RwSignal<String>,
@@ -705,7 +714,7 @@ fn checkpoint_create(
 ) {
     busy.set(true);
     error.set(String::new());
-    let Some((mut payload, _)) = snapshot.get_untracked() else {
+    let Some(mut payload) = scope.get_untracked() else {
         busy.set(false);
         error.set("The review is still loading; refresh before creating a checkpoint".into());
         return;
@@ -725,7 +734,7 @@ fn checkpoint_create(
 
 fn checkpoint_restore(
     api: crate::WorktreeApi,
-    snapshot: RwSignal<Option<(Value, String)>>,
+    scope: RwSignal<Option<Value>>,
     checkpoint_id: String,
     busy: RwSignal<bool>,
     error: RwSignal<String>,
@@ -734,7 +743,7 @@ fn checkpoint_restore(
 ) {
     busy.set(true);
     error.set(String::new());
-    let Some((mut payload, _)) = snapshot.get_untracked() else {
+    let Some(mut payload) = scope.get_untracked() else {
         busy.set(false);
         error.set("The review is still loading; refresh before restoring a checkpoint".into());
         return;
