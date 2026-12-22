@@ -1,0 +1,64 @@
+use agentc2_host::telemetry::{MAX_USAGE_SAMPLES, parse_usage_log, usage_samples};
+use serde_json::{Value, json};
+
+#[test]
+fn oversized_numbers_become_unknown_instead_of_aborting() {
+    let huge = "1".repeat(1000);
+    let line = format!("{{\"type\":\"cost-state\",\"totalCostUSD\":{huge}}}");
+    let result = parse_usage_log(&[line], "claude");
+    assert_eq!(result["partial"], true);
+    assert!(result["usageSamples"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn non_object_jsonl_preserves_an_unknown_interval() {
+    let lines = vec![
+        json!({"type":"cost-state","timestamp":"2026-01-01T00:00:00Z","hasUnknownModelCost":false,"totalCostUSD":10}).to_string(),
+        "null".to_owned(),
+        json!({"type":"cost-state","timestamp":"2026-01-01T00:01:00Z","hasUnknownModelCost":false,"totalCostUSD":15}).to_string(),
+        json!({"type":"cost-state","timestamp":"2026-01-01T00:02:00Z","hasUnknownModelCost":false,"totalCostUSD":20}).to_string(),
+    ];
+    let result = parse_usage_log(&lines, "claude");
+    let samples = result["usageSamples"].as_array().unwrap();
+    assert_eq!(
+        samples.len(),
+        2,
+        "the gap must discard the post-gap baseline delta"
+    );
+    assert!(samples.iter().all(|sample| sample["partial"] == true));
+    assert_eq!(result["partial"], true);
+}
+
+#[test]
+fn untimestamped_cost_intervals_stay_partial_and_do_not_become_baselines() {
+    let items = vec![
+        json!({"type":"cost-state","timestamp":"2026-01-01T00:00:00Z","hasUnknownModelCost":false,"totalCostUSD":10}),
+        json!({"type":"cost-state","hasUnknownModelCost":false,"totalCostUSD":20}),
+        json!({"type":"cost-state","timestamp":"2026-01-01T00:01:00Z","hasUnknownModelCost":false,"totalCostUSD":30}),
+        json!({"type":"cost-state","timestamp":"2026-01-01T00:02:00Z","hasUnknownModelCost":false,"totalCostUSD":40}),
+    ];
+    let (samples, partial) = usage_samples(&items, "claude");
+    assert!(partial);
+    assert_eq!(samples.len(), 2);
+    assert_eq!(samples[0]["costUsd"], 10.0);
+    assert_eq!(samples[1]["costUsd"], 10.0);
+    assert!(samples.iter().all(|sample| sample["partial"] == true));
+}
+
+#[test]
+fn unknown_token_components_are_null_and_output_is_bounded() {
+    let unknown =
+        json!({"type":"usage","timestamp":"2026-01-01T00:00:00Z","usage":{"inputTokens":5}});
+    let (samples, _) = usage_samples(&[unknown], "claude");
+    assert_eq!(samples[0]["inputTokens"], 5.0);
+    assert_eq!(samples[0]["outputTokens"], Value::Null);
+    assert_eq!(samples[0]["totalTokens"], Value::Null);
+
+    let items: Vec<Value> = (0..=MAX_USAGE_SAMPLES)
+        .map(|_| json!({"type":"usage","timestamp":"2026-01-01T00:00:00Z","usage":{"totalTokens":1}}))
+        .collect();
+    let (samples, partial) = usage_samples(&items, "claude");
+    assert_eq!(samples.len(), MAX_USAGE_SAMPLES);
+    assert!(partial);
+    assert!(samples.iter().all(|sample| sample["partial"] == true));
+}

@@ -1,0 +1,292 @@
+//! Narrow, read-only provider telemetry IPC. The deployed inventory helper
+//! remains on the execution host; this module whitelists only usage metadata
+//! before it crosses the renderer boundary.
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::WorkspaceHandle;
+
+const HELPER_TIMEOUT: Duration = Duration::from_secs(45);
+
+fn text(value: Option<&Value>, max: usize) -> Option<String> {
+    let value = value?.as_str()?.trim();
+    (!value.is_empty() && value.len() <= max * 4).then(|| value.chars().take(max).collect())
+}
+
+const MAX_METRIC: f64 = 9_007_199_254_740_991.0;
+
+fn metric(value: Option<&Value>) -> Option<f64> {
+    let value = value?.as_f64()?;
+    (value.is_finite() && (0.0..=MAX_METRIC).contains(&value)).then_some(value)
+}
+
+fn timestamp(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(value) if value.len() <= 100 => Some(value.clone()),
+        Value::Number(value) => value
+            .as_f64()
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .map(|value| agentc2_host::telemetry::epoch_to_iso(value))
+            .and_then(|value| value.as_str().map(str::to_owned)),
+        _ => None,
+    }
+}
+
+fn rate_limit(value: Option<Value>) -> Option<Value> {
+    let value = value?;
+    if value.get("limited").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let mut clean = json!({"limited": true});
+    if let Some(detail) = text(value.get("detail"), 300) {
+        clean["detail"] = Value::String(detail);
+    }
+    if let Some(confidence) = text(value.get("confidence"), 20)
+        && matches!(confidence.as_str(), "confirmed" | "inferred" | "unknown")
+    {
+        clean["confidence"] = Value::String(confidence);
+    }
+    if let Some(at) = timestamp(value.get("at")) {
+        clean["at"] = Value::String(at);
+    }
+    Some(clean)
+}
+
+fn metadata_projects(value: Option<&Value>) -> Value {
+    let mut clean = serde_json::Map::new();
+    for (key, entry) in value.and_then(Value::as_object).into_iter().flatten() {
+        if key.len() > 500 {
+            continue;
+        }
+        if let Some(project) = text(entry.get("project"), 500) {
+            clean.insert(key.clone(), json!({"project": project}));
+        }
+    }
+    Value::Object(clean)
+}
+
+fn usage_sample(value: &Value, provider: &str) -> Option<Value> {
+    let at = timestamp(value.get("at").or_else(|| value.get("sampledAt")))?;
+    let input = metric(value.get("inputTokens"));
+    let output = metric(value.get("outputTokens"));
+    let total = metric(value.get("totalTokens"));
+    let cost = metric(value.get("costUsd"));
+    let keys = ["inputTokens", "outputTokens", "totalTokens", "costUsd"];
+    let present = keys
+        .iter()
+        .any(|key| value.get(*key).is_some_and(|value| !value.is_null()));
+    let invalid = keys.iter().any(|key| {
+        value
+            .get(*key)
+            .is_some_and(|value| !value.is_null() && metric(Some(value)).is_none())
+    });
+    if !present
+        || (input.is_none() && output.is_none() && total.is_none() && cost.is_none() && !invalid)
+    {
+        return None;
+    }
+    let mut sample = json!({
+        "at": at,
+        "provider": text(value.get("provider"), 200).unwrap_or_else(|| provider.to_owned()),
+        "model": text(value.get("model"), 200).unwrap_or_else(|| "unknown".to_owned()),
+        "project": text(value.get("project"), 500),
+        "inputTokens": input,
+        "outputTokens": output,
+        "totalTokens": total,
+        "costUsd": cost,
+        "partial": value.get("partial").and_then(Value::as_bool) == Some(true) || invalid,
+    });
+    if sample["project"].is_null() {
+        sample.as_object_mut()?.remove("project");
+    }
+    Some(sample)
+}
+
+/// Only the fixed fields used by the dashboard leave the helper. In
+/// particular, output tails, prompt bodies, receipts, credentials, and arbitrary
+/// event payloads are never copied into the IPC response.
+fn whitelist_session(host_id: &str, host_name: &str, session: &Value) -> Option<Value> {
+    let provider = text(session.get("provider"), 200)?;
+    let key = text(session.get("key"), 300)?;
+    let key = if key.starts_with(&format!("{host_id}/")) {
+        key
+    } else {
+        format!("{host_id}/{key}")
+    };
+    let telemetry = session.get("telemetry").unwrap_or(&Value::Null);
+    let raw_samples = session
+        .get("usageSamples")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut samples = raw_samples
+        .iter()
+        .filter_map(|sample| usage_sample(sample, &provider))
+        .collect::<Vec<_>>();
+    let mut partial = session.get("partial").and_then(Value::as_bool) == Some(true)
+        || telemetry.get("partial").and_then(Value::as_bool) == Some(true)
+        || samples.len() != raw_samples.len();
+    if let Some(sample) = usage_sample(telemetry, &provider) {
+        samples.push(sample);
+    } else if telemetry.get("status").and_then(Value::as_str) == Some("reported") {
+        partial = true;
+    }
+    let transport = text(session.get("transport"), 40).unwrap_or_else(|| "unknown".to_owned());
+    let rate_limit = if transport == "chat" {
+        let events = session
+            .get("events")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        rate_limit(
+            agentc2_host::telemetry::rate_limit_from_items(&events)
+                .or_else(|| telemetry.get("rateLimit").cloned()),
+        )
+    } else {
+        // Terminal output is only a heuristic. Do not promote it to a
+        // confirmed provider rate limit at the IPC boundary.
+        rate_limit(telemetry.get("rateLimit").cloned())
+    };
+    partial |= samples.iter().any(|sample| sample["partial"] == true);
+    Some(json!({
+        "key": key,
+        "hostId": host_id,
+        "hostName": host_name,
+        "provider": provider,
+        "cwd": text(session.get("cwd"), 500),
+        "transport": transport,
+        "providerSessionId": text(session.get("providerSessionId"), 200),
+        "usageSamples": samples,
+        "rateLimit": rate_limit,
+        "partial": partial,
+    }))
+}
+
+#[tauri::command]
+pub(super) async fn telemetry_snapshot(
+    workspace: tauri::State<'_, Option<WorkspaceHandle>>,
+) -> Result<Value, String> {
+    let snapshot = match workspace.inner() {
+        Some(WorkspaceHandle::Snapshot(snapshot)) => {
+            serde_json::to_value(snapshot).map_err(|_| "Workspace snapshot unavailable")?
+        }
+        Some(WorkspaceHandle::Store(store)) => {
+            serde_json::to_value(store.snapshot().map_err(|_| "Workspace unavailable")?)
+                .map_err(|_| "Workspace snapshot unavailable")?
+        }
+        None => return Ok(json!({"sessions": [], "metadata": {}, "partial": false})),
+    };
+    let metadata = metadata_projects(snapshot.get("metadata"));
+    let hosts = snapshot
+        .get("settings")
+        .and_then(|settings| settings.get("hosts"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut sessions = Vec::new();
+    let mut partial = false;
+    for host in hosts.iter().take(30) {
+        if host.get("enabled").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(host_id) = text(host.get("id"), 80) else {
+            continue;
+        };
+        let host_name = text(host.get("name"), 100).unwrap_or_else(|| host_id.clone());
+        let target = text(host.get("target"), 500).unwrap_or_default();
+        let port = host.get("port").and_then(Value::as_u64).unwrap_or(22);
+        let local = target.is_empty() || host.get("kind").and_then(Value::as_str) == Some("local");
+        let payload = json!({"action": "inventory", "localHost": local});
+        let invocation = if local {
+            agentc2_host::chat_remote::local_invocation(
+                &payload,
+                agentc2_host::chat_remote::cleanup_helper(),
+            )
+        } else {
+            let Ok(invocation) = agentc2_host::chat_remote::ssh_invocation(
+                &target,
+                u16::try_from(port).map_err(|_| "Invalid SSH port")?,
+                &payload,
+                agentc2_host::chat_remote::cleanup_helper(),
+            ) else {
+                partial = true;
+                continue;
+            };
+            invocation
+        };
+        let response = tauri::async_runtime::spawn_blocking(move || {
+            agentc2_host::chat_remote::run(
+                &invocation,
+                HELPER_TIMEOUT,
+                "Provider telemetry request failed",
+                |_| {},
+            )
+        })
+        .await
+        .map_err(|_| "Provider telemetry task failed")?;
+        match response {
+            Ok(response) => {
+                for session in response
+                    .get("sessions")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(session) = whitelist_session(&host_id, &host_name, session) {
+                        sessions.push(session);
+                    }
+                }
+            }
+            Err(_) => partial = true,
+        }
+    }
+    Ok(json!({"sessions": sessions, "metadata": metadata, "partial": partial}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whitelist_drops_arbitrary_fields_and_marks_overflow_unknown() {
+        let session = json!({
+            "key": "tmux:one", "provider": "codex", "cwd": "/fixture",
+            "transport": "chat", "providerSessionId": "native",
+            "outputTail": "secret prompt", "events": [{"secret": "receipt"}],
+            "telemetry": {"sampledAt": "2026-01-01T00:00:00Z", "totalTokens": f64::MAX,
+                "costUsd": f64::MAX, "transcript": "secret"}
+        });
+        let row = whitelist_session("host", "Host", &session).unwrap();
+        assert!(row.get("outputTail").is_none());
+        assert!(row.get("events").is_none());
+        assert_eq!(row["usageSamples"][0]["totalTokens"], Value::Null);
+        assert_eq!(row["usageSamples"][0]["costUsd"], Value::Null);
+        assert_eq!(row["usageSamples"][0]["model"], "unknown");
+        assert!(row["usageSamples"][0].get("transcript").is_none());
+        let metadata = metadata_projects(Some(&json!({
+            "local/tmux:one": {"project": "/fixture", "notes": "secret prompt"}
+        })));
+        assert_eq!(metadata["local/tmux:one"]["project"], "/fixture");
+        assert!(metadata["local/tmux:one"].get("notes").is_none());
+    }
+
+    #[test]
+    fn terminal_rate_limit_is_retained_without_a_switch_permission() {
+        let session = json!({
+            "key": "tmux:plain", "provider": "terminal", "transport": "terminal",
+            "events": [{"type": "failure", "code": "rate_limit"}],
+            "telemetry": {"rateLimit": {"limited": true, "confidence": "inferred"}}
+        });
+        let row = whitelist_session("local", "Local", &session).unwrap();
+        assert_eq!(row["transport"], "terminal");
+        assert_eq!(row["rateLimit"]["limited"], true);
+        assert_eq!(row["rateLimit"]["confidence"], "inferred");
+        let output_only = json!({
+            "key": "tmux:output", "provider": "terminal", "transport": "terminal",
+            "events": [{"type": "failure", "code": "rate_limit"}]
+        });
+        assert!(whitelist_session("local", "Local", &output_only).unwrap()["rateLimit"].is_null());
+    }
+}

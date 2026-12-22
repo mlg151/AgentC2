@@ -42,6 +42,7 @@ pub(super) struct Bridge {
     pub save_layout: Function,
     pub create_session: Function,
     pub load_capabilities: Function,
+    pub load_telemetry: Function,
     pub export_metadata: Function,
     pub reload_workspace: Function,
     pub save_settings: Function,
@@ -74,6 +75,7 @@ pub(super) struct Room {
     pub fullscreen: RwSignal<bool>,
     pub now: RwSignal<i64>,
     pub previews: RwSignal<BTreeMap<String, PreviewRow>>,
+    pub inbox: RwSignal<crate::attention::Inbox>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -298,6 +300,7 @@ pub(super) fn situation_room(
         fullscreen,
         now,
         previews,
+        inbox,
     } = room;
 
     // The deployed worktree diff drawer: Alt+D toggles it for the attached
@@ -928,6 +931,8 @@ pub(super) fn situation_room(
     };
 
     let undock_overwatch = bridge.undock_overwatch.clone();
+    let telemetry_load = bridge.load_telemetry.clone();
+    let telemetry_create = bridge.create_session.clone();
 
     view! {
         <main class="situation-room" class:zen=move || situation.get().zen class:fullscreen=move || fullscreen.get()>
@@ -1102,6 +1107,10 @@ pub(super) fn situation_room(
                             nodes
                         }}
                     </div>
+                    <details class="telemetry-drawer">
+                        <summary>"Token costs & rate limits"</summary>
+                        {crate::telemetry_center::telemetry_center(telemetry_load, telemetry_create, inbox, workspace)}
+                    </details>
                     <div class="roster-nav">
                         <button type="button" on:click=move |_| {
                             situation.update(|situation| situation.urgent_first = !situation.urgent_first);

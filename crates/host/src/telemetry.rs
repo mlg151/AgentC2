@@ -1,5 +1,5 @@
 //! Bounded provider telemetry metadata — usage, cost, and context — ported
-//! from the deployed `workers/provider_telemetry.py`. The reader never
+//! from the deployed `electron/provider_telemetry.py`. The reader never
 //! returns transcript contents: only aggregate numbers, a rate, and the
 //! freshness status derived from a 120-second window.
 //!
@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 const MAX_TAIL: u64 = 2 * 1024 * 1024;
 const MAX_LINE: u64 = 256_000;
+pub const MAX_USAGE_SAMPLES: usize = 512;
 const REPORTED_WINDOW_SECS: f64 = 120.0;
 
 fn now_secs() -> f64 {
@@ -106,16 +107,29 @@ fn tail_json(path: &Path) -> Vec<Value> {
     if file.read_to_end(&mut bytes).is_err() {
         return Vec::new();
     }
-    let mut lines: Vec<&[u8]> = bytes.split(|byte| *byte == b'\n').collect();
-    if size > MAX_TAIL && !lines.is_empty() {
-        lines.remove(0);
+    let mut lines: Vec<&[u8]> = bytes.split_inclusive(|byte| *byte == b'\n').collect();
+    let mut items = Vec::new();
+    if size > MAX_TAIL {
+        if !lines.is_empty() {
+            lines.remove(0);
+        }
+        // A cumulative counter before this point has no retained baseline.
+        items.push(json!({"type": "agentc2.tail-truncated"}));
     }
-    lines
-        .iter()
-        .filter(|line| u64::try_from(line.len()).is_ok_and(|len| len <= MAX_LINE))
-        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-        .filter(|value| value.is_object())
-        .collect()
+    for raw in lines {
+        if raw.len() as u64 > MAX_LINE {
+            items.push(json!({"type": "agentc2.tail-truncated"}));
+            continue;
+        }
+        match serde_json::from_slice::<Value>(raw) {
+            Ok(value) if value.is_object() => items.push(value),
+            // Null, arrays, and scalar JSON are valid records but contain no
+            // usable metadata. Preserve the gap as an unknown interval rather
+            // than allowing a later cumulative delta to look complete.
+            Ok(_) | Err(_) => items.push(json!({"type": "agentc2.tail-truncated"})),
+        }
+    }
+    items
 }
 
 /// The deployed `token_rate`: cumulative samples in the last minute need two
@@ -173,13 +187,15 @@ fn codex_telemetry(session_id: &str, home: &Path) -> Option<Value> {
         {
             continue;
         }
-        // A missing or non-object `info` reduces to the empty object, as the
-        // deployed `... or {}` does.
-        let info = payload
+        // Malformed metadata is skipped as unknown; it must not become a
+        // zero-valued usage sample or abort the remaining bounded scan.
+        let Some(info) = payload
             .and_then(|payload| payload.get("info"))
             .cloned()
             .filter(|info| info.is_object())
-            .unwrap_or_else(|| Value::Object(Default::default()));
+        else {
+            continue;
+        };
         let at = epoch(item.get("timestamp").unwrap_or(&Value::Null));
         let total = info
             .get("total_token_usage")
@@ -215,6 +231,8 @@ fn codex_telemetry(session_id: &str, home: &Path) -> Option<Value> {
         "costUsd": Value::Null,
         "costBasis": Value::Null,
         "source": "codex-rollout",
+        "usageSamples": usage_samples(&items, "codex").0,
+        "rateLimit": rate_limit_from_items(&items),
     }))
 }
 
@@ -324,6 +342,8 @@ fn claude_telemetry(session_id: &str, home: &Path) -> Option<Value> {
         "costUsd": cost_value,
         "costBasis": if cost_current { Value::String("Claude-reported session estimate".into()) } else { Value::Null },
         "source": "claude-transcript-metadata",
+        "usageSamples": usage_samples(&items, "claude").0,
+        "rateLimit": rate_limit_from_items(&items),
     }))
 }
 
@@ -341,6 +361,8 @@ pub fn provider_telemetry(provider: &str, session_id: &str, home: &Path) -> Valu
             "costBasis": Value::Null,
             "sampledAt": Value::Null,
             "source": Value::Null,
+            "usageSamples": Value::Array(Vec::new()),
+            "rateLimit": Value::Null,
         })
     };
     if provider != "codex" && provider != "claude" {
@@ -371,4 +393,561 @@ pub fn provider_telemetry(provider: &str, session_id: &str, home: &Path) -> Valu
         None => Value::Null,
     };
     result
+}
+
+fn first_field<'a>(
+    map: Option<&'a serde_json::Map<String, Value>>,
+    keys: &[&str],
+) -> Option<&'a Value> {
+    let map = map?;
+    keys.iter()
+        .find_map(|key| map.get(*key).filter(|value| !value.is_null()))
+}
+
+fn text_field(value: Option<&Value>, limit: usize) -> Option<String> {
+    let raw = value?.as_str()?;
+    let normalized: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let truncated: String = normalized.chars().take(limit).collect();
+    (!truncated.is_empty()).then_some(truncated)
+}
+
+fn timestamp_field(value: Option<&Value>) -> Option<f64> {
+    let value = value?;
+    match value {
+        Value::Bool(_) => None,
+        Value::Number(num) => {
+            let parsed = num.as_f64()?;
+            parsed.is_finite().then_some(parsed)
+        }
+        _ => epoch(value),
+    }
+}
+
+fn header_number(value: Option<&Value>) -> Option<f64> {
+    let value = value?;
+    let parsed = match value {
+        Value::Bool(_) => return None,
+        Value::Number(num) => num.as_f64()?,
+        Value::String(raw) => raw.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    (parsed.is_finite() && parsed >= 0.0).then_some(parsed)
+}
+
+/// Return only bounded rate-limit metadata; never return arbitrary header values.
+pub fn parse_usage_headers(headers: Option<&Value>, status: Option<&Value>) -> Option<Value> {
+    let mut header_map: serde_json::Map<String, Value> = serde_json::Map::new();
+    let mut parsed_status: Option<i64> = match status {
+        Some(Value::Number(n)) => n.as_i64(),
+        Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+
+    match headers {
+        Some(Value::String(raw)) => {
+            for line in raw.lines() {
+                if let Some((key, value)) = line.split_once(':') {
+                    header_map.insert(
+                        key.trim().to_ascii_lowercase(),
+                        Value::String(value.trim().to_string()),
+                    );
+                }
+            }
+            if parsed_status.is_none() {
+                if let Some(first_line) = raw.lines().next() {
+                    for token in first_line.split_whitespace() {
+                        if token.len() == 3 && token.bytes().all(|b| b.is_ascii_digit()) {
+                            if let Ok(code) = token.parse::<i64>() {
+                                parsed_status = Some(code);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(Value::Object(map)) => {
+            for (key, value) in map {
+                header_map.insert(key.to_ascii_lowercase(), value.clone());
+            }
+        }
+        None => {}
+        Some(_) => return None,
+    }
+
+    let remaining = header_number(header_map.get("x-ratelimit-remaining"));
+    let limit = header_number(header_map.get("x-ratelimit-limit"));
+    let used = header_number(header_map.get("x-ratelimit-used"));
+    let mut retry = header_number(header_map.get("retry-after"));
+    let reset_value = header_map.get("x-ratelimit-reset");
+    let reset_after = header_number(header_map.get("x-ratelimit-reset-after"));
+
+    let reset_at = reset_value.and_then(|val| {
+        if let Some(mut reset_num) = header_number(Some(val)) {
+            if reset_num > 100_000_000_000.0 {
+                reset_num /= 1000.0;
+            }
+            Some(epoch_to_iso(reset_num))
+        } else {
+            epoch(val).map(epoch_to_iso)
+        }
+    });
+    let reset_at = reset_at.filter(|v| !v.is_null());
+
+    if reset_at.is_none() && retry.is_none() {
+        retry = reset_after;
+    }
+    let limited = parsed_status == Some(429) || remaining == Some(0.0);
+    if !limited
+        && remaining.is_none()
+        && limit.is_none()
+        && used.is_none()
+        && retry.is_none()
+        && reset_at.is_none()
+    {
+        return None;
+    }
+
+    let mut result = serde_json::Map::new();
+    result.insert("limited".to_string(), Value::Bool(limited));
+    if let Some(v) = remaining {
+        result.insert("remaining".to_string(), json!(v));
+    }
+    if let Some(v) = limit {
+        result.insert("limit".to_string(), json!(v));
+    }
+    if let Some(v) = used {
+        result.insert("used".to_string(), json!(v));
+    }
+    if let Some(v) = retry {
+        result.insert("retryAfter".to_string(), json!(v));
+    }
+    if let Some(v) = reset_at {
+        result.insert("resetAt".to_string(), v);
+    }
+    Some(Value::Object(result))
+}
+
+pub fn rate_limit_from_items(items: &[Value]) -> Option<Value> {
+    let is_limit = |value: Option<&Value>| -> bool {
+        let Some(value) = value else {
+            return false;
+        };
+        let raw = match value {
+            Value::Object(map) => first_field(Some(map), &["code", "signature", "label", "type"]),
+            other => Some(other),
+        };
+        let Some(text) = raw.and_then(Value::as_str) else {
+            return false;
+        };
+        matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "429" | "rate_limit" | "rate-limit" | "api:rate_limit" | "provider api rate_limit"
+        )
+    };
+
+    let mut latest: Option<serde_json::Map<String, Value>> = None;
+    for item in items {
+        let Some(item_map) = item.as_object() else {
+            continue;
+        };
+        let data_map = item_map.get("data").and_then(Value::as_object);
+        let payload_map = data_map
+            .and_then(|d| d.get("payload"))
+            .and_then(Value::as_object);
+        for source in [Some(item_map), data_map, payload_map]
+            .into_iter()
+            .flatten()
+        {
+            let response_map = source.get("response").and_then(Value::as_object);
+            let status = first_field(Some(source), &["status", "statusCode", "status_code"])
+                .or_else(|| response_map.and_then(|r| r.get("status")));
+            let headers = first_field(
+                Some(source),
+                &["headers", "responseHeaders", "response_headers"],
+            )
+            .or_else(|| {
+                first_field(
+                    response_map,
+                    &["headers", "responseHeaders", "response_headers"],
+                )
+            })
+            .or_else(|| {
+                first_field(
+                    source.get("message").and_then(Value::as_object),
+                    &["headers", "responseHeaders"],
+                )
+            });
+            if let Some(Value::Object(parsed)) = parse_usage_headers(headers, status) {
+                if parsed.get("limited").and_then(Value::as_bool) == Some(true) {
+                    latest = Some(parsed);
+                }
+            }
+            let failure = first_field(
+                Some(source),
+                &[
+                    "failureSignature",
+                    "failure_signature",
+                    "failureLabel",
+                    "failure_label",
+                    "error",
+                    "code",
+                ],
+            );
+            if is_limit(failure) {
+                let mut map = latest.unwrap_or_default();
+                map.insert("limited".to_string(), Value::Bool(true));
+                latest = Some(map);
+            }
+        }
+    }
+    latest.map(Value::Object)
+}
+
+fn single_usage_sample(item: &Value, provider: &str) -> Option<Value> {
+    let item_map = item.as_object()?;
+    if item_map.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let message_map = item_map.get("message").and_then(Value::as_object);
+    if message_map
+        .and_then(|m| m.get("isSidechain"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return None;
+    }
+    let payload_map = item_map.get("payload").and_then(Value::as_object);
+    let info_map = payload_map
+        .and_then(|p| p.get("info"))
+        .and_then(Value::as_object);
+    let usage_map = [
+        item_map.get("usage").and_then(Value::as_object),
+        item_map.get("token_usage").and_then(Value::as_object),
+        message_map
+            .and_then(|m| m.get("usage"))
+            .and_then(Value::as_object),
+        info_map
+            .and_then(|i| i.get("last_token_usage"))
+            .and_then(Value::as_object),
+        payload_map
+            .and_then(|p| p.get("usage"))
+            .and_then(Value::as_object),
+        info_map
+            .and_then(|i| i.get("total_token_usage"))
+            .and_then(Value::as_object),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|m| !m.is_empty())
+    .or_else(|| {
+        matches!(
+            item_map.get("type").and_then(Value::as_str),
+            Some("usage" | "token_usage" | "cost")
+        )
+        .then_some(item_map)
+    })?;
+
+    let at_val = first_field(
+        Some(item_map),
+        &["timestamp", "at", "created_at", "createdAt", "time"],
+    )
+    .or_else(|| first_field(message_map, &["timestamp", "at", "created_at", "createdAt"]));
+    let at = timestamp_field(at_val)?;
+    let sampled_at = epoch_to_iso(at);
+    if sampled_at.is_null() {
+        return None;
+    }
+
+    let model = text_field(
+        first_field(Some(item_map), &["model", "model_id", "modelId"])
+            .or_else(|| first_field(message_map, &["model", "model_id", "modelId"]))
+            .or_else(|| first_field(info_map, &["model", "model_id", "modelId"]))
+            .or_else(|| first_field(Some(usage_map), &["model", "model_id", "modelId"])),
+        200,
+    );
+    let project = text_field(
+        first_field(
+            Some(item_map),
+            &["project", "cwd", "working_directory", "workingDirectory"],
+        )
+        .or_else(|| {
+            first_field(
+                message_map,
+                &["project", "cwd", "working_directory", "workingDirectory"],
+            )
+        })
+        .or_else(|| {
+            first_field(
+                item_map.get("session").and_then(Value::as_object),
+                &["project", "cwd", "working_directory", "workingDirectory"],
+            )
+        }),
+        500,
+    );
+
+    let input_tokens = number(first_field(
+        Some(usage_map),
+        &["input_tokens", "inputTokens"],
+    ));
+    let output_tokens = number(first_field(
+        Some(usage_map),
+        &["output_tokens", "outputTokens"],
+    ));
+    let cache_creation = number(first_field(
+        Some(usage_map),
+        &["cache_creation_input_tokens", "cacheCreationInputTokens"],
+    ));
+    let cache_read = number(first_field(
+        Some(usage_map),
+        &["cache_read_input_tokens", "cacheReadInputTokens"],
+    ));
+    let mut total_tokens = number(first_field(
+        Some(usage_map),
+        &["total_tokens", "totalTokens"],
+    ));
+
+    let mut cache_sum = 0.0;
+    let mut cache_complete = true;
+    for (keys, val) in [
+        (
+            ["cache_creation_input_tokens", "cacheCreationInputTokens"],
+            cache_creation,
+        ),
+        (
+            ["cache_read_input_tokens", "cacheReadInputTokens"],
+            cache_read,
+        ),
+    ] {
+        if keys.iter().any(|k| usage_map.contains_key(*k)) {
+            if let Some(v) = val {
+                cache_sum += v;
+            } else {
+                cache_complete = false;
+            }
+        }
+    }
+    if total_tokens.is_none()
+        && let (Some(inp), Some(out)) = (input_tokens, output_tokens)
+        && cache_complete
+    {
+        total_tokens = Some(inp + out + cache_sum);
+    }
+
+    let cost_val = first_field(
+        Some(item_map),
+        &["costUsd", "cost_usd", "totalCostUSD", "total_cost_usd"],
+    )
+    .or_else(|| {
+        first_field(
+            message_map,
+            &["costUsd", "cost_usd", "totalCostUSD", "total_cost_usd"],
+        )
+    });
+    let cost = match cost_val {
+        Some(Value::Object(map)) => {
+            let currency = map.get("currency").and_then(Value::as_str).unwrap_or("USD");
+            if currency.eq_ignore_ascii_case("USD") {
+                number(map.get("amount"))
+            } else {
+                None
+            }
+        }
+        other => number(other),
+    };
+
+    if input_tokens.is_none() && output_tokens.is_none() && total_tokens.is_none() && cost.is_none()
+    {
+        return None;
+    }
+
+    Some(json!({
+        "at": sampled_at,
+        "provider": provider,
+        "model": model,
+        "project": project,
+        "inputTokens": input_tokens,
+        "outputTokens": output_tokens,
+        "totalTokens": total_tokens,
+        "costUsd": cost,
+    }))
+}
+
+/// Extract per-event usage samples without retaining transcript contents.
+/// Returns `(samples, partial)` preserving untimestamped cost intervals and
+/// tail-truncation as `partial = true` without zero-filling unknown components.
+pub fn usage_samples(items: &[Value], provider: &str) -> (Vec<Value>, bool) {
+    let mut samples = Vec::new();
+    let mut seen_messages = std::collections::HashSet::new();
+    let mut previous_total: Option<f64> = None;
+    let mut previous_cost: Option<f64> = None;
+    let mut cost_baseline_unknown = false;
+    let mut token_baseline_unknown = false;
+    let mut partial = false;
+
+    for item in items {
+        let Some(item_map) = item.as_object() else {
+            continue;
+        };
+        let kind = item_map.get("type").and_then(Value::as_str);
+        if kind == Some("agentc2.tail-truncated") {
+            previous_total = None;
+            previous_cost = None;
+            cost_baseline_unknown = true;
+            token_baseline_unknown = true;
+            partial = true;
+            continue;
+        }
+        if kind == Some("cost-state") {
+            let cost = if item_map.get("hasUnknownModelCost") == Some(&Value::Bool(false)) {
+                number(item_map.get("totalCostUSD"))
+            } else {
+                None
+            };
+            let at = timestamp_field(first_field(
+                Some(item_map),
+                &["timestamp", "at", "created_at", "createdAt"],
+            ));
+            let (Some(cost), Some(at)) = (cost, at) else {
+                // An untimestamped or unknown cumulative interval cannot be
+                // attributed or used as the next baseline.
+                previous_cost = None;
+                cost_baseline_unknown = true;
+                partial = true;
+                continue;
+            };
+            if cost_baseline_unknown {
+                previous_cost = Some(cost);
+                cost_baseline_unknown = false;
+                partial = true;
+                continue;
+            }
+            if previous_cost.is_some_and(|previous| cost < previous) {
+                previous_cost = Some(cost);
+                partial = true;
+                continue;
+            }
+            let old = previous_cost;
+            let delta = old.map_or(cost, |previous| cost - previous);
+            previous_cost = Some(cost);
+            if delta > 0.0 || old.is_none() {
+                let sample_item = json!({
+                    "type": "usage", "timestamp": at, "costUsd": delta,
+                    "model": item_map.get("model"), "project": item_map.get("project"),
+                    "session": item_map.get("session")
+                });
+                if let Some(sample) = single_usage_sample(&sample_item, provider) {
+                    samples.push(sample);
+                }
+            }
+            continue;
+        }
+
+        let mut has_last = false;
+        let mut total = None;
+        if kind == Some("event_msg") {
+            let info = item_map
+                .get("payload")
+                .and_then(Value::as_object)
+                .and_then(|payload| payload.get("info"))
+                .and_then(Value::as_object);
+            total = info
+                .and_then(|info| info.get("total_token_usage"))
+                .and_then(Value::as_object)
+                .and_then(|total| number(total.get("total_tokens")));
+            has_last = info
+                .and_then(|info| info.get("last_token_usage"))
+                .and_then(Value::as_object)
+                .is_some_and(|usage| !usage.is_empty());
+            if !has_last && total.is_none() {
+                previous_total = None;
+                token_baseline_unknown = true;
+                partial = true;
+                continue;
+            }
+        }
+        let Some(mut sample) = single_usage_sample(item, provider) else {
+            continue;
+        };
+        if kind == Some("assistant") {
+            if let Some(id) = item_map
+                .get("message")
+                .and_then(Value::as_object)
+                .and_then(|message| message.get("id"))
+                .and_then(Value::as_str)
+            {
+                if !seen_messages.insert(id.to_owned()) {
+                    continue;
+                }
+            }
+        }
+        if kind == Some("event_msg") {
+            if !has_last {
+                if token_baseline_unknown {
+                    previous_total = total;
+                    token_baseline_unknown = false;
+                    partial = true;
+                    continue;
+                }
+                if previous_total
+                    .is_some_and(|previous| total.is_some_and(|total| total < previous))
+                {
+                    previous_total = total;
+                    partial = true;
+                    continue;
+                }
+                let old = previous_total;
+                let delta = total.unwrap_or(0.0) - old.unwrap_or(0.0);
+                previous_total = total;
+                if delta <= 0.0 {
+                    continue;
+                }
+                sample["inputTokens"] = Value::Null;
+                sample["outputTokens"] = Value::Null;
+                sample["totalTokens"] = json!(delta);
+            } else if total.is_some() {
+                previous_total = total;
+                token_baseline_unknown = false;
+            } else {
+                token_baseline_unknown = true;
+                partial = true;
+            }
+        }
+        samples.push(sample);
+    }
+    samples.sort_by(|left, right| {
+        left.get("at")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .cmp(right.get("at").and_then(Value::as_str).unwrap_or(""))
+    });
+    if samples.len() > MAX_USAGE_SAMPLES {
+        samples = samples.split_off(samples.len() - MAX_USAGE_SAMPLES);
+        partial = true;
+    }
+    if partial {
+        for sample in &mut samples {
+            sample["partial"] = Value::Bool(true);
+        }
+    }
+    (samples, partial)
+}
+
+/// Parse bounded JSONL metadata without retaining transcript bodies. Invalid
+/// and valid non-object records are explicit unknown intervals, not silent
+/// gaps that could make a later cumulative delta appear complete.
+pub fn parse_usage_log<S: AsRef<str>>(lines: &[S], provider: &str) -> Value {
+    let items: Vec<Value> = lines
+        .iter()
+        .map(|line| match serde_json::from_str::<Value>(line.as_ref()) {
+            Ok(value) if value.is_object() => value,
+            _ => json!({"type": "agentc2.tail-truncated"}),
+        })
+        .collect();
+    let (samples, partial) = usage_samples(&items, provider);
+    json!({
+        "usageSamples": samples,
+        "rateLimit": rate_limit_from_items(&items),
+        "partial": partial,
+    })
 }

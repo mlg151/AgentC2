@@ -283,3 +283,26 @@ main.situation-room.fullscreen .room-body { grid-template-columns: minmax(0, 1fr
 .diff-content { display: flex; flex-direction: column; gap: 0.4rem; min-width: 0; }
 .diff-content pre { overflow-x: auto; margin: 0; }
 .diff-hunk-actions { display: flex; gap: 0.4rem; }
+
+/* Native telemetry dashboard (issue #126). */
+.telemetry-center { display: flex; flex-direction: column; gap: 0.65rem; min-width: 0; }
+.telemetry-center-heading { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+.telemetry-center h2, .telemetry-center h3 { margin: 0; font-size: 1rem; }
+.telemetry-center table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+.telemetry-center th, .telemetry-center td { padding: 0.3rem; border-bottom: 1px solid #365752; text-align: left; vertical-align: top; }
+.telemetry-center label { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.85rem; }
+.telemetry-center input, .telemetry-center select { max-width: 100%; }
+.telemetry-partial { color: #f2c14e; }
+.rate-limit-alert { border: 1px solid #b86b5e; border-radius: 0.3rem; padding: 0.5rem; margin-top: 0.4rem; }
+.rate-limit-alert p { margin: 0.25rem 0; }
+.switch-preset-dialog { border: 1px solid #b86b5e; border-radius: 0.4rem; padding: 0.75rem; display: flex; flex-direction: column; gap: 0.5rem; }
+.switch-preset-dialog[hidden] { display: none; }
+.telemetry-drawer { margin-top: 0.75rem; border-top: 1px solid #365752; padding-top: 0.5rem; }
+.telemetry-drawer > summary { cursor: pointer; }
+@media (max-width: 700px) {
+  .telemetry-center table, .telemetry-center tbody, .telemetry-center tr, .telemetry-center td { display: block; }
+  .telemetry-center thead { display: none; }
+  .telemetry-center tr { border-bottom: 1px solid #365752; padding: 0.35rem 0; }
+  .telemetry-center td { border: 0; padding: 0.15rem 0; }
+  .telemetry-center-heading { align-items: flex-start; flex-direction: column; }
+}

@@ -311,6 +311,11 @@
       "group": "core"
     },
     {
+      "id": "rust-telemetry",
+      "file": "tests/rust-telemetry.cjs",
+      "group": "core"
+    },
+    {
       "id": "rust-project-inspector",
       "file": "tests/rust-project-inspector.cjs",
       "group": "core"

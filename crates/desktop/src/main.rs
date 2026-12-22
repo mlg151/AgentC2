@@ -19,6 +19,7 @@ mod reopen;
 mod session_ops;
 mod session_tools;
 mod sitrep;
+mod telemetry;
 mod terminal;
 mod updates;
 mod workspace_source;
@@ -157,6 +158,7 @@ fn with_terminal<R: tauri::Runtime>(
             terminal_resize,
             terminal_take,
             terminal_inventory,
+            telemetry::telemetry_snapshot,
             terminal_attach,
             terminal_focus,
             terminal_detach,

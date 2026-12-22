@@ -34,6 +34,7 @@ fn main() {
             "loop_tool",
             "exercise_tool",
             "terminal_inventory",
+            "telemetry_snapshot",
             "terminal_attach",
             "terminal_focus",
             "terminal_detach",

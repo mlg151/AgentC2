@@ -1,0 +1,108 @@
+#[path = "../src/telemetry.rs"]
+mod telemetry;
+
+use serde_json::{Value, json};
+
+#[test]
+fn project_fallback_is_bounded_and_unknown_metrics_stay_unknown() {
+    let cwd = "/fixture/".to_owned() + &"x".repeat(10_000);
+    let sessions = vec![json!({
+        "key":"host/session", "hostId":"host", "hostName":"Host", "provider":"codex", "cwd":cwd,
+        "usageSamples":[{"at":"2026-01-01T00:00:00Z","inputTokens":5}]
+    })];
+    let samples = telemetry::collect_usage_samples(&sessions, &json!({}));
+    assert_eq!(samples[0]["project"].as_str().unwrap().chars().count(), 500);
+    assert_eq!(samples[0]["outputTokens"], Value::Null);
+    assert_eq!(samples[0]["totalTokens"], Value::Null);
+    let rows = telemetry::aggregate_usage(&samples);
+    assert_eq!(rows[0]["totalTokens"], Value::Null);
+    assert_eq!(rows[0]["costUsd"], Value::Null);
+    assert_eq!(rows[0]["tokenPartial"], false);
+}
+
+#[test]
+fn collection_drops_arbitrary_fields_and_bounds_strings() {
+    let sessions = vec![json!({
+        "key":"k".repeat(1000), "hostId":"h".repeat(1000), "hostName":"n".repeat(1000),
+        "provider":"p".repeat(1000), "cwd":"c".repeat(1000),
+        "usageSamples":[{
+            "at":"2026-01-01T00:00:00Z", "totalTokens":1,
+            "provider":"p".repeat(1000), "model":"m".repeat(1000), "project":"j".repeat(1000),
+            "transcript":"secret prompt", "receipt":{"token":"secret receipt"}
+        }]
+    })];
+    let samples = telemetry::collect_usage_samples(&sessions, &json!({}));
+    let sample = &samples[0];
+    assert!(sample.get("transcript").is_none());
+    assert!(sample.get("receipt").is_none());
+    assert_eq!(sample["hostId"].as_str().unwrap().chars().count(), 200);
+    assert_eq!(sample["hostName"].as_str().unwrap().chars().count(), 200);
+    assert_eq!(sample["sessionKey"].as_str().unwrap().chars().count(), 500);
+    assert_eq!(sample["provider"].as_str().unwrap().chars().count(), 200);
+    assert_eq!(sample["model"].as_str().unwrap().chars().count(), 200);
+    assert_eq!(sample["project"].as_str().unwrap().chars().count(), 500);
+    let oversized_date =
+        vec![json!({"key":"date", "usageSamples":[{"at":"x".repeat(1000),"totalTokens":1}]})];
+    assert!(telemetry::collect_usage_samples(&oversized_date, &json!({})).is_empty());
+}
+
+#[test]
+fn max_value_derived_totals_and_accumulation_become_partial_unknown() {
+    let sessions = vec![json!({
+        "key":"overflow", "hostId":"host", "hostName":"Host", "provider":"codex",
+        "usageSamples":[{"at":"2026-01-01T00:00:00Z","inputTokens":f64::MAX,"outputTokens":f64::MAX}]
+    })];
+    let samples = telemetry::collect_usage_samples(&sessions, &json!({}));
+    assert_eq!(samples[0]["totalTokens"], Value::Null);
+    assert_eq!(samples[0]["partial"], true);
+    let rows = telemetry::aggregate_usage(&samples);
+    assert_eq!(rows[0]["totalTokens"], Value::Null);
+    assert_eq!(rows[0]["tokenPartial"], true);
+
+    let mut max_sample = samples[0].clone();
+    max_sample["totalTokens"] = json!(f64::MAX);
+    max_sample["costUsd"] = json!(f64::MAX);
+    max_sample["partial"] = json!(false);
+    let rows = telemetry::aggregate_usage(&[max_sample.clone(), max_sample]);
+    assert_eq!(rows[0]["totalTokens"], Value::Null);
+    assert_eq!(rows[0]["costUsd"], Value::Null);
+    assert_eq!(rows[0]["tokenPartial"], true);
+    assert_eq!(rows[0]["costPartial"], true);
+}
+
+#[test]
+fn confirmed_process_exit_429_is_not_a_rate_limit() {
+    let process = json!({"confidence":"confirmed","signature":"process:failed","detail":"Process exited with code 429."});
+    assert!(!telemetry::is_rate_limit_attention(&process));
+    let explicit = json!({"confidence":"confirmed","signature":"process:failed","detail":"Process exited with code 429.","rateLimit":true});
+    assert!(telemetry::is_rate_limit_attention(&explicit));
+}
+
+#[test]
+fn non_terminal_fixture_can_switch_but_production_terminal_guard_stays_closed() {
+    let provider = json!({"key":"host/tmux:agent", "provider":"codex", "transport":"chat"});
+    assert!(telemetry::can_switch_preset(&provider));
+    for terminal in [
+        json!({"key":"local/tmux:plain", "provider":"terminal", "transport":"terminal"}),
+        json!({"key":"host/tmux:agent", "provider":"codex", "transport":"terminal"}),
+        json!({"key":"", "provider":"codex", "transport":"chat"}),
+    ] {
+        assert!(!telemetry::can_switch_preset(&terminal));
+    }
+}
+
+#[test]
+fn utc_date_filters_include_the_whole_end_day() {
+    let samples = telemetry::collect_usage_samples(
+        &[json!({
+            "key":"s", "provider":"codex", "usageSamples":[
+                {"at":"2026-01-01T23:59:59.999Z","totalTokens":1},
+                {"at":"2026-01-02T00:00:00Z","totalTokens":1}
+            ]
+        })],
+        &json!({}),
+    );
+    let filtered =
+        telemetry::filter_usage_samples(&samples, &json!({"from":"2026-01-01","to":"2026-01-01"}));
+    assert_eq!(filtered.len(), 1);
+}
