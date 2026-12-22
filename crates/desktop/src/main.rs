@@ -10,6 +10,7 @@ mod desktop_remote;
 mod dev_tunnel;
 mod exercises;
 mod loop_breaker;
+mod mission_board;
 mod onboarding;
 mod oporders;
 mod orchestration;
@@ -230,6 +231,8 @@ fn with_terminal<R: tauri::Runtime>(
             specops_list,
             specops_launch,
             specops_control,
+            mission_board::mission_board_snapshot,
+            mission_board::mission_board_launch,
             specops_configure,
             peer_sync_configure,
             peer_sync_pair,
@@ -1603,7 +1606,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // isolated preview directory — it never writes deployed Electron stores. An
     // explicit recovery snapshot is imported read-only; ordinary preview open
     // failures remain best-effort, while a requested recovery failure is fatal.
-    let orchestration: OrchestrationState = if orchestration_surface {
+    let orchestration: OrchestrationState = if orchestration_surface || situation_room {
         let opened = if let Some(source) = orchestration_recovery {
             orchestration::Orchestration::open_with_workspace_and_recovery(
                 &home,

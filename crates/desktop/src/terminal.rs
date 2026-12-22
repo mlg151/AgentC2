@@ -277,6 +277,25 @@ impl Preview {
         Ok(view)
     }
 
+    /// Resolve a configured host without trusting an IPC-supplied SSH target.
+    /// The registry remains the authority for fleet routes; single-route
+    /// previews may only use the host they were started with.
+    pub(super) fn for_host(&self, host_id: &str) -> Result<Self, String> {
+        let mut view = self.clone();
+        if let Some(registry) = &self.terminals {
+            view.ssh = registry
+                .desktop_route(host_id)
+                .ok_or_else(|| "The selected host is disabled or unavailable".to_owned())?
+                .ssh;
+        } else {
+            let current = self.inventory_host();
+            if current.as_deref() != Some(host_id) && !(host_id == "local" && self.ssh.is_none()) {
+                return Err("The selected host is not available on this preview".to_owned());
+            }
+        }
+        Ok(view)
+    }
+
     pub(super) fn for_attachment(&self) -> Result<Self, String> {
         let mut view = self.in_pane(None);
         let binding = view
@@ -1681,27 +1700,22 @@ pub(super) async fn terminal_rename(
     Ok(())
 }
 
-#[tauri::command]
-pub(super) async fn terminal_inventory(
-    preview: State<'_, Preview>,
-    workspace: State<'_, Option<crate::WorkspaceHandle>>,
-    oporders: State<'_, Arc<crate::oporders::OpOrders>>,
-    qualify: Option<bool>,
+pub(super) async fn inventory(
+    preview: &Preview,
+    workspace: &Option<crate::WorkspaceHandle>,
+    oporders: &Arc<crate::oporders::OpOrders>,
+    qualify: bool,
 ) -> Result<serde_json::Value, String> {
     let observe = |connected| {
-        if let Some(crate::WorkspaceHandle::Store(store)) = workspace.inner() {
+        if let Some(crate::WorkspaceHandle::Store(store)) = workspace {
             if let Some((target, port)) = preview.selected_chat_host() {
-                oporders
-                    .inner()
-                    .observe_ssh(Arc::clone(store), connected, target, port);
+                oporders.observe_ssh(Arc::clone(store), connected, target, port);
             } else if cfg!(target_os = "linux") {
-                oporders.inner().observe_local(Arc::clone(store), connected);
+                oporders.observe_local(Arc::clone(store), connected);
             }
         }
     };
-    if qualify == Some(true)
-        && let Some(registry) = &preview.terminals
-    {
+    if qualify && let Some(registry) = &preview.terminals {
         let (reachable, sessions) = registry.desktop_inventory().await?;
         observe(
             preview
@@ -1714,13 +1728,27 @@ pub(super) async fn terminal_inventory(
     let _other = preview.secondary_listing.read().await;
     let sessions = preview.inventory().await;
     observe(sessions.is_ok());
-    let mut sessions = with_activity(&preview, sessions?);
-    if qualify == Some(true)
-        && let Some(host) = preview.inventory_host()
-    {
+    let mut sessions = with_activity(preview, sessions?);
+    if qualify && let Some(host) = preview.inventory_host() {
         qualify_inventory(&mut sessions, &host);
     }
     Ok(serde_json::json!(sessions))
+}
+
+#[tauri::command]
+pub(super) async fn terminal_inventory(
+    preview: State<'_, Preview>,
+    workspace: State<'_, Option<crate::WorkspaceHandle>>,
+    oporders: State<'_, Arc<crate::oporders::OpOrders>>,
+    qualify: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    inventory(
+        preview.inner(),
+        workspace.inner(),
+        oporders.inner(),
+        qualify.unwrap_or(false),
+    )
+    .await
 }
 
 fn qualify_inventory(sessions: &mut [TmuxSession], host: &str) {

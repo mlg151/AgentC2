@@ -728,7 +728,10 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
       initial,
       snapshots,
       liveChat,
-      window.agentc2Worktree);
+      window.agentc2Worktree,
+      () => invoke('mission_board_snapshot').then(JSON.stringify),
+      (input) => invoke('mission_board_launch', { input }).then(JSON.stringify),
+      (id, action) => invoke('specops_control', { id, action }).then(JSON.stringify));
     } catch (error) {
       if (startup) startup.textContent = 'MOUNT-ERR: ' + error;
       return;

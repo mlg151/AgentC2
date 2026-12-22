@@ -283,3 +283,35 @@ main.situation-room.fullscreen .room-body { grid-template-columns: minmax(0, 1fr
 .diff-content { display: flex; flex-direction: column; gap: 0.4rem; min-width: 0; }
 .diff-content pre { overflow-x: auto; margin: 0; }
 .diff-hunk-actions { display: flex; gap: 0.4rem; }
+
+/* Issue 123: native Mission Board. */
+.mission-board-backdrop { position: fixed; inset: 0; z-index: 40; padding: 1rem; background: #071012e8; overflow: auto; }
+.mission-board-backdrop[hidden] { display: none; }
+.mission-board { box-sizing: border-box; min-height: 100%; padding: 1rem; border: 1px solid #365752; border-radius: 0.5rem; background: #101719; }
+.mission-board-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; }
+.mission-board-header > div:last-child { display: flex; gap: 0.4rem; }
+.mission-board-note, .mission-board-warning { font-size: 0.85rem; }
+.mission-board-error { min-height: 1.2rem; color: #ff9d8a; }
+.mission-board-warning { color: #e5c07b; }
+.mission-board-grid { display: grid; grid-template-columns: repeat(4, minmax(12rem, 1fr)); gap: 0.65rem; align-items: start; }
+.mission-column { min-width: 0; border: 1px solid #2b4944; border-radius: 0.4rem; padding: 0.5rem; }
+.mission-column > header { display: flex; justify-content: space-between; align-items: center; }
+.mission-column h2 { margin: 0; font-size: 1rem; }
+.mission-column-cards { display: flex; flex-direction: column; gap: 0.5rem; margin-top: 0.5rem; }
+.mission-card { display: flex; flex-direction: column; gap: 0.35rem; padding: 0.55rem; border: 1px solid #365752; border-radius: 0.35rem; background: #14201f; }
+.mission-card-signals, .mission-card-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 0.35rem; }
+.mission-card-title { padding: 0; border: 0; background: transparent; color: #e3f1ee; text-align: left; font-weight: 700; cursor: pointer; }
+.mission-card h3 { margin: 0; }
+.mission-card code { overflow-wrap: anywhere; color: #9fc8bd; font-size: 0.75rem; }
+.mission-card small { color: #a9c8c2; overflow-wrap: anywhere; }
+.mission-status { padding: 0.1rem 0.3rem; border-radius: 0.2rem; background: #263b38; font-size: 0.72rem; }
+.mission-status.halt { background: #6b3028; color: #ffd5c9; }
+.mission-status.nominal { background: #174c3c; color: #c9f7df; }
+.mission-column-empty, .mission-acknowledged { color: #7d9a94; font-size: 0.8rem; }
+.mission-worktree-detail { max-height: 35vh; overflow: auto; padding: 0.6rem; border: 1px solid #365752; white-space: pre-wrap; }
+@media (max-width: 800px) {
+  .mission-board-backdrop { padding: 0.4rem; }
+  .mission-board { padding: 0.6rem; }
+  .mission-board-header { flex-direction: column; }
+  .mission-board-grid { grid-template-columns: 1fr; }
+}
