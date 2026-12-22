@@ -16,6 +16,7 @@ struct RaceModel {
     workspace: Option<RwSignal<Workspace>>,
     records: RwSignal<Vec<Value>>,
     selected: RwSignal<String>,
+    create_key: RwSignal<String>,
     editable: RwSignal<bool>,
     read_only: RwSignal<Vec<String>>,
     inspections: RwSignal<BTreeMap<String, Value>>,
@@ -39,6 +40,7 @@ impl RaceModel {
             workspace,
             records: RwSignal::new(Vec::new()),
             selected: RwSignal::new(String::new()),
+            create_key: RwSignal::new(crate::next_launch_id()),
             editable: RwSignal::new(false),
             read_only: RwSignal::new(Vec::new()),
             inspections: RwSignal::new(BTreeMap::new()),
@@ -282,7 +284,7 @@ impl RaceModel {
         let provider_refs = providers.iter().map(String::as_str).collect::<Vec<_>>();
         let preset_refs = presets.iter().map(String::as_str).collect::<Vec<_>>();
         let roe_refs = roes.iter().map(String::as_str).collect::<Vec<_>>();
-        let request = match race::create_request(
+        let mut request = match race::create_request(
             &self.title.get_untracked(),
             &self.repository.get_untracked(),
             &self.base_ref.get_untracked(),
@@ -298,6 +300,7 @@ impl RaceModel {
                 return;
             }
         };
+        request["createKey"] = json!(self.create_key.get_untracked());
         let Ok(api) = self.api() else {
             self.status
                 .set("Race / Compare is unavailable in this build".into());
@@ -313,7 +316,9 @@ impl RaceModel {
             let created = match api.call_exercise("create", &request).await {
                 Ok(record) => record,
                 Err(error) => {
-                    model.status.set(format!("Race was not created: {error}"));
+                    model.status.set(format!(
+                        "Create was not confirmed: {error}. Retry with the same race identity, or refresh saved races before starting another."
+                    ));
                     model.busy.set(false);
                     return;
                 }
@@ -461,13 +466,7 @@ fn race_card(record: Value, row: Value, can_archive: bool, model: RaceModel) -> 
     } else {
         &record["promotionAttempt"]
     };
-    let editable = model.editable.get()
-        && !model
-            .read_only
-            .get()
-            .iter()
-            .any(|read_only| read_only == &id)
-        && record["state"] != "cancelled";
+    let editable = race::race_editable(&record, &model.read_only.get(), model.editable.get());
     let can_archive = can_archive && editable;
     let launched = row["state"] == "launched";
     let no_promotion = promotion.is_null();
@@ -612,7 +611,11 @@ pub(super) fn race_dialog(
             <label>"Saved race"
                 <select aria-label="Saved race" prop:value=move || view_model.selected.get()
                     on:change=move |event| {
-                        view_model.selected.set(event_target_value(&event));
+                        let next = event_target_value(&event);
+                        if next.is_empty() && !view_model.selected.get_untracked().is_empty() {
+                            view_model.create_key.set(crate::next_launch_id());
+                        }
+                        view_model.selected.set(next);
                         view_model.inspections.set(BTreeMap::new());
                         view_model.pending.set(None);
                     }>

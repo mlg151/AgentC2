@@ -11,6 +11,8 @@ fs.mkdirSync(output, { recursive: true });
 function exerciseFixture() {
   const records = [];
   const calls = [];
+  let readOnly = [];
+  let loseCreateResponse = true;
   const snapshot = (id, test = null) => ({
     operationId: id, baseCommit: 'base-sha', branch: 'main', path: `/worktrees/${id}`,
     active: false, headCommit: `head-${id}`, revision: `revision-${id}`,
@@ -26,23 +28,34 @@ function exerciseFixture() {
   };
   return {
     records, calls, snapshot,
+    setReadOnly(ids) { readOnly = [...ids]; },
     async invoke(action, input) {
       calls.push({ action, input: structuredClone(input) });
       if (action === 'list') {
-        return { records: structuredClone(records), editable: true, readOnly: [], hostId: 'local' };
+        return { records: structuredClone(records), editable: true, readOnly, hostId: 'local' };
       }
       if (action === 'cancelReview') return null;
       if (action === 'create') {
+        const existing = input.createKey && records.find(row => row.createKey === input.createKey);
+        if (existing) return structuredClone(existing);
+        const suffix = records.length + 1;
         const record = {
-          version: 1, id: 'exercise-race', hostId: 'local', title: input.title,
+          version: 1, id: suffix === 1 ? 'exercise-race' : `exercise-race-${suffix}`,
+          hostId: 'local', title: input.title, createKey: input.createKey,
           repository: input.repository, baseCommit: 'base-sha', prompt: input.prompt,
           testCommand: input.testCommand, state: 'launching', createdAt: 1, promotion: null,
           contestants: input.contestants.map((contestant, index) => ({
-            ...contestant, id: `racer-${index + 1}`, slug: `exercise-${index + 1}`,
+            ...contestant,
+            id: suffix === 1 ? `racer-${index + 1}` : `racer-${suffix}-${index + 1}`,
+            slug: `exercise-${suffix}-${index + 1}`,
             state: 'queued', name: '', error: '', markedComplete: false, evidence: null,
           })),
         };
         records.push(record);
+        if (loseCreateResponse) {
+          loseCreateResponse = false;
+          throw new Error('lost create response after save');
+        }
         return structuredClone(record);
       }
       const { record, contestant } = find(input.id, input.contestantId);
@@ -142,12 +155,20 @@ async function main() {
     await dialog.getByLabel('Optional verification command').fill('cargo test');
     await dialog.getByLabel('Racer 3 provider').selectOption('opencode');
     await dialog.getByRole('button', { name: 'Launch race', exact: true }).click();
+    await dialog.locator('.race-status').filter({ hasText: 'Create was not confirmed' }).waitFor();
+    assert.equal(await page.evaluate(() => window.__raceFixture.records.length), 1);
+    assert.equal(await page.evaluate(() => window.__raceCalls.filter(call => call.action === 'create').length), 1);
+    await dialog.getByRole('button', { name: 'Launch race', exact: true }).click();
     await page.waitForFunction(() => window.__raceCalls.filter(call => call.action === 'launch').length === 3);
     await dialog.locator('.race-status').filter({ hasText: 'Race created: 3/3' }).waitFor();
     const launched = await page.evaluate(() => window.__raceCalls.filter(call => call.action === 'launch'));
     assert.equal(new Set(launched.map(call => call.input.contestantId)).size, 3);
     assert.ok(launched.every(call => call.input.id === 'exercise-race'));
-    assert.equal(await page.evaluate(() => window.__raceCalls.filter(call => call.action === 'create').length), 1);
+    const creates = await page.evaluate(() => window.__raceCalls.filter(call => call.action === 'create'));
+    assert.equal(creates.length, 2);
+    assert.equal(new Set(creates.map(call => call.input.createKey)).size, 1);
+    assert.ok(creates.every(call => call.input.createKey));
+    assert.equal(await page.evaluate(() => window.__raceFixture.records.length), 1);
 
     await dialog.getByRole('button', { name: 'Compare diff & tests', exact: true }).click();
     await page.waitForFunction(() => document.querySelectorAll('.race-racer').length === 3);
@@ -183,6 +204,17 @@ async function main() {
     await loser.getByRole('button', { name: 'Archive clean loser', exact: true }).click();
     await page.waitForFunction(() => window.__raceCalls.some(call => call.action === 'archive'));
     assert.equal(await page.evaluate(() => window.__raceCalls.find(call => call.action === 'archive').input.headCommit), 'head-racer-2');
+
+    await page.evaluate(() => window.__raceFixture.setReadOnly(['exercise-race']));
+    const listCount = await page.evaluate(() => window.__raceCalls.filter(call => call.action === 'list').length);
+    await dialog.getByRole('button', { name: 'Refresh saved races', exact: true }).click();
+    await page.waitForFunction(before => window.__raceCalls.filter(call => call.action === 'list').length > before, listCount);
+    await page.waitForFunction(() => {
+      const button = [...document.querySelectorAll('button')].find(node => node.textContent.trim() === 'Refresh saved races');
+      return button && !button.disabled;
+    });
+    assert.equal(await dialog.getByRole('button', { name: 'Archive clean loser', exact: true }).count(), 0);
+    await page.screenshot({ path: path.join(output, 'race-compare-read-only.png'), fullPage: true });
 
     await page.setViewportSize({ width: 480, height: 900 });
     await page.screenshot({ path: path.join(output, 'race-compare-narrow.png'), fullPage: true });

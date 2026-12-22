@@ -48,6 +48,15 @@ pub fn create_request(
     }))
 }
 
+/// Read-only markers belong to exercise records, not their contestant rows.
+pub fn race_editable(record: &Value, read_only: &[String], editable: bool) -> bool {
+    editable
+        && record["state"] != "cancelled"
+        && !read_only
+            .iter()
+            .any(|id| record["id"].as_str() == Some(id.as_str()))
+}
+
 /// Combine each contestant's durable verification evidence with its latest
 /// inspected patch. A stale inspection is not allowed to masquerade as a new
 /// verification result: the evidence revision and inspection revision are both

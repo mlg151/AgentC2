@@ -121,3 +121,14 @@ fn loser_archive_is_bound_to_applied_promotion_and_inactive_snapshot() {
     not_promoted["promotion"]["applied"] = json!(false);
     assert!(race::loser_archive_requests(&not_promoted, &inspections).is_empty());
 }
+
+#[test]
+fn read_only_race_cards_use_the_exercise_id() {
+    let record = json!({"id": "exercise-id", "state": "running"});
+    let exercise_read_only = vec!["exercise-id".to_owned()];
+    assert!(!race::race_editable(&record, &exercise_read_only, true));
+
+    let contestant_read_only = vec!["contestant-id".to_owned()];
+    assert!(race::race_editable(&record, &contestant_read_only, true));
+    assert!(!race::race_editable(&record, &[], false));
+}
