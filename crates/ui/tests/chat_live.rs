@@ -54,11 +54,21 @@ fn empty_journal_pages_preserve_unresolved_receipts() {
     let unknown = serde_json::json!({"commandId": "c1", "state": "unknown"});
     let mut pending = vec![unknown.clone()];
     chat_live::merge_pending_commands(&mut pending, &serde_json::json!({"pendingCommands": []}));
-    assert_eq!(pending, vec![unknown], "an empty page must not clear fencing");
-    chat_live::merge_pending_commands(&mut pending, &serde_json::json!({
-        "pendingCommands": [{"commandId": "c1", "state": "accepted"}]
-    }));
-    assert_eq!(pending[0]["state"], "unknown", "a journal page cannot authorize retry");
+    assert_eq!(
+        pending,
+        vec![unknown],
+        "an empty page must not clear fencing"
+    );
+    chat_live::merge_pending_commands(
+        &mut pending,
+        &serde_json::json!({
+            "pendingCommands": [{"commandId": "c1", "state": "accepted"}]
+        }),
+    );
+    assert_eq!(
+        pending[0]["state"], "unknown",
+        "a journal page cannot authorize retry"
+    );
     chat_live::merge_pending_commands(&mut pending, &serde_json::json!({}));
     assert_eq!(pending.len(), 1, "a missing page field is not a receipt");
 }
@@ -70,9 +80,13 @@ fn raw_duplicate_guard_uses_string_command_ids() {
         {"commandId": "same", "text": "two"},
         {"text": "malformed entries are not new identities"}
     ]);
-    assert!(chat_live::queue_has_duplicate_ids(duplicates.as_array().unwrap()));
+    assert!(chat_live::queue_has_duplicate_ids(
+        duplicates.as_array().unwrap()
+    ));
     let malformed = serde_json::json!([{"text": "one"}, {"text": "two"}]);
-    assert!(!chat_live::queue_has_duplicate_ids(malformed.as_array().unwrap()));
+    assert!(!chat_live::queue_has_duplicate_ids(
+        malformed.as_array().unwrap()
+    ));
 }
 
 #[test]
@@ -101,9 +115,21 @@ fn review_cancellation_requires_confirmation_and_preserves_recovery() {
         chat_live::queued_prompt(id, "second"),
     ];
     assert!(!chat_live::cancel_prompt(&mut duplicates, id, false));
-    assert_eq!(duplicates.len(), 2, "Ambiguous cancellation must not remove every duplicate");
-    assert!(!chat_live::settle_queued_prompt(&mut duplicates, id, "completed"));
-    assert_eq!(duplicates.len(), 2, "Ambiguous receipt must not remove every duplicate");
+    assert_eq!(
+        duplicates.len(),
+        2,
+        "Ambiguous cancellation must not remove every duplicate"
+    );
+    assert!(!chat_live::settle_queued_prompt(
+        &mut duplicates,
+        id,
+        "completed"
+    ));
+    assert_eq!(
+        duplicates.len(),
+        2,
+        "Ambiguous receipt must not remove every duplicate"
+    );
     assert!(chat_live::cancel_prompt_at(&mut duplicates, 0, id, true));
     assert_eq!(
         duplicates.len(),

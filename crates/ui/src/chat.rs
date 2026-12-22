@@ -582,7 +582,8 @@ fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value)
                 .collect::<Vec<_>>();
             if queued_indices.len() > 1 {
                 open.error = Some(
-                    "The prompt queue contains duplicate command IDs; reconcile it before sending.".into(),
+                    "The prompt queue contains duplicate command IDs; reconcile it before sending."
+                        .into(),
                 );
                 return None;
             }
@@ -1049,7 +1050,11 @@ fn live_receipt(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
                 .uncertain
                 .as_ref()
                 .and_then(|uncertain| uncertain["command"]["commandId"].as_str())
-                .or_else(|| open.settling.first().and_then(|receipt| receipt["commandId"].as_str()));
+                .or_else(|| {
+                    open.settling
+                        .first()
+                        .and_then(|receipt| receipt["commandId"].as_str())
+                });
             command_id.map(|command_id| (open.handle.clone(), command_id.to_owned()))
         }
         None => None,

@@ -547,9 +547,10 @@ pub fn merge_pending_commands(current: &mut Vec<Value>, page: &Value) {
             continue;
         }
         let command_id = command["commandId"].as_str().unwrap_or_default().to_owned();
-        if let Some(existing) = current.iter_mut().find(|existing| {
-            existing["commandId"].as_str() == Some(command_id.as_str())
-        }) {
+        if let Some(existing) = current
+            .iter_mut()
+            .find(|existing| existing["commandId"].as_str() == Some(command_id.as_str()))
+        {
             // Journal pages are not a retry authorization. Once unknown, an
             // accepted/dispatching page must not make the action retryable.
             if existing["state"].as_str() != Some("unknown") {
@@ -585,9 +586,10 @@ pub fn move_prompt(queue: &mut Vec<Value>, from: usize, to: usize) -> bool {
 }
 
 pub fn cancel_prompt(queue: &mut Vec<Value>, command_id: &str, review_confirmed: bool) -> bool {
-    let mut matches = queue.iter().enumerate().filter(|(_, entry)| {
-        entry["commandId"].as_str() == Some(command_id)
-    });
+    let mut matches = queue
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry["commandId"].as_str() == Some(command_id));
     let Some((index, entry)) = matches.next() else {
         return false;
     };
@@ -676,14 +678,11 @@ pub fn receipt_settled(state: &str) -> bool {
 }
 
 /// Apply a receipt without losing an unsettled prompt or replaying it.
-pub fn settle_queued_prompt(
-    queue: &mut Vec<Value>,
-    command_id: &str,
-    receipt_state: &str,
-) -> bool {
-    let mut matches = queue.iter().enumerate().filter(|(_, entry)| {
-        entry["commandId"].as_str() == Some(command_id)
-    });
+pub fn settle_queued_prompt(queue: &mut Vec<Value>, command_id: &str, receipt_state: &str) -> bool {
+    let mut matches = queue
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry["commandId"].as_str() == Some(command_id));
     let Some((index, _)) = matches.next() else {
         return false;
     };
