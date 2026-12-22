@@ -71,7 +71,7 @@ function element(tag) {
     };
     if (command === 'terminal_poll') {
       polls += 1;
-      if (polls === 1) return { events: [output(1, 'Ready http://localhost:517')], ready: false };
+      if (polls === 1) return { events: [output(1, 'Ready http://localhost:517\x1b')], ready: false };
       if (polls === 2) return secondPoll;
       return { events: [], ready: true };
     }
@@ -91,17 +91,20 @@ function element(tag) {
     assert.equal(polls, 2, 'the second chunk must be pending while the first is inspected');
     await flush();
     assert.deepEqual(JSON.parse(published.at(-1)), [], 'a trailing partial URL must not be detected');
-    assert.equal(calls.filter(({ command }) => command === 'terminal_dev_url').length, 0,
-      'a trailing partial URL must not be tunnelled');
+    assert.equal(calls.some(({ command }) => command === 'terminal_dev_url' || command === 'terminal_open_dev_url'), false,
+      'a trailing partial URL must not be tunnelled or opened');
 
-    releaseSecond({ events: [output(2, '3/now\n')], ready: true });
+    releaseSecond({ events: [output(2, '[0m3/now\n')], ready: true });
     for (let i = 0; i < 20 && !published.some(value => value.includes('5173/now')); i += 1) await flush();
     await flush();
     assert.deepEqual(JSON.parse(published.at(-1)), ['http://localhost:5173/now'],
       'only the complete URL may be published');
     const forwarded = calls.filter(({ command }) => command === 'terminal_dev_url').map(({ args }) => args.url);
     assert.deepEqual(forwarded, ['http://localhost:5173/now'], 'autoForward must receive only the complete URL');
-    assert.equal(calls.some(({ args }) => args.url === 'http://localhost:517'), false);
+    assert.equal(calls.some(({ command, args }) =>
+      (command === 'terminal_dev_url' || command === 'terminal_open_dev_url')
+      && args.url === 'http://localhost:517'), false,
+      'neither autoForward command may receive the partial URL');
   } finally {
     releaseSecond({ events: [], ready: true });
     controller.abort();

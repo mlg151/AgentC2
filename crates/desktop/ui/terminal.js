@@ -157,8 +157,12 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   let carry = '';
   function feedUrls(data, completeSnapshot = false) {
     const { name, attachment, autoForward } = frame;
-    const plain = (carry + (typeof data === 'string' ? data : decoder.decode(data, { stream: true }))).slice(-4096).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
-    carry = plain.slice(-2048);
+    const input = (carry + (typeof data === 'string' ? data : decoder.decode(data, { stream: true }))).slice(-4096);
+    // A lone ESC or partial CSI may become a delimiter only after the next
+    // chunk arrives; keep it out of detection until then.
+    const trailingAnsi = input.match(/\x1b(?:\[[0-?]*[ -/]*)?$/)?.[0] ?? '';
+    const plain = input.slice(0, input.length - trailingAnsi.length).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+    carry = plain.slice(-2048) + trailingAnsi;
     for (const match of plain.matchAll(/https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):\d{1,5}(?:[/?#][^\s<>"'`\\\x00-\x1f]*)?(?=[\s<>"'`\\\x00-\x1f),;\]]|$)/gi)) {
       // Streaming output can end in the middle of a URL. Wait for a delimiter,
       // unless this is a complete snapshot that can finalize the candidate.
