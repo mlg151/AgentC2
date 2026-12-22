@@ -1,0 +1,243 @@
+name: Rust CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  quality:
+    name: Code quality & cross-checks
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      CARGO_HOME: ${{ runner.temp }}/rust/cargo
+      RUSTUP_HOME: ${{ runner.temp }}/rust/rustup
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - name: Linux build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: quality
+          cache-directories: ${{ runner.temp }}/rust/cargo
+      - name: Install pinned Rust toolchain
+        run: ./scripts/setup-rust-preview.sh
+      - run: npm ci --ignore-scripts
+      - name: Build WASM preview assets
+        run: |
+          export PATH="$CARGO_HOME/bin:$PATH"
+          npm run build:rust-preview
+      - name: Formatting, Clippy, Docs, and Cross-Platform Checks
+        run: |
+          export PATH="$CARGO_HOME/bin:$PATH"
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p agentc2-ui --target wasm32-unknown-unknown -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+          cargo check --locked -p agentc2-core -p agentc2-ui --target x86_64-pc-windows-gnu
+          LIBSQLITE3_SYS_USE_PKG_CONFIG=1 cargo check --locked -p agentc2-host --tests --target x86_64-pc-windows-gnu
+          cargo check --locked -p agentc2-core -p agentc2-ui --target aarch64-apple-darwin
+          LIBSQLITE3_SYS_USE_PKG_CONFIG=1 cargo check --locked -p agentc2-host --tests --target aarch64-apple-darwin
+
+  build-tests:
+    name: Build sharded test archive
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      CARGO_HOME: ${{ runner.temp }}/rust/cargo
+      RUSTUP_HOME: ${{ runner.temp }}/rust/rustup
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - name: Linux build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: build-tests
+          cache-directories: ${{ runner.temp }}/rust/cargo
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - name: Install pinned Rust toolchain
+        run: ./scripts/setup-rust-preview.sh
+      - run: npm ci --ignore-scripts
+      - name: Build WASM preview assets and test archive
+        run: |
+          export PATH="$CARGO_HOME/bin:$PATH"
+          npm run build:rust-preview
+          mkdir -p test-results
+          cargo nextest archive --locked --workspace --features agentc2-core/development-preview,agentc2-desktop/preview-test,agentc2-desktop/signed-updater --all-targets --archive-file test-results/rust-tests.tar.zst
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: rust-tests-archive
+          path: test-results/rust-tests.tar.zst
+          if-no-files-found: error
+          retention-days: 1
+
+  unit:
+    name: Unit tests (${{ matrix.shard }}/4)
+    needs: [build-tests]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Desktop test runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 libayatana-appindicator3-1 librsvg2-2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: rust-tests-archive
+          path: test-results
+      - name: Run unit test shard
+        run: |
+          cargo nextest run \
+            --archive-file test-results/rust-tests.tar.zst \
+            --workspace-remap . \
+            --profile ci \
+            -E 'kind(lib) | kind(bin) | package(agentc2-ui)' \
+            --partition count:${{ matrix.shard }}/4
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: junit-unit-${{ matrix.shard }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
+  contract:
+    name: Contract tests (${{ matrix.shard }}/2)
+    needs: [build-tests]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.11'
+      - run: npm ci --omit=dev --ignore-scripts
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: rust-tests-archive
+          path: test-results
+      - name: Run contract test shard
+        run: |
+          cargo nextest run \
+            --archive-file test-results/rust-tests.tar.zst \
+            --workspace-remap . \
+            --profile ci \
+            -E 'kind(test) & binary(/^(centcom_engine|cleanup|companion_access|companion_wire|deployed_workspace|remote_access|specops_engine|workspace_store|antigravity_inventory|chat_commands|claude_inventory|codex_inventory|deployed_journal|deployed_worker|frozen_worker|opencode_inventory|telemetry)$/)' \
+            --partition count:${{ matrix.shard }}/2
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: junit-contract-${{ matrix.shard }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
+  e2e:
+    name: E2E tests (${{ matrix.shard }}/4)
+    needs: [build-tests]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Install tmux for E2E fixtures
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tmux
+      - run: npm ci --omit=dev --ignore-scripts
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: rust-tests-archive
+          path: test-results
+      - name: Run E2E test shard
+        run: |
+          cargo nextest run \
+            --archive-file test-results/rust-tests.tar.zst \
+            --workspace-remap . \
+            --profile ci \
+            -E 'kind(test) & binary(/^(companion_gateway|companion_gateway_chat|github_bridge|peer_sync|chat_lifecycle|cleanup_adapters|history_lock|worktree_diff|worktree_lifecycle)$/)' \
+            --partition count:${{ matrix.shard }}/4
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: junit-e2e-${{ matrix.shard }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
+  quality-gate:
+    name: Rust Quality Gate
+    if: always()
+    needs: [quality, unit, contract, e2e]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Require quality checks and all test shards
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          node -e '
+            const needs = JSON.parse(process.env.NEEDS_JSON);
+            for (const job of ["quality", "unit", "contract", "e2e"]) {
+              if (needs[job]?.result !== "success") {
+                console.error(`${job}: ${needs[job]?.result || "missing"}`);
+                process.exit(1);
+              }
+            }
+            console.log("All Rust CI quality and sharded test jobs succeeded.");
+          '
