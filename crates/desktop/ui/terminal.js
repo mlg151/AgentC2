@@ -404,6 +404,8 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
       term.resize(frame.cols, frame.rows);
       requestedSize = `${frame.cols}x${frame.rows}`;
       await startup(write(frame.text), 'snapshot write');
+      carry = '';
+      decoder.decode();
       if (!signal.aborted) feedUrls(frame.text, true);
       let sequence = frame.sequence;
       while (!signal.aborted) {
@@ -508,8 +510,6 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
         detected.clear();
         tools.replaceChildren();
         tools.remove();
-        carry = '';
-        decoder.decode();
         publishUrls();
       }
       publishFrame();

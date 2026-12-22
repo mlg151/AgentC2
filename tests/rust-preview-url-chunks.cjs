@@ -24,11 +24,15 @@ function element(tag) {
 (async () => {
   const file = path.join(__dirname, '../crates/desktop/ui/terminal.js');
   const source = fs.readFileSync(file, 'utf8').replace(/^import .*$/gm, '').replace(/^export /gm, '');
-  const container = element('div');
-  container.clientWidth = 0;
-  container.clientHeight = 0;
-  container.closest = () => null;
-  container.before = tools => { tools.isConnected = true; };
+  const makeContainer = () => {
+    const container = element('div');
+    container.clientWidth = 0;
+    container.clientHeight = 0;
+    container.closest = () => null;
+    container.before = tools => { tools.isConnected = true; };
+    return container;
+  };
+  const container = makeContainer();
   const context = {
     console, setTimeout, clearTimeout, performance, TextEncoder, TextDecoder, AbortController, URL,
     document: { createElement: element },
@@ -104,6 +108,52 @@ function element(tag) {
     await run.catch(() => {});
   }
   assert.equal(runError, undefined);
+
+  // A resnapshot is a new complete redraw even when the attachment is unchanged.
+  // The old partial URL must not be joined to the redraw's "3/now" fragment.
+  const resnapshotCalls = [], resnapshotPublished = [];
+  let resnapshotSnapshots = 0, resnapshotPolls = 0;
+  const resnapshotCall = async (command, args = {}) => {
+    resnapshotCalls.push({ command, args });
+    if (command === 'terminal_snapshot') {
+      resnapshotSnapshots += 1;
+      return {
+        status: 'ready', name: 'fixture', attachment: 'attachment-1', autoForward: true,
+        text: resnapshotSnapshots === 1 ? '' : '3/now\n',
+        sequence: resnapshotSnapshots === 1 ? 0 : 2, cols: 80, rows: 24,
+      };
+    }
+    if (command === 'terminal_poll') {
+      resnapshotPolls += 1;
+      if (resnapshotPolls === 1) return { events: [output(1, 'Ready http://localhost:517')], ready: false };
+      if (resnapshotPolls === 2) return { events: [], ready: true, resnapshot: true };
+      return { events: [], ready: true };
+    }
+    if (command === 'terminal_dev_url' || command === 'terminal_open_dev_url') {
+      return 'http://127.0.0.1:41234/mapped';
+    }
+    return null;
+  };
+  const resnapshotController = new AbortController();
+  let resnapshotRunError;
+  const resnapshotRun = openTerminal(makeContainer(), () => {}, () => {}, () => {}, resnapshotController.signal,
+    undefined, resnapshotCall, undefined, value => resnapshotPublished.push(value));
+  resnapshotRun.catch(error => { resnapshotRunError = error; });
+  try {
+    for (let i = 0; i < 20 && resnapshotSnapshots < 2; i += 1) await flush();
+    for (let i = 0; i < 5; i += 1) await flush();
+    assert.equal(resnapshotSnapshots, 2, 'the same-attachment resnapshot must be consumed');
+    assert.deepEqual(JSON.parse(resnapshotPublished.at(-1)), [],
+      'a stale partial chunk must not be combined with a complete snapshot');
+    assert.equal(resnapshotCalls.some(({ command }) => command === 'terminal_dev_url'), false,
+      'the bogus combined URL must never be tunnelled');
+    assert.equal(resnapshotCalls.some(({ command }) => command === 'terminal_open_dev_url'), false,
+      'autoForward must not open the bogus combined URL');
+  } finally {
+    resnapshotController.abort();
+    await resnapshotRun.catch(() => {});
+  }
+  assert.equal(resnapshotRunError, undefined);
   finished = true;
-  console.log('PASS preview URL discovery defers split chunks and autoForward receives only the complete URL');
+  console.log('PASS preview URL discovery defers split chunks and resets stale carry on same-attachment resnapshots');
 })().catch(error => { console.error(error); process.exitCode = 1; });
