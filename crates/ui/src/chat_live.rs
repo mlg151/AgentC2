@@ -585,7 +585,7 @@ pub fn move_prompt(queue: &mut Vec<Value>, from: usize, to: usize) -> bool {
     true
 }
 
-pub fn cancel_prompt(queue: &mut Vec<Value>, command_id: &str, review_confirmed: bool) -> bool {
+pub fn cancel_prompt(queue: &mut Vec<Value>, command_id: &str, _review_confirmed: bool) -> bool {
     let mut matches = queue
         .iter()
         .enumerate()
@@ -596,10 +596,8 @@ pub fn cancel_prompt(queue: &mut Vec<Value>, command_id: &str, review_confirmed:
     if matches.next().is_some() {
         return false;
     }
-    match entry["status"].as_str() {
-        Some("queued") => {}
-        Some("review") if review_confirmed => {}
-        _ => return false,
+    if entry["status"].as_str() != Some("queued") {
+        return false;
     }
     queue.remove(index);
     true
@@ -644,6 +642,19 @@ pub fn queue_has_duplicate_ids(queue: &[Value]) -> bool {
         };
         ids.insert(id, ()).is_some()
     })
+}
+
+/// A missing queue is empty, but an unreadable or non-array raw value is an
+/// ambiguous persisted state and must never be overwritten by a normal save.
+pub fn raw_queue_save_blocked(queue: Result<Value, ()>) -> bool {
+    queue
+        .map(|value| {
+            value
+                .as_array()
+                .map(|entries| queue_has_duplicate_ids(entries))
+                .unwrap_or(true)
+        })
+        .unwrap_or(true)
 }
 
 /// Only the oldest ready entry dispatches, and only after the session is idle.
@@ -1184,6 +1195,7 @@ mod tests {
         }
         settle_queued_prompt(&mut queue, first, "unknown");
         assert_eq!(queue[0]["status"], "review");
+        assert!(!cancel_prompt(&mut queue, first, true));
         assert!(next_queued_prompt(&queue, "idle").is_none());
         settle_queued_prompt(&mut queue, first, "completed");
         assert_eq!(queue.len(), 1);

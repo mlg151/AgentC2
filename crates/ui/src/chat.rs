@@ -142,31 +142,35 @@ fn queue_key(host_id: &str, session_id: &str) -> String {
     format!("agentc2.prompt-queue.v1.{host_id}.{session_id}")
 }
 
-fn read_queue(host_id: &str, session_id: &str) -> Option<Value> {
-    let storage = queue_storage()?;
+fn read_queue(host_id: &str, session_id: &str) -> Result<Value, ()> {
+    let storage = queue_storage().ok_or(())?;
     let get = js_sys::Reflect::get(storage.as_ref(), &JsValue::from_str("getItem"))
-        .ok()?
+        .map_err(|_| ())?
         .dyn_into::<Function>()
-        .ok()?;
+        .map_err(|_| ())?;
     let raw = get
         .call1(
             storage.as_ref(),
             &JsValue::from_str(&queue_key(host_id, session_id)),
         )
-        .ok()?;
+        .map_err(|_| ())?;
+    if raw.is_null() || raw.is_undefined() {
+        return Ok(json!([]));
+    }
     // Stringify the JS string before UTF-8 conversion so literal lone
     // surrogates remain escaped and serde_json rejects them.
     let raw = js_sys::JSON::stringify(&raw)
-        .ok()?
+        .map_err(|_| ())?
         .as_string()
-        .and_then(|body| serde_json::from_str::<String>(&body).ok())?;
-    serde_json::from_str::<Value>(&raw).ok()
+        .ok_or(())?;
+    let raw = serde_json::from_str::<String>(&raw).map_err(|_| ())?;
+    serde_json::from_str::<Value>(&raw).map_err(|_| ())
 }
 
 /// Read well-formed local entries, preserving duplicate IDs for explicit
 /// quarantine. An in-flight entry needs receipt review and is never replayed.
 fn load_queue(host_id: &str, session_id: &str) -> Vec<Value> {
-    let Some(value) = read_queue(host_id, session_id) else {
+    let Ok(value) = read_queue(host_id, session_id) else {
         return Vec::new();
     };
     // Do not filter duplicates: a later save must not erase ambiguous storage.
@@ -199,9 +203,7 @@ fn load_queue(host_id: &str, session_id: &str) -> Vec<Value> {
 /// Inspect the persisted JSON, not just the filtered in-memory projection.
 /// A normal save must not erase duplicate evidence written by another view.
 fn raw_queue_has_duplicate_ids(host_id: &str, session_id: &str) -> bool {
-    read_queue(host_id, session_id)
-        .and_then(|value| value.as_array().cloned())
-        .is_some_and(|entries| chat_live::queue_has_duplicate_ids(&entries))
+    chat_live::raw_queue_save_blocked(read_queue(host_id, session_id))
 }
 
 fn save_queue(open: &Open, queue: &[Value]) -> bool {
@@ -248,16 +250,29 @@ fn update_queue(
     true
 }
 
-fn settle_queue(open: &mut Open, command_id: &str, receipt_state: &str) {
-    let mut next = open.queue.clone();
-    if chat_live::settle_queued_prompt(&mut next, command_id, receipt_state) {
-        update_queue(
-            open,
-            next,
-            "The prompt queue could not be persisted; the receipt was not applied.",
-            false,
+fn settle_queue(open: &mut Open, command_id: &str, receipt_state: &str) -> bool {
+    let matches = open
+        .queue
+        .iter()
+        .filter(|entry| entry["commandId"].as_str() == Some(command_id))
+        .count();
+    if matches > 1 {
+        open.error = Some(
+            "The prompt queue contains duplicate command IDs; explicitly resolve them before saving."
+                .into(),
         );
+        return false;
     }
+    let mut next = open.queue.clone();
+    if !chat_live::settle_queued_prompt(&mut next, command_id, receipt_state) {
+        return true;
+    }
+    update_queue(
+        open,
+        next,
+        "The prompt queue could not be persisted; the receipt was not applied.",
+        false,
+    )
 }
 
 #[derive(Default)]
@@ -411,8 +426,49 @@ fn apply_page(open: &mut Open, page: &Value) {
         apply_state(open, state);
     }
     open.pending = chat_live::pending_requests(page);
-    // A journal page contains only unresolved receipts. Merging is deliberate:
-    // an empty or later page cannot prove that an earlier command completed.
+    // A journal page contains only unresolved receipts. Reconcile their queue
+    // entries as well as the recovery fence; an empty page is not settlement.
+    for receipt in chat_live::pending_commands(page) {
+        let Some(command_id) = receipt["commandId"].as_str() else {
+            continue;
+        };
+        if !matches!(
+            receipt["state"].as_str(),
+            Some("accepted") | Some("dispatching") | Some("unknown")
+        ) {
+            continue;
+        }
+        let existing_unknown = open.settling.iter().any(|existing| {
+            existing["commandId"].as_str() == Some(command_id)
+                && existing["state"].as_str() == Some("unknown")
+        }) || open
+            .uncertain
+            .as_ref()
+            .is_some_and(|uncertain| uncertain["receipt"]["state"].as_str() == Some("unknown"));
+        let receipt_state = if existing_unknown {
+            "unknown"
+        } else {
+            receipt["state"].as_str().unwrap_or("unknown")
+        };
+        if !settle_queue(open, command_id, receipt_state) {
+            let unknown = json!({
+                "commandId": command_id,
+                "sessionId": receipt["sessionId"].clone(),
+                "state": "unknown",
+                "result": Value::Null,
+                "error": "The prompt queue could not be persisted; the action outcome remains uncertain.",
+            });
+            if let Some(existing) = open
+                .settling
+                .iter_mut()
+                .find(|existing| existing["commandId"].as_str() == Some(command_id))
+            {
+                *existing = unknown;
+            } else {
+                open.settling.push(unknown);
+            }
+        }
+    }
     chat_live::merge_pending_commands(&mut open.settling, page);
 }
 
@@ -638,24 +694,36 @@ fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value)
             open.busy = false;
             match result {
                 Ok(receipt) => {
-                    if queued {
-                        settle_queue(
-                            open,
-                            &command_id,
-                            receipt["state"].as_str().unwrap_or("unknown"),
+                    let receipt_state = receipt["state"].as_str().unwrap_or("unknown");
+                    let queue_saved = !queued
+                        || settle_queue(open, &command_id, receipt_state);
+                    let receipt = if queue_saved {
+                        receipt
+                    } else {
+                        open.error = Some(
+                            "The prompt queue could not be persisted; the action outcome remains uncertain."
+                                .into(),
                         );
-                    }
-                    // Only an explicit settled receipt resolves the action;
-                    // accepted/dispatching still owe an outcome.
+                        json!({
+                            "commandId": command_id,
+                            "sessionId": command["sessionId"].clone(),
+                            "state": "unknown",
+                            "result": Value::Null,
+                            "error": "The prompt queue could not be persisted; the action outcome remains uncertain.",
+                        })
+                    };
+                    // Only a durably settled queue update resolves recovery.
                     if preserve_uncertain {
                         if !chat_live::receipt_settled(
                             receipt["state"].as_str().unwrap_or("unknown"),
-                        ) && !open
-                            .settling
-                            .iter()
-                            .any(|entry| entry["commandId"] == receipt["commandId"])
-                        {
-                            open.settling.push(receipt);
+                        ) {
+                            if let Some(existing) = open.settling.iter_mut().find(|entry| {
+                                entry["commandId"] == receipt["commandId"]
+                            }) {
+                                *existing = receipt;
+                            } else {
+                                open.settling.push(receipt);
+                            }
                         }
                     } else {
                         open.uncertain = if chat_live::receipt_settled(
@@ -663,37 +731,31 @@ fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value)
                         ) {
                             None
                         } else {
-                            Some(json!({"command": command, "error": Value::Null, "receipt": receipt}))
+                            Some(json!({"command": command, "error": receipt["error"].clone(), "receipt": receipt}))
                         };
                     }
                 }
                 Err(error) => {
                     if queued {
-                        settle_queue(open, &command_id, "unknown");
+                        let _ = settle_queue(open, &command_id, "unknown");
                     }
+                    let receipt = json!({
+                        "commandId": command_id,
+                        "sessionId": command["sessionId"].clone(),
+                        "state": "unknown",
+                        "result": Value::Null,
+                        "error": error.clone(),
+                    });
                     if preserve_uncertain {
                         open.error = Some(error.clone());
-                        if !open
-                            .settling
-                            .iter()
-                            .any(|entry| entry["commandId"].as_str() == Some(command_id.as_str()))
-                        {
-                            open.settling.push(json!({
-                                "commandId": command_id,
-                                "sessionId": command["sessionId"].clone(),
-                                "state": "unknown",
-                                "result": Value::Null,
-                                "error": error,
-                            }));
+                        if let Some(existing) = open.settling.iter_mut().find(|entry| {
+                            entry["commandId"].as_str() == Some(command_id.as_str())
+                        }) {
+                            *existing = receipt;
+                        } else {
+                            open.settling.push(receipt);
                         }
                     } else {
-                        let receipt = json!({
-                            "commandId": command_id,
-                            "sessionId": command["sessionId"].clone(),
-                            "state": "unknown",
-                            "result": Value::Null,
-                            "error": error.clone(),
-                        });
                         open.uncertain = Some(json!({"command": command, "error": error, "receipt": receipt}));
                     }
                 }
@@ -1096,32 +1158,65 @@ fn live_receipt(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
             open.receipt_busy = false;
             match result {
                 Ok(receipt) => {
-                    let receipt_state = receipt["state"].as_str().unwrap_or("unknown");
-                    settle_queue(open, &command_id, receipt_state);
+                    let receipt_state = receipt["state"].as_str().unwrap_or("unknown").to_owned();
+                    let existing_unknown = open.settling.iter().any(|existing| {
+                        existing["commandId"].as_str() == Some(command_id.as_str())
+                            && existing["state"].as_str() == Some("unknown")
+                    }) || open.uncertain.as_ref().is_some_and(|uncertain| {
+                        uncertain["receipt"]["state"].as_str() == Some("unknown")
+                    });
+                    let preserve_unknown = existing_unknown
+                        && !chat_live::receipt_settled(&receipt_state);
+                    let effective_state = if preserve_unknown {
+                        "unknown"
+                    } else {
+                        receipt_state.as_str()
+                    };
+                    let queue_saved = settle_queue(open, &command_id, effective_state);
+                    let receipt = if !queue_saved || preserve_unknown {
+                        if !queue_saved {
+                            open.error = Some(
+                                "The prompt queue could not be persisted; the action outcome remains uncertain."
+                                    .into(),
+                            );
+                        }
+                        json!({
+                            "commandId": command_id.clone(),
+                            "sessionId": open.session_id.clone(),
+                            "state": "unknown",
+                            "result": Value::Null,
+                            "error": "The action remains uncertain; reconcile its receipt before retrying.",
+                        })
+                    } else {
+                        receipt
+                    };
+                    let settled = chat_live::receipt_settled(
+                        receipt["state"].as_str().unwrap_or("unknown"),
+                    );
                     if let Some(existing) = open.settling.iter_mut().find(|existing| {
                         existing["commandId"].as_str() == Some(command_id.as_str())
                     }) {
                         *existing = receipt.clone();
-                    } else if !chat_live::receipt_settled(receipt_state) {
+                    } else if !settled {
                         open.settling.push(receipt.clone());
                     }
-                    // Only the explicit receipt RPC settles recovery state. A
-                    // later journal page with no pendingCommands is not evidence.
-                    if chat_live::receipt_settled(receipt_state) {
+                    // Clear recovery only after the queue update is durable.
+                    if settled {
                         open.uncertain = None;
                         open.settling.retain(|existing| {
                             existing["commandId"].as_str() != Some(command_id.as_str())
                         });
                     } else if let Some(uncertain) = open.uncertain.as_mut() {
-                        uncertain["receipt"] = receipt.clone();
+                        uncertain["receipt"] = receipt;
                         uncertain["error"] =
                             json!("The action is still uncertain; review the conversation and provider history before repeating it.");
                     }
                 }
                 Err(_) => {
-                    settle_queue(open, &command_id, "unknown");
+                    let _ = settle_queue(open, &command_id, "unknown");
                     let unknown = json!({
                         "commandId": command_id.clone(),
+                        "sessionId": open.session_id.clone(),
                         "state": "unknown",
                         "result": Value::Null,
                         "error": "Receipt remains unavailable",
@@ -1590,7 +1685,7 @@ fn live_transcript(
                     {review.then(|| view! {
                         <button type="button" disabled=true title="The original send is uncertain; inspect the conversation and provider history before repeating it.">"Retry unavailable"</button>
                     })}
-                    <button type="button" aria-label=format!("Cancel queued prompt {}", index + 1) disabled=busy || status == "dispatching" on:click=cancel>"×"</button>
+                    <button type="button" aria-label=format!("Cancel queued prompt {}", index + 1) disabled=busy || status == "dispatching" || (status == "review" && !queue_ambiguous) on:click=cancel>"×"</button>
                 </div>
             </li>
         }.into_any());

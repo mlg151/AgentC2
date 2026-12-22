@@ -90,6 +90,22 @@ fn raw_duplicate_guard_uses_string_command_ids() {
 }
 
 #[test]
+fn unreadable_raw_queue_fails_closed_before_normal_save() {
+    assert!(chat_live::raw_queue_save_blocked(Err(())));
+    assert!(chat_live::raw_queue_save_blocked(Ok(serde_json::json!(
+        "not an array"
+    ))));
+    assert!(!chat_live::raw_queue_save_blocked(Ok(
+        serde_json::json!([])
+    )));
+    let duplicates = serde_json::json!([
+        {"commandId": "same", "text": "one"},
+        {"commandId": "same", "text": "two"}
+    ]);
+    assert!(chat_live::raw_queue_save_blocked(Ok(duplicates)));
+}
+
+#[test]
 fn review_cancellation_requires_confirmation_and_preserves_recovery() {
     let id = "77777777-7777-4777-8777-777777777777";
     let mut queue = vec![chat_live::queued_prompt(id, "review me")];
@@ -104,7 +120,14 @@ fn review_cancellation_requires_confirmation_and_preserves_recovery() {
     assert!(!chat_live::cancel_prompt(&mut queue, id, true));
     assert_eq!(queue.len(), 1, "Dispatching entries are not cancellable");
     queue[0]["status"] = serde_json::json!("review");
-    assert!(chat_live::cancel_prompt(&mut queue, id, true));
+    assert!(!chat_live::cancel_prompt(&mut queue, id, true));
+    assert_eq!(
+        queue.len(),
+        1,
+        "A journal-unknown review entry is not cancellable"
+    );
+    queue[0]["status"] = serde_json::json!("queued");
+    assert!(chat_live::cancel_prompt(&mut queue, id, false));
     assert!(queue.is_empty());
     queue.push(chat_live::queued_prompt(id, "queued"));
     assert!(chat_live::cancel_prompt(&mut queue, id, false));

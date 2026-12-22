@@ -106,7 +106,7 @@ const commandCalls = () => calls.filter((call) => call[0] === 'submit');
     await draft.fill('Do not resend after lost receipt'); await page.getByRole('button', { name: 'Send', exact: true }).click();
     await page.getByRole('alert').filter({ hasText: 'Receipt fixture offline' }).waitFor();
     const before = commandCalls().length;
-    failReceipt = false; await page.getByRole('button', { name: 'Check action status', exact: true }).click();
+    failReceipt = false; await page.getByRole('alert').filter({ hasText: 'Receipt fixture offline' }).getByRole('button', { name: 'Check action status', exact: true }).click();
     await page.getByRole('button', { name: 'Send', exact: true }).waitFor(); assert.equal(commandCalls().length, before);
 
     handlers.set('receipt', async (_view, commandId) => ({ commandId, sessionId: id, state: 'failed', result: null, error: null }));

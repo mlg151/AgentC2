@@ -116,6 +116,8 @@ assert.equal(duplicateResolved.length, 2);
 assert.strictEqual(duplicateResolved[0], unrelated);
 assert.equal(duplicateResolved[1].status, 'review');
 assert.deepEqual(queue.removeQueuedPrompt([entry('match'), unrelated], id), [unrelated]);
+const review = [entry('review', 'review')];
+assert.strictEqual(queue.removeQueuedPrompt(review, id), review, 'journal-unknown review entries are not cancellable');
 const empty = [], duplicates = [entry(), entry()];
 assert.strictEqual(queue.removeQueuedPrompt(empty, id), empty);
 assert.strictEqual(queue.removeQueuedPrompt(duplicates, id), duplicates);

@@ -78,7 +78,7 @@ export function removeQueuedPrompt(queue: QueuedPrompt[], commandId: string, ind
     return next.map((item) => item.commandId === commandId ? { ...item, status: 'review' as const } : item);
   }
   const matches = queue.flatMap((entry, index) => entry.commandId === commandId ? [index] : []);
-  if (matches.length !== 1) return queue;
+  if (matches.length !== 1 || queue[matches[0]].status !== 'queued') return queue;
   return queue.filter((_, index) => index !== matches[0]);
 }
 

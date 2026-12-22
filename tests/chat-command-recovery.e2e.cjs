@@ -61,17 +61,18 @@ async function reconnect(label) { const previous = current; await mount({ connec
     await draft.fill('   '); await draft.press('Enter'); assert.equal(commands().length, before + 1);
     await draft.fill('Shift enters a new line'); await draft.press('Shift+Enter'); assert.equal(commands().length, before + 1); assert.ok((await draft.inputValue()).includes('\n'));
 
-    // A transport failure permits an explicit retry of precisely the same ID.
+    // A transport failure records an unknown receipt and never permits resubmission.
     handlers.set('submit', async () => { throw Error('Submit acknowledgement lost'); });
     handlers.set('receipt', async () => { throw Error('Receipt remains unavailable'); });
-    await draft.fill('Retry only this reviewed command'); await send.click();
-    await page.getByRole('alert').filter({ hasText: 'Receipt remains unavailable' }).waitFor();
-    const failed = commands().at(-1)[2]; before = commands().length;
-    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))); assert.equal(commands().length, before);
-    handlers.set('submit', async (_id, command) => receipt(command.commandId));
+    await draft.fill('Do not retry after transport failure'); await send.click();
+    await page.getByRole('alert').filter({ hasText: 'Submit acknowledgement lost' }).waitFor();
+    before = commands().length;
+    assert.equal(await page.getByRole('button', { name: 'Retry same action', exact: true }).count(), 0, 'transport failure must fence retry');
+    assert.equal(await send.count(), 0, 'idle plus an empty queue must not clear recovery fencing');
     handlers.set('receipt', async (_id, commandId) => receipt(commandId));
-    await page.getByRole('button', { name: 'Retry same action', exact: true }).click(); await send.waitFor();
-    assert.deepEqual(commands().at(-1)[2], failed); assert.equal(commands().length, before + 1);
+    await page.getByRole('alert').filter({ hasText: 'Submit acknowledgement lost' }).getByRole('button', { name: 'Check action status', exact: true }).click();
+    await send.waitFor();
+    assert.equal(commands().length, before, 'receipt reconciliation must not resubmit the command');
 
     // Accepted submit replies after reconnection keep the command for readback,
     // but cannot clear newly typed text from the new attachment.
@@ -132,6 +133,61 @@ async function reconnect(label) { const previous = current; await mount({ connec
     await journalCheck.click();
     await journalCheck.waitFor({ state: 'hidden' });
     assert.equal(commands().length, beforeJournal, 'receipt reconciliation resubmitted the command');
+
+    // Journal receipts settle persisted queue entries and failed terminal
+    // removal retains both the review entry and its recovery fence.
+    const queueId = '33333333-3333-4333-8333-333333333333', queueText = 'Journal unknown queue entry';
+    const queueHost = 'queue-host', queueKey = `agentc2.prompt-queue.v1.${queueHost}.${sessionId}`;
+    session.state = 'running'; session.activeTurnId = 'queue-turn';
+    pendingCommandSnapshot = [receipt(queueId, 'unknown')];
+    await page.evaluate(({ key, entry }) => localStorage.setItem(key, JSON.stringify([entry])), { key: queueKey, entry: { commandId: queueId, text: queueText, status: 'queued' } });
+    await mount({ hostId: queueHost });
+    await page.getByText(queueText, { exact: true }).waitFor();
+    await page.waitForFunction((text) => [...document.querySelectorAll('li[data-status]')].some((item) => item.textContent.includes(text) && item.dataset.status === 'review'), queueText);
+    assert.equal(await page.getByRole('button', { name: 'Cancel queued prompt 1', exact: true }).isDisabled(), true, 'journal-unknown entries must not be cancellable');
+    handlers.set('receipt', async (_id, commandId) => receipt(commandId, 'completed'));
+    await page.evaluate(() => {
+      const original = Storage.prototype.setItem;
+      window.__restoreQueueStorage = () => { Storage.prototype.setItem = original; };
+      Storage.prototype.setItem = function () { throw Error('queue write blocked'); };
+    });
+    const beforeQueueFailure = commands().length;
+    await page.getByRole('button', { name: 'Check action status', exact: true }).click();
+    await settled('receipt', current);
+    assert.equal(await page.getByText(queueText, { exact: true }).count(), 1, 'failed queue removal must retain the entry');
+    assert.equal(await page.getByRole('button', { name: 'Cancel queued prompt 1', exact: true }).isDisabled(), true);
+    assert.equal(await page.getByRole('button', { name: 'Check action status', exact: true }).count(), 1, 'failed queue removal must retain recovery fencing');
+    assert.equal(commands().length, beforeQueueFailure, 'failed queue removal must not auto-dispatch');
+    await page.evaluate(() => { window.__restoreQueueStorage(); delete window.__restoreQueueStorage; });
+    await page.getByRole('button', { name: 'Check action status', exact: true }).click();
+    await page.getByText(queueText, { exact: true }).waitFor({ state: 'hidden' });
+    assert.equal(await page.getByRole('button', { name: 'Check action status', exact: true }).count(), 0);
+    assert.equal(commands().length, beforeQueueFailure);
+
+    // Changing session or host props reloads the persisted queue and never
+    // combines the new session ID with the previous session's entry.
+    pendingCommandSnapshot = [];
+    const aText = 'Session A queue entry', bText = 'Session B queue entry';
+    const aKey = 'agentc2.prompt-queue.v1.session-a-host.session-a';
+    const bKey = 'agentc2.prompt-queue.v1.session-a-host.session-c';
+    await page.evaluate(({ aKey, aText }) => localStorage.setItem(aKey, JSON.stringify([{ commandId: '44444444-4444-4444-8444-444444444444', text: aText, status: 'queued' }])), { aKey, aText });
+    session.state = 'running'; session.activeTurnId = 'queue-turn';
+    await mount({ sessionId: 'session-a', hostId: 'session-a-host' });
+    await page.getByText(aText, { exact: true }).waitFor();
+    session.state = 'idle'; session.activeTurnId = null;
+    const beforeIsolation = commands().length;
+    await mount({ sessionId: 'session-b', hostId: 'session-a-host' });
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await page.getByText(aText, { exact: true }).count(), 0, 'session A queue leaked into session B');
+    assert.equal(commands().length, beforeIsolation, 'session B auto-dispatched session A with a new session ID');
+    await page.evaluate(({ bKey, bText }) => localStorage.setItem(bKey, JSON.stringify([{ commandId: '55555555-5555-4555-8555-555555555555', text: bText, status: 'review' }])), { bKey, bText });
+    await mount({ sessionId: 'session-c', hostId: 'session-a-host' });
+    await page.getByText(bText, { exact: true }).waitFor();
+    assert.equal(await page.getByText(aText, { exact: true }).count(), 0);
+    await mount({ sessionId: 'session-c', hostId: 'other-host' });
+    await page.getByText(bText, { exact: true }).waitFor({ state: 'hidden' });
+    assert.equal(await page.getByText(bText, { exact: true }).count(), 0, 'host change must clear the old queue');
+
     await page.screenshot({ path: path.join(directory, 'chat-command-uncertainty.png') });
     await page.evaluate(() => window.qaUnmountChat()); await page.getByText('Chat fixture unmounted', { exact: true }).waitFor();
     assert.deepEqual(errors, []);
