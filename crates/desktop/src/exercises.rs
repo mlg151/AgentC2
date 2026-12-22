@@ -49,6 +49,25 @@ fn promotion_attempt(record: &Value) -> &Value {
     }
 }
 
+fn create_replay<'a>(
+    records: &'a [Value],
+    host: &str,
+    key: &str,
+    fingerprint: &str,
+) -> Result<Option<&'a Value>, String> {
+    let Some(existing) = records.iter().find(|record| {
+        record["version"] == 1
+            && record["hostId"].as_str() == Some(host)
+            && record["createKey"].as_str() == Some(key)
+    }) else {
+        return Ok(None);
+    };
+    if existing["createFingerprint"].as_str() != Some(fingerprint) {
+        return Err("Exercise create key was already used for a different request".into());
+    }
+    Ok(Some(existing))
+}
+
 struct Promotion {
     token: String,
     exercise: String,
@@ -188,9 +207,10 @@ async fn run(
     if ssh.is_none() && !cfg!(target_os = "linux") {
         return Err("Joint Exercises require a Linux session host".into());
     }
-    // Serialize dispatch with reconciliation; an in-flight create may not have
-    // written its ownership record yet. Do not wait and then replay a request.
-    let _dispatch = if matches!(action, "launch" | "reconcile") {
+    // Serialize create and contestant dispatch with reconciliation; an
+    // in-flight create may not have written its ownership record yet. Do not
+    // wait and then replay a request.
+    let _dispatch = if matches!(action, "create" | "launch" | "reconcile") {
         Some(store.begin_exercise_dispatch()?)
     } else {
         None
@@ -240,6 +260,17 @@ async fn run(
         return Err("Exercise history is read-only because a saved exercise ID overlaps".into());
     }
     if action == "create" {
+        let create_key = input
+            .get("createKey")
+            .map(|_| id(&input, "createKey"))
+            .transpose()?;
+        let create_fingerprint =
+            worktree::sha256_hex(&serde_json::to_vec(&input).map_err(|error| error.to_string())?);
+        if let Some(key) = create_key
+            && let Some(existing) = create_replay(&records, &host, key, &create_fingerprint)?
+        {
+            return Ok(existing.clone());
+        }
         let repository = field(&input, "repository", 4096)?;
         let base_ref = field(&input, "baseRef", 200)?;
         let title = field(&input, "title", 100)?.trim();
@@ -266,7 +297,11 @@ async fn run(
             remote(json!({"action":"exercise_base","repository":repository,"baseRef":base_ref}))
                 .await?;
         let exercise = new_command_id().replace('-', "");
-        let record = json!({"version":1,"id":exercise,"hostId":host,"title":title,"repository":base["repository"],"baseCommit":base["baseCommit"],"prompt":prompt,"testCommand":test,"contestants":contestants,"state":"launching","createdAt":time(),"promotion":null});
+        let mut record = json!({"version":1,"id":exercise,"hostId":host,"title":title,"repository":base["repository"],"baseCommit":base["baseCommit"],"prompt":prompt,"testCommand":test,"contestants":contestants,"state":"launching","createdAt":time(),"promotion":null});
+        if let Some(key) = create_key {
+            record["createKey"] = json!(key);
+            record["createFingerprint"] = json!(create_fingerprint);
+        }
         authorize()?;
         store
             .save_exercise(&exercise, None, record.clone())
@@ -636,6 +671,30 @@ fn record_promotion(record: &mut Value, observed: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_replay_recovers_only_the_same_saved_request() {
+        let key = "a".repeat(32);
+        let records = vec![json!({
+            "version": 1, "id": "exercise", "hostId": "local",
+            "createKey": key, "createFingerprint": "fingerprint"
+        })];
+        let replay = create_replay(&records, "local", &key, "fingerprint")
+            .unwrap()
+            .unwrap();
+        assert_eq!(replay["id"], "exercise");
+        assert!(create_replay(&records, "local", &key, "changed").is_err());
+        assert!(
+            create_replay(&records, "other", &key, "fingerprint")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            create_replay(&records, "local", &"b".repeat(32), "fingerprint")
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn confirmed_rejection_clears_verification_but_lost_result_survives_restart() {
