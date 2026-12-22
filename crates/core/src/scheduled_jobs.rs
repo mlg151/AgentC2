@@ -12,6 +12,7 @@ pub const LAUNCH_LEASE_MS: i64 = 5 * 60_000;
 const MINUTE_MS: i64 = 60_000;
 const DAY_MS: i64 = 86_400_000;
 const PROVIDERS: [&str; 4] = ["codex", "claude", "antigravity", "opencode"];
+type CronFields = [(HashSet<u32>, bool); 5];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -191,7 +192,7 @@ fn cron_field(field: &str, min: u32, max: u32) -> Result<(HashSet<u32>, bool), S
     Ok((values, wildcard))
 }
 
-fn parse_cron(expression: &str) -> Result<(Vec<String>, [(HashSet<u32>, bool); 5]), String> {
+fn parse_cron(expression: &str) -> Result<(Vec<String>, CronFields), String> {
     let trimmed = valid_text(expression, 100)?.trim();
     let fields: Vec<String> = trimmed.split_whitespace().map(str::to_string).collect();
     if fields.len() != 5 {
@@ -586,12 +587,13 @@ impl ScheduledJobsEngine {
                     self.signatures.insert(job.id.clone(), sig);
                     state.next_runs.remove(&job.id);
                 }
-                if job.enabled && !state.next_runs.contains_key(&job.id) {
-                    if let Ok(next_ms) = next_schedule(&job.schedule, now_ms) {
-                        state
-                            .next_runs
-                            .insert(job.id.clone(), format_iso_ms(next_ms));
-                    }
+                if job.enabled
+                    && !state.next_runs.contains_key(&job.id)
+                    && let Ok(next_ms) = next_schedule(&job.schedule, now_ms)
+                {
+                    state
+                        .next_runs
+                        .insert(job.id.clone(), format_iso_ms(next_ms));
                 }
             }
 
@@ -751,8 +753,8 @@ impl ScheduledJobsEngine {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
             for run in &mut state.runs {
-                if !active_run(run)
-                    && !(run.status == ScheduledRunStatus::Failed && run.retry_blocked == Some(true))
+                if !(active_run(run)
+                    || (run.status == ScheduledRunStatus::Failed && run.retry_blocked == Some(true)))
                 {
                     continue;
                 }

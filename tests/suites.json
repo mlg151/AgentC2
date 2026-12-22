@@ -308,7 +308,7 @@
     {
       "id": "scheduled-jobs",
       "file": "tests/scheduled-jobs.cjs",
-      "group": "core"
+      "group": "linux-python"
     },
     {
       "id": "rust-only",
