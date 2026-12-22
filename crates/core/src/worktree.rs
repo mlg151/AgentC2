@@ -816,4 +816,96 @@ mod tests {
             Some(&json!("agent"))
         ));
     }
+
+    #[test]
+    fn github_and_remote_normalization_matches_native_rules() {
+        assert_eq!(
+            github_repository("https://github.com/mlg151/AgentC2.git/"),
+            Some("mlg151/AgentC2".to_string())
+        );
+        assert_eq!(
+            github_repository("git@github.com:mlg151/AgentC2.git"),
+            Some("mlg151/AgentC2".to_string())
+        );
+        assert_eq!(
+            github_repository("ssh://git@github.com/mlg151/AgentC2/"),
+            Some("mlg151/AgentC2".to_string())
+        );
+        assert_eq!(
+            github_repository("https://github.com/mlg151/AgentC2/extra"),
+            None
+        );
+        assert_eq!(
+            github_repository("https://gitlab.com/mlg151/AgentC2.git"),
+            None
+        );
+
+        assert_eq!(
+            assert_matching_remotes(
+                "https://github.com/MLG151/AgentC2.git",
+                "git@github.com:mlg151/agentc2/"
+            ),
+            Ok(Some("MLG151/AgentC2".to_string()))
+        );
+        assert_eq!(
+            assert_matching_remotes("https://example.com/repo/", "https://example.com/repo"),
+            Ok(None)
+        );
+        assert!(
+            assert_matching_remotes(
+                "https://github.com/mlg151/AgentC2.git",
+                "https://github.com/mlg151/Other.git"
+            )
+            .is_err()
+        );
+        assert!(assert_matching_remotes("", "https://github.com/mlg151/AgentC2.git").is_err());
+    }
+}
+
+fn valid_github_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// Normalize a GitHub remote URL (https, git@, or ssh://) into `owner/repo`.
+pub fn github_repository(url: &str) -> Option<String> {
+    let mut value = url.trim().trim_end_matches('/');
+    if let Some(stripped) = value.strip_suffix(".git") {
+        value = stripped;
+    }
+    let rest = value
+        .strip_prefix("https://github.com/")
+        .or_else(|| value.strip_prefix("git@github.com:"))
+        .or_else(|| value.strip_prefix("ssh://git@github.com/"))?;
+    let (owner, repo) = rest.split_once('/')?;
+    if repo.contains('/') || !valid_github_segment(owner) || !valid_github_segment(repo) {
+        return None;
+    }
+    Some(rest.to_string())
+}
+
+/// Normalize a fetch or push remote URL into a comparable repository identity.
+pub fn repository_identity(url: &str) -> Option<(&'static str, String)> {
+    if let Some(repo) = github_repository(url) {
+        return Some(("github", repo.to_ascii_lowercase()));
+    }
+    let value = url.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let trimmed = value.trim_end_matches('/');
+    let normalized = if trimmed.is_empty() { value } else { trimmed };
+    Some(("other", normalized.to_string()))
+}
+
+/// Ensure fetch and push origin URLs identify the same repository.
+pub fn assert_matching_remotes(fetch: &str, push: &str) -> Result<Option<String>, String> {
+    let fetch_key = repository_identity(fetch);
+    let push_key = repository_identity(push);
+    if fetch_key.is_none() || fetch_key != push_key {
+        return Err("Fetch and push origins must identify the same repository".into());
+    }
+    Ok(github_repository(fetch))
 }

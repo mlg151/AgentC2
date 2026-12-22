@@ -10,9 +10,15 @@ async function checkSituationRoom(page, origin, output) {
   await page.addInitScript(() => {
     if (location.search !== '?room') return;
     window.__AGENTC2_SITUATION = true;
+    const previousHead = 'b'.repeat(40), head = 'c'.repeat(40);
+    const operation = 'a'.repeat(32), pullRequest = {
+      number: 7, url: 'https://github.com/owner/repo/pull/7', repo: 'owner/repo',
+      state: 'OPEN', statusCheckRollup: [{ name: 'native-check', state: 'SUCCESS' }],
+    };
     const sessions = ['alpha', 'bravo', 'charlie'].map((id, index) => ({
       id, key: (index === 1 ? 'ssh' : 'local') + '/tmux:' + id,
       title: id, kind: 'managed', provider: 'terminal', state: 'live',
+      ...(index === 0 ? { worktreeOperation: operation, headCommit: previousHead } : {}),
     }));
     const hosts = ['local', 'ssh'].map(id => ({ id, name: id, enabled: true, units: [] }));
     const workspace = {
@@ -55,6 +61,24 @@ async function checkSituationRoom(page, origin, output) {
           sessions.push({ ...sessions[0], id: 'echo', title: 'echo', key: 'local/tmux:echo' });
           if (!args.deferAttach) attached[window.room.focused] = 'local/tmux:echo';
           return { name: 'echo', key: 'local/tmux:echo', attached: !args.deferAttach, error: null };
+        case 'worktree_files': return [{
+          id: 'f'.repeat(64), path: 'changes.txt', staged: true, unstaged: true, untracked: false,
+        }];
+        case 'worktree_detail': return {
+          revision: 'r'.repeat(64),
+          staged: [{ id: 's'.repeat(64), text: '@@ staged fixture @@\n+staged\n', actionable: true }],
+          unstaged: [{ id: 'u'.repeat(64), text: '@@ unstaged fixture @@\n+unstaged\n', actionable: true }],
+          summary: 'fixture diff', binary: false, large: false,
+        };
+        case 'worktree_hunk': {
+          const input = JSON.parse(args.payload);
+          window.room.reviewCalls ??= [];
+          window.room.reviewCalls.push(input);
+          if (input.operation === 'commit') sessions[0].headCommit = head;
+          if (input.operation === 'pr') sessions[0].pullRequest = pullRequest;
+          if (input.operation === 'pr') return pullRequest;
+          return { changed: true, pushed: input.operation === 'push', headCommit: head };
+        }
         default: return null;
       }
     } };
@@ -149,8 +173,48 @@ async function checkSituationRoom(page, origin, output) {
   assert.equal(request.conversationId, undefined, 'plain shells cannot resume provider sessions');
   assert.deepEqual(await page.evaluate(() => window.room.attached),
     { A: 'local/tmux:alpha', B: 'local/tmux:echo' }, 'creating a target replaced the anchor');
+
+  // The same native drawer drives reviewed hunk and publication operations.
+  await terminal('A').focus();
+  await page.keyboard.press('Alt+d');
+  const drawer = page.getByRole('dialog', { name: 'Worktree diff', exact: true });
+  await drawer.waitFor();
+  await drawer.getByRole('heading', { name: 'changes.txt', exact: true }).waitFor();
+  await drawer.getByRole('button', { name: 'Unstage hunk', exact: true }).click();
+  await page.waitForFunction(() => window.room.reviewCalls?.some(call => call.operation === 'unstage'));
+  await drawer.getByRole('button', { name: 'Stage hunk', exact: true }).first().click();
+  await page.waitForFunction(() => window.room.reviewCalls?.some(call => call.operation === 'stage'));
+  await drawer.getByRole('button', { name: 'Generate message', exact: true }).click();
+  const message = drawer.getByLabel('Commit message', { exact: true });
+  assert.ok((await message.inputValue()).length > 0);
+  await message.fill('Review unified native drawer');
+  await drawer.getByRole('button', { name: 'Commit', exact: true }).click();
+  await page.waitForFunction(() => window.room.reviewCalls?.some(call => call.operation === 'commit'));
+  await page.waitForFunction(() => {
+    const button = [...document.querySelectorAll('button')].find(node => node.textContent === 'Push branch');
+    return button && !button.disabled;
+  });
+  await drawer.getByRole('button', { name: 'Push branch', exact: true }).click();
+  await page.waitForFunction(() => window.room.reviewCalls?.some(call => call.operation === 'push'));
+  await page.waitForFunction(() => {
+    const button = [...document.querySelectorAll('button')].find(node => node.textContent === 'Open PR');
+    return button && !button.disabled;
+  });
+  await drawer.getByRole('button', { name: 'Open PR', exact: true }).click();
+  await page.waitForFunction(() => window.room.reviewCalls?.some(call => call.operation === 'pr'));
+  await page.getByRole('button', { name: 'List tmux sessions', exact: true }).click();
+  await page.locator('.pane-pr a[href="https://github.com/owner/repo/pull/7"]').waitFor();
+  assert.equal(await page.locator('.ci-badge').textContent(), 'CI pass');
+  assert.equal(await page.evaluate(() => window.room.sessions[0].pullRequest.repo), 'owner/repo');
+  const reviewCalls = await page.evaluate(() => window.room.reviewCalls);
+  assert.deepEqual(reviewCalls.map(call => call.operation), ['unstage', 'stage', 'commit', 'push', 'pr']);
+  assert.equal(reviewCalls.find(call => call.operation === 'commit').headCommit, 'b'.repeat(40));
+  for (const operation of ['push', 'pr']) {
+    assert.equal(reviewCalls.find(call => call.operation === operation).headCommit, 'c'.repeat(40));
+  }
+  await page.screenshot({ path: path.join(output, 'worktree-review-native.png'), fullPage: true });
   await page.screenshot({ path: path.join(output, 'situation-room.png') });
-  console.log('PASS Situation Room roster refresh, shortcuts, terminal isolation, Overwatch, presets and two-pane launch');
+  console.log('PASS Situation Room roster, native worktree review/publication, CI badge, shortcuts, terminal isolation, Overwatch, presets and two-pane launch');
 }
 
 async function main() {

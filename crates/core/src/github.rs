@@ -8,6 +8,8 @@
 use serde_json::{Value, json};
 use std::path::Path;
 
+use crate::worktree::{assert_matching_remotes as assert_matching_remote_urls, github_repository};
+
 /// Runs one host command. `gh` calls carry JSON output expectations by
 /// returning stdout; `git` calls are used for origin/commit checks.
 pub trait GhRunner: Send + Sync {
@@ -16,6 +18,13 @@ pub trait GhRunner: Send + Sync {
     fn gh(&self, args: &[String]) -> Result<String, GhError>;
     /// Run `git -C <dir> <args...>`.
     fn git(&self, dir: &Path, args: &[&str]) -> Result<String, GhError>;
+    /// Validate the owned worktree before a PR mutation. Generic runners do
+    /// not have ownership state and therefore refuse this operation.
+    fn worktree_identity(&self, _payload: &Value) -> Result<(), GhError> {
+        Err(GhError::new(
+            "PR creation requires managed worktree identity",
+        ))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -40,6 +49,83 @@ impl std::fmt::Display for GhError {
 impl std::error::Error for GhError {}
 
 const MAX_RESPONSE_BYTES: usize = 500_000;
+
+fn valid_commit(value: &str) -> bool {
+    matches!(value.len(), 40 | 64)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn valid_branch(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 250
+        && !value.starts_with('-')
+        && !value.contains('\0')
+        && !value.chars().any(char::is_whitespace)
+}
+
+/// Read one origin URL without allowing Git to return multiple destinations.
+fn remote_url(runner: &dyn GhRunner, repository: &Path, push: bool) -> Result<String, GhError> {
+    let mut args = vec!["remote", "get-url"];
+    if push {
+        args.push("--push");
+    }
+    args.push("origin");
+    let output = runner.git(repository, &args).map_err(|_| {
+        GhError::new(if push {
+            "Could not determine a unique push destination"
+        } else {
+            "Could not determine a unique fetch destination"
+        })
+    })?;
+    let lines: Vec<&str> = output.lines().collect();
+    if lines.len() != 1 || lines[0].trim().is_empty() {
+        return Err(GhError::new(if push {
+            "Could not determine a unique push destination"
+        } else {
+            "Could not determine a unique fetch destination"
+        }));
+    }
+    Ok(lines[0].trim().to_owned())
+}
+
+/// Ensure the fetch and push origins identify the same repository.
+pub fn assert_matching_remotes_for_path(
+    runner: &dyn GhRunner,
+    repository: &Path,
+) -> Result<Option<String>, GhError> {
+    let fetch = remote_url(runner, repository, false)?;
+    let push = remote_url(runner, repository, true)?;
+    assert_matching_remote_urls(&fetch, &push).map_err(GhError::new)
+}
+
+/// Return the OID at the exact branch ref on origin's actual push URL.
+pub fn remote_branch_head(
+    runner: &dyn GhRunner,
+    repository: &Path,
+    branch: &str,
+) -> Result<String, GhError> {
+    if !valid_branch(branch) {
+        return Err(GhError::new("Invalid pull request head branch"));
+    }
+    let push = remote_url(runner, repository, true)?;
+    let reference = format!("refs/heads/{branch}");
+    let output = runner
+        .git(repository, &["ls-remote", &push, &reference])
+        .map_err(|_| GhError::new("Could not verify the published branch"))?;
+    let lines: Vec<&str> = output.lines().collect();
+    if lines.len() != 1 {
+        return Err(GhError::new("Published branch is missing or ambiguous"));
+    }
+    let Some((oid, actual_reference)) = lines[0].split_once('\t') else {
+        return Err(GhError::new("Git returned an invalid published branch"));
+    };
+    if actual_reference != reference || !valid_commit(oid) {
+        return Err(GhError::new("Git returned an invalid published branch"));
+    }
+    Ok(oid.to_owned())
+}
 
 fn valid_repo(repo: &str) -> bool {
     let Some((owner, name)) = repo.split_once('/') else {
@@ -80,6 +166,162 @@ fn gh_json(runner: &dyn GhRunner, args: &[String]) -> Result<Value, GhError> {
             "GitHub request failed; check host gh authentication, repository access, and network",
         )
     })
+}
+
+fn create_pull_request(
+    payload: &Value,
+    repo: &str,
+    runner: &dyn GhRunner,
+) -> Result<Value, GhError> {
+    if payload
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .is_empty()
+        || payload
+            .get("operationId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .is_empty()
+    {
+        return Err(GhError::new(
+            "PR creation requires managed worktree identity",
+        ));
+    }
+    runner.worktree_identity(payload)?;
+    let repository = payload
+        .get("repository")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let path = Path::new(repository);
+    if repository.is_empty() || !path.is_absolute() {
+        return Err(GhError::new("Choose an absolute repository path"));
+    }
+    let branch = payload
+        .get("branch")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !valid_branch(branch) {
+        return Err(GhError::new("Invalid pull request head branch"));
+    }
+    let requested_base = payload
+        .get("base")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if requested_base.len() > 250
+        || requested_base.starts_with('-')
+        || requested_base.contains('\0')
+    {
+        return Err(GhError::new("Invalid pull request base branch"));
+    }
+    let title = payload
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if title.trim().is_empty() || title.len() > 250 || title.contains('\0') {
+        return Err(GhError::new("Invalid pull request title"));
+    }
+    let body = payload
+        .get("body")
+        .and_then(Value::as_str)
+        .ok_or_else(|| GhError::new("Invalid pull request body"))?;
+    if body.len() > 20_000 || body.contains('\0') {
+        return Err(GhError::new("Invalid pull request body"));
+    }
+    let head = payload
+        .get("headCommit")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !valid_commit(head) {
+        return Err(GhError::new("A full local commit is required"));
+    }
+    let origin_repo = assert_matching_remotes_for_path(runner, path)?
+        .ok_or_else(|| GhError::new("Selected checkout origin must match the GitHub repository"))?;
+    if !origin_repo.eq_ignore_ascii_case(repo) {
+        return Err(GhError::new(
+            "Selected checkout origin must match the GitHub repository",
+        ));
+    }
+    let branch_commit = format!("{branch}^{{commit}}");
+    let checked = runner.git(path, &["rev-parse", "HEAD", &branch_commit])?;
+    let commits: Vec<&str> = checked.lines().collect();
+    if commits != [head, head] {
+        return Err(GhError::new(
+            "The reviewed commit must be the checkout and pull request head",
+        ));
+    }
+    let metadata = gh_json(runner, &["api".into(), format!("repos/{repo}")])?;
+    let base = if requested_base.is_empty() {
+        metadata["default_branch"].as_str().unwrap_or_default()
+    } else {
+        requested_base
+    };
+    if !valid_branch(base) {
+        return Err(GhError::new("Invalid pull request base branch"));
+    }
+    if remote_branch_head(runner, path, branch)? != head {
+        return Err(GhError::new(
+            "Published branch does not match the reviewed commit",
+        ));
+    }
+    let created = gh_json(
+        runner,
+        &[
+            "pr".into(),
+            "create".into(),
+            "--repo".into(),
+            repo.into(),
+            "--base".into(),
+            base.into(),
+            "--head".into(),
+            branch.into(),
+            "--title".into(),
+            title.trim().into(),
+            "--body".into(),
+            body.into(),
+            "--json".into(),
+            "url,number".into(),
+        ],
+    )?;
+    let number = created["number"].as_i64();
+    let url = created["url"].as_str().unwrap_or_default();
+    let Some(number) = number.filter(|number| *number > 0 && *number < 1_000_000_000) else {
+        return Err(GhError::new("GitHub returned an invalid pull request"));
+    };
+    if url != format!("https://github.com/{repo}/pull/{number}") {
+        return Err(GhError::new("GitHub returned an invalid pull request"));
+    }
+    let number_text = number.to_string();
+    let mut published = gh_json(
+        runner,
+        &[
+            "pr".into(),
+            "view".into(),
+            number_text,
+            "--repo".into(),
+            repo.into(),
+            "--json".into(),
+            "number,url,state,isDraft,headRefOid,headRefName,baseRefName,statusCheckRollup".into(),
+        ],
+    )?;
+    let published_head = remote_branch_head(runner, path, branch)?;
+    if published_head != head
+        || published["headRefOid"].as_str() != Some(published_head.as_str())
+        || published["headRefName"].as_str() != Some(branch)
+        || published["number"].as_i64() != Some(number)
+        || published["url"].as_str() != Some(url)
+        || published["state"].as_str() != Some("OPEN")
+        || published["isDraft"].as_bool() != Some(false)
+        || published["baseRefName"].as_str() != Some(base)
+    {
+        return Err(GhError::new(
+            "Pull request or published branch changed; review before retrying",
+        ));
+    }
+    published["repo"] = json!(repo);
+    published["headRefOid"] = json!(published_head);
+    published["headCommit"] = json!(published["headRefOid"].clone());
+    Ok(published)
 }
 
 fn parse_issue_input(repo: &str, issue: &Value) -> Result<String, GhError> {
@@ -130,19 +372,10 @@ pub fn github_request(payload: &Value, runner: &dyn GhRunner) -> Result<Value, G
                     return Err(GhError::new("Choose an absolute repository path"));
                 }
                 let origin = runner.git(path, &["remote", "get-url", "origin"])?;
-                let remote = origin.trim().trim_end_matches(".git").to_string();
-                let captured = [
-                    "https://github.com/",
-                    "git@github.com:",
-                    "ssh://git@github.com/",
-                ]
-                .iter()
-                .filter_map(|prefix| remote.strip_prefix(prefix))
-                .next();
-                let matches = captured
-                    .map(|value| value.eq_ignore_ascii_case(repo))
-                    .unwrap_or(false);
-                if captured.is_none() || !matches {
+                let remote = github_repository(origin.trim()).ok_or_else(|| {
+                    GhError::new("Selected checkout origin must match the GitHub repository")
+                })?;
+                if !remote.eq_ignore_ascii_case(repo) {
                     return Err(GhError::new(
                         "Selected checkout origin must match the GitHub repository",
                     ));
@@ -196,6 +429,7 @@ pub fn github_request(payload: &Value, runner: &dyn GhRunner) -> Result<Value, G
                 ],
             )
         }
+        "pr_create" => create_pull_request(payload, repo, runner),
         "pr" | "ready" => {
             let pr_number = issue_number(payload.get("number").unwrap_or(&Value::Null))?;
             let expected_branch = if operation == "ready" {
@@ -416,6 +650,21 @@ mod tests {
                 .map(|result| result.map_err(GhError::new))
                 .unwrap_or_else(|| Err(GhError::new("unexpected git call")))
         }
+        fn worktree_identity(&self, payload: &Value) -> Result<(), GhError> {
+            if payload["name"]
+                .as_str()
+                .is_some_and(|name| !name.is_empty())
+                && payload["operationId"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty())
+            {
+                Ok(())
+            } else {
+                Err(GhError::new(
+                    "PR creation requires managed worktree identity",
+                ))
+            }
+        }
     }
 
     fn ok(text: &str) -> Result<String, String> {
@@ -570,6 +819,61 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.message, "Invalid PR head commit");
         assert!(runner.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pr_create_verifies_origin_head_and_published_review() {
+        let args = |value: &str| value.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        let head = "a".repeat(40);
+        let url = "https://github.com/owner/repo/pull/7";
+        let runner = FakeRunner::new(vec![
+            (
+                args("remote get-url origin"),
+                ok("https://github.com/owner/repo.git/"),
+            ),
+            (
+                args("remote get-url --push origin"),
+                ok("git@github.com:owner/repo.git"),
+            ),
+            (
+                args("ls-remote git@github.com:owner/repo.git refs/heads/feature/review"),
+                ok(&format!("{head}\trefs/heads/feature/review")),
+            ),
+            (
+                args("rev-parse HEAD feature/review^{commit}"),
+                ok(&format!("{head}\n{head}")),
+            ),
+            (
+                args("api repos/owner/repo"),
+                ok(r#"{"default_branch":"main"}"#),
+            ),
+            (
+                args(
+                    "pr create --repo owner/repo --base main --head feature/review --title Review --body Body --json url,number",
+                ),
+                ok(&format!(r#"{{"number":7,"url":"{url}"}}"#)),
+            ),
+            (
+                args(
+                    "pr view 7 --repo owner/repo --json number,url,state,isDraft,headRefOid,headRefName,baseRefName,statusCheckRollup",
+                ),
+                ok(&format!(
+                    r#"{{"number":7,"url":"{url}","state":"OPEN","isDraft":false,"headRefOid":"{head}","headRefName":"feature/review","baseRefName":"main","statusCheckRollup":[]}}"#
+                )),
+            ),
+        ]);
+        let result = github_request(
+            &json!({
+                "repo": "owner/repo", "operation": "pr_create", "repository": "/tmp/repo",
+                "branch": "feature/review", "base": "", "title": "Review", "body": "Body",
+                "headCommit": head, "name": "hq-111111111111", "operationId": "a".repeat(32),
+            }),
+            &runner,
+        )
+        .unwrap();
+        assert_eq!(result["repo"], json!("owner/repo"));
+        assert_eq!(result["headCommit"], json!(head));
+        assert_eq!(result["url"], json!(url));
     }
 
     #[test]

@@ -27,12 +27,18 @@ pub struct WorktreeDrawer {
     diff_loading: RwSignal<bool>,
     diff_busy: RwSignal<bool>,
     diff_error: RwSignal<String>,
+    diff_commit_message: RwSignal<String>,
+    diff_base_branch: RwSignal<String>,
+    diff_pushed_head: RwSignal<String>,
+    diff_review_message: RwSignal<String>,
+    diff_pull_request: RwSignal<Option<Value>>,
     /// The rendered scope snapshot: the session, operation, and file the
     /// currently displayed detail belongs to. Mutations bind to this.
     diff_snapshot: RwSignal<Option<(Value, String)>>,
     /// The key of the last rendered scope; a change invalidates an open
     /// confirmation, whose hunk is no longer the one on screen.
     diff_scope_key: RwSignal<String>,
+    inventory: RwSignal<crate::workspace::Inventory>,
     worktree_api: RwSignal<Option<crate::WorktreeApi>>,
     /// Bumped by command dispatch to request a toggle. Command execution
     /// must stay `Copy` to be shared by every key path, so the toggle is
@@ -59,8 +65,14 @@ impl WorktreeDrawer {
             diff_loading: RwSignal::new(true),
             diff_busy: RwSignal::new(false),
             diff_error: RwSignal::new(String::new()),
+            diff_commit_message: RwSignal::new(String::new()),
+            diff_base_branch: RwSignal::new(String::new()),
+            diff_pushed_head: RwSignal::new(String::new()),
+            diff_review_message: RwSignal::new(String::new()),
+            diff_pull_request: RwSignal::new(None),
             diff_snapshot: RwSignal::new(None),
             diff_scope_key: RwSignal::new(String::new()),
+            inventory,
             toggle_request: RwSignal::new(0),
         };
         drawer.spawn_loop(selection, inventory);
@@ -85,6 +97,11 @@ impl WorktreeDrawer {
             self.diff_stale.set(true);
             self.diff_loading.set(true);
             self.diff_error.set(String::new());
+            self.diff_commit_message.set(String::new());
+            self.diff_base_branch.set(String::new());
+            self.diff_pushed_head.set(String::new());
+            self.diff_review_message.set(String::new());
+            self.diff_pull_request.set(None);
             self.diff_files.set(Vec::new());
             self.diff_file_id.set(String::new());
             self.diff_detail.set(None);
@@ -118,6 +135,11 @@ impl WorktreeDrawer {
         let diff_stale = self.diff_stale;
         let diff_loading = self.diff_loading;
         let diff_error = self.diff_error;
+        let diff_commit_message = self.diff_commit_message;
+        let diff_base_branch = self.diff_base_branch;
+        let diff_pushed_head = self.diff_pushed_head;
+        let diff_review_message = self.diff_review_message;
+        let diff_pull_request = self.diff_pull_request;
         let diff_snapshot = self.diff_snapshot;
         let diff_scope_key = self.diff_scope_key;
         Effect::new(move |_| {
@@ -127,6 +149,11 @@ impl WorktreeDrawer {
                 diff_files.set(Vec::new());
                 diff_detail.set(None);
                 diff_confirm.set(String::new());
+                diff_commit_message.set(String::new());
+                diff_base_branch.set(String::new());
+                diff_pushed_head.set(String::new());
+                diff_review_message.set(String::new());
+                diff_pull_request.set(None);
                 diff_snapshot.set(None);
                 diff_generation.update(|generation| *generation += 1);
             }
@@ -148,7 +175,7 @@ impl WorktreeDrawer {
                     if diff_generation.get_untracked() != generation || !open.get_untracked() {
                         return;
                     }
-                    let (host, name, operation_id) =
+                    let (host, name, operation_id, metadata) =
                         diff_target(selection, inventory, api.read_only);
                     if operation_id.is_empty() {
                         diff_stale.set(true);
@@ -169,6 +196,11 @@ impl WorktreeDrawer {
                         continue;
                     }
                     let mut scope = crate::worktree_ui::diff_scope(&name, &operation_id);
+                    if let Some(metadata) = metadata.as_object() {
+                        for (key, value) in metadata {
+                            scope[key] = value.clone();
+                        }
+                    }
                     if let Some(host) = &host {
                         scope["hostId"] = serde_json::json!(host);
                     }
@@ -184,11 +216,12 @@ impl WorktreeDrawer {
                             {
                                 return;
                             }
-                            let (fresh_host, fresh_name, fresh_operation) =
+                            let (fresh_host, fresh_name, fresh_operation, fresh_metadata) =
                                 diff_target(selection, inventory, api.read_only);
                             if fresh_host != host
                                 || fresh_name != name
                                 || fresh_operation != operation_id
+                                || fresh_metadata != metadata
                             {
                                 delay = crate::worktree_ui::refresh_delay_ms(true, delay);
                                 sleep_ms(delay as u32).await;
@@ -236,11 +269,12 @@ impl WorktreeDrawer {
                             {
                                 return;
                             }
-                            let (fresh_host, fresh_name, fresh_operation) =
+                            let (fresh_host, fresh_name, fresh_operation, fresh_metadata) =
                                 diff_target(selection, inventory, api.read_only);
                             if fresh_host != host
                                 || fresh_name != name
                                 || fresh_operation != operation_id
+                                || fresh_metadata != metadata
                             {
                                 delay = crate::worktree_ui::refresh_delay_ms(true, delay);
                                 sleep_ms(delay as u32).await;
@@ -280,6 +314,11 @@ impl WorktreeDrawer {
                                 }
                                 diff_scope_key.set(scope_key);
                                 diff_snapshot.set(Some((scope.clone(), file_id.clone())));
+                                if let Some(pr) =
+                                    scope.get("pullRequest").filter(|pr| pr.is_object())
+                                {
+                                    diff_pull_request.set(Some(pr.clone()));
+                                }
                                 diff_error.set(String::new());
                             }
                             diff_files.set(listed);
@@ -321,9 +360,15 @@ impl WorktreeDrawer {
             diff_loading,
             diff_busy,
             diff_error,
+            diff_commit_message,
+            diff_base_branch,
+            diff_pushed_head,
+            diff_review_message,
+            diff_pull_request,
             diff_generation,
             diff_snapshot,
             diff_scope_key: _,
+            inventory,
             toggle_request: _,
         } = self;
         let artifact = RwSignal::new(None::<(u64, Value, String)>);
@@ -338,6 +383,10 @@ impl WorktreeDrawer {
                         let loading = diff_loading.get();
                         let busy = diff_busy.get();
                         let error = diff_error.get();
+                        let commit_message = diff_commit_message.get();
+                        let pushed_head = diff_pushed_head.get();
+                        let review_message = diff_review_message.get();
+                        let pull_request = diff_pull_request.get();
                         let api = worktree_api.get_untracked();
                         let selected_path = files
                             .iter()
@@ -348,6 +397,23 @@ impl WorktreeDrawer {
                             .and_then(|entry| entry.get("path").and_then(|value| value.as_str()))
                             .unwrap_or_default()
                             .to_owned();
+                        let snapshot = diff_snapshot.get();
+                        let review_head = snapshot
+                            .as_ref()
+                            .and_then(|(scope, _)| scope["headCommit"].as_str())
+                            .unwrap_or_default()
+                            .to_owned();
+                        let has_staged = files.iter().any(|file| file["staged"].as_bool() == Some(true));
+                        let message_files = files.clone();
+                        let pr_url = pull_request
+                            .as_ref()
+                            .and_then(|pr| pr["url"].as_str())
+                            .unwrap_or_default()
+                            .to_owned();
+                        let pr_number = pull_request
+                            .as_ref()
+                            .and_then(|pr| pr["number"].as_i64())
+                            .unwrap_or_default();
                         view! {
                             <aside class="diff-drawer" role="dialog" aria-label="Worktree diff">
                                 <header class="diff-header">
@@ -459,7 +525,33 @@ impl WorktreeDrawer {
                                                                             let text = hunk.get("text")
                                                                                 .and_then(|value| value.as_str())
                                                                                 .unwrap_or_default();
-                                                                            view! { <pre>{text}</pre> }
+                                                                            let hunk_id = hunk.get("id")
+                                                                .and_then(|value| value.as_str())
+                                                                .unwrap_or_default()
+                                                                .to_owned();
+                                                            let actionable = api.as_ref().is_some_and(|api| !api.read_only && api.hunk.is_some())
+                                                                && crate::worktree_ui::hunk_actionable(hunk);
+                                                            view! {
+                                                                <article>
+                                                                    <pre>{text}</pre>
+                                                                    {if actionable {
+                                                                        view! {
+                                                                            <div class="diff-hunk-actions">
+                                                                                <button type="button" disabled=busy || stale
+                                                                                    on:click={
+                                                                                        let api = api.clone();
+                                                                                        let hunk_id = hunk_id.clone();
+                                                                                        move |_| if let Some(api) = api.clone() {
+                                                                                            diff_change(api, diff_snapshot, diff_detail, diff_busy, diff_stale, diff_error, diff_generation, diff_confirm, hunk_id.clone(), "unstage");
+                                                                                        }
+                                                                                    }>"Unstage hunk"</button>
+                                                                            </div>
+                                                                        }.into_any()
+                                                                    } else {
+                                                                        ().into_any()
+                                                                    }}
+                                                                </article>
+                                                            }
                                                                         }).collect_view()}
                                                                     </div>
                                                                 }.into_any()
@@ -557,6 +649,61 @@ impl WorktreeDrawer {
                                         }.into_any(),
                                     }}
                                 </div>
+                                {if api.as_ref().is_some_and(|api| !api.read_only && api.hunk.is_some()) {
+                                    view! {
+                                        <div class="diff-review">
+                                            <label>"Commit message"
+                                                <textarea aria-label="Commit message" rows="2" maxlength="4000"
+                                                    prop:value=move || diff_commit_message.get()
+                                                    on:input=move |event| diff_commit_message.set(event_target_value(&event)) />
+                                            </label>
+                                            <div class="inline-actions">
+                                                <button type="button" disabled=busy on:click=move |_| {
+                                                    diff_commit_message.set(generated_message(&message_files));
+                                                }>"Generate message"</button>
+                                                <button type="button" disabled=busy || stale || review_head.is_empty() || !has_staged || commit_message.trim().is_empty()
+                                                    on:click={
+                                                        let api = api.clone();
+                                                        move |_| if let Some(api) = api.clone() {
+                                                            diff_review(api, inventory, diff_snapshot, diff_generation, diff_commit_message, diff_base_branch, diff_pushed_head, diff_review_message, diff_pull_request, diff_busy, diff_stale, diff_error, "commit");
+                                                        }
+                                                    }>"Commit"</button>
+                                                <button type="button" disabled=busy || stale || review_head.is_empty() || (!pushed_head.is_empty() && pushed_head == review_head)
+                                                    on:click={
+                                                        let api = api.clone();
+                                                        move |_| if let Some(api) = api.clone() {
+                                                            diff_review(api, inventory, diff_snapshot, diff_generation, diff_commit_message, diff_base_branch, diff_pushed_head, diff_review_message, diff_pull_request, diff_busy, diff_stale, diff_error, "push");
+                                                        }
+                                                    }>"Push branch"</button>
+                                                <button type="button" disabled=busy || stale || pushed_head != review_head || review_head.is_empty() || commit_message.trim().is_empty() || pull_request.is_some()
+                                                    on:click={
+                                                        let api = api.clone();
+                                                        move |_| if let Some(api) = api.clone() {
+                                                            diff_review(api, inventory, diff_snapshot, diff_generation, diff_commit_message, diff_base_branch, diff_pushed_head, diff_review_message, diff_pull_request, diff_busy, diff_stale, diff_error, "pr");
+                                                        }
+                                                    }>"Open PR"</button>
+                                            </div>
+                                            <label>"Base branch (optional; GitHub default when blank)"
+                                                <input aria-label="Base branch" maxlength="250"
+                                                    prop:value=move || diff_base_branch.get()
+                                                    on:input=move |event| diff_base_branch.set(event_target_value(&event)) />
+                                            </label>
+                                            {if !review_message.is_empty() {
+                                                view! { <p role="status">{review_message}</p> }.into_any()
+                                            } else {
+                                                ().into_any()
+                                            }}
+                                            {if !pr_url.is_empty() {
+                                                view! { <p class="diff-pr"><a href=pr_url target="_blank" rel="noreferrer">{format!("PR #{pr_number}")}</a></p> }.into_any()
+                                            } else {
+                                                ().into_any()
+                                            }}
+                                            <small>"If a Git or GitHub command times out, inspect its result before retrying; the drawer does not replay mutations."</small>
+                                        </div>
+                                    }.into_any()
+                                } else {
+                                    ().into_any()
+                                }}
                                 {if !error.is_empty() {
                                     view! { <p class="diff-error" role="status">{error}</p> }.into_any()
                                 } else {
@@ -579,7 +726,7 @@ fn diff_target(
     selection: RwSignal<crate::TerminalAction>,
     inventory: RwSignal<crate::workspace::Inventory>,
     ssh_read_only: bool,
-) -> (Option<String>, String, String) {
+) -> (Option<String>, String, String, Value) {
     let key = selection.with(|action| match action {
         crate::TerminalAction::Attach(key) => key.clone(),
         _ => String::new(),
@@ -588,19 +735,174 @@ fn diff_target(
     // Workspace host aliases have no SSH binding in the preview; never
     // resolve an arbitrary host-qualified key by its session-name suffix.
     let Some((host, name)) = crate::worktree_ui::review_selection(&key, ssh_read_only) else {
-        return (None, String::new(), String::new());
+        return (None, String::new(), String::new(), Value::Null);
     };
-    let operation = match inventory.get_untracked() {
+    let (operation, head_commit, pull_request) = match inventory.get_untracked() {
         crate::workspace::Inventory::Ready(sessions, _) => sessions
             .iter()
             .find(|session| {
                 session.id() == name && (!key.contains('/') || session.inventory_key() == key)
             })
-            .map(|session| session.worktree_operation().to_owned())
+            .map(|session| {
+                (
+                    session.worktree_operation().to_owned(),
+                    session.head_commit().to_owned(),
+                    session.pull_request().cloned(),
+                )
+            })
             .unwrap_or_default(),
-        _ => String::new(),
+        _ => Default::default(),
     };
-    (host.map(str::to_owned), name.to_owned(), operation)
+    let metadata = serde_json::json!({"headCommit": head_commit, "pullRequest": pull_request});
+    (
+        host.map(str::to_owned),
+        name.to_owned(),
+        operation,
+        metadata,
+    )
+}
+
+fn generated_message(files: &[Value]) -> String {
+    let staged: Vec<String> = files
+        .iter()
+        .filter(|file| file["staged"].as_bool() == Some(true))
+        .filter_map(|file| file["path"].as_str().map(str::to_owned))
+        .collect();
+    let paths = if staged.is_empty() {
+        files
+            .iter()
+            .filter_map(|file| file["path"].as_str().map(str::to_owned))
+            .collect()
+    } else {
+        staged
+    };
+    if paths.is_empty() {
+        return "Review worktree changes".into();
+    }
+    let suffix = (paths.len() > 3)
+        .then(|| format!(" and {} more", paths.len() - 3))
+        .unwrap_or_default();
+    format!(
+        "Update {}{}",
+        paths.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
+        suffix
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diff_review(
+    api: crate::WorktreeApi,
+    inventory: RwSignal<crate::workspace::Inventory>,
+    diff_snapshot: RwSignal<Option<(Value, String)>>,
+    diff_generation: RwSignal<u64>,
+    diff_commit_message: RwSignal<String>,
+    diff_base_branch: RwSignal<String>,
+    diff_pushed_head: RwSignal<String>,
+    diff_review_message: RwSignal<String>,
+    diff_pull_request: RwSignal<Option<Value>>,
+    diff_busy: RwSignal<bool>,
+    diff_stale: RwSignal<bool>,
+    diff_error: RwSignal<String>,
+    operation: &'static str,
+) {
+    if diff_busy.get_untracked() {
+        return;
+    }
+    let Some((scope, _)) = diff_snapshot.get_untracked() else {
+        diff_error.set("The review is still loading; refresh before acting".into());
+        return;
+    };
+    let head = scope["headCommit"].as_str().unwrap_or_default().to_owned();
+    let message = diff_commit_message.get_untracked();
+    if head.is_empty() || (operation == "commit" && message.trim().is_empty()) {
+        diff_error.set("Review the full worktree HEAD and enter a commit message".into());
+        return;
+    }
+    if operation == "pr" && diff_pushed_head.get_untracked() != head {
+        diff_error.set("Push the reviewed branch before opening a PR".into());
+        return;
+    }
+    let mut payload = scope;
+    payload["operation"] = serde_json::json!(operation);
+    payload["headCommit"] = serde_json::json!(head);
+    if operation == "commit" {
+        payload["message"] = serde_json::json!(message.trim());
+    } else if operation == "pr" {
+        payload["base"] = serde_json::json!(diff_base_branch.get_untracked());
+        payload["title"] = serde_json::json!(message.trim().lines().next().unwrap_or_default());
+        payload["body"] = serde_json::json!(message.trim());
+    }
+    diff_busy.set(true);
+    diff_error.set(String::new());
+    diff_review_message.set(String::new());
+    let review_name = payload["name"].as_str().unwrap_or_default().to_owned();
+    let review_operation = payload["operationId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let record_inventory = move |head: Option<&str>, pull_request: Option<Value>| {
+        let mut listing = inventory.get_untracked();
+        if let crate::workspace::Inventory::Ready(sessions, _) = &mut listing {
+            if let Some(session) = sessions.iter_mut().find(|session| {
+                session.id() == review_name.as_str()
+                    && session.worktree_operation() == review_operation.as_str()
+            }) {
+                if let Some(head) = head {
+                    session.set_head_commit(head);
+                }
+                if let Some(pull_request) = pull_request {
+                    session.set_pull_request(pull_request);
+                }
+            }
+        }
+        inventory.set(listing);
+    };
+    spawn_local(async move {
+        match api.call(4, &payload).await {
+            Ok(result) => {
+                diff_stale.set(false);
+                diff_generation.update(|generation| *generation += 1);
+                match operation {
+                    "commit" => {
+                        if let Some(next) = result["headCommit"].as_str() {
+                            record_inventory(Some(next), None);
+                            if let Some((mut scope, file_id)) = diff_snapshot.get_untracked() {
+                                scope["headCommit"] = serde_json::json!(next);
+                                diff_snapshot.set(Some((scope, file_id)));
+                            }
+                        }
+                        diff_pushed_head.set(String::new());
+                        diff_review_message
+                            .set("Commit created. Review the new HEAD before pushing.".into());
+                    }
+                    "push" => {
+                        diff_pushed_head.set(
+                            payload["headCommit"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned(),
+                        );
+                        diff_review_message.set("Branch pushed. Open a PR when ready.".into());
+                    }
+                    "pr" => {
+                        diff_pull_request.set(Some(result.clone()));
+                        record_inventory(None, Some(result.clone()));
+                        if let Some((mut scope, file_id)) = diff_snapshot.get_untracked() {
+                            scope["pullRequest"] = result;
+                            diff_snapshot.set(Some((scope, file_id)));
+                        }
+                        diff_review_message.set("Pull request opened.".into());
+                    }
+                    _ => {}
+                }
+            }
+            Err(error) => {
+                diff_error.set(error);
+                diff_stale.set(true);
+            }
+        }
+        diff_busy.set(false);
+    });
 }
 
 /// The deployed hunk action: stage or revert one reviewed hunk with the

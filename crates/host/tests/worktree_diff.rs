@@ -291,6 +291,76 @@ fn stage_one_hunk_revert_another_and_reject_stale() {
 }
 
 #[test]
+fn unstage_one_hunk_preserves_the_worktree() {
+    let fixture = Fixture::new(0x111);
+    let path = fixture.worktree.join("changes.txt");
+    std::fs::write(
+        &path,
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("line 2\n", "line TWO\n"),
+    )
+    .unwrap();
+    let file = fixture.file("changes.txt");
+    let detail = fixture.detail(&file);
+    fixture.act(&file, &detail, &detail["unstaged"][0], "stage");
+    let staged = fixture.detail(&file);
+    fixture.act(&file, &staged, &staged["staged"][0], "unstage");
+    assert_eq!(git(&fixture.worktree, &["diff", "--cached"]), "");
+    assert!(
+        std::fs::read_to_string(path)
+            .unwrap()
+            .contains("line TWO\n")
+    );
+}
+
+#[test]
+fn commit_and_push_use_the_owned_reviewed_head() {
+    let fixture = Fixture::new(0x112);
+    let remote = fixture.root.path().join("remote.git");
+    git(&fixture.repo, &["init", "--bare", remote.to_str().unwrap()]);
+    git(
+        &fixture.worktree,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    let path = fixture.worktree.join("changes.txt");
+    std::fs::write(&path, "reviewed change\n").unwrap();
+    git(&fixture.worktree, &["add", "changes.txt"]);
+    let before = git(&fixture.worktree, &["rev-parse", "HEAD"]);
+    let stale = fixture
+        .service
+        .review_action(&json!({
+            "operationId": fixture.operation_id, "name": fixture.name,
+            "operation": "commit", "message": "Stale change", "headCommit": "0".repeat(40),
+        }))
+        .unwrap_err();
+    assert!(stale.contains("HEAD changed"), "{stale}");
+    assert_eq!(git(&fixture.worktree, &["rev-parse", "HEAD"]), before);
+    let committed = fixture
+        .service
+        .review_action(&json!({
+            "operationId": fixture.operation_id, "name": fixture.name,
+            "operation": "commit", "message": "Reviewed change", "headCommit": before,
+        }))
+        .unwrap();
+    let head = committed["headCommit"].as_str().unwrap().to_owned();
+    assert_ne!(head, before);
+    let branch = git(&fixture.worktree, &["branch", "--show-current"]);
+    let pushed = fixture
+        .service
+        .review_action(&json!({
+            "operationId": fixture.operation_id, "name": fixture.name,
+            "operation": "push", "headCommit": head,
+        }))
+        .unwrap();
+    assert_eq!(pushed["pushed"], json!(true));
+    assert_eq!(
+        git(&remote, &["rev-parse", &format!("refs/heads/{branch}")]),
+        head
+    );
+}
+
+#[test]
 fn unusual_names_binary_large_and_external_edit() {
     let fixture = Fixture::new(0x103);
     // A name that is not the record's never resolves.

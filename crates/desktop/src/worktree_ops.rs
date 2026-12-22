@@ -136,6 +136,68 @@ fn service() -> Result<agentc2_host::worktree::Service, String> {
     Ok(agentc2_host::worktree::Service::open(root))
 }
 
+/// Add the reviewed HEAD and PR record to inventory rows without trusting
+/// renderer-supplied metadata. Each route reads its own owned host records.
+#[cfg(target_os = "linux")]
+fn apply_inventory_records(rows: &mut [Value], records: &[Value]) {
+    for row in rows {
+        let operation = row["worktreeOperation"].as_str().unwrap_or_default();
+        let name = row["id"].as_str().unwrap_or_default();
+        let Some(record) = records.iter().find(|record| {
+            record["operationId"].as_str() == Some(operation)
+                && record["name"].as_str() == Some(name)
+        }) else {
+            continue;
+        };
+        row["headCommit"] = record["status"]["headCommit"].clone();
+        row["pullRequest"] = record.get("pullRequest").cloned().unwrap_or(Value::Null);
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn inventory_records(ssh: Option<(String, u16)>) -> Option<Vec<Value>> {
+    let response =
+        tokio::task::spawn_blocking(move || phone_review(ssh, WorktreeRead::List, json!({})))
+            .await
+            .ok()?;
+    response.ok()?.as_array().cloned()
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn enrich_inventory(rows: &mut [Value], ssh: Option<(String, u16)>) {
+    if let Some(records) = inventory_records(ssh).await {
+        apply_inventory_records(rows, &records);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn enrich_fleet_inventory(
+    registry: &agentc2_core::companion_gateway::Terminals,
+    rows: &mut [Value],
+) {
+    let mut records_by_host = std::collections::BTreeMap::new();
+    for row in rows.iter() {
+        let Some(host) = row["hostId"].as_str() else {
+            continue;
+        };
+        if row["worktreeOperation"].is_null() || records_by_host.contains_key(host) {
+            continue;
+        }
+        let Some(route) = registry.desktop_route(host) else {
+            continue;
+        };
+        if let Some(records) = inventory_records(route.ssh).await {
+            records_by_host.insert(host.to_owned(), records);
+        }
+    }
+    for row in rows {
+        let Some(records) = records_by_host.get(row["hostId"].as_str().unwrap_or_default()) else {
+            continue;
+        };
+        apply_inventory_records(std::slice::from_mut(row), records);
+    }
+}
+
 /// Provision or reconcile the owned worktree for an isolated launch, before
 /// the session exists. The record fixes the session cwd and name;
 /// `launched` means an active tmux session already carries this worktree,
@@ -327,6 +389,25 @@ pub fn inspect(payload: &Value) -> Result<Value, String> {
 #[cfg(all(test, target_os = "linux"))]
 mod ownership_proof {
     use super::*;
+
+    #[test]
+    fn inventory_rows_use_only_the_matching_owned_review_record() {
+        let mut rows = vec![
+            json!({"id":"hq-one","worktreeOperation":"op-one"}),
+            json!({"id":"hq-two","worktreeOperation":"op-two"}),
+        ];
+        let records = vec![json!({
+            "operationId":"op-one",
+            "name":"hq-one",
+            "status":{"headCommit":"abc123"},
+            "pullRequest":{"number":7}
+        })];
+        apply_inventory_records(&mut rows, &records);
+        assert_eq!(rows[0]["headCommit"], "abc123");
+        assert_eq!(rows[0]["pullRequest"]["number"], 7);
+        assert!(rows[1]["headCommit"].is_null());
+        assert!(rows[1]["pullRequest"].is_null());
+    }
 
     #[test]
     fn ssh_desktop_refuses_writes_and_foreign_host_keys_before_connecting() {

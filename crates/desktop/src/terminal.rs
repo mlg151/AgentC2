@@ -1702,7 +1702,9 @@ pub(super) async fn terminal_inventory(
     if qualify == Some(true)
         && let Some(registry) = &preview.terminals
     {
-        let (reachable, sessions) = registry.desktop_inventory().await?;
+        let (reachable, mut sessions) = registry.desktop_inventory().await?;
+        #[cfg(target_os = "linux")]
+        super::worktree_ops::enrich_fleet_inventory(registry, &mut sessions).await;
         observe(
             preview
                 .inventory_host()
@@ -1720,7 +1722,12 @@ pub(super) async fn terminal_inventory(
     {
         qualify_inventory(&mut sessions, &host);
     }
-    Ok(serde_json::json!(sessions))
+    let mut rows = serde_json::to_value(sessions).map_err(|error| error.to_string())?;
+    #[cfg(target_os = "linux")]
+    if let Some(rows) = rows.as_array_mut() {
+        super::worktree_ops::enrich_inventory(rows, preview.selected_chat_host()).await;
+    }
+    Ok(rows)
 }
 
 fn qualify_inventory(sessions: &mut [TmuxSession], host: &str) {
