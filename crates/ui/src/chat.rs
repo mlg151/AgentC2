@@ -169,7 +169,8 @@ fn load_queue(host_id: &str, session_id: &str) -> Vec<Value> {
     let Some(value) = read_queue(host_id, session_id) else {
         return Vec::new();
     };
-    let entries = value
+    // Do not filter duplicates: a later save must not erase ambiguous storage.
+    value
         .as_array()
         .into_iter()
         .flatten()
@@ -192,9 +193,7 @@ fn load_queue(host_id: &str, session_id: &str) -> Vec<Value> {
                 "status": if status == "dispatching" { "review" } else { status },
             }))
         })
-        .collect::<Vec<_>>();
-    // Do not filter duplicates: a later save must not erase ambiguous storage.
-    entries
+        .collect::<Vec<_>>()
 }
 
 /// Inspect the persisted JSON, not just the filtered in-memory projection.
