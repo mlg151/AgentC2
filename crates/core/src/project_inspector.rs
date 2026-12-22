@@ -687,6 +687,7 @@ pub fn save_local_project_file(_req: &ProjectSaveRequest) -> Result<ProjectSaveR
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use tempfile::TempDir;
 
     #[test]
