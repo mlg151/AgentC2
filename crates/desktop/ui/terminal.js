@@ -155,11 +155,14 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   };
   const decoder = new TextDecoder();
   let carry = '';
-  function feedUrls(data) {
+  function feedUrls(data, completeSnapshot = false) {
     const { name, attachment, autoForward } = frame;
     const plain = (carry + (typeof data === 'string' ? data : decoder.decode(data, { stream: true }))).slice(-4096).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
     carry = plain.slice(-2048);
     for (const match of plain.matchAll(/https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):\d{1,5}(?:[/?#][^\s<>"'`\\\x00-\x1f]*)?(?=[\s<>"'`\\\x00-\x1f),;\]]|$)/gi)) {
+      // Streaming output can end in the middle of a URL. Wait for a delimiter,
+      // unless this is a complete snapshot that can finalize the candidate.
+      if (!completeSnapshot && match.index + match[0].length === plain.length) continue;
       const url = match[0].replace(/[),.;!?]+$/, '');
       if (detected.size >= 8 || detected.has(url)) continue;
       let port;
@@ -401,7 +404,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
       term.resize(frame.cols, frame.rows);
       requestedSize = `${frame.cols}x${frame.rows}`;
       await startup(write(frame.text), 'snapshot write');
-      if (!signal.aborted) feedUrls(frame.text);
+      if (!signal.aborted) feedUrls(frame.text, true);
       let sequence = frame.sequence;
       while (!signal.aborted) {
         const batch = await startup(call('terminal_poll', { attachment: frame.attachment }), 'poll response');

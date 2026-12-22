@@ -305,9 +305,10 @@ main.situation-room.fullscreen .room-body { grid-template-columns: minmax(0, 1fr
 .dev-preview-empty { padding: 0.25rem 0; font-size: 0.75rem; }
 .dev-preview iframe { box-sizing: border-box; flex: 1; width: 100%; min-height: 10rem; border: 0; background: white; }
 .dev-preview-placeholder { padding: 1rem 0; color: #a9c8c2; }
-.pane-body.preview-open { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-.pane-body.preview-open .pane-terminal { position: relative; inset: auto; min-width: 0; min-height: 0; }
-.pane-body.preview-open > .dev-preview { grid-column: 2; grid-row: 1; }
+.pane-body.preview-open { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+.pane-body.preview-open > [aria-label="Development URLs"] { grid-column: 1; grid-row: 1; }
+.pane-body.preview-open .pane-terminal { position: relative; inset: auto; min-width: 0; min-height: 0; grid-column: 1; grid-row: 2; }
+.pane-body.preview-open > .dev-preview { grid-column: 2; grid-row: 1 / span 2; }
 @media (max-width: 900px) {
   .preview-content > .dev-preview,
   .pane-body.preview-open > .dev-preview { overflow: auto; }
@@ -324,7 +325,8 @@ main.situation-room.fullscreen .room-body { grid-template-columns: minmax(0, 1fr
   .preview-content.with-workspace.preview-open > [aria-label="Development URLs"] { grid-column: 1; grid-row: 2; }
   .preview-content.with-workspace.preview-open > #terminal { grid-column: 1; grid-row: 3; }
   .preview-content.with-workspace.preview-open > .dev-preview { grid-column: 1; grid-row: 4; }
-  .pane-body.preview-open { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); }
-  .pane-body.preview-open .pane-terminal { grid-row: 1; }
-  .pane-body.preview-open > .dev-preview { grid-column: 1; grid-row: 2; }
+  .pane-body.preview-open { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) minmax(0, 1fr); }
+  .pane-body.preview-open > [aria-label="Development URLs"] { grid-column: 1; grid-row: 1; }
+  .pane-body.preview-open .pane-terminal { grid-column: 1; grid-row: 2; }
+  .pane-body.preview-open > .dev-preview { grid-column: 1; grid-row: 3; }
 }

@@ -1,0 +1,109 @@
+// Drive URL discovery through the real terminal output path without a webview.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+let finished = false;
+process.on('exit', (code) => {
+  if (code === 0 && !finished) {
+    console.error('FAIL preview URL chunk test exited before completing');
+    process.exitCode = 1;
+  }
+});
+
+function element(tag) {
+  return {
+    tagName: tag.toUpperCase(), children: [], hidden: false, disabled: false, style: {},
+    setAttribute(name, value) { this[name] = value; },
+    append(...nodes) { this.children.push(...nodes); },
+    addEventListener() {}, removeEventListener() {}, remove() {}, focus() {}, select() {},
+  };
+}
+
+(async () => {
+  const file = path.join(__dirname, '../crates/desktop/ui/terminal.js');
+  const source = fs.readFileSync(file, 'utf8').replace(/^import .*$/gm, '').replace(/^export /gm, '');
+  const container = element('div');
+  container.clientWidth = 0;
+  container.clientHeight = 0;
+  container.closest = () => null;
+  container.before = tools => { tools.isConnected = true; };
+  const context = {
+    console, setTimeout, clearTimeout, performance, TextEncoder, TextDecoder, AbortController, URL,
+    document: { createElement: element },
+    window: { __TAURI_INTERNALS__: { invoke: async () => null }, addEventListener() {}, removeEventListener() {} },
+    Terminal: class {
+      element = { style: {} };
+      options = {};
+      loadAddon() {}
+      open() {}
+      onData() {}
+      onBinary() {}
+      reset() {}
+      resize() {}
+      write(data, done) { done(); }
+      scrollToBottom() {}
+      focus() {}
+      dispose() {}
+    },
+    FitAddon: class { proposeDimensions() { return { cols: 80, rows: 24 }; } },
+    WebLinksAddon: class {},
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: callback => setTimeout(callback, 0),
+    cancelAnimationFrame: clearTimeout,
+  };
+  const openTerminal = vm.runInNewContext(`${source}\n;openTerminal`, context);
+  const encoder = new TextEncoder();
+  const output = (sequence, text) => ({ type: 'output', sequence, bytes: Array.from(encoder.encode(text)) });
+  const calls = [], published = [];
+  let polls = 0, releaseSecond;
+  const secondPoll = new Promise(resolve => { releaseSecond = resolve; });
+  const call = async (command, args = {}) => {
+    calls.push({ command, args });
+    if (command === 'terminal_snapshot') return {
+      status: 'ready', name: 'fixture', attachment: 'attachment-1', autoForward: true,
+      text: '', sequence: 0, cols: 80, rows: 24,
+    };
+    if (command === 'terminal_poll') {
+      polls += 1;
+      if (polls === 1) return { events: [output(1, 'Ready http://localhost:517')], ready: false };
+      if (polls === 2) return secondPoll;
+      return { events: [], ready: true };
+    }
+    if (command === 'terminal_dev_url' || command === 'terminal_open_dev_url') {
+      return 'http://127.0.0.1:41234/mapped';
+    }
+    return null;
+  };
+  const controller = new AbortController();
+  let runError;
+  const run = openTerminal(container, () => {}, () => {}, () => {}, controller.signal,
+    undefined, call, undefined, value => published.push(value));
+  run.catch(error => { runError = error; });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  try {
+    for (let i = 0; i < 20 && polls < 2; i += 1) await flush();
+    assert.equal(polls, 2, 'the second chunk must be pending while the first is inspected');
+    await flush();
+    assert.deepEqual(JSON.parse(published.at(-1)), [], 'a trailing partial URL must not be detected');
+    assert.equal(calls.filter(({ command }) => command === 'terminal_dev_url').length, 0,
+      'a trailing partial URL must not be tunnelled');
+
+    releaseSecond({ events: [output(2, '3/now\n')], ready: true });
+    for (let i = 0; i < 20 && !published.some(value => value.includes('5173/now')); i += 1) await flush();
+    await flush();
+    assert.deepEqual(JSON.parse(published.at(-1)), ['http://localhost:5173/now'],
+      'only the complete URL may be published');
+    const forwarded = calls.filter(({ command }) => command === 'terminal_dev_url').map(({ args }) => args.url);
+    assert.deepEqual(forwarded, ['http://localhost:5173/now'], 'autoForward must receive only the complete URL');
+    assert.equal(calls.some(({ args }) => args.url === 'http://localhost:517'), false);
+  } finally {
+    releaseSecond({ events: [], ready: true });
+    controller.abort();
+    await run.catch(() => {});
+  }
+  assert.equal(runError, undefined);
+  finished = true;
+  console.log('PASS preview URL discovery defers split chunks and autoForward receives only the complete URL');
+})().catch(error => { console.error(error); process.exitCode = 1; });

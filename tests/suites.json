@@ -306,6 +306,11 @@
       "group": "core"
     },
     {
+      "id": "rust-preview-url-chunks",
+      "file": "tests/rust-preview-url-chunks.cjs",
+      "group": "core"
+    },
+    {
       "id": "rust-only",
       "file": "tests/rust-only.cjs",
       "group": "core"
