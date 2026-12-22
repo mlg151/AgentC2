@@ -284,12 +284,6 @@ export interface PeerSyncConfig { enabled: boolean; bindAddress: string; port: n
 export interface SyncedPeer { id: string; name: string; url: string; direction: 'inbound' | 'outbound'; connected: boolean; lastSyncedAt: string | null; remoteTabs: string[]; error: string }
 export interface PeerSyncStatus extends PeerSyncConfig { id: string; running: boolean; address: string; error: string; peers: SyncedPeer[] }
 export interface PeerSyncApplied { settings: Settings; workspace: Workspace; attention: AttentionItem[] }
-export interface NativeWorktreeApi {
-  files(input: DiffScope): Promise<string>;
-  detail(input: DiffScope & { fileId: string }): Promise<string>;
-  hunk?(input: DiffHunkInput): Promise<string>;
-}
-
 export interface AgentHQApi {
   overwatchWindowState(): Promise<OverwatchWindowState>;
   undockOverwatch(): Promise<OverwatchWindowState>;
@@ -421,5 +415,5 @@ export interface AgentHQApi {
 }
 
 declare global {
-  interface Window { agentHQ?: AgentHQApi; agentc2Worktree?: NativeWorktreeApi }
+  interface Window { agentHQ?: AgentHQApi }
 }

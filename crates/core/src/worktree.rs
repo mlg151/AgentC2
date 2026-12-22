@@ -831,8 +831,14 @@ mod tests {
             github_repository("ssh://git@github.com/mlg151/AgentC2/"),
             Some("mlg151/AgentC2".to_string())
         );
-        assert_eq!(github_repository("https://github.com/mlg151/AgentC2/extra"), None);
-        assert_eq!(github_repository("https://gitlab.com/mlg151/AgentC2.git"), None);
+        assert_eq!(
+            github_repository("https://github.com/mlg151/AgentC2/extra"),
+            None
+        );
+        assert_eq!(
+            github_repository("https://gitlab.com/mlg151/AgentC2.git"),
+            None
+        );
 
         assert_eq!(
             assert_matching_remotes(
@@ -845,11 +851,13 @@ mod tests {
             assert_matching_remotes("https://example.com/repo/", "https://example.com/repo"),
             Ok(None)
         );
-        assert!(assert_matching_remotes(
-            "https://github.com/mlg151/AgentC2.git",
-            "https://github.com/mlg151/Other.git"
-        )
-        .is_err());
+        assert!(
+            assert_matching_remotes(
+                "https://github.com/mlg151/AgentC2.git",
+                "https://github.com/mlg151/Other.git"
+            )
+            .is_err()
+        );
         assert!(assert_matching_remotes("", "https://github.com/mlg151/AgentC2.git").is_err());
     }
 }

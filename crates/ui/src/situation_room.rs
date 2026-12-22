@@ -89,7 +89,9 @@ fn pull_request_badge(pr: Option<&Value>) -> Option<(String, String, String, Str
     let number = pr["number"].as_i64().filter(|number| *number > 0)?;
     let checks = pr["statusCheckRollup"].as_array();
     let running = checks.is_some_and(|checks| {
-        checks.iter().any(|check| check["status"].as_str() == Some("IN_PROGRESS"))
+        checks
+            .iter()
+            .any(|check| check["status"].as_str() == Some("IN_PROGRESS"))
     });
     let failing = checks.is_some_and(|checks| {
         checks.iter().any(|check| {
@@ -114,7 +116,12 @@ fn pull_request_badge(pr: Option<&Value>) -> Option<(String, String, String, Str
     } else {
         ("CI wait", "pending")
     };
-    Some((url, format!("PR #{number}"), label.to_owned(), class.to_owned()))
+    Some((
+        url,
+        format!("PR #{number}"),
+        label.to_owned(),
+        class.to_owned(),
+    ))
 }
 
 fn provider_mark(provider: &str) -> &'static str {
@@ -1250,11 +1257,13 @@ pub(super) fn situation_room(
                                             <span class="pane-title">{title}</span>
                                             <span class="pane-host">{move || unit.with(|row| row.as_ref().map(|row| host_label(&row.host)).unwrap_or_default())}</span>
                                             {move || {
-                                                if let Some((url, label, ci, class)) = pull_request_badge(pr()) {
+                                                let pr = pr();
+                                                if let Some((url, label, ci, class)) = pull_request_badge(pr.as_ref()) {
+                                                    let ci_class = format!("ci-badge ci-{class}");
                                                     view! {
                                                         <span class="pane-pr">
                                                             <a href=url target="_blank" rel="noreferrer">{label}</a>
-                                                            <span class=format!("ci-badge ci-{class}"){ci}</span>
+                                                            <span class=ci_class>{ci}</span>
                                                         </span>
                                                     }.into_any()
                                                 } else {

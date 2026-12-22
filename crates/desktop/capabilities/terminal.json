@@ -73,6 +73,7 @@
     "allow-worktree-list",
     "allow-worktree-files",
     "allow-worktree-detail",
+    "allow-worktree-hunk",
     "allow-worktree-artifact",
     "allow-peer-sync-configure",
     "allow-peer-sync-pair",

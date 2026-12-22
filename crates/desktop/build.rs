@@ -91,6 +91,7 @@ fn main() {
             "worktree_list",
             "worktree_files",
             "worktree_detail",
+            "worktree_hunk",
             "worktree_artifact",
             "peer_sync_configure",
             "peer_sync_pair",
