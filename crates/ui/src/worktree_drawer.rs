@@ -779,9 +779,11 @@ fn generated_message(files: &[Value]) -> String {
     if paths.is_empty() {
         return "Review worktree changes".into();
     }
-    let suffix = (paths.len() > 3)
-        .then(|| format!(" and {} more", paths.len() - 3))
-        .unwrap_or_default();
+    let suffix = if paths.len() > 3 {
+        format!(" and {} more", paths.len() - 3)
+    } else {
+        String::new()
+    };
     format!(
         "Update {}{}",
         paths.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
@@ -842,17 +844,17 @@ fn diff_review(
         .to_owned();
     let record_inventory = move |head: Option<&str>, pull_request: Option<Value>| {
         let mut listing = inventory.get_untracked();
-        if let crate::workspace::Inventory::Ready(sessions, _) = &mut listing {
-            if let Some(session) = sessions.iter_mut().find(|session| {
+        if let crate::workspace::Inventory::Ready(sessions, _) = &mut listing
+            && let Some(session) = sessions.iter_mut().find(|session| {
                 session.id() == review_name.as_str()
                     && session.worktree_operation() == review_operation.as_str()
-            }) {
-                if let Some(head) = head {
-                    session.set_head_commit(head);
-                }
-                if let Some(pull_request) = pull_request {
-                    session.set_pull_request(pull_request);
-                }
+            })
+        {
+            if let Some(head) = head {
+                session.set_head_commit(head);
+            }
+            if let Some(pull_request) = pull_request {
+                session.set_pull_request(pull_request);
             }
         }
         inventory.set(listing);
