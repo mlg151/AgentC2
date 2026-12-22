@@ -396,5 +396,8 @@ export interface AgentHQApi {
 }
 
 declare global {
-  interface Window { agentHQ?: AgentHQApi }
+  interface Window {
+    agentHQ?: AgentHQApi;
+    agentc2Preview?: (sessionKey: string, url: string) => Promise<string>;
+  }
 }

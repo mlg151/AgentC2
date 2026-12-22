@@ -13,6 +13,7 @@ mod commands;
 mod history_search;
 mod host_resources;
 mod overwatch;
+mod preview_pane;
 mod situation;
 mod situation_room;
 mod terminal_history;
@@ -21,6 +22,7 @@ mod worktree_drawer;
 mod worktree_ui;
 use attention::{Inbox, attention_panel};
 use chat::{ChatSnapshot, LiveChat, chat_panel};
+use preview_pane::PreviewPane;
 use workspace::{
     Inventory, InventoryRequests, Session, Workspace, inventory_panel, workspace_panel,
 };
@@ -382,6 +384,8 @@ pub fn mount_preview(
         let can_detach = RwSignal::new(false);
         let can_reconnect = RwSignal::new(false);
         let selection = RwSignal::new(TerminalAction::Open);
+        let preview_api = RwSignal::new_local(None::<Function>);
+        let embedded_preview = PreviewPane::new(preview_api);
         // The worktree review is reachable from the normal launch and attach
         // flows on this surface, exactly as it is in the Situation Room.
         let drawer = worktree_drawer::WorktreeDrawer::new(worktree, selection, inventory);
@@ -423,8 +427,22 @@ pub fn mount_preview(
                 TerminalAction::Reconnect => JsValue::TRUE,
                 TerminalAction::Attach(id) => JsValue::from_str(id),
             });
+            let slot = js_sys::Object::new();
+            let publish_preview = embedded_preview.callback();
+            let _ = js_sys::Reflect::set(
+                &slot,
+                &JsValue::from_str("onFrame"),
+                &publish_preview.into_js_value(),
+            );
+            if let Some(key) = selected.as_string() {
+                let _ = js_sys::Reflect::set(
+                    &slot,
+                    &JsValue::from_str("previewKey"),
+                    &JsValue::from_str(&key),
+                );
+            }
             if start_terminal
-                .call6(
+                .call7(
                     &JsValue::UNDEFINED,
                     container.as_ref(),
                     &set_status.into_js_value(),
@@ -432,6 +450,7 @@ pub fn mount_preview(
                     &set_can_detach.into_js_value(),
                     &selected,
                     &set_rows.into_js_value(),
+                    slot.as_ref(),
                 )
                 .is_err()
             {
@@ -548,6 +567,7 @@ pub fn mount_preview(
                         {chat.map(|chat| chat_panel(chat, load_history, load_chat_listing, plan_chat_rename))}
                     </aside>
                     <div id="terminal" aria-label="tmux terminal" hidden=true node_ref=terminal></div>
+                    {embedded_preview.view()}
                 </div>
                 {drawer_view.view()}
             </main>

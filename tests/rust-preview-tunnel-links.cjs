@@ -10,7 +10,7 @@ function loadRenderer() {
   const file = path.join(__dirname, '../crates/desktop/ui/terminal.js');
   const source = fs.readFileSync(file, 'utf8').replace(/^import .*$/gm, '').replace(/^export /gm, '');
   const context = { console, setTimeout, clearTimeout, performance, TextEncoder, window: {} };
-  return vm.runInNewContext(`${source}\n;({ tunnelLink })`, context).tunnelLink;
+  return vm.runInNewContext(`${source}\n;({ tunnelLink, embeddedPreview, registerPreviewBridge, window })`, context);
 }
 
 let finished = false;
@@ -22,7 +22,7 @@ process.on('exit', (code) => {
 });
 
 (async () => {
-  const tunnelLink = loadRenderer();
+  const { tunnelLink, embeddedPreview, registerPreviewBridge, window } = loadRenderer();
   const attachment = 'initial-attachment';
   const calls = [];
   const statuses = [];
@@ -60,6 +60,28 @@ process.on('exit', (code) => {
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(statuses, ['Tunnel failed: Error: Host unavailable']);
 
+  // Embedded iframe loads use the snapshot's exact native identity and only
+  // the mapping command; the browser-opening command is never selected.
+  calls.length = 0;
+  const mapEmbedded = embeddedPreview(call, 'sess', attachment);
+  await mapEmbedded('http://localhost:5173/embedded?x=1');
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{
+    command: 'terminal_dev_url',
+    args: { name: 'sess', attachment, url: 'http://localhost:5173/embedded?x=1' },
+  }]);
+  assert.equal(calls.some(({ command }) => command === 'terminal_open_dev_url'), false);
+
+  const sessionKey = 'default/tmux:sess';
+  registerPreviewBridge(sessionKey, mapEmbedded);
+  calls.length = 0;
+  await window.agentc2Preview(sessionKey, 'http://localhost:5173/adapter');
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{
+    command: 'terminal_dev_url',
+    args: { name: 'sess', attachment, url: 'http://localhost:5173/adapter' },
+  }]);
+  registerPreviewBridge(sessionKey, null);
+  await assert.rejects(window.agentc2Preview(sessionKey, 'http://localhost:5173/closed'), /not attached/);
+
   finished = true;
-  console.log('PASS preview terminal links forward through the tunnel and never open a webview');
+  console.log('PASS preview terminal links and embedded mapping use native tunnel commands without opening a browser');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

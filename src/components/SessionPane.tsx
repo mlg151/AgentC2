@@ -32,8 +32,9 @@ export function SessionPane({ session, visible, primary, focused, slot, callsign
   const [previewSrc, setPreviewSrc] = useState('');
   const [previewReload, setPreviewReload] = useState(0);
   const [previewBusy, setPreviewBusy] = useState(false);
+  const previewBusyRef = useRef(false);
   const previewTarget = isChat ? session.key : terminalId;
-  const canPreview = Boolean(previewTarget) && !session.stale && Boolean(window.agentHQ);
+  const canPreview = Boolean(previewTarget) && !session.stale && Boolean(window.agentHQ && window.agentc2Preview);
   const previewTargetRef = useRef<string | null>(previewTarget);
   const previewCanRef = useRef(canPreview);
   const previewOpenRef = useRef(previewOpen);
@@ -41,6 +42,7 @@ export function SessionPane({ session, visible, primary, focused, slot, callsign
   const idRef = useRef<string | null>(null);
   function invalidatePreview() {
     previewRequest.current += 1;
+    previewBusyRef.current = false;
     setPreviewBusy(false);
   }
   useEffect(() => {
@@ -100,18 +102,22 @@ export function SessionPane({ session, visible, primary, focused, slot, callsign
   const showError = useCallback((cause: unknown) => setError(String(cause)), []);
   async function showPreview(raw = previewUrl) {
     const target = previewTarget;
-    if (!target || !window.agentHQ || !canPreview || !previewOpenRef.current || previewBusy) return;
+    if (!target || !window.agentHQ || !window.agentc2Preview || !canPreview || !previewOpenRef.current) return;
     const request = ++previewRequest.current;
+    previewBusyRef.current = true;
     setPreviewBusy(true); setError('');
     try {
-      const mapped = await window.agentHQ.openDevUrl(target, raw);
+      const mapped = await window.agentc2Preview(session.key, raw);
       if (previewRequest.current !== request || previewTargetRef.current !== target || !previewCanRef.current || !previewOpenRef.current) return;
       previewOpenRef.current = true;
       setPreviewUrl(raw); setPreviewSrc(mapped); setPreviewReload((value) => value + 1); setPreviewOpen(true);
     } catch (cause) {
       if (previewRequest.current === request && previewTargetRef.current === target && previewCanRef.current && previewOpenRef.current) showError(cause);
     } finally {
-      if (previewRequest.current === request) setPreviewBusy(false);
+      if (previewRequest.current === request && previewBusyRef.current) {
+        previewBusyRef.current = false;
+        setPreviewBusy(false);
+      }
     }
   }
   function togglePreview() {

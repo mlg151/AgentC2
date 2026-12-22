@@ -39,7 +39,7 @@ const { preview } = require('vite');
       const inventoryListeners = new Set(), terminalExitListeners = new Set();
       const inventory = () => ({ hosts: [{ id: 'default', name: 'QA host', connected: true }], sessions: [session], attention: [], faults: [] });
       let workspace = { tabs: [session.key], selectedKey: session.key, splitKey: null, metadata: {} };
-      window.qa = { previewCalls: [], openTerminalCalls: 0, holdPreview: false, releasePreview: null, rejectPreview: null };
+      window.qa = { previewCalls: [], electronPreviewCalls: [], openTerminalCalls: 0, holdPreview: false, releasePreview: null, rejectPreview: null };
       window.qa.setStale = (stale) => { const next = inventory(); if (stale) next.sessions = []; for (const listener of inventoryListeners) listener(next); };
       window.qa.exitTerminal = () => { for (const listener of terminalExitListeners) listener('terminal-handle', 1); };
       window.agentHQ = {
@@ -57,14 +57,18 @@ const { preview } = require('vite');
         onTerminalExit: (listener) => { terminalExitListeners.add(listener); return () => terminalExitListeners.delete(listener); }, onTerminalData: off, onTerminalState: off,
         readClipboard: async () => '', readClipboardForTerminal: async () => ({ kind: 'text', text: '' }), writeClipboard: async () => {}, terminalMenu: async () => null,
         openDevUrl: async (id, url) => {
-          window.qa.previewCalls.push([id, url]);
-          if (window.qa.holdPreview) {
-            window.qa.holdPreview = false;
-            await new Promise((resolve, reject) => { window.qa.releasePreview = resolve; window.qa.rejectPreview = reject; });
-          }
-          const source = new URL(url);
-          return `http://127.0.0.1:${port}${source.pathname}${source.search}${source.hash}`;
+          window.qa.electronPreviewCalls.push([id, url]);
+          throw new Error('Electron preview bridge must not be used');
         },
+      };
+      window.agentc2Preview = async (key, url) => {
+        window.qa.previewCalls.push([key, url]);
+        if (window.qa.holdPreview) {
+          window.qa.holdPreview = false;
+          await new Promise((resolve, reject) => { window.qa.releasePreview = resolve; window.qa.rejectPreview = reject; });
+        }
+        const source = new URL(url);
+        return `http://127.0.0.1:${port}${source.pathname}${source.search}${source.hash}`;
       };
     }, fixturePort);
     const appUrl = `http://127.0.0.1:${appServer.httpServer.address().port}/`;
@@ -77,7 +81,7 @@ const { preview } = require('vite');
     await pane.getByRole('button', { name: detectedUrl, exact: true }).click();
     await page.waitForFunction(() => document.querySelector('.dev-preview iframe')?.getAttribute('src')?.includes('/detected'));
     assert.equal(await page.frameLocator('.dev-preview iframe').locator('#preview-path').innerText(), '/detected?from=terminal');
-    assert.deepEqual(await page.evaluate(() => window.qa.previewCalls.at(-1)), ['terminal-handle', detectedUrl]);
+    assert.deepEqual(await page.evaluate(() => window.qa.previewCalls.at(-1)), ['default/tmux:hq-111111111111', detectedUrl]);
     await page.screenshot({ path: path.join(screenshots, 'preview-pane-desktop.png') });
 
     const urlInput = pane.getByRole('textbox', { name: 'Preview URL', exact: true });
@@ -116,7 +120,7 @@ const { preview } = require('vite');
     await page.waitForFunction(() => document.querySelector('.dev-preview iframe')?.getAttribute('src')?.includes('/rapid-toggle'));
     assert.equal(await pane.locator('.dev-preview').count(), 1, 'Same-task double hide must leave preview open');
     assert.equal(await pane.locator('.dev-preview iframe').getAttribute('src'), `http://127.0.0.1:${fixturePort}/rapid-toggle`);
-    assert.deepEqual(await page.evaluate(() => window.qa.previewCalls.at(-1)), ['terminal-handle', rapidUrl]);
+    assert.deepEqual(await page.evaluate(() => window.qa.previewCalls.at(-1)), ['default/tmux:hq-111111111111', rapidUrl]);
     await pane.getByRole('button', { name: 'Hide preview', exact: true }).click();
     await page.evaluate(() => {
       const pane = document.querySelector('.session-pane');
@@ -127,6 +131,22 @@ const { preview } = require('vite');
     assert.equal(await pane.locator('.dev-preview').count(), 0, 'Same-task double show must leave preview closed');
     await pane.getByRole('button', { name: 'Preview', exact: true }).click();
     await pane.locator('.dev-preview').waitFor();
+
+    const pendingUrl = 'http://localhost:4173/pending-replacement';
+    await urlInput.fill(pendingUrl);
+    await page.evaluate(() => { window.qa.holdPreview = true; });
+    await pane.getByRole('button', { name: 'Load', exact: true }).click();
+    await page.waitForFunction((url) => window.qa.previewCalls.some((call) => call[1] === url), pendingUrl);
+    await page.evaluate(() => {
+      const pane = document.querySelector('.session-pane');
+      const hide = [...pane.querySelectorAll('button')].find((button) => button.textContent?.includes('Hide preview'));
+      hide.click(); hide.click();
+      pane.querySelector('form.dev-preview-controls').requestSubmit();
+    });
+    await page.waitForFunction((url) => window.qa.previewCalls.filter((call) => call[1] === url).length === 2, pendingUrl);
+    await page.evaluate(() => window.qa.releasePreview());
+    await page.waitForTimeout(100);
+    assert.equal(await pane.locator('.dev-preview iframe').count(), 1, 'A superseded pending load must not remove the replacement iframe');
 
     await pane.getByRole('button', { name: 'Hide preview', exact: true }).click();
     assert.equal(await pane.locator('.dev-preview').count(), 0);
@@ -220,8 +240,9 @@ const { preview } = require('vite');
     assert.equal(await pane.locator('.dev-preview iframe').count(), 0);
     assert.equal(await pane.getByRole('button', { name: 'Preview', exact: true }).isDisabled(), true);
 
+    assert.deepEqual(await page.evaluate(() => window.qa.electronPreviewCalls), [], 'Embedded loads must never use Electron shell.openExternal');
     assert.deepEqual(errors, []);
-    console.log('PASS detected/manual preview URLs, mapped iframe reload, URL bar, lifecycle invalidation, session-preserving split toggle, screenshots, and narrow layout. Screenshots: ' + screenshots);
+    console.log('PASS native embedded preview mapping, replacement loads, lifecycle invalidation, double toggles, screenshots, and narrow layout. Screenshots: ' + screenshots);
   } finally {
     await browser?.close();
     await new Promise((resolve) => appServer ? appServer.httpServer.close(resolve) : resolve());

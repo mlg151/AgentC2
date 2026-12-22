@@ -1,11 +1,11 @@
 const assert = require('node:assert/strict');
 const { phoneComponent } = require('./fixtures/phone-component.cjs');
 (async () => {
-  const calls = [];
-  let terminalExit;
-  const api = { openTerminal: async () => new Promise(() => {}), closeTerminal: async () => {}, devUrls: async () => [], onTerminalExit: (callback) => { terminalExit = callback; return () => {}; }, onDevUrls: () => () => {} };
+  const calls = [], nativeCalls = [];
+  let terminalExit, nativePreview;
+  const api = { openTerminal: async () => new Promise(() => {}), closeTerminal: async () => {}, devUrls: async () => [], openDevUrl: async () => { throw new Error('Electron preview bridge must not be used'); }, onTerminalExit: (callback) => { terminalExit = callback; return () => {}; }, onDevUrls: () => () => {} };
   const base = { session: { key: 'host/tmux:hq-111111111111', id: 'hq-111111111111', title: 'Alpha', hostId: 'host', hostName: 'Host', provider: 'terminal', kind: 'managed', cwd: '/project' }, visible: true, primary: true, focused: true, slot: 'anchor', callsign: '01', diffOpen: false, onToggleDiff() {}, onFocus: () => calls.push('focus'), onAnchor: () => calls.push('anchor'), onCycle: (value) => calls.push(value), onResume() {}, onRefresh() {}, onDeleteHistory() {}, onDeleteSession() {}, onCloseView: () => calls.push('close') };
-  const environment = { window: { agentHQ: api }, modules: { '../workspace': { isManagedSession: (session) => session.kind === 'managed' } } };
+  const environment = { window: { agentHQ: api, agentc2Preview: (key, url) => { nativeCalls.push([key, url]); return nativePreview(key, url); } }, modules: { '../workspace': { isManagedSession: (session) => session.kind === 'managed' } } };
   function pane(patch = {}) { return phoneComponent('../components/SessionPane.tsx', { ...base, ...patch, session: { ...base.session, ...patch.session } }, environment); }
   let view = pane();
   assert.match(view.text(view.tree), /PINNED ANCHOR01/); assert.equal(view.tree.props.style.order, 0);
@@ -32,7 +32,7 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   }
   api.openTerminal = async () => 'terminal-handle'; view = pane({ session: { canAttach: true } }); await view.flush(); assert.equal(view.all().some((node) => node.type === 'h2'), false); assert.equal(view.component('TerminalView').props.terminalId, 'terminal-handle'); view.close();
   let resolvePreview;
-  api.openDevUrl = () => new Promise((resolve) => { resolvePreview = resolve; });
+  nativePreview = () => new Promise((resolve) => { resolvePreview = resolve; });
   view = pane({ session: { canAttach: true } }); await view.flush();
   view.button('Preview').props.onClick(); view.render();
   assert.match(view.text(view.tree), /Forwarded from this session/);
@@ -50,7 +50,7 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   view.close();
 
   let resolveHiddenPreview;
-  api.openDevUrl = () => new Promise((resolve) => { resolveHiddenPreview = resolve; });
+  nativePreview = () => new Promise((resolve) => { resolveHiddenPreview = resolve; });
   view = pane({ session: { canAttach: true } }); await view.flush();
   view.button('Preview').props.onClick(); view.render();
   view.find((node) => node.type === 'input' && node.props?.['aria-label'] === 'Preview URL').props.onChange({ target: { value: 'http://localhost:3000' } }); view.render();
@@ -63,7 +63,7 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   view.close();
 
   const rapidCalls = [];
-  api.openDevUrl = async (id, url) => {
+  nativePreview = async (id, url) => {
     rapidCalls.push([id, url]);
     return `http://127.0.0.1:3000${new URL(url).pathname}`;
   };
@@ -77,7 +77,8 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   await view.flush(); await view.flush();
   assert.equal(view.all().some((node) => node.type === 'section' && node.props?.className === 'dev-preview'), true, 'Same-task double hide must leave preview open');
   assert.equal(view.find((node) => node.type === 'iframe').props.src, 'http://127.0.0.1:3000/rapid-toggle');
-  assert.deepEqual(rapidCalls.at(-1), ['terminal-handle', rapidUrl]);
+  assert.deepEqual(rapidCalls.at(-1), [base.session.key, rapidUrl]);
+  assert.deepEqual(nativeCalls.at(-1), [base.session.key, rapidUrl]);
   view.button('Hide preview').props.onClick(); view.render();
   const showPreview = view.button('Preview').props.onClick;
   showPreview(); showPreview(); view.render();
@@ -85,8 +86,34 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   assert.equal(view.all().some((node) => node.type === 'iframe'), false);
   view.close();
 
+  // A pending request can be replaced after a same-task hide/show cycle;
+  // late settlement from the superseded request cannot restore its iframe.
+  let resolveFirst, resolveReplacement;
+  const replacementCalls = [];
+  nativePreview = (key, url) => new Promise((resolve) => {
+    replacementCalls.push([key, url]);
+    if (replacementCalls.length === 1) resolveFirst = resolve;
+    else resolveReplacement = resolve;
+  });
+  view = pane({ session: { canAttach: true } }); await view.flush();
+  view.button('Preview').props.onClick(); view.render();
+  view.find((node) => node.type === 'input' && node.props?.['aria-label'] === 'Preview URL').props.onChange({ target: { value: 'http://localhost:3000/replacement' } }); view.render();
+  view.find((node) => node.type === 'form' && node.props?.className === 'dev-preview-controls').props.onSubmit({ preventDefault() {} });
+  view.render();
+  const replaceHide = view.button('Hide preview').props.onClick;
+  replaceHide(); replaceHide();
+  view.find((node) => node.type === 'form' && node.props?.className === 'dev-preview-controls').props.onSubmit({ preventDefault() {} });
+  assert.equal(replacementCalls.length, 2, 'replacement load must not be dropped while the first request is pending');
+  resolveReplacement('http://127.0.0.1:3000/replacement');
+  await view.flush(); await view.flush();
+  assert.equal(view.find((node) => node.type === 'iframe').props.src, 'http://127.0.0.1:3000/replacement');
+  resolveFirst('http://127.0.0.1:3000/stale-first');
+  await view.flush(); await view.flush();
+  assert.equal(view.find((node) => node.type === 'iframe').props.src, 'http://127.0.0.1:3000/replacement');
+  view.close();
+
   let resolveStalePreview;
-  api.openDevUrl = () => new Promise((resolve) => { resolveStalePreview = resolve; });
+  nativePreview = () => new Promise((resolve) => { resolveStalePreview = resolve; });
   view = pane({ session: { canAttach: true } }); await view.flush();
   view.button('Preview').props.onClick(); view.render();
   view.find((node) => node.type === 'input' && node.props?.['aria-label'] === 'Preview URL').props.onChange({ target: { value: 'http://localhost:3000' } }); view.render();
@@ -101,7 +128,7 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   assert.equal(view.all().some((node) => node.type === 'section' && node.props?.className === 'dev-preview'), false);
   view.close();
   let rejectPreview;
-  api.openDevUrl = () => new Promise((_resolve, reject) => { rejectPreview = reject; });
+  nativePreview = () => new Promise((_resolve, reject) => { rejectPreview = reject; });
   view = pane({ session: { canAttach: true } }); await view.flush();
   view.button('Preview').props.onClick(); view.render();
   view.find((node) => node.type === 'input' && node.props?.['aria-label'] === 'Preview URL').props.onChange({ target: { value: 'http://localhost:3000' } }); view.render();
@@ -109,7 +136,7 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   terminalExit('terminal-handle', 1); view.render();
   rejectPreview(new Error('Stale preview refusal')); await view.flush(); await view.flush();
   assert.doesNotMatch(view.text(view.tree), /Stale preview refusal/); view.close();
-  api.openDevUrl = async () => { throw new Error('Preview refused'); };
+  nativePreview = async () => { throw new Error('Preview refused'); };
   view = pane({ session: { transport: 'chat', chatSessionId: 'chat-id', provider: 'codex', canAttach: true } }); await view.flush();
   view.button('Preview').props.onClick(); view.render();
   assert.match(view.text(view.tree), /No development URLs detected/);

@@ -24,6 +24,23 @@ export function tunnelLink(call, name, uri, setStatus, attachment) {
   return true;
 }
 
+// The native snapshot owns the validated name/attachment pair. Embedded
+// previews use this mapping-only function, never the browser-opening command.
+export function embeddedPreview(call, name, attachment) {
+  return (url) => call('terminal_dev_url', { name, attachment, url });
+}
+
+const previewBridges = new Map();
+const previewBridge = (sessionKey, url) => {
+  const map = previewBridges.get(sessionKey);
+  return map ? map(url) : Promise.reject(new Error('The native development preview is not attached'));
+};
+if (typeof window !== 'undefined') window.agentc2Preview ??= previewBridge;
+export function registerPreviewBridge(key, bridge) {
+  if (bridge) previewBridges.set(key, bridge);
+  else previewBridges.delete(key);
+}
+
 // While a startup stage is pending, report whether the event loop is still
 // running. A timer that keeps firing means the promise is wedged (a missing
 // xterm callback); a timer that stops means the renderer itself stopped.
@@ -65,11 +82,21 @@ async function snapshot(signal, setCanDetach, call = invoke) {
   throw new Error('Timed out waiting for a terminal snapshot');
 }
 
-async function openTerminal(container, setStatus, setCanAttach, setCanDetach, signal, issue, call = invoke) {
+async function openTerminal(container, setStatus, setCanAttach, setCanDetach, signal, issue, call = invoke, onFrame) {
   const setSwitchable = (detachable, reconnectable) => { setCanAttach(detachable); setCanDetach(detachable, reconnectable); };
   setStatus('Opening terminal…');
   let frame = await snapshot(signal, setSwitchable, call);
   if (signal.aborted) return;
+  const publishFrame = () => {
+    if (!onFrame || signal.aborted) return;
+    if (frame.status === 'ready' && frame.name && frame.attachment) {
+      const { name, attachment } = frame;
+      onFrame(embeddedPreview(call, name, attachment));
+    } else {
+      onFrame(null);
+    }
+  };
+  publishFrame();
   if (frame.status === 'disabled') {
     setStatus(issue ?? 'No session selected. List tmux sessions to attach.');
     setCanAttach(true);
@@ -460,6 +487,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
         carry = '';
         decoder.decode();
       }
+      publishFrame();
     }
   } finally {
     stopInput();
@@ -513,13 +541,19 @@ export async function startTerminal(container, setStatus, setCanAttach, setCanDe
         return;
       }
     }
+    const publishFrame = (bridge) => {
+      slot.onFrame?.(bridge);
+      if (slot.previewKey) registerPreviewBridge(slot.previewKey, bridge);
+    };
     try {
-      await openTerminal(container, setStatus, setCanAttach, setCanDetach, controller.signal, issue, call);
+      await openTerminal(container, setStatus, setCanAttach, setCanDetach, controller.signal, issue, call, publishFrame);
     } catch (error) {
       if (!controller.signal.aborted) {
         setCanAttach(true);
         setStatus(issue ?? `Terminal unavailable: ${error}`);
       }
+    } finally {
+      publishFrame(null);
     }
   };
   slot.active = { controller, done: run() };
@@ -530,10 +564,10 @@ export async function startTerminal(container, setStatus, setCanAttach, setCanDe
 // A keyed room pane owns one xterm and one native client. A promotion can
 // replace both keys together. Drain both previous clients before reattaching.
 const releases = new Set();
-export function mountRoomTerminal(container, setStatus, setCanAttach, setCanDetach, key) {
+export function mountRoomTerminal(container, setStatus, setCanAttach, setCanDetach, key, onFrame) {
   const pane = container.dataset.pane;
   if (pane !== 'A' && pane !== 'B') throw new Error('Invalid terminal pane');
-  const slot = {};
+  const slot = { onFrame, previewKey: key };
   let closed = false;
   const call = async (command, args = {}) => {
     const snapshot = command === 'terminal_snapshot';

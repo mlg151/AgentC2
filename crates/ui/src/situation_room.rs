@@ -23,6 +23,7 @@ use super::situation::{self, GroupBy, LiveRow, Pane, RosterFilter, RosterUnit, S
 use super::workspace::{Inventory, InventoryRequests, Session, Workspace};
 use crate::commands::{self, CommandDef, CommandMode, KeyEvent, ModeEvent};
 use crate::overwatch::{self, SnapshotState};
+use crate::preview_pane::PreviewPane;
 
 /// A read-only Overwatch/pane preview row from `terminal_previews`. The
 /// capture never enters copy mode, resizes, or takes control of a terminal.
@@ -1160,6 +1161,8 @@ pub(super) fn situation_room(
                                 let can_reconnect = RwSignal::new(false);
                                 let terminal_status = RwSignal::new(String::from("Connecting…"));
                                 let control = RwSignal::new_local(None::<Function>);
+                                let preview_api = RwSignal::new_local(None::<Function>);
+                                let embedded_preview = PreviewPane::new(preview_api);
                                 let command = move |action: &str| {
                                     if let Some(call) = control.get_untracked() {
                                         let _ = call.call1(&JsValue::UNDEFINED, &action.into());
@@ -1175,9 +1178,11 @@ pub(super) fn situation_room(
                                         can_detach.try_set(a);
                                         can_reconnect.try_set(b);
                                     });
-                                    match mount_terminal.with_value(|mount| mount.call5(
+                                    let publish_preview = embedded_preview.callback();
+                                    match mount_terminal.with_value(|mount| mount.call6(
                                         &JsValue::UNDEFINED, container.as_ref(), &message.into_js_value(),
                                         &attach.into_js_value(), &detach.into_js_value(), &JsValue::from_str(&mount_key),
+                                        &publish_preview.into_js_value(),
                                     )) {
                                         Ok(value) => control.set(value.dyn_into::<Function>().ok()),
                                         Err(_) => terminal_status.set("Could not initialize terminal".into()),
@@ -1245,6 +1250,7 @@ pub(super) fn situation_room(
                                             <div id=move || if focused.get() { "terminal" } else { "terminal-other" }
                                                 class="pane-terminal" data-pane=letter aria-label=format!("Pane {letter} terminal") node_ref=terminal></div>
                                         </div>
+                                        {embedded_preview.view()}
                                         <footer class="pane-status">
                                             <span role="status">{move || terminal_status.get()}</span>
                                             <span class="pane-spark">{move || unit.with(|row| row.as_ref().map(|row| sparkline(&row.activity)).unwrap_or_default())}</span>

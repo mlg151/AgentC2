@@ -283,3 +283,14 @@ main.situation-room.fullscreen .room-body { grid-template-columns: minmax(0, 1fr
 .diff-content { display: flex; flex-direction: column; gap: 0.4rem; min-width: 0; }
 .diff-content pre { overflow-x: auto; margin: 0; }
 .diff-hunk-actions { display: flex; gap: 0.4rem; }
+
+/* Embedded development previews stay inside the native terminal pane. */
+.dev-preview { min-width: 0; padding: 0.5rem; border: 1px solid #365752; border-radius: 0.4rem; }
+.preview-content > .dev-preview { grid-column: 1; grid-row: 3; }
+.preview-content.with-workspace > .dev-preview { grid-column: 2; }
+.session-pane > .dev-preview { flex: 0 0 auto; max-height: 50dvh; overflow: auto; }
+.dev-preview-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 0.4rem; margin: 0.4rem 0; }
+.dev-preview-controls label { display: flex; flex: 1; min-width: 12rem; flex-direction: column; gap: 0.2rem; }
+.dev-preview-controls input { box-sizing: border-box; width: 100%; padding: 0.3rem; }
+.dev-preview iframe { box-sizing: border-box; width: 100%; min-height: 20rem; border: 0; background: white; }
+.dev-preview-placeholder { padding: 1rem 0; color: #a9c8c2; }
