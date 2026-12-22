@@ -297,3 +297,19 @@ main.situation-room.fullscreen .room-body { grid-template-columns: minmax(0, 1fr
 .diff-review textarea, .diff-review input { box-sizing: border-box; width: 100%; color: inherit; background: #101719; border: 1px solid #365752; padding: 0.25rem; font: inherit; }
 .diff-review .inline-actions { display: flex; flex-wrap: wrap; gap: 0.3rem; }
 .diff-review button { color: inherit; background: #152235; border: 1px solid #42546a; border-radius: 0.3rem; padding: 0.2rem 0.45rem; font: inherit; font-size: 0.75rem; }
+/* Native race/compare dialog: cards collapse to one column on narrow screens. */
+#race-compare { box-sizing: border-box; width: min(70rem, 94vw); max-height: 90dvh; overflow: auto; padding: 1rem; border: 1px solid #365752; border-radius: .5rem; background: #101719; color: #e3f1ee; }
+#race-compare label { display: block; margin: .45rem 0; }
+#race-compare input, #race-compare textarea, #race-compare select { box-sizing: border-box; display: block; width: 100%; margin-top: .2rem; padding: .35rem; border: 1px solid #365752; border-radius: .25rem; background: #0a1012; color: inherit; }
+.race-racer-setup { margin: .6rem 0; border: 1px solid #365752; }
+.race-comparison { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(28ch, 100%), 1fr)); gap: .75rem; margin-top: .75rem; }
+.race-racer { min-width: 0; padding: .65rem; border: 1px solid #365752; border-radius: .35rem; }
+.race-racer h4 { margin: 0; overflow-wrap: anywhere; }
+.race-patch { max-height: 24rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.race-actions { display: flex; flex-wrap: wrap; gap: .35rem; }
+.race-approval { margin-top: .75rem; padding: .65rem; border: 1px solid #b59b52; }
+.race-status { white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  #race-compare { width: 98vw; padding: .65rem; }
+  .race-comparison { grid-template-columns: 1fr; }
+}

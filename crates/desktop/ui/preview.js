@@ -72,6 +72,10 @@ window.agentc2Worktree = {
   detail: (payload) => invoke('worktree_detail', { payload }).then(JSON.stringify),
   hunk: (payload) => invoke('worktree_hunk', { payload }).then(JSON.stringify),
   inspect: (payload) => invoke('worktree_artifact', { payload }).then(JSON.stringify),
+  exercise: (payload) => {
+    const { action, input } = JSON.parse(payload);
+    return invoke('exercise_tool', { action, input }).then(JSON.stringify);
+  },
 };
 
 window.agentc2Chat = {
