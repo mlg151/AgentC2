@@ -136,7 +136,12 @@ const commandCalls = () => calls.filter((call) => call[0] === 'submit');
     assert.equal(await page.getByRole('button', { name: 'Remove managed transcript', exact: true }).isDisabled(), true);
     pendingCommands[0].state = 'dispatching'; await publish();
     assert.equal(await page.getByRole('button', { name: 'Remove managed transcript', exact: true }).isDisabled(), true);
-    pendingCommands[0].state = 'completed'; await publish();
+    // Journal pages contain only unresolved receipts; terminal settlement requires the receipt RPC.
+    handlers.set('receipt', async (_view, commandId) => ({ commandId, sessionId: id, state: 'completed', result: {}, error: null }));
+    await page.getByRole('button', { name: 'Check action status', exact: true }).click();
+    await page.getByRole('button', { name: 'Check action status', exact: true }).waitFor({ state: 'hidden' });
+    assert.equal(calls.filter((call) => call[0] === 'receipt').at(-1)[2], pendingCommands[0].commandId);
+    assert.equal(await page.getByRole('button', { name: 'Remove managed transcript', exact: true }).isDisabled(), false);
     page.once('dialog', (dialog) => dialog.dismiss()); await page.getByRole('button', { name: 'Remove managed transcript', exact: true }).click();
     assert.equal(calls.filter((call) => call[0] === 'prune').length, 0);
     handlers.set('prune', async () => { throw Error('Prune acknowledgement fixture lost'); });
