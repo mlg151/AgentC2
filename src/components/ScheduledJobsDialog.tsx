@@ -1,11 +1,11 @@
 import { randomIdentifier } from '../companion/identifier';
 import { useEffect, useState } from 'react';
-import type { AgentHQApi, ScheduledJob, ScheduledRun, Session, Settings } from '../types';
+import type { ScheduledJob, ScheduledRun, Session, Settings } from '../types';
 import { Modal } from './Modal';
 
-type ScheduledApi = Pick<AgentHQApi, 'scheduledRuns'>;
+type ScheduledApi = { scheduledRuns?: () => Promise<ScheduledRun[]> };
 
-export function ScheduledJobsDialog({ settings, sessions, onSave, onClose, onOpenOutput, api = window.agentHQ }: {
+export function ScheduledJobsDialog({ settings, sessions, onSave, onClose, onOpenOutput, api = window.agentHQ as ScheduledApi | undefined }: {
   settings: Settings;
   sessions: Session[];
   onSave: (value: Settings) => Promise<void>;

@@ -1,9 +1,9 @@
 import { readPhoneClipboard, writePhoneClipboard } from './clipboard';
-import type { AgentHQApi, CompanionState } from '../types';
+import type { AgentHQApi, CompanionState, ScheduledRun } from '../types';
 import type { CompanionClient } from './client';
 
 /** Share typed workflow components without exposing a desktop IPC bridge. */
-export function createCompanionApi(client: Pick<CompanionClient, 'request' | 'on'>): AgentHQApi {
+export function createCompanionApi(client: Pick<CompanionClient, 'request' | 'on'>): AgentHQApi & { scheduledRuns(): Promise<ScheduledRun[]> } {
   return {
     platform: 'android',
     peerSyncStatus: () => client.request('peer-sync:status'),
@@ -48,8 +48,6 @@ export function createCompanionApi(client: Pick<CompanionClient, 'request' | 'on
     saveSettings: (settings) => client.request('settings:save', settings),
     previewOpOrder: (order) => client.request('oporder:preview', order),
     enrollOpOrder: (order, revision) => client.request('oporder:enroll', order, revision),
-    inspectProject: (input) => client.request('project:inspect', input),
-    saveProjectFile: (input) => client.request('project:save', input),
     previewSitrep: (input) => client.request('sitrep:preview', input),
     launchSitrep: (input) => client.request('sitrep:launch', input),
     listExercises: () => client.request('exercise:list'),

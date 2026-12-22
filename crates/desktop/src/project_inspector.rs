@@ -4,7 +4,9 @@ use agentc2_core::project_inspector::{
 };
 
 #[tauri::command]
-pub async fn inspect_project(request: ProjectInspectRequest) -> Result<ProjectInspectResult, String> {
+pub async fn inspect_project(
+    request: ProjectInspectRequest,
+) -> Result<ProjectInspectResult, String> {
     inspect_local_project(&request)
 }
 

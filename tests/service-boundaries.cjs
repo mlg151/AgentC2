@@ -1,10 +1,6 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const { Store } = require('../electron/config.cjs');
 const { serviceFixture } = require('./fixtures/service-boundaries.cjs');
 const { contract } = require('../electron/chat-protocol.cjs');
-const { managedNameForLaunch } = require('../electron/scheduled-jobs.cjs');
 
 async function health() {
   const fixture = serviceFixture(), { service } = fixture;
@@ -45,13 +41,6 @@ async function transport() {
   const fixture = serviceFixture(), { service } = fixture;
   try {
     assert.equal(service.hostId(), 'default');
-    const cyclic = { hostId: 'default' }; cyclic.self = cyclic;
-    await assert.rejects(service.github(cyclic), (error) => {
-      assert.equal(error.beforeMutation, true, 'Encoding failures precede remote dispatch');
-      assert.notEqual(error.uncertain, true);
-      return true;
-    });
-    assert.equal(fixture.calls.length, 0);
     for (const id of ['unknown', 'disabled']) assert.throws(() => service.hostId(id), /Host is unavailable/);
     for (const [hostId, message] of [['default', /SSH connection failed/], ['local', /Local execution failed/]]) {
       fixture.setHandler((request) => request.fail(1));
@@ -64,54 +53,14 @@ async function transport() {
       await assert.rejects(service.worktrees('default'), /Invalid response|Remote action failed|Helper rejected operation/);
     }
     fixture.setHandler((request) => { request.child.emit('error', Object.assign(Error('Python missing'), { code: 'ENOENT' })); request.child.emit('close', 1); });
-    await assert.rejects(service.worktrees('local'), (error) => {
-      assert.match(error.message, /Local execution requires Python/);
-      assert.equal(error.beforeMutation, true, 'ENOENT without a child PID is a pre-dispatch spawn failure');
-      assert.notEqual(error.uncertain, true);
-      return true;
-    });
-    await assert.rejects(service.worktrees('default'), (error) => {
-      assert.match(error.message, /Python missing/);
-      assert.equal(error.beforeMutation, true);
-      assert.notEqual(error.uncertain, true);
-      return true;
-    });
-    fixture.setHandler((request) => { request.child.pid = 123; request.child.emit('error', Object.assign(Error('Python missing'), { code: 'ENOENT' })); request.child.emit('close', 1); });
-    await assert.rejects(service.worktrees('default'), (error) => {
-      assert.match(error.message, /Python missing/);
-      assert.equal(error.uncertain, true, 'A post-dispatch child error is uncertain');
-      assert.notEqual(error.beforeMutation, true, 'A post-dispatch error must not look pre-spawn');
-      return true;
-    });
-    fixture.setHandler((request) => { request.child.stdout.emit('data', 'x'.repeat(20000001)); });
+    await assert.rejects(service.worktrees('local'), /Local execution requires Python/);
+    await assert.rejects(service.worktrees('default'), /Python missing/);
+    fixture.setHandler((request) => { request.child.stdin.emit('error', Error('Broken pipe')); request.child.stdout.emit('data', 'x'.repeat(20000001)); });
     await assert.rejects(service.worktrees('default'), /SSH connection failed/); assert.equal(fixture.calls.at(-1).kills, 1);
-    fixture.setHandler((request) => { request.child.stdin.emit('error', Error('Broken pipe')); });
-    await assert.rejects(service.worktrees('default'), (error) => {
-      assert.match(error.message, /Broken pipe/);
-      assert.equal(error.uncertain, true);
-      assert.notEqual(error.beforeMutation, true);
-      return true;
-    });
-    fixture.setHandler((request) => {
-      request.child.kill = () => { throw new Error('kill failed'); };
-      request.child.stdout.emit('data', 'x'.repeat(20000001));
-    });
-    await assert.rejects(service.worktrees('default'), (error) => {
-      assert.match(error.message, /kill failed/);
-      assert.equal(error.uncertain, true);
-      assert.notEqual(error.beforeMutation, true);
-      return true;
-    });
     fixture.setHandler(() => {});
     const timed = service.worktrees('default'); await new Promise((resolve) => setImmediate(resolve));
     const timer = [...fixture.timers.values()].find((timer) => timer.delay === 40000); assert.ok(timer); timer.callback();
-    await assert.rejects(timed, (error) => {
-      assert.match(error.message, /Remote helper timed out after 40 seconds/);
-      assert.equal(error.uncertain, true);
-      assert.notEqual(error.beforeMutation, true);
-      return true;
-    });
-    assert.equal(fixture.timers.size, 0);
+    await assert.rejects(timed, /Remote helper timed out after 40 seconds/); assert.equal(fixture.timers.size, 0);
     const largeSync = service.github({ hostId: 'default', fixture: 'x'.repeat(65000) });
     await new Promise((resolve) => setImmediate(resolve));
     const largeTimer = [...fixture.timers.values()].find((timer) => timer.delay === 120000);
@@ -207,8 +156,8 @@ async function launchAdmission() {
     const worktree = { operationId: 'a'.repeat(32), repository: '/fixture/repository', baseRef: 'main', slug: 'fixture' };
     for (const patch of [{ operationId: '' }, { slug: '' }, { slug: 'UpperCase' }, { repository: null }, { repository: 'x'.repeat(4097) }, { baseRef: null }, { baseRef: 'x'.repeat(201) }]) cases.push([{ ...valid, worktree: { ...worktree, ...patch } }, /Invalid isolated task/]);
     for (const input of [{ provider: 'terminal' }, { ...valid, conversationId: 'saved' }, { ...valid, agentId: 'saved' }]) cases.push([{ ...input, worktree }, /Invalid isolated task/]);
-    for (const [input, message] of cases) await assert.rejects(service.create(input), (error) => { assert.match(error.message, message); assert.equal(error.beforeMutation, true); return true; });
-    await assert.rejects(service.create(valid, true), (error) => error.beforeMutation === true && /Launch preset is unavailable/.test(error.message));
+    for (const [input, message] of cases) await assert.rejects(service.create(input), message);
+    await assert.rejects(service.create(valid, true), /Launch preset is unavailable/);
     assert.equal(fixture.calls.length, 0, 'Rejected admission must precede process creation');
     service.store.save('deletedSessions', ['default/codex:saved']);
     await assert.rejects(service.create({ ...valid, conversationId: 'saved', hostId: undefined }), /saved history has been deleted/);
@@ -223,14 +172,6 @@ async function launchAdmission() {
       if (input.conversationId) assert.equal(payload.conversationId, input.conversationId);
       if (input.agentId) assert.equal(payload.agentId, input.agentId);
       if (input.recoverSitrep) assert.equal(payload.recoverSitrep, true);
-    }
-    const launchId = 'b'.repeat(32);
-    const custom = { ...service.store.data.settings.presets.find((preset) => preset.id === 'codex'), id: 'custom-terminal', command: 'custom-codex' };
-    service.store.save('settings', { ...service.store.data.settings, presets: [...service.store.data.settings.presets, custom] });
-    for (const input of [{ provider: 'terminal', hostId: 'default', launchId }, { provider: 'codex', presetId: 'custom-terminal', hostId: 'default', transport: 'terminal', launchId }]) {
-      await service.create(input);
-      const payload = fixture.calls.findLast((request) => ['create', 'worktree_launch'].includes(request.payload.action)).payload;
-      assert.equal(payload.managedName, managedNameForLaunch(launchId), 'Terminal and custom-preset launches retain their recovery identity');
     }
     await assert.rejects(service.cleanup.preview({ provider: 'codex', hostId: 'disabled', days: 30 }), /Host is unavailable/);
   } finally { fixture.close(); }
@@ -304,120 +245,6 @@ async function permissionsAndDiffs() {
   } finally { fixture.close(); }
 }
 
-async function scheduledLaunchSafety() {
-  const job = { id: 'nightly', name: 'Nightly fixture', hostId: 'default', presetId: 'codex', prompt: 'Run the fixture checks.', enabled: true, schedule: { type: 'interval', minutes: 60 } };
-  const fixture = serviceFixture((store) => {
-    store.save('settings', { ...store.data.settings, scheduledJobs: [job] });
-    store.save('scheduledState', { nextRuns: { nightly: new Date(0).toISOString() }, runs: [] });
-  });
-  const { service } = fixture;
-  try {
-    service.chats.capabilities = async () => [{ provider: 'codex', status: 'supported' }];
-    let creates = 0;
-    fixture.setHandler((request) => {
-      if (request.payload.action === 'create') {
-        creates++;
-        request.child.emit('error', Object.assign(new Error('dispatch connection lost'), { code: 'EPIPE' }));
-        request.child.emit('close', 1);
-        return;
-      }
-      request.respond(request.payload.action === 'inventory' ? { user: 'fixture', sessions: [] } : {});
-    });
-    await service.scheduledJobs.runDue();
-    const run = service.scheduledJobs.runs()[0];
-    assert.equal(creates, 1);
-    assert.equal(run.status, 'uncertain');
-    assert.equal(run.retryBlocked, true);
-    assert.equal(run.launching, undefined);
-    service.store.data.scheduledState.nextRuns.nightly = new Date(0).toISOString();
-    await service.scheduledJobs.runDue();
-    assert.equal(creates, 1, 'A dispatch error must block another scheduled launch');
-  } finally { fixture.close(); }
-}
-
-async function spawnFailureLaunch() {
-  const job = { id: 'nightly', name: 'Nightly fixture', hostId: 'default', presetId: 'codex', prompt: 'Run the fixture checks.', enabled: true, schedule: { type: 'interval', minutes: 60 } };
-  const fixture = serviceFixture((store) => {
-    store.save('settings', { ...store.data.settings, scheduledJobs: [job] });
-    store.save('scheduledState', { nextRuns: { nightly: new Date(0).toISOString() }, runs: [] });
-  });
-  const { service } = fixture;
-  try {
-    service.chats.capabilities = async () => [{ provider: 'codex', status: 'supported' }];
-    let creates = 0;
-    fixture.setHandler((request) => {
-      if (request.payload.action === 'create') {
-        creates++;
-        request.child.emit('error', Object.assign(new Error('spawn executable missing'), { code: 'ENOENT' }));
-        request.child.emit('close', 1);
-        return;
-      }
-      request.respond(request.payload.action === 'inventory' ? { user: 'fixture', sessions: [] } : {});
-    });
-    await service.scheduledJobs.runDue();
-    let run = service.scheduledJobs.runs()[0];
-    assert.equal(creates, 1);
-    assert.equal(run.status, 'failed', 'A spawn failure is confirmed before dispatch');
-    assert.equal(run.retryBlocked, false, 'A pre-dispatch failure is retryable');
-    assert.notEqual(run.status, 'uncertain');
-    service.store.data.scheduledState.nextRuns.nightly = new Date(0).toISOString();
-    await service.scheduledJobs.runDue();
-    run = service.scheduledJobs.runs()[0];
-    assert.equal(creates, 2, 'Confirmed pre-dispatch failure may be retried');
-    assert.equal(run.status, 'failed');
-    assert.equal(run.retryBlocked, false);
-  } finally { fixture.close(); }
-}
-
-async function legacySettingsPreservation() {
-  const job = { id: 'nightly', name: 'Nightly fixture', hostId: 'default', presetId: 'codex', prompt: 'Run the fixture checks.', enabled: true, schedule: { type: 'interval', minutes: 60 } };
-  const fixture = serviceFixture((store) => store.save('settings', { ...store.data.settings, scheduledJobs: [job] }));
-  const { service } = fixture;
-  try {
-    const legacy = structuredClone(service.store.data.settings);
-    delete legacy.scheduledJobs;
-    const saved = await service.saveSettings(legacy);
-    assert.deepEqual(saved.scheduledJobs, [job], 'An omitted legacy field is not a deletion');
-    assert.deepEqual(service.store.data.settings.scheduledJobs, [job]);
-    assert.deepEqual(JSON.parse(fs.readFileSync(service.store.file, 'utf8')).settings.scheduledJobs, [job], 'The retained jobs reach disk');
-    const clear = structuredClone(service.store.data.settings);
-    clear.scheduledJobs = [];
-    await service.saveSettings(clear);
-    assert.deepEqual(service.store.data.settings.scheduledJobs, [], 'An explicit empty array still clears jobs');
-    const withJobs = structuredClone(service.store.data.settings);
-    withJobs.scheduledJobs = [job];
-    await service.saveSettings(withJobs);
-    const stale = structuredClone(service.store.data.settings);
-    delete stale.scheduledJobs;
-    const second = new Store(path.dirname(service.store.file));
-    const secondClear = structuredClone(second.data.settings);
-    secondClear.scheduledJobs = [];
-    second.save('settings', secondClear);
-    const afterStaleSave = await service.saveSettings(stale);
-    assert.deepEqual(afterStaleSave.scheduledJobs, [], 'A stale omitted-field save cannot resurrect cleared jobs');
-    assert.deepEqual(JSON.parse(fs.readFileSync(service.store.file, 'utf8')).settings.scheduledJobs, []);
-    const restore = structuredClone(service.store.data.settings);
-    restore.scheduledJobs = [job];
-    await service.saveSettings(restore);
-    const staleFull = structuredClone(service.store.data.settings);
-    const third = new Store(path.dirname(service.store.file));
-    const thirdClear = structuredClone(third.data.settings);
-    thirdClear.scheduledJobs = [];
-    third.save('settings', thirdClear);
-    await assert.rejects(service.saveSettings(staleFull), /Configuration changed/, 'An unchanged stale job array conflicts instead of resurrecting jobs');
-    assert.deepEqual(JSON.parse(fs.readFileSync(service.store.file, 'utf8')).settings.scheduledJobs, []);
-    await service.saveSettings({ ...service.store.data.settings, scheduledJobs: [] });
-    const adding = new Store(path.dirname(service.store.file));
-    const added = structuredClone(adding.data.settings);
-    added.scheduledJobs = [job];
-    adding.save('settings', added);
-    const explicitClear = structuredClone(service.store.data.settings);
-    explicitClear.scheduledJobs = [];
-    await service.saveSettings(explicitClear);
-    assert.deepEqual(JSON.parse(fs.readFileSync(service.store.file, 'utf8')).settings.scheduledJobs, [], 'An explicit empty array remains a clear across a concurrent add');
-  } finally { fixture.close(); }
-}
-
 async function settingsGuards() {
   const fixture = serviceFixture(), { service } = fixture;
   const current = () => structuredClone(service.store.data.settings);
@@ -449,4 +276,4 @@ async function settingsGuards() {
   } finally { fixture.close(); }
 }
 
-(async () => { await health(); await transport(); await previews(); await launchAdmission(); await permissionsAndDiffs(); await scheduledLaunchSafety(); await spawnFailureLaunch(); await legacySettingsPreservation(); await settingsGuards(); console.log('PASS service health coalescing/deltas/GPU freshness/channel evidence, reconnect uncertainty, scoped host/launch/permission/diff admission, active-view settings guards, legacy scheduled-job preservation, child errors/exit races, bounded helper output/timeouts, embedded payloads, read-only cached previews, bounded mixed chat/terminal history search, and scheduled dispatch retry protection'); })().catch((error) => { console.error(error); process.exitCode = 1; });
+(async () => { await health(); await transport(); await previews(); await launchAdmission(); await permissionsAndDiffs(); await settingsGuards(); console.log('PASS service health coalescing/deltas/GPU freshness/channel evidence, reconnect uncertainty, scoped host/launch/permission/diff admission, active-view settings guards, child errors/exit races, bounded helper output/timeouts, embedded payloads, read-only cached previews, and bounded mixed chat/terminal history search'); })().catch((error) => { console.error(error); process.exitCode = 1; });

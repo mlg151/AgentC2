@@ -13,7 +13,6 @@ mod commands;
 mod history_search;
 mod host_resources;
 mod overwatch;
-mod project_inspector;
 mod scheduled_jobs;
 mod situation;
 mod situation_room;

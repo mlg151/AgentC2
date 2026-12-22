@@ -7,6 +7,9 @@ const loadRemoteAccess = () => import('./remote.js').then(({ installRemoteAccess
   .catch((error) => console.error('Could not open desktop Remote access controls:', error));
 const loadUpdates = () => import('./updates.js').then(({ installUpdates }) => installUpdates(invoke))
   .catch((error) => console.error('Could not open desktop Updates controls:', error));
+const loadProjectInspector = workspace => import('./project_inspector.js')
+  .then(({ mountProjectInspector }) => mountProjectInspector(invoke, appendSessionTool, workspace))
+  .catch((error) => console.error('Could not open native Project inspector:', error));
 
 // The desktop's ordinary chat entry point: establish or recover the persistent
 // worker on the app's selected host before any chat interaction. The host is
@@ -78,6 +81,12 @@ const loadCleanup = workspace => {
   if (workspace?.writable) {
     void import('./cleanup.js').then(({ installCleanup }) => installCleanup(invoke))
       .catch(error => console.error('Could not load session cleanup:', error));
+  }
+};
+const loadScheduledJobs = workspace => {
+  if (workspace?.writable) {
+    void import('./scheduled_jobs.js').then(({ installScheduledJobs }) => installScheduledJobs(invoke))
+      .catch(error => console.error('Could not load scheduled jobs:', error));
   }
 };
 
@@ -733,10 +742,12 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     mountOpOrders(workspace);
     mountPeerSync(workspace);
     mountExercises(workspace);
+    loadProjectInspector(workspace);
     startup.remove();
     loadRemoteAccess();
     loadUpdates();
     loadCleanup(workspace);
+    loadScheduledJobs(workspace);
     void establishChatWorker();
     // The same shared-snapshot poll keeps the room synced with edits from
     // another device while the room itself is not mid-save.
@@ -801,10 +812,12 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
   mountOpOrders(workspace);
   mountPeerSync(workspace);
   mountExercises(workspace);
+  loadProjectInspector(workspace);
   startup.remove();
   loadRemoteAccess();
   loadUpdates();
   loadCleanup(workspace);
+  loadScheduledJobs(workspace);
   void establishChatWorker();
   // The preview has no push channel without the tauri event plugin: poll the
   // shared snapshot so edits from another device (a phone pin, another
