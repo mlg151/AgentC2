@@ -24,6 +24,20 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn chat_events(row: &Value) -> Vec<String> {
+    row["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|event| {
+            event
+                .as_str()
+                .or_else(|| event.get("kind")?.as_str())
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
 /// The writable desktop's scheduler and the services needed to dispatch and
 /// observe its runs. The same instance is shared by Tauri and the periodic
 /// reconciliation task.
@@ -227,13 +241,7 @@ impl ScheduledJobs {
                     let Some(key) = row["key"].as_str() else {
                         continue;
                     };
-                    let events = row["events"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect();
+                    let events = chat_events(&row);
                     sessions.insert(
                         key.to_owned(),
                         ObservedSession {
@@ -282,4 +290,21 @@ pub async fn scheduled_reconcile(
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chat_events;
+    use serde_json::json;
+
+    #[test]
+    fn chat_roster_events_keep_turn_outcomes() {
+        let row = json!({"events": [
+            {"kind": "working"},
+            {"kind": "completed"},
+            {"kind": "failed"},
+            "completed"
+        ]});
+        assert_eq!(chat_events(&row), ["working", "completed", "failed", "completed"]);
+    }
 }
