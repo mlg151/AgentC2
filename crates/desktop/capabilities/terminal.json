@@ -68,6 +68,7 @@
     "allow-cleanup-state",
     "allow-scheduled-runs",
     "allow-scheduled-reconcile",
+    "allow-scheduled-retry",
     "allow-remote-status",
     "allow-remote-save",
     "allow-remote-pair",

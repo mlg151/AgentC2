@@ -74,6 +74,7 @@ use crate::{
     cleanup::CleanupService,
     companion_access::{AccessError, AccessState},
     companion_wire::{MAX_MESSAGE_BYTES, Message, Request, SOCKET_PATH},
+    scheduled_jobs::ScheduledJobsEngine,
     terminal::MAX_HISTORY_CHARS,
     workspace_store::{MetadataField, WorkspaceStore, host_port, js_truthy},
 };
@@ -1244,6 +1245,8 @@ async fn serve_inner(
         (cleanup.is_some(), "cleanup:execute"),
         (cleanup.is_some(), "cleanup:state"),
         (workspace.is_some(), "scheduled:runs"),
+        (workspace.is_some(), "scheduled:retry"),
+        (workspace.is_some(), "scheduled:reconcile"),
         (
             cleanup.is_some() && workspace.is_some() && control.is_some(),
             "cleanup:save-retention",
@@ -2604,6 +2607,68 @@ async fn connection_session(
                         send_json(&mut socket, reply).await
                     }
                     Err(error) => send_json_error(&mut socket, Some(&request.id), &error).await,
+                }
+            }
+            Ok(request)
+                if matches!(
+                    request.method.as_str(),
+                    "scheduled:retry" | "scheduled:reconcile"
+                ) =>
+            {
+                let outcome = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => {
+                        close_revoked(&mut socket).await;
+                        None
+                    }
+                    _ = stopped.changed() => {
+                        close_disabled(&mut socket).await;
+                        None
+                    }
+                    _ = &mut deadline => {
+                        close_expired(&mut socket).await;
+                        None
+                    }
+                    outcome = ledger.once(&device_id, &request, || async {
+                        let Some(workspace) = workspace else {
+                            return Err("Scheduled retries require a writable workspace".into());
+                        };
+                        let [run_id] = request.args.as_slice() else {
+                            return Err("Scheduled retry requires one run id".into());
+                        };
+                        let Some(run_id) = run_id.as_str() else {
+                            return Err("Scheduled retry requires one run id".into());
+                        };
+                        let workspace = Arc::clone(workspace);
+                        let run_id = run_id.to_owned();
+                        tokio::task::spawn_blocking(move || {
+                            ScheduledJobsEngine::default()
+                                .request_retry(&workspace, &run_id)
+                                .map_err(|error| error.to_string())?;
+                            let document = workspace.document().map_err(|error| error.to_string())?;
+                            Ok::<Value, String>(document
+                                .get("scheduledState")
+                                .and_then(|state| state.get("runs"))
+                                .cloned()
+                                .unwrap_or_else(|| json!([])))
+                        })
+                        .await
+                        .map_err(|_| "Could not request scheduled retry".to_owned())?
+                        .map(Some)
+                    }) => Some(outcome),
+                };
+                match outcome {
+                    None => false,
+                    Some(Err(error)) => {
+                        send_json_error(&mut socket, Some(&request.id), &error).await
+                    }
+                    Some(Ok(result)) => {
+                        let reply: Message<'_, Value> = Message::Reply {
+                            id: &request.id,
+                            result,
+                        };
+                        send_json(&mut socket, reply).await
+                    }
                 }
             }
             Ok(request) if request.method == "settings:save" => {

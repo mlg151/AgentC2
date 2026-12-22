@@ -77,6 +77,7 @@ async function configuration(page) {
 async function scheduledJobs(page) {
   let saved;
   const key = 'alpha/tmux:hq-0123456789ab';
+  const chatKey = 'alpha/tmux:hq-chat123456';
   const run = { id: 'run-1', jobId: 'job-1', jobName: 'Nightly audit', hostId: 'alpha', provider: 'codex', sessionKey: key, status: 'completed', exitCode: 0, startedAt: '2026-01-01T00:00:00.000Z', finishedAt: '2026-01-01T00:00:01.250Z', durationMs: 1250, error: '' };
   handlers.set('scheduledRuns', async () => [run]);
   handlers.set('saveSettings', async (input) => { saved = input; });
@@ -84,7 +85,10 @@ async function scheduledJobs(page) {
   const config = settings();
   config.scheduledJobs = [];
   config.presets = [...config.presets, { ...config.presets[0], id: 'claude', provider: 'claude', name: 'Claude', command: 'claude' }];
-  await mount(page, 'scheduled', { settings: config, sessions: [{ key, hostId: 'alpha', provider: 'codex', title: 'Nightly audit' }] });
+  await mount(page, 'scheduled', { settings: config, sessions: [
+    { key, hostId: 'alpha', provider: 'codex', title: 'Nightly audit' },
+    { key: chatKey, id: 'hq-chat123456', chatSessionId: 'chat-123', transport: 'chat', hostId: 'alpha', provider: 'codex', title: 'Chat audit' },
+  ] });
   await page.getByRole('heading', { name: 'Execution history', exact: true }).waitFor();
   await page.getByRole('button', { name: 'Add scheduled job', exact: true }).click();
   await page.getByLabel('Job name', { exact: true }).fill('Nightly audit');
@@ -106,6 +110,16 @@ async function scheduledJobs(page) {
   assert.deepEqual(saved.scheduledJobs[0].schedule, { type: 'interval', minutes: 30 });
   await page.getByRole('button', { name: 'Open session output', exact: true }).click();
   assert.deepEqual(last('openOutput'), ['openOutput', key]);
+  const chatRun = { ...run, id: 'run-chat', sessionKey: chatKey, status: 'uncertain', retryBlocked: true };
+  handlers.set('scheduledRuns', async () => [chatRun]);
+  handlers.set('scheduledRetry', async () => [chatRun]);
+  handlers.set('openChat', async () => {});
+  await page.getByRole('button', { name: 'Refresh history', exact: true }).click();
+  await page.getByRole('button', { name: 'Reconcile / retry', exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Reconcile / retry', exact: true }).click();
+  assert.deepEqual(last('scheduledRetry'), ['scheduledRetry', 'run-chat']);
+  await page.getByRole('button', { name: 'Open session output', exact: true }).click();
+  assert.deepEqual(last('openChat'), ['openChat', 'chat-123', 'alpha']);
   await page.screenshot({ path: path.join(directory, 'scheduled-jobs.png') });
   await page.setViewportSize({ width: 960, height: 800 });
   await page.screenshot({ path: path.join(directory, 'scheduled-jobs-narrow.png') });

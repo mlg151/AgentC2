@@ -219,6 +219,7 @@ fn with_terminal<R: tauri::Runtime>(
             cleanup_state,
             scheduled_jobs::scheduled_runs,
             scheduled_jobs::scheduled_reconcile,
+            scheduled_jobs::scheduled_retry,
             remote_status,
             remote_save,
             remote_pair,
@@ -1787,6 +1788,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cleanup_service.clone(),
                 home.clone(),
                 production_chats.clone(),
+                attention_log.clone(),
             )
         })
         .transpose()?;

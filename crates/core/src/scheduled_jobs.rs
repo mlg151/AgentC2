@@ -6,9 +6,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::workspace_store::WorkspaceStore;
+use crate::attention_log::{AttentionLog, Item};
+use crate::workspace_store::{WorkspaceStore, js_truthy};
 
 pub const LAUNCH_LEASE_MS: i64 = 5 * 60_000;
+pub const MAX_SCHEDULED_JOBS: usize = 50;
 const MINUTE_MS: i64 = 60_000;
 const DAY_MS: i64 = 86_400_000;
 const PROVIDERS: [&str; 4] = ["codex", "claude", "antigravity", "opencode"];
@@ -67,6 +69,8 @@ pub struct ScheduledRun {
     pub launching: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_lease_until: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_requested: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -116,6 +120,13 @@ pub struct ObservedSession {
     pub exit_code: Option<u8>,
     pub transport: String,
     pub events: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ObservationError {
+    pub host_id: String,
+    pub run_id: Option<String>,
+    pub message: String,
 }
 
 fn valid_id(value: &str) -> bool {
@@ -389,6 +400,14 @@ pub fn active_run(run: &ScheduledRun) -> bool {
         || (run.status == ScheduledRunStatus::Failed && run.retry_blocked.is_none())
 }
 
+/// A launch whose outcome or retry state must survive every workspace rebase.
+pub fn run_needs_recovery(run: &ScheduledRun) -> bool {
+    active_run(run)
+        || run.retry_blocked == Some(true)
+        || run.launch_lease_until.is_some()
+        || run.launching == Some(true)
+}
+
 pub fn trim_runs(runs: Vec<ScheduledRun>) -> Vec<ScheduledRun> {
     let active_count = runs.iter().filter(|r| active_run(r)).count();
     let history_limit = 200usize.saturating_sub(active_count);
@@ -407,8 +426,13 @@ pub fn trim_runs(runs: Vec<ScheduledRun>) -> Vec<ScheduledRun> {
 }
 
 pub fn validate_scheduled_state(state: ScheduledState) -> Result<ScheduledState, String> {
+    if state.next_runs.len() > MAX_SCHEDULED_JOBS {
+        return Err(format!(
+            "Scheduled job limit is {MAX_SCHEDULED_JOBS}; remove excess jobs before reconciling"
+        ));
+    }
     let mut next_runs = BTreeMap::new();
-    for (id, at) in state.next_runs.into_iter().take(50) {
+    for (id, at) in state.next_runs {
         if !valid_id(&id) || parse_iso_ms(&at).is_none() {
             return Err("Invalid scheduled job run timestamp".to_string());
         }
@@ -488,10 +512,155 @@ pub fn managed_name_for_launch(launch_id: &str) -> String {
     format!("hq-{}", hex)
 }
 
+/// Persist one durable inbox item per scheduled run. The signature is stable
+/// across status transitions, so an uncertain item is updated rather than
+/// raising a duplicate when the original launch is later reconciled.
+pub fn record_attention(log: &AttentionLog, runs: &[ScheduledRun]) -> io::Result<()> {
+    log.transaction(|state| {
+        for run in runs {
+            let session = run
+                .session_key
+                .as_deref()
+                .and_then(|key| key.split_once('/').map(|(_, name)| name))
+                .map(|name| name.strip_prefix("tmux:").unwrap_or(name).to_string())
+                .or_else(|| run.launch_id.as_deref().map(managed_name_for_launch))
+                .unwrap_or_else(|| run.id.clone());
+            let signature = format!("scheduled:{}", run.id);
+            let status = match run.status {
+                ScheduledRunStatus::Completed => "completed",
+                ScheduledRunStatus::Failed => "failed",
+                ScheduledRunStatus::Uncertain => "uncertain",
+                ScheduledRunStatus::Unknown => "unknown",
+                ScheduledRunStatus::Running => "running",
+            };
+            let detail = if run.error.is_empty() {
+                format!("Scheduled job {} {status}", run.job_name)
+            } else {
+                format!("Scheduled job {} {status}: {}", run.job_name, run.error)
+            }
+            .chars()
+            .take(500)
+            .collect::<String>();
+            let kind = if run.status == ScheduledRunStatus::Completed {
+                "completed"
+            } else {
+                "failed"
+            };
+            let confidence = if matches!(
+                run.status,
+                ScheduledRunStatus::Uncertain | ScheduledRunStatus::Unknown
+            ) {
+                "inferred"
+            } else {
+                "confirmed"
+            };
+            let at = run
+                .finished_at
+                .clone()
+                .unwrap_or_else(crate::attention_log::now_iso_millis);
+            if let Some(item) = state
+                .items
+                .iter_mut()
+                .find(|item| item.signature == signature)
+            {
+                item.session = session;
+                item.kind = kind.to_string();
+                item.detail = detail;
+                item.confidence = confidence.to_string();
+                item.at = at;
+                item.request_id = Some(run.id.clone());
+                item.provider = run.provider.clone();
+            } else {
+                state.items.push(Item {
+                    id: Uuid::new_v4().to_string(),
+                    session,
+                    signature,
+                    kind: kind.to_string(),
+                    detail,
+                    confidence: confidence.to_string(),
+                    at,
+                    acknowledged: false,
+                    request_id: Some(run.id.clone()),
+                    provider: run.provider.clone(),
+                });
+            }
+        }
+        Ok(())
+    })
+}
+
 pub fn new_launch_id() -> String {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).expect("OS RNG unavailable");
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn scheduled_configuration(
+    document: &Value,
+) -> io::Result<(Vec<ScheduledJob>, HashMap<String, String>)> {
+    let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidData, message);
+    let jobs: Vec<ScheduledJob> = match document
+        .get("settings")
+        .and_then(|settings| settings.get("scheduledJobs"))
+    {
+        Some(value) => {
+            serde_json::from_value(value.clone()).map_err(|error| invalid(error.to_string()))?
+        }
+        None => Vec::new(),
+    };
+    if jobs.len() > MAX_SCHEDULED_JOBS {
+        return Err(invalid(format!(
+            "Scheduled job limit is {MAX_SCHEDULED_JOBS}; remove excess jobs"
+        )));
+    }
+    let presets: HashMap<String, String> = document
+        .get("settings")
+        .and_then(|settings| settings.get("presets"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|preset| {
+            Some((
+                preset.get("id")?.as_str()?.to_string(),
+                preset.get("provider")?.as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    let preset_hosts: HashMap<String, String> = document
+        .get("settings")
+        .and_then(|settings| settings.get("presets"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|preset| {
+            Some((
+                preset.get("id")?.as_str()?.to_string(),
+                preset.get("hostId")?.as_str()?.to_string(),
+            ))
+        })
+        .filter(|(_, host)| !host.is_empty())
+        .collect();
+    let host_ids: HashSet<String> = document
+        .get("settings")
+        .and_then(|settings| settings.get("hosts"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|host| js_truthy(host.get("enabled").unwrap_or(&Value::Null)))
+        .filter_map(|host| host.get("id")?.as_str().map(str::to_owned))
+        .collect();
+    for job in &jobs {
+        validate_scheduled_job(job, &host_ids, &presets).map_err(invalid)?;
+        if preset_hosts
+            .get(&job.preset_id)
+            .is_some_and(|host_id| host_id != &job.host_id)
+        {
+            return Err(invalid(
+                "Scheduled job host does not match its preset host".to_string(),
+            ));
+        }
+    }
+    Ok((jobs, presets))
 }
 
 #[derive(Debug, Default)]
@@ -535,41 +704,7 @@ impl ScheduledJobsEngine {
                 changed_for_migration = true;
             }
 
-            let jobs: Vec<ScheduledJob> = match document
-                .get("settings")
-                .and_then(|s| s.get("scheduledJobs"))
-            {
-                Some(value) => serde_json::from_value(value.clone())
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
-                None => Vec::new(),
-            };
-            let presets: HashMap<String, String> = document
-                .get("settings")
-                .and_then(|s| s.get("presets"))
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|p| {
-                            Some((
-                                p.get("id")?.as_str()?.to_string(),
-                                p.get("provider")?.as_str()?.to_string(),
-                            ))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let host_ids: HashSet<String> = document
-                .get("settings")
-                .and_then(|s| s.get("hosts"))
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|host| host.get("id")?.as_str().map(str::to_owned))
-                .collect();
-            for job in &jobs {
-                validate_scheduled_job(job, &host_ids, &presets)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            }
+            let (jobs, presets) = scheduled_configuration(document)?;
 
             let job_ids: HashSet<String> = jobs.iter().map(|j| j.id.clone()).collect();
             let enabled_ids: HashSet<String> = jobs
@@ -637,6 +772,7 @@ impl ScheduledJobsEngine {
                         retry_blocked: None,
                         launching: Some(true),
                         launch_lease_until: Some(format_iso_ms(now_ms + LAUNCH_LEASE_MS)),
+                        retry_requested: None,
                     };
                     state
                         .next_runs
@@ -656,6 +792,128 @@ impl ScheduledJobsEngine {
 
         let _ = changed_for_migration;
         Ok(claimed)
+    }
+
+    /// Queue an explicit retry without changing the original launch identity.
+    /// The desktop consumes the request in `run_once`; companion clients use the
+    /// same durable request path rather than inventing a new launch ID.
+    pub fn request_retry(&self, store: &WorkspaceStore, run_id: &str) -> io::Result<()> {
+        store.commit(|document| {
+            let raw_state = document
+                .get("scheduledState")
+                .cloned()
+                .unwrap_or_else(|| json!({"nextRuns": {}, "runs": []}));
+            let parsed: ScheduledState = serde_json::from_value(raw_state)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let mut state = validate_scheduled_state(parsed)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let (jobs, _) = scheduled_configuration(document)?;
+            let job = jobs
+                .iter()
+                .find(|job| {
+                    state
+                        .runs
+                        .iter()
+                        .any(|run| run.id == run_id && run.job_id == job.id)
+                })
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "Scheduled job is unavailable")
+                })?;
+            if !job.enabled {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Enable the scheduled job before retrying",
+                ));
+            }
+            let run = state
+                .runs
+                .iter_mut()
+                .find(|run| run.id == run_id)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "Scheduled run not found")
+                })?;
+            if run.retry_blocked != Some(true)
+                || !matches!(
+                    run.status,
+                    ScheduledRunStatus::Uncertain
+                        | ScheduledRunStatus::Unknown
+                        | ScheduledRunStatus::Failed
+                )
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Only an uncertain blocked run can be retried",
+                ));
+            }
+            if run.launch_id.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "The original launch identity is unavailable; reconcile the session first",
+                ));
+            }
+            run.retry_requested = Some(true);
+            document["scheduledState"] = serde_json::to_value(&state)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            Ok(())
+        })
+    }
+
+    /// Consume durable retry requests, reusing each run's original launch ID.
+    pub fn take_retry_requests(
+        &self,
+        store: &WorkspaceStore,
+        now_ms: i64,
+    ) -> io::Result<Vec<(ScheduledJob, ScheduledRun)>> {
+        let mut requested = Vec::new();
+        store.commit(|document| {
+            let raw_state = document
+                .get("scheduledState")
+                .cloned()
+                .unwrap_or_else(|| json!({"nextRuns": {}, "runs": []}));
+            let parsed: ScheduledState = serde_json::from_value(raw_state)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let mut state = validate_scheduled_state(parsed)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let (jobs, _) = scheduled_configuration(document)?;
+            for run in &mut state.runs {
+                if run.retry_requested != Some(true) {
+                    continue;
+                }
+                let Some(job) = jobs.iter().find(|job| job.id == run.job_id && job.enabled) else {
+                    run.retry_requested = None;
+                    run.error =
+                        "Scheduled job is disabled or no longer exists; retry was not launched"
+                            .to_string();
+                    continue;
+                };
+                if run.launch_id.is_none() {
+                    run.retry_requested = None;
+                    run.error =
+                        "Original launch identity is missing; retry was not launched".to_string();
+                    continue;
+                }
+                // A retry requested while the original launch still owns its
+                // lease must wait for that lease to expire. Never dispatch a
+                // second attempt while the first attempt may still be alive.
+                if run
+                    .launch_lease_until
+                    .as_deref()
+                    .and_then(parse_iso_ms)
+                    .is_some_and(|until| until > now_ms)
+                    || (run.launching == Some(true) && run.launch_lease_until.is_none())
+                {
+                    continue;
+                }
+                run.retry_requested = None;
+                run.launching = Some(true);
+                run.launch_lease_until = Some(format_iso_ms(now_ms + LAUNCH_LEASE_MS));
+                requested.push((job.clone(), run.clone()));
+            }
+            document["scheduledState"] = serde_json::to_value(&state)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            Ok(())
+        })?;
+        Ok(requested)
     }
 
     pub fn heartbeat_lease(
@@ -720,10 +978,12 @@ impl ScheduledJobsEngine {
                     run.retry_blocked = Some(uncertain);
                     run.launching = Some(false);
                     run.launch_lease_until = None;
+                    run.retry_requested = None;
                 } else if let Some(ref key) = session_key {
                     run.session_key = Some(key.clone());
                     run.launching = Some(false);
                     run.launch_lease_until = None;
+                    run.retry_requested = None;
                 }
             }
             state.runs = trim_runs(state.runs);
@@ -737,6 +997,16 @@ impl ScheduledJobsEngine {
         &self,
         store: &WorkspaceStore,
         sessions: &[ObservedSession],
+        now_ms: i64,
+    ) -> io::Result<Vec<ScheduledRun>> {
+        self.observe_with_errors(store, sessions, &[], now_ms)
+    }
+
+    pub fn observe_with_errors(
+        &self,
+        store: &WorkspaceStore,
+        sessions: &[ObservedSession],
+        errors: &[ObservationError],
         now_ms: i64,
     ) -> io::Result<Vec<ScheduledRun>> {
         let mut finished = Vec::new();
@@ -774,6 +1044,19 @@ impl ScheduledJobsEngine {
                 } else {
                     None
                 };
+
+                if session.is_none()
+                    && let Some(error) = errors.iter().find(|error| {
+                        error.run_id.as_deref() == Some(run.id.as_str())
+                            || (error.run_id.is_none() && error.host_id == run.host_id)
+                    })
+                {
+                    run.error = format!("Observation failed: {}", error.message)
+                        .chars()
+                        .take(500)
+                        .collect();
+                    continue;
+                }
 
                 let stale_match = session.is_none()
                     && ((run.session_key.as_ref().is_some_and(|sk| {
@@ -875,6 +1158,7 @@ impl ScheduledJobsEngine {
                     run.duration_ms = None;
                     run.launching = Some(false);
                     run.launch_lease_until = None;
+                    run.retry_requested = None;
                 }
 
                 let outcome = if let Some(code) = sess.exit_code {
@@ -929,6 +1213,7 @@ impl ScheduledJobsEngine {
                     run.retry_blocked = Some(true);
                     run.launching = Some(false);
                     run.launch_lease_until = None;
+                    run.retry_requested = None;
                     finished.push(run.clone());
                     continue;
                 }
@@ -949,6 +1234,7 @@ impl ScheduledJobsEngine {
                 };
                 run.launching = Some(false);
                 run.launch_lease_until = None;
+                run.retry_requested = None;
                 finished.push(run.clone());
             }
 

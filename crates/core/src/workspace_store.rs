@@ -63,7 +63,9 @@ use std::{
 
 use serde_json::{Map, Value, json};
 
-use crate::scheduled_jobs::{ScheduledJob, validate_scheduled_job};
+use crate::scheduled_jobs::{
+    ScheduledJob, ScheduledRunStatus, ScheduledState, run_needs_recovery, validate_scheduled_job,
+};
 use crate::workspace_snapshot::{
     WorkspaceSnapshot, read_workspace_with_limit, valid_id, valid_text,
 };
@@ -183,6 +185,53 @@ fn settings_with_preserved_jobs(settings: &Value, existing: &Value) -> Value {
         object.insert("scheduledJobs".to_string(), existing_jobs);
     }
     next
+}
+
+/// Deployed writers know nothing about `scheduledState`; an omitted section is
+/// therefore a writer limitation, not permission to erase an in-flight launch.
+/// If a replacement does contain the section, an unresolved launch must either
+/// survive unchanged or be explicitly resolved with the same launch identity.
+fn rebase_scheduled_state(prior: &Value, next: &mut Value) -> io::Result<()> {
+    let Some(prior_raw) = prior.get("scheduledState") else {
+        return Ok(());
+    };
+    if next.get("scheduledState").is_none() {
+        next["scheduledState"] = prior_raw.clone();
+        return Ok(());
+    }
+    let parse = |raw: &Value| {
+        serde_json::from_value::<ScheduledState>(raw.clone())
+            .map_err(|_| invalid_data("Invalid scheduled state during workspace rebase"))
+    };
+    let prior = parse(prior_raw)?;
+    let current = parse(next.get("scheduledState").expect("checked above"))?;
+    for old in prior.runs.iter().filter(|run| run_needs_recovery(run)) {
+        let Some(new) = current.runs.iter().find(|run| run.id == old.id) else {
+            return Err(invalid_data(
+                "Scheduled state lost an unresolved run; refusing to rebase or replay it",
+            ));
+        };
+        let same_launch = new.launch_id == old.launch_id;
+        let explicitly_resolved = same_launch
+            && matches!(
+                new.status,
+                ScheduledRunStatus::Completed | ScheduledRunStatus::Failed
+            )
+            && new.retry_blocked != Some(true)
+            && new.launching != Some(true)
+            && new.launch_lease_until.is_none();
+        let unchanged_safety_state = same_launch
+            && new.status == old.status
+            && new.retry_blocked == old.retry_blocked
+            && new.launching == old.launching
+            && new.launch_lease_until == old.launch_lease_until;
+        if !explicitly_resolved && !unchanged_safety_state {
+            return Err(invalid_data(
+                "Scheduled state changed an unresolved launch; refusing to rebase or replay it",
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl WorkspaceStore {
@@ -1512,6 +1561,7 @@ impl WorkspaceStore {
                         );
                         let mut document = document;
                         document["settings"] = settings;
+                        rebase_scheduled_state(&state.document, &mut document)?;
                         state.document = document;
                         state.recovered = false;
                         state.identity = Some(current);
@@ -1531,6 +1581,7 @@ impl WorkspaceStore {
                         );
                         let mut document = document;
                         document["settings"] = settings;
+                        rebase_scheduled_state(&state.document, &mut document)?;
                         state.document = document;
                         state.recovered = true;
                         state.identity = Some(current);
@@ -2693,11 +2744,17 @@ pub(crate) fn validate_settings(settings: &Value) -> io::Result<()> {
         .iter()
         .filter_map(|host| host.get("id").and_then(Value::as_str))
         .collect();
+    let enabled_host_ids: HashSet<&str> = hosts
+        .iter()
+        .filter(|host| js_truthy(host.get("enabled").unwrap_or(&Value::Null)))
+        .filter_map(|host| host.get("id").and_then(Value::as_str))
+        .collect();
     // The deployed validateSettings clears the id set between hosts and
     // presets: a host and a preset may share an id (both named `codex`, for
     // instance) because they are separate namespaces.
     ids.clear();
     let mut preset_providers = HashMap::new();
+    let mut preset_hosts = HashMap::new();
     for preset in presets {
         let preset = preset
             .as_object()
@@ -2734,6 +2791,13 @@ pub(crate) fn validate_settings(settings: &Value) -> io::Result<()> {
                 .is_some_and(|host_id| host_ids.contains(host_id))
         {
             return Err(invalid_data("Preset host does not exist"));
+        }
+        if let Some(host_id) = preset
+            .get("hostId")
+            .and_then(Value::as_str)
+            .filter(|host_id| !host_id.is_empty())
+        {
+            preset_hosts.insert(id.to_string(), host_id.to_string());
         }
         // `roeProfile === undefined ? '' : roeProfile`, so an explicit null
         // is not the empty profile and must match the list.
@@ -2792,11 +2856,28 @@ pub(crate) fn validate_settings(settings: &Value) -> io::Result<()> {
     if let Some(value) = object.get("scheduledJobs") {
         let jobs: Vec<ScheduledJob> = serde_json::from_value(value.clone())
             .map_err(|error| invalid_data(&format!("Invalid scheduled jobs: {error}")))?;
-        let owned_hosts: HashSet<String> = host_ids.iter().map(|id| (*id).to_string()).collect();
+        if jobs.len() > crate::scheduled_jobs::MAX_SCHEDULED_JOBS {
+            return Err(invalid_data(&format!(
+                "Scheduled job limit is {}; remove excess jobs",
+                crate::scheduled_jobs::MAX_SCHEDULED_JOBS
+            )));
+        }
+        let owned_hosts: HashSet<String> = enabled_host_ids
+            .iter()
+            .map(|id| (*id).to_string())
+            .collect();
         let mut job_ids = HashSet::new();
         for job in jobs {
             validate_scheduled_job(&job, &owned_hosts, &preset_providers)
                 .map_err(|error| invalid_data(&format!("Invalid scheduled job: {error}")))?;
+            if preset_hosts
+                .get(&job.preset_id)
+                .is_some_and(|host_id| host_id != &job.host_id)
+            {
+                return Err(invalid_data(
+                    "Scheduled job host does not match its preset host",
+                ));
+            }
             if !job_ids.insert(job.id) {
                 return Err(invalid_data("Scheduled job IDs must be unique"));
             }

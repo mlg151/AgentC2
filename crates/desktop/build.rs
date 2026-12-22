@@ -80,6 +80,7 @@ fn main() {
             "cleanup_state",
             "scheduled_runs",
             "scheduled_reconcile",
+            "scheduled_retry",
             "remote_status",
             "remote_save",
             "remote_pair",

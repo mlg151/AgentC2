@@ -3,7 +3,11 @@ import type { AgentHQApi, CompanionState, ScheduledRun } from '../types';
 import type { CompanionClient } from './client';
 
 /** Share typed workflow components without exposing a desktop IPC bridge. */
-export function createCompanionApi(client: Pick<CompanionClient, 'request' | 'on'>): AgentHQApi & { scheduledRuns(): Promise<ScheduledRun[]> } {
+export function createCompanionApi(client: Pick<CompanionClient, 'request' | 'on'>): AgentHQApi & {
+  scheduledRuns(): Promise<ScheduledRun[]>;
+  scheduledRetry(runId: string): Promise<ScheduledRun[]>;
+  scheduledReconcile(runId: string): Promise<ScheduledRun[]>;
+} {
   return {
     platform: 'android',
     peerSyncStatus: () => client.request('peer-sync:status'),
@@ -70,6 +74,8 @@ export function createCompanionApi(client: Pick<CompanionClient, 'request' | 'on
     executeCleanup: (token, keys) => client.request('cleanup:execute', token, keys),
     cleanupState: () => client.request('cleanup:state'),
     scheduledRuns: () => client.request('scheduled:runs'),
+    scheduledRetry: (runId) => client.request('scheduled:retry', runId),
+    scheduledReconcile: (runId) => client.request('scheduled:reconcile', runId),
     terminalPreviews: (keys) => client.request('terminal:previews', keys),
     searchHistory: (query, keys) => client.request('terminal:search', query, keys),
     acknowledge: (id) => client.request('attention:ack', id),
