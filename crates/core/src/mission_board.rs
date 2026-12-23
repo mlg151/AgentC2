@@ -307,22 +307,18 @@ fn mission_column(
     worktree: Option<&Value>,
     attention: &[Value],
 ) -> MissionColumn {
-    let terminal = mission_terminal(mission);
+    // A completed or cancelled run is finished. The engine records an
+    // informational error on cancelled runs, and a lingering session must
+    // not hold a finished run in progress; neither is a call for review.
+    if mission_terminal(mission) {
+        return MissionColumn::Done;
+    }
     let review = !mission_in_flight(mission)
         && (text(mission, "stage").contains("review")
             || boolean(mission, "canResume")
             || boolean(mission, "canRetry"));
-    if mission_attention(mission) || (!terminal && review) {
+    if mission_attention(mission) || review {
         return MissionColumn::NeedsReview;
-    }
-    if let Some(session) = session {
-        let column = session_column(session, worktree, attention);
-        if column != MissionColumn::Done {
-            return column;
-        }
-    }
-    if terminal {
-        return MissionColumn::Done;
     }
     if let Some(session) = session {
         return session_column(session, worktree, attention);
@@ -686,6 +682,37 @@ pub fn recovery_action(card: &MissionCard) -> Option<(String, &'static str)> {
     }
 }
 
+/// Acknowledgements suppress duplicate recovery/launch clicks until the
+/// guarded work converges. Once the mission reaches a settled state — or the
+/// launched session appears — the acknowledgement is spent, so a later
+/// failure can be recovered again instead of staying hidden for the life of
+/// the board.
+pub fn prune_acknowledged(acked: &mut BTreeSet<String>, snapshot: &Value) {
+    if acked.is_empty() {
+        return;
+    }
+    let missions = snapshot.get("missions").and_then(Value::as_array);
+    let sessions = snapshot.get("sessions").and_then(Value::as_array);
+    acked.retain(|acked_operation| {
+        let settled = missions.into_iter().flatten().any(|mission| {
+            text(mission, "id") == acked_operation
+                && matches!(
+                    text(mission, "state"),
+                    "launching"
+                        | "running"
+                        | "advancing"
+                        | "publishing"
+                        | "completed"
+                        | "cancelled"
+                )
+        }) || sessions
+            .into_iter()
+            .flatten()
+            .any(|session| managed(session) && operation(session) == acked_operation);
+        !settled
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -812,5 +839,69 @@ mod tests {
         assert!(recovery_action(&specops).is_none());
         specops.mission = Some(json!({"id":"d".repeat(32),"state":"halted","canRetry":true}));
         assert_eq!(recovery_action(&specops), Some(("d".repeat(32), "retry")));
+    }
+
+    #[test]
+    fn terminal_missions_ignore_lingering_sessions_and_cancel_notices() {
+        let operation = "d".repeat(32);
+        let live = session(&operation);
+        let completed = json!({"id": operation, "hostId": "alpha", "state": "completed", "stage": "done", "error": "", "canResume": false, "canRetry": true});
+        let cancelled = json!({"id": "e".repeat(32), "hostId": "alpha", "state": "cancelled", "stage": "cancel", "error": "Routing cancelled; running units remain available for explicit stop."});
+        let cards = mission_cards(
+            &json!({"opOrders": []}),
+            &[live],
+            &[completed, cancelled],
+            &[],
+            &[],
+        );
+        let completed = cards
+            .iter()
+            .find(|card| text(card.mission.as_ref().unwrap(), "state") == "completed")
+            .unwrap();
+        assert_eq!(
+            completed
+                .session
+                .as_ref()
+                .map(|session| text(session, "state")),
+            Some("live"),
+            "the completed run keeps its lingering session on the card"
+        );
+        assert_eq!(completed.column, MissionColumn::Done);
+        let cancelled = cards
+            .iter()
+            .find(|card| text(card.mission.as_ref().unwrap(), "state") == "cancelled")
+            .unwrap();
+        assert_eq!(cancelled.column, MissionColumn::Done);
+    }
+
+    #[test]
+    fn acknowledgements_expire_once_the_guarded_work_converges() {
+        let operation = "d".repeat(32);
+        let mut acked = BTreeSet::from([operation.clone()]);
+        let halted = json!({"missions": [{"id": operation, "state": "halted"}], "sessions": []});
+        prune_acknowledged(&mut acked, &halted);
+        assert_eq!(
+            acked.len(),
+            1,
+            "an unsettled mission keeps its acknowledgement"
+        );
+
+        let running = json!({"missions": [{"id": operation, "state": "running"}], "sessions": []});
+        prune_acknowledged(&mut acked, &running);
+        assert!(
+            acked.is_empty(),
+            "a resumed mission spends its acknowledgement"
+        );
+
+        let mut acked = BTreeSet::from(["a".repeat(32)]);
+        let launched = json!({
+            "missions": [],
+            "sessions": [{"kind": "managed", "worktreeOperation": "a".repeat(32)}],
+        });
+        prune_acknowledged(&mut acked, &launched);
+        assert!(
+            acked.is_empty(),
+            "a launched session spends its acknowledgement"
+        );
     }
 }

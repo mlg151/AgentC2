@@ -79,8 +79,10 @@ async function main() {
               const hold = snapshotHold;
               pendingSnapshot = hold;
               snapshotHold = null;
-              await hold.promise;
-              return hold.value;
+              // Resolve with the stale snapshot itself so the fencing is
+              // actually exercised; a hold with no value would pass even if
+              // an older snapshot could overwrite fresh state.
+              return await hold.promise;
             }
             return structuredClone(snapshot);
           }

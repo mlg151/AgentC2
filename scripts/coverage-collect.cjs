@@ -37,8 +37,11 @@ async function convertBrowser(entries, cwd, pathModule = path) {
   const root = pathModule.resolve(cwd);
   for (const entry of entries) {
     const native = pathModule.isAbsolute(entry.url);
-    const url = native ? null : new URL(entry.url);
-    const pathname = url && url.protocol !== 'file:' ? decodeURIComponent(url.pathname) : '';
+    // Mirror the guarded resolver: a malformed URL is skipped, never fatal.
+    let url = null;
+    try { url = native ? null : new URL(entry.url); } catch { continue; }
+    let pathname = '';
+    try { pathname = url && url.protocol !== 'file:' ? decodeURIComponent(url.pathname) : ''; } catch { continue; }
     const isFile = native || url?.protocol === 'file:';
     const isFs = !isFile && url && pathname.startsWith('/@fs/');
     let file = resolveBrowserFile(entry.url, root, pathModule);

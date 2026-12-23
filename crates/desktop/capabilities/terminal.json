@@ -82,6 +82,8 @@
     "allow-peer-sync-connect",
     "allow-peer-sync-revoke",
     "allow-peer-sync-status",
-    "allow-peer-sync-pull-tabs"
+    "allow-peer-sync-pull-tabs",
+    "allow-mission-board-snapshot",
+    "allow-mission-board-launch"
   ]
 }

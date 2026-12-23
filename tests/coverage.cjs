@@ -101,6 +101,10 @@ assert.equal(baseline({ release: false, run: (args) => { assert.equal(args[1], '
     assert.equal(Object.keys(await convertBrowser([{ url: 'file:///outside.js' }, { url: 'https://example.test/@fs/outside.js' }, { url: 'https://example.test/node_modules/x.js' }, { url: 'https://example.test/logo.png' }], cwd)).length, 0);
     const traversalUrl = `https://example.test/@fs${cwd}/%2E%2E%2Foutside.js`;
     assert.equal(Object.keys(await convertBrowser([{ url: traversalUrl, source: 'module.exports = 1;\n', functions }], cwd)).length, 0);
+    // A malformed percent encoding must be skipped like the guarded resolver
+    // does, never abort collection with a URIError before the resolver runs.
+    const malformedUrl = 'https://example.test/@fs/C:/agentc2/src/%E0%A4%A.js';
+    assert.equal(Object.keys(await convertBrowser([{ url: malformedUrl, source: 'module.exports = 1;\n', functions }], cwd)).length, 0);
     await assert.rejects(convertBrowser([{ url: 'https://example.test/src/new.js' }], cwd), /Missing browser/);
     const nodeDir = path.join(cwd, 'coverage/node');
     fs.mkdirSync(nodeDir);

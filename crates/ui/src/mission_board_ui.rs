@@ -252,6 +252,9 @@ pub(super) fn mission_board(
                 }
                 match result {
                     Ok(value) => {
+                        acknowledged.update(|acked| {
+                            crate::mission_board::prune_acknowledged(acked, &value)
+                        });
                         snapshot.set(value);
                         error.set(String::new());
                     }

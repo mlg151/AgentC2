@@ -275,6 +275,22 @@ pub(super) async fn mission_board_launch(
 ) -> Result<CreateOutcome, String> {
     let settings = settings(workspace.inner())?;
     let (host_id, request) = reviewed_launch_request(&settings, &input)?;
+    // Re-run the same reviewed-order gate at every launch checkpoint, so an
+    // order deleted or edited while SDK preparation runs cannot ride the
+    // captured instructions through to a session.
+    let revalidate: Box<dyn Fn() -> Result<(), String> + Send + Sync> = match workspace.inner() {
+        Some(WorkspaceHandle::Store(store)) => {
+            let store = Arc::clone(store);
+            Box::new(move || {
+                let document = store
+                    .current_document()
+                    .map_err(|error| error.to_string())?;
+                reviewed_launch_request(&document["settings"], &input)?;
+                Ok(())
+            })
+        }
+        _ => Box::new(|| Ok(())),
+    };
     let view = preview.inner().for_host(&host_id)?;
     crate::terminal::launch_session(
         &view,
@@ -282,7 +298,7 @@ pub(super) async fn mission_board_launch(
         cleanup.inner().as_deref(),
         request,
         None,
-        || Ok(()),
+        revalidate,
         false,
     )
     .await
