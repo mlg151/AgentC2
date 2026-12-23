@@ -180,6 +180,9 @@ pub(crate) struct WorktreeApi {
     detail: Function,
     pub(crate) hunk: Option<Function>,
     pub(crate) inspect: Option<Function>,
+    pub(crate) checkpoints: Option<Function>,
+    pub(crate) create_checkpoint: Option<Function>,
+    pub(crate) restore_checkpoint: Option<Function>,
     exercise: Option<Function>,
 }
 
@@ -204,6 +207,9 @@ impl WorktreeApi {
             detail: function(object, "detail")?,
             hunk: function(object, "hunk"),
             inspect: function(object, "inspect"),
+            checkpoints: function(object, "checkpoints"),
+            create_checkpoint: function(object, "createCheckpoint"),
+            restore_checkpoint: function(object, "restoreCheckpoint"),
             exercise: function(object, "exercise"),
         })
     }
@@ -230,6 +236,18 @@ impl WorktreeApi {
                 .inspect
                 .as_ref()
                 .ok_or("Artifact inspection is unavailable")?,
+            6 => self
+                .checkpoints
+                .as_ref()
+                .ok_or("Worktree checkpoints are unavailable")?,
+            7 => self
+                .create_checkpoint
+                .as_ref()
+                .ok_or("Checkpoint creation is unavailable")?,
+            8 => self
+                .restore_checkpoint
+                .as_ref()
+                .ok_or("Checkpoint restore is unavailable")?,
             _ => return Err("Unknown worktree action".to_owned()),
         };
         let reply = function

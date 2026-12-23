@@ -132,6 +132,10 @@ pub(super) async fn request(
             Action::Detail => detail(&payload),
             Action::Hunk => hunk(&payload),
             Action::Inspect => inspect(&payload),
+            Action::Capabilities => Err("SSH capability negotiation is internal".to_owned()),
+            Action::Checkpoints => checkpoints(&payload),
+            Action::CheckpointCreate => create_checkpoint(&payload),
+            Action::CheckpointRestore => restore_checkpoint(&payload),
         }
     })
     .await
@@ -325,6 +329,42 @@ pub fn inspect(payload: &Value) -> Result<Value, String> {
     #[cfg(target_os = "linux")]
     {
         service()?.inspect(payload)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = payload;
+        Err(UNSUPPORTED.to_owned())
+    }
+}
+
+pub fn checkpoints(payload: &Value) -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    {
+        service()?.checkpoints(payload)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = payload;
+        Err(UNSUPPORTED.to_owned())
+    }
+}
+
+pub fn create_checkpoint(payload: &Value) -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    {
+        service()?.create_checkpoint(payload)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = payload;
+        Err(UNSUPPORTED.to_owned())
+    }
+}
+
+pub fn restore_checkpoint(payload: &Value) -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    {
+        service()?.restore_checkpoint(payload)
     }
     #[cfg(not(target_os = "linux"))]
     {

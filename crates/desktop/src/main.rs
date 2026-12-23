@@ -214,6 +214,9 @@ fn with_terminal<R: tauri::Runtime>(
             worktree_files,
             worktree_detail,
             worktree_artifact,
+            worktree_checkpoints,
+            worktree_checkpoint_create,
+            worktree_checkpoint_restore,
             cleanup_preview,
             cleanup_execute,
             cleanup_state,
@@ -572,6 +575,45 @@ async fn worktree_artifact(
     worktree_ops::request(
         &preview,
         worktree_ops::Action::Inspect,
+        worktree_payload(&payload)?,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn worktree_checkpoints(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
+    worktree_ops::request(
+        &preview,
+        worktree_ops::Action::Checkpoints,
+        worktree_payload(&payload)?,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn worktree_checkpoint_create(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
+    worktree_ops::request(
+        &preview,
+        worktree_ops::Action::CheckpointCreate,
+        worktree_payload(&payload)?,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn worktree_checkpoint_restore(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
+    worktree_ops::request(
+        &preview,
+        worktree_ops::Action::CheckpointRestore,
         worktree_payload(&payload)?,
     )
     .await
@@ -2403,6 +2445,59 @@ mod tests {
                     "{cmd} from {label} was refused with {error:?}, which is not an ACL denial"
                 );
             }
+        }
+    }
+
+    #[cfg(feature = "preview-test")]
+    #[test]
+    fn checkpoint_ipc_commands_are_registered_and_allowed() {
+        use tauri::{
+            ipc::{CallbackFn, InvokeBody},
+            test,
+            webview::InvokeRequest,
+        };
+        let app = with_terminal(
+            test::mock_builder(),
+            Preview::new(Startup::default(), ".".into()),
+            None,
+            None,
+            None,
+            Arc::new(Mutex::new(None)),
+            None,
+            None,
+            None,
+        )
+        .build(tauri::generate_context!())
+        .unwrap();
+        let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let local = if cfg!(windows) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        };
+        for cmd in [
+            "worktree_checkpoints",
+            "worktree_checkpoint_create",
+            "worktree_checkpoint_restore",
+        ] {
+            let request = InvokeRequest {
+                cmd: cmd.into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: local.parse().unwrap(),
+                body: InvokeBody::Json(json!({"payload": "not-json"})),
+                headers: Default::default(),
+                invoke_key: test::INVOKE_KEY.into(),
+            };
+            // Reaching the command's payload validator proves both the native
+            // handler and the main-window capability allowed this real IPC call.
+            assert_eq!(
+                test::get_ipc_response(&main, request).unwrap_err(),
+                "Invalid worktree request",
+                "{cmd}"
+            );
         }
     }
 
