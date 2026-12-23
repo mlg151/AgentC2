@@ -280,7 +280,8 @@ main.situation-room.fullscreen .room-body { grid-template-columns: minmax(0, 1fr
 .worktree-row span { display: flex; flex-direction: column; flex: 1; min-width: 0; }
 .worktree-row code { font-size: 0.8rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .worktree-row small { color: #7fa39c; font-size: 0.75rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.diff-drawer { box-sizing: border-box; min-width: 0; min-height: 0; overflow: auto; border-top: 1px solid #365752; padding: 0.5rem; display: flex; flex-direction: column; gap: 0.5rem; flex: 0 0 auto; max-height: 55dvh; background: #0b1119; }
+.diff-drawer { box-sizing: border-box; min-width: 0; min-height: 0; overflow: auto; border-top: 1px solid #365752; padding: 0.5rem; display: flex; flex-direction: column; gap: 0.5rem; background: #0b1119; }
+.room-main:has(.diff-drawer .checkpoint-timeline):not(:has(.diff-drawer .diff-review)) .diff-drawer { flex: 0 0 auto; max-height: 55dvh; }
 .diff-header { display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; }
 .diff-header em { color: #7fa39c; font-size: 0.8rem; }
 .diff-files { display: flex; gap: 0.4rem; flex-wrap: wrap; }
