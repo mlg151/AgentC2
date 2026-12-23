@@ -431,7 +431,10 @@ fn attention_ipc_detail(kind: &str, detail: &str) -> String {
             agentc2_core::attention::INFERRED_DETAIL.into()
         };
     }
-    if lower.contains("rate limit") || lower.contains("rate_limit") || lower.contains("rate-limit")
+    if kind == "failed"
+        && (lower.contains("rate limit")
+            || lower.contains("rate_limit")
+            || lower.contains("rate-limit"))
     {
         return "The provider reported a rate limit. Review it in the session.".into();
     }
@@ -2191,6 +2194,10 @@ mod tests {
                 "input",
                 "The provider requested permission for secret_prompt"
             ),
+            "The provider reported an input or approval request."
+        );
+        assert_eq!(
+            attention_ipc_detail("input", "Approval for rate_limit tool"),
             "The provider reported an input or approval request."
         );
 

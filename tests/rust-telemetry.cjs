@@ -41,6 +41,10 @@ assert(telemetryCenter.includes('launch_id') && uiTelemetry.includes('"launchId"
 assert(telemetryCenter.includes('request["deferAttach"] = json!(true)'), 'Telemetry launches must not replace the visible terminal attachment');
 assert(telemetryCenter.includes('request["classifyLaunchErrors"] = json!(true)'), 'Telemetry must distinguish confirmed pre-launch rejection from uncertain delivery');
 assert(telemetryCenter.includes('confirmed_prelaunch_rejection'), 'Only confirmed pre-launch rejection may release the retained retry');
+assert(telemetryCenter.includes('if retrying'), 'A retry preflight failure must not release the original uncertain launch ID');
+assert(telemetryCenter.includes('reconcile_preset_selection'), 'Capability reports must reconcile the selected preset');
+assert(desktopTelemetry.includes('ConfiguredRoute::enabled'), 'Telemetry must use the configured-route allowlist');
+assert(desktopTelemetry.includes('HOST_ROTATION'), 'Telemetry host rotation must prevent persistent starvation');
 assert(telemetryCenter.includes('item.acknowledged') && telemetryCenter.includes('resolved'), 'Acknowledged and recovered alerts must not remain active');
 assert(desktopTelemetry.includes('refresh_remaining'), 'The whole telemetry refresh must have a deadline');
 assert(telemetryRemote.includes('local_chat_history_with_timeout'), 'Local chat history must use the host-side privacy boundary');

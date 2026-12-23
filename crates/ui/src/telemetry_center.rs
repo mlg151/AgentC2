@@ -127,6 +127,28 @@ fn alternate_preset_supported(
         && reports.is_some_and(|reports| target_provider_supported(reports, &preset.provider))
 }
 
+fn reconcile_preset_selection(
+    workspace: &crate::workspace::Workspace,
+    session: &Value,
+    selected: &str,
+    reports: Option<&[Value]>,
+) -> String {
+    let Some(reports) = reports else {
+        return selected.to_owned();
+    };
+    let options = workspace.launch_presets();
+    if options.iter().any(|option| {
+        option.id == selected && alternate_preset_supported(session, option, Some(reports))
+    }) {
+        return selected.to_owned();
+    }
+    options
+        .into_iter()
+        .find(|option| alternate_preset_supported(session, option, Some(reports)))
+        .map(|option| option.id)
+        .unwrap_or_default()
+}
+
 /// Native telemetry center: read-only usage filters plus rate-limit inbox
 /// alerts. Switching starts a new managed session and never stops or resumes
 /// the source session. Terminal providers deliberately have no switch action.
@@ -262,12 +284,23 @@ pub fn telemetry_center(
                 return;
             };
             let requested_route = route.clone();
+            let requested_session = session.clone();
             let load_capabilities = load_capabilities.clone();
             spawn_local(async move {
                 let reports = read_capabilities(load_capabilities, route).await;
                 let current_route =
                     target.with(|target| target.as_ref().and_then(telemetry_capability_route));
                 if current_route.as_ref() == Some(&requested_route) {
+                    let selected = preset.get_untracked();
+                    let next = workspace.with(|workspace| {
+                        reconcile_preset_selection(
+                            workspace,
+                            &requested_session,
+                            &selected,
+                            reports.as_deref(),
+                        )
+                    });
+                    preset.set(next);
                     capability_reports.set(reports);
                 }
             });
@@ -391,6 +424,7 @@ pub fn telemetry_center(
                         switch_status.set(CAPABILITY_DETAIL.into());
                         return;
                     }
+                    let retrying = pending_request.get_untracked().is_some();
                     let request = if let Some(pending) = pending_request.get_untracked() {
                         pending
                     } else {
@@ -444,8 +478,12 @@ pub fn telemetry_center(
                             Ok(_) => switch_status.set("The create outcome was not confirmed; the original request is retained for an exact retry.".into()),
                             Err(error) => {
                                 if let Some(message) = confirmed_prelaunch_rejection(&error) {
-                                    clear_retained_launch(&pending_request, &launch_id);
-                                    switch_status.set(format!("Switch failed: {message}"));
+                                    if retrying {
+                                        switch_status.set(format!("Switch failed before retry: {message}. The original launch remains uncertain; inspect it before retrying."));
+                                    } else {
+                                        clear_retained_launch(&pending_request, &launch_id);
+                                        switch_status.set(format!("Switch failed: {message}"));
+                                    }
                                 } else {
                                     switch_status.set(format!("Switch failed: {error:?}"));
                                 }

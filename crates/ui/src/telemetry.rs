@@ -1,7 +1,7 @@
 //! Rust token/cost dashboard logic. Only whitelisted metrics already present
 //! on inventory sessions are read; unknown values never become zero.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use serde_json::{Value, json};
@@ -81,7 +81,7 @@ fn usage_identity(session: &Value, sample: &Value, normalized: &Value) -> UsageI
         .map(str::to_owned);
     // Across resumed journals, identical dated usage can be the same native
     // record even when each journal assigned it a different chat event ID.
-    // Different ID-bearing events within one journal never use this fallback.
+    // Different ID-bearing events within one chat never use this fallback.
     let fingerprint = serde_json::to_string(&json!({
         "at": normalized.get("at"),
         "model": normalized.get("model"),
@@ -94,19 +94,6 @@ fn usage_identity(session: &Value, sample: &Value, normalized: &Value) -> UsageI
     }))
     .unwrap_or_default();
     (journal, chat, event, fingerprint)
-}
-
-fn same_usage_sample(left: &UsageIdentity, right: &UsageIdentity) -> bool {
-    if left.0 != right.0 {
-        return false;
-    }
-    match (&left.2, &right.2) {
-        (Some(left_id), Some(right_id)) => {
-            left_id == right_id || (left.1 != right.1 && left.3 == right.3)
-        }
-        (None, None) if left.1 == right.1 => false,
-        _ => left.3 == right.3,
-    }
 }
 
 /// Flatten only the whitelisted metrics already present on inventory sessions.
@@ -179,24 +166,44 @@ pub fn collect_usage_samples(sessions: &[Value], metadata: &Value) -> Vec<Value>
             collected.push((normalized, identity));
         }
     }
-    // ponytail: linear dedup scan; use a hash map only if sample volume grows.
-    let mut deduplicated: Vec<(Value, UsageIdentity)> = Vec::new();
+    // Event IDs are journal-local. First reconcile only equal IDs within one
+    // chat; later corrected evidence replaces the earlier sample.
+    let mut event_positions = HashMap::new();
+    let mut event_deduplicated = Vec::new();
     for (sample, identity) in collected {
-        if let Some(index) = deduplicated
-            .iter()
-            .position(|(_, previous)| same_usage_sample(previous, &identity))
+        let event_key = identity
+            .2
+            .as_ref()
+            .map(|event| (identity.0.clone(), identity.1.clone(), event.clone()));
+        if let Some(index) = event_key
+            .as_ref()
+            .and_then(|key| event_positions.get(key))
+            .copied()
         {
-            // Later corrected evidence replaces the earlier sample; rows stay
-            // separate for alerts and routing while this series is aggregated.
-            deduplicated[index] = (sample, identity);
+            event_deduplicated[index] = (sample, identity);
         } else {
-            deduplicated.push((sample, identity));
+            if let Some(key) = event_key {
+                event_positions.insert(key, event_deduplicated.len());
+            }
+            event_deduplicated.push((sample, identity));
         }
     }
-    let mut result = deduplicated
-        .into_iter()
-        .map(|(sample, _)| sample)
-        .collect::<Vec<_>>();
+    // Across chats in one native series, require the complete dated usage
+    // fingerprint, never an equal chat-local sequence alone. Two representatives
+    // per fingerprint are sufficient because only chat inequality matters.
+    let mut representatives: HashMap<(String, String), Vec<String>> = HashMap::new();
+    let mut result = Vec::new();
+    for (sample, identity) in event_deduplicated {
+        let key = (identity.0.clone(), identity.3.clone());
+        let chats = representatives.entry(key).or_default();
+        if chats.iter().any(|chat| chat != &identity.1) {
+            continue;
+        }
+        if !chats.contains(&identity.1) && chats.len() < 2 {
+            chats.push(identity.1.clone());
+        }
+        result.push(sample);
+    }
     result.sort_by_key(|sample| timestamp(sample.get("at")));
     result
 }

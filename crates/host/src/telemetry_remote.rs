@@ -368,6 +368,15 @@ fn metadata_session(session: &Value) -> Option<Value> {
     let transport = match session.get("transport").and_then(Value::as_str) {
         Some("chat") => "chat",
         Some("terminal") => "terminal",
+        _ if session.get("chatSessionId").is_some() => "unknown",
+        _ if session.get("processRole").and_then(Value::as_str) == Some("terminal_wrapper")
+            || session
+                .get("key")
+                .and_then(Value::as_str)
+                .is_some_and(|key| key.starts_with("tmux:")) =>
+        {
+            "terminal"
+        }
         _ => "unknown",
     };
     let mut clean = json!({"key": key, "provider": provider.clone(), "transport": transport});
@@ -714,7 +723,7 @@ mod tests {
     #[test]
     fn terminal_hook_rate_limit_precedes_pane_inference_without_text() {
         let captured = json!({"sessions": [{
-            "key":"tmux:hook", "provider":"claude", "transport":"terminal",
+            "key":"tmux:hook", "provider":"claude", "processRole":"terminal_wrapper",
             "events":[{
                 "kind":"failed", "at":"2026-01-01T00:00:00Z",
                 "failureSignature":"api:rate_limit",
@@ -726,6 +735,7 @@ mod tests {
         }]});
         let reduced = reduce_captured_inventory(&captured).unwrap();
         let session = &reduced["sessions"][0];
+        assert_eq!(session["transport"], "terminal");
         let rate = &session["telemetry"]["rateLimit"];
         assert_eq!(rate["limited"], true);
         assert_eq!(rate["confidence"], "confirmed");

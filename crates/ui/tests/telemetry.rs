@@ -124,6 +124,35 @@ fn resumed_journals_deduplicate_native_usage_without_merging_distinct_events() {
 }
 
 #[test]
+fn equal_sequence_ids_in_different_chats_need_independent_usage_evidence() {
+    let sessions = vec![
+        json!({
+            "key":"chat-a", "hostId":"h", "provider":"codex", "providerSessionId":"native",
+            "chatSessionId":"chat:a", "usageSamples":[{
+                "at":"2026-01-01T00:00:00Z", "model":"m", "project":"p",
+                "totalTokens":10, "eventId":"chat:6"
+            }]
+        }),
+        json!({
+            "key":"chat-b", "hostId":"h", "provider":"codex", "providerSessionId":"native",
+            "chatSessionId":"chat:b", "usageSamples":[{
+                "at":"2026-01-01T00:00:00Z", "model":"m", "project":"p",
+                "totalTokens":20, "eventId":"chat:6"
+            }]
+        }),
+    ];
+    let samples = telemetry::collect_usage_samples(&sessions, &json!({}));
+    assert_eq!(samples.len(), 2);
+    assert_eq!(
+        samples
+            .iter()
+            .map(|sample| sample["totalTokens"].as_f64().unwrap())
+            .sum::<f64>(),
+        30.0
+    );
+}
+
+#[test]
 fn confirmed_process_exit_429_is_not_a_rate_limit() {
     let process = json!({"confidence":"confirmed","signature":"process:failed","detail":"Process exited with code 429."});
     assert!(!telemetry::is_rate_limit_attention(&process));

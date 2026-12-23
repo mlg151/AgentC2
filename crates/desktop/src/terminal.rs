@@ -871,6 +871,10 @@ async fn launch_session_classified(
     .map_err(|error| classify_launch_failure(error, &mutation_started))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the launch request and mutation-stage state stay explicit at the IPC boundary"
+)]
 async fn launch_session_inner(
     preview: &Preview,
     workspace: &Option<crate::WorkspaceHandle>,

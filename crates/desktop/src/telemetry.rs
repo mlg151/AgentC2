@@ -4,12 +4,16 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 
+use agentc2_core::companion_gateway::ConfiguredRoute;
 use serde_json::{Value, json};
 
 use crate::WorkspaceHandle;
+
+static HOST_ROTATION: AtomicUsize = AtomicUsize::new(0);
 
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(45);
 const HOST_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -20,6 +24,14 @@ const LOCAL_INVENTORY_ERROR: &str =
 fn refresh_remaining(deadline: std::time::Instant) -> Option<Duration> {
     let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
     (!remaining.is_zero()).then_some(remaining)
+}
+
+fn rotation_start(host_count: usize, rotation: usize) -> usize {
+    if host_count == 0 {
+        0
+    } else {
+        rotation % host_count
+    }
 }
 
 fn row_remaining(
@@ -603,16 +615,23 @@ pub(super) async fn telemetry_snapshot(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let enabled_routes = ConfiguredRoute::enabled(&hosts);
+    let hosts = hosts
+        .into_iter()
+        .filter(|host| {
+            ConfiguredRoute::from_host(host).is_some_and(|route| enabled_routes.contains(&route))
+        })
+        .collect::<Vec<_>>();
     #[cfg(not(windows))]
     let local_home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let mut sessions = Vec::new();
     let mut host_errors = Vec::new();
     let mut partial = false;
     let deadline = std::time::Instant::now() + REFRESH_TIMEOUT;
-    for host in hosts.iter().take(30) {
-        if host.get("enabled").and_then(Value::as_bool) != Some(true) {
-            continue;
-        }
+    let host_count = hosts.len();
+    let start = rotation_start(host_count, HOST_ROTATION.fetch_add(1, Ordering::Relaxed));
+    for offset in 0..host_count.min(30) {
+        let host = &hosts[(start + offset) % host_count];
         if refresh_remaining(deadline).is_none() {
             partial = true;
             break;
@@ -1356,6 +1375,13 @@ mod tests {
         assert_eq!(rows[0]["partial"], true);
         assert_eq!(rows[0]["rateLimit"]["limited"], true);
         assert_eq!(rows[1]["key"], "later");
+    }
+
+    #[test]
+    fn host_rotation_starts_at_zero_for_an_empty_inventory() {
+        assert_eq!(rotation_start(0, 17), 0);
+        assert_eq!(rotation_start(3, 17), 2);
+        assert_eq!(rotation_start(3, 18), 0);
     }
 
     #[test]
