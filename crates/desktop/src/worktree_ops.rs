@@ -98,6 +98,18 @@ fn validate_worktree_host(route_host: Option<&str>, ssh: bool, host: &str) -> Re
         .ok_or_else(|| "The selected host does not match the worktree route".to_owned())
 }
 
+fn validate_host(view: &crate::terminal::Preview, payload: &Value) -> Result<(), String> {
+    if let Some(host) = payload.get("hostId") {
+        let host = host
+            .as_str()
+            .ok_or_else(|| "Invalid worktree host ID".to_owned())?;
+        if view.inventory_host().as_deref() != Some(host) {
+            return Err("The selected host does not match the worktree route".to_owned());
+        }
+    }
+    Ok(())
+}
+
 /// The target comes from the native preview or a configured workspace route;
 /// an IPC host id is never accepted as an address.
 pub(super) async fn request(
@@ -105,8 +117,12 @@ pub(super) async fn request(
     action: Action,
     payload: Value,
 ) -> Result<Value, String> {
-    let view = preview.for_attachment()?;
-    let requested_host = payload.get("hostId").and_then(Value::as_str);
+    let view = preview.worktree_view()?;
+    let requested_host = match payload.get("hostId") {
+        Some(Value::String(host)) => Some(host.as_str()),
+        Some(_) => return Err("Invalid worktree host ID".to_owned()),
+        None => None,
+    };
     let configured_route = requested_host.and_then(|host| view.configured_route(host));
     let (preview_ssh, home) = view.stop_target();
     let (ssh, route_host) = if let Some(route) = configured_route {
@@ -119,11 +135,14 @@ pub(super) async fn request(
         }
         (preview_ssh, view.inventory_host())
     };
+    if let Some(host) = requested_host {
+        if view.is_route_pinned() {
+            validate_host(&view, &payload)?;
+        }
+        validate_worktree_host(route_host.as_deref(), ssh.is_some(), host)?;
+    }
     if ssh.is_some() && matches!(action, Action::Archive | Action::Hunk) {
         return Err("SSH worktree review is read-only".to_owned());
-    }
-    if let Some(host) = requested_host {
-        validate_worktree_host(route_host.as_deref(), ssh.is_some(), host)?;
     }
     if ssh.is_none() && matches!(action, Action::Hunk) {
         assert_hunk_owner(
@@ -148,6 +167,10 @@ pub(super) async fn request(
             Action::Detail => detail(&payload),
             Action::Hunk => hunk(&payload),
             Action::Inspect => inspect(&payload),
+            Action::Capabilities => Err("SSH capability negotiation is internal".to_owned()),
+            Action::Checkpoints => checkpoints(&payload),
+            Action::CheckpointCreate => create_checkpoint(&payload),
+            Action::CheckpointRestore => restore_checkpoint(&payload),
         }
     })
     .await
@@ -427,6 +450,42 @@ pub fn inspect(payload: &Value) -> Result<Value, String> {
     }
 }
 
+pub fn checkpoints(payload: &Value) -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    {
+        service()?.checkpoints(payload)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = payload;
+        Err(UNSUPPORTED.to_owned())
+    }
+}
+
+pub fn create_checkpoint(payload: &Value) -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    {
+        service()?.create_checkpoint(payload)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = payload;
+        Err(UNSUPPORTED.to_owned())
+    }
+}
+
+pub fn restore_checkpoint(payload: &Value) -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    {
+        service()?.restore_checkpoint(payload)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = payload;
+        Err(UNSUPPORTED.to_owned())
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod ownership_proof {
     use super::*;
@@ -474,6 +533,29 @@ mod ownership_proof {
         assert!(validate_worktree_host(None, true, "ssh-alias").is_ok());
         assert!(validate_worktree_host(Some("workstation"), false, "workstation").is_ok());
         assert!(validate_worktree_host(Some("workstation"), false, "local").is_err());
+    }
+
+    #[test]
+    fn worktree_host_ids_are_accepted_on_local_and_ssh_routes() {
+        let ssh = crate::terminal::Preview::new(
+            crate::terminal::Startup {
+                name: None,
+                ssh: Some(("ssh.fixture".into(), 2222)),
+            },
+            std::path::PathBuf::new(),
+        )
+        .with_host_id(Some("remote".into()));
+        let view = ssh.for_host("remote").unwrap();
+        assert!(validate_host(&view, &json!({"hostId": "remote"})).is_ok());
+        assert!(validate_host(&view, &json!({"hostId": "local"})).is_err());
+
+        let local = crate::terminal::Preview::new(
+            crate::terminal::Startup::default(),
+            std::path::PathBuf::new(),
+        )
+        .with_host_id(Some("local".into()));
+        assert!(validate_host(&local, &json!({"hostId": "local"})).is_ok());
+        assert!(validate_host(&local, &json!({"hostId": "remote"})).is_err());
     }
 
     #[test]

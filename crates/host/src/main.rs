@@ -14,7 +14,7 @@ use agentc2_host::{
     opencode,
 };
 
-const USAGE: &str = "Usage: agentc2-host journal SNAPSHOT (sessions OFFSET LIMIT | history CHAT_ID AFTER LIMIT | receipt COMMAND_ID | check-receipt | rename CHAT_ID MANAGED_NAME | retirement-blockers)\n       agentc2-host worker DIRECTORY (health | capabilities | list | history CHAT_ID AFTER LIMIT | receipt COMMAND_ID | prune CHAT_ID | submit-once) [Linux]\n       agentc2-host opencode SNAPSHOT sessions\n       agentc2-host codex SNAPSHOT sessions OFFSET LIMIT\n       agentc2-host antigravity SNAPSHOT_DIRECTORY sessions\n       agentc2-host claude PROJECTS_SNAPSHOT (sessions | sessions-with-agents < AGENTS_JSON)\n       agentc2-host inventory processes list [WORKER_DIRECTORY] [Linux]\n       agentc2-host inventory health sample [--include-gpu] [Linux]\n       agentc2-host worktree (list | state | prepare | confirm | archive | files | detail | hunk | review | artifact) < PAYLOAD_JSON [Linux]";
+const USAGE: &str = "Usage: agentc2-host journal SNAPSHOT (sessions OFFSET LIMIT | history CHAT_ID AFTER LIMIT | receipt COMMAND_ID | check-receipt | rename CHAT_ID MANAGED_NAME | retirement-blockers)\n       agentc2-host worker DIRECTORY (health | capabilities | list | history CHAT_ID AFTER LIMIT | receipt COMMAND_ID | prune CHAT_ID | submit-once) [Linux]\n       agentc2-host opencode SNAPSHOT sessions\n       agentc2-host codex SNAPSHOT sessions OFFSET LIMIT\n       agentc2-host antigravity SNAPSHOT_DIRECTORY sessions\n       agentc2-host claude PROJECTS_SNAPSHOT (sessions | sessions-with-agents < AGENTS_JSON)\n       agentc2-host inventory processes list [WORKER_DIRECTORY] [Linux]\n       agentc2-host inventory health sample [--include-gpu] [Linux]\n       agentc2-host telemetry-ssh v1 [Linux]\n       agentc2-host worktree (list | state | prepare | confirm | archive | files | detail | hunk | review | artifact | checkpoints | checkpoint-create | checkpoint-restore) < PAYLOAD_JSON [Linux]";
 
 fn text(arg: &OsStr) -> Result<&str, Box<dyn std::error::Error>> {
     arg.to_str().ok_or("Invalid chat argument encoding".into())
@@ -111,6 +111,9 @@ fn worktree_mode(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::
         ("hunk", _) => service.hunk_action(&payload)?,
         ("review", _) => service.review_action(&payload)?,
         ("artifact", _) => service.artifact_read(&payload)?,
+        ("checkpoints", _) => service.checkpoints(&payload)?,
+        ("checkpoint-create", _) => service.create_checkpoint(&payload)?,
+        ("checkpoint-restore", _) => service.restore_checkpoint(&payload)?,
         _ => return Err(USAGE.into()),
     };
     let mut out = io::stdout().lock();
@@ -126,18 +129,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         && mode == agentc2_host::worktree_remote::MODE
     {
         use agentc2_host::worktree_remote::{
-            HOST_DEADLINE, LAUNCH_DEADLINE, LAUNCH_MODE, SITREP_LAUNCH_MODE, serve, serve_launch,
-            write_response,
+            CHECKPOINT_DEADLINE, HOST_DEADLINE, LAUNCH_DEADLINE, LAUNCH_MODE, SITREP_LAUNCH_MODE,
+            serve, serve_launch, write_response,
         };
         let sitrep = action == SITREP_LAUNCH_MODE;
         let launch = action == LAUNCH_MODE || sitrep;
-        // Bound the entire exchange, including stdin, Git, and stdout.
+        let checkpoint = matches!(
+            text(action)?,
+            "checkpoints" | "checkpoint-create" | "checkpoint-restore"
+        );
+        let deadline = if launch {
+            LAUNCH_DEADLINE
+        } else if checkpoint {
+            CHECKPOINT_DEADLINE
+        } else {
+            HOST_DEADLINE
+        };
+        // Bound the entire exchange, including stdin, Git, and stdout. Checkpoint
+        // actions get enough time for their safety snapshot and rollback; the
+        // client deadline is longer so it cannot kill the helper first.
         std::thread::spawn(move || {
-            std::thread::sleep(if launch {
-                LAUNCH_DEADLINE
-            } else {
-                HOST_DEADLINE
-            });
+            std::thread::sleep(deadline);
             std::process::exit(124);
         });
         if launch {
@@ -151,6 +163,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let response = serve(text(version)?, text(action)?, io::stdin().lock());
             write_response(&response, io::stdout().lock())?;
         }
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if let [mode, version] = args.as_slice()
+        && mode == agentc2_host::telemetry_remote::MODE
+    {
+        let home = env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .ok_or("HOME is unset; cannot locate provider telemetry")?;
+        let response =
+            agentc2_host::telemetry_remote::serve(text(version)?, io::stdin().lock(), &home);
+        let mut out = io::stdout().lock();
+        serde_json::to_writer(&mut out, &response)?;
+        writeln!(out)?;
         return Ok(());
     }
     #[cfg(target_os = "linux")]
