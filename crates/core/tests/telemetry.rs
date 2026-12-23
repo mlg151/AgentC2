@@ -144,6 +144,25 @@ fn trailing_unknown_interval_marks_earlier_samples_partial() {
 }
 
 #[test]
+fn restored_claude_counter_is_a_baseline_not_new_spend() {
+    let events = vec![
+        json!({"sequence":1,"type":"session.updated","data":{"detail":"Claude conversation resumed"}}),
+        json!({"sequence":2,"type":"usage.updated","timestamp":"2026-01-01T00:00:00Z","data":{"totalTokens":100,"costUsd":1.0}}),
+        json!({"sequence":3,"type":"usage.updated","timestamp":"2026-01-01T00:01:00Z","data":{"totalTokens":130,"costUsd":1.5}}),
+    ];
+    let samples = chat_usage_samples(
+        &events,
+        &json!({"provider":"claude","providerSessionId":"native-session"}),
+        &json!({}),
+        true,
+    );
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0]["totalTokens"], 30.0);
+    assert_eq!(samples[0]["costUsd"], 0.5);
+    assert_eq!(samples[0]["partial"], true);
+}
+
+#[test]
 fn model_provenance_and_unknown_components_are_not_guessed() {
     let events = vec![
         json!({"sequence": 1, "type": "session.updated", "data": {"detail": "Model changed to fallback"}}),

@@ -387,9 +387,96 @@ pub fn inventory_session_key(session_key: &str, attention_key: &str) -> Option<S
         .then(|| session_key.to_owned())
 }
 
+/// Resolve an attention item without guessing when hook logs use bare tmux
+/// names. Qualified keys retain the host check; bare keys need one unique
+/// local inventory row, and duplicate names across hosts stay unmatched.
+pub fn attention_inventory_session(sessions: &[Value], attention_key: &str) -> Option<String> {
+    let attention_key = attention_key.trim();
+    if attention_key.is_empty() {
+        return None;
+    }
+    let bare = !attention_key.contains('/');
+    let mut matches = sessions.iter().filter_map(|session| {
+        let key = session.get("key")?.as_str()?;
+        let provider_match =
+            session.get("providerSessionId").and_then(Value::as_str) == Some(attention_key);
+        let canonical_match = if provider_match {
+            None
+        } else if bare {
+            (canonical_session_key(key)? == canonical_session_key(attention_key)?)
+                .then(|| key.to_owned())
+        } else {
+            inventory_session_key(key, attention_key)
+        };
+        if provider_match {
+            Some((key.to_owned(), session, false))
+        } else {
+            canonical_match.map(|key| (key, session, bare))
+        }
+    });
+    let (key, session, requires_local) = matches.next()?;
+    if matches.next().is_some()
+        || (requires_local
+            && session
+                .get("route")
+                .and_then(|route| route.get("kind"))
+                .and_then(Value::as_str)
+                != Some("local"))
+    {
+        return None;
+    }
+    Some(key)
+}
+
+/// A rate-limit switch must change provider, not merely restart the same
+/// account under another preset ID. Host and launch compatibility remain
+/// mandatory; custom commands are intentionally not offered as fallbacks.
+pub fn alternate_preset_compatible_values(
+    session: &Value,
+    preset_provider: &str,
+    preset_host_id: &str,
+    preset_command: &str,
+    preset_args: &str,
+) -> bool {
+    if session.get("transport").and_then(Value::as_str) != Some("chat")
+        || session.get("provider").and_then(Value::as_str) == Some(preset_provider)
+        || !matches!(
+            session.get("roeProfile").and_then(Value::as_str),
+            Some("full" | "gated" | "provider-default")
+        )
+    {
+        return false;
+    }
+    if !preset_host_id.is_empty()
+        && session.get("hostId").and_then(Value::as_str) != Some(preset_host_id)
+    {
+        return false;
+    }
+    let binary = match preset_provider {
+        "codex" => "codex",
+        "claude" => "claude",
+        "opencode" => "opencode",
+        "antigravity" => "agy",
+        _ => return false,
+    };
+    preset_command == binary && preset_args.trim().is_empty()
+}
+
 /// Build a fresh configured-preset launch without an account resume ID. The
 /// source transport and explicit ROE profile are preserved for backend validation.
+#[cfg(test)]
 pub fn alternate_launch_request(session: &Value, provider: &str, preset_id: &str) -> Value {
+    alternate_launch_request_with_id(session, provider, preset_id, "")
+}
+
+/// Include the operation identity when the caller has one. The normal create
+/// dialog uses the same field so retries reconcile instead of launching twice.
+pub fn alternate_launch_request_with_id(
+    session: &Value,
+    provider: &str,
+    preset_id: &str,
+    launch_id: &str,
+) -> Value {
     let mut request = json!({
         "hostId": session.get("hostId").cloned().unwrap_or(Value::Null),
         "route": session.get("route").cloned().unwrap_or(Value::Null),
@@ -407,6 +494,9 @@ pub fn alternate_launch_request(session: &Value, provider: &str, preset_id: &str
     });
     if let Some(profile) = session.get("roeProfile").and_then(Value::as_str) {
         request["roeProfile"] = json!(profile);
+    }
+    if !launch_id.is_empty() {
+        request["launchId"] = json!(launch_id);
     }
     request
 }

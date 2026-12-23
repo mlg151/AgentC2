@@ -334,6 +334,12 @@ fn model_value(value: Option<&Value>) -> Value {
     bounded_text(value, MAX_MODEL_CHARS).map_or_else(|| json!("unknown"), |value| json!(value))
 }
 
+fn event_id(value: Option<&Value>) -> Option<String> {
+    let id = bounded_text(value, 100)?;
+    let digits = id.strip_prefix("chat:")?.to_owned();
+    (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())).then_some(id)
+}
+
 /// Keep only the event fields needed for usage deltas and model provenance.
 fn usage_event(event: &Value) -> Option<Value> {
     let object = event.as_object()?;
@@ -387,6 +393,9 @@ pub fn usage_sample_summary(sample: &Value) -> Value {
                 .unwrap_or_else(|| "unknown".to_owned())
         ),
     );
+    if let Some(event_id) = event_id(sample.get("eventId")) {
+        clean.insert("eventId".into(), json!(event_id));
+    }
     clean.insert(
         "model".into(),
         json!(
@@ -446,6 +455,16 @@ pub fn chat_usage_samples(
     let known_models = page.get("usageModels").and_then(Value::as_object);
     let initial_model = bounded_text(chat.get("model"), MAX_MODEL_CHARS);
     let provider = bounded_text(chat.get("provider"), MAX_PROVIDER_CHARS).unwrap_or_default();
+    let restored = chat.get("restored").and_then(Value::as_bool) == Some(true)
+        || chat.get("baselineRequired").and_then(Value::as_bool) == Some(true)
+        || journal_events.iter().any(|event| {
+            event.get("type").and_then(Value::as_str) == Some("session.updated")
+                && event
+                    .get("data")
+                    .and_then(|data| data.get("detail"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|detail| detail.to_ascii_lowercase().contains("resum"))
+        });
     let model_at = |event: &Value| {
         if provider == "claude" && page.get("mixedModels").and_then(Value::as_bool) == Some(true) {
             return json!("unknown");
@@ -515,8 +534,9 @@ pub fn chat_usage_samples(
             if baseline_unknown[metric_index] {
                 previous[metric_index] = Some(current);
                 baseline_unknown[metric_index] = false;
-                deltas[metric_index] = (index == 0 && complete && !baseline).then_some(current);
-                if !baseline && (index != 0 || !complete) {
+                deltas[metric_index] =
+                    (index == 0 && complete && !baseline && !restored).then_some(current);
+                if !baseline && (index != 0 || !complete || restored) {
                     partial = true;
                 }
                 continue;
@@ -545,6 +565,9 @@ pub fn chat_usage_samples(
         }
         let mut sample = Map::new();
         sample.insert("at".into(), at.map_or(Value::Null, Value::String));
+        if let Some(sequence) = event.get("sequence").and_then(Value::as_i64) {
+            sample.insert("eventId".into(), json!(format!("chat:{sequence}")));
+        }
         sample.insert(
             "provider".into(),
             json!(

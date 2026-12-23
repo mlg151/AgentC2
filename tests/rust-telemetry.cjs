@@ -36,6 +36,11 @@ assert(uiTelemetry.includes('roeProfile'), 'Alternate launches must preserve the
 assert(uiTelemetry.includes('launchCwd'), 'Alternate launches must use the exact source path');
 assert(telemetryCenter.includes('alternate_preset_compatible'), 'Alternate presets must be filtered by source compatibility');
 assert(telemetryCenter.includes('host_id') && telemetryCenter.includes('args'), 'Preset host and command metadata must reach the picker');
+assert(telemetryCenter.includes('start_refresh_polling') && telemetryCenter.includes('refreshing.get_untracked'), 'Telemetry polling must be automatic and non-overlapping');
+assert(telemetryCenter.includes('launch_id') && uiTelemetry.includes('"launchId"'), 'Alternate launch retries must retain one operation ID');
+assert(telemetryCenter.includes('item.acknowledged') && telemetryCenter.includes('resolved'), 'Acknowledged and recovered alerts must not remain active');
+assert(desktopTelemetry.includes('refresh_remaining'), 'The whole telemetry refresh must have a deadline');
+assert(telemetryRemote.includes('local_chat_history_with_timeout'), 'Local chat history must use the host-side privacy boundary');
 assert(!fs.existsSync(path.join(root, 'electron')), 'Telemetry must not use the Electron implementation');
 
 execFileSync(cargo, ['test', '-p', 'agentc2-core', 'attention::tests'], { cwd: root, stdio: 'inherit' });

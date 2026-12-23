@@ -190,59 +190,37 @@ fn chat_request(
         .map_err(|error| error.to_string())
 }
 
-fn usage_history_reply<F>(first: &Value, mut fetch: F) -> Result<Value, String>
+#[cfg(test)]
+fn usage_history_reply<F>(first: &Value, fetch: F) -> Result<Value, String>
 where
     F: FnMut(i64, u16) -> Result<Value, String>,
 {
-    let latest = first["latestCursor"]
-        .as_i64()
-        .ok_or_else(|| "Invalid chat cursor".to_string())?;
-    let session = &first["session"];
-    let mut rate_limit = None;
-    let mut rate_limit_cursor = i64::MIN;
-    let history = agentc2_core::telemetry::collect_usage_history(latest, |after, limit| {
-        let page = fetch(after, limit)?;
-        let cursor = page.get("cursor").and_then(Value::as_i64).unwrap_or(after);
-        if let Some(events) = page.get("events").and_then(Value::as_array)
-            && let Some(found) = agentc2_host::telemetry::rate_limit_from_chat_events(events)
-            && cursor >= rate_limit_cursor
-        {
-            rate_limit = Some(found);
-            rate_limit_cursor = cursor;
-        }
-        Ok::<_, String>(page)
-    })?;
-    let complete = history.complete;
-    let page = json!({"usageModels": history.models, "mixedModels": history.mixed_models});
-    let chat = json!({"provider": session["provider"], "model": session["model"]});
-    let samples =
-        agentc2_core::telemetry::chat_usage_samples(&history.events, &chat, &page, complete)
-            .iter()
-            .map(agentc2_core::telemetry::usage_sample_summary)
-            .collect::<Vec<_>>();
-    let partial = !complete || samples.iter().any(|sample| sample["partial"] == true);
-    Ok(json!({"usageSamples": samples, "partial": partial, "rateLimit": rate_limit}))
+    agentc2_host::telemetry::chat_usage_history(first, fetch)
 }
 
 /// Reduce bounded worker journal pages to metadata-only usage samples. The
 /// blocking helper exchange stays on the caller's blocking thread.
-pub(super) fn usage_history(host: ChatHost, session_id: String) -> Result<Value, String> {
+pub(super) fn usage_history_with_timeout(
+    host: ChatHost,
+    session_id: String,
+    timeout: Duration,
+) -> Result<Value, String> {
     if !agentc2_host::chat_protocol::session_id(&session_id) {
         return Err("Invalid chat session ID".into());
     }
-    let request = |after: i64, limit: u16| {
-        json!({
-            "protocolVersion": 1,
-            "action": "history",
-            "sessionId": session_id.clone(),
-            "after": after,
-            "limit": limit,
-        })
-    };
-    let first = chat_request(&host, request(0, 1), false, HELPER_TIMEOUT)?;
-    usage_history_reply(&first, |after, limit| {
-        chat_request(&host, request(after, limit), false, HELPER_TIMEOUT)
-    })
+    match host {
+        ChatHost::Ssh { target, port } => {
+            agentc2_host::telemetry_remote::chat_history_with_timeout(
+                &target,
+                port,
+                &session_id,
+                timeout,
+            )
+        }
+        ChatHost::Local => {
+            agentc2_host::telemetry_remote::local_chat_history_with_timeout(&session_id, timeout)
+        }
+    }
 }
 
 /// Run one chat request off the async executor: the helper exchange blocks on
@@ -801,11 +779,11 @@ mod tests {
             }))
         })
         .unwrap();
-        assert_eq!(reply["usageSamples"].as_array().unwrap().len(), 2);
-        assert_eq!(reply["usageSamples"][1]["totalTokens"].as_f64(), Some(6.0));
-        assert_eq!(reply["usageSamples"][1]["at"], "2026-01-02T00:00:00Z");
+        assert_eq!(reply["usageSamples"].as_array().unwrap().len(), 1);
+        assert_eq!(reply["usageSamples"][0]["totalTokens"].as_f64(), Some(6.0));
+        assert_eq!(reply["usageSamples"][0]["at"], "2026-01-02T00:00:00Z");
         assert_eq!(reply["usageSamples"][0]["model"], "fixture-model");
-        assert_eq!(reply["partial"], false);
+        assert_eq!(reply["partial"], true);
         assert!(!reply.to_string().contains("secret prompt"));
     }
 

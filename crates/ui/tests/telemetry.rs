@@ -123,6 +123,16 @@ fn alternate_launch_is_fresh_and_preserves_source_permissions() {
     assert_eq!(request["presetId"], "preset-2");
     assert_eq!(request["provider"], "claude");
     assert_eq!(request["cwd"], "/exact/fixture");
+    assert!(request.get("launchId").is_none());
+    let retried = telemetry::alternate_launch_request_with_id(
+        &session,
+        "claude",
+        "preset-2",
+        "launch-attempt-1",
+    );
+    assert_eq!(retried["launchId"], "launch-attempt-1");
+    assert!(retried.get("conversationId").is_none());
+    assert!(retried.get("providerSessionId").is_none());
 }
 
 #[test]
@@ -167,4 +177,54 @@ fn utc_date_filters_include_the_whole_end_day() {
     let filtered =
         telemetry::filter_usage_samples(&samples, &json!({"from":"2026-01-01","to":"2026-01-01"}));
     assert_eq!(filtered.len(), 1);
+}
+
+#[test]
+fn bare_attention_matches_only_a_unique_local_inventory_row() {
+    let local = json!({
+        "key":"local/tmux:hq-012345abcdef", "providerSessionId":"native-local",
+        "route":{"kind":"local"}
+    });
+    let remote = json!({
+        "key":"remote/tmux:hq-012345abcdef", "route":{"kind":"ssh"}
+    });
+    assert_eq!(
+        telemetry::attention_inventory_session(std::slice::from_ref(&local), "hq-012345abcdef"),
+        Some("local/tmux:hq-012345abcdef".into())
+    );
+    assert_eq!(
+        telemetry::attention_inventory_session(
+            std::slice::from_ref(&local),
+            "tmux:hq-012345abcdef"
+        ),
+        Some("local/tmux:hq-012345abcdef".into())
+    );
+    assert_eq!(
+        telemetry::attention_inventory_session(&[local.clone(), remote.clone()], "hq-012345abcdef"),
+        None
+    );
+    assert_eq!(
+        telemetry::attention_inventory_session(&[remote], "hq-012345abcdef"),
+        None
+    );
+    assert_eq!(
+        telemetry::attention_inventory_session(&[local], "native-local"),
+        Some("local/tmux:hq-012345abcdef".into())
+    );
+}
+
+#[test]
+fn alternate_presets_exclude_the_source_provider() {
+    let session = json!({
+        "provider":"codex", "transport":"chat", "hostId":"local", "roeProfile":"gated"
+    });
+    assert!(!telemetry::alternate_preset_compatible_values(
+        &session, "codex", "local", "codex", ""
+    ));
+    assert!(telemetry::alternate_preset_compatible_values(
+        &session, "claude", "local", "claude", ""
+    ));
+    assert!(!telemetry::alternate_preset_compatible_values(
+        &session, "claude", "remote", "claude", ""
+    ));
 }

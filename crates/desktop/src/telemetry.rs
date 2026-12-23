@@ -8,7 +8,12 @@ use serde_json::{Value, json};
 
 use crate::WorkspaceHandle;
 
-const HELPER_TIMEOUT: Duration = Duration::from_secs(45);
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(45);
+
+fn refresh_remaining(deadline: std::time::Instant) -> Option<Duration> {
+    let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+    (!remaining.is_zero()).then_some(remaining)
+}
 
 fn text(value: Option<&Value>, max: usize) -> Option<String> {
     let value = value?.as_str()?.trim();
@@ -36,10 +41,18 @@ fn timestamp(value: Option<&Value>) -> Option<String> {
 
 fn rate_limit(value: Option<Value>) -> Option<Value> {
     let value = value?;
-    if value.get("limited").and_then(Value::as_bool) != Some(true) {
+    let limited = value.get("limited").and_then(Value::as_bool) == Some(true);
+    let resolved = !limited && value.get("resolved").and_then(Value::as_bool) == Some(true);
+    if !limited && !resolved {
         return None;
     }
-    let mut clean = json!({"limited": true});
+    let mut clean = json!({"limited": limited});
+    if resolved {
+        clean["resolved"] = Value::Bool(true);
+    }
+    if let Some(cursor) = value.get("cursor").and_then(Value::as_i64) {
+        clean["cursor"] = json!(cursor);
+    }
     // Helper-controlled detail can contain provider prompts or response text.
     // Keep only the fixed metadata needed by the inbox.
     if let Some(confidence) = text(value.get("confidence"), 20)
@@ -63,10 +76,8 @@ fn launch_route(value: Option<&Value>) -> Value {
             let target = value
                 .and_then(|route| route.get("target"))
                 .and_then(|target| text(Some(target), 500));
-            let port = value
-                .and_then(|route| route.get("port"))
-                .and_then(Value::as_u64)
-                .and_then(|port| u16::try_from(port).ok());
+            let port =
+                agentc2_core::workspace_store::host_port(value.and_then(|route| route.get("port")));
             match (target, port) {
                 (Some(target), Some(port)) => json!({"kind":"ssh", "target":target, "port":port}),
                 _ => Value::Null,
@@ -128,22 +139,93 @@ fn sample_identity(sample: &Value) -> String {
     .unwrap_or_default()
 }
 
-/// Keep explicit historical evidence when a bounded Rust history reply is
-/// empty or only partially overlaps it. Rust wins for the same sample identity,
-/// so overlapping evidence is not counted twice.
+fn sample_event_id(sample: &Value) -> Option<&str> {
+    sample
+        .get("eventId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+}
+
+fn clean_event_id(value: Option<&Value>) -> Option<String> {
+    let id = text(value, 100)?;
+    let digits = id.strip_prefix("chat:")?.to_owned();
+    (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())).then_some(id)
+}
+
+/// Stable event IDs win. Within one source, ID-less samples are deduplicated
+/// only when the complete records are identical; across sources, the legacy
+/// timestamp/model/project fallback still permits corrected metrics to replace
+/// an older explicit sample without merging distinct ID-bearing events.
 fn merge_usage_samples(explicit: &[Value], history: &[Value]) -> Vec<Value> {
-    let mut merged = Vec::new();
-    let mut positions = BTreeMap::new();
-    for sample in explicit.iter().chain(history) {
-        let identity = sample_identity(sample);
-        if let Some(index) = positions.get(&identity) {
-            merged[*index] = sample.clone();
+    let mut merged: Vec<(usize, Value)> = Vec::new();
+    for (source, sample) in explicit
+        .iter()
+        .map(|sample| (0, sample))
+        .chain(history.iter().map(|sample| (1, sample)))
+    {
+        let event_id = sample_event_id(sample);
+        let position = merged.iter().position(|(old_source, old)| {
+            let old_event_id = sample_event_id(old);
+            match (event_id, old_event_id) {
+                (Some(left), Some(right)) => left == right,
+                _ if *old_source == source => {
+                    event_id.is_none() && old_event_id.is_none() && old == sample
+                }
+                _ => sample_identity(sample) == sample_identity(old),
+            }
+        });
+        if let Some(index) = position {
+            merged[index] = (source, sample.clone());
         } else {
-            positions.insert(identity, merged.len());
-            merged.push(sample.clone());
+            merged.push((source, sample.clone()));
         }
     }
-    merged
+    merged.into_iter().map(|(_, sample)| sample).collect()
+}
+
+fn rate_limit_cursor(value: &Value) -> Option<i64> {
+    value.get("cursor").and_then(Value::as_i64)
+}
+
+fn rate_limit_timestamp(value: &Value) -> Option<&str> {
+    value.get("at").and_then(Value::as_str)
+}
+
+fn newer_rate_limit(incoming: &Value, existing: &Value) -> bool {
+    match (rate_limit_cursor(incoming), rate_limit_cursor(existing)) {
+        (Some(incoming), Some(existing)) => incoming > existing,
+        (Some(_), None)
+            if incoming.get("resolved").and_then(Value::as_bool) == Some(true)
+                && existing.get("limited").and_then(Value::as_bool) == Some(true)
+                && rate_limit_timestamp(existing).is_none() =>
+        {
+            true
+        }
+        _ => match (
+            rate_limit_timestamp(incoming),
+            rate_limit_timestamp(existing),
+        ) {
+            (Some(incoming), Some(existing)) => incoming > existing,
+            _ => false,
+        },
+    }
+}
+
+/// Unknown ordering is not recovery. Keep the existing state unless the
+/// incoming fixed envelope has positive cursor/timestamp evidence of being newer.
+fn merge_rate_limit(existing: Option<Value>, incoming: Option<Value>) -> Option<Value> {
+    let existing = existing.filter(Value::is_object);
+    let incoming = incoming.filter(Value::is_object);
+    match (existing, incoming) {
+        (Some(existing), Some(incoming)) => {
+            if newer_rate_limit(&incoming, &existing) {
+                Some(incoming)
+            } else {
+                Some(existing)
+            }
+        }
+        (existing, incoming) => existing.or(incoming),
+    }
 }
 
 fn apply_usage_history(session: &mut Value, history: &Value) {
@@ -153,8 +235,26 @@ fn apply_usage_history(session: &mut Value, history: &Value) {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    session["usageSamples"] = Value::Array(merge_usage_samples(&explicit, &history_samples));
-    if let Some(clean) = rate_limit(history.get("rateLimit").cloned()) {
+    let stable_history = history_samples
+        .iter()
+        .any(|sample| sample_event_id(sample).is_some());
+    let samples = if stable_history {
+        if !explicit.is_empty() && explicit != history_samples {
+            session["partial"] = Value::Bool(true);
+        }
+        history_samples.clone()
+    } else {
+        merge_usage_samples(&explicit, &history_samples)
+    };
+    session["usageSamples"] = Value::Array(samples);
+    let existing_rate = session.get("rateLimit").cloned().or_else(|| {
+        session
+            .get("telemetry")
+            .and_then(|telemetry| telemetry.get("rateLimit"))
+            .cloned()
+    });
+    let incoming_rate = rate_limit(history.get("rateLimit").cloned());
+    if let Some(clean) = merge_rate_limit(existing_rate, incoming_rate) {
         if session.get("telemetry").is_some_and(Value::is_object) {
             session["telemetry"]["rateLimit"] = clean.clone();
         }
@@ -194,17 +294,42 @@ fn reconcile_sessions(sessions: Vec<Value>) -> Vec<Value> {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            let samples = merge_usage_samples(&existing_samples, &incoming_samples);
-            let partial = existing.get("partial").and_then(Value::as_bool) == Some(true)
-                || incoming.get("partial").and_then(Value::as_bool) == Some(true);
-            let existing_rate = existing.get("rateLimit").cloned().unwrap_or(Value::Null);
-            let incoming_rate = incoming.get("rateLimit").cloned().unwrap_or(Value::Null);
-            let rate_limit = if existing_rate.get("limited").and_then(Value::as_bool) == Some(true)
-            {
-                existing_rate
+            let existing_chat = existing.get("transport").and_then(Value::as_str) == Some("chat");
+            let incoming_chat = incoming.get("transport").and_then(Value::as_str) == Some("chat");
+            let (samples, discarded_alternative, fallback) = if incoming_chat {
+                if incoming_samples.is_empty() && !existing_samples.is_empty() {
+                    (existing_samples.clone(), false, true)
+                } else {
+                    (
+                        incoming_samples.clone(),
+                        !existing_samples.is_empty() && existing_samples != incoming_samples,
+                        false,
+                    )
+                }
+            } else if existing_chat {
+                if existing_samples.is_empty() && !incoming_samples.is_empty() {
+                    (incoming_samples.clone(), false, true)
+                } else {
+                    (
+                        existing_samples.clone(),
+                        !incoming_samples.is_empty() && incoming_samples != existing_samples,
+                        false,
+                    )
+                }
             } else {
-                incoming_rate
+                (
+                    merge_usage_samples(&existing_samples, &incoming_samples),
+                    false,
+                    false,
+                )
             };
+            let partial = existing.get("partial").and_then(Value::as_bool) == Some(true)
+                || incoming.get("partial").and_then(Value::as_bool) == Some(true)
+                || discarded_alternative
+                || fallback;
+            let existing_rate = existing.get("rateLimit").cloned();
+            let incoming_rate = incoming.get("rateLimit").cloned();
+            let rate_limit = merge_rate_limit(existing_rate, incoming_rate).unwrap_or(Value::Null);
             let known_cwd = |value: &Value| value.as_str().is_some_and(|cwd| !cwd.is_empty());
             let existing_cwd = existing.get("launchCwd").cloned().unwrap_or(Value::Null);
             let incoming_cwd = incoming.get("launchCwd").cloned().unwrap_or(Value::Null);
@@ -269,6 +394,9 @@ fn usage_sample(value: &Value, provider: &str) -> Option<Value> {
     if sample["project"].is_null() {
         sample.as_object_mut()?.remove("project");
     }
+    if let Some(event_id) = clean_event_id(value.get("eventId")) {
+        sample["eventId"] = json!(event_id);
+    }
     Some(sample)
 }
 
@@ -313,14 +441,32 @@ fn whitelist_session(host_id: &str, host_name: &str, session: &Value) -> Option<
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        rate_limit(
-            agentc2_host::telemetry::rate_limit_from_items(&events)
-                .or_else(|| telemetry.get("rateLimit").cloned()),
-        )
+        let event_rate = rate_limit(agentc2_host::telemetry::rate_limit_from_chat_events(
+            &events,
+        ));
+        let telemetry_rate = rate_limit(telemetry.get("rateLimit").cloned());
+        merge_rate_limit(telemetry_rate, event_rate)
     } else {
         // Terminal output is only a heuristic. Do not promote it to a
         // confirmed provider rate limit at the IPC boundary.
-        rate_limit(telemetry.get("rateLimit").cloned())
+        let existing = rate_limit(telemetry.get("rateLimit").cloned());
+        if existing.is_some() {
+            existing
+        } else {
+            let inferred = agentc2_core::attention::classify(
+                "terminal",
+                "",
+                None,
+                session
+                    .get("outputTail")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            )
+            .is_some_and(|signal| {
+                signal.detail == agentc2_core::attention::RATE_LIMIT_INFERRED_DETAIL
+            });
+            inferred.then(|| json!({"limited": true, "confidence": "inferred"}))
+        }
     };
     partial |= samples.iter().any(|sample| sample["partial"] == true);
     Some(json!({
@@ -379,16 +525,30 @@ pub(super) async fn telemetry_snapshot(
     let local_home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let mut sessions = Vec::new();
     let mut partial = false;
-    for host in hosts.iter().take(30) {
+    let deadline = std::time::Instant::now() + REFRESH_TIMEOUT;
+    'hosts: for host in hosts.iter().take(30) {
         if host.get("enabled").and_then(Value::as_bool) != Some(true) {
             continue;
         }
+        let Some(remaining) = refresh_remaining(deadline) else {
+            partial = true;
+            break;
+        };
         let Some(host_id) = text(host.get("id"), 80) else {
             continue;
         };
         let host_name = text(host.get("name"), 100).unwrap_or_else(|| host_id.clone());
         let target = text(host.get("target"), 500).unwrap_or_default();
-        let port = host.get("port").and_then(Value::as_u64).unwrap_or(22);
+        let port = match host.get("port") {
+            Some(value) => {
+                let Some(port) = agentc2_core::workspace_store::host_port(Some(value)) else {
+                    partial = true;
+                    continue;
+                };
+                u64::from(port)
+            }
+            None => 22,
+        };
         let local = target.is_empty() || host.get("kind").and_then(Value::as_str) == Some("local");
         let route = if local {
             json!({"kind": "local"})
@@ -424,7 +584,7 @@ pub(super) async fn telemetry_snapshot(
         let response = tauri::async_runtime::spawn_blocking(move || {
             agentc2_host::chat_remote::run(
                 &invocation,
-                HELPER_TIMEOUT,
+                remaining,
                 "Provider telemetry request failed",
                 |_| {},
             )
@@ -439,6 +599,10 @@ pub(super) async fn telemetry_snapshot(
                     .into_iter()
                     .flatten()
                 {
+                    if refresh_remaining(deadline).is_none() {
+                        partial = true;
+                        break 'hosts;
+                    }
                     let mut session = session.clone();
                     session["route"] = route.clone();
                     let non_chat = session.get("transport").and_then(Value::as_str) != Some("chat");
@@ -464,8 +628,16 @@ pub(super) async fn telemetry_snapshot(
                         && let Some((provider, session_id)) = telemetry_identity(&session)
                         && matches!(provider.as_str(), "codex" | "claude")
                     {
+                        let Some(remaining) = refresh_remaining(deadline) else {
+                            partial = true;
+                            break 'hosts;
+                        };
                         let history = tauri::async_runtime::spawn_blocking(move || {
-                            agentc2_host::telemetry_remote::local_history(&provider, &session_id)
+                            agentc2_host::telemetry_remote::local_history_with_timeout(
+                                &provider,
+                                &session_id,
+                                remaining,
+                            )
                         })
                         .await;
                         match history {
@@ -491,12 +663,17 @@ pub(super) async fn telemetry_snapshot(
                             let history_target = target.clone();
                             let history_port =
                                 u16::try_from(port).map_err(|_| "Invalid SSH port")?;
+                            let Some(remaining) = refresh_remaining(deadline) else {
+                                partial = true;
+                                break 'hosts;
+                            };
                             let history = tauri::async_runtime::spawn_blocking(move || {
-                                agentc2_host::telemetry_remote::history(
+                                agentc2_host::telemetry_remote::history_with_timeout(
                                     &history_target,
                                     history_port,
                                     &provider,
                                     &session_id,
+                                    remaining,
                                 )
                             })
                             .await;
@@ -530,8 +707,16 @@ pub(super) async fn telemetry_snapshot(
                             && let Some(chat_id) = chat_id
                         {
                             let history_host = chat_host.clone();
+                            let Some(remaining) = refresh_remaining(deadline) else {
+                                partial = true;
+                                break 'hosts;
+                            };
                             let history = tauri::async_runtime::spawn_blocking(move || {
-                                super::chat_connect::usage_history(history_host, chat_id)
+                                super::chat_connect::usage_history_with_timeout(
+                                    history_host,
+                                    chat_id,
+                                    remaining,
+                                )
                             })
                             .await;
                             match history {
@@ -568,7 +753,7 @@ mod tests {
             "key": "tmux:one", "provider": "codex", "cwd": "/fixture",
             "transport": "chat", "providerSessionId": "native", "roeProfile": "gated",
             "usageSamples": [{"at":"2026-01-01T00:00:00Z", "totalTokens": f64::MAX,
-                "costUsd": f64::MAX, "transcript": "secret"}],
+                "costUsd": f64::MAX, "transcript": "secret", "eventId":"secret event"}],
             "outputTail": "secret prompt", "events": [{"secret": "receipt"}],
             "telemetry": {"sampledAt": "2026-01-01T00:00:00Z", "totalTokens": f64::MAX,
                 "costUsd": f64::MAX, "transcript": "secret"}
@@ -581,6 +766,7 @@ mod tests {
         assert_eq!(row["usageSamples"][0]["costUsd"], Value::Null);
         assert_eq!(row["usageSamples"][0]["model"], "unknown");
         assert!(row["usageSamples"][0].get("transcript").is_none());
+        assert!(row["usageSamples"][0].get("eventId").is_none());
         let metadata = metadata_projects(Some(&json!({
             "local/tmux:one": {"project": "/fixture", "notes": "secret prompt"}
         })));
@@ -646,6 +832,21 @@ mod tests {
         assert_eq!(row["rateLimit"]["limited"], true);
         assert!(row["rateLimit"].get("detail").is_none());
         assert!(!row.to_string().contains("secret prompt"));
+    }
+
+    #[test]
+    fn recovered_chat_events_clear_an_unversioned_active_alert() {
+        let session = json!({
+            "key":"tmux:recovered", "provider":"codex", "transport":"chat",
+            "events":[
+                {"sequence":1,"type":"error","data":{"code":"rate_limit"}},
+                {"sequence":2,"type":"turn.completed","data":{"outcome":"completed"}}
+            ],
+            "telemetry":{"rateLimit":{"limited":true,"confidence":"confirmed"}}
+        });
+        let row = whitelist_session("local", "Local", &session).unwrap();
+        assert_eq!(row["rateLimit"]["limited"], false);
+        assert_eq!(row["rateLimit"]["resolved"], true);
     }
 
     #[test]
@@ -778,5 +979,139 @@ mod tests {
             "events": [{"type": "failure", "code": "rate_limit"}]
         });
         assert!(whitelist_session("local", "Local", &output_only).unwrap()["rateLimit"].is_null());
+    }
+
+    #[test]
+    fn terminal_output_infers_only_rate_limit_text() {
+        let limited = json!({
+            "key":"tmux:limited", "provider":"terminal", "transport":"terminal",
+            "outputTail":"provider returned HTTP 429"
+        });
+        let row = whitelist_session("local", "Local", &limited).unwrap();
+        assert_eq!(row["rateLimit"]["limited"], true);
+        assert_eq!(row["rateLimit"]["confidence"], "inferred");
+        assert!(row.get("outputTail").is_none());
+
+        let ordinary = json!({
+            "key":"tmux:plain", "provider":"terminal", "transport":"terminal",
+            "outputTail":"ordinary output"
+        });
+        assert!(whitelist_session("local", "Local", &ordinary).unwrap()["rateLimit"].is_null());
+        let exit = json!({
+            "key":"tmux:exit", "provider":"terminal", "transport":"terminal",
+            "outputTail":"Process exited with code 429."
+        });
+        let row = whitelist_session("local", "Local", &exit).unwrap();
+        assert!(row["rateLimit"].get("confidence").and_then(Value::as_str) != Some("confirmed"));
+    }
+
+    #[test]
+    fn numeric_string_ssh_ports_are_not_silently_replaced() {
+        let route = launch_route(Some(&json!({"kind":"ssh","target":"remote","port":"2222"})));
+        assert_eq!(route["port"], 2222);
+        assert!(
+            launch_route(Some(&json!({"kind":"ssh","target":"remote","port":"bad"}))).is_null()
+        );
+    }
+
+    #[test]
+    fn same_millisecond_event_ids_and_legacy_fallback_are_distinct() {
+        let first =
+            json!({"eventId":"chat:1","at":"2026-01-01T00:00:00.000Z","model":"m","totalTokens":5});
+        let second =
+            json!({"eventId":"chat:2","at":"2026-01-01T00:00:00.000Z","model":"m","totalTokens":7});
+        let corrected =
+            json!({"eventId":"chat:1","at":"2026-01-01T00:00:00.000Z","model":"m","totalTokens":9});
+        let merged = merge_usage_samples(&[first.clone(), second.clone()], &[corrected]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0]["totalTokens"], 9.0);
+        assert_eq!(merged[1]["totalTokens"], 7.0);
+
+        let legacy_a = json!({"at":"2026-01-01T00:00:00.000Z","model":"m","totalTokens":5});
+        let legacy_b = json!({"at":"2026-01-01T00:00:00.000Z","model":"m","totalTokens":7});
+        assert_eq!(merge_usage_samples(&[legacy_a, legacy_b], &[]).len(), 2);
+    }
+
+    #[test]
+    fn newer_recovery_clears_but_unknown_order_keeps_active_alert() {
+        let active = json!({"limited":true,"cursor":4});
+        let recovered = json!({"limited":false,"resolved":true,"cursor":5});
+        assert_eq!(
+            merge_rate_limit(Some(active.clone()), Some(recovered.clone())).unwrap()["resolved"],
+            true
+        );
+        assert_eq!(
+            merge_rate_limit(
+                Some(active.clone()),
+                Some(json!({"limited":false,"resolved":true,"cursor":3}))
+            )
+            .unwrap()["limited"],
+            true
+        );
+        assert_eq!(
+            merge_rate_limit(Some(json!({"limited":true})), Some(recovered)).unwrap()["resolved"],
+            true
+        );
+        assert_eq!(
+            merge_rate_limit(
+                Some(json!({"limited":true})),
+                Some(json!({"limited":false,"resolved":true}))
+            )
+            .unwrap()["limited"],
+            true
+        );
+    }
+
+    #[test]
+    fn overlapping_rollout_and_chat_series_choose_one_authoritative_series() {
+        let provider = whitelist_session(
+            "local",
+            "Local",
+            &json!({
+                "key":"codex:native", "provider":"codex", "id":"native", "kind":"conversation", "transport":"terminal",
+                "usageSamples":[
+                    {"at":"2026-01-01T00:00:00.001Z","model":"fixture","totalTokens":5},
+                    {"at":"2025-12-31T00:00:00Z","model":"fixture","totalTokens":13}
+                ]
+            }),
+        )
+        .unwrap();
+        let chat = whitelist_session(
+            "local",
+            "Local",
+            &json!({
+                "key":"tmux:managed", "provider":"codex", "providerSessionId":"native", "transport":"chat",
+                "usageSamples":[
+                    {"at":"2026-01-01T00:00:00.000Z","model":"fixture","totalTokens":5},
+                    {"at":"2026-01-02T00:00:00Z","model":"fixture","totalTokens":8}
+                ]
+            }),
+        )
+        .unwrap();
+        let rows = reconcile_sessions(vec![provider, chat]);
+        assert_eq!(rows.len(), 1);
+        let samples = rows[0]["usageSamples"].as_array().unwrap();
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0]["totalTokens"], 5.0);
+        assert_eq!(samples[1]["totalTokens"], 8.0);
+        assert!(!samples.iter().any(|sample| sample["totalTokens"] == 13.0));
+        assert_eq!(rows[0]["partial"], true);
+    }
+
+    #[test]
+    fn stable_chat_history_replaces_overlapping_explicit_series() {
+        let mut session = json!({
+            "usageSamples":[{"at":"2026-01-01T00:00:00.000Z","model":"m","totalTokens":5}],
+            "telemetry":{}
+        });
+        apply_usage_history(
+            &mut session,
+            &json!({"usageSamples":[
+                {"eventId":"chat:1","at":"2026-01-01T00:00:00.000Z","model":"m","totalTokens":5},
+                {"eventId":"chat:2","at":"2026-01-01T00:00:00.000Z","model":"m","totalTokens":7}
+            ]}),
+        );
+        assert_eq!(session["usageSamples"].as_array().unwrap().len(), 2);
+        assert_eq!(session["partial"], true);
     }
 }

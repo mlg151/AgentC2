@@ -671,38 +671,132 @@ fn rate_limit_text(value: Option<&Value>) -> bool {
 /// Classify raw v1 chat journal events before transcript filtering. Only the
 /// fixed alert envelope leaves the host; provider error and turn text does not.
 pub fn rate_limit_from_chat_events(items: &[Value]) -> Option<Value> {
-    let mut inferred = false;
-    for item in items {
-        let Some(kind) = item.get("type").and_then(Value::as_str) else {
-            continue;
-        };
+    let mut ordered = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            (
+                item.get("sequence")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(index as i64),
+                index,
+                item,
+            )
+        })
+        .collect::<Vec<_>>();
+    ordered.sort_by_key(|(sequence, index, _)| (*sequence, *index));
+    let mut current: Option<(i64, Value)> = None;
+    for (sequence, _, item) in ordered {
+        let kind = item.get("type").and_then(Value::as_str);
         let data = item.get("data").and_then(Value::as_object);
-        match kind {
-            "error" => {
-                if rate_limit_code(data.and_then(|data| data.get("code"))) {
-                    return Some(json!({"limited": true, "confidence": "confirmed"}));
-                }
-                inferred |= rate_limit_text(data.and_then(|data| data.get("message")));
-            }
-            "turn.completed"
+        let inferred = match kind {
+            Some("error") => rate_limit_text(data.and_then(|data| data.get("message"))),
+            Some("turn.completed")
                 if data
                     .and_then(|data| data.get("outcome"))
                     .and_then(Value::as_str)
                     == Some("failed") =>
             {
-                inferred |= rate_limit_text(data.and_then(|data| data.get("detail")));
+                rate_limit_text(data.and_then(|data| data.get("detail")))
             }
-            _ => {}
+            _ => false,
+        };
+        let timestamp = item
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .or_else(|| data.and_then(|data| data.get("at")).and_then(Value::as_str));
+        let with_timestamp = |mut alert: Value| {
+            if let Some(timestamp) = timestamp {
+                alert["at"] = json!(timestamp);
+            }
+            alert
+        };
+        if let Some(mut found) = rate_limit_from_items(std::slice::from_ref(item))
+            && found.get("limited").and_then(Value::as_bool) == Some(true)
+        {
+            found["confidence"] = json!(if inferred { "inferred" } else { "confirmed" });
+            current = Some((sequence, with_timestamp(found)));
+        }
+        if kind == Some("error") && rate_limit_code(data.and_then(|data| data.get("code"))) {
+            current = Some((
+                sequence,
+                with_timestamp(json!({"limited": true, "confidence": "confirmed"})),
+            ));
+        } else if inferred && matches!(kind, Some("error" | "turn.completed")) {
+            current = Some((
+                sequence,
+                with_timestamp(json!({"limited": true, "confidence": "inferred"})),
+            ));
+        }
+        if kind == Some("turn.completed")
+            && data
+                .and_then(|data| data.get("outcome"))
+                .and_then(Value::as_str)
+                == Some("completed")
+            && let Some((alert_sequence, alert)) = current.as_mut()
+            && sequence >= *alert_sequence
+        {
+            *alert = with_timestamp(json!({"limited": false, "resolved": true}));
+            *alert_sequence = sequence;
         }
     }
-    if let Some(mut result) = rate_limit_from_items(items) {
-        result["confidence"] = json!(if inferred { "inferred" } else { "confirmed" });
-        Some(result)
-    } else if inferred {
-        Some(json!({"limited": true, "confidence": "inferred"}))
-    } else {
-        None
+    current.map(|(sequence, mut alert)| {
+        alert["cursor"] = json!(sequence);
+        alert
+    })
+}
+
+/// Reduce a v1 worker history on the execution host. Only bounded usage
+/// samples, model provenance, and the fixed rate-limit envelope are returned.
+pub fn chat_usage_history<F>(first: &Value, mut fetch: F) -> Result<Value, String>
+where
+    F: FnMut(i64, u16) -> Result<Value, String>,
+{
+    let latest = first["latestCursor"]
+        .as_i64()
+        .ok_or_else(|| "Invalid chat cursor".to_string())?;
+    let session = &first["session"];
+    let mut rate_events = Vec::new();
+    let history = agentc2_core::telemetry::collect_usage_history(latest, |after, limit| {
+        let page = fetch(after, limit)?;
+        if let Some(events) = page.get("events").and_then(Value::as_array) {
+            rate_events.extend(
+                events
+                    .iter()
+                    .filter(|event| {
+                        matches!(
+                            event.get("type").and_then(Value::as_str),
+                            Some("error" | "turn.completed")
+                        ) || rate_limit_from_items(std::slice::from_ref(*event)).is_some()
+                    })
+                    .cloned(),
+            );
+        }
+        Ok::<_, String>(page)
+    })?;
+    let complete = history.complete;
+    let mut rate_limit = rate_limit_from_chat_events(&rate_events);
+    if !complete
+        && rate_limit
+            .as_ref()
+            .is_some_and(|alert| alert.get("resolved").and_then(Value::as_bool) == Some(true))
+    {
+        let cursor = rate_limit
+            .as_ref()
+            .and_then(|alert| alert.get("cursor"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        rate_limit = Some(json!({"limited": true, "confidence": "unknown", "cursor": cursor}));
     }
+    let page = json!({"usageModels": history.models, "mixedModels": history.mixed_models});
+    let chat = json!({"provider": session["provider"], "model": session["model"], "providerSessionId": session["providerSessionId"], "baselineRequired": true});
+    let samples =
+        agentc2_core::telemetry::chat_usage_samples(&history.events, &chat, &page, complete)
+            .iter()
+            .map(agentc2_core::telemetry::usage_sample_summary)
+            .collect::<Vec<_>>();
+    let partial = !complete || samples.iter().any(|sample| sample["partial"] == true);
+    Ok(json!({"usageSamples": samples, "partial": partial, "rateLimit": rate_limit}))
 }
 
 fn single_usage_sample(item: &Value, provider: &str) -> Option<Value> {
@@ -900,14 +994,40 @@ fn single_usage_sample(item: &Value, provider: &str) -> Option<Value> {
 /// tail-truncation as `partial = true` without zero-filling unknown components.
 pub fn usage_samples(items: &[Value], provider: &str) -> (Vec<Value>, bool) {
     let mut samples = Vec::new();
-    let mut seen_messages = std::collections::HashSet::new();
+    let mut best_messages: std::collections::HashMap<String, (f64, usize)> =
+        std::collections::HashMap::new();
+    for (index, item) in items.iter().enumerate() {
+        if item.get("type").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(id) = item
+            .get("message")
+            .and_then(Value::as_object)
+            .and_then(|message| message.get("id"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let score = single_usage_sample(item, provider)
+            .and_then(|sample| sample["totalTokens"].as_f64())
+            .unwrap_or(f64::NEG_INFINITY);
+        best_messages
+            .entry(id.to_owned())
+            .and_modify(|(best, best_index)| {
+                if score >= *best {
+                    *best = score;
+                    *best_index = index;
+                }
+            })
+            .or_insert((score, index));
+    }
     let mut previous_total: Option<f64> = None;
     let mut previous_cost: Option<f64> = None;
     let mut cost_baseline_unknown = false;
     let mut token_baseline_unknown = false;
     let mut partial = false;
 
-    for item in items {
+    for (index, item) in items.iter().enumerate() {
         let Some(item_map) = item.as_object() else {
             continue;
         };
@@ -938,7 +1058,7 @@ pub fn usage_samples(items: &[Value], provider: &str) -> (Vec<Value>, bool) {
                 partial = true;
                 continue;
             };
-            if cost_baseline_unknown {
+            if cost_baseline_unknown || previous_cost.is_none() {
                 previous_cost = Some(cost);
                 cost_baseline_unknown = false;
                 partial = true;
@@ -965,7 +1085,6 @@ pub fn usage_samples(items: &[Value], provider: &str) -> (Vec<Value>, bool) {
             continue;
         }
 
-        let mut has_last = false;
         let mut total = None;
         if kind == Some("event_msg") {
             let info = item_map
@@ -977,11 +1096,9 @@ pub fn usage_samples(items: &[Value], provider: &str) -> (Vec<Value>, bool) {
                 .and_then(|info| info.get("total_token_usage"))
                 .and_then(Value::as_object)
                 .and_then(|total| number(total.get("total_tokens")));
-            has_last = info
-                .and_then(|info| info.get("last_token_usage"))
-                .and_then(Value::as_object)
-                .is_some_and(|usage| !usage.is_empty());
-            if !has_last && total.is_none() {
+            if total.is_none() {
+                // `last_token_usage` can be repeated by rate-limit updates. It
+                // is not evidence of new tokens without a cumulative change.
                 previous_total = None;
                 token_baseline_unknown = true;
                 partial = true;
@@ -997,41 +1114,33 @@ pub fn usage_samples(items: &[Value], provider: &str) -> (Vec<Value>, bool) {
                 .and_then(Value::as_object)
                 .and_then(|message| message.get("id"))
                 .and_then(Value::as_str)
-            && !seen_messages.insert(id.to_owned())
+            && best_messages
+                .get(id)
+                .is_some_and(|(_, best_index)| *best_index != index)
         {
             continue;
         }
         if kind == Some("event_msg") {
-            if !has_last {
-                if token_baseline_unknown {
-                    previous_total = total;
-                    token_baseline_unknown = false;
-                    partial = true;
-                    continue;
-                }
-                if previous_total
-                    .is_some_and(|previous| total.is_some_and(|total| total < previous))
-                {
-                    previous_total = total;
-                    partial = true;
-                    continue;
-                }
-                let old = previous_total;
-                let delta = total.unwrap_or(0.0) - old.unwrap_or(0.0);
-                previous_total = total;
-                if delta <= 0.0 {
-                    continue;
-                }
-                sample["inputTokens"] = Value::Null;
-                sample["outputTokens"] = Value::Null;
-                sample["totalTokens"] = json!(delta);
-            } else if total.is_some() {
-                previous_total = total;
+            let total = total.unwrap();
+            if token_baseline_unknown || previous_total.is_none() {
+                previous_total = Some(total);
                 token_baseline_unknown = false;
-            } else {
-                token_baseline_unknown = true;
                 partial = true;
+                continue;
             }
+            let old = previous_total.unwrap();
+            previous_total = Some(total);
+            if total < old {
+                partial = true;
+                continue;
+            }
+            let delta = total - old;
+            if delta <= 0.0 {
+                continue;
+            }
+            sample["inputTokens"] = Value::Null;
+            sample["outputTokens"] = Value::Null;
+            sample["totalTokens"] = json!(delta);
         }
         samples.push(sample);
     }

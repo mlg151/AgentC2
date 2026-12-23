@@ -24,9 +24,10 @@ fn non_object_jsonl_preserves_an_unknown_interval() {
     let samples = result["usageSamples"].as_array().unwrap();
     assert_eq!(
         samples.len(),
-        2,
-        "the gap must discard the post-gap baseline delta"
+        1,
+        "both sides of the gap establish baselines; only the later delta is new"
     );
+    assert_eq!(samples[0]["costUsd"], 5.0);
     assert!(samples.iter().all(|sample| sample["partial"] == true));
     assert_eq!(result["partial"], true);
 }
@@ -41,10 +42,50 @@ fn untimestamped_cost_intervals_stay_partial_and_do_not_become_baselines() {
     ];
     let (samples, partial) = usage_samples(&items, "claude");
     assert!(partial);
-    assert_eq!(samples.len(), 2);
+    assert_eq!(samples.len(), 1);
     assert_eq!(samples[0]["costUsd"], 10.0);
-    assert_eq!(samples[1]["costUsd"], 10.0);
     assert!(samples.iter().all(|sample| sample["partial"] == true));
+}
+
+#[test]
+fn host_chat_history_never_returns_transcript_or_provider_text() {
+    let first = json!({
+        "latestCursor":5,
+        "session":{"provider":"claude","model":"fixture","providerSessionId":"native"}
+    });
+    let page = json!({
+        "cursor":5, "retainedFrom":1.0,
+        "events":[
+            {"sequence":1,"type":"usage.updated","timestamp":"2026-01-01T00:00:00Z","data":{"totalTokens":100}},
+            {"sequence":2,"type":"usage.updated","timestamp":"2026-01-01T00:01:00Z","data":{"totalTokens":130}},
+            {"sequence":3,"type":"message.completed","data":{"text":"secret prompt body"}},
+            {"sequence":4,"type":"error","timestamp":"2026-01-01T00:02:00Z","data":{"code":"rate_limit","message":"secret provider detail"}},
+            {"sequence":5,"type":"turn.completed","timestamp":"2026-01-01T00:03:00Z","data":{"outcome":"completed","detail":"secret turn detail"}}
+        ]
+    });
+    let result =
+        agentc2_host::telemetry::chat_usage_history(&first, |_, _| Ok::<_, String>(page.clone()))
+            .unwrap();
+    assert_eq!(result["usageSamples"].as_array().unwrap().len(), 1);
+    assert_eq!(result["usageSamples"][0]["totalTokens"], 30.0);
+    assert_eq!(result["usageSamples"][0]["eventId"], "chat:2");
+    assert_eq!(result["rateLimit"]["resolved"], true);
+    let encoded = result.to_string();
+    assert!(!encoded.contains("secret prompt body"));
+    assert!(!encoded.contains("secret provider detail"));
+    assert!(!encoded.contains("secret turn detail"));
+}
+
+#[test]
+fn first_cumulative_cost_is_a_baseline_not_new_spend() {
+    let items = vec![
+        json!({"type":"cost-state","timestamp":"2026-01-01T00:00:00Z","hasUnknownModelCost":false,"totalCostUSD":10}),
+        json!({"type":"cost-state","timestamp":"2026-01-01T00:01:00Z","hasUnknownModelCost":false,"totalCostUSD":15}),
+    ];
+    let (samples, partial) = usage_samples(&items, "claude");
+    assert!(partial);
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0]["costUsd"], 5.0);
 }
 
 #[test]
@@ -167,4 +208,66 @@ fn raw_v1_chat_rate_limits_are_classified_without_provider_text() {
         "data":{"code":"upstream_1429", "message":"request 1429 timed out"}
     })];
     assert!(agentc2_host::telemetry::rate_limit_from_chat_events(&events).is_none());
+}
+
+#[test]
+fn later_success_resolves_an_older_chat_rate_limit() {
+    let events = vec![
+        json!({
+            "sequence": 8, "type":"turn.completed", "timestamp":"2026-01-01T00:02:00Z",
+            "data":{"outcome":"completed"}
+        }),
+        json!({
+            "sequence": 3, "type":"error", "timestamp":"2026-01-01T00:01:00Z",
+            "data":{"code":"rate_limit", "message":"secret"}
+        }),
+    ];
+    let alert = agentc2_host::telemetry::rate_limit_from_chat_events(&events).unwrap();
+    assert_eq!(alert["limited"], false);
+    assert_eq!(alert["resolved"], true);
+    assert_eq!(alert["cursor"], 8);
+    assert!(!alert.to_string().contains("secret"));
+}
+
+#[test]
+fn codex_rate_limit_updates_do_not_recount_last_usage() {
+    let event = |at: &str, total: u64| {
+        json!({
+            "type":"event_msg", "timestamp":at,
+            "payload":{"type":"token_count","info":{
+                "last_token_usage":{"input_tokens":100,"output_tokens":0},
+                "total_token_usage":{"total_tokens":total}
+            }}
+        })
+    };
+    let items = vec![
+        event("2026-01-01T00:00:00Z", 1_000),
+        event("2026-01-01T00:00:01Z", 1_000),
+        event("2026-01-01T00:00:02Z", 1_100),
+    ];
+    let (samples, partial) = usage_samples(&items, "codex");
+    assert!(partial, "the first cumulative value is a baseline");
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0]["totalTokens"], 100.0);
+}
+
+#[test]
+fn claude_history_uses_the_most_complete_repeated_message() {
+    let item = |at: &str, input: u64, output: u64| {
+        json!({
+            "type":"assistant", "timestamp":at,
+            "message":{"id":"message-1","usage":{
+                "input_tokens":input,"output_tokens":output,
+                "cache_creation_input_tokens":0,"cache_read_input_tokens":0
+            }}
+        })
+    };
+    let items = vec![
+        item("2026-01-01T00:00:00Z", 100, 50),
+        item("2026-01-01T00:00:01Z", 200, 60),
+    ];
+    let (samples, _) = usage_samples(&items, "claude");
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0]["totalTokens"], 260.0);
+    assert_eq!(samples[0]["at"], "2026-01-01T00:00:01.000Z");
 }

@@ -83,8 +83,12 @@ fn local_invocation(payload: &Value) -> Result<Invocation, String> {
     }
 }
 
-fn history_result(invocation: &Invocation, unavailable: &str) -> Result<Value, String> {
-    let output = run_output(invocation, Duration::from_secs(45), unavailable, |_| {})
+fn history_result_with_timeout(
+    invocation: &Invocation,
+    unavailable: &str,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let output = run_output(invocation, timeout, unavailable, |_| {})
         .map_err(|error| format!("{unavailable}: {error}"))?;
     let response: Value =
         serde_json::from_slice(&output).map_err(|_| format!("{unavailable}: invalid response"))?;
@@ -103,16 +107,66 @@ fn history_result(invocation: &Invocation, unavailable: &str) -> Result<Value, S
 /// Fetch one provider's bounded usage history through the local host, using
 /// WSL on Windows so Linux provider files are never read through a Windows path.
 pub fn local_history(provider: &str, session_id: &str) -> Result<Value, String> {
+    local_history_with_timeout(provider, session_id, Duration::from_secs(45))
+}
+
+pub fn local_history_with_timeout(
+    provider: &str,
+    session_id: &str,
+    timeout: Duration,
+) -> Result<Value, String> {
     let payload = json!({"provider": provider, "sessionId": session_id});
     let invocation = local_invocation(&payload)?;
-    history_result(&invocation, LOCAL_UNAVAILABLE)
+    history_result_with_timeout(&invocation, LOCAL_UNAVAILABLE, timeout)
+}
+
+/// Fetch a chat journal summary through the local host, reducing transcript
+/// pages before they leave the execution host (or WSL).
+pub fn local_chat_history(session_id: &str) -> Result<Value, String> {
+    local_chat_history_with_timeout(session_id, Duration::from_secs(45))
+}
+
+pub fn local_chat_history_with_timeout(
+    session_id: &str,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let payload = json!({"chatSessionId": session_id});
+    let invocation = local_invocation(&payload)?;
+    history_result_with_timeout(&invocation, LOCAL_UNAVAILABLE, timeout)
+}
+
+/// Fetch a chat journal summary through a remote Rust host entrypoint. Full
+/// worker pages stay on that host and never cross the SSH boundary.
+pub fn chat_history(target: &str, port: u16, session_id: &str) -> Result<Value, String> {
+    chat_history_with_timeout(target, port, session_id, Duration::from_secs(45))
+}
+
+pub fn chat_history_with_timeout(
+    target: &str,
+    port: u16,
+    session_id: &str,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let payload = json!({"chatSessionId": session_id});
+    let invocation = invocation(target, port, &payload)?;
+    history_result_with_timeout(&invocation, UNAVAILABLE, timeout)
 }
 
 /// Fetch one provider's bounded usage history from a remote Rust host entrypoint.
 pub fn history(target: &str, port: u16, provider: &str, session_id: &str) -> Result<Value, String> {
+    history_with_timeout(target, port, provider, session_id, Duration::from_secs(45))
+}
+
+pub fn history_with_timeout(
+    target: &str,
+    port: u16,
+    provider: &str,
+    session_id: &str,
+    timeout: Duration,
+) -> Result<Value, String> {
     let payload = json!({"provider": provider, "sessionId": session_id});
     let invocation = invocation(target, port, &payload)?;
-    history_result(&invocation, UNAVAILABLE)
+    history_result_with_timeout(&invocation, UNAVAILABLE, timeout)
 }
 
 /// Linux host CLI entrypoint. The response contains metadata only; transcript
@@ -132,6 +186,48 @@ pub fn serve(version: &str, input: impl Read, home: &Path) -> Value {
         }
         let payload: Value =
             serde_json::from_slice(&bytes).map_err(|_| "Invalid telemetry request".to_owned())?;
+        if payload.get("chatSessionId").is_some() {
+            let session_id = payload
+                .get("chatSessionId")
+                .and_then(Value::as_str)
+                .filter(|value| value.len() <= 200)
+                .filter(|value| crate::chat_protocol::session_id(value))
+                .ok_or("Invalid chat telemetry session ID")?;
+            #[cfg(target_os = "linux")]
+            {
+                const FAILURE: &str = "Chat telemetry history unavailable";
+                let root = home.join(".cache").join("agentc2").join("chat-v1");
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_io()
+                    .enable_time()
+                    .build()
+                    .map_err(|_| FAILURE.to_owned())?;
+                let first = runtime
+                    .block_on(crate::worker::request(
+                        &root,
+                        crate::worker::Read::History {
+                            session_id,
+                            after: 0,
+                            limit: 1,
+                        },
+                    ))
+                    .map_err(|_| FAILURE.to_owned())?;
+                return crate::telemetry::chat_usage_history(&first, |after, limit| {
+                    runtime
+                        .block_on(crate::worker::request(
+                            &root,
+                            crate::worker::Read::History {
+                                session_id,
+                                after,
+                                limit,
+                            },
+                        ))
+                        .map_err(|_| FAILURE.to_owned())
+                });
+            }
+            #[cfg(not(target_os = "linux"))]
+            return Err("Chat telemetry requires the Linux host helper".to_owned());
+        }
         let provider = payload
             .get("provider")
             .and_then(Value::as_str)
