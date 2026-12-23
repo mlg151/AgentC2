@@ -117,6 +117,14 @@ fn looks_like_rate_limit(output_tail: &str) -> bool {
     {
         return true;
     }
+    // Codex prints a provider usage cap as "You've hit your usage limit". It is
+    // a rate limit for inference, but only ever inferred evidence.
+    if tail.contains("usage limit")
+        && !tail.contains("not a usage limit")
+        && !tail.contains("no usage limit")
+    {
+        return true;
+    }
     let bytes = tail.as_bytes();
     for (index, window) in bytes.windows(3).enumerate() {
         if window == b"429"

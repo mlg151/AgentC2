@@ -511,8 +511,17 @@ fn reduce_captured_inventory(captured: &Value) -> Result<Value, String> {
 }
 
 fn capture_inventory(payload: &Value) -> Result<Value, String> {
+    // Rebuild the helper request from the inventory fields only. The deployed
+    // helper spreads the payload into its chat_remote path, so a caller-supplied
+    // payload must never carry worker lifecycle options (bootstrap, upgrade, or
+    // replacement fields) into a read-only inventory probe.
+    let request = json!({
+        "action": "inventory",
+        "localHost": payload.get("localHost").and_then(Value::as_bool).unwrap_or(false),
+        "sourceDigest": payload.get("sourceDigest").and_then(Value::as_str).unwrap_or(""),
+    });
     let invocation =
-        crate::chat_remote::local_invocation(payload, crate::chat_remote::cleanup_helper());
+        crate::chat_remote::local_invocation(&request, crate::chat_remote::cleanup_helper());
     let captured = crate::chat_remote::run(
         &invocation,
         INVENTORY_TIMEOUT,

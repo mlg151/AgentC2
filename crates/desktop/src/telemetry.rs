@@ -662,17 +662,24 @@ pub(super) async fn telemetry_snapshot(
         };
         let host_name = text(host.get("name"), 100).unwrap_or_else(|| host_id.clone());
         let target = text(host.get("target"), 500).unwrap_or_default();
-        let port = match host.get("port") {
-            Some(value) => {
-                let Some(port) = agentc2_core::workspace_store::host_port(Some(value)) else {
-                    partial = true;
-                    continue;
-                };
-                port
-            }
-            None => 22,
-        };
+        // Choose local versus SSH from the validated route shape first; only an
+        // SSH route needs a port, so a local host carrying port null/0 is not
+        // silently skipped.
         let local = target.is_empty() || host.get("kind").and_then(Value::as_str) == Some("local");
+        let port = if local {
+            22
+        } else {
+            match host.get("port") {
+                Some(value) => {
+                    let Some(port) = agentc2_core::workspace_store::host_port(Some(value)) else {
+                        partial = true;
+                        continue;
+                    };
+                    port
+                }
+                None => 22,
+            }
+        };
         let route = if local {
             json!({"kind": "local"})
         } else {
