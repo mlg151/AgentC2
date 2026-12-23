@@ -16,6 +16,8 @@ mod host_resources;
 mod mission_board;
 mod mission_board_ui;
 mod overwatch;
+mod race;
+mod race_ui;
 mod situation;
 mod situation_room;
 mod terminal_history;
@@ -178,6 +180,7 @@ pub(crate) struct WorktreeApi {
     detail: Function,
     pub(crate) hunk: Option<Function>,
     pub(crate) inspect: Option<Function>,
+    exercise: Option<Function>,
 }
 
 impl WorktreeApi {
@@ -201,6 +204,7 @@ impl WorktreeApi {
             detail: function(object, "detail")?,
             hunk: function(object, "hunk"),
             inspect: function(object, "inspect"),
+            exercise: function(object, "exercise"),
         })
     }
 
@@ -244,6 +248,38 @@ impl WorktreeApi {
             Err(reason) => Err(reason
                 .as_string()
                 .unwrap_or_else(|| "The worktree call failed".into())),
+        }
+    }
+
+    /// Reuse the native exercise actions for launch, verification, review,
+    /// promotion, and loser archive. The JS wrapper returns JSON just like the
+    /// worktree wrappers above.
+    pub(crate) async fn call_exercise(
+        &self,
+        action: &str,
+        input: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let function = self
+            .exercise
+            .as_ref()
+            .ok_or("Race / Compare is unavailable in this build")?;
+        let payload = serde_json::json!({"action": action, "input": input});
+        let reply = function
+            .call1(
+                &JsValue::UNDEFINED,
+                &JsValue::from_str(&payload.to_string()),
+            )
+            .map_err(|reason| {
+                reason
+                    .as_string()
+                    .unwrap_or_else(|| "The exercise call failed".into())
+            })?;
+        match JsFuture::from(Promise::resolve(&reply)).await {
+            Ok(value) => serde_json::from_str(&value.as_string().unwrap_or_default())
+                .map_err(|_| "Invalid exercise response".into()),
+            Err(reason) => Err(reason
+                .as_string()
+                .unwrap_or_else(|| "The exercise call failed".into())),
         }
     }
 }
@@ -398,6 +434,7 @@ pub fn mount_preview(
             Callback::new(move |(name, _)| selection.set(TerminalAction::Attach(name))),
             status,
         );
+        let race = race_ui::race_dialog(workspace_signal, worktree);
 
         let show_sidebar = move || {
             has_snapshot
@@ -458,6 +495,7 @@ pub fn mount_preview(
                         "Review worktree diff"
                     </button>
                     {terminal_history::history_dialog(capture_pane)}
+                    {race}
                     <button type="button" hidden=move || !can_detach.get() on:click=move |_| {
                         if can_detach.get_untracked() {
                             can_detach.set(false);

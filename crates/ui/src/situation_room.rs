@@ -581,6 +581,7 @@ pub(super) fn situation_room(
         }),
         status,
     );
+    let race = crate::race_ui::race_dialog(Some(workspace), RwSignal::new(bridge.worktree.clone()));
 
     // The keyboard actions the preview serves. Unavailable ones report why,
     // exactly as the deployed command handler does.
@@ -992,6 +993,7 @@ pub(super) fn situation_room(
                 </span>
                 <button type="button" on:click=move |_| board_open.set(true)>"Mission board"</button>
                 <button type="button" class="new-session" on:click=move |_| toggle_launch.run(())>"Create session"</button>
+                {race}
                 <button type="button" on:click=move |_| overwatch_open.set(true)>"Overwatch"</button>
                 <button type="button" on:click=move |_| open_settings()>"Settings"</button>
                 {bridge.live_chat.is_some().then(|| view! {
