@@ -664,6 +664,7 @@ fn checkpoint_restore_rejects_file_directory_and_symlink_collisions() {
     for case in [
         "tracked-file-untracked-directory",
         "tracked-descendant-untracked-file",
+        "tracked-descendant-untracked-nested-repo",
         "tracked-symlink-untracked-directory",
         "tracked-descendant-untracked-symlink",
     ] {
@@ -720,6 +721,61 @@ fn checkpoint_restore_rejects_file_directory_and_symlink_collisions() {
                 assert_eq!(
                     std::fs::read_to_string(fixture.worktree.join("nested")).unwrap(),
                     "keep ancestor\n"
+                );
+            }
+            "tracked-descendant-untracked-nested-repo" => {
+                std::fs::create_dir(fixture.worktree.join("nested")).unwrap();
+                std::fs::write(fixture.worktree.join("nested/tracked.txt"), "tracked\n").unwrap();
+                git(
+                    &fixture.real_git,
+                    &fixture.worktree,
+                    &["add", "nested/tracked.txt"],
+                );
+                git(
+                    &fixture.real_git,
+                    &fixture.worktree,
+                    &["commit", "-qm", "Nested"],
+                );
+                let created = fixture.service.create_checkpoint(&fixture.request).unwrap();
+                git(
+                    &fixture.real_git,
+                    &fixture.worktree,
+                    &["rm", "-qr", "nested"],
+                );
+                git(
+                    &fixture.real_git,
+                    &fixture.worktree,
+                    &["init", "-q", "nested"],
+                );
+                std::fs::create_dir_all(fixture.worktree.join("nested/nested")).unwrap();
+                std::fs::write(
+                    fixture.worktree.join("nested/nested/tracked.txt"),
+                    "inner nested\n",
+                )
+                .unwrap();
+                std::fs::write(fixture.worktree.join("nested/tracked.txt"), "inner root\n")
+                    .unwrap();
+                assert_eq!(
+                    git(
+                        &fixture.real_git,
+                        &fixture.worktree,
+                        &["ls-files", "--others"]
+                    ),
+                    "nested/"
+                );
+                let error = fixture
+                    .service
+                    .restore_checkpoint(&fixture.with("checkpointId", created["id"].clone()))
+                    .unwrap_err();
+                assert!(error.contains("untracked or ignored"), "{case}: {error}");
+                assert_eq!(
+                    std::fs::read_to_string(fixture.worktree.join("nested/nested/tracked.txt"))
+                        .unwrap(),
+                    "inner nested\n"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(fixture.worktree.join("nested/tracked.txt")).unwrap(),
+                    "inner root\n"
                 );
             }
             "tracked-symlink-untracked-directory" => {
@@ -797,6 +853,57 @@ fn checkpoint_restore_rejects_file_directory_and_symlink_collisions() {
             "{case}: a blocked restore must not write a safety checkpoint"
         );
     }
+}
+
+#[test]
+fn empty_checkpoint_restores_with_empty_live_index() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let fixture = Fixture::new();
+    git(&fixture.real_git, &fixture.worktree, &["rm", "-qr", "."]);
+    let created = fixture.service.create_checkpoint(&fixture.request).unwrap();
+    assert_eq!(
+        git(
+            &fixture.real_git,
+            &fixture.worktree,
+            &["ls-files", "--stage"]
+        ),
+        ""
+    );
+    fixture
+        .service
+        .restore_checkpoint(&fixture.with("checkpointId", created["id"].clone()))
+        .unwrap();
+    assert_eq!(
+        git(
+            &fixture.real_git,
+            &fixture.worktree,
+            &["ls-files", "--stage"]
+        ),
+        ""
+    );
+}
+
+#[test]
+fn empty_safety_checkpoint_rolls_back_failed_restore() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let fixture = Fixture::new();
+    let created = fixture.service.create_checkpoint(&fixture.request).unwrap();
+    git(&fixture.real_git, &fixture.worktree, &["rm", "-qr", "."]);
+    std::fs::write(&fixture.fail_restore, "fail once").unwrap();
+    let error = fixture
+        .service
+        .restore_checkpoint(&fixture.with("checkpointId", created["id"].clone()))
+        .unwrap_err();
+    assert!(error.contains("safety checkpoint"), "{error}");
+    assert!(!error.contains("could not be reapplied"), "{error}");
+    assert_eq!(
+        git(
+            &fixture.real_git,
+            &fixture.worktree,
+            &["ls-files", "--stage"]
+        ),
+        ""
+    );
 }
 
 #[test]

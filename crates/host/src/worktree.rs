@@ -417,6 +417,8 @@ fn reject_symlink_components(path: &Path) -> Result<(), String> {
 }
 
 fn checkpoint_path_collision(tracked: &std::collections::BTreeSet<&[u8]>, entry: &[u8]) -> bool {
+    // Git collapses an untracked nested repository to `directory/`.
+    let entry = entry.strip_suffix(b"/").unwrap_or(entry);
     if tracked.contains(entry)
         || entry
             .iter()
@@ -2252,7 +2254,8 @@ impl Service {
         Ok(blob.to_owned())
     }
 
-    fn checkpoint_untracked_collision(&self, path: &str, commit: &str) -> Result<(), String> {
+    /// Returns whether the checkpoint tree is empty after checking collisions.
+    fn checkpoint_untracked_collision(&self, path: &str, commit: &str) -> Result<bool, String> {
         let tracked = git_bytes(
             self.git_program(),
             &["-C", path, "ls-tree", "-r", "--name-only", "-z", commit],
@@ -2276,7 +2279,7 @@ impl Service {
                 "Restore would overwrite an untracked or ignored file; no changes made".to_owned(),
             );
         }
-        Ok(())
+        Ok(tracked.is_empty())
     }
 
     fn revalidate_checkpoint(&self, payload: &Value, expected: &Value) -> Result<(), String> {
@@ -2779,23 +2782,31 @@ impl Service {
             let safety_index = self.checkpoint_index_blob(path, &safety_commit)?;
             let apply = |commit: &str, index_blob: &str| -> Result<(), String> {
                 self.revalidate_checkpoint(payload, &record)?;
-                self.checkpoint_untracked_collision(path, commit)?;
+                let empty_restore = self.checkpoint_untracked_collision(path, commit)?
+                    && git_bytes(
+                        self.git_program(),
+                        &["-C", path, "ls-files", "-z"],
+                        LONG_TIMEOUT,
+                    )?
+                    .is_empty();
                 // `git restore` updates both the index and tracked worktree
                 // files. Revalidate again immediately before that mutation.
                 self.revalidate_checkpoint(payload, &record)?;
-                git(
-                    self.git_program(),
-                    &[
-                        "-C",
-                        path,
-                        "restore",
-                        format!("--source={commit}").as_str(),
-                        "--staged",
-                        "--worktree",
-                        ":/",
-                    ],
-                    LONG_TIMEOUT,
-                )?;
+                if !empty_restore {
+                    git(
+                        self.git_program(),
+                        &[
+                            "-C",
+                            path,
+                            "restore",
+                            format!("--source={commit}").as_str(),
+                            "--staged",
+                            "--worktree",
+                            ":/",
+                        ],
+                        LONG_TIMEOUT,
+                    )?;
+                }
                 // No clean: untracked, ignored, and outside files are never
                 // passed to a destructive cleanup command.
                 self.restore_checkpoint_index(payload, &record, index_blob)
