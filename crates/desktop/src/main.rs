@@ -20,6 +20,7 @@ mod reopen;
 mod session_ops;
 mod session_tools;
 mod sitrep;
+mod telemetry;
 mod terminal;
 mod updates;
 mod workspace_source;
@@ -158,6 +159,7 @@ fn with_terminal<R: tauri::Runtime>(
             terminal_resize,
             terminal_take,
             terminal_inventory,
+            telemetry::telemetry_snapshot,
             terminal_attach,
             terminal_focus,
             terminal_detach,
@@ -372,6 +374,30 @@ mod durable_attention_tests {
     }
 }
 
+fn structured_provider_failure(detail: &str) -> Option<&str> {
+    let category = detail
+        .strip_prefix("The provider reported a failed turn (Provider API ")
+        .and_then(|detail| detail.strip_suffix(")."))?;
+    if matches!(
+        category,
+        "rate_limit"
+            | "overloaded"
+            | "authentication_failed"
+            | "oauth_org_not_allowed"
+            | "account_on_hold"
+            | "billing_error"
+            | "invalid_request"
+            | "model_not_found"
+            | "server_error"
+            | "max_output_tokens"
+            | "cloud_credential_error"
+    ) {
+        Some(category)
+    } else {
+        None
+    }
+}
+
 /// Reduce every managed session's retained hook log from its durable cursor,
 /// persist the inbox and the cursors, and return the items for the renderer.
 ///
@@ -383,6 +409,43 @@ mod durable_attention_tests {
 /// once, exactly as the deployed reducer does — deduplication against the
 /// books is what keeps a restart from repeating an alert, never a seeded
 /// cursor that would silently skip older retained events.
+fn attention_ipc_detail(kind: &str, detail: &str) -> String {
+    if kind == "failed"
+        && let Some(category) = structured_provider_failure(detail)
+    {
+        return if category == "rate_limit" {
+            "The provider reported a rate limit. Review it in the session.".into()
+        } else {
+            // The exact whitelist makes this structured label safe to retain.
+            detail.into()
+        };
+    }
+    let lower = detail.to_ascii_lowercase();
+    if lower.starts_with("recent terminal output") {
+        return if lower.contains("rate limit")
+            || lower.contains("rate_limit")
+            || lower.contains("rate-limit")
+        {
+            agentc2_core::attention::RATE_LIMIT_INFERRED_DETAIL.into()
+        } else {
+            agentc2_core::attention::INFERRED_DETAIL.into()
+        };
+    }
+    if kind == "failed"
+        && (lower.contains("rate limit")
+            || lower.contains("rate_limit")
+            || lower.contains("rate-limit"))
+    {
+        return "The provider reported a rate limit. Review it in the session.".into();
+    }
+    match kind {
+        "completed" => "The provider reported that its turn finished.".into(),
+        "failed" => "The provider reported a failed turn.".into(),
+        "input" => "The provider reported an input or approval request.".into(),
+        _ => "The provider reported an attention event.".into(),
+    }
+}
+
 fn attention_items(inbox: &Inbox) -> Result<Vec<Value>, String> {
     let mut sessions: std::collections::BTreeSet<String> = inbox
         .log
@@ -418,7 +481,9 @@ fn attention_items(inbox: &Inbox) -> Result<Vec<Value>, String> {
         .map_err(|_| "Could not read attention state")?;
     let mut items = Vec::new();
     for item in &state.items {
-        items.push(serde_json::to_value(item).map_err(|_| "Could not read attention state")?);
+        let mut value = serde_json::to_value(item).map_err(|_| "Could not read attention state")?;
+        value["detail"] = json!(attention_ipc_detail(&item.kind, &item.detail));
+        items.push(value);
     }
     Ok(items)
 }
@@ -1826,7 +1891,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         target: target.clone(),
                         port: *port,
                     },
-                    ChatRoute::Local if cfg!(target_os = "linux") => chat_connect::ChatHost::Local,
+                    ChatRoute::Local if cfg!(any(target_os = "linux", windows)) => {
+                        chat_connect::ChatHost::Local
+                    }
                     ChatRoute::Local => return None,
                 };
                 Some(chat_connect::WorkerChatBackend::new(host))
@@ -2113,6 +2180,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attention_ipc_redacts_helper_controlled_detail() {
+        let detail = attention_ipc_detail(
+            "failed",
+            "Provider API rate_limit: secret prompt and response",
+        );
+        assert!(!detail.contains("secret"));
+        assert!(detail.contains("rate limit"));
+        assert_eq!(
+            attention_ipc_detail(
+                "input",
+                "The provider requested permission for secret_prompt"
+            ),
+            "The provider reported an input or approval request."
+        );
+        assert_eq!(
+            attention_ipc_detail("input", "Approval for rate_limit tool"),
+            "The provider reported an input or approval request."
+        );
+
+        for category in [
+            "rate_limit",
+            "overloaded",
+            "authentication_failed",
+            "oauth_org_not_allowed",
+            "account_on_hold",
+            "billing_error",
+            "invalid_request",
+            "model_not_found",
+            "server_error",
+            "max_output_tokens",
+            "cloud_credential_error",
+        ] {
+            let structured =
+                format!("The provider reported a failed turn (Provider API {category}).");
+            let redacted = attention_ipc_detail("failed", &structured);
+            assert_ne!(
+                redacted, "The provider reported a failed turn.",
+                "{category}"
+            );
+            if category == "rate_limit" {
+                assert!(redacted.contains("rate limit"));
+            } else {
+                assert_eq!(redacted, structured, "{category}");
+            }
+        }
+        // A label-like string with payload text is not a structured category;
+        // it must remain redacted rather than being echoed or trusted.
+        let injected = attention_ipc_detail(
+            "failed",
+            "The provider reported a failed turn (Provider API authentication_failed). secret prompt response api_key=do-not-leak",
+        );
+        assert_eq!(injected, "The provider reported a failed turn.");
+        assert!(!injected.contains("secret"));
+        assert!(!injected.contains("do-not-leak"));
+    }
 
     #[test]
     fn specops_ticks_select_only_running_missions() {
@@ -2662,6 +2786,12 @@ mod tests {
             ))
             .unwrap()
         );
+        let telemetry = test::get_ipc_response(&main, request("telemetry_snapshot", local))
+            .unwrap()
+            .deserialize::<serde_json::Value>()
+            .unwrap();
+        assert_eq!(telemetry["sessions"].as_array().unwrap().len(), 0);
+        assert_eq!(telemetry["partial"], true);
         let chat = test::get_ipc_response(&main, request("chat_snapshot", local))
             .unwrap()
             .deserialize::<serde_json::Value>()

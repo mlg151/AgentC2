@@ -9,3 +9,13 @@ For Claude Code 2.1.281, AgentC2 reads bounded assistant usage and cost-state me
 Metrics without a usable provider record display **unknown**. A last sample older than two minutes displays **stale**, not a current percentage or rate. When a reported context percentage reaches 75% or 90%, the roster meter and pane label show warning or critical state. Output activity bars are received terminal bytes per ten seconds; they are never labeled as token velocity. No fleet-wide spend total is shown while any unit lacks a trustworthy cost value. Provider transcript content is read only in bounded local scans on the SSH host; only numeric metadata and provenance reach the desktop. The remote helper is ephemeral and writes no telemetry cache.
 
 The Codex [notification payload](https://learn.chatgpt.com/docs/config-file/config-advanced#notifications) supplies thread and turn IDs for stable event identity. Claude's [hook input](https://code.claude.com/docs/en/hooks#common-input-fields) supplies session and prompt IDs. Hooks remain advisory telemetry and never approve or deny an agent action.
+
+## SSH telemetry helper
+
+SSH provider telemetry uses only `agentc2-host telemetry-ssh v1` on the configured account's non-interactive `PATH`. A Python-only worker or an older host helper is **not** a fallback. From the matching AgentC2 source checkout on that host, install or upgrade the helper with:
+
+```sh
+cargo install --locked --path crates/host --root "$HOME/.local"
+```
+
+Ensure `$HOME/.local/bin` is on the non-interactive `PATH`, or install the equivalent host binary/package from the same release, then refresh telemetry. Keep the desktop and host helper versions aligned; do not stop or recreate running managed sessions. Inventory failures appear as sanitized `hostErrors` entries with `hostId`, `hostName`, and a fixed install/upgrade message; raw helper or provider error strings are not included in those entries or used as a fallback.

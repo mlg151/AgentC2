@@ -12,7 +12,8 @@ pub struct ConfiguredRoute {
 }
 
 impl ConfiguredRoute {
-    fn from_host(host: &Value) -> Option<Self> {
+    /// Parse one configured host without applying the enabled/uniqueness policy.
+    pub fn from_host(host: &Value) -> Option<Self> {
         let id = host["id"].as_str()?.to_owned();
         let ssh = if host["kind"] == "local" {
             None
@@ -68,5 +69,36 @@ impl ConfiguredRoute {
             },
             None => Route::Local,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn route_identity_retains_endpoint_and_duplicate_exclusions() {
+        let hosts = json!([
+            {"id":"one","kind":"ssh","target":"remote.test","port":22,"enabled":true},
+            {"id":"two","kind":"ssh","target":"remote.test","port":22,"enabled":true}
+        ]);
+        assert!(ConfiguredRoute::enabled(hosts.as_array().unwrap()).is_empty());
+
+        let hosts = json!([
+            {"id":"one","kind":"ssh","target":"remote.test","port":22,"enabled":true},
+            {"id":"one","kind":"ssh","target":"","port":22,"enabled":true}
+        ]);
+        let enabled = ConfiguredRoute::enabled(hosts.as_array().unwrap());
+        assert_eq!(enabled.len(), 1);
+        let filtered = hosts
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|host| {
+                ConfiguredRoute::from_host(host).is_some_and(|route| enabled.contains(&route))
+            })
+            .count();
+        assert_eq!(filtered, 1);
     }
 }

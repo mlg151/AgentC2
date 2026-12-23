@@ -20,6 +20,8 @@ mod race;
 mod race_ui;
 mod situation;
 mod situation_room;
+mod telemetry;
+mod telemetry_center;
 mod terminal_history;
 mod workspace;
 mod worktree_drawer;
@@ -391,6 +393,8 @@ pub fn mount_preview(
     rename_session: Function,
     create_session: Function,
     load_capabilities: Function,
+    load_telemetry: Function,
+    load_inbox: Function,
     snapshots_json: String,
     live_chat: JsValue,
     worktree_api: JsValue,
@@ -444,11 +448,17 @@ pub fn mount_preview(
         let drawer = worktree_drawer::WorktreeDrawer::new(worktree, selection, inventory);
         // The review button moves its capture; the drawer view keeps a handle.
         let drawer_view = drawer.clone();
+        let telemetry_workspace =
+            workspace_signal.unwrap_or_else(|| RwSignal::new(Workspace::default()));
+        let telemetry_inbox = RwSignal::new(inbox.clone().unwrap_or_default());
+        let telemetry_create = create_session.clone();
+        let telemetry_load = load_telemetry.clone();
+        let telemetry_inbox_load = load_inbox.clone();
         let (toggle_launch, launch_form) = launch_form(
             workspace_signal,
             worktree,
             create_session,
-            load_capabilities,
+            load_capabilities.clone(),
             Callback::new(move |(name, _)| selection.set(TerminalAction::Attach(name))),
             status,
         );
@@ -583,24 +593,27 @@ pub fn mount_preview(
                             save_settings.clone(),
                             save_layout.clone(),
                         ))}
-                        {inbox.filter(|inbox| !inbox.items.is_empty() || inbox.error).map(|inbox| {
-                            let state = RwSignal::new(inbox);
-                            let ack = acknowledge_attention.clone();
-                            attention_panel(state, Callback::new(move |(session, signature): (String, String)| {
-                                state.update(|inbox| {
-                                    if let Some(item) = inbox.items.iter_mut().find(|item| {
-                                        item.session == session && item.signature == signature
-                                    }) {
-                                        item.acknowledged = true;
-                                    }
-                                });
-                                let _ = ack.call2(
-                                    &JsValue::UNDEFINED,
-                                    &JsValue::from_str(&session),
-                                    &JsValue::from_str(&signature),
-                                );
-                            }))
-                        })}
+                        {move || {
+                            let visible = telemetry_inbox
+                                .with(|inbox| !inbox.items.is_empty() || inbox.error);
+                            visible.then(|| {
+                                let ack = acknowledge_attention.clone();
+                                attention_panel(telemetry_inbox, Callback::new(move |(session, signature): (String, String)| {
+                                    telemetry_inbox.update(|inbox| {
+                                        if let Some(item) = inbox.items.iter_mut().find(|item| {
+                                            item.session == session && item.signature == signature
+                                        }) {
+                                            item.acknowledged = true;
+                                        }
+                                    });
+                                    let _ = ack.call2(
+                                        &JsValue::UNDEFINED,
+                                        &JsValue::from_str(&session),
+                                        &JsValue::from_str(&signature),
+                                    );
+                                }))
+                            })
+                        }}
                         {live.map(|rpc| view! {
                             <div id="live-chat" hidden=move || !show_chat.get()>{chat::live_panel(rpc)}</div>
                         })}
@@ -608,6 +621,14 @@ pub fn mount_preview(
                     </aside>
                     <div id="terminal" aria-label="tmux terminal" hidden=true node_ref=terminal></div>
                 </div>
+                {has_snapshot.then(|| telemetry_center::telemetry_center(
+                    telemetry_load,
+                    telemetry_inbox_load,
+                    telemetry_create,
+                    load_capabilities.clone(),
+                    telemetry_inbox,
+                    telemetry_workspace,
+                ))}
                 {drawer_view.view()}
             </main>
         }
@@ -1067,6 +1088,8 @@ pub fn mount_situation_room(
     undock_overwatch: Function,
     history: Function,
     initial_session: String,
+    load_telemetry: Function,
+    load_inbox: Function,
     snapshots_json: String,
     live_chat: JsValue,
     worktree_api: JsValue,
@@ -1078,7 +1101,7 @@ pub fn mount_situation_room(
     // preview: a build without it keeps the drawer unavailable.
     let worktree = WorktreeApi::from_js(&worktree_api);
     let live_chat = LiveChat::from_js(&live_chat);
-    let (workspace, _chat, _inbox): (Option<Workspace>, Option<ChatSnapshot>, Option<Inbox>) =
+    let (workspace, _chat, inbox): (Option<Workspace>, Option<ChatSnapshot>, Option<Inbox>) =
         serde_json::from_str(&snapshots_json)
             .map_err(|_| JsValue::from_str("Invalid preview snapshots"))?;
     let workspace = workspace.map(RwSignal::new).unwrap_or_default();
@@ -1117,6 +1140,8 @@ pub fn mount_situation_room(
             save_layout: save_layout.clone(),
             create_session,
             load_capabilities,
+            load_telemetry,
+            load_inbox,
             export_metadata,
             reload_workspace,
             save_settings,
@@ -1149,6 +1174,7 @@ pub fn mount_situation_room(
             fullscreen: RwSignal::new(false),
             now: RwSignal::new(0),
             previews: RwSignal::new(std::collections::BTreeMap::new()),
+            inbox: RwSignal::new(inbox.unwrap_or_default()),
         };
         situation_room::situation_room(
             workspace,

@@ -20,6 +20,7 @@ pub mod project_inspector;
 pub mod readiness;
 pub mod remote_access;
 pub mod specops;
+pub mod telemetry;
 pub mod terminal;
 pub mod terminal_mirror;
 pub mod terminal_stream;

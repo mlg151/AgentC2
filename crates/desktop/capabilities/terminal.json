@@ -23,6 +23,7 @@
     "allow-loop-tool",
     "allow-exercise-tool",
     "allow-terminal-inventory",
+    "allow-telemetry-snapshot",
     "allow-inspect-project",
     "allow-save-project-file",
     "allow-onboarding-discover",

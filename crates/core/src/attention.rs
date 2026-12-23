@@ -6,6 +6,7 @@ use serde::Serialize;
 
 pub const INFERRED_DETAIL: &str =
     "Recent terminal output looks like an input or approval prompt. Open the terminal to verify.";
+pub const RATE_LIMIT_INFERRED_DETAIL: &str = "Recent terminal output mentions a rate limit. Verify it in the terminal; a separate preset/account session is optional.";
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Signal {
@@ -43,11 +44,21 @@ pub fn classify(
             detail: "The provider reports that this agent needs attention.",
         });
     }
-    looks_like_prompt(output_tail).then_some(Signal {
-        kind: "input",
-        confidence: "inferred",
-        detail: INFERRED_DETAIL,
-    })
+    if looks_like_prompt(output_tail) {
+        return Some(Signal {
+            kind: "input",
+            confidence: "inferred",
+            detail: INFERRED_DETAIL,
+        });
+    }
+    if looks_like_rate_limit(output_tail) {
+        return Some(Signal {
+            kind: "failed",
+            confidence: "inferred",
+            detail: RATE_LIMIT_INFERRED_DETAIL,
+        });
+    }
+    None
 }
 
 /// Inspect the last eight non-blank lines after stripping ANSI SGR sequences.
@@ -87,6 +98,43 @@ fn looks_like_prompt(output_tail: &str) -> bool {
     tail.contains("[y/n]")
         || tail.contains("(y/n)")
         || MARKERS[2..].iter().any(|marker| tail.contains(marker))
+}
+
+fn looks_like_rate_limit(output_tail: &str) -> bool {
+    let stripped = strip_sgr(output_tail);
+    let lines: Vec<&str> = stripped
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let tail = lines[lines.len().saturating_sub(8)..]
+        .join("\n")
+        .to_lowercase();
+    if tail.contains("rate limit")
+        || tail.contains("rate_limit")
+        || tail.contains("rate-limit")
+        || tail.contains("ratelimit")
+        || tail.contains("too many requests")
+    {
+        return true;
+    }
+    // Codex prints a provider usage cap as "You've hit your usage limit". It is
+    // a rate limit for inference, but only ever inferred evidence.
+    if tail.contains("usage limit")
+        && !tail.contains("not a usage limit")
+        && !tail.contains("no usage limit")
+    {
+        return true;
+    }
+    let bytes = tail.as_bytes();
+    for (index, window) in bytes.windows(3).enumerate() {
+        if window == b"429"
+            && (index == 0 || !bytes[index - 1].is_ascii_alphanumeric())
+            && (index + 3 >= bytes.len() || !bytes[index + 3].is_ascii_alphanumeric())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Remove ANSI colour/attribute sequences, matching the deployed regex intent.
@@ -147,6 +195,27 @@ mod tests {
         );
         // A chat transport carries authoritative events, never an inference.
         assert_eq!(classify("chat", "live", None, "Allow this? [y/n]"), None);
+    }
+
+    #[test]
+    fn terminal_rate_limit_text_is_only_an_inferred_signal() {
+        let signal = classify("terminal", "live", None, "HTTP 429 Too Many Requests").unwrap();
+        assert_eq!((signal.kind, signal.confidence), ("failed", "inferred"));
+        assert_eq!(signal.detail, RATE_LIMIT_INFERRED_DETAIL);
+        assert!(!looks_like_rate_limit("HTTP 1429"));
+    }
+
+    #[test]
+    fn inferred_prompt_takes_precedence_over_rate_limit_text() {
+        let signal = classify(
+            "terminal",
+            "live",
+            None,
+            "HTTP 429 Too Many Requests\nDo you want to proceed? [y/n]",
+        )
+        .unwrap();
+        assert_eq!((signal.kind, signal.confidence), ("input", "inferred"));
+        assert_eq!(signal.detail, INFERRED_DETAIL);
     }
 
     #[test]
