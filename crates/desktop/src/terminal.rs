@@ -32,6 +32,12 @@ pub(super) struct Preview {
     pane: Option<TerminalPane>,
     terminal: Arc<Mutex<Option<Terminal>>>,
     ssh: Option<(String, u16)>,
+    /// Configured workspace ID for single-route startup; the registry is not
+    /// required to recover it.
+    host_id: Option<String>,
+    /// A host-scoped view keeps its explicitly selected route during worktree
+    /// operations instead of rebinding to the currently attached terminal.
+    route_pinned: bool,
     pub(super) home: PathBuf,
     // Readers share; attach, detach, and reconnect take it exclusively so a
     // listing can never overlap a selection change.
@@ -214,12 +220,19 @@ impl Preview {
             focus_b: Arc::default(),
             pane: None,
             ssh: startup.ssh,
+            host_id: None,
+            route_pinned: false,
             home,
             listing: Arc::default(),
             secondary_listing: Arc::default(),
             opening_forward: Arc::default(),
             terminals: None,
         }
+    }
+
+    pub(super) fn with_host_id(mut self, host_id: Option<String>) -> Self {
+        self.host_id = host_id;
+        self
     }
 
     pub(super) fn observe(&self) -> Result<ObservedTerminal, String> {
@@ -282,6 +295,7 @@ impl Preview {
     /// previews may only use the host they were started with.
     pub(super) fn for_host(&self, host_id: &str) -> Result<Self, String> {
         let mut view = self.clone();
+        view.route_pinned = true;
         if let Some(registry) = &self.terminals {
             view.ssh = registry
                 .desktop_route(host_id)
@@ -289,7 +303,11 @@ impl Preview {
                 .ssh;
         } else {
             let current = self.inventory_host();
-            if current.as_deref() != Some(host_id) && !(host_id == "local" && self.ssh.is_none()) {
+            if current.as_deref() != Some(host_id)
+                && !(host_id == "local"
+                    && self.ssh.is_none()
+                    && self.host_id.as_deref().is_none_or(|id| id == "local"))
+            {
                 return Err("The selected host is not available on this preview".to_owned());
             }
         }
@@ -303,16 +321,15 @@ impl Preview {
             .as_ref()
             .and_then(|terminal| terminal.binding.clone());
         if let Some(binding) = binding.as_ref() {
-            if self
-                .terminals
-                .as_ref()
-                .and_then(|registry| registry.desktop_route(&binding.id))
-                .as_ref()
-                != Some(binding)
-            {
+            if let Some(registry) = &self.terminals {
+                if registry.desktop_route(&binding.id).as_ref() != Some(binding) {
+                    return Err("Terminal host changed; refresh the session list".into());
+                }
+            } else if self.ssh != binding.ssh {
                 return Err("Terminal host changed; refresh the session list".into());
             }
             view.ssh.clone_from(&binding.ssh);
+            view.host_id = Some(binding.id.clone());
         }
         Ok(view)
     }
@@ -336,17 +353,29 @@ impl Preview {
         terminals.desktop_open(&host, name).await.map(Some)
     }
 
-    fn inventory_host(&self) -> Option<String> {
+    pub(super) fn inventory_host(&self) -> Option<String> {
         match &self.terminals {
             Some(terminals) => terminals.desktop_host(self.route()),
-            None if self.ssh.is_none() => Some("local".into()),
-            None => None,
+            None => self
+                .host_id
+                .clone()
+                .or_else(|| self.ssh.is_none().then(|| "local".to_owned())),
         }
     }
 
     /// Route and home for a companion that must act without an attachment.
     pub(super) fn stop_target(&self) -> (Option<(String, u16)>, PathBuf) {
         (self.ssh.clone(), self.home.clone())
+    }
+
+    /// Worktree requests use the explicitly host-scoped route when one was
+    /// selected, while ordinary attached-terminal commands keep their binding.
+    pub(super) fn worktree_view(&self) -> Result<Self, String> {
+        if self.route_pinned {
+            Ok(self.clone())
+        } else {
+            self.for_attachment()
+        }
     }
 
     /// The host the selected persistent chat worker targets: `None` is the
@@ -1705,6 +1734,7 @@ pub(super) async fn inventory(
     workspace: &Option<crate::WorkspaceHandle>,
     oporders: &Arc<crate::oporders::OpOrders>,
     qualify: bool,
+    board: bool,
 ) -> Result<serde_json::Value, String> {
     let observe = |connected| {
         if let Some(crate::WorkspaceHandle::Store(store)) = workspace {
@@ -1716,7 +1746,7 @@ pub(super) async fn inventory(
         }
     };
     if qualify && let Some(registry) = &preview.terminals {
-        let (reachable, sessions) = registry.desktop_inventory().await?;
+        let (reachable, sessions) = registry.desktop_inventory(board).await?;
         observe(
             preview
                 .inventory_host()
@@ -1747,6 +1777,7 @@ pub(super) async fn terminal_inventory(
         workspace.inner(),
         oporders.inner(),
         qualify.unwrap_or(false),
+        false,
     )
     .await
 }
@@ -2744,6 +2775,30 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn host_scoped_worktree_view_does_not_rebind_to_attachment() {
+        let selected = ("selected.fixture".to_owned(), 2222);
+        let preview = Preview::new(
+            Startup {
+                name: None,
+                ssh: Some(selected.clone()),
+            },
+            std::path::PathBuf::new(),
+        )
+        .with_host_id(Some("selected".into()));
+        let mut terminal = Terminal::new("hq-012345abcdef".into());
+        terminal.binding = Some(ConfiguredRoute {
+            id: "attached".into(),
+            ssh: Some(("attached.fixture".into(), 22)),
+        });
+        *preview.terminal.lock().unwrap() = Some(terminal);
+
+        let view = preview.for_host("selected").unwrap();
+        let worktree = view.worktree_view().unwrap();
+        assert_eq!(worktree.ssh, Some(selected));
+        assert_eq!(worktree.inventory_host().as_deref(), Some("selected"));
+    }
 
     #[test]
     fn the_ready_snapshot_carries_the_diagnostics_flag() {

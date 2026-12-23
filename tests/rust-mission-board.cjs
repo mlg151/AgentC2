@@ -27,10 +27,15 @@ async function main() {
             { id: '99999999-9999-4999-8999-999999999999', hostId: 'ssh', repository: '/srv/order-two', instructions: 'Implement the second order.' },
           ],
         },
-        sessions: [{ id: 'hq-order', key: 'ssh/tmux:hq-order', kind: 'managed', provider: 'codex', hostId: 'ssh', state: 'live', title: 'Order live', worktreeOperation: operation, cwd: '/worktrees/order' }],
+        sessions: [
+          { id: 'hq-order', key: 'ssh/tmux:hq-order', kind: 'managed', provider: 'codex', hostId: 'ssh', state: 'live', title: 'Order live', worktreeOperation: operation, cwd: '/worktrees/order' },
+          { id: 'hq-chat', key: 'ssh/tmux:hq-chat', kind: 'managed', provider: 'codex', transport: 'chat', hostId: 'ssh', state: 'live', title: 'Chat placeholder', worktreeOperation: 'e'.repeat(32), cwd: '/worktrees/chat', outputActivity: [0, 9, 0, 0, 0] },
+          { id: 'hq-exited', key: 'ssh/tmux:hq-exited', kind: 'managed', provider: 'codex', transport: 'chat', hostId: 'ssh', state: 'exited', exitCode: 0, title: 'Exited chat', worktreeOperation: 'f'.repeat(32), cwd: '/worktrees/exited' },
+        ],
         missions: [
           { id: retryOperation, hostId: 'ssh', repo: 'owner/project', repository: '/srv/specops', state: 'halted', stage: 'implement', error: '', workflow: { name: 'Issue to PR' }, canResume: false, canRetry: true },
           { id: terminalOperation, hostId: 'ssh', repo: 'owner/done', repository: '/srv/done', state: 'completed', stage: 'done', error: '', workflow: { name: 'Completed mission' }, canResume: false, canRetry: true },
+          { id: 'a'.repeat(32), hostId: 'ssh', repo: 'owner/live', repository: '/srv/live', state: 'launching', stage: 'implement', error: '', workflow: { name: 'Launching mission' }, canResume: false, canRetry: true },
         ],
         worktrees: [
           { operationId: operation, hostId: 'ssh', repository: '/srv/project', provider: 'codex', transport: 'chat', state: 'ready', title: 'Order worktree', path: '/worktrees/order', branch: 'task/order', baseRef: 'HEAD', slug: 'oporder', status: { owned: true, active: false, merged: false } },
@@ -40,7 +45,7 @@ async function main() {
         worktreeErrors: [], attention: [], attentionError: false,
       };
       const workspace = { writable: true, hosts: snapshot.settings.hosts.map(host => ({ ...host, units: [] })), metadata: {}, tabs: [], selectedKey: '', splitKey: '', situation: {}, settings: snapshot.settings };
-      window.__test = { launches: [], controls: [], attached: [], layouts: [] };
+      window.__test = { launches: [], controls: [], attached: [], layouts: [], worktreeCalls: [] };
       let launchHold = null;
       let snapshotHold = null;
       let pendingSnapshot = null;
@@ -86,17 +91,22 @@ async function main() {
             return { name, key: `ssh/tmux:${name}`, attached: false, error: null };
           }
           case 'specops_control': window.__test.controls.push({ id: args.id, action: args.action }); return null;
+          case 'worktree_files': {
+            const payload = JSON.parse(args.payload);
+            window.__test.worktreeCalls.push({ action: 'files', args: payload });
+            return [{ id: 'file-1', path: 'src/main.rs' }];
+          }
+          case 'worktree_detail': {
+            const payload = JSON.parse(args.payload);
+            window.__test.worktreeCalls.push({ action: 'detail', args: payload });
+            return { files: [{ path: 'src/main.rs' }] };
+          }
           case 'terminal_attach': window.__test.attached.push(args); return null;
           case 'terminal_snapshot': return { status: 'ready', name: args.expectedKey?.split('/tmux:').at(-1), attachment: args.expectedKey, text: '', sequence: 0, cols: 80, rows: 24 };
           case 'terminal_poll': return { events: [], ready: true };
           default: return null;
         }
       } };
-      window.agentc2Worktree = {
-        list: async () => '[]',
-        files: async () => '[]',
-        detail: async () => JSON.stringify({ files: [{ path: 'src/main.rs' }] }),
-      };
       window.__test.operations = { operation, secondOperation, genericOperation, retryOperation, terminalOperation };
     });
     const origin = 'http://localhost';
@@ -125,6 +135,10 @@ async function main() {
     assert.equal(await column('In Progress').getByText('LIVE', { exact: true }).count(), 2);
     await column('Needs Review').getByText('ATTENTION NEEDED', { exact: true }).waitFor();
     await column('Done').getByText('DONE', { exact: true }).waitFor();
+    await column('In Progress').getByText('Chat placeholder', { exact: true }).waitFor();
+    await column('In Progress').getByText('ENG', { exact: true }).first().waitFor();
+    await column('Done').getByText('Exited chat', { exact: true }).waitFor();
+    await column('Done').getByText('STBY', { exact: true }).waitFor();
     const terminal = dialog.locator('[data-card-id^="specops:cccc"]');
     assert.equal(await terminal.getByRole('button', { name: /Start|Retry|Resume/ }).count(), 0);
     await page.screenshot({ path: path.join(output, 'mission-board.png'), fullPage: true });
@@ -181,6 +195,14 @@ async function main() {
     await page.waitForFunction(() => window.__test.attached.some(args => args.id === 'ssh/tmux:hq-order'));
     await button('Mission board').click();
     await dialog.waitFor();
+    const order = dialog.locator('[data-card-id^="oporder:123"]');
+    await order.getByRole('button', { name: 'Inspect worktree' }).click();
+    await page.waitForFunction(() => window.__test.worktreeCalls.length === 2);
+    await dialog.locator('.mission-worktree-detail').waitFor();
+    assert.deepEqual(await page.evaluate(() => window.__test.worktreeCalls), [
+      { action: 'files', args: { operationId: '123e4567e89b12d3a456426614174000', hostId: 'ssh', name: 'hq-order' } },
+      { action: 'detail', args: { operationId: '123e4567e89b12d3a456426614174000', hostId: 'ssh', name: 'hq-order', fileId: 'file-1' } },
+    ]);
 
     await page.setViewportSize({ width: 640, height: 1800 });
     await page.screenshot({ path: path.join(output, 'mission-board-narrow.png'), fullPage: true });

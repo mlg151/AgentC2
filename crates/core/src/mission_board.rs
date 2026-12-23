@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,7 +93,9 @@ fn host_id(value: &Value) -> String {
     if !host.is_empty() {
         return host.to_owned();
     }
-    key(value).split('/').next().unwrap_or_default().to_owned()
+    key(value)
+        .split_once('/')
+        .map_or_else(|| "local".to_owned(), |(host, _)| host.to_owned())
 }
 
 fn managed(value: &Value) -> bool {
@@ -130,35 +133,31 @@ fn title(value: &Value, fallback: &str) -> String {
     }
 }
 
-fn attention_needed(session_key: &str, attention: &[Value]) -> bool {
+fn attention_needed(session: &Value, attention: &[Value]) -> bool {
+    let name = text(session, "id");
     attention.iter().any(|item| {
-        (text(item, "session") == session_key || text(item, "sessionKey") == session_key)
+        (text(item, "session") == name || text(item, "sessionKey") == name)
             && !boolean(item, "acknowledged")
             && (text(item, "confidence") == "confirmed" || text(item, "kind") == "failed")
     })
 }
 
 /// OpOrder IDs are UUIDs in settings; the worktree protocol uses 32 hex
-/// characters. Keep the deployed FNV-1a fallback, including UTF-16 hashing.
+/// characters. Preserve those existing IDs, but derive every other identity
+/// from the complete, unmodified ID rather than from a lossy hex filtering.
 pub fn op_order_operation_id(id: &str) -> String {
-    let compact: String = id
-        .to_lowercase()
-        .chars()
-        .filter(|character| character.is_ascii_hexdigit())
-        .collect();
-    if compact.len() == 32 && compact.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return compact;
+    if id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return id.to_lowercase();
     }
-    let mut hash = 2_166_136_261u32;
-    for character in id.chars() {
-        let mut encoded = [0u16; 2];
-        let unit = character.encode_utf16(&mut encoded)[0];
-        hash = (hash ^ u32::from(unit)).wrapping_mul(16_777_619);
+    if let Ok(uuid) = uuid::Uuid::parse_str(id) {
+        return uuid.simple().to_string();
     }
-    format!("{hash:08x}{compact:0<24}")
-        .chars()
-        .take(32)
-        .collect()
+    let digest = Sha256::digest(id.as_bytes());
+    digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join("")
 }
 
 fn find_worktree<'a>(worktrees: &'a [Value], host: &str, operation: &str) -> Option<&'a Value> {
@@ -209,19 +208,14 @@ fn find_sessions<'a>(
 }
 
 fn signal(session: &Value, attention: &[Value]) -> MissionStatus {
-    if attention_needed(key(session), attention) {
+    if attention_needed(session, attention) {
         return MissionStatus {
             code: "ATTENTION".into(),
             tone: "halt".into(),
             label: "Attention needed".into(),
         };
     }
-    let activity = text(session, "activity");
-    if activity == "halted"
-        || activity == "fault"
-        || boolean(session, "stale")
-        || boolean(session, "missing")
-    {
+    if boolean(session, "stale") || boolean(session, "missing") {
         return MissionStatus {
             code: "ATTENTION".into(),
             tone: "halt".into(),
@@ -244,10 +238,23 @@ fn signal(session: &Value, attention: &[Value]) -> MissionStatus {
         };
     }
     if state == "live" {
+        let active = session
+            .get("activity")
+            .or_else(|| session.get("outputActivity"))
+            .and_then(Value::as_array)
+            .is_some_and(|samples| {
+                samples
+                    .iter()
+                    .any(|sample| sample.as_u64().unwrap_or(0) > 0)
+            });
         return MissionStatus {
-            code: "LIVE".into(),
+            code: if active { "ENG" } else { "LIVE" }.into(),
             tone: "nominal".into(),
-            label: title(session, "Live session"),
+            label: if active {
+                "Session has output activity".to_owned()
+            } else {
+                title(session, "Live session")
+            },
         };
     }
     MissionStatus {
@@ -287,6 +294,13 @@ fn mission_terminal(mission: &Value) -> bool {
     matches!(text(mission, "state"), "completed" | "cancelled")
 }
 
+fn mission_in_flight(mission: &Value) -> bool {
+    matches!(
+        text(mission, "state"),
+        "running" | "launching" | "advancing" | "publishing"
+    )
+}
+
 fn mission_column(
     mission: &Value,
     session: Option<&Value>,
@@ -294,9 +308,10 @@ fn mission_column(
     attention: &[Value],
 ) -> MissionColumn {
     let terminal = mission_terminal(mission);
-    let review = text(mission, "stage").contains("review")
-        || boolean(mission, "canResume")
-        || boolean(mission, "canRetry");
+    let review = !mission_in_flight(mission)
+        && (text(mission, "stage").contains("review")
+            || boolean(mission, "canResume")
+            || boolean(mission, "canRetry"));
     if mission_attention(mission) || (!terminal && review) {
         return MissionColumn::NeedsReview;
     }
@@ -592,7 +607,7 @@ pub fn mission_status(card: &MissionCard, attention: &[Value]) -> MissionStatus 
         return signal(session, attention);
     }
     if let Some(mission) = &card.mission {
-        let running = text(mission, "state") == "running";
+        let running = mission_in_flight(mission);
         return MissionStatus {
             code: if running { "ENG" } else { "LIVE" }.into(),
             tone: "nominal".into(),
@@ -692,9 +707,14 @@ mod tests {
         let fallback = op_order_operation_id("not-a-uuid");
         assert_eq!(fallback.len(), 32);
         assert!(fallback.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        assert_eq!(
+        assert_ne!(
             op_order_operation_id("order-😀"),
-            "1fd7e289de0000000000000000000000"
+            op_order_operation_id("order-😃")
+        );
+        assert_ne!(
+            op_order_operation_id("order-a-b"),
+            op_order_operation_id("order!a!b"),
+            "distinct IDs must not collapse to the same filtered hex identity"
         );
     }
 
@@ -703,7 +723,7 @@ mod tests {
         let operation = op_order_operation_id(text(&order(), "id"));
         let live = session(&operation);
         let attention_session = json!({"id":"hq-attention","key":"alpha/tmux:hq-attention","kind":"managed","hostId":"alpha","state":"live","worktreeOperation":"c".repeat(32)});
-        let attention = json!([{"session":"alpha/tmux:hq-attention","kind":"input","confidence":"confirmed","acknowledged":false}]);
+        let attention = json!([{"session":"hq-attention","kind":"input","confidence":"confirmed","acknowledged":false}]);
         let mission = json!({"id":"d".repeat(32),"hostId":"alpha","repo":"owner/project","repository":"/srv/specops","state":"running","stage":"implement","error":"","workflow":{"name":"Issue to PR"},"canResume":false,"canRetry":false});
         let worktrees = json!([{"operationId":operation,"hostId":"alpha","repository":"/srv/project","status":{"owned":true,"active":false,"merged":false}}]);
         let cards = mission_cards(
@@ -739,6 +759,28 @@ mod tests {
         let unknown_cards = mission_cards(&json!({"opOrders":[]}), &[unknown], &[], &[], &[]);
         assert_eq!(unknown_cards[0].column, MissionColumn::NeedsReview);
         assert_eq!(mission_status(&unknown_cards[0], &[]).code, "UNKNOWN");
+    }
+
+    #[test]
+    fn real_activity_and_in_flight_shapes_reduce_without_qualified_attention_keys() {
+        let operation = "a".repeat(32);
+        let mut active = session(&operation);
+        active["activity"] = json!([0, 12, 0, 0, 0]);
+        let cards = mission_cards(&json!({"opOrders": []}), &[active], &[], &[], &[]);
+        assert_eq!(mission_status(&cards[0], &[]).code, "ENG");
+
+        let mut local = session(&operation);
+        local["key"] = json!("tmux:hq-live");
+        local.as_object_mut().unwrap().remove("hostId");
+        let cards = mission_cards(&json!({"opOrders": []}), &[local], &[], &[], &[]);
+        assert_eq!(cards[0].host_id, "local");
+
+        for state in ["launching", "advancing", "publishing"] {
+            let mission = json!({"id":"d".repeat(32),"hostId":"alpha","state":state,"stage":"implement","canRetry":true});
+            let cards = mission_cards(&json!({"opOrders": []}), &[], &[mission], &[], &[]);
+            assert_eq!(cards[0].column, MissionColumn::InProgress, "{state}");
+            assert_eq!(mission_status(&cards[0], &[]).code, "ENG", "{state}");
+        }
     }
 
     #[test]

@@ -11,6 +11,8 @@ crate-type = ["cdylib"]
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+uuid = { version = "1", default-features = false }
 # Not wasm-only: the pure-logic sanitizer is host-tested through the same
 # include-the-module harness `tests/chat_live.rs` uses.
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }

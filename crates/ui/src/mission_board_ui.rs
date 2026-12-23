@@ -394,9 +394,48 @@ pub(super) fn mission_board(
             return;
         };
         spawn_local(async move {
-            let payload = json!({"operationId": card.operation_id, "hostId": card.host_id});
-            match api.call(3, &payload).await {
-                Ok(value) => detail.set(Some(value)),
+            let name = card
+                .session
+                .as_ref()
+                .map(|session| field(session, "id"))
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    card.worktree
+                        .as_ref()
+                        .map(|worktree| field(worktree, "name"))
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
+            if name.is_empty() {
+                error.set("A launched session is required to inspect its worktree diff".into());
+                return;
+            }
+            let mut scope = json!({
+                "operationId": card.operation_id,
+                "hostId": card.host_id,
+                "name": name,
+            });
+            match api.call(2, &scope).await {
+                Ok(files) => {
+                    let file_id = files
+                        .as_array()
+                        .and_then(|files| files.first())
+                        .and_then(|file| file.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    if file_id.is_empty() {
+                        detail.set(Some(files));
+                        return;
+                    }
+                    scope["fileId"] = json!(file_id);
+                    match api.call(3, &scope).await {
+                        Ok(value) => detail.set(Some(value)),
+                        Err(message) => error.set(message),
+                    }
+                }
                 Err(message) => error.set(message),
             }
         });

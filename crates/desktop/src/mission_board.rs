@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
-use agentc2_core::{cleanup::CleanupService, mission_board::op_order_operation_id};
+use agentc2_core::{
+    cleanup::CleanupService,
+    mission_board::{op_order_create_input, op_order_operation_id},
+};
 use serde_json::{Value, json};
 use tauri::State;
 
@@ -53,9 +56,14 @@ pub(super) async fn mission_board_snapshot(
     inbox: State<'_, Option<Inbox>>,
 ) -> Result<Value, String> {
     let settings = settings(workspace.inner())?;
-    let inventory =
-        crate::terminal::inventory(preview.inner(), workspace.inner(), oporders.inner(), true)
-            .await?;
+    let inventory = crate::terminal::inventory(
+        preview.inner(),
+        workspace.inner(),
+        oporders.inner(),
+        true,
+        true,
+    )
+    .await?;
     let sessions = sessions(inventory);
     let missions = orchestration
         .inner()
@@ -123,17 +131,39 @@ pub(super) async fn mission_board_snapshot(
     }))
 }
 
-/// Launch only the exact OpOrder identity shown on the board. The normal
-/// launcher then reconciles a repeated operation ID instead of creating a
-/// second agent, including after an acknowledged-but-unattached create.
-#[tauri::command]
-pub(super) async fn mission_board_launch(
-    preview: State<'_, Preview>,
-    workspace: State<'_, Option<WorkspaceHandle>>,
-    cleanup: State<'_, Option<Arc<CleanupService>>>,
-    input: Value,
-) -> Result<CreateOutcome, String> {
-    let settings = settings(workspace.inner())?;
+fn reject_recovery_fields(value: &Value) -> Result<(), String> {
+    match value {
+        Value::Object(object) => {
+            for (key, value) in object {
+                let key = key.to_ascii_lowercase();
+                if key.contains("recover") || key.contains("sitrep") || key.contains("patch") {
+                    return Err(
+                        "Recovery and patch payloads are not accepted by Mission Board launch"
+                            .into(),
+                    );
+                }
+                reject_recovery_fields(value)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                reject_recovery_fields(item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Build the launch entirely from the stored order and a four-field worktree
+/// scope. Renderer provider/transport/title values are deliberately not
+/// trusted; instructions must exactly match the reviewed order.
+fn reviewed_launch_request(
+    settings: &Value,
+    input: &Value,
+) -> Result<(String, crate::session_ops::CreateRequest), String> {
+    reject_recovery_fields(input)?;
     let host_id = input["hostId"]
         .as_str()
         .filter(|host| !host.is_empty())
@@ -142,10 +172,10 @@ pub(super) async fn mission_board_launch(
         .as_str()
         .filter(|id| !id.is_empty())
         .ok_or("Invalid OpOrder launch identity")?;
-    let worktree = input["worktree"]
+    let supplied = input["worktree"]
         .as_object()
         .ok_or("An OpOrder worktree is required")?;
-    let operation = worktree["operationId"]
+    let operation = supplied["operationId"]
         .as_str()
         .filter(|id| !id.is_empty())
         .ok_or("Invalid OpOrder worktree")?;
@@ -178,7 +208,7 @@ pub(super) async fn mission_board_launch(
         .as_str()
         .unwrap_or_default()
         .trim_end_matches('/');
-    let worktree_repository = worktree["repository"]
+    let worktree_repository = supplied["repository"]
         .as_str()
         .unwrap_or_default()
         .trim_end_matches('/');
@@ -193,18 +223,59 @@ pub(super) async fn mission_board_launch(
     {
         return Err("The OpOrder launch directory does not match the reviewed order".into());
     }
-    let view = preview.inner().for_host(host_id)?;
+    if supplied.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "operationId" | "repository" | "baseRef" | "slug"
+        )
+    }) {
+        return Err("The OpOrder worktree contains an unreviewed payload".into());
+    }
+    let base_ref = supplied["baseRef"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or("Invalid OpOrder worktree base revision")?;
+    let slug = supplied["slug"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or("Invalid OpOrder worktree slug")?;
+    let worktree = json!({
+        "operationId": operation,
+        "repository": order_repository,
+        "baseRef": base_ref,
+        "slug": slug,
+    });
+    let trusted = op_order_create_input(order, Some(&worktree));
+    if input["instructions"].as_str() != trusted["instructions"].as_str() {
+        return Err("The OpOrder instructions do not match the reviewed order".into());
+    }
     let request = crate::session_ops::CreateRequest {
-        provider: input["provider"].as_str().map(str::to_owned),
-        cwd: input["cwd"].as_str().unwrap_or_default().to_owned(),
-        title: input["title"].as_str().map(str::to_owned),
-        instructions: input["instructions"].as_str().map(str::to_owned),
-        transport: input["transport"].as_str().map(str::to_owned),
+        provider: trusted["provider"].as_str().map(str::to_owned),
+        cwd: trusted["cwd"].as_str().unwrap_or_default().to_owned(),
+        title: trusted["title"].as_str().map(str::to_owned),
+        instructions: trusted["instructions"].as_str().map(str::to_owned),
+        transport: trusted["transport"].as_str().map(str::to_owned),
         roe_profile: Some("gated".into()),
-        launch_id: Some(operation.to_owned()),
-        worktree: Some(Value::Object(worktree.clone())),
+        launch_id: trusted["launchId"].as_str().map(str::to_owned),
+        worktree: trusted["worktree"].clone().into(),
         ..Default::default()
     };
+    Ok((host_id.to_owned(), request))
+}
+
+/// Launch only the exact OpOrder identity shown on the board. The normal
+/// launcher then reconciles a repeated operation ID instead of creating a
+/// second agent, including after an acknowledged-but-unattached create.
+#[tauri::command]
+pub(super) async fn mission_board_launch(
+    preview: State<'_, Preview>,
+    workspace: State<'_, Option<WorkspaceHandle>>,
+    cleanup: State<'_, Option<Arc<CleanupService>>>,
+    input: Value,
+) -> Result<CreateOutcome, String> {
+    let settings = settings(workspace.inner())?;
+    let (host_id, request) = reviewed_launch_request(&settings, &input)?;
+    let view = preview.inner().for_host(&host_id)?;
     crate::terminal::launch_session(
         &view,
         workspace.inner(),
@@ -215,4 +286,59 @@ pub(super) async fn mission_board_launch(
         false,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (Value, Value) {
+        let order = json!({
+            "id": "123e4567-e89b-12d3-a456-426614174000",
+            "hostId": "ssh",
+            "repository": "/srv/project",
+            "instructions": "Reviewed instructions"
+        });
+        let input = op_order_create_input(
+            &order,
+            Some(&json!({
+                "operationId": op_order_operation_id(order["id"].as_str().unwrap()),
+                "repository": "/srv/project",
+                "baseRef": "HEAD",
+                "slug": "oporder"
+            })),
+        );
+        (json!({"opOrders": [order]}), input)
+    }
+
+    #[test]
+    fn launch_uses_reviewed_content_and_rejects_tampering() {
+        let (settings, input) = fixture();
+        let (_, request) = reviewed_launch_request(&settings, &input).unwrap();
+        assert_eq!(
+            request.instructions.as_deref(),
+            Some("Reviewed instructions")
+        );
+        assert_eq!(request.provider.as_deref(), Some("codex"));
+        assert_eq!(request.transport.as_deref(), Some("chat"));
+
+        let mut changed = input.clone();
+        changed["instructions"] = json!("renderer instructions");
+        assert!(reviewed_launch_request(&settings, &changed).is_err());
+        let mut changed = input.clone();
+        changed["provider"] = json!("terminal");
+        changed["transport"] = json!("terminal");
+        let (_, request) = reviewed_launch_request(&settings, &changed).unwrap();
+        assert_eq!(request.provider.as_deref(), Some("codex"));
+        assert_eq!(request.transport.as_deref(), Some("chat"));
+
+        for field in ["patch", "recoverSitrep", "sitrep"] {
+            let mut changed = input.clone();
+            changed["worktree"][field] = json!("unreviewed");
+            assert!(
+                reviewed_launch_request(&settings, &changed).is_err(),
+                "{field}"
+            );
+        }
+    }
 }
