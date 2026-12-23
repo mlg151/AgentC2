@@ -2911,8 +2911,8 @@ impl Service {
                 // `git restore` updates both the index and tracked worktree
                 // files. Revalidate again immediately before that mutation.
                 self.revalidate_checkpoint(payload, &record)?;
-                mutated.set(true);
                 if !empty_restore {
+                    mutated.set(true);
                     git(
                         self.git_program(),
                         &[
@@ -2931,6 +2931,12 @@ impl Service {
                         LONG_TIMEOUT,
                     )?;
                 }
+                // The index-only helper publishes the index atomically and
+                // returns success only after doing so; with `empty_restore`
+                // there was no `git restore`, so a failure here means the
+                // index was never republished and there is nothing to roll
+                // back. `mutated` stays false, so the caller returns the error
+                // directly instead of rolling over an agent's staged file.
                 // No clean: untracked, ignored, and outside files are never
                 // passed to a destructive cleanup command.
                 self.restore_checkpoint_index(payload, &record, index_blob)
