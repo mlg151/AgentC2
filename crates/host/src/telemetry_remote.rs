@@ -16,6 +16,7 @@ const INPUT_LIMIT: usize = 4 * 1024;
 const UNAVAILABLE: &str = "SSH telemetry helper unavailable; install the matching agentc2-host on the configured host's PATH";
 const LOCAL_UNAVAILABLE: &str = "Local telemetry helper unavailable; install the matching agentc2-host in the default WSL distribution";
 const INVENTORY_UNAVAILABLE: &str = "Telemetry inventory unavailable";
+#[cfg(target_os = "linux")]
 const CHAT_HISTORY_UNAVAILABLE: &str = "Chat telemetry history unavailable";
 const INVENTORY_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_METRIC: f64 = 9_007_199_254_740_991.0;
@@ -518,7 +519,7 @@ pub fn serve(version: &str, input: impl Read, home: &Path) -> Value {
             return capture_inventory(&payload);
         }
         if payload.get("chatSessionId").is_some() {
-            let session_id = payload
+            let _session_id = payload
                 .get("chatSessionId")
                 .and_then(Value::as_str)
                 .filter(|value| value.len() <= 200)
@@ -527,7 +528,7 @@ pub fn serve(version: &str, input: impl Read, home: &Path) -> Value {
             #[cfg(target_os = "linux")]
             {
                 let root = home.join(".cache").join("agentc2").join("chat-v1");
-                return chat_history_in_process(&root, session_id, INVENTORY_TIMEOUT);
+                return chat_history_in_process(&root, _session_id, INVENTORY_TIMEOUT);
             }
             #[cfg(not(target_os = "linux"))]
             return Err("Chat telemetry requires the Linux host helper".to_owned());
