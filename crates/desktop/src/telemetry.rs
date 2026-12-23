@@ -609,24 +609,44 @@ pub(super) async fn telemetry_snapshot(
             json!({"sessions": [], "metadata": metadata, "partial": true, "hostErrors": []}),
         );
     }
-    let hosts = snapshot
+    let configured_hosts = snapshot
         .get("settings")
         .and_then(|settings| settings.get("hosts"))
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let enabled_routes = ConfiguredRoute::enabled(&hosts);
-    let hosts = hosts
+    let enabled_routes = ConfiguredRoute::enabled(&configured_hosts);
+    let mut excluded_hosts = Vec::new();
+    let hosts: Vec<Value> = configured_hosts
         .into_iter()
         .filter(|host| {
-            ConfiguredRoute::from_host(host).is_some_and(|route| enabled_routes.contains(&route))
+            let allowed = ConfiguredRoute::from_host(host)
+                .is_some_and(|route| enabled_routes.contains(&route));
+            if !allowed && host.get("enabled").and_then(Value::as_bool) == Some(true) {
+                excluded_hosts.push(host.clone());
+            }
+            allowed
         })
-        .collect::<Vec<_>>();
+        .collect();
     #[cfg(not(windows))]
     let local_home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let mut sessions = Vec::new();
     let mut host_errors = Vec::new();
     let mut partial = false;
+    // Enabled hosts the route allowlist rejects (for example a duplicate
+    // endpoint) would otherwise be skipped silently; surface them so the
+    // remaining totals do not look complete.
+    for host in &excluded_hosts {
+        partial = true;
+        let host_id = text(host.get("id"), 80).unwrap_or_default();
+        let host_name = text(host.get("name"), 100).unwrap_or_else(|| host_id.clone());
+        host_errors.push(json!({
+            "hostId": host_id,
+            "hostName": host_name,
+            "reason": "route",
+            "error": "Host excluded from telemetry; its connection target is invalid or conflicts with another configured host",
+        }));
+    }
     let deadline = std::time::Instant::now() + REFRESH_TIMEOUT;
     let host_count = hosts.len();
     let start = rotation_start(host_count, HOST_ROTATION.fetch_add(1, Ordering::Relaxed));

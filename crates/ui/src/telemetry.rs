@@ -56,6 +56,19 @@ fn truthy(value: Option<&Value>) -> bool {
     }
 }
 
+/// True only when the provider-history recovery is demonstrably at or after
+/// the incident. The inbox and provider history are separate feeds; a missing
+/// or older recovery must never hide a possibly-newer rate limit.
+pub fn recovery_suppresses_incident(
+    recovery_at: Option<&Value>,
+    incident_at: Option<&Value>,
+) -> bool {
+    match (timestamp(recovery_at), timestamp(incident_at)) {
+        (Some(recovery), Some(incident)) => recovery >= incident,
+        _ => false,
+    }
+}
+
 type UsageIdentity = (String, String, Option<String>, String);
 
 fn usage_identity(session: &Value, sample: &Value, normalized: &Value) -> UsageIdentity {
@@ -594,9 +607,12 @@ pub fn host_error_labels(reply: &Value) -> Vec<String> {
                 "Unknown host",
                 100,
             );
-            format!(
-                "{host}: Telemetry inventory unavailable; install or upgrade the matching agentc2-host (see docs/provider-telemetry.md)."
-            )
+            let guidance = if error.get("reason").and_then(Value::as_str) == Some("route") {
+                "excluded from telemetry because its connection target is invalid or conflicts with another configured host; review the host settings."
+            } else {
+                "Telemetry inventory unavailable; install or upgrade the matching agentc2-host (see docs/provider-telemetry.md)."
+            };
+            format!("{host}: {guidance}")
         })
         .collect()
 }

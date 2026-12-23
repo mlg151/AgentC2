@@ -303,6 +303,34 @@ fn claude_result_message_requires_matching_turn_evidence() {
 }
 
 #[test]
+fn claude_background_results_do_not_pollute_foreground_model_attribution() {
+    let events = vec![
+        json!({"sequence":1,"type":"usage.updated","turnId":"turn-1","timestamp":"2026-01-01T00:00:00Z","data":{"totalTokens":10}}),
+        // A background task notification carries two model keys. Without the
+        // human-origin check it marks the whole journal mixed and hides the
+        // confirmed foreground model, exactly as the deployed adapter's
+        // non-human results must not.
+        json!({"sequence":2,"type":"provider.event","turnId":"turn-1","data":{"method":"claude/ResultMessage","payload":{"origin":{"kind":"task-notification"},"model_usage":{"background-a":{},"background-b":{}}}}}),
+        json!({"sequence":3,"type":"provider.event","turnId":"turn-1","data":{"method":"claude/ResultMessage","payload":{"origin":{"kind":"human"},"model_usage":{"claude-test":{}}}}}),
+    ];
+    let history =
+        collect_usage_history(3, |_, _| Ok::<_, ()>(page(events.clone(), 3, 3, false))).unwrap();
+    assert!(
+        !history.mixed_models,
+        "a background result must not mark the journal mixed"
+    );
+    let page = json!({"usageModels":history.models, "mixedModels":history.mixed_models});
+    let samples = chat_usage_samples(
+        &history.events,
+        &json!({"provider":"claude","model":"configured-model"}),
+        &page,
+        history.complete,
+    );
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0]["model"], "claude-test");
+}
+
+#[test]
 fn inferred_models_do_not_cross_an_unknown_journal_interval() {
     let events = vec![
         json!({"sequence":1,"type":"session.updated","data":{"detail":"Model changed to fallback"}}),

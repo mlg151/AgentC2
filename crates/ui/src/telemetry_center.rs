@@ -8,8 +8,9 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use super::telemetry::{
     alternate_launch_request_with_id, alternate_launch_retry_matches,
     alternate_preset_compatible_values, attention_inventory_session, can_switch_preset,
-    host_error_labels, is_rate_limit_attention, merge_rate_limit_alerts, target_provider_supported,
-    telemetry_capability_route, telemetry_panel,
+    host_error_labels, is_rate_limit_attention, merge_rate_limit_alerts,
+    recovery_suppresses_incident, target_provider_supported, telemetry_capability_route,
+    telemetry_panel,
 };
 
 const RATE_LIMIT_DETAIL: &str =
@@ -251,11 +252,19 @@ pub fn telemetry_center(
                         .cloned()
                 })
                 .unwrap_or_else(|| json!({}));
-            if session
-                .get("rateLimit")
+            let rate_limit = session.get("rateLimit");
+            let resolved = rate_limit
                 .and_then(|limit| limit.get("resolved"))
                 .and_then(Value::as_bool)
-                == Some(true)
+                == Some(true);
+            // The inbox and provider history are separate feeds. Suppress this
+            // incident only when the recorded recovery is demonstrably at or
+            // after it; a missing or older recovery must not hide a newer one.
+            if resolved
+                && recovery_suppresses_incident(
+                    rate_limit.and_then(|limit| limit.get("at")),
+                    value.get("at"),
+                )
             {
                 continue;
             }

@@ -1155,8 +1155,15 @@ async fn launch_session_inner(
     if plan.window == "chat" {
         launch_check()?;
         if !prepare_remote_chat {
-            mutation_started.store(true, Ordering::Release);
-            verify_chat_launch(preview, &plan.provider, phone.is_some() && lease.is_none()).await?;
+            // A capability-only check is read-only: failing here means no
+            // session was created, so it must stay a confirmed pre-launch
+            // rejection instead of trapping the UI in an uncertain launch.
+            // Only the actual SDK preparation mutates state.
+            let prepares = phone.is_some() && lease.is_none();
+            if prepares {
+                mutation_started.store(true, Ordering::Release);
+            }
+            verify_chat_launch(preview, &plan.provider, prepares).await?;
         }
         // The deployed structured chat: a stamped placeholder plus one worker
         // command. The terminal view opens on the placeholder like any other

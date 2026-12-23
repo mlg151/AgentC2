@@ -161,6 +161,37 @@ fn confirmed_process_exit_429_is_not_a_rate_limit() {
 }
 
 #[test]
+fn recovery_suppresses_only_demonstrably_newer_recoveries() {
+    // A recovery recorded at or after the incident suppresses it.
+    assert!(telemetry::recovery_suppresses_incident(
+        Some(&json!("2026-01-02T00:00:00Z")),
+        Some(&json!("2026-01-01T00:00:00Z")),
+    ));
+    assert!(telemetry::recovery_suppresses_incident(
+        Some(&json!("2026-01-01T00:00:00Z")),
+        Some(&json!("2026-01-01T00:00:00Z")),
+    ));
+    // An older recovery must not hide a newer incident.
+    assert!(!telemetry::recovery_suppresses_incident(
+        Some(&json!("2026-01-01T00:00:00Z")),
+        Some(&json!("2026-01-02T00:00:00Z")),
+    ));
+    // Missing or null evidence fails safe: keep the alert.
+    assert!(!telemetry::recovery_suppresses_incident(
+        None,
+        Some(&json!("2026-01-01T00:00:00Z")),
+    ));
+    assert!(!telemetry::recovery_suppresses_incident(
+        Some(&json!("2026-01-02T00:00:00Z")),
+        None,
+    ));
+    assert!(!telemetry::recovery_suppresses_incident(
+        Some(&json!(null)),
+        Some(&json!("2026-01-01T00:00:00Z")),
+    ));
+}
+
+#[test]
 fn non_terminal_fixture_can_switch_but_production_terminal_guard_stays_closed() {
     let provider = json!({"key":"host/tmux:agent", "provider":"codex", "transport":"chat", "roeProfile":"gated", "launchCwd":"/fixture"});
     assert!(telemetry::can_switch_preset(&provider));
@@ -505,4 +536,20 @@ fn host_errors_use_fixed_host_specific_guidance_without_helper_text() {
     assert!(labels[0].contains("docs/provider-telemetry.md"));
     assert!(!labels[0].contains("secret"));
     assert!(!labels[0].contains("SSH failure"));
+}
+
+#[test]
+fn excluded_route_hosts_get_their_own_fixed_guidance() {
+    let labels = telemetry::host_error_labels(&json!({
+        "hostErrors": [{
+            "hostId": "ssh-1",
+            "hostName": "Build host",
+            "reason": "route",
+            "error": "secret conflict detail"
+        }]
+    }));
+    assert_eq!(labels.len(), 1);
+    assert!(labels[0].starts_with("Build host: excluded from telemetry"));
+    assert!(!labels[0].contains("secret"));
+    assert!(!labels[0].contains("install or upgrade"));
 }

@@ -110,10 +110,22 @@ fn result_model_usage(event: &Value) -> Option<&Map<String, Value>> {
     if data.get("method").and_then(Value::as_str) != Some("claude/ResultMessage") {
         return None;
     }
-    data.get("payload")
+    let payload = data.get("payload").and_then(Value::as_object)?;
+    // The deployed Claude adapter journals background (non-human) results as
+    // provider metadata but never emits foreground usage for them. Their model
+    // keys must not mark the journal mixed or attribute a model, so apply the
+    // adapter's human-origin check before collecting any model evidence.
+    let human = payload
+        .get("origin")
         .and_then(Value::as_object)
-        .and_then(|payload| payload.get("model_usage"))
-        .and_then(Value::as_object)
+        .and_then(|origin| origin.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("human")
+        == "human";
+    if !human {
+        return None;
+    }
+    payload.get("model_usage").and_then(Value::as_object)
 }
 
 fn mixed_model_page(events: &[Value]) -> bool {
