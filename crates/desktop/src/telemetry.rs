@@ -141,6 +141,7 @@ fn whitelist_session(host_id: &str, host_name: &str, session: &Value) -> Option<
     let raw_samples = session
         .get("usageSamples")
         .and_then(Value::as_array)
+        .or_else(|| telemetry.get("usageSamples").and_then(Value::as_array))
         .cloned()
         .unwrap_or_default();
     let samples = raw_samples
@@ -362,6 +363,17 @@ mod tests {
         let row = whitelist_session("host", "Host", &session).unwrap();
         assert!(row["usageSamples"].as_array().unwrap().is_empty());
         assert_eq!(row["partial"], true);
+
+        let session = json!({
+            "key":"tmux:two", "provider":"codex", "transport":"chat",
+            "telemetry":{"status":"reported", "totalTokens":42, "usageSamples":[{
+                "at":"2026-01-01T00:00:00Z", "model":"fixture-model", "totalTokens":7
+            }]}
+        });
+        let row = whitelist_session("host", "Host", &session).unwrap();
+        assert_eq!(row["usageSamples"].as_array().unwrap().len(), 1);
+        assert_eq!(row["usageSamples"][0]["totalTokens"].as_f64(), Some(7.0));
+        assert_eq!(row["usageSamples"][0]["model"], "fixture-model");
     }
 
     #[test]
