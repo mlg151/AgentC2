@@ -90,6 +90,72 @@ async function snapshot(signal, setCanDetach, call = invoke) {
   throw new Error('Timed out waiting for a terminal snapshot');
 }
 
+// Return the end of an ANSI sequence, or null when its final byte has not
+// arrived. The caller keeps that suffix out of URL detection until it completes.
+function ansiSequenceEnd(input, start) {
+  let i = start + 1;
+  const first = input.charCodeAt(start);
+  let state;
+  if (first === 0x1b) {
+    if (i >= input.length) return null;
+    const next = input.charCodeAt(i++);
+    if (next === 0x5b) state = 'csi';
+    else if (next === 0x5d) state = 'osc';
+    else if (next === 0x50 || next === 0x58 || next === 0x5e || next === 0x5f) state = 'string';
+    else if (next === 0x5c) return i;
+    else if (next >= 0x20 && next <= 0x2f) state = 'escape';
+    else if (next >= 0x30 && next <= 0x7e) return i;
+    else return start + 1;
+  } else if (first === 0x9b) state = 'csi';
+  else if (first === 0x9d) state = 'osc';
+  else if (first === 0x90 || first === 0x98 || first === 0x9e || first === 0x9f) state = 'string';
+  else return i; // A standalone C1 control or DEL.
+
+  while (i < input.length) {
+    const code = input.charCodeAt(i);
+    if (state === 'csi') {
+      if (code >= 0x40 && code <= 0x7e) return i + 1;
+      if (code >= 0x20 && code <= 0x3f) { i += 1; continue; }
+      return i; // Leave an invalid/control byte for the outer scanner.
+    }
+    if (state === 'escape') {
+      if (code >= 0x30 && code <= 0x7e) return i + 1;
+      if (code >= 0x20 && code <= 0x2f) { i += 1; continue; }
+      return i;
+    }
+    if (state === 'osc' && code === 0x07) return i + 1;
+    if (code === 0x9c) return i + 1;
+    if (code === 0x1b) {
+      if (i + 1 >= input.length) return null;
+      if (input.charCodeAt(i + 1) === 0x5c) return i + 2;
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function ansiText(input, completeSnapshot) {
+  let plain = '';
+  let pending = '';
+  let i = 0;
+  while (i < input.length) {
+    const code = input.charCodeAt(i);
+    if (code !== 0x1b && code !== 0x7f && (code < 0x80 || code > 0x9f)) {
+      plain += input[i++];
+      continue;
+    }
+    const end = ansiSequenceEnd(input, i);
+    if (end === null) {
+      // A complete snapshot has no future chunk to finish the sequence. Do
+      // not carry a truncated escape into the next redraw or output batch.
+      if (!completeSnapshot) pending = input.slice(i);
+      break;
+    }
+    i = end;
+  }
+  return { plain, pending };
+}
+
 async function openTerminal(container, setStatus, setCanAttach, setCanDetach, signal, issue, call = invoke, onFrame, onUrls) {
   const setSwitchable = (detachable, reconnectable) => { setCanAttach(detachable); setCanDetach(detachable, reconnectable); };
   setStatus('Opening terminal…');
@@ -157,12 +223,9 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   let carry = '';
   function feedUrls(data, completeSnapshot = false) {
     const { name, attachment, autoForward } = frame;
-    const input = (carry + (typeof data === 'string' ? data : decoder.decode(data, { stream: true }))).slice(-4096);
-    // A lone ESC or partial CSI may become a delimiter only after the next
-    // chunk arrives; keep it out of detection until then.
-    const trailingAnsi = input.match(/\x1b(?:\[[0-?]*[ -/]*)?$/)?.[0] ?? '';
-    const plain = input.slice(0, input.length - trailingAnsi.length).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
-    carry = plain.slice(-2048) + trailingAnsi;
+    const input = carry + (typeof data === 'string' ? data : decoder.decode(data, { stream: true }));
+    const { plain, pending } = ansiText(input, completeSnapshot);
+    carry = plain.slice(-2048) + pending;
     for (const match of plain.matchAll(/https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):\d{1,5}(?:[/?#][^\s<>"'`\\\x00-\x1f]*)?(?=[\s<>"'`\\\x00-\x1f),;\]]|$)/gi)) {
       // Streaming output can end in the middle of a URL. Wait for a delimiter,
       // unless this is a complete snapshot that can finalize the candidate.

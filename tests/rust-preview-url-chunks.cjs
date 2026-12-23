@@ -112,6 +112,64 @@ function element(tag) {
   }
   assert.equal(runError, undefined);
 
+  const checkSplitAnsi = async (label, first, second) => {
+    const scenarioCalls = [], scenarioPublished = [];
+    let scenarioPolls = 0, releaseScenarioSecond;
+    const scenarioSecondPoll = new Promise(resolve => { releaseScenarioSecond = resolve; });
+    const scenarioCall = async (command, args = {}) => {
+      scenarioCalls.push({ command, args });
+      if (command === 'terminal_snapshot') return {
+        status: 'ready', name: 'fixture', attachment: 'attachment-1', autoForward: true,
+        text: '', sequence: 0, cols: 80, rows: 24,
+      };
+      if (command === 'terminal_poll') {
+        scenarioPolls += 1;
+        if (scenarioPolls === 1) return { events: [output(1, first)], ready: false };
+        if (scenarioPolls === 2) return scenarioSecondPoll;
+        return { events: [], ready: true };
+      }
+      if (command === 'terminal_dev_url' || command === 'terminal_open_dev_url') {
+        return 'http://127.0.0.1:41234/mapped';
+      }
+      return null;
+    };
+    const scenarioController = new AbortController();
+    let scenarioRunError;
+    const scenarioRun = openTerminal(makeContainer(), () => {}, () => {}, () => {}, scenarioController.signal,
+      undefined, scenarioCall, undefined, value => scenarioPublished.push(value));
+    scenarioRun.catch(error => { scenarioRunError = error; });
+    const scenarioFlush = () => new Promise(resolve => setImmediate(resolve));
+    const partialUrl = 'http://localhost:517';
+    const completeUrl = 'http://localhost:5173/now';
+    const hasPartialForward = () => scenarioCalls.some(({ command, args }) =>
+      (command === 'terminal_dev_url' || command === 'terminal_open_dev_url') && args.url === partialUrl);
+    try {
+      for (let i = 0; i < 20 && scenarioPolls < 2; i += 1) await scenarioFlush();
+      assert.equal(scenarioPolls, 2, `${label}: the second chunk must be pending`);
+      await scenarioFlush();
+      assert.equal(hasPartialForward(), false, `${label}: the first chunk must not forward a partial URL`);
+      releaseScenarioSecond({ events: [output(2, second)], ready: true });
+      for (let i = 0; i < 20 && !scenarioCalls.some(({ command }) => command === 'terminal_open_dev_url'); i += 1) {
+        await scenarioFlush();
+      }
+      await scenarioFlush();
+      assert.equal(hasPartialForward(), false, `${label}: neither command may receive a partial URL`);
+      assert.deepEqual(JSON.parse(scenarioPublished.at(-1)), [completeUrl], `${label}: only the complete URL may be published`);
+      assert.deepEqual(scenarioCalls.filter(({ command }) => command === 'terminal_dev_url').map(({ args }) => args.url),
+        [completeUrl], `${label}: autoForward must tunnel only the complete URL`);
+      assert.deepEqual(scenarioCalls.filter(({ command }) => command === 'terminal_open_dev_url').map(({ args }) => args.url),
+        [completeUrl], `${label}: autoForward must open only the complete URL`);
+    } finally {
+      releaseScenarioSecond({ events: [], ready: true });
+      scenarioController.abort();
+      await scenarioRun.catch(() => {});
+    }
+    assert.equal(scenarioRunError, undefined, `${label}: terminal run failed`);
+  };
+  await checkSplitAnsi('two-byte ESC 7', 'Ready http://localhost:517\x1b', '73/now\n');
+  await checkSplitAnsi('split OSC', 'Ready http://localhost:517\x1b]0;split', '\x073/now\n');
+  await checkSplitAnsi('split OSC ST', 'Ready http://localhost:517\x1b]0;split\x1b', '\\3/now\n');
+
   // A resnapshot is a new complete redraw even when the attachment is unchanged.
   // The old partial URL must not be joined to the redraw's "3/now" fragment.
   const resnapshotCalls = [], resnapshotPublished = [];
