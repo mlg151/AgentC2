@@ -2374,10 +2374,20 @@ impl Service {
             return Err(stale());
         }
         // The tracked worktree must still match the safety tree; `git diff
-        // --quiet` exits nonzero once it has moved.
+        // --quiet` exits nonzero once it has moved. Submodule dirtiness is
+        // ignored so an already-dirty submodule is not mistaken for worktree
+        // drift (and so no nested `git status`, which the SSH sandbox denies,
+        // is spawned); a gitlink commit change is still reported.
         git(
             self.git_program(),
-            &["-C", path, "diff", "--quiet", safety_commit],
+            &[
+                "-C",
+                path,
+                "diff",
+                "--quiet",
+                "--ignore-submodules=dirty",
+                safety_commit,
+            ],
             LONG_TIMEOUT,
         )
         .map_err(|_| stale())?;
@@ -2883,6 +2893,12 @@ impl Service {
             // and now; those writes would be erased by the target restore and
             // are not recoverable from the safety checkpoint.
             self.revalidate_snapshot_fresh(&record, &safety_commit)?;
+            // Tracks whether a mutation may have started. A preflight rejection
+            // (the collision/revalidation checks below) means nothing was
+            // mutated, so the error is returned directly instead of rolling the
+            // safety tree back over a tracked edit an agent may have made after
+            // the freshness check.
+            let mutated = std::cell::Cell::new(false);
             let apply = |commit: &str, index_blob: &str| -> Result<(), String> {
                 self.revalidate_checkpoint(payload, &record)?;
                 let empty_restore = self.checkpoint_untracked_collision(path, commit)?
@@ -2895,6 +2911,7 @@ impl Service {
                 // `git restore` updates both the index and tracked worktree
                 // files. Revalidate again immediately before that mutation.
                 self.revalidate_checkpoint(payload, &record)?;
+                mutated.set(true);
                 if !empty_restore {
                     git(
                         self.git_program(),
@@ -2919,6 +2936,11 @@ impl Service {
                 self.restore_checkpoint_index(payload, &record, index_blob)
             };
             if let Err(error) = apply(&commit, &target_index) {
+                if !mutated.get() {
+                    // Preflight rejection before any mutation: nothing was
+                    // changed, so there is nothing to roll back.
+                    return Err(error);
+                }
                 return match apply(&safety_commit, &safety_index) {
                     Ok(()) => Err(format!(
                         "Restore failed; current work is preserved in safety checkpoint {safety_id}: {error}"
