@@ -206,7 +206,7 @@ main.overwatch-window { box-sizing: border-box; height: 100dvh; display: flex; f
   .orbat-rail { border-right: 0; border-bottom: 1px solid #365752; }
   .pane-grid { grid-template-columns: minmax(0, 1fr); }
   .room-main:has(.diff-drawer) { display: grid; grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); }
-  .room-main:has(.diff-drawer) .pane-grid { min-height: 0; overflow: auto; grid-auto-rows: minmax(12rem, 1fr); }
+  .room-main:has(.diff-drawer) .pane-grid { min-height: 0; overflow: auto; grid-auto-rows: minmax(12rem, 1fr); padding: 0.2rem; }
   .room-main:has(.diff-drawer .checkpoint-timeline):not(:has(.diff-drawer .diff-review)) { display: flex; }
   .room-main:has(.diff-drawer .checkpoint-timeline):not(:has(.diff-drawer .diff-review)) .pane-grid { display: none; }
   .situation-header .room-label, .situation-header .theater-count { display: none; }
