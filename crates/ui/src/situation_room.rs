@@ -1130,7 +1130,7 @@ pub(super) fn situation_room(
                     </div>
                     <details class="telemetry-drawer">
                         <summary>"Token costs & rate limits"</summary>
-                        {crate::telemetry_center::telemetry_center(telemetry_load, telemetry_inbox_load, telemetry_create, inbox, workspace)}
+                        {crate::telemetry_center::telemetry_center(telemetry_load, telemetry_inbox_load, telemetry_create, bridge.load_capabilities.clone(), inbox, workspace)}
                     </details>
                     <div class="roster-nav">
                         <button type="button" on:click=move |_| {

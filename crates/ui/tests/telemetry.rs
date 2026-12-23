@@ -282,10 +282,22 @@ fn gated_alternate_presets_use_the_conservative_launch_permission_subset() {
 fn alternate_dialog_keeps_one_operation_id_until_confirmed_success() {
     let center = include_str!("../src/telemetry_center.rs");
     assert_eq!(center.matches("launch_id.set(String::new())").count(), 1);
-    let success = center.split("Ok(_) =>").nth(1).unwrap();
+    assert_eq!(center.matches("pending_request.set(None)").count(), 1);
+    let success = center
+        .split("Ok(value) if confirmed_create(&value) =>")
+        .nth(1)
+        .unwrap();
     assert!(success.contains("launch_id.set(String::new())"));
+    assert!(success.contains("pending_request.set(None)"));
+    let malformed = center.split("Ok(_) =>").nth(1).unwrap();
+    assert!(!malformed.contains("launch_id.set(String::new())"));
+    assert!(!malformed.contains("pending_request.set(None)"));
     let error = center.rsplit("Err(error) =>").next().unwrap();
     assert!(!error.contains("launch_id.set(String::new())"));
+    assert!(!error.contains("pending_request.set(None)"));
+    assert!(center.contains("alternate_launch_retry_matches"));
+    assert!(center.contains("telemetry_capability_route"));
+    assert!(!center.contains("providerCapabilities"));
 }
 
 #[test]
@@ -294,4 +306,135 @@ fn attention_panel_shares_the_refreshed_inbox_signal() {
     assert!(lib.contains(".with(|inbox| !inbox.items.is_empty() || inbox.error)"));
     assert!(lib.contains("attention_panel(telemetry_inbox"));
     assert!(!lib.contains("let state = RwSignal::new(inbox);"));
+}
+
+#[test]
+fn alternate_retry_reuses_id_only_for_the_identical_request() {
+    let session = json!({
+        "key":"host/tmux:agent", "hostId":"host", "route":{"kind":"local"},
+        "launchCwd":"/fixture", "provider":"codex", "transport":"chat", "roeProfile":"gated"
+    });
+    let pending =
+        telemetry::alternate_launch_request_with_id(&session, "claude", "preset-1", "launch-1");
+    let exact = telemetry::alternate_launch_request_with_id(&session, "claude", "preset-1", "");
+    assert!(telemetry::alternate_launch_retry_matches(&exact, &pending));
+    let missing_id =
+        telemetry::alternate_launch_request_with_id(&session, "claude", "preset-1", "");
+    assert!(!telemetry::alternate_launch_retry_matches(
+        &exact,
+        &missing_id
+    ));
+    let changed_preset =
+        telemetry::alternate_launch_request_with_id(&session, "claude", "preset-2", "");
+    assert!(!telemetry::alternate_launch_retry_matches(
+        &changed_preset,
+        &pending
+    ));
+    let mut other_host = session.clone();
+    other_host["hostId"] = json!("other");
+    let other = telemetry::alternate_launch_request_with_id(&other_host, "claude", "preset-1", "");
+    assert!(!telemetry::alternate_launch_retry_matches(&other, &pending));
+    assert_eq!(pending["launchId"], "launch-1");
+}
+
+#[test]
+fn rate_limit_alerts_merge_only_matching_stable_evidence() {
+    let alert = |evidence: Value| json!({"session":{"key":"host/tmux:a","hostId":"host"},"evidence":evidence});
+    let merged = telemetry::merge_rate_limit_alerts(vec![
+        alert(json!({"id":"incident-1","cursor":7})),
+        alert(json!({"requestId":"request-1","signature":"hook:e1","cursor":7})),
+        alert(json!({"id":"incident-2","cursor":8})),
+    ]);
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0]["evidence"]["requestId"], "request-1");
+
+    let generic = telemetry::merge_rate_limit_alerts(vec![
+        alert(json!({"signature":"api:rate_limit"})),
+        alert(json!({"signature":"api:rate_limit"})),
+    ]);
+    assert_eq!(
+        generic.len(),
+        2,
+        "a generic signature is not incident identity"
+    );
+    let distinct_cursors = telemetry::merge_rate_limit_alerts(vec![
+        alert(json!({"cursor":1})),
+        alert(json!({"cursor":2})),
+    ]);
+    assert_eq!(distinct_cursors.len(), 2);
+    let other_host = json!({
+        "session":{"key":"other/tmux:a","hostId":"other"},
+        "evidence":{"id":"incident-1"}
+    });
+    let crossed_hosts =
+        telemetry::merge_rate_limit_alerts(vec![alert(json!({"id":"incident-1"})), other_host]);
+    assert_eq!(crossed_hosts.len(), 2);
+}
+
+#[test]
+fn alternate_capabilities_require_a_complete_report_and_explicit_route() {
+    let reports = vec![
+        json!({"provider":"codex","status":"unsupported"}),
+        json!({"provider":"claude","status":"supported"}),
+        json!({"provider":"antigravity","status":"unverified"}),
+        json!({"provider":"opencode","status":"unsupported"}),
+    ];
+    assert!(telemetry::target_provider_supported(&reports, "claude"));
+    assert!(!telemetry::target_provider_supported(&reports, "codex"));
+    assert!(!telemetry::target_provider_supported(
+        &reports[..3],
+        "claude"
+    ));
+    let mut duplicate = reports.clone();
+    duplicate[1] = duplicate[0].clone();
+    assert!(!telemetry::target_provider_supported(&duplicate, "claude"));
+    assert!(!telemetry::target_provider_supported(&[], "claude"));
+
+    assert_eq!(
+        telemetry::telemetry_capability_route(&json!({"route":{"kind":"local"}})),
+        Some(json!({"kind":"local"}))
+    );
+    assert_eq!(
+        telemetry::telemetry_capability_route(&json!({
+            "route":{"kind":"ssh","target":"example","port":22}
+        })),
+        Some(json!({"kind":"ssh","target":"example","port":22}))
+    );
+    assert!(
+        telemetry::telemetry_capability_route(&json!({
+            "route":{"kind":"ssh","target":"example"}
+        }))
+        .is_none()
+    );
+}
+
+#[test]
+fn capability_wrapper_preserves_selected_host_default_and_accepts_routes() {
+    let preview = include_str!("../../desktop/ui/preview.js");
+    assert!(preview.contains("capabilities: async route =>"));
+    assert!(preview.contains("host: route ?? await selectedHost()"));
+    assert_eq!(
+        preview
+            .matches("(route) => chatEntryPoints.capabilities(route)")
+            .count(),
+        2
+    );
+    let attention = include_str!("../src/attention.rs");
+    assert!(attention.contains("pub id: Option<String>"));
+}
+
+#[test]
+fn host_errors_use_fixed_host_specific_guidance_without_helper_text() {
+    let labels = telemetry::host_error_labels(&json!({
+        "hostErrors": [{
+            "hostId": "ssh-1",
+            "hostName": "Build host",
+            "error": "secret provider response and raw SSH failure"
+        }]
+    }));
+    assert_eq!(labels.len(), 1);
+    assert!(labels[0].starts_with("Build host: Telemetry inventory unavailable"));
+    assert!(labels[0].contains("docs/provider-telemetry.md"));
+    assert!(!labels[0].contains("secret"));
+    assert!(!labels[0].contains("SSH failure"));
 }

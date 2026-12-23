@@ -218,6 +218,7 @@ fn codex_telemetry(session_id: &str, home: &Path) -> Option<Value> {
         ));
         latest = Some((at, info));
     }
+    let (usage_samples, usage_partial) = usage_samples(&items, "codex");
     let (at, info) = latest?;
     let usage = info
         .get("last_token_usage")
@@ -243,7 +244,8 @@ fn codex_telemetry(session_id: &str, home: &Path) -> Option<Value> {
         "costUsd": Value::Null,
         "costBasis": Value::Null,
         "source": "codex-rollout",
-        "usageSamples": usage_samples(&items, "codex").0,
+        "usageSamples": usage_samples,
+        "partial": usage_partial,
         "rateLimit": rate_limit_from_items(&items),
     }))
 }

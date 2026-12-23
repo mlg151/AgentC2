@@ -374,6 +374,30 @@ mod durable_attention_tests {
     }
 }
 
+fn structured_provider_failure(detail: &str) -> Option<&str> {
+    let category = detail
+        .strip_prefix("The provider reported a failed turn (Provider API ")
+        .and_then(|detail| detail.strip_suffix(")."))?;
+    if matches!(
+        category,
+        "rate_limit"
+            | "overloaded"
+            | "authentication_failed"
+            | "oauth_org_not_allowed"
+            | "account_on_hold"
+            | "billing_error"
+            | "invalid_request"
+            | "model_not_found"
+            | "server_error"
+            | "max_output_tokens"
+            | "cloud_credential_error"
+    ) {
+        Some(category)
+    } else {
+        None
+    }
+}
+
 /// Reduce every managed session's retained hook log from its durable cursor,
 /// persist the inbox and the cursors, and return the items for the renderer.
 ///
@@ -386,6 +410,16 @@ mod durable_attention_tests {
 /// books is what keeps a restart from repeating an alert, never a seeded
 /// cursor that would silently skip older retained events.
 fn attention_ipc_detail(kind: &str, detail: &str) -> String {
+    if kind == "failed"
+        && let Some(category) = structured_provider_failure(detail)
+    {
+        return if category == "rate_limit" {
+            "The provider reported a rate limit. Review it in the session.".into()
+        } else {
+            // The exact whitelist makes this structured label safe to retain.
+            detail.into()
+        };
+    }
     let lower = detail.to_ascii_lowercase();
     if lower.starts_with("recent terminal output") {
         return if lower.contains("rate limit")
@@ -2159,6 +2193,42 @@ mod tests {
             ),
             "The provider reported an input or approval request."
         );
+
+        for category in [
+            "rate_limit",
+            "overloaded",
+            "authentication_failed",
+            "oauth_org_not_allowed",
+            "account_on_hold",
+            "billing_error",
+            "invalid_request",
+            "model_not_found",
+            "server_error",
+            "max_output_tokens",
+            "cloud_credential_error",
+        ] {
+            let structured =
+                format!("The provider reported a failed turn (Provider API {category}).");
+            let redacted = attention_ipc_detail("failed", &structured);
+            assert_ne!(
+                redacted, "The provider reported a failed turn.",
+                "{category}"
+            );
+            if category == "rate_limit" {
+                assert!(redacted.contains("rate limit"));
+            } else {
+                assert_eq!(redacted, structured, "{category}");
+            }
+        }
+        // A label-like string with payload text is not a structured category;
+        // it must remain redacted rather than being echoed or trusted.
+        let injected = attention_ipc_detail(
+            "failed",
+            "The provider reported a failed turn (Provider API authentication_failed). secret prompt response api_key=do-not-leak",
+        );
+        assert_eq!(injected, "The provider reported a failed turn.");
+        assert!(!injected.contains("secret"));
+        assert!(!injected.contains("do-not-leak"));
     }
 
     #[test]

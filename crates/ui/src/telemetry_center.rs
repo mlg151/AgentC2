@@ -6,15 +6,17 @@ use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use super::telemetry::{
-    alternate_launch_request_with_id, alternate_preset_compatible_values,
-    attention_inventory_session, can_switch_preset, is_rate_limit_attention, telemetry_panel,
+    alternate_launch_request_with_id, alternate_launch_retry_matches,
+    alternate_preset_compatible_values, attention_inventory_session, can_switch_preset,
+    host_error_labels, is_rate_limit_attention, merge_rate_limit_alerts, target_provider_supported,
+    telemetry_capability_route, telemetry_panel,
 };
 
 const RATE_LIMIT_DETAIL: &str =
     "Rate limit reported. Review the session before switching accounts or presets.";
+const CAPABILITY_DETAIL: &str = "Target provider capabilities are unknown or unsupported on the alert host. Alternate presets are disabled; use Terminal mode for the existing CLI flow.";
 
-async fn read_telemetry(load: js_sys::Function) -> Option<Value> {
-    let promise = load.call0(&JsValue::UNDEFINED).ok()?;
+async fn read_reply(promise: JsValue) -> Option<Value> {
     let reply = JsFuture::from(js_sys::Promise::resolve(&promise))
         .await
         .ok()?;
@@ -22,6 +24,36 @@ async fn read_telemetry(load: js_sys::Function) -> Option<Value> {
         .as_string()
         .or_else(|| js_sys::JSON::stringify(&reply).ok()?.as_string())?;
     serde_json::from_str(&text).ok()
+}
+
+async fn read_telemetry(load: js_sys::Function) -> Option<Value> {
+    let promise = load.call0(&JsValue::UNDEFINED).ok()?;
+    read_reply(promise).await
+}
+
+async fn read_capabilities(load: js_sys::Function, route: Value) -> Option<Vec<Value>> {
+    let route = js_sys::JSON::parse(&route.to_string()).ok()?;
+    let promise = load.call1(&JsValue::UNDEFINED, &route).ok()?;
+    let reply = read_reply(promise).await?;
+    let reports = reply.as_array()?;
+    Some(
+        reports
+            .iter()
+            .map(|report| {
+                json!({
+                    "provider": report.get("provider").and_then(Value::as_str).map(|value| json!(value)).unwrap_or(Value::Null),
+                    "status": report.get("status").and_then(Value::as_str).map(|value| json!(value)).unwrap_or(Value::Null),
+                })
+            })
+            .collect(),
+    )
+}
+
+fn confirmed_create(value: &JsValue) -> bool {
+    js_sys::Reflect::get(value, &JsValue::from_str("name"))
+        .ok()
+        .and_then(|name| name.as_string())
+        .is_some_and(|name| !name.is_empty())
 }
 
 fn start_refresh_polling(refresh: Callback<()>) {
@@ -48,11 +80,15 @@ fn start_refresh_polling(refresh: Callback<()>) {
 
 fn attention_value(item: &crate::attention::AttentionItem) -> Value {
     json!({
+        "id": item.id,
         "session": item.session,
         "signature": item.signature,
         "kind": item.kind,
         "detail": item.detail,
         "confidence": item.confidence,
+        "at": item.at,
+        "requestId": item.request_id,
+        "provider": item.provider,
     })
 }
 
@@ -69,6 +105,15 @@ fn alternate_preset_compatible(
     )
 }
 
+fn alternate_preset_supported(
+    session: &Value,
+    preset: &crate::workspace::LaunchPresetOption,
+    reports: Option<&[Value]>,
+) -> bool {
+    alternate_preset_compatible(session, preset)
+        && reports.is_some_and(|reports| target_provider_supported(reports, &preset.provider))
+}
+
 /// Native telemetry center: read-only usage filters plus rate-limit inbox
 /// alerts. Switching starts a new managed session and never stops or resumes
 /// the source session. Terminal providers deliberately have no switch action.
@@ -76,12 +121,14 @@ pub fn telemetry_center(
     load: js_sys::Function,
     load_inbox: js_sys::Function,
     create: js_sys::Function,
+    load_capabilities: js_sys::Function,
     inbox: RwSignal<crate::attention::Inbox>,
     workspace: RwSignal<crate::workspace::Workspace>,
 ) -> impl IntoView {
     let sessions = RwSignal::new(Vec::<Value>::new());
     let metadata = RwSignal::new(json!({}));
     let partial = RwSignal::new(false);
+    let host_errors = RwSignal::new(Vec::<String>::new());
     let refreshing = RwSignal::new(false);
     let refresh = Callback::new({
         move |()| {
@@ -102,8 +149,10 @@ pub fn telemetry_center(
                     );
                     metadata.set(reply.get("metadata").cloned().unwrap_or_else(|| json!({})));
                     partial.set(reply.get("partial").and_then(Value::as_bool) == Some(true));
+                    host_errors.set(host_error_labels(&reply));
                 } else {
                     partial.set(true);
+                    host_errors.set(Vec::new());
                 }
                 if let Some(reply) = read_telemetry(load_inbox).await
                     && let Ok(fresh) = serde_json::from_value::<crate::attention::Inbox>(reply)
@@ -136,10 +185,16 @@ pub fn telemetry_center(
                     .get("rateLimit")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
+                let confidence = limit
+                    .get("confidence")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned();
                 result.push(json!({
                     "session": session,
                     "detail": RATE_LIMIT_DETAIL,
-                    "confidence": limit.get("confidence").and_then(Value::as_str).unwrap_or("unknown").to_owned()
+                    "confidence": confidence,
+                    "evidence": limit
                 }));
             }
         }
@@ -172,10 +227,11 @@ pub fn telemetry_center(
             result.push(json!({
                 "session": session,
                 "detail": RATE_LIMIT_DETAIL,
-                "confidence": item.confidence
+                "confidence": item.confidence,
+                "evidence": value
             }));
         }
-        result
+        merge_rate_limit_alerts(result)
     });
 
     let target = RwSignal::new(Option::<Value>::None);
@@ -183,6 +239,60 @@ pub fn telemetry_center(
     let switch_status = RwSignal::new(String::new());
     let switch_busy = RwSignal::new(false);
     let launch_id = RwSignal::new(String::new());
+    let pending_request = RwSignal::new(Option::<Value>::None);
+    let capability_reports = RwSignal::new(None::<Vec<Value>>);
+    let load_target_capabilities = Callback::new({
+        let load_capabilities = load_capabilities.clone();
+        move |session: Value| {
+            capability_reports.set(None);
+            let Some(route) = telemetry_capability_route(&session) else {
+                return;
+            };
+            let requested_route = route.clone();
+            let load_capabilities = load_capabilities.clone();
+            spawn_local(async move {
+                let reports = read_capabilities(load_capabilities, route).await;
+                let current_route =
+                    target.with(|target| target.as_ref().and_then(telemetry_capability_route));
+                if current_route.as_ref() == Some(&requested_route) {
+                    capability_reports.set(reports);
+                }
+            });
+        }
+    });
+    let capability_unavailable = move || {
+        let Some(session) = target.get() else {
+            return false;
+        };
+        let Some(reports) = capability_reports.get() else {
+            return true;
+        };
+        let selected = preset.get();
+        !workspace.with(|workspace| {
+            workspace.launch_presets().iter().any(|option| {
+                option.id == selected
+                    && alternate_preset_supported(&session, option, Some(&reports))
+            })
+        })
+    };
+    let start_disabled = move || {
+        if switch_busy.get() {
+            return true;
+        }
+        let Some(session) = target.get() else {
+            return true;
+        };
+        let selected = preset.get();
+        let Some(option) = workspace.with(|workspace| {
+            workspace
+                .launch_presets()
+                .into_iter()
+                .find(|option| option.id == selected)
+        }) else {
+            return true;
+        };
+        !alternate_preset_supported(&session, &option, capability_reports.get().as_deref())
+    };
     view! {
         <section class="telemetry-center" aria-label="Token cost and rate-limit telemetry">
             <div class="telemetry-center-heading">
@@ -190,6 +300,7 @@ pub fn telemetry_center(
                 <button type="button" on:click=move |_| refresh.run(())>"Refresh telemetry"</button>
             </div>
             <p role="status" class="telemetry-partial" hidden=move || !partial.get()>"Some hosts or samples are partial; totals are not complete."</p>
+            {move || host_errors.get().into_iter().map(|error| view! { <p role="alert" class="telemetry-partial">{error}</p> }).collect_view()}
             {telemetry_panel(sessions, metadata)}
             <section class="rate-limit-alerts" aria-label="Rate-limit alerts">
                 <h3>"Rate-limit alerts"</h3>
@@ -217,6 +328,7 @@ pub fn telemetry_center(
                                     let selected = presets.iter().find(|preset| alternate_preset_compatible(&switch_session, preset)).map(|preset| preset.id.clone()).unwrap_or_default();
                                     preset.set(selected);
                                     target.set(Some(switch_session.clone()));
+                                    load_target_capabilities.run(switch_session.clone());
                                     switch_status.set(String::new());
                                 }>"Switch preset/account"</button>
                         </article>
@@ -227,18 +339,21 @@ pub fn telemetry_center(
             <div class="switch-preset-dialog" role="dialog" aria-label="Switch preset/account" hidden=move || target.get().is_none()>
                 <h3>"Switch preset/account"</h3>
                 <p>"Start a separate managed session. The rate-limited source session is left running."</p>
+                <p role="status" hidden=move || !capability_unavailable()>{CAPABILITY_DETAIL}</p>
                 <label>"Preset"
                     <select aria-label="Replacement preset" prop:value=move || preset.get() on:change=move |event| preset.set(event_target_value(&event))>
                         {move || {
                             let session = target.get().unwrap_or_else(|| json!({}));
+                            let reports = capability_reports.get();
                             workspace.with(|workspace| workspace.launch_presets()).into_iter()
-                                .filter(|option| alternate_preset_compatible(&session, option))
+                                .filter(|option| alternate_preset_supported(&session, option, reports.as_deref()))
                                 .map(|option| view! { <option value=option.id>{option.label}</option> })
                                 .collect_view()
                         }}
                     </select>
                 </label>
-                <button type="button" disabled=move || switch_busy.get() on:click=move |_| {
+                <button type="button" disabled=start_disabled on:click=move |_| {
+                    if switch_busy.get_untracked() { return; }
                     let Some(session) = target.get() else { return };
                     let selected = preset.get_untracked();
                     let option = workspace.with(|workspace| workspace.launch_presets().into_iter().find(|option| option.id == selected));
@@ -251,19 +366,37 @@ pub fn telemetry_center(
                         return;
                     }
                     let provider = option.provider;
-                    if launch_id.get_untracked().is_empty() {
-                        let Some(id) = crate::crypto_launch_entropy() else {
-                            switch_status.set("Could not create a safe launch identity.".into());
-                            return;
-                        };
-                        launch_id.set(id);
+                    let candidate = alternate_launch_request_with_id(&session, &provider, &selected, "");
+                    if let Some(pending) = pending_request.get_untracked()
+                        && !alternate_launch_retry_matches(&candidate, &pending)
+                    {
+                        switch_status.set("The launch outcome is still uncertain; the retained retry belongs to a different host or request. Restore the original alert and preset to retry it.".into());
+                        return;
                     }
-                    let request = alternate_launch_request_with_id(
-                        &session,
-                        &provider,
-                        &selected,
-                        &launch_id.get_untracked(),
-                    );
+                    let reports = capability_reports.get_untracked();
+                    if !reports.as_deref().is_some_and(|reports| target_provider_supported(reports, &provider)) {
+                        switch_status.set(CAPABILITY_DETAIL.into());
+                        return;
+                    }
+                    let request = if let Some(pending) = pending_request.get_untracked() {
+                        pending
+                    } else {
+                        if launch_id.get_untracked().is_empty() {
+                            let Some(id) = crate::crypto_launch_entropy() else {
+                                switch_status.set("Could not create a safe launch identity.".into());
+                                return;
+                            };
+                            launch_id.set(id);
+                        }
+                        let request = alternate_launch_request_with_id(
+                            &session,
+                            &provider,
+                            &selected,
+                            &launch_id.get_untracked(),
+                        );
+                        pending_request.set(Some(request.clone()));
+                        request
+                    };
                     switch_busy.set(true);
                     switch_status.set("Starting alternate session…".into());
                     let create = create.clone();
@@ -277,16 +410,19 @@ pub fn telemetry_center(
                             Err(error) => Err(error),
                         };
                         switch_busy.set(false);
-                        // A resolved CreateOutcome confirms the create. A rejection
-                        // may have lost the reply after the host accepted it, so
-                        // retain launch_id for a reconciling retry.
+                        // Only a CreateOutcome with a managed name confirms the
+                        // create. A rejection or malformed reply may have lost
+                        // the response after the host accepted it, so retain the
+                        // original request for an exact retry.
                         match result {
-                            Ok(_) => {
+                            Ok(value) if confirmed_create(&value) => {
                                 switch_status.set("Alternate session started; the source session is unchanged.".into());
                                 target.set(None);
+                                pending_request.set(None);
                                 launch_id.set(String::new());
                                 refresh.run(());
                             }
+                            Ok(_) => switch_status.set("The create outcome was not confirmed; the original request is retained for an exact retry.".into()),
                             Err(error) => switch_status.set(format!("Switch failed: {error:?}")),
                         }
                     });

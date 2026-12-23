@@ -2,7 +2,10 @@
 //! remains on the execution host; this module whitelists only usage metadata
 //! before it crosses the renderer boundary.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use serde_json::{Value, json};
 
@@ -10,10 +13,25 @@ use crate::WorkspaceHandle;
 
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(45);
 const HOST_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
+const INVENTORY_ERROR: &str = "Telemetry inventory unavailable; install or upgrade the matching agentc2-host on the configured SSH host's PATH (see docs/provider-telemetry.md)";
+const LOCAL_INVENTORY_ERROR: &str =
+    "Telemetry inventory unavailable; install the required local telemetry helper and refresh";
 
 fn refresh_remaining(deadline: std::time::Instant) -> Option<Duration> {
     let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
     (!remaining.is_zero()).then_some(remaining)
+}
+
+fn row_remaining(
+    sessions: &mut [Value],
+    row_index: usize,
+    deadline: std::time::Instant,
+) -> Option<Duration> {
+    let remaining = refresh_remaining(deadline);
+    if remaining.is_none() {
+        sessions[row_index]["partial"] = Value::Bool(true);
+    }
+    remaining
 }
 
 fn host_refresh_deadline(
@@ -128,6 +146,12 @@ fn telemetry_identity(session: &Value) -> Option<(String, String)> {
         })
         .filter(|id| !id.is_empty() && id.len() <= 200)?;
     Some((provider, session_id.to_owned()))
+}
+
+fn native_identity(session: &Value) -> Option<(String, String, String)> {
+    let host = text(session.get("hostId"), 80)?;
+    let (provider, native_id) = telemetry_identity(session)?;
+    Some((host, provider, native_id))
 }
 
 fn explicit_usage_samples(session: &Value) -> Vec<Value> {
@@ -278,20 +302,44 @@ fn apply_usage_history(session: &mut Value, history: &Value) {
 }
 
 fn reconcile_sessions(sessions: Vec<Value>) -> Vec<Value> {
+    let mut managed_chats: BTreeMap<(String, String, String), BTreeSet<String>> = BTreeMap::new();
+    for session in &sessions {
+        if session.get("transport").and_then(Value::as_str) != Some("chat") {
+            continue;
+        }
+        let Some((host, provider, native_id)) = native_identity(session) else {
+            continue;
+        };
+        let Some(chat_id) = text(session.get("chatSessionId"), 200) else {
+            continue;
+        };
+        managed_chats
+            .entry((host, provider, native_id))
+            .or_default()
+            .insert(chat_id);
+    }
     let mut result: Vec<Value> = Vec::new();
-    let mut positions: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+    let mut positions: BTreeMap<(String, String, String, String), usize> = BTreeMap::new();
     for incoming in sessions {
-        let identity = match (
-            incoming.get("hostId").and_then(Value::as_str),
-            incoming.get("provider").and_then(Value::as_str),
-            incoming.get("providerSessionId").and_then(Value::as_str),
-        ) {
-            (Some(host), Some(provider), Some(id))
-                if !host.is_empty() && !provider.is_empty() && !id.is_empty() =>
-            {
-                Some((host.to_owned(), provider.to_owned(), id.to_owned()))
+        let identity = match native_identity(&incoming) {
+            Some((host, provider, native_id)) => {
+                let chat_id = if incoming.get("transport").and_then(Value::as_str) == Some("chat") {
+                    text(incoming.get("chatSessionId"), 200)
+                } else {
+                    None
+                };
+                let competing = chat_id.as_ref().is_some_and(|_| {
+                    managed_chats
+                        .get(&(host.clone(), provider.clone(), native_id.clone()))
+                        .is_some_and(|ids| ids.len() > 1)
+                });
+                let journal = match (competing, chat_id) {
+                    (true, Some(chat_id)) => format!("chat:{chat_id}"),
+                    _ => String::new(),
+                };
+                Some((host, provider, native_id, journal))
             }
-            _ => None,
+            None => None,
         };
         let Some(identity) = identity else {
             result.push(incoming);
@@ -502,6 +550,14 @@ fn whitelist_session(host_id: &str, host_name: &str, session: &Value) -> Option<
     }))
 }
 
+fn inventory_error(host_id: &str, host_name: &str, local: bool) -> Value {
+    json!({
+        "hostId": host_id,
+        "hostName": host_name,
+        "error": if local { LOCAL_INVENTORY_ERROR } else { INVENTORY_ERROR },
+    })
+}
+
 fn inventory_payload(local: bool) -> Value {
     json!({
         "action": "inventory",
@@ -523,12 +579,16 @@ pub(super) async fn telemetry_snapshot(
             serde_json::to_value(store.snapshot().map_err(|_| "Workspace unavailable")?)
                 .map_err(|_| "Workspace snapshot unavailable")?
         }
-        None => return Ok(json!({"sessions": [], "metadata": {}, "partial": false})),
+        None => {
+            return Ok(json!({"sessions": [], "metadata": {}, "partial": false, "hostErrors": []}));
+        }
     };
     let metadata = metadata_projects(snapshot.get("metadata"));
     if read_only {
         // Cached snapshot routes are historical data, never live host authority.
-        return Ok(json!({"sessions": [], "metadata": metadata, "partial": true}));
+        return Ok(
+            json!({"sessions": [], "metadata": metadata, "partial": true, "hostErrors": []}),
+        );
     }
     let hosts = snapshot
         .get("settings")
@@ -539,9 +599,10 @@ pub(super) async fn telemetry_snapshot(
     #[cfg(not(windows))]
     let local_home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let mut sessions = Vec::new();
+    let mut host_errors = Vec::new();
     let mut partial = false;
     let deadline = std::time::Instant::now() + REFRESH_TIMEOUT;
-    'hosts: for host in hosts.iter().take(30) {
+    for host in hosts.iter().take(30) {
         if host.get("enabled").and_then(Value::as_bool) != Some(true) {
             continue;
         }
@@ -582,6 +643,7 @@ pub(super) async fn telemetry_snapshot(
         let payload = inventory_payload(local);
         let Some(remaining) = refresh_remaining(host_deadline) else {
             partial = true;
+            host_errors.push(inventory_error(&host_id, &host_name, local));
             continue;
         };
         let inventory_target = target.clone();
@@ -614,6 +676,7 @@ pub(super) async fn telemetry_snapshot(
             Ok(response) => response,
             Err(_) => {
                 partial = true;
+                host_errors.push(inventory_error(&host_id, &host_name, local));
                 continue;
             }
         };
@@ -622,16 +685,24 @@ pub(super) async fn telemetry_snapshot(
                 let Some(inventory_sessions) = response.get("sessions").and_then(Value::as_array)
                 else {
                     partial = true;
+                    host_errors.push(inventory_error(&host_id, &host_name, local));
                     continue;
                 };
                 partial |= response.get("partial").and_then(Value::as_bool) == Some(true);
                 for session in inventory_sessions {
-                    if refresh_remaining(host_deadline).is_none() {
-                        partial = true;
-                        continue 'hosts;
-                    }
                     let mut session = session.clone();
                     session["route"] = route.clone();
+                    let Some(inventory_row) = whitelist_session(&host_id, &host_name, &session)
+                    else {
+                        partial = true;
+                        continue;
+                    };
+                    let row_index = sessions.len();
+                    sessions.push(inventory_row);
+                    if row_remaining(&mut sessions, row_index, host_deadline).is_none() {
+                        partial = true;
+                        continue;
+                    }
                     let non_chat = session.get("transport").and_then(Value::as_str) != Some("chat");
                     // Windows inventory already ran in WSL; do not overwrite its
                     // samples with provider logs under the native Windows HOME.
@@ -641,9 +712,11 @@ pub(super) async fn telemetry_snapshot(
                         && let (Some((provider, session_id)), Some(home)) =
                             (telemetry_identity(&session), local_home.as_deref())
                     {
-                        let Some(remaining) = refresh_remaining(host_deadline) else {
+                        let Some(remaining) =
+                            row_remaining(&mut sessions, row_index, host_deadline)
+                        else {
                             partial = true;
-                            continue 'hosts;
+                            continue;
                         };
                         let home = home.to_path_buf();
                         let telemetry_task = tauri::async_runtime::spawn_blocking(move || {
@@ -658,7 +731,8 @@ pub(super) async fn telemetry_snapshot(
                             Ok(Ok(telemetry)) => telemetry,
                             _ => {
                                 partial = true;
-                                continue 'hosts;
+                                sessions[row_index]["partial"] = Value::Bool(true);
+                                continue;
                             }
                         };
                         session["usageSamples"] = telemetry["usageSamples"].clone();
@@ -670,9 +744,11 @@ pub(super) async fn telemetry_snapshot(
                         && let Some((provider, session_id)) = telemetry_identity(&session)
                         && matches!(provider.as_str(), "codex" | "claude")
                     {
-                        let Some(remaining) = refresh_remaining(host_deadline) else {
+                        let Some(remaining) =
+                            row_remaining(&mut sessions, row_index, host_deadline)
+                        else {
                             partial = true;
-                            continue 'hosts;
+                            continue;
                         };
                         let history = tauri::async_runtime::spawn_blocking(move || {
                             agentc2_host::telemetry_remote::local_history_with_timeout(
@@ -704,9 +780,11 @@ pub(super) async fn telemetry_snapshot(
                         {
                             let history_target = target.clone();
                             let history_port = port;
-                            let Some(remaining) = refresh_remaining(host_deadline) else {
+                            let Some(remaining) =
+                                row_remaining(&mut sessions, row_index, host_deadline)
+                            else {
                                 partial = true;
-                                continue 'hosts;
+                                continue;
                             };
                             let history = tauri::async_runtime::spawn_blocking(move || {
                                 agentc2_host::telemetry_remote::history_with_timeout(
@@ -748,9 +826,11 @@ pub(super) async fn telemetry_snapshot(
                             && let Some(chat_id) = chat_id
                         {
                             let history_host = chat_host.clone();
-                            let Some(remaining) = refresh_remaining(host_deadline) else {
+                            let Some(remaining) =
+                                row_remaining(&mut sessions, row_index, host_deadline)
+                            else {
                                 partial = true;
-                                continue 'hosts;
+                                continue;
                             };
                             let history = tauri::async_runtime::spawn_blocking(move || {
                                 super::chat_connect::usage_history_with_timeout(
@@ -774,16 +854,24 @@ pub(super) async fn telemetry_snapshot(
                                 }
                             }
                         }
-                        sessions.push(session);
+                        sessions[row_index] = session;
+                    } else {
+                        partial = true;
+                        sessions[row_index]["partial"] = Value::Bool(true);
                     }
                 }
             }
-            Err(_) => partial = true,
+            Err(_) => {
+                partial = true;
+                host_errors.push(inventory_error(&host_id, &host_name, local));
+            }
         }
     }
     let sessions = reconcile_sessions(sessions);
     let partial = snapshot_partial(partial, &sessions);
-    Ok(json!({"sessions": sessions, "metadata": metadata, "partial": partial}))
+    Ok(
+        json!({"sessions": sessions, "metadata": metadata, "partial": partial, "hostErrors": host_errors}),
+    )
 }
 
 #[cfg(test)]
@@ -904,6 +992,24 @@ mod tests {
     }
 
     #[test]
+    fn inventory_errors_are_host_specific_and_sanitized() {
+        let error = inventory_error("host", "Host", false);
+        assert_eq!(error["hostId"], "host");
+        assert_eq!(error["hostName"], "Host");
+        assert_eq!(error.as_object().unwrap().len(), 3);
+        let message = error["error"].as_str().unwrap();
+        assert!(message.contains("matching agentc2-host"));
+        assert!(message.contains("upgrade"));
+        assert!(!message.contains("secret"));
+        assert!(
+            inventory_error("local", "Local", true)["error"]
+                .as_str()
+                .unwrap()
+                .contains("local")
+        );
+    }
+
+    #[test]
     fn chat_and_provider_rows_are_reconciled_by_native_identity() {
         let provider = whitelist_session(
             "local",
@@ -937,6 +1043,57 @@ mod tests {
         assert_eq!(rows[0]["usageSamples"].as_array().unwrap().len(), 2);
         assert_eq!(rows[0]["partial"], true);
         assert_eq!(rows[0]["rateLimit"]["limited"], true);
+    }
+
+    #[test]
+    fn distinct_resumed_chats_and_native_rows_reconcile_independently() {
+        let sample =
+            |at: &str, total: u64| json!({"at":at, "model":"fixture", "totalTokens":total});
+        let native = |key: &str, at: &str, total: u64| {
+            json!({
+                "key":key, "hostId":"local", "provider":"codex", "providerSessionId":"native",
+                "transport":"terminal", "usageSamples":[sample(at, total)]
+            })
+        };
+        let chat = |id: &str, at: &str, total: u64, cursor: i64| {
+            json!({
+                "key":format!("tmux:{id}"), "hostId":"local", "provider":"codex",
+                "providerSessionId":"native", "chatSessionId":id, "transport":"chat",
+                "usageSamples":[sample(at, total)],
+                "rateLimit":{"limited":true,"cursor":cursor}
+            })
+        };
+        let first = "chat-00000000000000000000000000000001";
+        let second = "chat-00000000000000000000000000000002";
+        let rows = reconcile_sessions(vec![
+            native("native-a", "2026-01-01T00:00:00Z", 5),
+            native("native-b", "2026-01-02T00:00:00Z", 7),
+            chat(first, "2026-01-03T00:00:00Z", 11, 3),
+            chat(second, "2026-01-04T00:00:00Z", 13, 4),
+        ]);
+        assert_eq!(rows.len(), 3);
+        let native_rows = rows
+            .iter()
+            .filter(|row| row["transport"].as_str() == Some("terminal"))
+            .collect::<Vec<_>>();
+        assert_eq!(native_rows.len(), 1);
+        assert_eq!(native_rows[0]["usageSamples"].as_array().unwrap().len(), 2);
+        for (id, total, cursor) in [(first, 11.0, 3), (second, 13.0, 4)] {
+            let row = rows
+                .iter()
+                .find(|row| row["chatSessionId"].as_str() == Some(id))
+                .unwrap();
+            assert_eq!(row["usageSamples"][0]["totalTokens"], total);
+            assert_eq!(row["rateLimit"]["cursor"], json!(cursor));
+        }
+
+        // With only one managed-chat identity, the old native/chat dedup remains.
+        let rows = reconcile_sessions(vec![
+            native("native-only", "2026-01-01T00:00:00Z", 5),
+            chat(first, "2026-01-03T00:00:00Z", 11, 3),
+        ]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["transport"], "chat");
     }
 
     #[test]
@@ -1173,6 +1330,20 @@ mod tests {
             host_refresh_deadline(overall, later_host),
             later_host + HOST_REFRESH_TIMEOUT
         );
+    }
+
+    #[test]
+    fn expired_row_deadline_preserves_inventory_rows_and_rates() {
+        let mut rows = vec![
+            json!({"key":"first", "rateLimit":{"limited":true}}),
+            json!({"key":"later"}),
+        ];
+        let expired = std::time::Instant::now() - Duration::from_secs(1);
+        assert!(row_remaining(&mut rows, 0, expired).is_none());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["partial"], true);
+        assert_eq!(rows[0]["rateLimit"]["limited"], true);
+        assert_eq!(rows[1]["key"], "later");
     }
 
     #[test]

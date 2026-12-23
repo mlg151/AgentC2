@@ -458,7 +458,7 @@ pub fn mount_preview(
             workspace_signal,
             worktree,
             create_session,
-            load_capabilities,
+            load_capabilities.clone(),
             Callback::new(move |(name, _)| selection.set(TerminalAction::Attach(name))),
             status,
         );
@@ -625,6 +625,7 @@ pub fn mount_preview(
                     telemetry_load,
                     telemetry_inbox_load,
                     telemetry_create,
+                    load_capabilities.clone(),
                     telemetry_inbox,
                     telemetry_workspace,
                 ))}

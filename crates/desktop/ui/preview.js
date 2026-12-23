@@ -55,7 +55,7 @@ const recoverChatWorker = async () => {
 // applied cursor, and receipt lookup resolves an uncertain submission by its
 // original command ID — neither ever replays a command.
 const chatEntryPoints = {
-  capabilities: async () => invoke('chat_worker_capabilities', { host: await selectedHost() }),
+  capabilities: async route => invoke('chat_worker_capabilities', { host: route ?? await selectedHost() }),
   prepare: async provider => invoke('chat_worker_capabilities', { host: await selectedHost(), prepareProvider: provider }),
   reconnect: recoverChatWorker,
   resume: async (sessionId, after, limit) => invoke('chat_worker_resume', { host: await selectedHost(), sessionId, after, limit }),
@@ -726,7 +726,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
       (keys) => invoke('terminal_previews', { keys }).then(JSON.stringify),
       (layout) => invoke('workspace_save_layout', { layout: typeof layout === 'string' ? JSON.parse(layout) : layout }),
       (request) => invoke('terminal_create', { ...request, deferAttach: true }),
-      () => chatEntryPoints.capabilities().then(JSON.stringify),
+      (route) => chatEntryPoints.capabilities(route).then(JSON.stringify),
       (key, field, value) => invoke('workspace_export_metadata', { key, edit: { [field]: value } }),
       () => invoke('workspace_snapshot').then(JSON.stringify),
       (payload) => invoke('workspace_save_settings', payload),
@@ -811,7 +811,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     // The launch dialog sends the full createSession request object; tauri
     // maps its camelCase keys to the command's named parameters.
     (request) => invoke('terminal_create', request),
-    () => chatEntryPoints.capabilities().then(JSON.stringify),
+    (route) => chatEntryPoints.capabilities(route).then(JSON.stringify),
     () => invoke('telemetry_snapshot').then(JSON.stringify),
     () => invoke('attention_inbox').then(JSON.stringify),
     snapshots,

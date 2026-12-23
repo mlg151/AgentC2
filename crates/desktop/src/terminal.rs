@@ -822,6 +822,10 @@ pub(super) async fn launch_session(
     } else {
         None
     };
+    let targeted_launch = targeted.is_some();
+    // Targeted launches use a route-scoped preview for creation, but attachment
+    // must use the original preview's durable pane slots and host-key routing.
+    let visible = preview.clone();
     let preview = targeted.as_ref().unwrap_or(preview);
     let (host_id, host_roe) = launch_host(&settings, preview.route())?;
     // Host-scoped commands must stay on their configured route for every
@@ -1036,7 +1040,9 @@ pub(super) async fn launch_session(
         if prepared.get("launched") == Some(&serde_json::Value::Bool(true)) {
             // The managed session already exists and is active: attach to it
             // instead of creating a second agent.
-            return Ok(attach_launched(preview, name, attach, false).await);
+            return Ok(
+                attach_launched(preview, &visible, targeted_launch, name, attach, false).await,
+            );
         }
         plan.cwd = prepared["worktree"]["path"]
             .as_str()
@@ -1080,7 +1086,7 @@ pub(super) async fn launch_session(
         }
         // A created session is reported even when the attach fails: the user
         // must never retry a launch that already exists on the host.
-        return Ok(attach_launched(preview, name, attach, false).await);
+        return Ok(attach_launched(preview, &visible, targeted_launch, name, attach, false).await);
     }
     if plan.install_hook && helper_hook && remote_worktree.is_none() {
         let presence =
@@ -1169,7 +1175,7 @@ pub(super) async fn launch_session(
     // phone work. Do not pre-seed the attachment: the attach validates against
     // the live inventory. This preview created the session, so the attachment
     // carries the managed flag that authorizes stopping it.
-    Ok(attach_launched(preview, name, attach, true).await)
+    Ok(attach_launched(preview, &visible, targeted_launch, name, attach, true).await)
 }
 
 async fn verify_chat_launch(
@@ -1227,21 +1233,36 @@ async fn lock_launch_history(
 
 async fn attach_launched(
     preview: &Preview,
+    visible: &Preview,
+    targeted: bool,
     name: String,
     attach: bool,
     report_error: bool,
 ) -> CreateOutcome {
-    let result = if attach {
-        Some(attach_session(preview, &name, true).await)
-    } else {
+    let key = preview
+        .inventory_host()
+        .map(|host| format!("{host}/tmux:{name}"));
+    let result = if !attach {
         None
+    } else if targeted {
+        // Resolve the host through the original preview, just like the
+        // renderer's deferred open-target path, then attach to its live slots.
+        match key.as_deref() {
+            Some(key) => match visible.for_key(key) {
+                Ok(view) => Some(attach_session(&view, key, true).await),
+                Err(error) => Some(Err(error)),
+            },
+            None => Some(Err(
+                "The created session has no attachable inventory key".into()
+            )),
+        }
+    } else {
+        Some(attach_session(visible, &name, true).await)
     };
     let attached = result.as_ref().is_some_and(Result::is_ok);
     let error = result.filter(|_| report_error).and_then(Result::err);
     CreateOutcome {
-        key: preview
-            .inventory_host()
-            .map(|host| format!("{host}/tmux:{name}")),
+        key,
         name,
         attached,
         error,
@@ -2879,6 +2900,79 @@ mod tests {
                 Some(&serde_json::json!({"kind":"local"}))
             )
             .is_err()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "Serializes the process-wide tmux fixture override until attachment and cleanup finish"
+    )]
+    async fn targeted_launch_attachment_stays_in_the_visible_preview() {
+        let _serial = crate::session_ops::tmux_env::lock();
+        let scratch = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("TMUX_TMPDIR");
+        unsafe { std::env::set_var("TMUX_TMPDIR", scratch.path()) };
+        let name = "hq-abc123def456";
+        let tmux = |args: &[&str]| {
+            std::process::Command::new("tmux")
+                .args(args)
+                .env_remove("TMUX")
+                .output()
+                .unwrap()
+        };
+        let created = tmux(&["new-session", "-d", "-s", name, "sleep", "300"]);
+        assert!(created.status.success(), "tmux create failed: {created:?}");
+        let owned = tmux(&["set-option", "-t", name, "@hq_provider", "terminal"]);
+        assert!(owned.status.success(), "tmux ownership failed: {owned:?}");
+        let visible = Preview::new(
+            Startup {
+                name: Some("source-session".into()),
+                ssh: None,
+            },
+            scratch.path().to_owned(),
+        );
+        let settings = serde_json::json!({"hosts":[
+            {"id":"local","kind":"local","enabled":true}
+        ]});
+        let targeted = preview_for_request(
+            &visible,
+            &settings,
+            Some("local"),
+            Some(&serde_json::json!({"kind":"local"})),
+        )
+        .unwrap();
+        let outcome = attach_launched(&targeted, &visible, true, name.into(), true, true).await;
+        let visible_name = visible
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|terminal| terminal.name.clone());
+        let temporary_attached = targeted.lock().unwrap().is_some();
+        let temporary_attachment = targeted.lock().unwrap().take();
+        let previous_attachment = visible.lock().unwrap().take();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            drop(previous_attachment);
+            drop(temporary_attachment);
+        })
+        .await;
+        let _ = tmux(&["kill-session", "-t", name]);
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("TMUX_TMPDIR", value),
+                None => std::env::remove_var("TMUX_TMPDIR"),
+            }
+        }
+        assert!(
+            outcome.attached,
+            "targeted create did not attach: {:?}",
+            outcome.error
+        );
+        assert_eq!(visible_name.as_deref(), Some(name));
+        assert!(
+            !temporary_attached,
+            "attachment landed in temporary targeted slots"
         );
     }
 

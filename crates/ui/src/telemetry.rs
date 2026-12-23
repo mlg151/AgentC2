@@ -1,7 +1,7 @@
 //! Rust token/cost dashboard logic. Only whitelisted metrics already present
 //! on inventory sessions are read; unknown values never become zero.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use serde_json::{Value, json};
@@ -345,6 +345,182 @@ pub fn is_rate_limit_attention(item: &Value) -> bool {
             })
 }
 
+fn alert_evidence<'a>(alert: &'a Value, key: &str) -> Option<&'a Value> {
+    alert
+        .get("evidence")
+        .and_then(|evidence| evidence.get(key))
+        .or_else(|| alert.get(key))
+}
+
+fn alert_text<'a>(alert: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        alert_evidence(alert, key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+    })
+}
+
+fn alert_cursor(alert: &Value) -> Option<String> {
+    match alert_evidence(alert, "cursor")? {
+        Value::String(cursor) if !cursor.is_empty() => Some(cursor.clone()),
+        Value::Number(cursor) => Some(cursor.to_string()),
+        _ => None,
+    }
+}
+
+fn alert_session_key(alert: &Value) -> Option<String> {
+    let session = alert.get("session")?;
+    if let Some(key) = session.as_str().filter(|key| !key.is_empty()) {
+        return Some(key.to_owned());
+    }
+    if let Some(key) = session
+        .get("key")
+        .and_then(Value::as_str)
+        .filter(|key| !key.is_empty())
+    {
+        return Some(key.to_owned());
+    }
+    let host = session
+        .get("hostId")
+        .and_then(Value::as_str)
+        .filter(|host| !host.is_empty())?;
+    let id = session
+        .get("providerSessionId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    Some(format!("{host}/{id}"))
+}
+
+fn same_alert_session(left: &Value, right: &Value) -> bool {
+    let left_host = left
+        .get("session")
+        .and_then(|session| session.get("hostId"))
+        .and_then(Value::as_str);
+    let right_host = right
+        .get("session")
+        .and_then(|session| session.get("hostId"))
+        .and_then(Value::as_str);
+    if (left_host.is_some() || right_host.is_some()) && left_host != right_host {
+        return false;
+    }
+    match (alert_session_key(left), alert_session_key(right)) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
+}
+
+fn alert_signature(alert: &Value) -> Option<&str> {
+    let signature = alert_text(alert, &["signature"])?;
+    (!matches!(
+        signature,
+        "api:rate_limit" | "rate_limit" | "rate_limit:" | "hook:"
+    ))
+    .then_some(signature)
+}
+
+fn same_rate_limit_incident(left: &Value, right: &Value) -> bool {
+    if !same_alert_session(left, right) {
+        return false;
+    }
+    let left_id = alert_text(left, &["id", "incident", "incidentId"]);
+    let right_id = alert_text(right, &["id", "incident", "incidentId"]);
+    // A stable item/incident identity wins over feed-specific cursors.
+    if let (Some(left), Some(right)) = (left_id, right_id) {
+        return left == right;
+    }
+    let left_request = alert_text(left, &["requestId"]);
+    let right_request = alert_text(right, &["requestId"]);
+    if left_request.is_some() && right_request.is_some() && left_request != right_request {
+        return false;
+    }
+    let left_signature = alert_signature(left);
+    let right_signature = alert_signature(right);
+    if left_signature.is_some() && right_signature.is_some() && left_signature != right_signature {
+        return false;
+    }
+    let left_cursor = alert_cursor(left);
+    let right_cursor = alert_cursor(right);
+    if left_cursor.is_some() && right_cursor.is_some() && left_cursor != right_cursor {
+        return false;
+    }
+    (left_request.is_some() && left_request == right_request)
+        || (left_signature.is_some() && left_signature == right_signature)
+        || (left_cursor.is_some() && left_cursor == right_cursor)
+}
+
+/// Coalesce only matching stable evidence. Generic rate-limit signatures and
+/// session equality alone never hide a distinct incident.
+pub fn merge_rate_limit_alerts(alerts: Vec<Value>) -> Vec<Value> {
+    let mut merged = Vec::new();
+    for alert in alerts {
+        let position = merged
+            .iter()
+            .position(|existing| same_rate_limit_incident(existing, &alert));
+        if let Some(index) = position {
+            let existing = &mut merged[index];
+            let mut evidence = existing
+                .get("evidence")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if !evidence.is_object() {
+                evidence = json!({});
+            }
+            for key in [
+                "id",
+                "incident",
+                "incidentId",
+                "requestId",
+                "signature",
+                "cursor",
+                "provider",
+                "at",
+            ] {
+                if let Some(value) = alert_evidence(existing, key) {
+                    evidence[key] = value.clone();
+                }
+                if let Some(value) = alert_evidence(&alert, key)
+                    && !value.is_null()
+                {
+                    evidence[key] = value.clone();
+                }
+            }
+            existing["evidence"] = evidence;
+            if existing.get("confidence").and_then(Value::as_str) == Some("unknown")
+                && alert.get("confidence").and_then(Value::as_str) != Some("unknown")
+            {
+                existing["confidence"] = alert["confidence"].clone();
+            }
+        } else {
+            merged.push(alert);
+        }
+    }
+    merged
+}
+
+/// Render only fixed inventory guidance; helper/provider error text is never
+/// forwarded to the panel. The host label comes from the sanitized snapshot.
+pub fn host_error_labels(reply: &Value) -> Vec<String> {
+    reply
+        .get("hostErrors")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|error| {
+            let host = label_text(
+                error
+                    .get("hostName")
+                    .and_then(Value::as_str)
+                    .or_else(|| error.get("hostId").and_then(Value::as_str)),
+                "Unknown host",
+                100,
+            );
+            format!(
+                "{host}: Telemetry inventory unavailable; install or upgrade the matching agentc2-host (see docs/provider-telemetry.md)."
+            )
+        })
+        .collect()
+}
+
 fn local_session_key(key: &str) -> &str {
     if key.starts_with("tmux:") || key.starts_with("process:") || key.starts_with("hq-") {
         key
@@ -503,6 +679,73 @@ pub fn alternate_launch_request_with_id(
         request["launchId"] = json!(launch_id);
     }
     request
+}
+
+/// Retry only the identical create request. The launch ID is the operation
+/// identity, not a license to change its host, route, preset, or other fields.
+pub fn alternate_launch_retry_matches(candidate: &Value, pending: &Value) -> bool {
+    let (Some(candidate), Some(pending)) = (candidate.as_object(), pending.as_object()) else {
+        return false;
+    };
+    if pending
+        .get("launchId")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        return false;
+    }
+    let mut candidate = candidate.clone();
+    let mut pending = pending.clone();
+    candidate.remove("launchId");
+    pending.remove("launchId");
+    candidate == pending
+}
+
+/// Validate the small ChatHost metadata already whitelisted on telemetry rows.
+/// Never fall back to the selected host when an alert route is missing/invalid.
+pub fn telemetry_capability_route(session: &Value) -> Option<Value> {
+    let route = session.get("route")?;
+    match route.get("kind").and_then(Value::as_str) {
+        Some("local") => Some(json!({"kind":"local"})),
+        Some("ssh") => {
+            let target = route.get("target").and_then(Value::as_str)?;
+            let port = route.get("port").and_then(Value::as_u64)?;
+            if target.is_empty() || target.len() > 500 || port > 65_535 {
+                return None;
+            }
+            Some(json!({"kind":"ssh","target":target,"port":port}))
+        }
+        _ => None,
+    }
+}
+
+/// The host-wide report must be complete before any target provider is offered.
+/// The backend performs the full v1 validation; this check also fails closed on
+/// malformed or partial renderer data without retaining raw provider reports.
+pub fn target_provider_supported(reports: &[Value], provider: &str) -> bool {
+    const PROVIDERS: [&str; 4] = ["codex", "claude", "antigravity", "opencode"];
+    if reports.len() != PROVIDERS.len() {
+        return false;
+    }
+    let mut seen = BTreeSet::new();
+    for report in reports {
+        let Some(name) = report.get("provider").and_then(Value::as_str) else {
+            return false;
+        };
+        if !PROVIDERS.contains(&name)
+            || !seen.insert(name)
+            || !matches!(
+                report.get("status").and_then(Value::as_str),
+                Some("supported" | "unsupported" | "unverified")
+            )
+        {
+            return false;
+        }
+    }
+    reports.iter().any(|report| {
+        report.get("provider").and_then(Value::as_str) == Some(provider)
+            && report.get("status").and_then(Value::as_str) == Some("supported")
+    })
 }
 
 /// A rate-limit alert may offer a fallback only for a real provider session.

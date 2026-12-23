@@ -179,6 +179,23 @@ fn codex_stale_samples_and_missing_databases_stay_honest() {
 }
 
 #[test]
+fn codex_stale_truncated_rollout_keeps_zero_sample_partial() {
+    let home = tempfile::tempdir().unwrap();
+    let padding = "x".repeat(256_001);
+    codex_home(
+        home.path(),
+        &[
+            json!({"type":"ignored", "padding":padding}),
+            token_count(now_secs() - 600.0, 500, 5_000),
+        ],
+    );
+    let result = provider_telemetry("codex", SESSION, home.path());
+    assert_eq!(result["status"], "stale");
+    assert!(result["usageSamples"].as_array().unwrap().is_empty());
+    assert_eq!(result["partial"], true);
+}
+
+#[test]
 fn codex_rejects_rollouts_outside_the_sessions_root() {
     let home = tempfile::tempdir().unwrap();
     let root = home.path();
