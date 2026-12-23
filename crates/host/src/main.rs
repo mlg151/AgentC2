@@ -128,18 +128,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         && mode == agentc2_host::worktree_remote::MODE
     {
         use agentc2_host::worktree_remote::{
-            HOST_DEADLINE, LAUNCH_DEADLINE, LAUNCH_MODE, SITREP_LAUNCH_MODE, serve, serve_launch,
-            write_response,
+            CHECKPOINT_DEADLINE, HOST_DEADLINE, LAUNCH_DEADLINE, LAUNCH_MODE, SITREP_LAUNCH_MODE,
+            serve, serve_launch, write_response,
         };
         let sitrep = action == SITREP_LAUNCH_MODE;
         let launch = action == LAUNCH_MODE || sitrep;
-        // Bound the entire exchange, including stdin, Git, and stdout.
+        let checkpoint = matches!(
+            text(action)?,
+            "checkpoints" | "checkpoint-create" | "checkpoint-restore"
+        );
+        let deadline = if launch {
+            LAUNCH_DEADLINE
+        } else if checkpoint {
+            CHECKPOINT_DEADLINE
+        } else {
+            HOST_DEADLINE
+        };
+        // Bound the entire exchange, including stdin, Git, and stdout. Checkpoint
+        // actions get enough time for their safety snapshot and rollback; the
+        // client deadline is longer so it cannot kill the helper first.
         std::thread::spawn(move || {
-            std::thread::sleep(if launch {
-                LAUNCH_DEADLINE
-            } else {
-                HOST_DEADLINE
-            });
+            std::thread::sleep(deadline);
             std::process::exit(124);
         });
         if launch {

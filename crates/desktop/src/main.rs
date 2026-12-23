@@ -2436,6 +2436,59 @@ mod tests {
 
     #[cfg(feature = "preview-test")]
     #[test]
+    fn checkpoint_ipc_commands_are_registered_and_allowed() {
+        use tauri::{
+            ipc::{CallbackFn, InvokeBody},
+            test,
+            webview::InvokeRequest,
+        };
+        let app = with_terminal(
+            test::mock_builder(),
+            Preview::new(Startup::default(), ".".into()),
+            None,
+            None,
+            None,
+            Arc::new(Mutex::new(None)),
+            None,
+            None,
+            None,
+        )
+        .build(tauri::generate_context!())
+        .unwrap();
+        let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let local = if cfg!(windows) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        };
+        for cmd in [
+            "worktree_checkpoints",
+            "worktree_checkpoint_create",
+            "worktree_checkpoint_restore",
+        ] {
+            let request = InvokeRequest {
+                cmd: cmd.into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: local.parse().unwrap(),
+                body: InvokeBody::Json(json!({"payload": "not-json"})),
+                headers: Default::default(),
+                invoke_key: test::INVOKE_KEY.into(),
+            };
+            // Reaching the command's payload validator proves both the native
+            // handler and the main-window capability allowed this real IPC call.
+            assert_eq!(
+                test::get_ipc_response(&main, request).unwrap_err(),
+                "Invalid worktree request",
+                "{cmd}"
+            );
+        }
+    }
+
+    #[cfg(feature = "preview-test")]
+    #[test]
     fn ipc_is_only_granted_to_the_local_main_window() {
         use tauri::{
             ipc::{CallbackFn, InvokeBody},

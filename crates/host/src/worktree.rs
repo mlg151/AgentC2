@@ -416,8 +416,26 @@ fn reject_symlink_components(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The deployed `diff_git`: raw output with the diff caps, stdin patch data,
-/// and the diff helper's own error messages.
+fn checkpoint_path_collision(tracked: &std::collections::BTreeSet<&[u8]>, entry: &[u8]) -> bool {
+    if tracked.contains(entry)
+        || entry
+            .iter()
+            .enumerate()
+            .any(|(index, byte)| *byte == b'/' && tracked.contains(&entry[..index]))
+    {
+        return true;
+    }
+    // A tracked path below an untracked file, directory, or symlink is a
+    // collision too. Git reports the untracked descendant, not the ancestor.
+    let mut descendant = entry.to_vec();
+    descendant.push(b'/');
+    let start = descendant.as_slice();
+    tracked
+        .range::<&[u8], _>(&start..)
+        .next()
+        .is_some_and(|candidate| candidate.starts_with(start))
+}
+
 /// The deployed pathspec is literal: `--` ends option parsing but Git still
 /// applies pathspec magic and globs, so a filename like `*:x` or `a?.md`
 /// would select another file's changes. The `:(literal)` magic makes the
@@ -428,6 +446,8 @@ fn literal_path_arg(path: &[u8]) -> std::ffi::OsString {
     std::ffi::OsStr::from_bytes(&literal).to_os_string()
 }
 
+/// The deployed `diff_git`: raw output with the diff caps, stdin patch data,
+/// and the diff helper's own error messages.
 fn diff_git(
     program: Program<'_>,
     worktree: &OsStr,
@@ -2076,10 +2096,24 @@ impl Service {
     }
 
     fn checkpoint_index_supported(&self, path: &str) -> Result<(), String> {
-        let debug = git(
+        self.checkpoint_index_supported_at(path, None)
+    }
+
+    fn checkpoint_index_supported_at(
+        &self,
+        path: &str,
+        index: Option<&Path>,
+    ) -> Result<(), String> {
+        let index_env = index.map(|index| [(OsStr::new("GIT_INDEX_FILE"), index.as_os_str())]);
+        let env = match index_env.as_ref() {
+            Some(env) => &env[..],
+            None => &[],
+        };
+        let debug = git_env(
             self.git_program(),
             &["-C", path, "ls-files", "--debug"],
             LONG_TIMEOUT,
+            env,
         )?;
         let mut unsupported = Vec::new();
         for line in debug.lines() {
@@ -2098,10 +2132,11 @@ impl Service {
                 unsupported.push("extended flags");
             }
         }
-        let entries = git(
+        let entries = git_env(
             self.git_program(),
             &["-C", path, "ls-files", "--stage", "-z"],
             LONG_TIMEOUT,
+            env,
         )?;
         for entry in entries.split('\0').filter(|entry| !entry.is_empty()) {
             let metadata = entry
@@ -2125,6 +2160,60 @@ impl Service {
                 unsupported.join(", ")
             ))
         }
+    }
+
+    fn checkpoint_index_bytes(&self, path: &str, blob: &str) -> Result<Vec<u8>, String> {
+        let bytes = git_bytes(
+            self.git_program(),
+            &["-C", path, "cat-file", "blob", blob],
+            LONG_TIMEOUT,
+        )
+        .map_err(|error| {
+            format!("Checkpoint index snapshot is unsupported; no changes made: {error}")
+        })?;
+        if bytes.len() > CHECKPOINT_INDEX_LIMIT {
+            return Err("Checkpoint index snapshot exceeds the size limit".to_owned());
+        }
+        let index = self.checkpoint_git_path(path, "index")?;
+        let admin = index
+            .parent()
+            .ok_or("Checkpoint index directory is unavailable")?;
+        let temporary = admin.join(format!(
+            "agentc2-checkpoint-validate-{}",
+            Self::checkpoint_id()?
+        ));
+        let result = (|| -> Result<(), String> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temporary)
+                .map_err(|error| {
+                    format!("Checkpoint index validation could not be created: {error}")
+                })?;
+            file.write_all(&bytes).map_err(|error| {
+                format!("Checkpoint index snapshot could not be validated: {error}")
+            })?;
+            drop(file);
+            self.checkpoint_index_supported_at(path, Some(&temporary))
+                .map_err(|error| {
+                    format!("Checkpoint index snapshot is unsupported; no changes made: {error}")
+                })?;
+            let index_env = [(OsStr::new("GIT_INDEX_FILE"), temporary.as_os_str())];
+            git_env(
+                self.git_program(),
+                &["-C", path, "write-tree"],
+                LONG_TIMEOUT,
+                &index_env,
+            )
+            .map(|_| ())
+            .map_err(|error| {
+                format!("Checkpoint index snapshot is unsupported; no changes made: {error}")
+            })
+        })();
+        let _ = fs::remove_file(&temporary);
+        result?;
+        Ok(bytes)
     }
 
     fn checkpoint_index_blob(&self, path: &str, commit: &str) -> Result<String, String> {
@@ -2159,6 +2248,7 @@ impl Service {
             .find_map(|line| line.strip_prefix(CHECKPOINT_INDEX_MARKER))
             .filter(|blob| blob.len() == 40 && blob.bytes().all(|byte| byte.is_ascii_hexdigit()))
             .ok_or("Checkpoint index snapshot is unsupported; no changes made")?;
+        self.checkpoint_index_bytes(path, blob)?;
         Ok(blob.to_owned())
     }
 
@@ -2180,7 +2270,7 @@ impl Service {
         if untracked
             .split(|byte| *byte == 0)
             .filter(|entry| !entry.is_empty())
-            .any(|entry| tracked.contains(entry))
+            .any(|entry| checkpoint_path_collision(&tracked, entry))
         {
             return Err(
                 "Restore would overwrite an untracked or ignored file; no changes made".to_owned(),
@@ -2213,14 +2303,10 @@ impl Service {
             .parent()
             .ok_or("Checkpoint index directory is unavailable")?;
         let lock = admin.join("index.lock");
-        let bytes = git_bytes(
-            self.git_program(),
-            &["-C", path, "cat-file", "blob", blob],
-            LONG_TIMEOUT,
-        )?;
-        if bytes.len() > CHECKPOINT_INDEX_LIMIT {
-            return Err("Checkpoint index snapshot exceeds the size limit".to_owned());
-        }
+        // Validate the exact object again immediately before creating the
+        // live index lock. A malformed or legacy blob must never replace the
+        // live index, even if a checkpoint was crafted outside this service.
+        let bytes = self.checkpoint_index_bytes(path, blob)?;
         let mut lock_created = false;
         let result = (|| -> Result<(), String> {
             let mut file = fs::OpenOptions::new()
@@ -2396,6 +2482,11 @@ impl Service {
         let temporary = admin.join(format!("agentc2-checkpoint-{id}"));
         let reference = Self::checkpoint_ref(record, &id)?;
         self.checkpoint_git_path(path, &reference)?;
+        // A commit message is not a Git reachability root. Keep the exact
+        // index blob alive from a dedicated ref so `git gc --prune=now` cannot
+        // prune the snapshot needed by restore.
+        let index_reference = format!("refs/agentc2/checkpoint-index/{operation_id}/{id}");
+        self.checkpoint_git_path(path, &index_reference)?;
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -2408,15 +2499,11 @@ impl Service {
         drop(file);
         let result = (|| -> Result<Value, String> {
             let index_env = [(OsStr::new("GIT_INDEX_FILE"), temporary.as_os_str())];
-            let index_tree = git_env(
-                self.git_program(),
-                &["-C", path, "write-tree"],
-                LONG_TIMEOUT,
-                &index_env,
-            )?;
             let temporary_text = temporary
                 .to_str()
                 .ok_or("Checkpoint index path is not valid UTF-8")?;
+            // Hash before write-tree: Git may add cache-tree extensions to the
+            // temporary index, and the saved blob must be the exact original.
             let index_blob = git(
                 self.git_program(),
                 &[
@@ -2428,6 +2515,12 @@ impl Service {
                     temporary_text,
                 ],
                 LONG_TIMEOUT,
+            )?;
+            let index_tree = git_env(
+                self.git_program(),
+                &["-C", path, "write-tree"],
+                LONG_TIMEOUT,
+                &index_env,
             )?;
             // Start with the real index, then update only tracked paths. This
             // retains staged additions/deletions while excluding untracked files.
@@ -2499,9 +2592,25 @@ impl Service {
                 LONG_TIMEOUT,
                 &identity,
             )?;
-            // Revalidate the namespace immediately before the ref write. The
+            // Revalidate the namespace immediately before the ref writes. The
             // --no-deref flag also prevents a final symref from being followed.
             self.checkpoint_git_path(path, &reference)?;
+            self.checkpoint_git_path(path, &index_reference)?;
+            // Write the blob root first: if the process stops between the two
+            // writes, an orphaned blob ref is safer than a saved checkpoint
+            // whose only index reference was text in a commit message.
+            git(
+                self.git_program(),
+                &[
+                    "-C",
+                    path,
+                    "update-ref",
+                    "--no-deref",
+                    index_reference.as_str(),
+                    index_blob.as_str(),
+                ],
+                LONG_TIMEOUT,
+            )?;
             git(
                 self.git_program(),
                 &[

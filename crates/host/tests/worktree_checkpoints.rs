@@ -53,6 +53,21 @@ fn git_input(binary: &Path, dir: &Path, args: &[&str], input: &str) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
+fn git_bytes(binary: &Path, dir: &Path, args: &[&str]) -> Vec<u8> {
+    let output = Command::new(binary)
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("git spawn");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
 struct Fixture {
     _root: tempfile::TempDir,
     repo: PathBuf,
@@ -640,5 +655,292 @@ fn checkpoint_rejects_unsupported_index_states_without_writes() {
             .unwrap()
             .len(),
         1
+    );
+}
+
+#[test]
+fn checkpoint_restore_rejects_file_directory_and_symlink_collisions() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    for case in [
+        "tracked-file-untracked-directory",
+        "tracked-descendant-untracked-file",
+        "tracked-symlink-untracked-directory",
+        "tracked-descendant-untracked-symlink",
+    ] {
+        let fixture = Fixture::new();
+        match case {
+            "tracked-file-untracked-directory" => {
+                let created = fixture.service.create_checkpoint(&fixture.request).unwrap();
+                git(
+                    &fixture.real_git,
+                    &fixture.worktree,
+                    &["rm", "--cached", "README.md"],
+                );
+                std::fs::remove_file(fixture.worktree.join("README.md")).unwrap();
+                std::fs::create_dir(fixture.worktree.join("README.md")).unwrap();
+                std::fs::write(fixture.worktree.join("README.md/untracked.txt"), "keep\n").unwrap();
+                let error = fixture
+                    .service
+                    .restore_checkpoint(&fixture.with("checkpointId", created["id"].clone()))
+                    .unwrap_err();
+                assert!(error.contains("untracked or ignored"), "{case}: {error}");
+                assert_eq!(
+                    std::fs::read_to_string(fixture.worktree.join("README.md/untracked.txt"))
+                        .unwrap(),
+                    "keep\n"
+                );
+            }
+            "tracked-descendant-untracked-file" => {
+                std::fs::create_dir(fixture.worktree.join("nested")).unwrap();
+                std::fs::write(fixture.worktree.join("nested/tracked.txt"), "tracked\n").unwrap();
+                git(
+                    &fixture.real_git,
+                    &fixture.worktree,
+                    &["add", "nested/tracked.txt"],
+                );
+                git(
+                    &fixture.real_git,
+                    &fixture.worktree,
+                    &["commit", "-qm", "Nested"],
+                );
+                let created = fixture.service.create_checkpoint(&fixture.request).unwrap();
+                git(
+                    &fixture.real_git,
+                    &fixture.worktree,
+                    &["rm", "--cached", "nested/tracked.txt"],
+                );
+                std::fs::remove_file(fixture.worktree.join("nested/tracked.txt")).unwrap();
+                std::fs::remove_dir(fixture.worktree.join("nested")).unwrap();
+                std::fs::write(fixture.worktree.join("nested"), "keep ancestor\n").unwrap();
+                let error = fixture
+                    .service
+                    .restore_checkpoint(&fixture.with("checkpointId", created["id"].clone()))
+                    .unwrap_err();
+                assert!(error.contains("untracked or ignored"), "{case}: {error}");
+                assert_eq!(
+                    std::fs::read_to_string(fixture.worktree.join("nested")).unwrap(),
+                    "keep ancestor\n"
+                );
+            }
+            "tracked-symlink-untracked-directory" => {
+                std::os::unix::fs::symlink("README.md", fixture.worktree.join("link")).unwrap();
+                git(&fixture.real_git, &fixture.worktree, &["add", "link"]);
+                git(
+                    &fixture.real_git,
+                    &fixture.worktree,
+                    &["commit", "-qm", "Symlink"],
+                );
+                let created = fixture.service.create_checkpoint(&fixture.request).unwrap();
+                git(
+                    &fixture.real_git,
+                    &fixture.worktree,
+                    &["rm", "--cached", "link"],
+                );
+                std::fs::remove_file(fixture.worktree.join("link")).unwrap();
+                std::fs::create_dir(fixture.worktree.join("link")).unwrap();
+                std::fs::write(fixture.worktree.join("link/untracked.txt"), "keep\n").unwrap();
+                let error = fixture
+                    .service
+                    .restore_checkpoint(&fixture.with("checkpointId", created["id"].clone()))
+                    .unwrap_err();
+                assert!(error.contains("untracked or ignored"), "{case}: {error}");
+                assert_eq!(
+                    std::fs::read_to_string(fixture.worktree.join("link/untracked.txt")).unwrap(),
+                    "keep\n"
+                );
+            }
+            "tracked-descendant-untracked-symlink" => {
+                std::fs::create_dir(fixture.worktree.join("nested")).unwrap();
+                std::fs::write(fixture.worktree.join("nested/tracked.txt"), "tracked\n").unwrap();
+                git(
+                    &fixture.real_git,
+                    &fixture.worktree,
+                    &["add", "nested/tracked.txt"],
+                );
+                git(
+                    &fixture.real_git,
+                    &fixture.worktree,
+                    &["commit", "-qm", "Nested"],
+                );
+                let created = fixture.service.create_checkpoint(&fixture.request).unwrap();
+                git(
+                    &fixture.real_git,
+                    &fixture.worktree,
+                    &["rm", "--cached", "nested/tracked.txt"],
+                );
+                std::fs::remove_file(fixture.worktree.join("nested/tracked.txt")).unwrap();
+                std::fs::remove_dir(fixture.worktree.join("nested")).unwrap();
+                std::os::unix::fs::symlink("README.md", fixture.worktree.join("nested")).unwrap();
+                let error = fixture
+                    .service
+                    .restore_checkpoint(&fixture.with("checkpointId", created["id"].clone()))
+                    .unwrap_err();
+                assert!(error.contains("untracked or ignored"), "{case}: {error}");
+                assert!(
+                    std::fs::symlink_metadata(fixture.worktree.join("nested"))
+                        .unwrap()
+                        .file_type()
+                        .is_symlink()
+                );
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            fixture
+                .service
+                .checkpoints(&fixture.request)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "{case}: a blocked restore must not write a safety checkpoint"
+        );
+    }
+}
+
+#[test]
+fn checkpoint_index_blob_is_gc_reachable_and_restorable() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let fixture = Fixture::new();
+    std::fs::write(fixture.worktree.join("README.md"), "checkpoint\n").unwrap();
+    git(&fixture.real_git, &fixture.worktree, &["add", "README.md"]);
+    let index = git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    );
+    let before = std::fs::read(&index).unwrap();
+    let created = fixture.service.create_checkpoint(&fixture.request).unwrap();
+    let commit = created["commit"].as_str().unwrap();
+    let index_commit = git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &["rev-parse", &format!("{commit}^2")],
+    );
+    let message = git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &["show", "-s", "--format=%B", &index_commit],
+    );
+    let blob = message
+        .lines()
+        .find_map(|line| line.strip_prefix("AgentC2-Index-Blob: "))
+        .unwrap()
+        .to_owned();
+    let operation = fixture.request["operationId"].as_str().unwrap();
+    let id = created["id"].as_str().unwrap();
+    let index_reference = format!("refs/agentc2/checkpoint-index/{operation}/{id}");
+    assert_eq!(
+        git(
+            &fixture.real_git,
+            &fixture.worktree,
+            &["rev-parse", &index_reference],
+        ),
+        blob
+    );
+    git(
+        &fixture.real_git,
+        &fixture.repo,
+        &["gc", "--prune=now", "--quiet"],
+    );
+    assert_eq!(
+        git_bytes(
+            &fixture.real_git,
+            &fixture.worktree,
+            &["cat-file", "blob", &blob],
+        ),
+        before,
+        "GC must retain the exact index bytes, not just the commit message"
+    );
+    std::fs::write(fixture.worktree.join("README.md"), "later\n").unwrap();
+    fixture
+        .service
+        .restore_checkpoint(&fixture.with("checkpointId", created["id"].clone()))
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.join("README.md")).unwrap(),
+        "checkpoint\n"
+    );
+}
+
+#[test]
+fn malformed_referenced_index_blob_never_replaces_live_index() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let fixture = Fixture::new();
+    let head = git(&fixture.real_git, &fixture.worktree, &["rev-parse", "HEAD"]);
+    let tree = git(&fixture.real_git, &fixture.worktree, &["write-tree"]);
+    let malformed = git_input(
+        &fixture.real_git,
+        &fixture.worktree,
+        &["hash-object", "-w", "--stdin"],
+        "not a Git index\n",
+    );
+    let index_message = format!("AgentC2 checkpoint index\n\nAgentC2-Index-Blob: {malformed}");
+    let index_commit = git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &["commit-tree", &tree, "-p", &head, "-m", &index_message],
+    );
+    let commit = git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &head,
+            "-p",
+            &index_commit,
+            "-m",
+            "AgentC2 checkpoint: malformed",
+        ],
+    );
+    let operation = fixture.request["operationId"].as_str().unwrap();
+    let id = "e".repeat(32);
+    git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &[
+            "update-ref",
+            "--no-deref",
+            &format!("refs/agentc2/checkpoints/{operation}/{id}"),
+            &commit,
+        ],
+    );
+    let index = git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    );
+    let before = std::fs::read(&index).unwrap();
+    std::fs::write(fixture.worktree.join("README.md"), "do not lose\n").unwrap();
+    let error = fixture
+        .service
+        .restore_checkpoint(&fixture.with("checkpointId", json!(id)))
+        .unwrap_err();
+    assert!(error.contains("index snapshot is unsupported"), "{error}");
+    assert_eq!(std::fs::read(&index).unwrap(), before);
+    assert!(
+        !Path::new(&index)
+            .parent()
+            .unwrap()
+            .join("index.lock")
+            .exists()
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.join("README.md")).unwrap(),
+        "do not lose\n"
+    );
+    assert_eq!(
+        fixture
+            .service
+            .checkpoints(&fixture.request)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "validation must fail before a safety checkpoint or restore"
     );
 }

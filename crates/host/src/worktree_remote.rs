@@ -21,10 +21,17 @@ use crate::chat_remote::{Invocation, run_output, ssh_args};
 pub const MODE: &str = "worktree-ssh";
 const INPUT_LIMIT: usize = 16 * 1024;
 const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
+const CLIENT_DEADLINE: Duration = Duration::from_secs(75);
 const LAUNCH_INPUT_LIMIT: usize = 256 * 1024;
 const SITREP_INPUT_LIMIT: usize = 1024 * 1024;
 #[cfg(target_os = "linux")]
 pub const HOST_DEADLINE: Duration = Duration::from_secs(45);
+// Checkpoint restore can create a safety snapshot and then roll it back.
+// Keep the host watchdog beyond the ordinary 45s bound, and keep the SSH
+// client alive longer than the host so it cannot kill the helper first.
+#[cfg(target_os = "linux")]
+pub const CHECKPOINT_DEADLINE: Duration = Duration::from_secs(120);
+pub const CHECKPOINT_CLIENT_DEADLINE: Duration = Duration::from_secs(150);
 #[cfg(target_os = "linux")]
 pub const LAUNCH_DEADLINE: Duration = Duration::from_secs(300);
 pub const LAUNCH_MODE: &str = "launch";
@@ -189,11 +196,18 @@ pub fn request(target: &str, port: u16, action: Action, payload: &Value) -> Resu
         return Err("SSH worktree review is read-only".to_owned());
     }
     let unavailable = |detail: &str| format!("{UNAVAILABLE}: {detail}");
+    let timeout = if matches!(
+        action,
+        Action::Checkpoints | Action::CheckpointCreate | Action::CheckpointRestore
+    ) {
+        CHECKPOINT_CLIENT_DEADLINE
+    } else {
+        CLIENT_DEADLINE
+    };
     let send = |invocation: Invocation| -> Result<Value, String> {
-        let output = run_output(&invocation, Duration::from_secs(75), UNAVAILABLE, |_| {})
-            .map_err(|error| {
-                unavailable(&error.to_string().chars().take(500).collect::<String>())
-            })?;
+        let output = run_output(&invocation, timeout, UNAVAILABLE, |_| {}).map_err(|error| {
+            unavailable(&error.to_string().chars().take(500).collect::<String>())
+        })?;
         serde_json::from_slice(&output).map_err(|_| unavailable("invalid response"))
     };
     if matches!(
@@ -648,6 +662,14 @@ mod tests {
         assert!(current.args.iter().any(|arg| arg == protocol()));
         let legacy = invocation("fixture-ci", 2222, Action::List, &Value::Null).unwrap();
         assert!(legacy.args.iter().any(|arg| arg == LEGACY_PROTOCOL));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn checkpoint_deadlines_preserve_the_rollback_window() {
+        assert!(HOST_DEADLINE < CHECKPOINT_DEADLINE);
+        assert!(CLIENT_DEADLINE < CHECKPOINT_CLIENT_DEADLINE);
+        assert!(CHECKPOINT_DEADLINE < CHECKPOINT_CLIENT_DEADLINE);
     }
 
     #[test]
