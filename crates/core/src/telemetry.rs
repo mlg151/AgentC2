@@ -265,20 +265,30 @@ pub fn chat_usage_samples(
         }
     }
     let known_models = page.get("usageModels").and_then(Value::as_object);
+    let initial_model = bounded_text(chat.get("model"), MAX_MODEL_CHARS);
     let model_at = |event: &Value| {
         let sequence = event
             .get("sequence")
             .and_then(Value::as_i64)
             .unwrap_or_default();
-        if let Some(models) = known_models
-            && let Some(model) = models.get(&sequence.to_string())
-        {
-            return model_value(Some(model));
+        let known_model = known_models
+            .and_then(|models| models.get(&sequence.to_string()))
+            .map(|model| model_value(Some(model)));
+        let previous_switch = switches.iter().rev().find(|(at, _)| *at < sequence);
+        if let Some(model) = known_model.as_ref().filter(|model| {
+            model.as_str() != Some("unknown")
+                || previous_switch.is_some()
+                || initial_model.is_none()
+        }) {
+            return model.clone();
         }
-        if let Some(model) = switches.iter().rev().find(|(at, _)| *at < sequence) {
+        if let Some(model) = previous_switch {
             return json!(model.1);
         }
-        json!("unknown")
+        if let Some(model) = &initial_model {
+            return json!(model);
+        }
+        known_model.unwrap_or_else(|| json!("unknown"))
     };
 
     let mut previous = [None; 4];

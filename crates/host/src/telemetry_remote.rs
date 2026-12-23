@@ -1,0 +1,178 @@
+//! Read-only Rust telemetry history over the configured SSH route.
+//!
+//! The remote side is the matching `agentc2-host` binary, not the legacy Python
+//! inventory helper. Both sides validate the small request and response envelope.
+
+use std::{io::Read, path::Path, time::Duration};
+
+use serde_json::{Value, json};
+
+use crate::chat_remote::{Invocation, run_output, ssh_args};
+
+pub const MODE: &str = "telemetry-ssh";
+pub const PROTOCOL: &str = "v1";
+
+const INPUT_LIMIT: usize = 4 * 1024;
+const UNAVAILABLE: &str = "SSH telemetry helper unavailable; install the matching agentc2-host on the configured host's PATH";
+
+fn invocation(target: &str, port: u16, payload: &Value) -> Result<Invocation, String> {
+    if !agentc2_core::terminal::valid_ssh_target(target, port) {
+        return Err("Invalid SSH target or port".to_owned());
+    }
+    let stdin = serde_json::to_vec(payload).map_err(|error| error.to_string())?;
+    if stdin.len() > INPUT_LIMIT {
+        return Err("SSH telemetry request exceeds the size limit".to_owned());
+    }
+    let mut args = ssh_args(target, port).map_err(|error| error.to_string())?;
+    args.truncate(args.len() - 3); // Remove target and the Python helper command.
+    args.extend(
+        [
+            "-T",
+            "-a",
+            "-x",
+            "-o",
+            "ControlPath=none",
+            "-o",
+            "ClearAllForwardings=yes",
+            "--",
+            target,
+            "agentc2-host",
+            MODE,
+            PROTOCOL,
+        ]
+        .map(str::to_owned),
+    );
+    Ok(Invocation {
+        binary: agentc2_core::terminal::ssh_binary()
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "Invalid system SSH executable path".to_owned())?,
+        args,
+        stdin,
+    })
+}
+
+/// Fetch one provider's bounded usage history from a remote Rust host entrypoint.
+pub fn history(target: &str, port: u16, provider: &str, session_id: &str) -> Result<Value, String> {
+    let payload = json!({"provider": provider, "sessionId": session_id});
+    let invocation = invocation(target, port, &payload)?;
+    let unavailable = |detail: &str| format!("{UNAVAILABLE}: {detail}");
+    let output = run_output(&invocation, Duration::from_secs(45), UNAVAILABLE, |_| {})
+        .map_err(|error| unavailable(&error.to_string()))?;
+    let response: Value =
+        serde_json::from_slice(&output).map_err(|_| unavailable("invalid response"))?;
+    if response["protocol"] != PROTOCOL {
+        return Err(unavailable("helper build or protocol mismatch"));
+    }
+    if let Some(error) = response["error"].as_str() {
+        return Err(error.to_owned());
+    }
+    response
+        .get("result")
+        .cloned()
+        .ok_or_else(|| unavailable("missing result"))
+}
+
+/// Linux host CLI entrypoint. The response contains metadata only; transcript
+/// bodies and arbitrary provider fields never cross the SSH boundary.
+pub fn serve(version: &str, input: impl Read, home: &Path) -> Value {
+    let run = || -> Result<Value, String> {
+        if version != PROTOCOL {
+            return Err(UNAVAILABLE.to_owned());
+        }
+        let mut bytes = Vec::new();
+        input
+            .take(INPUT_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        if bytes.len() > INPUT_LIMIT {
+            return Err("SSH telemetry request exceeds the size limit".to_owned());
+        }
+        let payload: Value =
+            serde_json::from_slice(&bytes).map_err(|_| "Invalid telemetry request".to_owned())?;
+        let provider = payload
+            .get("provider")
+            .and_then(Value::as_str)
+            .filter(|value| value.len() <= 200)
+            .ok_or("Invalid telemetry provider")?;
+        let session_id = payload
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|value| value.len() <= 200)
+            .ok_or("Invalid telemetry session ID")?;
+        Ok(crate::telemetry::provider_telemetry(
+            provider, session_id, home,
+        ))
+    };
+    match run() {
+        Ok(result) => json!({"protocol": PROTOCOL, "result": result}),
+        Err(error) => json!({"protocol": PROTOCOL, "error": error}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_is_strict_and_payload_is_not_a_command() {
+        let payload = json!({"provider":"codex", "sessionId":"fixture", "path":"$(not a command)"});
+        let built = invocation("fixture-ci", 2222, &payload).unwrap();
+        assert!(
+            built
+                .args
+                .iter()
+                .any(|arg| arg == "StrictHostKeyChecking=yes")
+        );
+        assert!(built.args.iter().any(|arg| arg == "ControlPath=none"));
+        assert_eq!(
+            &built.args[built.args.len() - 5..],
+            ["--", "fixture-ci", "agentc2-host", MODE, PROTOCOL]
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&built.stdin).unwrap(),
+            payload
+        );
+        assert!(invocation("-oProxyCommand", 22, &payload).is_err());
+        assert!(invocation("fixture-ci", 0, &payload).is_err());
+    }
+
+    #[test]
+    fn host_entrypoint_reads_rust_history_without_transcript_text() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join(".claude/projects/fixture");
+        std::fs::create_dir_all(&project).unwrap();
+        let session = "01234567-89ab-cdef-0123-456789abcdef";
+        let item = json!({
+            "type":"assistant", "timestamp":"2026-01-01T00:00:00Z", "model":"fixture-model",
+            "message":{"id":"message-1", "usage":{"input_tokens":5,"output_tokens":7}}
+        });
+        std::fs::write(
+            project.join(format!("{session}.jsonl")),
+            format!("{item}\n"),
+        )
+        .unwrap();
+        let request = json!({"provider":"claude", "sessionId":session});
+        let response = serve(PROTOCOL, request.to_string().as_bytes(), home.path());
+        assert_eq!(response["protocol"], PROTOCOL);
+        assert_eq!(
+            response["result"]["usageSamples"][0]["model"],
+            "fixture-model"
+        );
+        assert_eq!(response["result"]["usageSamples"][0]["totalTokens"], 12.0);
+        assert!(!response.to_string().contains("message-1"));
+    }
+
+    #[test]
+    fn host_entrypoint_rejects_mismatched_protocol_and_oversized_input() {
+        let home = tempfile::tempdir().unwrap();
+        let response = serve("v0", [].as_slice(), home.path());
+        assert!(response["error"].as_str().is_some());
+        let response = serve(
+            PROTOCOL,
+            vec![b' '; INPUT_LIMIT + 1].as_slice(),
+            home.path(),
+        );
+        assert!(response["error"].as_str().is_some());
+    }
+}

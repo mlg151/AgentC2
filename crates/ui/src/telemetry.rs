@@ -72,15 +72,21 @@ pub fn collect_usage_samples(sessions: &[Value], metadata: &Value) -> Vec<Value>
             let input = metric(sample.get("inputTokens"));
             let output = metric(sample.get("outputTokens"));
             let explicit_total = metric(sample.get("totalTokens"));
-            let derived_total = input.zip(output).map(|(input, output)| input + output);
-            let total = explicit_total
-                .or_else(|| derived_total.filter(|total| (0.0..=MAX_METRIC).contains(total)));
-            let derived_overflow = explicit_total.is_none()
-                && derived_total.is_some_and(|total| !(0.0..=MAX_METRIC).contains(&total));
             let cost = metric(sample.get("costUsd"));
             let invalid = ["inputTokens", "outputTokens", "totalTokens", "costUsd"]
                 .iter()
                 .any(|key| invalid_metric(sample.get(*key)));
+            let partial = sample.get("partial").and_then(Value::as_bool) == Some(true) || invalid;
+            let derived_total = if partial {
+                None
+            } else {
+                input.zip(output).map(|(input, output)| input + output)
+            };
+            let total = explicit_total
+                .or_else(|| derived_total.filter(|total| (0.0..=MAX_METRIC).contains(total)));
+            let derived_overflow = !partial
+                && explicit_total.is_none()
+                && derived_total.is_some_and(|total| !(0.0..=MAX_METRIC).contains(&total));
             if input.is_none() && output.is_none() && total.is_none() && cost.is_none() && !invalid
             {
                 continue;
@@ -101,9 +107,7 @@ pub fn collect_usage_samples(sessions: &[Value], metadata: &Value) -> Vec<Value>
             let project = metadata_project
                 .or_else(|| sample.get("project"))
                 .or_else(|| session.get("cwd"));
-            let partial = sample.get("partial").and_then(Value::as_bool) == Some(true)
-                || derived_overflow
-                || invalid;
+            let partial = partial || derived_overflow;
             result.push(json!({
                 "at": at.to_rfc3339_opts(SecondsFormat::Millis, true),
                 "hostId": host_id,
@@ -374,7 +378,9 @@ pub fn inventory_session_key(session_key: &str, attention_key: &str) -> Option<S
         .split_once('/')
         .map(|(host, _)| host)
         .filter(|_| !attention_key.starts_with("tmux:"));
-    if attention_host.is_some() && attention_host != session_host {
+    if (attention_host.is_some() && attention_host != session_host)
+        || (session_host.is_some() && attention_host.is_none())
+    {
         return None;
     }
     (canonical_session_key(session_key)? == canonical_session_key(attention_key)?)

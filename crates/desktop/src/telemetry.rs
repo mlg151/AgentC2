@@ -2,7 +2,7 @@
 //! remains on the execution host; this module whitelists only usage metadata
 //! before it crosses the renderer boundary.
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use serde_json::{Value, json};
 
@@ -89,6 +89,73 @@ fn metadata_projects(value: Option<&Value>) -> Value {
     Value::Object(clean)
 }
 
+fn telemetry_identity(session: &Value) -> Option<(String, String)> {
+    let provider = text(session.get("provider"), 200)?;
+    let session_id = session
+        .get("providerSessionId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            (session.get("kind").and_then(Value::as_str) == Some("conversation"))
+                .then(|| session.get("id").and_then(Value::as_str))
+                .flatten()
+        })
+        .filter(|id| !id.is_empty() && id.len() <= 200)?;
+    Some((provider, session_id.to_owned()))
+}
+
+fn explicit_usage_samples(session: &Value) -> Vec<Value> {
+    let telemetry = session.get("telemetry").unwrap_or(&Value::Null);
+    let explicit = session
+        .get("usageSamples")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let legacy = telemetry
+        .get("usageSamples")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    merge_usage_samples(&explicit, &legacy)
+}
+
+fn sample_identity(sample: &Value) -> String {
+    serde_json::to_string(&json!({
+        "at": sample.get("at").or_else(|| sample.get("sampledAt")),
+        "model": sample.get("model").and_then(Value::as_str).unwrap_or("unknown"),
+        "project": sample.get("project").and_then(Value::as_str).unwrap_or(""),
+    }))
+    .unwrap_or_default()
+}
+
+/// Keep explicit historical evidence when a bounded Rust history reply is
+/// empty or only partially overlaps it. Rust wins for the same sample identity,
+/// so overlapping evidence is not counted twice.
+fn merge_usage_samples(explicit: &[Value], history: &[Value]) -> Vec<Value> {
+    let mut merged = Vec::new();
+    let mut positions = BTreeMap::new();
+    for sample in explicit.iter().chain(history) {
+        let identity = sample_identity(sample);
+        if let Some(index) = positions.get(&identity) {
+            merged[*index] = sample.clone();
+        } else {
+            positions.insert(identity, merged.len());
+            merged.push(sample.clone());
+        }
+    }
+    merged
+}
+
+fn apply_usage_history(session: &mut Value, history: &Value) {
+    let explicit = explicit_usage_samples(session);
+    let history_samples = history
+        .get("usageSamples")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    session["usageSamples"] = Value::Array(merge_usage_samples(&explicit, &history_samples));
+}
+
 fn usage_sample(value: &Value, provider: &str) -> Option<Value> {
     let at = timestamp(value.get("at").or_else(|| value.get("sampledAt")))?;
     let input = metric(value.get("inputTokens"));
@@ -138,12 +205,7 @@ fn whitelist_session(host_id: &str, host_name: &str, session: &Value) -> Option<
         format!("{host_id}/{key}")
     };
     let telemetry = session.get("telemetry").unwrap_or(&Value::Null);
-    let raw_samples = session
-        .get("usageSamples")
-        .and_then(Value::as_array)
-        .or_else(|| telemetry.get("usageSamples").and_then(Value::as_array))
-        .cloned()
-        .unwrap_or_default();
+    let raw_samples = explicit_usage_samples(session);
     let samples = raw_samples
         .iter()
         .filter_map(|sample| usage_sample(sample, &provider))
@@ -275,18 +337,58 @@ pub(super) async fn telemetry_snapshot(
                 {
                     let mut session = session.clone();
                     session["route"] = route.clone();
+                    let non_chat = session.get("transport").and_then(Value::as_str) != Some("chat");
                     if local
-                        && session.get("transport").and_then(Value::as_str) != Some("chat")
-                        && let (Some(provider), Some(session_id), Some(home)) = (
-                            session.get("provider").and_then(Value::as_str),
-                            session.get("providerSessionId").and_then(Value::as_str),
-                            local_home.as_deref(),
-                        )
+                        && non_chat
+                        && let (Some((provider, session_id)), Some(home)) =
+                            (telemetry_identity(&session), local_home.as_deref())
                     {
-                        let telemetry =
-                            agentc2_host::telemetry::provider_telemetry(provider, session_id, home);
+                        let telemetry = agentc2_host::telemetry::provider_telemetry(
+                            &provider,
+                            &session_id,
+                            home,
+                        );
                         session["usageSamples"] = telemetry["usageSamples"].clone();
                         session["telemetry"] = telemetry;
+                    }
+                    if !local && non_chat {
+                        // Always fetch the Rust history for these rows. Legacy
+                        // samples remain explicit history and are merged by identity.
+                        if let Some((provider, session_id)) = telemetry_identity(&session)
+                            && matches!(provider.as_str(), "codex" | "claude")
+                        {
+                            let history_target = target.clone();
+                            let history_port =
+                                u16::try_from(port).map_err(|_| "Invalid SSH port")?;
+                            let history = tauri::async_runtime::spawn_blocking(move || {
+                                agentc2_host::telemetry_remote::history(
+                                    &history_target,
+                                    history_port,
+                                    &provider,
+                                    &session_id,
+                                )
+                            })
+                            .await;
+                            match history {
+                                Ok(Ok(reply)) => {
+                                    apply_usage_history(&mut session, &reply);
+                                    session["partial"] = json!(
+                                        session["partial"].as_bool() == Some(true)
+                                            || reply["partial"].as_bool() == Some(true)
+                                    );
+                                }
+                                _ => {
+                                    session["partial"] = Value::Bool(true);
+                                    partial = true;
+                                }
+                            }
+                        } else if matches!(
+                            session.get("provider").and_then(Value::as_str),
+                            Some("codex" | "claude")
+                        ) {
+                            session["partial"] = Value::Bool(true);
+                            partial = true;
+                        }
                     }
                     if let Some(mut session) = whitelist_session(&host_id, &host_name, &session) {
                         let chat_id = session["chatSessionId"]
@@ -303,7 +405,7 @@ pub(super) async fn telemetry_snapshot(
                             .await;
                             match history {
                                 Ok(Ok(reply)) => {
-                                    session["usageSamples"] = reply["usageSamples"].clone();
+                                    apply_usage_history(&mut session, &reply);
                                     session["partial"] = json!(
                                         session["partial"].as_bool() == Some(true)
                                             || reply["partial"].as_bool() == Some(true)
@@ -374,6 +476,30 @@ mod tests {
         assert_eq!(row["usageSamples"].as_array().unwrap().len(), 1);
         assert_eq!(row["usageSamples"][0]["totalTokens"].as_f64(), Some(7.0));
         assert_eq!(row["usageSamples"][0]["model"], "fixture-model");
+    }
+
+    #[test]
+    fn bounded_history_does_not_erase_explicit_samples() {
+        let session = json!({
+            "key":"tmux:two", "provider":"codex", "usageSamples":[],
+            "telemetry":{"usageSamples":[{"at":"2026-01-01T00:00:00Z","model":"fixture-model","totalTokens":7}]}
+        });
+        let mut session = whitelist_session("host", "Host", &session).unwrap();
+        apply_usage_history(&mut session, &json!({"usageSamples": []}));
+        assert_eq!(session["usageSamples"].as_array().unwrap().len(), 1);
+        assert_eq!(session["usageSamples"][0]["totalTokens"], 7.0);
+
+        apply_usage_history(
+            &mut session,
+            &json!({"usageSamples":[{"at":"2026-01-02T00:00:00Z","model":"fixture-model","totalTokens":3}]}),
+        );
+        assert_eq!(session["usageSamples"].as_array().unwrap().len(), 2);
+        apply_usage_history(
+            &mut session,
+            &json!({"usageSamples":[{"at":"2026-01-01T00:00:00Z","model":"fixture-model","totalTokens":9}]}),
+        );
+        assert_eq!(session["usageSamples"].as_array().unwrap().len(), 2);
+        assert_eq!(session["usageSamples"][0]["totalTokens"], 9.0);
     }
 
     #[test]

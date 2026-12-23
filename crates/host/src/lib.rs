@@ -15,6 +15,7 @@ pub mod opencode;
 pub mod process_inventory;
 mod provider_snapshot;
 pub mod telemetry;
+pub mod telemetry_remote;
 #[cfg(target_os = "linux")]
 pub mod worker;
 pub mod worker_bundle;

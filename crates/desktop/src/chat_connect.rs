@@ -184,11 +184,11 @@ where
     let latest = first["latestCursor"]
         .as_i64()
         .ok_or_else(|| "Invalid chat cursor".to_string())?;
-    let provider = first["session"]["provider"].clone();
+    let session = &first["session"];
     let history = agentc2_core::telemetry::collect_usage_history(latest, &mut fetch)?;
     let complete = history.complete;
     let page = json!({"usageModels": history.models});
-    let chat = json!({"provider": provider});
+    let chat = json!({"provider": session["provider"], "model": session["model"]});
     let samples =
         agentc2_core::telemetry::chat_usage_samples(&history.events, &chat, &page, complete)
             .iter()
@@ -711,7 +711,8 @@ mod tests {
 
     #[test]
     fn usage_history_collects_bounded_ranges_without_transcript_text() {
-        let first = json!({"latestCursor": 2, "session": {"provider": "codex"}});
+        let first =
+            json!({"latestCursor": 2, "session": {"provider": "codex", "model": "fixture-model"}});
         let reply = usage_history_reply(&first, |after| {
             assert_eq!(after, 0);
             Ok::<_, String>(json!({
@@ -730,6 +731,7 @@ mod tests {
         assert_eq!(reply["usageSamples"].as_array().unwrap().len(), 2);
         assert_eq!(reply["usageSamples"][1]["totalTokens"].as_f64(), Some(6.0));
         assert_eq!(reply["usageSamples"][1]["at"], "2026-01-02T00:00:00Z");
+        assert_eq!(reply["usageSamples"][0]["model"], "fixture-model");
         assert_eq!(reply["partial"], false);
         assert!(!reply.to_string().contains("secret prompt"));
     }

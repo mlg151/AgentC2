@@ -12,6 +12,8 @@ const build = fs.readFileSync(path.join(root, 'crates/desktop/build.rs'), 'utf8'
 const preview = fs.readFileSync(path.join(root, 'crates/desktop/ui/preview.js'), 'utf8');
 const chatRemote = fs.readFileSync(path.join(root, 'crates/host/src/chat_remote.rs'), 'utf8');
 const desktopTelemetry = fs.readFileSync(path.join(root, 'crates/desktop/src/telemetry.rs'), 'utf8');
+const telemetryRemote = fs.readFileSync(path.join(root, 'crates/host/src/telemetry_remote.rs'), 'utf8');
+const hostMain = fs.readFileSync(path.join(root, 'crates/host/src/main.rs'), 'utf8');
 const telemetryCenter = fs.readFileSync(path.join(root, 'crates/ui/src/telemetry_center.rs'), 'utf8');
 const capabilities = JSON.parse(fs.readFileSync(path.join(root, 'crates/desktop/capabilities/terminal.json'), 'utf8'));
 for (const command of ['telemetry_snapshot']) {
@@ -23,6 +25,8 @@ assert.equal((preview.match(/invoke\('telemetry_snapshot'\)/g) || []).length, 2,
 assert.equal((preview.match(/invoke\('attention_inbox'\)/g) || []).length, 3, 'Telemetry refresh reloads the inbox on both mount paths');
 assert(!chatRemote.includes('provider_telemetry.py'), 'Chat transport must not embed the Python provider telemetry helper');
 assert(desktopTelemetry.includes('usage_history'), 'Remote inventory must collect usage history in Rust');
+assert(desktopTelemetry.includes('telemetry_remote::history'), 'Non-chat SSH rows must use the Rust history entrypoint');
+assert(telemetryRemote.includes('provider_telemetry') && hostMain.includes('telemetry_remote::serve'), 'The SSH entrypoint must expose Rust provider history');
 assert(telemetryCenter.includes('load_inbox'), 'Telemetry refresh must reload attention alerts');
 assert(telemetryCenter.includes('"hostId"') && telemetryCenter.includes('"route"'), 'Alternate launches must retain the alert host route');
 assert(!fs.existsSync(path.join(root, 'electron')), 'Telemetry must not use the Electron implementation');

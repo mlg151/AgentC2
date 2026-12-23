@@ -71,6 +71,20 @@ fn max_value_derived_totals_and_accumulation_become_partial_unknown() {
 }
 
 #[test]
+fn partial_or_invalid_totals_are_not_derived_from_components() {
+    let sessions = vec![json!({
+        "key":"partial", "usageSamples":[
+            {"at":"2026-01-01T00:00:00Z","inputTokens":5,"outputTokens":7,"totalTokens":null,"partial":true},
+            {"at":"2026-01-02T00:00:00Z","inputTokens":5,"outputTokens":7,"totalTokens":"invalid"}
+        ]
+    })];
+    let samples = telemetry::collect_usage_samples(&sessions, &json!({}));
+    assert_eq!(samples.len(), 2);
+    assert!(samples.iter().all(|sample| sample["totalTokens"].is_null()));
+    assert!(samples.iter().all(|sample| sample["partial"] == true));
+}
+
+#[test]
 fn confirmed_process_exit_429_is_not_a_rate_limit() {
     let process = json!({"confidence":"confirmed","signature":"process:failed","detail":"Process exited with code 429."});
     assert!(!telemetry::is_rate_limit_attention(&process));
@@ -95,12 +109,16 @@ fn non_terminal_fixture_can_switch_but_production_terminal_guard_stays_closed() 
 
 #[test]
 fn attention_keys_normalize_to_inventory_host_keys_without_crossing_hosts() {
-    for attention in ["hq-012345abcdef", "tmux:hq-012345abcdef"] {
+    for attention in ["primary/hq-012345abcdef", "primary/tmux:hq-012345abcdef"] {
         assert_eq!(
             telemetry::inventory_session_key("primary/tmux:hq-012345abcdef", attention),
             Some("primary/tmux:hq-012345abcdef".into())
         );
     }
+    assert_eq!(
+        telemetry::inventory_session_key("remote/tmux:default", "tmux:default"),
+        None
+    );
     assert_eq!(
         telemetry::inventory_session_key(
             "primary/tmux:hq-012345abcdef",

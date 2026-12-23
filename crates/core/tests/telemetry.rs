@@ -59,6 +59,23 @@ fn model_provenance_and_unknown_components_are_not_guessed() {
 }
 
 #[test]
+fn session_model_provenance_covers_samples_before_a_later_switch() {
+    let events = vec![
+        json!({"sequence":1,"type":"usage.updated","timestamp":"2026-01-01T00:00:00Z","data":{"totalTokens":4}}),
+        json!({"sequence":2,"type":"session.updated","data":{"detail":"Model changed to fallback"}}),
+        json!({"sequence":3,"type":"usage.updated","timestamp":"2026-01-02T00:00:00Z","data":{"totalTokens":9}}),
+    ];
+    let samples = chat_usage_samples(
+        &events,
+        &json!({"provider":"codex","model":"initial-model"}),
+        &json!({"usageModels":{"1":null}}),
+        true,
+    );
+    assert_eq!(samples[0]["model"], "initial-model");
+    assert_eq!(samples[1]["model"], "fallback");
+}
+
+#[test]
 fn history_collection_drops_arbitrary_and_oversized_fields() {
     let raw = json!({
         "events":[{
