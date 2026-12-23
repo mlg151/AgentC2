@@ -300,7 +300,6 @@ pub(super) fn mission_board(
             error.set(String::new());
             let control = control.clone();
             let launch = launch.clone();
-            let open_session = open_session.clone();
             spawn_local(async move {
                 let result = if target != MissionColumn::InProgress {
                     overrides.update(|columns| {

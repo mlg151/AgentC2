@@ -324,8 +324,8 @@ fn mission_column(
     if terminal {
         return MissionColumn::Done;
     }
-    if session.is_some() {
-        return session_column(session.unwrap(), worktree, attention);
+    if let Some(session) = session {
+        return session_column(session, worktree, attention);
     }
     if worktree
         .and_then(|worktree| worktree.get("status"))
@@ -362,7 +362,7 @@ fn order_title(order: &Value) -> String {
     let name = repository
         .split('/')
         .filter(|part| !part.is_empty())
-        .last()
+        .next_back()
         .unwrap_or_else(|| text(order, "id"));
     format!("OpOrder · {name}")
 }
@@ -417,7 +417,7 @@ pub fn mission_cards(
                 || {
                     worktree
                         .as_ref()
-                        .map_or(MissionColumn::Backlog, |worktree| worktree_column(worktree))
+                        .map_or(MissionColumn::Backlog, worktree_column)
                 },
                 |session| session_column(session, worktree.as_ref(), attention),
             );

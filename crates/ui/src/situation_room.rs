@@ -934,9 +934,8 @@ pub(super) fn situation_room(
     let undock_overwatch = bridge.undock_overwatch.clone();
 
     let board_open = RwSignal::new(false);
-    let board_select_card = select_card.clone();
     let open_session = Callback::new(move |key: String| {
-        board_select_card(key);
+        select_card(key);
     });
     let board = crate::mission_board_ui::mission_board(
         board_open,
