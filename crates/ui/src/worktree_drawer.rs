@@ -39,6 +39,10 @@ pub struct WorktreeDrawer {
     checkpoint_loading: RwSignal<bool>,
     checkpoint_busy: RwSignal<bool>,
     checkpoint_error: RwSignal<String>,
+    /// Create/restore failures, kept separate from the timeline fetch error so
+    /// a successful poll cannot erase the recovery checkpoint ID a failed
+    /// restore needs the user to keep.
+    checkpoint_action_error: RwSignal<String>,
     checkpoint_confirm: RwSignal<String>,
     worktree_api: RwSignal<Option<crate::WorktreeApi>>,
     /// Bumped by command dispatch to request a toggle. Command execution
@@ -74,6 +78,7 @@ impl WorktreeDrawer {
             checkpoint_loading: RwSignal::new(false),
             checkpoint_busy: RwSignal::new(false),
             checkpoint_error: RwSignal::new(String::new()),
+            checkpoint_action_error: RwSignal::new(String::new()),
             checkpoint_confirm: RwSignal::new(String::new()),
             toggle_request: RwSignal::new(0),
         };
@@ -144,6 +149,7 @@ impl WorktreeDrawer {
         let checkpoint_scope = self.checkpoint_scope;
         let checkpoint_loading = self.checkpoint_loading;
         let checkpoint_error = self.checkpoint_error;
+        let checkpoint_action_error = self.checkpoint_action_error;
         let checkpoint_confirm = self.checkpoint_confirm;
         Effect::new(move |_| {
             selection.track();
@@ -157,6 +163,7 @@ impl WorktreeDrawer {
                 checkpoint_scope.set(None);
                 checkpoint_loading.set(true);
                 checkpoint_error.set(String::new());
+                checkpoint_action_error.set(String::new());
                 checkpoint_confirm.set(String::new());
                 diff_generation.update(|generation| *generation += 1);
             }
@@ -387,6 +394,7 @@ impl WorktreeDrawer {
             checkpoint_loading,
             checkpoint_busy,
             checkpoint_error,
+            checkpoint_action_error,
             checkpoint_confirm,
             toggle_request: _,
         } = self;
@@ -406,6 +414,7 @@ impl WorktreeDrawer {
                         let checkpoint_is_loading = checkpoint_loading.get();
                         let checkpoint_is_busy = checkpoint_busy.get();
                         let checkpoint_failure = checkpoint_error.get();
+                        let checkpoint_action_failure = checkpoint_action_error.get();
                         let confirm_checkpoint = checkpoint_confirm.get();
                         let api = worktree_api.get_untracked();
                         let checkpoint_supported = api.as_ref().is_some_and(|api| {
@@ -645,11 +654,13 @@ impl WorktreeDrawer {
                                                 <button type="button" disabled=checkpoint_is_busy
                                                     on:click=move |_| {
                                                         if let Some(api) = checkpoint_create_api.clone() {
-                                                            checkpoint_create(api, checkpoint_scope, checkpoint_summary, checkpoint_busy, checkpoint_error, diff_generation);
+                                                            checkpoint_create(api, checkpoint_scope, checkpoint_summary, checkpoint_busy, checkpoint_action_error, diff_generation);
                                                         }
                                                     }>{if checkpoint_is_busy { "Working…" } else { "Create checkpoint" }}</button>
                                             </div>
-                                            {if !checkpoint_failure.is_empty() {
+                                            {if !checkpoint_action_failure.is_empty() {
+                                                view! { <p class="diff-error" role="alert">{checkpoint_action_failure}</p> }.into_any()
+                                            } else if !checkpoint_failure.is_empty() {
                                                 view! { <p class="diff-error" role="alert">{checkpoint_failure}</p> }.into_any()
                                             } else { ().into_any() }}
                                             {if checkpoint_is_loading {
@@ -673,7 +684,7 @@ impl WorktreeDrawer {
                                                                         let item_api = item_api.clone();
                                                                         move |_| {
                                                                             if let Some(api) = item_api.clone() {
-                                                                                checkpoint_restore(api, checkpoint_scope, id.clone(), checkpoint_busy, checkpoint_error, checkpoint_confirm, diff_generation);
+                                                                                checkpoint_restore(api, checkpoint_scope, id.clone(), checkpoint_busy, checkpoint_action_error, checkpoint_confirm, diff_generation);
                                                                             }
                                                                         }
                                                                     }>"Confirm restore"</button>

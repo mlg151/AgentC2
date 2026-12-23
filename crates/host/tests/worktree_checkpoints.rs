@@ -1051,3 +1051,67 @@ fn malformed_referenced_index_blob_never_replaces_live_index() {
         "validation must fail before a safety checkpoint or restore"
     );
 }
+
+#[test]
+fn checkpoint_restore_rejects_replacing_a_live_submodule() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let fixture = Fixture::new();
+    // Take a checkpoint while "module" is still a regular file.
+    std::fs::write(fixture.worktree.join("module"), "regular file\n").unwrap();
+    git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &["add", "module"],
+    );
+    git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &["commit", "-qm", "Module file"],
+    );
+    let created = fixture.service.create_checkpoint(&fixture.request).unwrap();
+    // Replace the live path with a submodule (gitlink) index entry. The
+    // checkpoint above still holds a regular file there, and
+    // `ls-files --others` never lists gitlink contents, so only the staged
+    // mode reveals the collision; a forced checkout would otherwise remove a
+    // populated submodule's working tree.
+    let head = git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &["rev-parse", "HEAD"],
+    );
+    git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &["rm", "-q", "--cached", "module"],
+    );
+    std::fs::remove_file(fixture.worktree.join("module")).unwrap();
+    git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head},module"),
+        ],
+    );
+    git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &["commit", "-qm", "Submodule placeholder"],
+    );
+    let error = fixture
+        .service
+        .restore_checkpoint(&fixture.with("checkpointId", created["id"].clone()))
+        .unwrap_err();
+    assert!(error.contains("replace a submodule"), "{error}");
+    // The gitlink entry survives and no destructive write happened.
+    assert_eq!(
+        git(
+            &fixture.real_git,
+            &fixture.worktree,
+            &["ls-files", "--stage", "--", "module"]
+        ),
+        format!("160000 {head} 0\tmodule")
+    );
+}

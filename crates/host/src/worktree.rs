@@ -173,7 +173,13 @@ fn run_capped_env(
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env_remove("GIT_DIR")
             .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_WORK_TREE");
+            .env_remove("GIT_WORK_TREE")
+            // Clear inherited repository redirection so a caller's GIT_INDEX_FILE
+            // (or object store) can never route this subprocess at an external
+            // index. The explicit alternate index below is applied afterwards.
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
     }
     command
         .args(args)
@@ -2248,7 +2254,13 @@ impl Service {
         let blob = message
             .lines()
             .find_map(|line| line.strip_prefix(CHECKPOINT_INDEX_MARKER))
-            .filter(|blob| blob.len() == 40 && blob.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            // SHA-1 object IDs are 40 hex characters, SHA-256 ones 64. A blob
+            // whose length does not match the repository's object format is
+            // rejected by cat-file below, so accepting both is safe.
+            .filter(|blob| {
+                (blob.len() == 40 || blob.len() == 64)
+                    && blob.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
             .ok_or("Checkpoint index snapshot is unsupported; no changes made")?;
         self.checkpoint_index_bytes(path, blob)?;
         Ok(blob.to_owned())
@@ -2256,9 +2268,9 @@ impl Service {
 
     /// Returns whether the checkpoint tree is empty after checking collisions.
     fn checkpoint_untracked_collision(&self, path: &str, commit: &str) -> Result<bool, String> {
-        let tracked = git_bytes(
+        let tree = git_bytes(
             self.git_program(),
-            &["-C", path, "ls-tree", "-r", "--name-only", "-z", commit],
+            &["-C", path, "ls-tree", "-r", "-z", commit],
             LONG_TIMEOUT,
         )?;
         let untracked = git_bytes(
@@ -2266,10 +2278,44 @@ impl Service {
             &["-C", path, "ls-files", "--others", "-z"],
             LONG_TIMEOUT,
         )?;
-        let tracked = tracked
+        let staged = git_bytes(
+            self.git_program(),
+            &["-C", path, "ls-files", "--stage", "-z"],
+            LONG_TIMEOUT,
+        )?;
+        // Submodule entries in the live index. `ls-files --others` never lists
+        // the contents of a populated gitlink, so the untracked check below
+        // cannot see them; a checkpoint regular file landing on one would let
+        // Git's forced checkout remove the submodule's working tree.
+        let gitlinks = staged
             .split(|byte| *byte == 0)
             .filter(|entry| !entry.is_empty())
-            .collect::<std::collections::BTreeSet<_>>();
+            .filter_map(|entry| {
+                let tab = entry.iter().position(|byte| *byte == b'\t')?;
+                entry.starts_with(b"160000 ").then(|| &entry[tab + 1..])
+            })
+            .collect::<Vec<_>>();
+        let mut tracked = std::collections::BTreeSet::new();
+        for entry in tree
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+        {
+            // `<mode> <type> <oid>\t<path>`; the path may contain further tabs.
+            let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+                continue;
+            };
+            let (meta, name) = (&entry[..tab], &entry[tab + 1..]);
+            tracked.insert(name);
+            if meta.starts_with(b"160000") {
+                continue;
+            }
+            if gitlinks.iter().any(|gitlink| {
+                name == *gitlink
+                    || (name.starts_with(gitlink) && name.get(gitlink.len()) == Some(&b'/'))
+            }) {
+                return Err("Restore would replace a submodule; no changes made".to_owned());
+            }
+        }
         if untracked
             .split(|byte| *byte == 0)
             .filter(|entry| !entry.is_empty())
@@ -2287,6 +2333,49 @@ impl Service {
         if &current != expected {
             return Err("Managed worktree or session changed; restore aborted".to_owned());
         }
+        Ok(())
+    }
+
+    /// Abort a restore whose safety snapshot no longer matches the live state.
+    /// A running agent or a hunk action can write between the safety snapshot
+    /// and the target restore; those writes would be erased by the restore and
+    /// are absent from the recovery checkpoint, so a moved HEAD or worktree is
+    /// refused before the first destructive write. This narrows the window to
+    /// the gap between this check and the restore; full writer coordination
+    /// would require holding the operation lock across hunk actions, which is
+    /// a separate change. Index-content drift is not byte-compared here: the
+    /// index carries stat-cache data that Git refreshes opportunistically, so
+    /// a raw compare false-positives on an untouched worktree. The worktree
+    /// diff is the signal that catches the writes `git restore` would erase.
+    fn revalidate_snapshot_fresh(&self, record: &Value, safety_commit: &str) -> Result<(), String> {
+        let path = record
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("This unit has no owned worktree")?;
+        let stale = || "Worktree changed after the safety snapshot; restore aborted".to_owned();
+        let head = git(
+            self.git_program(),
+            &["-C", path, "rev-parse", "HEAD"],
+            LONG_TIMEOUT,
+        )
+        .map_err(|_| stale())?;
+        let safety_head = git(
+            self.git_program(),
+            &["-C", path, "rev-parse", &format!("{safety_commit}^1")],
+            LONG_TIMEOUT,
+        )
+        .map_err(|_| stale())?;
+        if head != safety_head {
+            return Err(stale());
+        }
+        // The tracked worktree must still match the safety tree; `git diff
+        // --quiet` exits nonzero once it has moved.
+        git(
+            self.git_program(),
+            &["-C", path, "diff", "--quiet", safety_commit],
+            LONG_TIMEOUT,
+        )
+        .map_err(|_| stale())?;
         Ok(())
     }
 
@@ -2334,7 +2423,12 @@ impl Service {
                 return Err("Checkpoint index path is unsafe".to_owned());
             }
             fs::rename(&lock, &index)
-                .map_err(|error| format!("Checkpoint index could not be restored: {error}"))
+                .map_err(|error| format!("Checkpoint index could not be restored: {error}"))?;
+            // The rename moved this lock onto the index. Clearing the flag
+            // keeps cleanup from unlinking a lock another Git process may
+            // have acquired at that pathname in the meantime.
+            lock_created = false;
+            Ok(())
         })();
         if lock_created {
             let _ = fs::remove_file(&lock);
@@ -2780,6 +2874,10 @@ impl Service {
                 .ok_or("Safety checkpoint commit is invalid")?
                 .to_owned();
             let safety_index = self.checkpoint_index_blob(path, &safety_commit)?;
+            // Refuse the restore if anything wrote between the safety snapshot
+            // and now; those writes would be erased by the target restore and
+            // are not recoverable from the safety checkpoint.
+            self.revalidate_snapshot_fresh(&record, &safety_commit)?;
             let apply = |commit: &str, index_blob: &str| -> Result<(), String> {
                 self.revalidate_checkpoint(payload, &record)?;
                 let empty_restore = self.checkpoint_untracked_collision(path, commit)?
