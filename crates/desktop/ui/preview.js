@@ -71,6 +71,9 @@ window.agentc2Worktree = {
   files: (payload) => invoke('worktree_files', { payload }).then(JSON.stringify),
   detail: (payload) => invoke('worktree_detail', { payload }).then(JSON.stringify),
   inspect: (payload) => invoke('worktree_artifact', { payload }).then(JSON.stringify),
+  checkpoints: (payload) => invoke('worktree_checkpoints', { payload }).then(JSON.stringify),
+  createCheckpoint: (payload) => invoke('worktree_checkpoint_create', { payload }).then(JSON.stringify),
+  restoreCheckpoint: (payload) => invoke('worktree_checkpoint_restore', { payload }).then(JSON.stringify),
   exercise: (payload) => {
     const { action, input } = JSON.parse(payload);
     return invoke('exercise_tool', { action, input }).then(JSON.stringify);
@@ -734,7 +737,10 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
       () => invoke('attention_inbox').then(JSON.stringify),
       snapshots,
       liveChat,
-      window.agentc2Worktree);
+      window.agentc2Worktree,
+      () => invoke('mission_board_snapshot').then(JSON.stringify),
+      (input) => invoke('mission_board_launch', { input }).then(JSON.stringify),
+      (id, action) => invoke('specops_control', { id, action }).then(JSON.stringify));
     } catch (error) {
       if (startup) startup.textContent = 'MOUNT-ERR: ' + error;
       return;

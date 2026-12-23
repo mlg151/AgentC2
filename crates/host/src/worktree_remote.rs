@@ -21,20 +21,36 @@ use crate::chat_remote::{Invocation, run_output, ssh_args};
 pub const MODE: &str = "worktree-ssh";
 const INPUT_LIMIT: usize = 16 * 1024;
 const OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
+const CLIENT_DEADLINE: Duration = Duration::from_secs(75);
 const LAUNCH_INPUT_LIMIT: usize = 256 * 1024;
 const SITREP_INPUT_LIMIT: usize = 1024 * 1024;
 #[cfg(target_os = "linux")]
 pub const HOST_DEADLINE: Duration = Duration::from_secs(45);
+// Checkpoint restore can create a safety snapshot and then roll it back.
+// Keep the host watchdog beyond the ordinary 45s bound, and keep the SSH
+// client alive longer than the host so it cannot kill the helper first.
+#[cfg(target_os = "linux")]
+pub const CHECKPOINT_DEADLINE: Duration = Duration::from_secs(120);
+pub const CHECKPOINT_CLIENT_DEADLINE: Duration = Duration::from_secs(150);
 #[cfg(target_os = "linux")]
 pub const LAUNCH_DEADLINE: Duration = Duration::from_secs(300);
 pub const LAUNCH_MODE: &str = "launch";
 pub const SITREP_LAUNCH_MODE: &str = "launch-sitrep";
 const UNAVAILABLE: &str = "SSH worktree helper unavailable; install the matching agentc2-host on the configured host's PATH";
 
-/// The original wire contract, including the fingerprint accepted by helpers
-/// already installed for the v0.5.0 candidate. Its action set stays unchanged.
+/// Fingerprint deployed before checkpoint actions were added. Launch and
+/// ordinary review requests retain this contract for helper compatibility.
+pub const LEGACY_PROTOCOL: &str =
+    "v1-29c973c4f7dedc3dca0fce8771ae44cc52a83da17ef59a7f905110654a4568f0";
+
+/// Current review/checkpoint contract. Checkpoint calls are negotiated through
+/// a read-only capabilities action before any mutation is sent.
 pub fn protocol() -> &'static str {
-    "v1-29c973c4f7dedc3dca0fce8771ae44cc52a83da17ef59a7f905110654a4568f0"
+    "v2-ed35863c036ed82640a77dbc0b966d280af3fe745d21f8b2ec192e2580135c7e"
+}
+
+fn launch_protocol() -> &'static str {
+    LEGACY_PROTOCOL
 }
 
 fn sitrep_protocol() -> &'static str {
@@ -50,6 +66,10 @@ pub enum Action {
     Detail,
     Hunk,
     Inspect,
+    Capabilities,
+    Checkpoints,
+    CheckpointCreate,
+    CheckpointRestore,
 }
 
 impl Action {
@@ -61,6 +81,10 @@ impl Action {
             Self::Detail => "detail",
             Self::Hunk => "hunk",
             Self::Inspect => "inspect",
+            Self::Capabilities => "capabilities",
+            Self::Checkpoints => "checkpoints",
+            Self::CheckpointCreate => "checkpoint-create",
+            Self::CheckpointRestore => "checkpoint-restore",
         }
     }
 
@@ -75,16 +99,33 @@ fn invocation(
     action: Action,
     payload: &Value,
 ) -> Result<Invocation, String> {
+    let version = match action {
+        Action::Capabilities
+        | Action::Checkpoints
+        | Action::CheckpointCreate
+        | Action::CheckpointRestore => protocol(),
+        _ => LEGACY_PROTOCOL,
+    };
+    invocation_with_version(target, port, action, payload, version)
+}
+
+fn invocation_with_version(
+    target: &str,
+    port: u16,
+    action: Action,
+    payload: &Value,
+    version: &str,
+) -> Result<Invocation, String> {
     let stdin = serde_json::to_vec(payload).map_err(|error| error.to_string())?;
     if stdin.len() > INPUT_LIMIT {
         return Err("SSH worktree request exceeds the size limit".to_owned());
     }
-    let mut invocation = helper(target, port, action.wire())?;
+    let mut invocation = helper(target, port, action.wire(), version)?;
     invocation.stdin = stdin;
     Ok(invocation)
 }
 
-fn helper(target: &str, port: u16, action: &str) -> Result<Invocation, String> {
+fn helper(target: &str, port: u16, action: &str, version: &str) -> Result<Invocation, String> {
     if target.len() > 255
         || !target
             .as_bytes()
@@ -119,7 +160,7 @@ fn helper(target: &str, port: u16, action: &str) -> Result<Invocation, String> {
             if action == SITREP_LAUNCH_MODE {
                 sitrep_protocol()
             } else {
-                protocol()
+                version
             },
             action,
         ]
@@ -135,19 +176,66 @@ fn helper(target: &str, port: u16, action: &str) -> Result<Invocation, String> {
     })
 }
 
-/// One bounded exchange; no install, fallback, or automatic retry. Mutating
-/// actions are refused before an SSH process starts.
+fn checkpoint_advertised(response: &Value, action: Action) -> bool {
+    response["protocol"] == LEGACY_PROTOCOL
+        && response["result"]["protocol"] == protocol()
+        && response["result"]["actions"]
+            .as_array()
+            .is_some_and(|actions| {
+                actions
+                    .iter()
+                    .any(|item| item.as_str() == Some(action.wire()))
+            })
+}
+
+/// One bounded exchange; no install, fallback, or automatic retry. Archive and
+/// hunk mutations are refused before an SSH process starts; checkpoint actions
+/// require an explicit read-only capability exchange first.
 pub fn request(target: &str, port: u16, action: Action, payload: &Value) -> Result<Value, String> {
     if action.mutates() {
         return Err("SSH worktree review is read-only".to_owned());
     }
-    let invocation = invocation(target, port, action, payload)?;
     let unavailable = |detail: &str| format!("{UNAVAILABLE}: {detail}");
-    let output = run_output(&invocation, Duration::from_secs(75), UNAVAILABLE, |_| {})
-        .map_err(|error| unavailable(&error.to_string().chars().take(500).collect::<String>()))?;
-    let response: Value =
-        serde_json::from_slice(&output).map_err(|_| unavailable("invalid response"))?;
-    result(response, protocol())
+    let timeout = if matches!(
+        action,
+        Action::Checkpoints | Action::CheckpointCreate | Action::CheckpointRestore
+    ) {
+        CHECKPOINT_CLIENT_DEADLINE
+    } else {
+        CLIENT_DEADLINE
+    };
+    let send = |invocation: Invocation| -> Result<Value, String> {
+        let output = run_output(&invocation, timeout, UNAVAILABLE, |_| {}).map_err(|error| {
+            unavailable(&error.to_string().chars().take(500).collect::<String>())
+        })?;
+        serde_json::from_slice(&output).map_err(|_| unavailable("invalid response"))
+    };
+    if matches!(
+        action,
+        Action::Checkpoints | Action::CheckpointCreate | Action::CheckpointRestore
+    ) {
+        // This probe is read-only and is the only request sent to an old
+        // helper. A mutation is sent once, and only after explicit capability
+        // proof; an uncertain response is never replayed.
+        let probe = invocation_with_version(
+            target,
+            port,
+            Action::Capabilities,
+            &Value::Null,
+            LEGACY_PROTOCOL,
+        )?;
+        let response = send(probe)?;
+        if !checkpoint_advertised(&response, action) {
+            return Err(
+                "SSH worktree checkpoints require a matching helper update; no checkpoint action was sent"
+                    .to_owned(),
+            );
+        }
+        let response = send(invocation(target, port, action, payload)?)?;
+        return result(response, protocol());
+    }
+    let response = send(invocation(target, port, action, payload)?)?;
+    result(response, LEGACY_PROTOCOL)
 }
 
 fn result(response: Value, version: &str) -> Result<Value, String> {
@@ -180,7 +268,16 @@ impl LaunchLease {
         } else {
             LAUNCH_MODE
         };
-        let invocation = helper(target, port, mode)?;
+        let invocation = helper(
+            target,
+            port,
+            mode,
+            if sitrep {
+                sitrep_protocol()
+            } else {
+                launch_protocol()
+            },
+        )?;
         let mut child = agentc2_core::host_process::command(&invocation.binary)
             .args(&invocation.args)
             .stdin(Stdio::piped())
@@ -284,7 +381,7 @@ impl LaunchLease {
             if self.sitrep {
                 sitrep_protocol()
             } else {
-                protocol()
+                launch_protocol()
             },
         )
     }
@@ -322,21 +419,25 @@ pub fn serve_launch<W: Write>(
     mut input: impl BufRead,
     mut output: W,
 ) -> io::Result<()> {
-    let expected_version = if sitrep {
+    let response_version = if sitrep {
         sitrep_protocol()
+    } else if version == LEGACY_PROTOCOL {
+        LEGACY_PROTOCOL
     } else {
         protocol()
     };
     let answer = |output: &mut W, result: Result<Value, String>| -> io::Result<()> {
         let response = match result {
-            Ok(result) => json!({"protocol": expected_version, "result": result}),
-            Err(error) => json!({"protocol": expected_version, "error": error}),
+            Ok(result) => json!({"protocol": response_version, "result": result}),
+            Err(error) => json!({"protocol": response_version, "error": error}),
         };
         write_response(&response, &mut *output)?;
         output.write_all(b"\n")?;
         output.flush()
     };
-    if version != expected_version {
+    if (sitrep && version != sitrep_protocol())
+        || (!sitrep && version != protocol() && version != LEGACY_PROTOCOL)
+    {
         return answer(&mut output, Err(UNAVAILABLE.into()));
     }
     let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
@@ -412,7 +513,7 @@ pub fn serve_launch<W: Write>(
 /// root, and accept only the bounded action set. Legacy CLI and records are unchanged.
 #[cfg(target_os = "linux")]
 pub fn serve(version: &str, action: &str, input: impl std::io::Read) -> Value {
-    if version != protocol() {
+    if version != protocol() && version != LEGACY_PROTOCOL {
         return json!({"protocol": protocol(), "error": UNAVAILABLE});
     }
     let run = || -> Result<Value, String> {
@@ -427,24 +528,50 @@ pub fn serve(version: &str, action: &str, input: impl std::io::Read) -> Value {
         }
         let payload: Value =
             serde_json::from_slice(&bytes).map_err(|_| "Invalid worktree request".to_owned())?;
+        if action == "capabilities" {
+            return Ok(json!({
+                "protocol": protocol(),
+                "actions": ["list", "files", "detail", "inspect", "capabilities", "checkpoints", "checkpoint-create", "checkpoint-restore"]
+            }));
+        }
         match action {
             "archive" | "hunk" => return Err("SSH worktree review is read-only".to_owned()),
-            "list" | "files" | "detail" | "inspect" => {}
+            "checkpoints" | "checkpoint-create" | "checkpoint-restore"
+                if version == LEGACY_PROTOCOL =>
+            {
+                return Err(
+                    "Checkpoint actions require the current SSH worktree helper protocol"
+                        .to_owned(),
+                );
+            }
+            "list" | "files" | "detail" | "inspect" | "checkpoints" | "checkpoint-create"
+            | "checkpoint-restore" => {}
             _ => return Err("Unsupported SSH worktree action".to_owned()),
         }
         let root = crate::worktree::default_root().ok_or("Worktree storage is unavailable")?;
-        let service = crate::worktree::Service::open_ssh_review(root)?;
+        let service = crate::worktree::Service::open_ssh_review(root.clone())?;
         match action {
             "list" => Ok(Value::Array(service.list_bounded(OUTPUT_LIMIT / 2)?)),
             "files" => service.files(&payload),
             "detail" => service.detail(&payload),
             "inspect" => service.inspect(&payload),
+            "checkpoints" => service.checkpoints(&payload),
+            "checkpoint-create" => {
+                let record = service.checkpoint_mutation_unit(&payload)?;
+                crate::worktree::Service::open_ssh_checkpoint(root, &record)?
+                    .create_checkpoint(&payload)
+            }
+            "checkpoint-restore" => {
+                let record = service.checkpoint_mutation_unit(&payload)?;
+                crate::worktree::Service::open_ssh_checkpoint(root, &record)?
+                    .restore_checkpoint(&payload)
+            }
             _ => Err("Unsupported SSH worktree action".to_owned()),
         }
     };
     match run() {
-        Ok(result) => json!({"protocol": protocol(), "result": result}),
-        Err(error) => json!({"protocol": protocol(), "error": error}),
+        Ok(result) => json!({"protocol": version, "result": result}),
+        Err(error) => json!({"protocol": version, "error": error}),
     }
 }
 
@@ -452,7 +579,15 @@ pub fn serve(version: &str, action: &str, input: impl std::io::Read) -> Value {
 pub fn write_response(response: &Value, mut output: impl std::io::Write) -> std::io::Result<()> {
     let bytes = serde_json::to_vec(response)?;
     if bytes.len() > OUTPUT_LIMIT {
-        return serde_json::to_writer(output, &json!({"protocol": protocol(), "error": "SSH worktree response exceeds the size limit"})).map_err(Into::into);
+        let version = response
+            .get("protocol")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| protocol());
+        return serde_json::to_writer(
+            output,
+            &json!({"protocol": version, "error": "SSH worktree response exceeds the size limit"}),
+        )
+        .map_err(Into::into);
     }
     output.write_all(&bytes)
 }
@@ -480,6 +615,61 @@ mod tests {
             "SSH worktree response exceeds the size limit"
         );
         assert!(!output.is_empty() && output.len() < 1024);
+        assert_eq!(wire["protocol"], protocol());
+
+        let legacy_response =
+            json!({"protocol": LEGACY_PROTOCOL, "result": "x".repeat(OUTPUT_LIMIT)});
+        let mut legacy_output = Vec::new();
+        write_response(&legacy_response, &mut legacy_output).unwrap();
+        let legacy_wire: Value = serde_json::from_slice(&legacy_output).unwrap();
+        assert_eq!(legacy_wire["protocol"], LEGACY_PROTOCOL);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn checkpoint_fingerprint_has_an_explicit_legacy_capability_path() {
+        assert_ne!(protocol(), LEGACY_PROTOCOL);
+        let capabilities = serve(LEGACY_PROTOCOL, "capabilities", b"null".as_slice());
+        assert_eq!(capabilities["protocol"], LEGACY_PROTOCOL);
+        assert_eq!(capabilities["result"]["protocol"], protocol());
+        assert!(
+            capabilities["result"]["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|action| action == "checkpoint-create")
+        );
+
+        assert!(checkpoint_advertised(
+            &capabilities,
+            Action::CheckpointCreate
+        ));
+        let old_helper = json!({"protocol": LEGACY_PROTOCOL, "error": "Unsupported action"});
+        assert!(!checkpoint_advertised(
+            &old_helper,
+            Action::CheckpointCreate
+        ));
+
+        let legacy_checkpoint = serve(LEGACY_PROTOCOL, "checkpoints", b"{}".as_slice());
+        assert_eq!(legacy_checkpoint["protocol"], LEGACY_PROTOCOL);
+        assert!(
+            legacy_checkpoint["error"]
+                .as_str()
+                .unwrap()
+                .contains("current SSH worktree helper protocol")
+        );
+        let current = invocation("fixture-ci", 2222, Action::CheckpointCreate, &json!({})).unwrap();
+        assert!(current.args.iter().any(|arg| arg == protocol()));
+        let legacy = invocation("fixture-ci", 2222, Action::List, &Value::Null).unwrap();
+        assert!(legacy.args.iter().any(|arg| arg == LEGACY_PROTOCOL));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn checkpoint_deadlines_preserve_the_rollback_window() {
+        assert!(HOST_DEADLINE < CHECKPOINT_DEADLINE);
+        assert!(CLIENT_DEADLINE < CHECKPOINT_CLIENT_DEADLINE);
+        assert!(CHECKPOINT_DEADLINE < CHECKPOINT_CLIENT_DEADLINE);
     }
 
     #[test]
@@ -504,7 +694,7 @@ mod tests {
                 "fixture-ci",
                 "agentc2-host",
                 MODE,
-                protocol(),
+                LEGACY_PROTOCOL,
                 "inspect"
             ]
         );

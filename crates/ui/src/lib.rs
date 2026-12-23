@@ -12,6 +12,9 @@ mod chat_live;
 mod commands;
 mod history_search;
 mod host_resources;
+#[path = "../../core/src/mission_board.rs"]
+mod mission_board;
+mod mission_board_ui;
 mod overwatch;
 mod race;
 mod race_ui;
@@ -179,6 +182,9 @@ pub(crate) struct WorktreeApi {
     detail: Function,
     pub(crate) hunk: Option<Function>,
     pub(crate) inspect: Option<Function>,
+    pub(crate) checkpoints: Option<Function>,
+    pub(crate) create_checkpoint: Option<Function>,
+    pub(crate) restore_checkpoint: Option<Function>,
     exercise: Option<Function>,
 }
 
@@ -203,6 +209,9 @@ impl WorktreeApi {
             detail: function(object, "detail")?,
             hunk: function(object, "hunk"),
             inspect: function(object, "inspect"),
+            checkpoints: function(object, "checkpoints"),
+            create_checkpoint: function(object, "createCheckpoint"),
+            restore_checkpoint: function(object, "restoreCheckpoint"),
             exercise: function(object, "exercise"),
         })
     }
@@ -229,6 +238,18 @@ impl WorktreeApi {
                 .inspect
                 .as_ref()
                 .ok_or("Artifact inspection is unavailable")?,
+            6 => self
+                .checkpoints
+                .as_ref()
+                .ok_or("Worktree checkpoints are unavailable")?,
+            7 => self
+                .create_checkpoint
+                .as_ref()
+                .ok_or("Checkpoint creation is unavailable")?,
+            8 => self
+                .restore_checkpoint
+                .as_ref()
+                .ok_or("Checkpoint restore is unavailable")?,
             _ => return Err("Unknown worktree action".to_owned()),
         };
         let reply = function
@@ -1071,6 +1092,9 @@ pub fn mount_situation_room(
     snapshots_json: String,
     live_chat: JsValue,
     worktree_api: JsValue,
+    load_board: Function,
+    launch_board: Function,
+    control_specops: Function,
 ) -> Result<(), JsValue> {
     // The worktree surface is optional here the same way it is in the
     // preview: a build without it keeps the drawer unavailable.
@@ -1124,6 +1148,9 @@ pub fn mount_situation_room(
             undock_overwatch,
             history,
             worktree,
+            load_board,
+            launch_board,
+            control_specops,
         };
         let room = situation_room::Room {
             situation: RwSignal::new(initial_situation),

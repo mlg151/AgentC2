@@ -428,12 +428,11 @@ fn metadata_session(session: &Value) -> Option<Value> {
     let mut rate_limit = metadata_rate_limit(session.get("rateLimit").cloned())
         .or_else(|| metadata_rate_limit(telemetry.get("rateLimit").cloned()));
     if transport == "chat" {
-        if let Some(events) = session.get("events").and_then(Value::as_array) {
-            if let Some(event_rate) =
+        if let Some(events) = session.get("events").and_then(Value::as_array)
+            && let Some(event_rate) =
                 metadata_rate_limit(crate::telemetry::rate_limit_from_chat_events(events))
-            {
-                rate_limit = Some(event_rate);
-            }
+        {
+            rate_limit = Some(event_rate);
         }
     } else if rate_limit.is_none()
         && let Some(output) = session.get("outputTail").and_then(Value::as_str)

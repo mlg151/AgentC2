@@ -10,6 +10,7 @@ mod desktop_remote;
 mod dev_tunnel;
 mod exercises;
 mod loop_breaker;
+mod mission_board;
 mod onboarding;
 mod oporders;
 mod orchestration;
@@ -215,6 +216,9 @@ fn with_terminal<R: tauri::Runtime>(
             worktree_files,
             worktree_detail,
             worktree_artifact,
+            worktree_checkpoints,
+            worktree_checkpoint_create,
+            worktree_checkpoint_restore,
             cleanup_preview,
             cleanup_execute,
             cleanup_state,
@@ -232,6 +236,8 @@ fn with_terminal<R: tauri::Runtime>(
             specops_list,
             specops_launch,
             specops_control,
+            mission_board::mission_board_snapshot,
+            mission_board::mission_board_launch,
             specops_configure,
             peer_sync_configure,
             peer_sync_pair,
@@ -597,6 +603,45 @@ async fn worktree_artifact(
     worktree_ops::request(
         &preview,
         worktree_ops::Action::Inspect,
+        worktree_payload(&payload)?,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn worktree_checkpoints(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
+    worktree_ops::request(
+        &preview,
+        worktree_ops::Action::Checkpoints,
+        worktree_payload(&payload)?,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn worktree_checkpoint_create(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
+    worktree_ops::request(
+        &preview,
+        worktree_ops::Action::CheckpointCreate,
+        worktree_payload(&payload)?,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn worktree_checkpoint_restore(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
+    worktree_ops::request(
+        &preview,
+        worktree_ops::Action::CheckpointRestore,
         worktree_payload(&payload)?,
     )
     .await
@@ -1611,37 +1656,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         (workspace, None)
     };
-    if installed_workspace && let Some(WorkspaceHandle::Store(store)) = workspace.as_ref() {
-        startup.ssh = workspace_source::startup_ssh(&store.snapshot()?);
-    }
+    let startup_host_id =
+        if installed_workspace && let Some(WorkspaceHandle::Store(store)) = workspace.as_ref() {
+            let snapshot = store.snapshot()?;
+            let (host_id, ssh) = workspace_source::startup_host(&snapshot);
+            startup.ssh = ssh;
+            host_id
+        } else {
+            None
+        };
     let chat = chat.map(ChatSnapshot::load).transpose()?;
     let home = std::env::home_dir().ok_or("No home directory")?;
     // The Situation Room attaches the startup session itself; the preview
     // shell keeps the attachment inside the Rust side.
     let initial_session = startup.name.clone();
-    let mut preview = Preview::new(startup, home.clone());
+    let mut preview = Preview::new(startup, home.clone()).with_host_id(startup_host_id);
     // Only the explicit writable discovery path can authorize live SPECOPS
     // host access. Snapshots and no-workspace startup retain the preview host.
     let orchestration_workspace = match workspace.as_ref() {
         Some(WorkspaceHandle::Store(store)) => Some(Arc::clone(store)),
         _ => None,
     };
-    // The orchestration engines (CENTCOM + SPECOPS) for issue #103. Only the
-    // explicit `--orchestration` surface opens them, and even then only into an
-    // isolated preview directory — it never writes deployed Electron stores. An
-    // explicit recovery snapshot is imported read-only; ordinary preview open
-    // failures remain best-effort, while a requested recovery failure is fatal.
-    let orchestration: OrchestrationState = if orchestration_surface {
+    // The orchestration engines (CENTCOM + SPECOPS) for issue #103. Explicit
+    // `--orchestration` remains isolated; normal Situation Room reads the
+    // deployed SPECOPS store. Recovery sources are read-only, ordinary preview
+    // open failures remain best-effort, and a requested recovery failure is fatal.
+    let orchestration: OrchestrationState = if orchestration_surface || situation_room {
         let opened = if let Some(source) = orchestration_recovery {
             orchestration::Orchestration::open_with_workspace_and_recovery(
                 &home,
                 orchestration_workspace,
                 Some(source),
+                situation_room && !orchestration_surface,
             )
         } else if orchestration_workspace.is_none() {
             orchestration::Orchestration::open(&home)
         } else {
-            orchestration::Orchestration::open_with_workspace(&home, orchestration_workspace)
+            orchestration::Orchestration::open_with_workspace_and_recovery(
+                &home,
+                orchestration_workspace,
+                None,
+                situation_room && !orchestration_surface,
+            )
         };
         match opened {
             Ok(value) => Some(Arc::new(value)),
@@ -2436,6 +2492,59 @@ mod tests {
                     "{cmd} from {label} was refused with {error:?}, which is not an ACL denial"
                 );
             }
+        }
+    }
+
+    #[cfg(feature = "preview-test")]
+    #[test]
+    fn checkpoint_ipc_commands_are_registered_and_allowed() {
+        use tauri::{
+            ipc::{CallbackFn, InvokeBody},
+            test,
+            webview::InvokeRequest,
+        };
+        let app = with_terminal(
+            test::mock_builder(),
+            Preview::new(Startup::default(), ".".into()),
+            None,
+            None,
+            None,
+            Arc::new(Mutex::new(None)),
+            None,
+            None,
+            None,
+        )
+        .build(tauri::generate_context!())
+        .unwrap();
+        let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let local = if cfg!(windows) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        };
+        for cmd in [
+            "worktree_checkpoints",
+            "worktree_checkpoint_create",
+            "worktree_checkpoint_restore",
+        ] {
+            let request = InvokeRequest {
+                cmd: cmd.into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: local.parse().unwrap(),
+                body: InvokeBody::Json(json!({"payload": "not-json"})),
+                headers: Default::default(),
+                invoke_key: test::INVOKE_KEY.into(),
+            };
+            // Reaching the command's payload validator proves both the native
+            // handler and the main-window capability allowed this real IPC call.
+            assert_eq!(
+                test::get_ipc_response(&main, request).unwrap_err(),
+                "Invalid worktree request",
+                "{cmd}"
+            );
         }
     }
 

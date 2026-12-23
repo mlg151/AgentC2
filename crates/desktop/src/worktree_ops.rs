@@ -85,21 +85,30 @@ pub(super) fn require_local(route: Route<'_>) -> Result<(), String> {
     }
 }
 
+fn validate_host(view: &crate::terminal::Preview, payload: &Value) -> Result<(), String> {
+    if let Some(host) = payload.get("hostId") {
+        let host = host
+            .as_str()
+            .ok_or_else(|| "Invalid worktree host ID".to_owned())?;
+        if view.inventory_host().as_deref() != Some(host) {
+            return Err("The selected host does not match the worktree route".to_owned());
+        }
+    }
+    Ok(())
+}
+
 /// The target comes from the native preview's explicit route, never from IPC.
 pub(super) async fn request(
     preview: &crate::terminal::Preview,
     action: Action,
     payload: Value,
 ) -> Result<Value, String> {
-    let (ssh, home) = preview.for_attachment()?.stop_target();
+    let view = preview.worktree_view()?;
+    let (ssh, home) = view.stop_target();
     if ssh.is_some() && matches!(action, Action::Archive | Action::Hunk) {
         return Err("SSH worktree review is read-only".to_owned());
     }
-    if let Some(host) = payload.get("hostId")
-        && (ssh.is_some() || host.as_str() != Some("local"))
-    {
-        return Err("The selected host does not match the worktree route".to_owned());
-    }
+    validate_host(&view, &payload)?;
     if ssh.is_none() && matches!(action, Action::Hunk) {
         assert_hunk_owner(
             &Route::Local,
@@ -123,6 +132,10 @@ pub(super) async fn request(
             Action::Detail => detail(&payload),
             Action::Hunk => hunk(&payload),
             Action::Inspect => inspect(&payload),
+            Action::Capabilities => Err("SSH capability negotiation is internal".to_owned()),
+            Action::Checkpoints => checkpoints(&payload),
+            Action::CheckpointCreate => create_checkpoint(&payload),
+            Action::CheckpointRestore => restore_checkpoint(&payload),
         }
     })
     .await
@@ -324,6 +337,42 @@ pub fn inspect(payload: &Value) -> Result<Value, String> {
     }
 }
 
+pub fn checkpoints(payload: &Value) -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    {
+        service()?.checkpoints(payload)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = payload;
+        Err(UNSUPPORTED.to_owned())
+    }
+}
+
+pub fn create_checkpoint(payload: &Value) -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    {
+        service()?.create_checkpoint(payload)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = payload;
+        Err(UNSUPPORTED.to_owned())
+    }
+}
+
+pub fn restore_checkpoint(payload: &Value) -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    {
+        service()?.restore_checkpoint(payload)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = payload;
+        Err(UNSUPPORTED.to_owned())
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod ownership_proof {
     use super::*;
@@ -356,6 +405,29 @@ mod ownership_proof {
                 .unwrap_err(),
             "The selected host does not match the worktree route"
         );
+    }
+
+    #[test]
+    fn worktree_host_ids_are_accepted_on_local_and_ssh_routes() {
+        let ssh = crate::terminal::Preview::new(
+            crate::terminal::Startup {
+                name: None,
+                ssh: Some(("ssh.fixture".into(), 2222)),
+            },
+            std::path::PathBuf::new(),
+        )
+        .with_host_id(Some("remote".into()));
+        let view = ssh.for_host("remote").unwrap();
+        assert!(validate_host(&view, &json!({"hostId": "remote"})).is_ok());
+        assert!(validate_host(&view, &json!({"hostId": "local"})).is_err());
+
+        let local = crate::terminal::Preview::new(
+            crate::terminal::Startup::default(),
+            std::path::PathBuf::new(),
+        )
+        .with_host_id(Some("local".into()));
+        assert!(validate_host(&local, &json!({"hostId": "local"})).is_ok());
+        assert!(validate_host(&local, &json!({"hostId": "remote"})).is_err());
     }
 
     #[test]

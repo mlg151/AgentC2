@@ -52,6 +52,9 @@ pub(super) struct Bridge {
     pub history: Function,
     /// The worktree RPC surface, when the build publishes one.
     pub worktree: Option<crate::WorktreeApi>,
+    pub load_board: Function,
+    pub launch_board: Function,
+    pub control_specops: Function,
 }
 
 /// All mutable room state. Signals so every panel re-renders from one place.
@@ -937,6 +940,19 @@ pub(super) fn situation_room(
     let telemetry_inbox_load = bridge.load_inbox.clone();
     let telemetry_create = bridge.create_session.clone();
 
+    let board_open = RwSignal::new(false);
+    let open_session = Callback::new(move |key: String| {
+        select_card(key);
+    });
+    let board = crate::mission_board_ui::mission_board(
+        board_open,
+        bridge.load_board.clone(),
+        bridge.launch_board.clone(),
+        Some(bridge.control_specops.clone()),
+        bridge.worktree.clone(),
+        open_session,
+    );
+
     view! {
         <main class="situation-room" class:zen=move || situation.get().zen class:fullscreen=move || fullscreen.get()>
             <header class="situation-header">
@@ -981,6 +997,7 @@ pub(super) fn situation_room(
                 <span class="mission-clock" title="Mission elapsed">
                     {move || situation::elapsed_clock(situation.get().mission_started_at, now.get())}
                 </span>
+                <button type="button" on:click=move |_| board_open.set(true)>"Mission board"</button>
                 <button type="button" class="new-session" on:click=move |_| toggle_launch.run(())>"Create session"</button>
                 {race}
                 <button type="button" on:click=move |_| overwatch_open.set(true)>"Overwatch"</button>
@@ -1426,6 +1443,7 @@ pub(super) fn situation_room(
                     Inventory::Ready(..) => "Roster ready.".to_owned(),
                 })
             }}</p>
+            {board}
             <dialog class="room-dialog room-settings" aria-label="Settings" node_ref=settings>
                 <form method="dialog"><button type="submit">"Close settings"</button></form>
                 {crate::workspace_panel(workspace, bridge.export_metadata, bridge.reload_workspace, bridge.save_settings, bridge.save_layout)}

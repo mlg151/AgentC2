@@ -176,7 +176,7 @@ fn is_unknown_interval(event: &Value) -> bool {
     let data = event.get("data").and_then(Value::as_object);
     METRICS.iter().all(|key| {
         data.and_then(|data| data.get(*key))
-            .map_or(true, Value::is_null)
+            .is_none_or(Value::is_null)
     })
 }
 
@@ -591,14 +591,14 @@ pub fn chat_usage_samples(
                     _ => None,
                 }
             });
-            if let Some(usage_sequence) = usage_sequence {
-                if latest_confirmed_gap.is_none_or(|gap| gap <= usage_sequence) {
-                    let names = result_models.entry(usage_sequence).or_default();
-                    for model in models.keys() {
-                        let model = model.trim();
-                        if !model.is_empty() && model != "unknown" {
-                            names.insert(model.chars().take(MAX_MODEL_CHARS).collect::<String>());
-                        }
+            if let Some(usage_sequence) = usage_sequence
+                && latest_confirmed_gap.is_none_or(|gap| gap <= usage_sequence)
+            {
+                let names = result_models.entry(usage_sequence).or_default();
+                for model in models.keys() {
+                    let model = model.trim();
+                    if !model.is_empty() && model != "unknown" {
+                        names.insert(model.chars().take(MAX_MODEL_CHARS).collect::<String>());
                     }
                 }
             }
