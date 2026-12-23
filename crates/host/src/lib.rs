@@ -4,6 +4,7 @@ pub mod chat_lifecycle;
 pub use agentc2_core::chat_protocol;
 pub mod chat_remote;
 pub mod claude;
+mod cleanup_remote;
 pub mod codex;
 #[cfg(target_os = "linux")]
 pub mod health;

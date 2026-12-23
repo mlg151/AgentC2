@@ -15,6 +15,7 @@ use agentc2_core::{
     },
 };
 use serde::Serialize;
+use serde_json::Value;
 use tauri::State;
 use tokio::sync::watch;
 
@@ -667,6 +668,8 @@ pub(super) async fn terminal_create(
     model: Option<String>,
     worktree: Option<serde_json::Value>,
     defer_attach: Option<bool>,
+    host_id: Option<String>,
+    route: Option<serde_json::Value>,
 ) -> Result<CreateOutcome, String> {
     let request = super::session_ops::CreateRequest {
         provider,
@@ -683,6 +686,8 @@ pub(super) async fn terminal_create(
         launch_id,
         model,
         worktree,
+        host_id,
+        route,
     };
     launch_session(
         &preview,
@@ -754,6 +759,17 @@ pub(super) async fn launch_session(
     // directions: a launch cannot start while a cleanup batch is running,
     // and the guard releases on every exit path, including an early error.
     let settings = launch_settings(workspace)?;
+    let targeted = if request.host_id.is_some() || request.route.is_some() {
+        Some(preview_for_request(
+            preview,
+            &settings,
+            request.host_id.as_deref(),
+            request.route.as_ref(),
+        )?)
+    } else {
+        None
+    };
+    let preview = targeted.as_ref().unwrap_or(preview);
     let (host_id, host_roe) = launch_host(&settings, preview.route())?;
     // Host-scoped commands must stay on their configured route for every
     // launch, including launches without an isolated worktree.
@@ -1188,6 +1204,64 @@ pub struct CreateOutcome {
     pub key: Option<String>,
     pub attached: bool,
     pub error: Option<String>,
+}
+
+fn preview_for_request(
+    preview: &Preview,
+    settings: &Value,
+    host_id: Option<&str>,
+    requested_route: Option<&Value>,
+) -> Result<Preview, String> {
+    let hosts = settings["hosts"].as_array().into_iter().flatten();
+    let mut matches = hosts.filter(|host| {
+        if let Some(id) = host_id {
+            host["id"] == id
+        } else {
+            requested_route.is_some_and(|route| host_route_matches(host, route))
+        }
+    });
+    let host = matches.next().ok_or("The alert host is not configured")?;
+    if matches.next().is_some() || host["enabled"] != true {
+        return Err("Launch host is disabled or ambiguous".into());
+    }
+    if requested_route.is_some_and(|route| !host_route_matches(host, route)) {
+        return Err("The alert route does not match its configured host".into());
+    }
+    let ssh = if host["kind"] == "local" {
+        None
+    } else {
+        let target = host["target"]
+            .as_str()
+            .filter(|target| !target.is_empty())
+            .ok_or("Invalid launch host")?;
+        Some((
+            target.to_owned(),
+            agentc2_core::workspace_store::host_port(host.get("port")).unwrap_or(22),
+        ))
+    };
+    let mut targeted = preview.clone();
+    targeted.ssh = ssh;
+    targeted.terminal = Arc::new(Mutex::new(None));
+    targeted.secondary = Arc::default();
+    targeted.focus_b = Arc::default();
+    targeted.pane = None;
+    targeted.listing = Arc::default();
+    targeted.secondary_listing = Arc::default();
+    targeted.opening_forward = Arc::default();
+    Ok(targeted)
+}
+
+fn host_route_matches(host: &Value, route: &Value) -> bool {
+    match route.get("kind").and_then(Value::as_str) {
+        Some("local") => host["kind"] == "local",
+        Some("ssh") => {
+            host["kind"] != "local"
+                && host.get("target") == route.get("target")
+                && Some(agentc2_core::workspace_store::host_port(host.get("port")).unwrap_or(22))
+                    == u16::try_from(route.get("port").and_then(Value::as_u64).unwrap_or(22)).ok()
+        }
+        _ => false,
+    }
 }
 
 fn route_host<'s>(
@@ -2716,6 +2790,33 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn alternate_launch_uses_the_alert_host_not_the_startup_route() {
+        let settings = serde_json::json!({"hosts": [
+            {"id":"local", "kind":"local", "enabled":true},
+            {"id":"primary", "kind":"ssh", "target":"example.test", "port":22, "enabled":true}
+        ]});
+        let startup = Preview::new(Startup::default(), "/tmp".into());
+        let targeted = preview_for_request(
+            &startup,
+            &settings,
+            Some("primary"),
+            Some(&serde_json::json!({"kind":"ssh", "target":"example.test", "port":22})),
+        )
+        .unwrap();
+        assert_eq!(targeted.ssh, Some(("example.test".into(), 22)));
+        assert_eq!(startup.ssh, None);
+        assert!(
+            preview_for_request(
+                &startup,
+                &settings,
+                Some("primary"),
+                Some(&serde_json::json!({"kind":"local"}))
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn the_ready_snapshot_carries_the_diagnostics_flag() {

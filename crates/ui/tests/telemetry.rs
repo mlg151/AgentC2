@@ -85,10 +85,36 @@ fn non_terminal_fixture_can_switch_but_production_terminal_guard_stays_closed() 
     for terminal in [
         json!({"key":"local/tmux:plain", "provider":"terminal", "transport":"terminal"}),
         json!({"key":"host/tmux:agent", "provider":"codex", "transport":"terminal"}),
+        json!({"key":"host/tmux:agent", "provider":"codex", "transport":"unknown"}),
+        json!({"key":"host/tmux:agent", "provider":"codex", "transport":"ssh"}),
         json!({"key":"", "provider":"codex", "transport":"chat"}),
     ] {
         assert!(!telemetry::can_switch_preset(&terminal));
     }
+}
+
+#[test]
+fn attention_keys_normalize_to_inventory_host_keys_without_crossing_hosts() {
+    for attention in ["hq-012345abcdef", "tmux:hq-012345abcdef"] {
+        assert_eq!(
+            telemetry::inventory_session_key("primary/tmux:hq-012345abcdef", attention),
+            Some("primary/tmux:hq-012345abcdef".into())
+        );
+    }
+    assert_eq!(
+        telemetry::inventory_session_key(
+            "primary/tmux:hq-012345abcdef",
+            "primary/tmux:hq-012345abcdef"
+        ),
+        Some("primary/tmux:hq-012345abcdef".into())
+    );
+    assert_eq!(
+        telemetry::inventory_session_key(
+            "primary/tmux:hq-012345abcdef",
+            "other/tmux:hq-012345abcdef"
+        ),
+        None
+    );
 }
 
 #[test]

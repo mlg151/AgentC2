@@ -177,6 +177,48 @@ fn chat_request(
         .map_err(|error| error.to_string())
 }
 
+fn usage_history_reply<F>(first: &Value, mut fetch: F) -> Result<Value, String>
+where
+    F: FnMut(i64) -> Result<Value, String>,
+{
+    let latest = first["latestCursor"]
+        .as_i64()
+        .ok_or_else(|| "Invalid chat cursor".to_string())?;
+    let provider = first["session"]["provider"].clone();
+    let history = agentc2_core::telemetry::collect_usage_history(latest, &mut fetch)?;
+    let complete = history.complete;
+    let page = json!({"usageModels": history.models});
+    let chat = json!({"provider": provider});
+    let samples =
+        agentc2_core::telemetry::chat_usage_samples(&history.events, &chat, &page, complete)
+            .iter()
+            .map(agentc2_core::telemetry::usage_sample_summary)
+            .collect::<Vec<_>>();
+    let partial = !complete || samples.iter().any(|sample| sample["partial"] == true);
+    Ok(json!({"usageSamples": samples, "partial": partial}))
+}
+
+/// Reduce bounded worker journal pages to metadata-only usage samples. The
+/// blocking helper exchange stays on the caller's blocking thread.
+pub(super) fn usage_history(host: ChatHost, session_id: String) -> Result<Value, String> {
+    if !agentc2_host::chat_protocol::session_id(&session_id) {
+        return Err("Invalid chat session ID".into());
+    }
+    let request = |after: i64, limit: u16| {
+        json!({
+            "protocolVersion": 1,
+            "action": "history",
+            "sessionId": session_id.clone(),
+            "after": after,
+            "limit": limit,
+        })
+    };
+    let first = chat_request(&host, request(0, 1), false, HELPER_TIMEOUT)?;
+    usage_history_reply(&first, |after| {
+        chat_request(&host, request(after, 100), false, HELPER_TIMEOUT)
+    })
+}
+
 /// Run one chat request off the async executor: the helper exchange blocks on
 /// a subprocess, exactly like the other preview IPC that uses `spawn_blocking`.
 async fn run_chat(
@@ -666,6 +708,31 @@ impl ChatBackend for WorkerChatBackend {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_history_collects_bounded_ranges_without_transcript_text() {
+        let first = json!({"latestCursor": 2, "session": {"provider": "codex"}});
+        let reply = usage_history_reply(&first, |after| {
+            assert_eq!(after, 0);
+            Ok::<_, String>(json!({
+                "events": [
+                    {"type":"message.completed", "sequence":1, "data":{"text":"secret prompt"}},
+                    {"type":"usage.updated", "sequence":1, "timestamp":"2026-01-01T00:00:00Z",
+                     "data":{"inputTokens":5, "outputTokens":2, "totalTokens":7, "costUsd":0.1}},
+                    {"type":"usage.updated", "sequence":2, "timestamp":"2026-01-02T00:00:00Z",
+                     "data":{"inputTokens":8, "outputTokens":5, "totalTokens":13, "costUsd":0.2}}
+                ],
+                "cursor": 2, "latestCursor": 2, "hasMore": false,
+                "retainedFrom": 1, "truncated": false
+            }))
+        })
+        .unwrap();
+        assert_eq!(reply["usageSamples"].as_array().unwrap().len(), 2);
+        assert_eq!(reply["usageSamples"][1]["totalTokens"].as_f64(), Some(6.0));
+        assert_eq!(reply["usageSamples"][1]["at"], "2026-01-02T00:00:00Z");
+        assert_eq!(reply["partial"], false);
+        assert!(!reply.to_string().contains("secret prompt"));
+    }
 
     #[test]
     fn embedded_bundle_is_the_deployed_manifest() {

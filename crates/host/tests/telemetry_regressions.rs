@@ -1,4 +1,6 @@
-use agentc2_host::telemetry::{MAX_USAGE_SAMPLES, parse_usage_log, usage_samples};
+use agentc2_host::telemetry::{
+    MAX_USAGE_SAMPLES, parse_usage_log, provider_telemetry, usage_samples,
+};
 use serde_json::{Value, json};
 
 #[test]
@@ -43,6 +45,84 @@ fn untimestamped_cost_intervals_stay_partial_and_do_not_become_baselines() {
     assert_eq!(samples[0]["costUsd"], 10.0);
     assert_eq!(samples[1]["costUsd"], 10.0);
     assert!(samples.iter().all(|sample| sample["partial"] == true));
+}
+
+#[test]
+fn cache_sum_overflow_is_unknown_and_marks_the_sample_partial() {
+    let item = json!({
+        "type": "usage",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "usage": {
+            "inputTokens": 5,
+            "outputTokens": 7,
+            "cacheCreationInputTokens": 9_007_199_254_740_991.0 / 2.0,
+            "cacheReadInputTokens": 9_007_199_254_740_991.0 / 2.0
+        }
+    });
+    let (samples, partial) = usage_samples(&[item], "claude");
+    assert!(partial);
+    assert_eq!(
+        samples.len(),
+        1,
+        "known input/output evidence must not be dropped"
+    );
+    assert_eq!(samples[0]["totalTokens"], Value::Null);
+    assert_eq!(samples[0]["partial"], true);
+
+    let invalid = json!({
+        "type": "usage",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "usage": {
+            "inputTokens": 5,
+            "outputTokens": 7,
+            "cacheCreationInputTokens": f64::MAX,
+            "cacheReadInputTokens": 2
+        }
+    });
+    let (samples, partial) = usage_samples(&[invalid], "claude");
+    assert!(partial);
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0]["totalTokens"], Value::Null);
+    assert_eq!(samples[0]["partial"], true);
+
+    let cache_only = json!({
+        "type": "usage",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "usage": {"cacheCreationInputTokens": f64::MAX}
+    });
+    let (samples, partial) = usage_samples(&[cache_only], "claude");
+    assert!(partial);
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0]["partial"], true);
+}
+
+#[test]
+fn claude_rate_reader_marks_cache_overflow_partial() {
+    let home = tempfile::tempdir().unwrap();
+    let project = home.path().join(".claude/projects/fixture");
+    std::fs::create_dir_all(&project).unwrap();
+    let session = "01234567-89ab-cdef-0123-456789abcdef";
+    let item = json!({
+        "type": "assistant",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "message": {
+            "id": "message-1",
+            "usage": {
+                "input_tokens": 5,
+                "output_tokens": 7,
+                "cache_creation_input_tokens": f64::MAX,
+                "cache_read_input_tokens": 2
+            }
+        }
+    });
+    std::fs::write(
+        project.join(format!("{session}.jsonl")),
+        format!("{item}\n"),
+    )
+    .unwrap();
+    let result = provider_telemetry("claude", session, home.path());
+    assert_eq!(result["partial"], true);
+    assert_eq!(result["usageSamples"][0]["partial"], true);
 }
 
 #[test]

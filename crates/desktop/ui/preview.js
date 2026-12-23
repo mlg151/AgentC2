@@ -731,6 +731,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
       () => invoke('terminal_history').then(JSON.stringify),
       initial,
       () => invoke('telemetry_snapshot').then(JSON.stringify),
+      () => invoke('attention_inbox').then(JSON.stringify),
       snapshots,
       liveChat,
       window.agentc2Worktree);
@@ -806,6 +807,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     (request) => invoke('terminal_create', request),
     () => chatEntryPoints.capabilities().then(JSON.stringify),
     () => invoke('telemetry_snapshot').then(JSON.stringify),
+    () => invoke('attention_inbox').then(JSON.stringify),
     snapshots,
     liveChat,
     window.agentc2Worktree);

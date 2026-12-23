@@ -124,6 +124,8 @@ pub struct CreateRequest {
     pub conversation_id: Option<String>,
     pub agent_id: Option<String>,
     pub transport: Option<String>,
+    pub host_id: Option<String>,
+    pub route: Option<serde_json::Value>,
     pub roe_profile: Option<String>,
     pub model: Option<String>,
     /// The deployed launch identity: one per dialog operation, so a retry of

@@ -341,6 +341,46 @@ pub fn is_rate_limit_attention(item: &Value) -> bool {
             })
 }
 
+fn local_session_key(key: &str) -> &str {
+    if key.starts_with("tmux:") || key.starts_with("process:") || key.starts_with("hq-") {
+        key
+    } else {
+        key.split_once('/').map_or(key, |(_, local)| local)
+    }
+}
+
+fn canonical_session_key(key: &str) -> Option<String> {
+    let key = local_session_key(key.trim());
+    if key.is_empty() {
+        return None;
+    }
+    let name = key.strip_prefix("tmux:").unwrap_or(key);
+    (name.starts_with("hq-") || key.starts_with("tmux:")).then(|| format!("tmux:{name}"))
+}
+
+/// Match attention keys (`hq-…`, `tmux:…`, or host-qualified keys) to the
+/// canonical `host/tmux:…` key emitted by inventory without crossing hosts.
+pub fn inventory_session_key(session_key: &str, attention_key: &str) -> Option<String> {
+    let session_key = session_key.trim();
+    let attention_key = attention_key.trim();
+    if session_key.is_empty() || attention_key.is_empty() {
+        return None;
+    }
+    let session_host = session_key
+        .split_once('/')
+        .map(|(host, _)| host)
+        .filter(|_| !session_key.starts_with("tmux:"));
+    let attention_host = attention_key
+        .split_once('/')
+        .map(|(host, _)| host)
+        .filter(|_| !attention_key.starts_with("tmux:"));
+    if attention_host.is_some() && attention_host != session_host {
+        return None;
+    }
+    (canonical_session_key(session_key)? == canonical_session_key(attention_key)?)
+        .then(|| session_key.to_owned())
+}
+
 /// A rate-limit alert may offer a fallback only for a real provider session.
 /// Plain terminal output is evidence to inspect, not permission to launch an
 /// agent preset or resume a conversation.
@@ -354,11 +394,7 @@ pub fn can_switch_preset(session: &Value) -> bool {
         .get("transport")
         .and_then(Value::as_str)
         .unwrap_or("");
-    !key.is_empty()
-        && provider != "terminal"
-        && !provider.is_empty()
-        && transport != "terminal"
-        && !transport.is_empty()
+    !key.is_empty() && provider != "terminal" && !provider.is_empty() && transport == "chat"
 }
 
 #[cfg(target_arch = "wasm32")]

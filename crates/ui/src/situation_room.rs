@@ -43,6 +43,7 @@ pub(super) struct Bridge {
     pub create_session: Function,
     pub load_capabilities: Function,
     pub load_telemetry: Function,
+    pub load_inbox: Function,
     pub export_metadata: Function,
     pub reload_workspace: Function,
     pub save_settings: Function,
@@ -933,6 +934,7 @@ pub(super) fn situation_room(
 
     let undock_overwatch = bridge.undock_overwatch.clone();
     let telemetry_load = bridge.load_telemetry.clone();
+    let telemetry_inbox_load = bridge.load_inbox.clone();
     let telemetry_create = bridge.create_session.clone();
 
     view! {
@@ -1111,7 +1113,7 @@ pub(super) fn situation_room(
                     </div>
                     <details class="telemetry-drawer">
                         <summary>"Token costs & rate limits"</summary>
-                        {crate::telemetry_center::telemetry_center(telemetry_load, telemetry_create, inbox, workspace)}
+                        {crate::telemetry_center::telemetry_center(telemetry_load, telemetry_inbox_load, telemetry_create, inbox, workspace)}
                     </details>
                     <div class="roster-nav">
                         <button type="button" on:click=move |_| {

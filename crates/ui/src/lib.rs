@@ -373,6 +373,7 @@ pub fn mount_preview(
     create_session: Function,
     load_capabilities: Function,
     load_telemetry: Function,
+    load_inbox: Function,
     snapshots_json: String,
     live_chat: JsValue,
     worktree_api: JsValue,
@@ -431,6 +432,7 @@ pub fn mount_preview(
         let telemetry_inbox = RwSignal::new(inbox.clone().unwrap_or_default());
         let telemetry_create = create_session.clone();
         let telemetry_load = load_telemetry.clone();
+        let telemetry_inbox_load = load_inbox.clone();
         let (toggle_launch, launch_form) = launch_form(
             workspace_signal,
             worktree,
@@ -597,6 +599,7 @@ pub fn mount_preview(
                 </div>
                 {has_snapshot.then(|| telemetry_center::telemetry_center(
                     telemetry_load,
+                    telemetry_inbox_load,
                     telemetry_create,
                     telemetry_inbox,
                     telemetry_workspace,
@@ -1061,6 +1064,7 @@ pub fn mount_situation_room(
     history: Function,
     initial_session: String,
     load_telemetry: Function,
+    load_inbox: Function,
     snapshots_json: String,
     live_chat: JsValue,
     worktree_api: JsValue,
@@ -1109,6 +1113,7 @@ pub fn mount_situation_room(
             create_session,
             load_capabilities,
             load_telemetry,
+            load_inbox,
             export_metadata,
             reload_workspace,
             save_settings,

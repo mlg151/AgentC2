@@ -5,7 +5,12 @@ use serde_json::{Value, json};
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
-use super::telemetry::{can_switch_preset, is_rate_limit_attention, telemetry_panel};
+use super::telemetry::{
+    can_switch_preset, inventory_session_key, is_rate_limit_attention, telemetry_panel,
+};
+
+const RATE_LIMIT_DETAIL: &str =
+    "Rate limit reported. Review the session before switching accounts or presets.";
 
 async fn read_telemetry(load: js_sys::Function) -> Option<Value> {
     let promise = load.call0(&JsValue::UNDEFINED).ok()?;
@@ -33,6 +38,7 @@ fn attention_value(item: &crate::attention::AttentionItem) -> Value {
 /// the source session. Terminal providers deliberately have no switch action.
 pub fn telemetry_center(
     load: js_sys::Function,
+    load_inbox: js_sys::Function,
     create: js_sys::Function,
     inbox: RwSignal<crate::attention::Inbox>,
     workspace: RwSignal<crate::workspace::Workspace>,
@@ -46,6 +52,7 @@ pub fn telemetry_center(
         let partial = partial;
         move |()| {
             let load = load.clone();
+            let load_inbox = load_inbox.clone();
             spawn_local(async move {
                 if let Some(reply) = read_telemetry(load).await {
                     sessions.set(
@@ -59,6 +66,11 @@ pub fn telemetry_center(
                     partial.set(reply.get("partial").and_then(Value::as_bool) == Some(true));
                 } else {
                     partial.set(true);
+                }
+                if let Some(reply) = read_telemetry(load_inbox).await
+                    && let Ok(fresh) = serde_json::from_value::<crate::attention::Inbox>(reply)
+                {
+                    inbox.set(fresh);
                 }
             });
         }
@@ -81,7 +93,7 @@ pub fn telemetry_center(
                     .unwrap_or_else(|| json!({}));
                 result.push(json!({
                     "session": session,
-                    "detail": limit.get("detail").and_then(Value::as_str).unwrap_or("Provider reported a rate limit.").to_owned(),
+                    "detail": RATE_LIMIT_DETAIL,
                     "confidence": limit.get("confidence").and_then(Value::as_str).unwrap_or("unknown").to_owned()
                 }));
             }
@@ -94,7 +106,10 @@ pub fn telemetry_center(
             let session = current
                 .iter()
                 .find(|session| {
-                    session.get("key").and_then(Value::as_str) == Some(item.session.as_str())
+                    session
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .is_some_and(|key| inventory_session_key(key, &item.session).is_some())
                         || session.get("providerSessionId").and_then(Value::as_str)
                             == Some(item.session.as_str())
                 })
@@ -102,7 +117,7 @@ pub fn telemetry_center(
                 .unwrap_or_else(|| json!({}));
             result.push(json!({
                 "session": session,
-                "detail": item.detail,
+                "detail": RATE_LIMIT_DETAIL,
                 "confidence": item.confidence
             }));
         }
@@ -176,6 +191,8 @@ pub fn telemetry_center(
                         "cwd": session.get("cwd").and_then(Value::as_str).unwrap_or(""),
                         "provider": provider,
                         "transport": "terminal",
+                        "hostId": session.get("hostId").cloned().unwrap_or(Value::Null),
+                        "route": session.get("route").cloned().unwrap_or(Value::Null),
                         "title": format!("{} (alternate)", session.get("key").and_then(Value::as_str).unwrap_or("session")),
                         "presetId": selected,
                     });

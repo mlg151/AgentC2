@@ -379,6 +379,30 @@ mod durable_attention_tests {
 /// once, exactly as the deployed reducer does — deduplication against the
 /// books is what keeps a restart from repeating an alert, never a seeded
 /// cursor that would silently skip older retained events.
+fn attention_ipc_detail(kind: &str, detail: &str) -> String {
+    let lower = detail.to_ascii_lowercase();
+    if lower.starts_with("recent terminal output") {
+        return if lower.contains("rate limit")
+            || lower.contains("rate_limit")
+            || lower.contains("rate-limit")
+        {
+            agentc2_core::attention::RATE_LIMIT_INFERRED_DETAIL.into()
+        } else {
+            agentc2_core::attention::INFERRED_DETAIL.into()
+        };
+    }
+    if lower.contains("rate limit") || lower.contains("rate_limit") || lower.contains("rate-limit")
+    {
+        return "The provider reported a rate limit. Review it in the session.".into();
+    }
+    match kind {
+        "completed" => "The provider reported that its turn finished.".into(),
+        "failed" => "The provider reported a failed turn.".into(),
+        "input" => "The provider reported an input or approval request.".into(),
+        _ => "The provider reported an attention event.".into(),
+    }
+}
+
 fn attention_items(inbox: &Inbox) -> Result<Vec<Value>, String> {
     let mut sessions: std::collections::BTreeSet<String> = inbox
         .log
@@ -414,7 +438,9 @@ fn attention_items(inbox: &Inbox) -> Result<Vec<Value>, String> {
         .map_err(|_| "Could not read attention state")?;
     let mut items = Vec::new();
     for item in &state.items {
-        items.push(serde_json::to_value(item).map_err(|_| "Could not read attention state")?);
+        let mut value = serde_json::to_value(item).map_err(|_| "Could not read attention state")?;
+        value["detail"] = json!(attention_ipc_detail(&item.kind, &item.detail));
+        items.push(value);
     }
     Ok(items)
 }
@@ -2059,6 +2085,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attention_ipc_redacts_helper_controlled_detail() {
+        let detail = attention_ipc_detail(
+            "failed",
+            "Provider API rate_limit: secret prompt and response",
+        );
+        assert!(!detail.contains("secret"));
+        assert!(detail.contains("rate limit"));
+        assert_eq!(
+            attention_ipc_detail(
+                "input",
+                "The provider requested permission for secret_prompt"
+            ),
+            "The provider reported an input or approval request."
+        );
+    }
 
     #[test]
     fn specops_ticks_select_only_running_missions() {

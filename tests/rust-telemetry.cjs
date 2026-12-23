@@ -10,6 +10,9 @@ const cargo = process.env.CARGO || (fs.existsSync(path.join(os.homedir(), '.carg
 const main = fs.readFileSync(path.join(root, 'crates/desktop/src/main.rs'), 'utf8');
 const build = fs.readFileSync(path.join(root, 'crates/desktop/build.rs'), 'utf8');
 const preview = fs.readFileSync(path.join(root, 'crates/desktop/ui/preview.js'), 'utf8');
+const chatRemote = fs.readFileSync(path.join(root, 'crates/host/src/chat_remote.rs'), 'utf8');
+const desktopTelemetry = fs.readFileSync(path.join(root, 'crates/desktop/src/telemetry.rs'), 'utf8');
+const telemetryCenter = fs.readFileSync(path.join(root, 'crates/ui/src/telemetry_center.rs'), 'utf8');
 const capabilities = JSON.parse(fs.readFileSync(path.join(root, 'crates/desktop/capabilities/terminal.json'), 'utf8'));
 for (const command of ['telemetry_snapshot']) {
   assert(main.includes(command), `${command} is not registered in Tauri`);
@@ -17,6 +20,11 @@ for (const command of ['telemetry_snapshot']) {
   assert(capabilities.permissions.includes(`allow-${command.replaceAll('_', '-')}`), `${command} permission is missing`);
 }
 assert.equal((preview.match(/invoke\('telemetry_snapshot'\)/g) || []).length, 2, 'Both native mount paths load telemetry');
+assert.equal((preview.match(/invoke\('attention_inbox'\)/g) || []).length, 3, 'Telemetry refresh reloads the inbox on both mount paths');
+assert(!chatRemote.includes('provider_telemetry.py'), 'Chat transport must not embed the Python provider telemetry helper');
+assert(desktopTelemetry.includes('usage_history'), 'Remote inventory must collect usage history in Rust');
+assert(telemetryCenter.includes('load_inbox'), 'Telemetry refresh must reload attention alerts');
+assert(telemetryCenter.includes('"hostId"') && telemetryCenter.includes('"route"'), 'Alternate launches must retain the alert host route');
 assert(!fs.existsSync(path.join(root, 'electron')), 'Telemetry must not use the Electron implementation');
 
 execFileSync(cargo, ['test', '-p', 'agentc2-core', 'attention::tests'], { cwd: root, stdio: 'inherit' });

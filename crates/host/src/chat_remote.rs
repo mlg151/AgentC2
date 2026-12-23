@@ -12,9 +12,9 @@ use std::{
     collections::BTreeMap,
     io::{self, Read, Write},
     process::{Command, Stdio},
+    sync::Arc,
     sync::atomic::{AtomicBool, Ordering},
     sync::mpsc,
-    sync::{Arc, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -34,30 +34,7 @@ const MAX_RESPONSE_BYTES: usize = 20_000_000;
 /// triggers the response overrun; excess is drained and discarded.
 const MAX_ERROR_BYTES: usize = 1_000_000;
 
-/// The deployed cleanup helper source: the twelve Python modules in the
-/// exact order `service.cjs` concatenates them. The cleanup actions
-/// (`cleanup_preview` / `cleanup_delete` / `inventory`) ride it unchanged;
-/// one source of truth for the desktop service and the adapter tests.
-pub fn cleanup_helper() -> &'static str {
-    static HELPER: OnceLock<String> = OnceLock::new();
-    HELPER.get_or_init(|| {
-        [
-            include_str!("../../../workers/github.py"),
-            include_str!("../../../workers/antigravity-cleanup.py"),
-            include_str!("../../../workers/session-cleanup.py"),
-            include_str!("../../../workers/worktrees.py"),
-            include_str!("../../../workers/worktree-diff.py"),
-            include_str!("../../../workers/sitrep.py"),
-            include_str!("../../../workers/exercises.py"),
-            include_str!("../../../workers/flash.py"),
-            include_str!("../../../workers/provider_telemetry.py"),
-            include_str!("../../../workers/oporders.py"),
-            include_str!("../../../workers/chat_remote.py"),
-            include_str!("../../../workers/remote.py"),
-        ]
-        .join("\n")
-    })
-}
+pub use crate::cleanup_remote::cleanup_helper;
 
 /// How long the post-exit drain may wait for a reader thread after the helper
 /// process is gone. Normal EOF is immediate; the bound only matters when a

@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 const MAX_TAIL: u64 = 2 * 1024 * 1024;
 const MAX_LINE: u64 = 256_000;
 pub const MAX_USAGE_SAMPLES: usize = 512;
+const MAX_METRIC: f64 = 9_007_199_254_740_991.0;
 const REPORTED_WINDOW_SECS: f64 = 120.0;
 
 fn now_secs() -> f64 {
@@ -35,10 +36,21 @@ fn number(value: Option<&Value>) -> Option<f64> {
     match value? {
         Value::Number(number) => {
             let value = number.as_f64()?;
-            (value.is_finite() && value >= 0.0).then_some(value)
+            (value.is_finite() && (0.0..=MAX_METRIC).contains(&value)).then_some(value)
         }
         _ => None,
     }
+}
+
+fn checked_sum(values: impl IntoIterator<Item = f64>) -> Option<f64> {
+    let mut total = 0.0;
+    for value in values {
+        total += value;
+        if !total.is_finite() || total > MAX_METRIC {
+            return None;
+        }
+    }
+    Some(total)
 }
 
 /// The deployed `epoch`: an ISO-8601 timestamp as epoch seconds.
@@ -260,6 +272,7 @@ fn claude_telemetry(session_id: &str, home: &Path) -> Option<Value> {
     let items = tail_json(&path);
     let mut messages: std::collections::HashMap<String, (Option<f64>, f64)> =
         std::collections::HashMap::new();
+    let mut partial = false;
     let mut cost: Option<f64> = None;
     let mut cost_current = false;
     for item in &items {
@@ -288,6 +301,17 @@ fn claude_telemetry(session_id: &str, home: &Path) -> Option<Value> {
         };
         let usage = message.get("usage").filter(|usage| usage.is_object());
         let Some(usage) = usage else { continue };
+        if ["cache_creation_input_tokens", "cache_read_input_tokens"]
+            .iter()
+            .any(|key| {
+                usage
+                    .get(*key)
+                    .is_some_and(|value| number(Some(value)).is_none())
+            })
+        {
+            partial = true;
+            continue;
+        }
         let parts = [
             number(usage.get("input_tokens")),
             number(usage.get("output_tokens")),
@@ -298,7 +322,10 @@ fn claude_telemetry(session_id: &str, home: &Path) -> Option<Value> {
             continue;
         }
         let at = epoch(item.get("timestamp").unwrap_or(&Value::Null));
-        let count: f64 = parts.iter().flatten().sum();
+        let Some(count) = checked_sum(parts.into_iter().flatten()) else {
+            partial = true;
+            continue;
+        };
         match messages.get(id) {
             None => {
                 messages.insert(id.to_owned(), (at, count));
@@ -334,6 +361,7 @@ fn claude_telemetry(session_id: &str, home: &Path) -> Option<Value> {
     } else {
         Value::Null
     };
+    let (usage_samples, usage_partial) = usage_samples(&items, "claude");
     Some(json!({
         "sampledAt": sampled_at,
         "context": Value::Null,
@@ -342,7 +370,8 @@ fn claude_telemetry(session_id: &str, home: &Path) -> Option<Value> {
         "costUsd": cost_value,
         "costBasis": if cost_current { Value::String("Claude-reported session estimate".into()) } else { Value::Null },
         "source": "claude-transcript-metadata",
-        "usageSamples": usage_samples(&items, "claude").0,
+        "usageSamples": usage_samples,
+        "partial": partial || usage_partial,
         "rateLimit": rate_limit_from_items(&items),
     }))
 }
@@ -707,7 +736,7 @@ fn single_usage_sample(item: &Value, provider: &str) -> Option<Value> {
         &["total_tokens", "totalTokens"],
     ));
 
-    let mut cache_sum = 0.0;
+    let mut cache_parts = Vec::new();
     let mut cache_complete = true;
     for (keys, val) in [
         (
@@ -721,17 +750,24 @@ fn single_usage_sample(item: &Value, provider: &str) -> Option<Value> {
     ] {
         if keys.iter().any(|k| usage_map.contains_key(*k)) {
             if let Some(v) = val {
-                cache_sum += v;
+                cache_parts.push(v);
             } else {
                 cache_complete = false;
             }
         }
     }
+    let cache_present = !cache_parts.is_empty() || !cache_complete;
+    let cache_sum = checked_sum(cache_parts);
+    if cache_sum.is_none() {
+        cache_complete = false;
+    }
+    let mut sample_partial = !cache_complete;
     if total_tokens.is_none()
         && let (Some(inp), Some(out)) = (input_tokens, output_tokens)
         && cache_complete
     {
-        total_tokens = Some(inp + out + cache_sum);
+        total_tokens = checked_sum([inp, out, cache_sum.unwrap_or(0.0)]);
+        sample_partial |= total_tokens.is_none();
     }
 
     let cost_val = first_field(
@@ -756,12 +792,22 @@ fn single_usage_sample(item: &Value, provider: &str) -> Option<Value> {
         other => number(other),
     };
 
-    if input_tokens.is_none() && output_tokens.is_none() && total_tokens.is_none() && cost.is_none()
+    let cache_only = cache_present
+        && input_tokens.is_none()
+        && output_tokens.is_none()
+        && total_tokens.is_none()
+        && cost.is_none();
+    sample_partial |= cache_only;
+    if input_tokens.is_none()
+        && output_tokens.is_none()
+        && total_tokens.is_none()
+        && cost.is_none()
+        && !cache_present
     {
         return None;
     }
 
-    Some(json!({
+    let mut sample = json!({
         "at": sampled_at,
         "provider": provider,
         "model": model,
@@ -770,7 +816,11 @@ fn single_usage_sample(item: &Value, provider: &str) -> Option<Value> {
         "outputTokens": output_tokens,
         "totalTokens": total_tokens,
         "costUsd": cost,
-    }))
+    });
+    if sample_partial {
+        sample["partial"] = Value::Bool(true);
+    }
+    Some(sample)
 }
 
 /// Extract per-event usage samples without retaining transcript contents.
@@ -925,6 +975,9 @@ pub fn usage_samples(items: &[Value], provider: &str) -> (Vec<Value>, bool) {
         samples = samples.split_off(samples.len() - MAX_USAGE_SAMPLES);
         partial = true;
     }
+    partial |= samples
+        .iter()
+        .any(|sample| sample.get("partial").and_then(Value::as_bool) == Some(true));
     if partial {
         for sample in &mut samples {
             sample["partial"] = Value::Bool(true);
