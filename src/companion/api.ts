@@ -6,7 +6,7 @@ import type { CompanionClient } from './client';
 export function createCompanionApi(client: Pick<CompanionClient, 'request' | 'on'>): AgentHQApi & {
   scheduledRuns(): Promise<ScheduledRun[]>;
   scheduledRetry(runId: string): Promise<ScheduledRun[]>;
-  scheduledReconcile(runId: string): Promise<ScheduledRun[]>;
+  scheduledReconcile(): Promise<ScheduledRun[]>;
 } {
   return {
     platform: 'android',
@@ -75,7 +75,7 @@ export function createCompanionApi(client: Pick<CompanionClient, 'request' | 'on
     cleanupState: () => client.request('cleanup:state'),
     scheduledRuns: () => client.request('scheduled:runs'),
     scheduledRetry: (runId) => client.request('scheduled:retry', runId),
-    scheduledReconcile: (runId) => client.request('scheduled:reconcile', runId),
+    scheduledReconcile: () => client.request('scheduled:reconcile'),
     terminalPreviews: (keys) => client.request('terminal:previews', keys),
     searchHistory: (query, keys) => client.request('terminal:search', query, keys),
     acknowledge: (id) => client.request('attention:ack', id),

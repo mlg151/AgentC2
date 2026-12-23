@@ -13,7 +13,7 @@ use agentc2_core::{
         DispatchError, ObservationError, ObservedSession, ScheduledJob, ScheduledJobsEngine,
         ScheduledRun, ScheduledRunStatus, record_attention,
     },
-    terminal::list_sessions,
+    terminal::list_sessions_with_chat,
     workspace_store::WorkspaceStore,
 };
 use serde_json::{Value, json};
@@ -45,9 +45,13 @@ fn observed_chat_session(row: &Value) -> Option<ObservedSession> {
         return None;
     }
     let key = row["key"].as_str()?;
+    let id = row["id"].as_str()?;
+    if id.is_empty() {
+        return None;
+    }
     Some(ObservedSession {
         key: key.to_owned(),
-        id: row["id"].as_str().unwrap_or(key).to_owned(),
+        id: id.to_owned(),
         stale: false,
         state: row["state"].as_str().unwrap_or("unknown").to_owned(),
         exit_code: row["exitCode"]
@@ -293,9 +297,10 @@ impl ScheduledJobs {
         let mut sessions = HashMap::new();
         let mut errors = Vec::new();
         for route in ConfiguredRoute::enabled(&hosts) {
-            match list_sessions(route.route(), &self.home).await {
+            match list_sessions_with_chat(route.route(), &self.home).await {
                 Ok(terminal_sessions) => {
-                    for session in terminal_sessions {
+                    for (session, chat_session_id) in terminal_sessions {
+                        let placeholder = chat_session_id.is_some();
                         let key = format!("{}/{}", route.id, session.key);
                         sessions.insert(
                             key.clone(),
@@ -304,8 +309,13 @@ impl ScheduledJobs {
                                 id: session.id,
                                 stale: false,
                                 state: session.state.to_owned(),
-                                exit_code: session.exit_code,
-                                transport: "terminal".to_owned(),
+                                exit_code: if placeholder { None } else { session.exit_code },
+                                transport: if placeholder {
+                                    "chat-placeholder"
+                                } else {
+                                    "terminal"
+                                }
+                                .to_owned(),
                                 events: Vec::new(),
                             },
                         );
@@ -425,5 +435,7 @@ mod tests {
         assert!(observed_chat_session(&terminal).is_none());
         let missing = json!({"key": "h1/tmux:plain"});
         assert!(observed_chat_session(&missing).is_none());
+        let missing_id = json!({"key": "h1/tmux:plain", "transport": "chat"});
+        assert!(observed_chat_session(&missing_id).is_none());
     }
 }

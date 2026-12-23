@@ -2631,20 +2631,35 @@ async fn connection_session(
                     }
                     outcome = ledger.once(&device_id, &request, || async {
                         let Some(workspace) = workspace else {
-                            return Err("Scheduled retries require a writable workspace".into());
+                            return Err("Scheduled operations require a writable workspace".into());
                         };
-                        let [run_id] = request.args.as_slice() else {
-                            return Err("Scheduled retry requires one run id".into());
-                        };
-                        let Some(run_id) = run_id.as_str() else {
-                            return Err("Scheduled retry requires one run id".into());
+                        let reconcile = request.method == "scheduled:reconcile";
+                        let run_id = if reconcile {
+                            if !request.args.is_empty() {
+                                return Err("Scheduled reconcile takes no arguments".into());
+                            }
+                            None
+                        } else {
+                            let [run_id] = request.args.as_slice() else {
+                                return Err("Scheduled retry requires one run id".into());
+                            };
+                            let Some(run_id) = run_id.as_str() else {
+                                return Err("Scheduled retry requires one run id".into());
+                            };
+                            Some(run_id.to_owned())
                         };
                         let workspace = Arc::clone(workspace);
-                        let run_id = run_id.to_owned();
                         tokio::task::spawn_blocking(move || {
-                            ScheduledJobsEngine::default()
-                                .request_retry(&workspace, &run_id)
-                                .map_err(|error| error.to_string())?;
+                            let engine = ScheduledJobsEngine::default();
+                            if let Some(run_id) = run_id {
+                                engine
+                                    .request_retry(&workspace, &run_id)
+                                    .map_err(|error| error.to_string())?;
+                            } else {
+                                engine
+                                    .reconcile(&workspace)
+                                    .map_err(|error| error.to_string())?;
+                            }
                             let document = workspace.document().map_err(|error| error.to_string())?;
                             Ok::<Value, String>(document
                                 .get("scheduledState")
@@ -2653,7 +2668,7 @@ async fn connection_session(
                                 .unwrap_or_else(|| json!([])))
                         })
                         .await
-                        .map_err(|_| "Could not request scheduled retry".to_owned())?
+                        .map_err(|_| "Could not update scheduled jobs".to_owned())?
                         .map(Some)
                     }) => Some(outcome),
                 };

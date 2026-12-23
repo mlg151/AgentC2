@@ -26,6 +26,13 @@ fn cron_and_interval_next_schedule() {
     )
     .unwrap();
     assert_eq!(format_iso_ms(cron), "2028-02-29T00:00:00.000Z");
+
+    let impossible = Schedule::Cron {
+        expression: "0 0 31 2 *".to_string(),
+    };
+    assert!(next_schedule(&impossible, base).is_err());
+    // Non-ASCII milliseconds used to slice in the middle of a UTF-8 codepoint.
+    assert_eq!(parse_iso_ms("2026-01-01T00:00:00.ééZ"), None);
 }
 
 #[test]
@@ -45,6 +52,13 @@ fn validate_job_checks_host_and_preset() {
         schedule: Schedule::Interval { minutes: 15 },
     };
     assert!(validate_scheduled_job(&job, &hosts, &presets).is_ok());
+    let impossible = ScheduledJob {
+        schedule: Schedule::Cron {
+            expression: "0 0 31 2 *".to_string(),
+        },
+        ..job.clone()
+    };
+    assert!(validate_scheduled_job(&impossible, &hosts, &presets).is_err());
 
     let bad_host = ScheduledJob {
         host_id: "missing".to_string(),
@@ -553,6 +567,26 @@ fn rebase_preserves_scheduled_state_and_refuses_lost_uncertainty() {
         "uncertain"
     );
 
+    // Erasing only the safety fields from a recovered backup is also refused;
+    // restoring an empty-looking run must not clear the original lease/retry fence.
+    let mut erased = store.document().unwrap();
+    let run = erased["scheduledState"]["runs"][0].as_object_mut().unwrap();
+    run.remove("retryBlocked");
+    run.remove("launchLeaseUntil");
+    run.insert("retryRequested".to_string(), json!(true));
+    std::fs::write(
+        dir.path().join("workspace.json.bak"),
+        serde_json::to_vec(&erased).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(&path, b"{torn").unwrap();
+    let error = store.save_settings(&settings).unwrap_err();
+    assert!(error.to_string().contains("unresolved run"));
+    assert_eq!(
+        store.document().unwrap()["scheduledState"]["runs"][0]["retryBlocked"],
+        true
+    );
+
     // A replacement that silently drops the unresolved run is not a safe
     // rebase and cannot cause a fresh launch to be claimed.
     let mut external = store.document().unwrap();
@@ -563,6 +597,91 @@ fn rebase_preserves_scheduled_state_and_refuses_lost_uncertainty() {
     assert_eq!(
         store.document().unwrap()["scheduledState"]["runs"][0]["launchId"],
         json!(launch_id)
+    );
+
+    // A valid-looking but forged replacement cannot inject a retry or move the
+    // due clock while the original launch is unresolved.
+    let mut forged = store.document().unwrap();
+    forged["scheduledState"]["nextRuns"] = json!({"job-1": "2026-01-01T00:00:00.000Z"});
+    forged["scheduledState"]["runs"][0]
+        .as_object_mut()
+        .unwrap()
+        .insert("retryRequested".to_string(), json!(true));
+    std::fs::write(&path, serde_json::to_vec(&forged).unwrap()).unwrap();
+    let error = engine.reconcile_and_claim_due(&store, now).unwrap_err();
+    assert!(error.to_string().contains("unresolved run"));
+    assert_eq!(
+        store.document().unwrap()["scheduledState"]["runs"][0]["launchId"],
+        json!(launch_id)
+    );
+}
+
+#[test]
+fn missing_state_and_erased_backup_never_claim_a_fresh_launch() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("workspace.json");
+    let store = WorkspaceStore::open(&path).unwrap();
+    let mut settings = store.document().unwrap()["settings"].clone();
+    settings["scheduledJobs"] = json!([{
+        "id": "job-1", "name": "Nightly", "hostId": settings["hosts"][0]["id"],
+        "presetId": settings["presets"][0]["id"], "prompt": "Run tests",
+        "enabled": true, "schedule": { "type": "interval", "minutes": 1 }
+    }]);
+    store.save_settings(&settings).unwrap();
+    store
+        .commit_transaction(|document| {
+            document.as_object_mut().unwrap().remove("scheduledState");
+            Ok(())
+        })
+        .unwrap();
+
+    let now = parse_iso_ms("2026-01-01T01:00:00.000Z").unwrap();
+    let mut engine = ScheduledJobsEngine::default();
+    let error = engine.reconcile_and_claim_due(&store, now).unwrap_err();
+    assert!(error.to_string().contains("missing"));
+
+    // Simulate a torn main file and a backup whose scheduledState was erased.
+    let erased = store.document().unwrap();
+    drop(store);
+    std::fs::write(
+        dir.path().join("workspace.json.bak"),
+        serde_json::to_vec(&erased).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(&path, b"{torn").unwrap();
+    let store = WorkspaceStore::open(&path).unwrap();
+    let error = engine.reconcile_and_claim_due(&store, now).unwrap_err();
+    assert!(error.to_string().contains("missing"));
+    assert!(store.document().unwrap().get("scheduledState").is_none());
+}
+
+#[test]
+fn forged_retry_request_cannot_replay_a_completed_run() {
+    let dir = TempDir::new().unwrap();
+    let store = WorkspaceStore::open(&dir.path().join("workspace.json")).unwrap();
+    store
+        .commit_transaction(|document| {
+            document["scheduledState"] = json!({
+                "nextRuns": {}, "runs": [{
+                    "id": "done", "jobId": "job-1", "jobName": "Done", "hostId": "h1",
+                    "provider": "codex", "sessionKey": null, "status": "completed",
+                    "exitCode": 0, "startedAt": "2026-01-01T00:00:00.000Z",
+                    "finishedAt": "2026-01-01T00:00:01.000Z", "durationMs": 1000,
+                    "error": "", "launchId": "e".repeat(32), "retryRequested": true
+                }]
+            });
+            Ok(())
+        })
+        .unwrap();
+    let requested = ScheduledJobsEngine::default()
+        .take_retry_requests(&store, parse_iso_ms("2026-01-01T01:00:00.000Z").unwrap())
+        .unwrap();
+    assert!(requested.is_empty());
+    let document = store.document().unwrap();
+    assert_eq!(document["scheduledState"]["runs"][0]["status"], "completed");
+    assert_eq!(
+        document["scheduledState"]["runs"][0]["retryRequested"],
+        serde_json::Value::Null
     );
 }
 
@@ -662,6 +781,54 @@ fn observation_errors_are_per_run_and_do_not_block_other_completions() {
     );
     assert_eq!(document["scheduledState"]["runs"][1]["status"], "completed");
 
+    // A terminal-looking chat placeholder must not turn a failed chat roster
+    // read into a successful completion.
+    store
+        .commit_transaction(|document| {
+            document["scheduledState"]["runs"]
+                .as_array_mut()
+                .unwrap()
+                .push(run("placeholder", "h3", &"c".repeat(32)));
+            Ok(())
+        })
+        .unwrap();
+    let placeholder = ObservedSession {
+        key: "h3/tmux:placeholder".to_string(),
+        id: "placeholder".to_string(),
+        stale: false,
+        state: "exited".to_string(),
+        exit_code: Some(0),
+        transport: "chat-placeholder".to_string(),
+        events: vec![],
+    };
+    let finished = ScheduledJobsEngine::default()
+        .observe_with_errors(
+            &store,
+            &[placeholder],
+            &[ObservationError {
+                host_id: "h3".to_string(),
+                run_id: None,
+                message: "chat roster unavailable".to_string(),
+            }],
+            1_000,
+        )
+        .unwrap();
+    assert!(!finished.iter().any(|run| run.id == "placeholder"));
+    let document = store.document().unwrap();
+    let placeholder = document["scheduledState"]["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["id"] == "placeholder")
+        .unwrap();
+    assert_ne!(placeholder["status"], "completed");
+    assert!(
+        placeholder["error"]
+            .as_str()
+            .unwrap()
+            .contains("chat roster unavailable")
+    );
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -671,10 +838,18 @@ fn observation_errors_are_per_run_and_do_not_block_other_completions() {
         let log = AttentionLog::open(&attention_dir).unwrap();
         let completed: ScheduledRun =
             serde_json::from_value(document["scheduledState"]["runs"][1].clone()).unwrap();
+        let mut uncertain = completed.clone();
+        uncertain.status = ScheduledRunStatus::Uncertain;
+        uncertain.exit_code = None;
+        uncertain.finished_at = None;
+        uncertain.retry_blocked = Some(true);
+        record_attention(&log, std::slice::from_ref(&uncertain)).unwrap();
+        let first_id = log.load().unwrap().items[0].id.clone();
         record_attention(&log, std::slice::from_ref(&completed)).unwrap();
         record_attention(&log, std::slice::from_ref(&completed)).unwrap();
         let state = log.load().unwrap();
         assert_eq!(state.items.len(), 1);
+        assert_eq!(state.items[0].id, first_id);
         assert_eq!(state.items[0].signature, "scheduled:two");
         assert_eq!(state.items[0].kind, "completed");
     }

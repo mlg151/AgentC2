@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -231,7 +231,10 @@ pub fn validate_schedule(schedule: &Schedule) -> Result<Schedule, String> {
             Ok(Schedule::Interval { minutes: *minutes })
         }
         Schedule::Cron { expression } => {
-            let (fields, _) = parse_cron(expression)?;
+            let (fields, parsed) = parse_cron(expression)?;
+            // Reject calendar expressions that can never occur. Otherwise the
+            // scheduler accepts them and silently skips every advance.
+            next_cron(&parsed, 0)?;
             Ok(Schedule::Cron {
                 expression: fields.join(" "),
             })
@@ -292,7 +295,8 @@ pub fn parse_iso_ms(value: &str) -> Option<i64> {
         return None;
     }
     let (hms, millis) = if let Some((h, ms)) = time_part.split_once('.') {
-        let ms_padded = format!("{:0<3}", &ms[..ms.len().min(3)]);
+        let ms = ms.chars().take(3).collect::<String>();
+        let ms_padded = format!("{:0<3}", ms);
         (h, ms_padded.parse::<i64>().ok()?)
     } else {
         (time_part, 0)
@@ -312,51 +316,59 @@ pub fn parse_iso_ms(value: &str) -> Option<i64> {
     Some((days * 86_400 + hour * 3600 + minute * 60 + second) * 1000 + millis)
 }
 
-pub fn next_schedule(schedule: &Schedule, after_ms: i64) -> Result<i64, String> {
-    let validated = validate_schedule(schedule)?;
-    match validated {
-        Schedule::Interval { minutes } => Ok(after_ms + i64::from(minutes) * MINUTE_MS),
-        Schedule::Cron { expression } => {
-            let (_, [minutes, hours, days, months, weekdays]) = parse_cron(&expression)?;
-            let day_restricted = !days.1;
-            let weekday_restricted = !weekdays.1;
-            let start_ms = after_ms.div_euclid(MINUTE_MS) * MINUTE_MS + MINUTE_MS;
-            let first_day = start_ms.div_euclid(DAY_MS);
-            let mut allowed_hours: Vec<u32> = hours.0.into_iter().collect();
-            allowed_hours.sort_unstable();
-            let mut allowed_minutes: Vec<u32> = minutes.0.into_iter().collect();
-            allowed_minutes.sort_unstable();
+fn next_cron(fields: &CronFields, after_ms: i64) -> Result<i64, String> {
+    let [minutes, hours, days, months, weekdays] = fields;
+    let day_restricted = !days.1;
+    let weekday_restricted = !weekdays.1;
+    let start_ms = after_ms.div_euclid(MINUTE_MS) * MINUTE_MS + MINUTE_MS;
+    let first_day = start_ms.div_euclid(DAY_MS);
+    let mut allowed_hours: Vec<u32> = hours.0.iter().copied().collect();
+    allowed_hours.sort_unstable();
+    let mut allowed_minutes: Vec<u32> = minutes.0.iter().copied().collect();
+    allowed_minutes.sort_unstable();
 
-            for index in 0..=146_097i64 {
-                let day_num = first_day + index;
-                let (_, month, day) = civil_from_days(day_num);
-                if !months.0.contains(&month) {
-                    continue;
-                }
-                // 1970-01-01 was Thursday (4)
-                let weekday = ((day_num + 4).rem_euclid(7)) as u32;
-                let day_matches = days.0.contains(&day);
-                let weekday_matches = weekdays.0.contains(&weekday);
-                let calendar_day = if day_restricted && weekday_restricted {
-                    day_matches || weekday_matches
-                } else {
-                    day_matches && weekday_matches
-                };
-                if !calendar_day {
-                    continue;
-                }
-                for &hour in &allowed_hours {
-                    for &minute in &allowed_minutes {
-                        let candidate = day_num * DAY_MS
-                            + i64::from(hour) * 3_600_000
-                            + i64::from(minute) * MINUTE_MS;
-                        if candidate >= start_ms {
-                            return Ok(candidate);
-                        }
-                    }
+    for index in 0..=146_097i64 {
+        let day_num = first_day + index;
+        let (_, month, day) = civil_from_days(day_num);
+        if !months.0.contains(&month) {
+            continue;
+        }
+        // 1970-01-01 was Thursday (4)
+        let weekday = ((day_num + 4).rem_euclid(7)) as u32;
+        let day_matches = days.0.contains(&day);
+        let weekday_matches = weekdays.0.contains(&weekday);
+        let calendar_day = if day_restricted && weekday_restricted {
+            day_matches || weekday_matches
+        } else {
+            day_matches && weekday_matches
+        };
+        if !calendar_day {
+            continue;
+        }
+        for &hour in &allowed_hours {
+            for &minute in &allowed_minutes {
+                let candidate =
+                    day_num * DAY_MS + i64::from(hour) * 3_600_000 + i64::from(minute) * MINUTE_MS;
+                if candidate >= start_ms {
+                    return Ok(candidate);
                 }
             }
-            Err("Cron expression has no occurrence in the next 400 years".to_string())
+        }
+    }
+    Err("Cron expression has no occurrence in the next 400 years".to_string())
+}
+
+pub fn next_schedule(schedule: &Schedule, after_ms: i64) -> Result<i64, String> {
+    match schedule {
+        Schedule::Interval { minutes } => {
+            if !(1..=525_600).contains(minutes) {
+                return Err("Interval must be between 1 minute and one year".to_string());
+            }
+            Ok(after_ms + i64::from(*minutes) * MINUTE_MS)
+        }
+        Schedule::Cron { expression } => {
+            let (_, fields) = parse_cron(expression)?;
+            next_cron(&fields, after_ms)
         }
     }
 }
@@ -404,6 +416,7 @@ pub fn active_run(run: &ScheduledRun) -> bool {
 pub fn run_needs_recovery(run: &ScheduledRun) -> bool {
     active_run(run)
         || run.retry_blocked == Some(true)
+        || run.retry_requested == Some(true)
         || run.launch_lease_until.is_some()
         || run.launching == Some(true)
 }
@@ -498,6 +511,11 @@ pub fn validate_scheduled_state(state: ScheduledState) -> Result<ScheduledState,
         return Err("Invalid saved scheduled job state".to_string());
     }
     Ok(ScheduledState { next_runs, runs })
+}
+
+pub fn parse_scheduled_state(raw: &Value) -> Result<ScheduledState, String> {
+    let state = serde_json::from_value(raw.clone()).map_err(|error| error.to_string())?;
+    validate_scheduled_state(state)
 }
 
 pub fn managed_name_for_launch(launch_id: &str) -> String {
@@ -595,6 +613,30 @@ pub fn new_launch_id() -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+fn saved_scheduled_state(document: &Value) -> io::Result<ScheduledState> {
+    let raw = document.get("scheduledState").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Scheduled state is missing; refusing to launch or replay",
+        )
+    })?;
+    parse_scheduled_state(raw).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn schedulable_state(document: &Value, jobs: &[ScheduledJob]) -> io::Result<ScheduledState> {
+    match document.get("scheduledState") {
+        Some(raw) => parse_scheduled_state(raw)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
+        // A brand-new workspace has no work to replay. Configured jobs must
+        // have an explicit durable state before a fresh launch is allowed.
+        None if jobs.is_empty() => Ok(ScheduledState::default()),
+        None => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Scheduled state is missing; refusing to launch or replay",
+        )),
+    }
+}
+
 fn scheduled_configuration(
     document: &Value,
 ) -> io::Result<(Vec<ScheduledJob>, HashMap<String, String>)> {
@@ -690,21 +732,14 @@ impl ScheduledJobsEngine {
         let mut changed_for_migration = false;
 
         store.commit(|document| {
-            let raw_state = document
-                .get("scheduledState")
-                .cloned()
-                .unwrap_or_else(|| json!({"nextRuns": {}, "runs": []}));
-            let parsed_state: ScheduledState = serde_json::from_value(raw_state.clone())
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            let mut state = validate_scheduled_state(parsed_state)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let (jobs, presets) = scheduled_configuration(document)?;
+            let raw_state = document.get("scheduledState").cloned();
+            let mut state = schedulable_state(document, &jobs)?;
             let migrated_value = serde_json::to_value(&state)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            if migrated_value != raw_state {
+            if raw_state.as_ref() != Some(&migrated_value) {
                 changed_for_migration = true;
             }
-
-            let (jobs, presets) = scheduled_configuration(document)?;
 
             let job_ids: HashSet<String> = jobs.iter().map(|j| j.id.clone()).collect();
             let enabled_ids: HashSet<String> = jobs
@@ -722,10 +757,9 @@ impl ScheduledJobsEngine {
                     self.signatures.insert(job.id.clone(), sig);
                     state.next_runs.remove(&job.id);
                 }
-                if job.enabled
-                    && !state.next_runs.contains_key(&job.id)
-                    && let Ok(next_ms) = next_schedule(&job.schedule, now_ms)
-                {
+                if job.enabled && !state.next_runs.contains_key(&job.id) {
+                    let next_ms = next_schedule(&job.schedule, now_ms)
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
                     state
                         .next_runs
                         .insert(job.id.clone(), format_iso_ms(next_ms));
@@ -750,36 +784,36 @@ impl ScheduledJobsEngine {
                 {
                     continue;
                 }
-                if let Ok(after_next_ms) = next_schedule(&job.schedule, now_ms) {
-                    let provider = presets
-                        .get(&job.preset_id)
-                        .cloned()
-                        .unwrap_or_else(|| "codex".to_string());
-                    let run = ScheduledRun {
-                        id: Uuid::new_v4().to_string(),
-                        job_id: job.id.clone(),
-                        job_name: job.name.clone(),
-                        host_id: job.host_id.clone(),
-                        provider,
-                        session_key: None,
-                        status: ScheduledRunStatus::Running,
-                        exit_code: None,
-                        started_at: format_iso_ms(now_ms),
-                        finished_at: None,
-                        duration_ms: None,
-                        error: String::new(),
-                        launch_id: Some(new_launch_id()),
-                        retry_blocked: None,
-                        launching: Some(true),
-                        launch_lease_until: Some(format_iso_ms(now_ms + LAUNCH_LEASE_MS)),
-                        retry_requested: None,
-                    };
-                    state
-                        .next_runs
-                        .insert(job.id.clone(), format_iso_ms(after_next_ms));
-                    state.runs.insert(0, run.clone());
-                    claimed.push((job.clone(), run));
-                }
+                let after_next_ms = next_schedule(&job.schedule, now_ms)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                let provider = presets
+                    .get(&job.preset_id)
+                    .cloned()
+                    .unwrap_or_else(|| "codex".to_string());
+                let run = ScheduledRun {
+                    id: Uuid::new_v4().to_string(),
+                    job_id: job.id.clone(),
+                    job_name: job.name.clone(),
+                    host_id: job.host_id.clone(),
+                    provider,
+                    session_key: None,
+                    status: ScheduledRunStatus::Running,
+                    exit_code: None,
+                    started_at: format_iso_ms(now_ms),
+                    finished_at: None,
+                    duration_ms: None,
+                    error: String::new(),
+                    launch_id: Some(new_launch_id()),
+                    retry_blocked: None,
+                    launching: Some(true),
+                    launch_lease_until: Some(format_iso_ms(now_ms + LAUNCH_LEASE_MS)),
+                    retry_requested: None,
+                };
+                state
+                    .next_runs
+                    .insert(job.id.clone(), format_iso_ms(after_next_ms));
+                state.runs.insert(0, run.clone());
+                claimed.push((job.clone(), run));
             }
 
             state.runs = trim_runs(state.runs);
@@ -794,19 +828,25 @@ impl ScheduledJobsEngine {
         Ok(claimed)
     }
 
+    /// Validate the durable scheduled state without claiming due work or
+    /// consuming a retry. The companion has no launch runtime; reconciliation
+    /// here is therefore read-only and can never turn into a fresh launch.
+    pub fn reconcile(&self, store: &WorkspaceStore) -> io::Result<Vec<ScheduledRun>> {
+        let mut runs = Vec::new();
+        store.commit(|document| {
+            let (jobs, _) = scheduled_configuration(document)?;
+            runs = schedulable_state(document, &jobs)?.runs;
+            Ok(())
+        })?;
+        Ok(runs)
+    }
+
     /// Queue an explicit retry without changing the original launch identity.
     /// The desktop consumes the request in `run_once`; companion clients use the
     /// same durable request path rather than inventing a new launch ID.
     pub fn request_retry(&self, store: &WorkspaceStore, run_id: &str) -> io::Result<()> {
         store.commit(|document| {
-            let raw_state = document
-                .get("scheduledState")
-                .cloned()
-                .unwrap_or_else(|| json!({"nextRuns": {}, "runs": []}));
-            let parsed: ScheduledState = serde_json::from_value(raw_state)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            let mut state = validate_scheduled_state(parsed)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let mut state = saved_scheduled_state(document)?;
             let (jobs, _) = scheduled_configuration(document)?;
             let job = jobs
                 .iter()
@@ -866,17 +906,23 @@ impl ScheduledJobsEngine {
     ) -> io::Result<Vec<(ScheduledJob, ScheduledRun)>> {
         let mut requested = Vec::new();
         store.commit(|document| {
-            let raw_state = document
-                .get("scheduledState")
-                .cloned()
-                .unwrap_or_else(|| json!({"nextRuns": {}, "runs": []}));
-            let parsed: ScheduledState = serde_json::from_value(raw_state)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            let mut state = validate_scheduled_state(parsed)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             let (jobs, _) = scheduled_configuration(document)?;
+            let mut state = schedulable_state(document, &jobs)?;
             for run in &mut state.runs {
                 if run.retry_requested != Some(true) {
+                    continue;
+                }
+                if run.retry_blocked != Some(true)
+                    || !matches!(
+                        run.status,
+                        ScheduledRunStatus::Uncertain
+                            | ScheduledRunStatus::Unknown
+                            | ScheduledRunStatus::Failed
+                    )
+                {
+                    run.retry_requested = None;
+                    run.error =
+                        "Retry request is invalid for this run; retry was not launched".to_string();
                     continue;
                 }
                 let Some(job) = jobs.iter().find(|job| job.id == run.job_id && job.enabled) else {
@@ -923,14 +969,7 @@ impl ScheduledJobsEngine {
         now_ms: i64,
     ) -> io::Result<()> {
         store.commit(|document| {
-            let raw_state = document
-                .get("scheduledState")
-                .cloned()
-                .unwrap_or_else(|| json!({"nextRuns": {}, "runs": []}));
-            let parsed: ScheduledState = serde_json::from_value(raw_state)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            let mut state = validate_scheduled_state(parsed)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let mut state = saved_scheduled_state(document)?;
             for run in &mut state.runs {
                 if run.id == run_id && run.launching == Some(true) {
                     run.launch_lease_until = Some(format_iso_ms(now_ms + LAUNCH_LEASE_MS));
@@ -951,14 +990,7 @@ impl ScheduledJobsEngine {
         now_ms: i64,
     ) -> io::Result<()> {
         store.commit(|document| {
-            let raw_state = document
-                .get("scheduledState")
-                .cloned()
-                .unwrap_or_else(|| json!({"nextRuns": {}, "runs": []}));
-            let parsed: ScheduledState = serde_json::from_value(raw_state)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            let mut state = validate_scheduled_state(parsed)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let mut state = saved_scheduled_state(document)?;
             for run in &mut state.runs {
                 if run.id != run_id {
                     continue;
@@ -1013,14 +1045,7 @@ impl ScheduledJobsEngine {
         let fresh: Vec<&ObservedSession> = sessions.iter().filter(|s| !s.stale).collect();
 
         store.commit(|document| {
-            let raw_state = document
-                .get("scheduledState")
-                .cloned()
-                .unwrap_or_else(|| json!({"nextRuns": {}, "runs": []}));
-            let parsed: ScheduledState = serde_json::from_value(raw_state)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            let mut state = validate_scheduled_state(parsed)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let mut state = saved_scheduled_state(document)?;
 
             for run in &mut state.runs {
                 if !(active_run(run)
@@ -1045,12 +1070,15 @@ impl ScheduledJobsEngine {
                     None
                 };
 
-                if session.is_none()
-                    && let Some(error) = errors.iter().find(|error| {
-                        error.run_id.as_deref() == Some(run.id.as_str())
-                            || (error.run_id.is_none() && error.host_id == run.host_id)
-                    })
+                if let Some(error) = errors.iter().find(|error| {
+                    error.run_id.as_deref() == Some(run.id.as_str())
+                        || (error.run_id.is_none() && error.host_id == run.host_id)
+                }) && (session.is_none()
+                    || session.is_some_and(|session| session.transport != "chat"))
                 {
+                    // A terminal row can be only the chat placeholder. Never
+                    // let its exit status complete a run when the structured
+                    // chat observation failed.
                     run.error = format!("Observation failed: {}", error.message)
                         .chars()
                         .take(500)

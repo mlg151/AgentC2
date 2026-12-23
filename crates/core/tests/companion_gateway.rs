@@ -1499,6 +1499,16 @@ async fn phone_settings_save_shares_workspace_validation_and_ledger() {
             Ok(())
         })
         .unwrap();
+    let reconcile = send_request(
+        &mut socket,
+        json!({"id":"scheduled-reconcile", "method":"scheduled:reconcile", "args":[]}),
+    )
+    .await;
+    assert!(reconcile["result"].is_array());
+    assert_eq!(
+        store.document().unwrap()["scheduledState"]["runs"][0]["retryRequested"],
+        serde_json::Value::Null
+    );
     let retry = json!({"id":"scheduled-retry", "method":"scheduled:retry", "args":["run-1"]});
     let first = send_request(&mut socket, retry.clone()).await;
     assert_eq!(first["result"][0]["retryRequested"], true);

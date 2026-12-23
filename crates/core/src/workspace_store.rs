@@ -64,7 +64,7 @@ use std::{
 use serde_json::{Map, Value, json};
 
 use crate::scheduled_jobs::{
-    ScheduledJob, ScheduledRunStatus, ScheduledState, run_needs_recovery, validate_scheduled_job,
+    ScheduledJob, ScheduledState, parse_scheduled_state, run_needs_recovery, validate_scheduled_job,
 };
 use crate::workspace_snapshot::{
     WorkspaceSnapshot, read_workspace_with_limit, valid_id, valid_text,
@@ -187,48 +187,64 @@ fn settings_with_preserved_jobs(settings: &Value, existing: &Value) -> Value {
     next
 }
 
+fn initialize_scheduled_state_for_new_jobs(document: &mut Value, had_jobs: bool, settings: &Value) {
+    if !had_jobs
+        && document.get("scheduledState").is_none()
+        && settings
+            .get("scheduledJobs")
+            .and_then(Value::as_array)
+            .is_some_and(|jobs| !jobs.is_empty())
+    {
+        // Explicitly adding the first job is the migration boundary. A missing
+        // state with existing jobs is corruption and is never initialized here.
+        document["scheduledState"] = json!({"nextRuns": {}, "runs": []});
+    }
+}
+
 /// Deployed writers know nothing about `scheduledState`; an omitted section is
 /// therefore a writer limitation, not permission to erase an in-flight launch.
 /// If a replacement does contain the section, an unresolved launch must either
 /// survive unchanged or be explicitly resolved with the same launch identity.
 fn rebase_scheduled_state(prior: &Value, next: &mut Value) -> io::Result<()> {
-    let Some(prior_raw) = prior.get("scheduledState") else {
-        return Ok(());
-    };
-    if next.get("scheduledState").is_none() {
-        next["scheduledState"] = prior_raw.clone();
-        return Ok(());
-    }
-    let parse = |raw: &Value| {
-        serde_json::from_value::<ScheduledState>(raw.clone())
-            .map_err(|_| invalid_data("Invalid scheduled state during workspace rebase"))
-    };
-    let prior = parse(prior_raw)?;
-    let current = parse(next.get("scheduledState").expect("checked above"))?;
-    for old in prior.runs.iter().filter(|run| run_needs_recovery(run)) {
-        let Some(new) = current.runs.iter().find(|run| run.id == old.id) else {
+    let prior_raw = prior.get("scheduledState");
+    let next_raw = next.get("scheduledState");
+    match (prior_raw, next_raw) {
+        (None, Some(_)) => {
+            // A state appearing from an external writer is not evidence of a
+            // safe launch history. Never adopt a forged retry or due time.
             return Err(invalid_data(
-                "Scheduled state lost an unresolved run; refusing to rebase or replay it",
+                "Scheduled state appeared during workspace rebase; refusing to rebase or replay it",
             ));
-        };
-        let same_launch = new.launch_id == old.launch_id;
-        let explicitly_resolved = same_launch
-            && matches!(
-                new.status,
-                ScheduledRunStatus::Completed | ScheduledRunStatus::Failed
-            )
-            && new.retry_blocked != Some(true)
-            && new.launching != Some(true)
-            && new.launch_lease_until.is_none();
-        let unchanged_safety_state = same_launch
-            && new.status == old.status
-            && new.retry_blocked == old.retry_blocked
-            && new.launching == old.launching
-            && new.launch_lease_until == old.launch_lease_until;
-        if !explicitly_resolved && !unchanged_safety_state {
-            return Err(invalid_data(
-                "Scheduled state changed an unresolved launch; refusing to rebase or replay it",
-            ));
+        }
+        (None, None) => return Ok(()),
+        (Some(prior_raw), None) => {
+            // Deployed writers omit this section. Parse the known-good copy
+            // before restoring it so a corrupt prior generation cannot pass.
+            parse_scheduled_state(prior_raw)
+                .map_err(|_| invalid_data("Invalid scheduled state during workspace rebase"))?;
+            next["scheduledState"] = prior_raw.clone();
+            return Ok(());
+        }
+        (Some(prior_raw), Some(next_raw)) => {
+            let prior = parse_scheduled_state(prior_raw)
+                .map_err(|_| invalid_data("Invalid scheduled state during workspace rebase"))?;
+            let current = parse_scheduled_state(next_raw)
+                .map_err(|_| invalid_data("Invalid scheduled state during workspace rebase"))?;
+            let recovery = |state: &ScheduledState| {
+                let mut runs: Vec<_> = state
+                    .runs
+                    .iter()
+                    .filter(|run| run_needs_recovery(run))
+                    .cloned()
+                    .collect();
+                runs.sort_by(|a, b| a.id.cmp(&b.id));
+                runs
+            };
+            if prior.next_runs != current.next_runs || recovery(&prior) != recovery(&current) {
+                return Err(invalid_data(
+                    "Scheduled state changed or lost an unresolved run; refusing to rebase or replay it",
+                ));
+            }
         }
     }
     Ok(())
@@ -605,9 +621,14 @@ impl WorkspaceStore {
     pub fn save_settings(&self, settings: &Value) -> io::Result<()> {
         validate_settings(settings)?;
         self.commit(|document| {
+            let had_jobs = document["settings"]
+                .get("scheduledJobs")
+                .and_then(Value::as_array)
+                .is_some_and(|jobs| !jobs.is_empty());
             let next = settings_with_preserved_jobs(settings, &document["settings"]);
             validate_settings(&next)?;
             document["settings"] = next;
+            initialize_scheduled_state_for_new_jobs(document, had_jobs, settings);
             if document.get("onboardingComplete").is_some() {
                 document["onboardingComplete"] = json!(true);
             }
@@ -1101,10 +1122,15 @@ impl WorkspaceStore {
             if &document["settings"] != previous {
                 return Err(invalid_input("Workspace settings changed; preview again"));
             }
+            let had_jobs = document["settings"]
+                .get("scheduledJobs")
+                .and_then(Value::as_array)
+                .is_some_and(|jobs| !jobs.is_empty());
             let next = settings_with_preserved_jobs(settings, &document["settings"]);
             validate_settings(&next)?;
             retain_cached_units_for_settings(document, Some(previous), Some(&next));
             document["settings"] = next;
+            initialize_scheduled_state_for_new_jobs(document, had_jobs, settings);
             if document.get("onboardingComplete").is_some() {
                 document["onboardingComplete"] = json!(true);
             }
@@ -2054,6 +2080,7 @@ fn default_document() -> io::Result<Value> {
         "attentionCursors": {},
         "deletedSessions": [],
         "cleanupState": { "lastRuns": {}, "results": [] },
+        "scheduledState": { "nextRuns": {}, "runs": [] },
         "cachedUnits": {},
         "exercises": [],
         "flashResolved": [],
@@ -2661,6 +2688,10 @@ fn validate_document(document: &Value) -> io::Result<()> {
         && (!conflicts.is_object() || conflicts.as_array().is_some())
     {
         return Err(invalid_data("Invalid OpOrder conflicts"));
+    }
+    if let Some(state) = document.get("scheduledState") {
+        parse_scheduled_state(state)
+            .map_err(|error| invalid_data(&format!("Invalid scheduled state: {error}")))?;
     }
     Ok(())
 }

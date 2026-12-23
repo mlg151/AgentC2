@@ -3,10 +3,12 @@ import { useEffect, useState } from 'react';
 import type { ScheduledJob, ScheduledRun, Session, Settings } from '../types';
 import { Modal } from './Modal';
 
+const validChatSessionId = (id?: string): id is string => typeof id === 'string' && id.length > 0;
+
 type ScheduledApi = {
   scheduledRuns?: () => Promise<ScheduledRun[]>;
   scheduledRetry?: (runId: string) => Promise<ScheduledRun[]>;
-  scheduledReconcile?: (runId: string) => Promise<ScheduledRun[]>;
+  scheduledReconcile?: () => Promise<ScheduledRun[]>;
   openChat?: (sessionId: string, hostId: string) => Promise<unknown>;
 };
 
@@ -47,17 +49,32 @@ export function ScheduledJobsDialog({ settings, sessions, onSave, onClose, onOpe
     finally { setBusy(false); }
   }
   async function openOutput(session: Session) {
-    if (session.transport === 'chat' && api?.openChat) {
-      await api.openChat(session.chatSessionId || session.id, session.hostId);
+    if (session.transport === 'chat') {
+      if (!validChatSessionId(session.chatSessionId)) {
+        setError('Chat session ID is unavailable; refresh sessions before opening output');
+        return;
+      }
+      if (api?.openChat) {
+        await api.openChat(session.chatSessionId, session.hostId);
+      } else {
+        onOpenOutput(session.key, session);
+      }
     } else {
       onOpenOutput(session.key, session);
     }
   }
   async function retry(run: ScheduledRun) {
-    const action = api?.scheduledRetry || api?.scheduledReconcile;
+    const retryRequest = api?.scheduledRetry;
+    const reconcile = api?.scheduledReconcile;
+    const action = retryRequest ? () => retryRequest(run.id) : reconcile ? () => reconcile() : null;
     if (!action) { setError('Open AgentC2 as a desktop app to retry an uncertain run'); return; }
     setBusy(true); setError(''); setSaved('');
-    try { setRuns(await action(run.id)); setSaved('Retry requested with the original launch identity; reconciliation will never create a fresh launch ID.'); }
+    try {
+      setRuns(await action());
+      setSaved(retryRequest
+        ? 'Retry requested with the original launch identity; reconciliation will never create a fresh launch ID.'
+        : 'Scheduled state reconciled; no retry was requested');
+    }
     catch (cause) { setError(String(cause)); }
     finally { setBusy(false); }
   }
