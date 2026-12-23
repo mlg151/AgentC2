@@ -154,6 +154,85 @@ fn apply_usage_history(session: &mut Value, history: &Value) {
         .cloned()
         .unwrap_or_default();
     session["usageSamples"] = Value::Array(merge_usage_samples(&explicit, &history_samples));
+    if let Some(clean) = rate_limit(history.get("rateLimit").cloned()) {
+        if session.get("telemetry").is_some_and(Value::is_object) {
+            session["telemetry"]["rateLimit"] = clean.clone();
+        }
+        session["rateLimit"] = clean;
+    }
+}
+
+fn reconcile_sessions(sessions: Vec<Value>) -> Vec<Value> {
+    let mut result: Vec<Value> = Vec::new();
+    let mut positions: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+    for incoming in sessions {
+        let identity = match (
+            incoming.get("hostId").and_then(Value::as_str),
+            incoming.get("provider").and_then(Value::as_str),
+            incoming.get("providerSessionId").and_then(Value::as_str),
+        ) {
+            (Some(host), Some(provider), Some(id))
+                if !host.is_empty() && !provider.is_empty() && !id.is_empty() =>
+            {
+                Some((host.to_owned(), provider.to_owned(), id.to_owned()))
+            }
+            _ => None,
+        };
+        let Some(identity) = identity else {
+            result.push(incoming);
+            continue;
+        };
+        if let Some(index) = positions.get(&identity).copied() {
+            let existing: &mut Value = &mut result[index];
+            let existing_samples = existing
+                .get("usageSamples")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let incoming_samples = incoming
+                .get("usageSamples")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let samples = merge_usage_samples(&existing_samples, &incoming_samples);
+            let partial = existing.get("partial").and_then(Value::as_bool) == Some(true)
+                || incoming.get("partial").and_then(Value::as_bool) == Some(true);
+            let existing_rate = existing.get("rateLimit").cloned().unwrap_or(Value::Null);
+            let incoming_rate = incoming.get("rateLimit").cloned().unwrap_or(Value::Null);
+            let rate_limit = if existing_rate.get("limited").and_then(Value::as_bool) == Some(true)
+            {
+                existing_rate
+            } else {
+                incoming_rate
+            };
+            let known_cwd = |value: &Value| value.as_str().is_some_and(|cwd| !cwd.is_empty());
+            let existing_cwd = existing.get("launchCwd").cloned().unwrap_or(Value::Null);
+            let incoming_cwd = incoming.get("launchCwd").cloned().unwrap_or(Value::Null);
+            let cwd_conflict = known_cwd(&existing_cwd)
+                && known_cwd(&incoming_cwd)
+                && existing_cwd != incoming_cwd;
+            let launch_cwd = if cwd_conflict {
+                Value::Null
+            } else if known_cwd(&incoming_cwd) {
+                incoming_cwd
+            } else {
+                existing_cwd
+            };
+            if incoming.get("transport").and_then(Value::as_str) == Some("chat")
+                && existing.get("transport").and_then(Value::as_str) != Some("chat")
+            {
+                *existing = incoming;
+            }
+            existing["usageSamples"] = Value::Array(samples);
+            existing["launchCwd"] = launch_cwd;
+            existing["partial"] = Value::Bool(partial || cwd_conflict);
+            existing["rateLimit"] = rate_limit;
+        } else {
+            positions.insert(identity, result.len());
+            result.push(incoming);
+        }
+    }
+    result
 }
 
 fn usage_sample(value: &Value, provider: &str) -> Option<Value> {
@@ -198,6 +277,11 @@ fn usage_sample(value: &Value, provider: &str) -> Option<Value> {
 /// event payloads are never copied into the IPC response.
 fn whitelist_session(host_id: &str, host_name: &str, session: &Value) -> Option<Value> {
     let provider = text(session.get("provider"), 200)?;
+    let provider_session_id = telemetry_identity(session).map(|(_, id)| id);
+    let launch_cwd = session
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|cwd| cwd.len() <= 4096 && (cwd.is_empty() || cwd.starts_with('/')));
     let key = text(session.get("key"), 300)?;
     let key = if key.starts_with(&format!("{host_id}/")) {
         key
@@ -219,6 +303,10 @@ fn whitelist_session(host_id: &str, host_name: &str, session: &Value) -> Option<
         partial = true;
     }
     let transport = text(session.get("transport"), 40).unwrap_or_else(|| "unknown".to_owned());
+    let roe_profile = session
+        .get("roeProfile")
+        .and_then(Value::as_str)
+        .filter(|profile| matches!(*profile, "full" | "gated" | "provider-default"));
     let rate_limit = if transport == "chat" {
         let events = session
             .get("events")
@@ -241,8 +329,10 @@ fn whitelist_session(host_id: &str, host_name: &str, session: &Value) -> Option<
         "hostName": host_name,
         "provider": provider,
         "cwd": text(session.get("cwd"), 500),
+        "launchCwd": launch_cwd.map_or(Value::Null, |cwd| json!(cwd)),
         "transport": transport,
-        "providerSessionId": text(session.get("providerSessionId"), 200),
+        "roeProfile": roe_profile.map_or(Value::Null, |profile| json!(profile)),
+        "providerSessionId": provider_session_id.map_or(Value::Null, |id| json!(id)),
         "chatSessionId": text(session.get("chatSessionId"), 200),
         "route": launch_route(session.get("route")),
         "usageSamples": samples,
@@ -251,10 +341,19 @@ fn whitelist_session(host_id: &str, host_name: &str, session: &Value) -> Option<
     }))
 }
 
+fn inventory_payload(local: bool) -> Value {
+    json!({
+        "action": "inventory",
+        "localHost": local,
+        "sourceDigest": super::chat_connect::worker_digest(),
+    })
+}
+
 #[tauri::command]
 pub(super) async fn telemetry_snapshot(
     workspace: tauri::State<'_, Option<WorkspaceHandle>>,
 ) -> Result<Value, String> {
+    let read_only = matches!(workspace.inner(), Some(WorkspaceHandle::Snapshot(_)));
     let snapshot = match workspace.inner() {
         Some(WorkspaceHandle::Snapshot(snapshot)) => {
             serde_json::to_value(snapshot).map_err(|_| "Workspace snapshot unavailable")?
@@ -266,12 +365,17 @@ pub(super) async fn telemetry_snapshot(
         None => return Ok(json!({"sessions": [], "metadata": {}, "partial": false})),
     };
     let metadata = metadata_projects(snapshot.get("metadata"));
+    if read_only {
+        // Cached snapshot routes are historical data, never live host authority.
+        return Ok(json!({"sessions": [], "metadata": metadata, "partial": true}));
+    }
     let hosts = snapshot
         .get("settings")
         .and_then(|settings| settings.get("hosts"))
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    #[cfg(not(windows))]
     let local_home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let mut sessions = Vec::new();
     let mut partial = false;
@@ -299,9 +403,9 @@ pub(super) async fn telemetry_snapshot(
                 port: u16::try_from(port).map_err(|_| "Invalid SSH port")?,
             }
         };
-        let payload = json!({"action": "inventory", "localHost": local});
+        let payload = inventory_payload(local);
         let invocation = if local {
-            agentc2_host::chat_remote::local_invocation(
+            agentc2_host::chat_remote::local_invocation_with_wsl(
                 &payload,
                 agentc2_host::chat_remote::cleanup_helper(),
             )
@@ -338,6 +442,9 @@ pub(super) async fn telemetry_snapshot(
                     let mut session = session.clone();
                     session["route"] = route.clone();
                     let non_chat = session.get("transport").and_then(Value::as_str) != Some("chat");
+                    // Windows inventory already ran in WSL; do not overwrite its
+                    // samples with provider logs under the native Windows HOME.
+                    #[cfg(not(windows))]
                     if local
                         && non_chat
                         && let (Some((provider, session_id)), Some(home)) =
@@ -350,6 +457,30 @@ pub(super) async fn telemetry_snapshot(
                         );
                         session["usageSamples"] = telemetry["usageSamples"].clone();
                         session["telemetry"] = telemetry;
+                    }
+                    #[cfg(windows)]
+                    if local
+                        && non_chat
+                        && let Some((provider, session_id)) = telemetry_identity(&session)
+                        && matches!(provider.as_str(), "codex" | "claude")
+                    {
+                        let history = tauri::async_runtime::spawn_blocking(move || {
+                            agentc2_host::telemetry_remote::local_history(&provider, &session_id)
+                        })
+                        .await;
+                        match history {
+                            Ok(Ok(reply)) => {
+                                apply_usage_history(&mut session, &reply);
+                                session["partial"] = json!(
+                                    session["partial"].as_bool() == Some(true)
+                                        || reply["partial"].as_bool() == Some(true)
+                                );
+                            }
+                            _ => {
+                                session["partial"] = Value::Bool(true);
+                                partial = true;
+                            }
+                        }
                     }
                     if !local && non_chat {
                         // Always fetch the Rust history for these rows. Legacy
@@ -424,7 +555,7 @@ pub(super) async fn telemetry_snapshot(
             Err(_) => partial = true,
         }
     }
-    Ok(json!({"sessions": sessions, "metadata": metadata, "partial": partial}))
+    Ok(json!({"sessions": reconcile_sessions(sessions), "metadata": metadata, "partial": partial}))
 }
 
 #[cfg(test)]
@@ -435,7 +566,7 @@ mod tests {
     fn whitelist_drops_arbitrary_fields_and_marks_overflow_unknown() {
         let session = json!({
             "key": "tmux:one", "provider": "codex", "cwd": "/fixture",
-            "transport": "chat", "providerSessionId": "native",
+            "transport": "chat", "providerSessionId": "native", "roeProfile": "gated",
             "usageSamples": [{"at":"2026-01-01T00:00:00Z", "totalTokens": f64::MAX,
                 "costUsd": f64::MAX, "transcript": "secret"}],
             "outputTail": "secret prompt", "events": [{"secret": "receipt"}],
@@ -443,6 +574,7 @@ mod tests {
                 "costUsd": f64::MAX, "transcript": "secret"}
         });
         let row = whitelist_session("host", "Host", &session).unwrap();
+        assert_eq!(row["roeProfile"], "gated");
         assert!(row.get("outputTail").is_none());
         assert!(row.get("events").is_none());
         assert_eq!(row["usageSamples"][0]["totalTokens"], Value::Null);
@@ -514,6 +646,120 @@ mod tests {
         assert_eq!(row["rateLimit"]["limited"], true);
         assert!(row["rateLimit"].get("detail").is_none());
         assert!(!row.to_string().contains("secret prompt"));
+    }
+
+    #[test]
+    fn inventory_authenticates_the_existing_worker_without_upgrade_permission() {
+        let payload = inventory_payload(true);
+        assert_eq!(
+            payload["sourceDigest"],
+            super::super::chat_connect::worker_digest()
+        );
+        assert!(payload.get("chatFiles").is_none());
+        assert!(payload.get("allowUpgrade").is_none());
+    }
+
+    #[test]
+    fn chat_and_provider_rows_are_reconciled_by_native_identity() {
+        let provider = whitelist_session(
+            "local",
+            "Local",
+            &json!({
+                "key":"codex:native", "provider":"codex", "id":"native", "cwd":"/fixture",
+                "kind":"conversation", "transport":"terminal", "partial":false,
+                "usageSamples":[{"at":"2026-01-01T00:00:00Z","model":"fixture","totalTokens":5}]
+            }),
+        )
+        .unwrap();
+        let chat = whitelist_session(
+            "local",
+            "Local",
+            &json!({
+                "key":"tmux:managed", "provider":"codex", "providerSessionId":"native", "cwd":"",
+                "transport":"chat", "partial":true,
+                "telemetry":{"rateLimit":{"limited":true,"confidence":"confirmed"}},
+                "usageSamples":[
+                    {"at":"2026-01-01T00:00:00Z","model":"fixture","totalTokens":5},
+                    {"at":"2026-01-02T00:00:00Z","model":"fixture","totalTokens":8}
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(provider["providerSessionId"], "native");
+        let rows = reconcile_sessions(vec![provider, chat]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["transport"], "chat");
+        assert_eq!(rows[0]["launchCwd"], "/fixture");
+        assert_eq!(rows[0]["usageSamples"].as_array().unwrap().len(), 2);
+        assert_eq!(rows[0]["partial"], true);
+        assert_eq!(rows[0]["rateLimit"]["limited"], true);
+    }
+
+    #[test]
+    fn conflicting_launch_paths_disable_alternate_launch() {
+        let provider = whitelist_session(
+            "local",
+            "Local",
+            &json!({
+                "key":"codex:native", "provider":"codex", "id":"native", "cwd":"/one",
+                "kind":"conversation", "transport":"terminal"
+            }),
+        )
+        .unwrap();
+        let chat = whitelist_session(
+            "local",
+            "Local",
+            &json!({
+                "key":"tmux:managed", "provider":"codex", "providerSessionId":"native",
+                "cwd":"/two", "transport":"chat"
+            }),
+        )
+        .unwrap();
+        let rows = reconcile_sessions(vec![provider, chat]);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0]["launchCwd"].is_null());
+        assert_eq!(rows[0]["partial"], true);
+    }
+
+    #[test]
+    fn launch_path_is_exact_and_not_display_truncated() {
+        let session = json!({
+            "key":"codex:path", "provider":"codex", "transport":"chat", "cwd":"/fixture"
+        });
+        let row = whitelist_session("local", "Local", &session).unwrap();
+        assert_eq!(row["cwd"], "/fixture");
+        assert_eq!(row["launchCwd"], "/fixture");
+
+        let long = format!("/{}", "a".repeat(1000));
+        let session = json!({
+            "key":"codex:long", "provider":"codex", "transport":"chat", "cwd":long.clone()
+        });
+        let row = whitelist_session("local", "Local", &session).unwrap();
+        assert_eq!(row["cwd"].as_str().unwrap().len(), 500);
+        assert_eq!(row["launchCwd"], long);
+
+        let oversized = format!("/{}", "a".repeat(5000));
+        let session = json!({
+            "key":"codex:oversized", "provider":"codex", "transport":"chat", "cwd":oversized
+        });
+        let row = whitelist_session("local", "Local", &session).unwrap();
+        assert!(row["launchCwd"].is_null());
+    }
+
+    #[test]
+    fn rust_history_rate_limit_reaches_terminal_projection_safely() {
+        let mut session = json!({
+            "key":"tmux:plain", "provider":"terminal", "transport":"terminal",
+            "telemetry":{}
+        });
+        apply_usage_history(
+            &mut session,
+            &json!({"rateLimit":{"limited":true,"confidence":"confirmed","detail":"secret"}}),
+        );
+        let row = whitelist_session("local", "Local", &session).unwrap();
+        assert_eq!(row["rateLimit"]["limited"], true);
+        assert!(row["rateLimit"].get("detail").is_none());
+        assert!(!row.to_string().contains("secret"));
     }
 
     #[test]

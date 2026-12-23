@@ -482,15 +482,16 @@ pub fn parse_usage_headers(headers: Option<&Value>, status: Option<&Value>) -> O
                     );
                 }
             }
-            if parsed_status.is_none() {
-                if let Some(first_line) = raw.lines().next() {
-                    for token in first_line.split_whitespace() {
-                        if token.len() == 3 && token.bytes().all(|b| b.is_ascii_digit()) {
-                            if let Ok(code) = token.parse::<i64>() {
-                                parsed_status = Some(code);
-                                break;
-                            }
-                        }
+            if parsed_status.is_none()
+                && let Some(first_line) = raw.lines().next()
+            {
+                for token in first_line.split_whitespace() {
+                    if token.len() == 3
+                        && token.bytes().all(|b| b.is_ascii_digit())
+                        && let Ok(code) = token.parse::<i64>()
+                    {
+                        parsed_status = Some(code);
+                        break;
                     }
                 }
             }
@@ -607,10 +608,10 @@ pub fn rate_limit_from_items(items: &[Value]) -> Option<Value> {
                     &["headers", "responseHeaders"],
                 )
             });
-            if let Some(Value::Object(parsed)) = parse_usage_headers(headers, status) {
-                if parsed.get("limited").and_then(Value::as_bool) == Some(true) {
-                    latest = Some(parsed);
-                }
+            if let Some(Value::Object(parsed)) = parse_usage_headers(headers, status)
+                && parsed.get("limited").and_then(Value::as_bool) == Some(true)
+            {
+                latest = Some(parsed);
             }
             let failure = first_field(
                 Some(source),
@@ -631,6 +632,77 @@ pub fn rate_limit_from_items(items: &[Value]) -> Option<Value> {
         }
     }
     latest.map(Value::Object)
+}
+
+fn rate_limit_code(value: Option<&Value>) -> bool {
+    value.and_then(Value::as_str).is_some_and(|text| {
+        matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "429" | "rate_limit" | "rate-limit" | "api:rate_limit" | "provider api rate_limit"
+        )
+    })
+}
+
+fn rate_limit_text(value: Option<&Value>) -> bool {
+    value.and_then(Value::as_str).is_some_and(|text| {
+        let text = text.trim().to_ascii_lowercase();
+        if text.contains("not a rate limit") || text.contains("no rate limit") {
+            return false;
+        }
+        [
+            "rate limit",
+            "rate_limit",
+            "rate-limit",
+            "too many requests",
+            "http 429",
+            "http/1.1 429",
+            "http/2 429",
+            "status 429",
+            "status: 429",
+            "statuscode 429",
+            "statuscode: 429",
+            "status_code 429",
+        ]
+        .iter()
+        .any(|phrase| text.contains(phrase))
+    })
+}
+
+/// Classify raw v1 chat journal events before transcript filtering. Only the
+/// fixed alert envelope leaves the host; provider error and turn text does not.
+pub fn rate_limit_from_chat_events(items: &[Value]) -> Option<Value> {
+    let mut inferred = false;
+    for item in items {
+        let Some(kind) = item.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        let data = item.get("data").and_then(Value::as_object);
+        match kind {
+            "error" => {
+                if rate_limit_code(data.and_then(|data| data.get("code"))) {
+                    return Some(json!({"limited": true, "confidence": "confirmed"}));
+                }
+                inferred |= rate_limit_text(data.and_then(|data| data.get("message")));
+            }
+            "turn.completed"
+                if data
+                    .and_then(|data| data.get("outcome"))
+                    .and_then(Value::as_str)
+                    == Some("failed") =>
+            {
+                inferred |= rate_limit_text(data.and_then(|data| data.get("detail")));
+            }
+            _ => {}
+        }
+    }
+    if let Some(mut result) = rate_limit_from_items(items) {
+        result["confidence"] = json!(if inferred { "inferred" } else { "confirmed" });
+        Some(result)
+    } else if inferred {
+        Some(json!({"limited": true, "confidence": "inferred"}))
+    } else {
+        None
+    }
 }
 
 fn single_usage_sample(item: &Value, provider: &str) -> Option<Value> {
@@ -919,17 +991,15 @@ pub fn usage_samples(items: &[Value], provider: &str) -> (Vec<Value>, bool) {
         let Some(mut sample) = single_usage_sample(item, provider) else {
             continue;
         };
-        if kind == Some("assistant") {
-            if let Some(id) = item_map
+        if kind == Some("assistant")
+            && let Some(id) = item_map
                 .get("message")
                 .and_then(Value::as_object)
                 .and_then(|message| message.get("id"))
                 .and_then(Value::as_str)
-            {
-                if !seen_messages.insert(id.to_owned()) {
-                    continue;
-                }
-            }
+            && !seen_messages.insert(id.to_owned())
+        {
+            continue;
         }
         if kind == Some("event_msg") {
             if !has_last {

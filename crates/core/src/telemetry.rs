@@ -3,11 +3,14 @@
 //! Transcript bodies stay on the worker. This module only reduces the small
 //! metadata pages returned by a worker and marks incomplete evidence partial.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde_json::{Map, Value, json};
 
-pub const CHAT_USAGE_HISTORY_MAX_PAGES: usize = 4;
+pub const CHAT_USAGE_HISTORY_MAX_PAGES: usize = 7;
 pub const CHAT_USAGE_HISTORY_MAX_EVENTS: usize = 400;
 pub const CHAT_USAGE_HISTORY_MAX_BYTES: usize = 4 * 1024 * 1024;
+const SMALL_JOURNAL_PAGES: usize = 4;
 
 const MAX_TIMESTAMP_BYTES: usize = 100;
 const MAX_PROVIDER_CHARS: usize = 200;
@@ -20,6 +23,7 @@ pub struct UsageHistory {
     pub events: Vec<Value>,
     pub models: Map<String, Value>,
     pub complete: bool,
+    pub mixed_models: bool,
 }
 
 fn truthy(value: Option<&Value>) -> bool {
@@ -68,79 +72,254 @@ fn encoded_page(page: &Value) -> Option<usize> {
         .map(|bytes| bytes.len())
 }
 
-/// Read at most four 100-event pages, 400 events, and 4 MiB of canonical
-/// JSON pages. An overflowing page is discarded and the result is incomplete.
+fn validated_page(
+    page: &Value,
+    max_events: usize,
+    max_bytes: usize,
+) -> Option<(&Vec<Value>, usize)> {
+    let events = page.get("events").and_then(Value::as_array)?;
+    if events.len() > max_events || events.iter().any(|event| !event.is_object()) {
+        return None;
+    }
+    let bytes = encoded_page(page)?;
+    (bytes <= max_bytes).then_some((events, bytes))
+}
+
+fn merge_models(models: &mut Map<String, Value>, page: &Value) {
+    if let Some(page_models) = page.get("usageModels").and_then(Value::as_object) {
+        for (sequence, model) in page_models {
+            if sequence.is_empty()
+                || sequence.len() > 20
+                || !sequence.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                continue;
+            }
+            models.insert(sequence.clone(), model_value(Some(model)));
+        }
+    }
+}
+
+fn mixed_model_page(events: &[Value]) -> bool {
+    events.iter().any(|event| {
+        event.get("type").and_then(Value::as_str) == Some("provider.event")
+            && event
+                .get("data")
+                .and_then(|data| data.get("method"))
+                .and_then(Value::as_str)
+                == Some("claude/ResultMessage")
+            && event
+                .get("data")
+                .and_then(|data| data.get("payload"))
+                .and_then(|payload| payload.get("model_usage"))
+                .and_then(Value::as_object)
+                .is_some_and(|models| models.len() > 1)
+    })
+}
+
+fn absorb_page(
+    page: &Value,
+    max_events: usize,
+    max_bytes: usize,
+    raw_events: &mut BTreeMap<i64, Value>,
+    sequences: &mut BTreeSet<i64>,
+    models: &mut Map<String, Value>,
+    mixed_models: &mut bool,
+) -> Option<usize> {
+    let (page_events, page_bytes) = validated_page(page, max_events, max_bytes)?;
+    *mixed_models |= mixed_model_page(page_events);
+    let mut additions = Vec::new();
+    for event in page_events {
+        let sequence = event.get("sequence")?.as_i64()?;
+        if sequence < 0 {
+            return None;
+        }
+        additions.push((sequence, usage_event(event)));
+    }
+    for (sequence, clean) in additions {
+        sequences.insert(sequence);
+        if let Some(clean) = clean {
+            raw_events.insert(sequence, clean);
+        }
+    }
+    merge_models(models, page);
+    Some(page_bytes)
+}
+
+fn unknown_interval(sequence: i64) -> Value {
+    json!({
+        "sequence": sequence,
+        "type": "usage.updated",
+        "data": {
+            "inputTokens": null, "outputTokens": null,
+            "totalTokens": null, "costUsd": null
+        }
+    })
+}
+
+/// Read bounded pages without assuming that a byte-limited page advances by a
+/// full page. Incomplete reads use anchored tail/baseline/recent requests and
+/// explicit unknown intervals instead of silently losing the newest evidence.
 pub fn collect_usage_history<F, E>(latest: i64, mut fetch: F) -> Result<UsageHistory, E>
 where
-    F: FnMut(i64) -> Result<Value, E>,
+    F: FnMut(i64, u16) -> Result<Value, E>,
 {
-    let mut events = Vec::new();
-    let mut models = Map::new();
-    let mut after = 0;
-    let mut complete = true;
-    let mut pages = 0;
-    let mut event_count = 0;
-    let mut byte_count = 0;
-
-    loop {
-        if pages >= CHAT_USAGE_HISTORY_MAX_PAGES
-            || event_count >= CHAT_USAGE_HISTORY_MAX_EVENTS
-            || byte_count >= CHAT_USAGE_HISTORY_MAX_BYTES
-        {
-            complete = false;
-            break;
-        }
-        let page = fetch(after)?;
-        pages += 1;
-        let page_events = page.get("events").and_then(Value::as_array);
-        let overflow = page_events.is_none_or(|page_events| {
-            page_events.len() > CHAT_USAGE_HISTORY_MAX_EVENTS - event_count
-                || page_events.iter().any(|event| !event.is_object())
-        });
-        let page_bytes = if overflow {
-            None
-        } else {
-            encoded_page(&page).filter(|bytes| *bytes <= CHAT_USAGE_HISTORY_MAX_BYTES - byte_count)
-        };
-        let (Some(page_events), Some(page_bytes)) = (page_events, page_bytes) else {
-            complete = false;
-            break;
-        };
-        event_count += page_events.len();
-        byte_count += page_bytes;
-        events.extend(page_events.iter().filter_map(usage_event));
-        if let Some(page_models) = page.get("usageModels").and_then(Value::as_object) {
-            for (sequence, model) in page_models {
-                if sequence.is_empty()
-                    || sequence.len() > 20
-                    || !sequence.bytes().all(|byte| byte.is_ascii_digit())
-                {
-                    continue;
-                }
-                models.insert(sequence.clone(), model_value(Some(model)));
+    if latest <= CHAT_USAGE_HISTORY_MAX_EVENTS as i64 {
+        let mut events = Vec::new();
+        let mut models = Map::new();
+        let mut mixed_models = false;
+        let mut after = 0;
+        let mut complete = true;
+        let mut pages = 0;
+        let mut event_count = 0;
+        let mut byte_count = 0;
+        loop {
+            if pages >= SMALL_JOURNAL_PAGES
+                || event_count >= CHAT_USAGE_HISTORY_MAX_EVENTS
+                || byte_count >= CHAT_USAGE_HISTORY_MAX_BYTES
+            {
+                complete = false;
+                break;
             }
+            let page = fetch(after, 100)?;
+            pages += 1;
+            let Some((page_events, page_bytes)) = validated_page(
+                &page,
+                CHAT_USAGE_HISTORY_MAX_EVENTS - event_count,
+                CHAT_USAGE_HISTORY_MAX_BYTES - byte_count,
+            ) else {
+                complete = false;
+                break;
+            };
+            event_count += page_events.len();
+            byte_count += page_bytes;
+            events.extend(page_events.iter().filter_map(usage_event));
+            mixed_models |= mixed_model_page(page_events);
+            merge_models(&mut models, &page);
+            complete &= !truthy(page.get("truncated"))
+                && page.get("retainedFrom").and_then(Value::as_f64) == Some(1.0);
+            let cursor = page.get("cursor").and_then(Value::as_i64).unwrap_or(after);
+            if cursor < after {
+                complete = false;
+                break;
+            }
+            if cursor >= latest || !truthy(page.get("hasMore")) {
+                complete &= cursor >= latest;
+                break;
+            }
+            if cursor == after {
+                complete = false;
+                break;
+            }
+            after = cursor;
         }
-        complete &= !truthy(page.get("truncated"))
-            && page.get("retainedFrom").and_then(Value::as_f64) == Some(1.0);
-        let cursor = page.get("cursor").and_then(Value::as_i64).unwrap_or(after);
-        if cursor < after {
-            complete = false;
+        if complete {
+            return Ok(UsageHistory {
+                events,
+                models,
+                complete,
+                mixed_models,
+            });
+        }
+    }
+    let target = if latest > CHAT_USAGE_HISTORY_MAX_EVENTS as i64 {
+        latest - CHAT_USAGE_HISTORY_MAX_EVENTS as i64
+    } else {
+        0
+    };
+    anchored_history(latest, target, fetch)
+}
+
+fn anchored_history<F, E>(latest: i64, target: i64, mut fetch: F) -> Result<UsageHistory, E>
+where
+    F: FnMut(i64, u16) -> Result<Value, E>,
+{
+    let mut raw_events = BTreeMap::new();
+    let mut sequences = BTreeSet::new();
+    let mut models = Map::new();
+    let mut mixed_models = false;
+    let mut pages = 0;
+    let mut byte_count = 0;
+    let mut anchors = vec![
+        (latest.saturating_sub(2).max(0), 1_u16),
+        (latest.saturating_sub(1).max(0), 1_u16),
+        (target.saturating_sub(100).max(0), 100_u16),
+    ];
+    for block in 0_i64..4 {
+        let after = target + block * 100;
+        if after < latest {
+            anchors.push((after, (latest - after).min(100) as u16));
+        }
+    }
+    for (after, limit) in anchors {
+        if pages >= CHAT_USAGE_HISTORY_MAX_PAGES || byte_count >= CHAT_USAGE_HISTORY_MAX_BYTES {
             break;
         }
-        if cursor >= latest || !truthy(page.get("hasMore")) {
-            complete &= cursor >= latest;
-            break;
+        let page = fetch(after, limit)?;
+        pages += 1;
+        let Some(page_bytes) = absorb_page(
+            &page,
+            limit as usize,
+            CHAT_USAGE_HISTORY_MAX_BYTES - byte_count,
+            &mut raw_events,
+            &mut sequences,
+            &mut models,
+            &mut mixed_models,
+        ) else {
+            continue;
+        };
+        byte_count += page_bytes;
+    }
+
+    if sequences.is_empty() {
+        return Ok(UsageHistory {
+            events: Vec::new(),
+            models,
+            complete: false,
+            mixed_models,
+        });
+    }
+    let baseline = raw_events
+        .iter()
+        .filter(|(sequence, event)| **sequence <= target && event["type"] == "usage.updated")
+        .map(|(sequence, event)| (*sequence, event.clone()))
+        .next_back()
+        .filter(|(sequence, _)| (*sequence..=target).all(|sequence| sequences.contains(&sequence)));
+    let recent_start = target + 1;
+    let start = baseline
+        .as_ref()
+        .map_or(recent_start, |(sequence, _)| *sequence);
+    let mut events = Vec::new();
+    let mut in_gap = false;
+    for sequence in start..=latest {
+        if !sequences.contains(&sequence) {
+            if !in_gap {
+                events.push(unknown_interval(sequence));
+                in_gap = true;
+            }
+            continue;
         }
-        if cursor == after {
-            complete = false;
-            break;
+        in_gap = false;
+        let Some(clean) = raw_events.get(&sequence) else {
+            continue;
+        };
+        let is_baseline = baseline.as_ref().is_some_and(|(base, _)| *base == sequence);
+        let in_prefix = baseline.as_ref().is_some_and(|(base, _)| {
+            sequence >= *base && sequence <= target && clean["type"] == "session.updated"
+        });
+        if sequence < recent_start && !is_baseline && !in_prefix {
+            continue;
         }
-        after = cursor;
+        let mut clean = clean.clone();
+        if is_baseline {
+            clean["baseline"] = json!(true);
+        }
+        events.push(clean);
     }
     Ok(UsageHistory {
         events,
         models,
-        complete,
+        complete: false,
+        mixed_models,
     })
 }
 
@@ -266,7 +445,11 @@ pub fn chat_usage_samples(
     }
     let known_models = page.get("usageModels").and_then(Value::as_object);
     let initial_model = bounded_text(chat.get("model"), MAX_MODEL_CHARS);
+    let provider = bounded_text(chat.get("provider"), MAX_PROVIDER_CHARS).unwrap_or_default();
     let model_at = |event: &Value| {
+        if provider == "claude" && page.get("mixedModels").and_then(Value::as_bool) == Some(true) {
+            return json!("unknown");
+        }
         let sequence = event
             .get("sequence")
             .and_then(Value::as_i64)
@@ -275,6 +458,19 @@ pub fn chat_usage_samples(
             .and_then(|models| models.get(&sequence.to_string()))
             .map(|model| model_value(Some(model)));
         let previous_switch = switches.iter().rev().find(|(at, _)| *at < sequence);
+        if provider == "claude" {
+            if let Some(model) = known_model.as_ref().filter(|model| {
+                model.as_str() != Some("unknown")
+                    || previous_switch.is_some()
+                    || initial_model.is_none()
+            }) {
+                return model.clone();
+            }
+            if complete && let Some(model) = previous_switch {
+                return json!(model.1);
+            }
+            return json!("unknown");
+        }
         if let Some(model) = known_model.as_ref().filter(|model| {
             model.as_str() != Some("unknown")
                 || previous_switch.is_some()
@@ -285,10 +481,13 @@ pub fn chat_usage_samples(
         if let Some(model) = previous_switch {
             return json!(model.1);
         }
-        if let Some(model) = &initial_model {
+        if switches.is_empty()
+            && complete
+            && let Some(model) = &initial_model
+        {
             return json!(model);
         }
-        known_model.unwrap_or_else(|| json!("unknown"))
+        json!("unknown")
     };
 
     let mut previous = [None; 4];
@@ -296,6 +495,7 @@ pub fn chat_usage_samples(
     let mut partial = !complete;
     let mut samples = Vec::new();
     for (index, event) in usage_events.iter().enumerate() {
+        let baseline = index == 0 && event.get("baseline").and_then(Value::as_bool) == Some(true);
         let at = timestamp_text(event.get("timestamp"));
         if at.is_none() {
             partial = true;
@@ -315,8 +515,8 @@ pub fn chat_usage_samples(
             if baseline_unknown[metric_index] {
                 previous[metric_index] = Some(current);
                 baseline_unknown[metric_index] = false;
-                deltas[metric_index] = (index == 0 && complete).then_some(current);
-                if index != 0 || !complete {
+                deltas[metric_index] = (index == 0 && complete && !baseline).then_some(current);
+                if !baseline && (index != 0 || !complete) {
                     partial = true;
                 }
                 continue;

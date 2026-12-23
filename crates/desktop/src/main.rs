@@ -1798,7 +1798,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         target: target.clone(),
                         port: *port,
                     },
-                    ChatRoute::Local if cfg!(target_os = "linux") => chat_connect::ChatHost::Local,
+                    ChatRoute::Local if cfg!(any(target_os = "linux", windows)) => {
+                        chat_connect::ChatHost::Local
+                    }
                     ChatRoute::Local => return None,
                 };
                 Some(chat_connect::WorkerChatBackend::new(host))
@@ -2598,6 +2600,12 @@ mod tests {
             ))
             .unwrap()
         );
+        let telemetry = test::get_ipc_response(&main, request("telemetry_snapshot", local))
+            .unwrap()
+            .deserialize::<serde_json::Value>()
+            .unwrap();
+        assert_eq!(telemetry["sessions"].as_array().unwrap().len(), 0);
+        assert_eq!(telemetry["partial"], true);
         let chat = test::get_ipc_response(&main, request("chat_snapshot", local))
             .unwrap()
             .deserialize::<serde_json::Value>()

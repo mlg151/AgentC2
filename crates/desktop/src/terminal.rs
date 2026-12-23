@@ -759,6 +759,11 @@ pub(super) async fn launch_session(
     // directions: a launch cannot start while a cleanup batch is running,
     // and the guard releases on every exit path, including an early error.
     let settings = launch_settings(workspace)?;
+    if (request.host_id.is_some() || request.route.is_some())
+        && matches!(workspace, Some(crate::WorkspaceHandle::Snapshot(_)))
+    {
+        return Err("Targeted launches require the writable workspace store".into());
+    }
     let targeted = if request.host_id.is_some() || request.route.is_some() {
         Some(preview_for_request(
             preview,
@@ -2876,6 +2881,35 @@ mod tests {
         assert_eq!(
             result.err().as_deref(),
             Some("Launch preset belongs to a different host")
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_rejects_targeted_launch_before_route_resolution() {
+        let home = tempfile::tempdir().unwrap();
+        let preview = Preview::new(Startup::default(), home.path().to_owned());
+        let snapshot = agentc2_core::workspace_snapshot::WorkspaceSnapshot::parse(include_bytes!(
+            "../../../tests/fixtures/workspace-v1.json"
+        ))
+        .unwrap();
+        let request = crate::session_ops::CreateRequest {
+            host_id: Some("primary".into()),
+            provider: Some("codex".into()),
+            ..Default::default()
+        };
+        let result = launch_session(
+            &preview,
+            &Some(crate::WorkspaceHandle::Snapshot(snapshot)),
+            None,
+            request,
+            None,
+            || Ok(()),
+            false,
+        )
+        .await;
+        assert_eq!(
+            result.err().as_deref(),
+            Some("Targeted launches require the writable workspace store")
         );
     }
 

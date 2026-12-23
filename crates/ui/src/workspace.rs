@@ -311,6 +311,9 @@ pub(super) struct LaunchPresetOption {
     pub provider: String,
     pub cwd: String,
     pub instructions: String,
+    pub host_id: String,
+    pub command: String,
+    pub args: String,
 }
 
 impl Workspace {
@@ -346,6 +349,21 @@ impl Workspace {
                                 .to_owned(),
                             instructions: preset
                                 .get("instructions")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
+                            host_id: preset
+                                .get("hostId")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
+                            command: preset
+                                .get("command")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
+                            args: preset
+                                .get("args")
                                 .and_then(serde_json::Value::as_str)
                                 .unwrap_or_default()
                                 .to_owned(),

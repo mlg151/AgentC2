@@ -6,7 +6,8 @@ use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use super::telemetry::{
-    can_switch_preset, inventory_session_key, is_rate_limit_attention, telemetry_panel,
+    alternate_launch_request, can_switch_preset, inventory_session_key, is_rate_limit_attention,
+    telemetry_panel,
 };
 
 const RATE_LIMIT_DETAIL: &str =
@@ -33,6 +34,33 @@ fn attention_value(item: &crate::attention::AttentionItem) -> Value {
     })
 }
 
+fn alternate_preset_compatible(
+    session: &Value,
+    preset: &crate::workspace::LaunchPresetOption,
+) -> bool {
+    if session.get("transport").and_then(Value::as_str) != Some("chat")
+        || !matches!(
+            session.get("roeProfile").and_then(Value::as_str),
+            Some("full" | "gated" | "provider-default")
+        )
+    {
+        return false;
+    }
+    if !preset.host_id.is_empty()
+        && session.get("hostId").and_then(Value::as_str) != Some(preset.host_id.as_str())
+    {
+        return false;
+    }
+    let binary = match preset.provider.as_str() {
+        "codex" => "codex",
+        "claude" => "claude",
+        "opencode" => "opencode",
+        "antigravity" => "agy",
+        _ => return false,
+    };
+    preset.command == binary && preset.args.trim().is_empty()
+}
+
 /// Native telemetry center: read-only usage filters plus rate-limit inbox
 /// alerts. Switching starts a new managed session and never stops or resumes
 /// the source session. Terminal providers deliberately have no switch action.
@@ -47,9 +75,6 @@ pub fn telemetry_center(
     let metadata = RwSignal::new(json!({}));
     let partial = RwSignal::new(false);
     let refresh = Callback::new({
-        let sessions = sessions;
-        let metadata = metadata;
-        let partial = partial;
         move |()| {
             let load = load.clone();
             let load_inbox = load_inbox.clone();
@@ -126,7 +151,6 @@ pub fn telemetry_center(
 
     let target = RwSignal::new(Option::<Value>::None);
     let preset = RwSignal::new(String::new());
-    let account = RwSignal::new(String::new());
     let switch_status = RwSignal::new(String::new());
     let switch_busy = RwSignal::new(false);
     view! {
@@ -156,7 +180,7 @@ pub fn telemetry_center(
                                 on:click=move |_| {
                                     let presets = switch_workspace.with(|workspace| workspace.launch_presets());
                                     let provider = switch_session.get("provider").and_then(Value::as_str).unwrap_or("");
-                                    let selected = presets.iter().find(|preset| preset.provider == provider).map(|preset| preset.id.clone()).unwrap_or_default();
+                                    let selected = presets.iter().find(|preset| preset.provider == provider && alternate_preset_compatible(&switch_session, preset)).map(|preset| preset.id.clone()).unwrap_or_default();
                                     preset.set(selected);
                                     target.set(Some(switch_session.clone()));
                                     switch_status.set(String::new());
@@ -171,35 +195,29 @@ pub fn telemetry_center(
                 <p>"Start a separate managed session. The rate-limited source session is left running."</p>
                 <label>"Preset"
                     <select aria-label="Replacement preset" prop:value=move || preset.get() on:change=move |event| preset.set(event_target_value(&event))>
-                        {move || workspace.with(|workspace| workspace.launch_presets()).into_iter().map(|option| {
-                            view! { <option value=option.id>{option.label}</option> }
-                        }).collect_view()}
+                        {move || {
+                            let session = target.get().unwrap_or_else(|| json!({}));
+                            workspace.with(|workspace| workspace.launch_presets()).into_iter()
+                                .filter(|option| alternate_preset_compatible(&session, option))
+                                .map(|option| view! { <option value=option.id>{option.label}</option> })
+                                .collect_view()
+                        }}
                     </select>
-                </label>
-                <label>"Account / conversation ID (optional)"
-                    <input aria-label="Switch account conversation" type="text" maxlength="200" prop:value=move || account.get() on:input=move |event| account.set(event_target_value(&event)) />
                 </label>
                 <button type="button" disabled=move || switch_busy.get() on:click=move |_| {
                     let Some(session) = target.get() else { return };
                     let selected = preset.get_untracked();
-                    let provider = workspace.with(|workspace| workspace.launch_presets().into_iter().find(|option| option.id == selected).map(|option| option.provider)).unwrap_or_else(|| session.get("provider").and_then(Value::as_str).unwrap_or("terminal").to_owned());
-                    if provider == "terminal" || selected.is_empty() {
-                        switch_status.set("Choose a provider preset before switching.".into());
+                    let option = workspace.with(|workspace| workspace.launch_presets().into_iter().find(|option| option.id == selected));
+                    let Some(option) = option else {
+                        switch_status.set("Choose a compatible provider preset before switching.".into());
+                        return;
+                    };
+                    if !alternate_preset_compatible(&session, &option) {
+                        switch_status.set("This preset is incompatible with the source host or transport.".into());
                         return;
                     }
-                    let mut request = json!({
-                        "cwd": session.get("cwd").and_then(Value::as_str).unwrap_or(""),
-                        "provider": provider,
-                        "transport": "terminal",
-                        "hostId": session.get("hostId").cloned().unwrap_or(Value::Null),
-                        "route": session.get("route").cloned().unwrap_or(Value::Null),
-                        "title": format!("{} (alternate)", session.get("key").and_then(Value::as_str).unwrap_or("session")),
-                        "presetId": selected,
-                    });
-                    let conversation = account.get_untracked();
-                    if !conversation.is_empty() {
-                        request["conversationId"] = Value::String(conversation);
-                    }
+                    let provider = option.provider;
+                    let request = alternate_launch_request(&session, &provider, &selected);
                     switch_busy.set(true);
                     switch_status.set("Starting alternate session…".into());
                     let create = create.clone();

@@ -94,17 +94,35 @@ fn confirmed_process_exit_429_is_not_a_rate_limit() {
 
 #[test]
 fn non_terminal_fixture_can_switch_but_production_terminal_guard_stays_closed() {
-    let provider = json!({"key":"host/tmux:agent", "provider":"codex", "transport":"chat"});
+    let provider = json!({"key":"host/tmux:agent", "provider":"codex", "transport":"chat", "roeProfile":"gated", "launchCwd":"/fixture"});
     assert!(telemetry::can_switch_preset(&provider));
     for terminal in [
         json!({"key":"local/tmux:plain", "provider":"terminal", "transport":"terminal"}),
         json!({"key":"host/tmux:agent", "provider":"codex", "transport":"terminal"}),
         json!({"key":"host/tmux:agent", "provider":"codex", "transport":"unknown"}),
         json!({"key":"host/tmux:agent", "provider":"codex", "transport":"ssh"}),
+        json!({"key":"host/tmux:agent", "provider":"codex", "transport":"chat"}),
         json!({"key":"", "provider":"codex", "transport":"chat"}),
     ] {
         assert!(!telemetry::can_switch_preset(&terminal));
     }
+}
+
+#[test]
+fn alternate_launch_is_fresh_and_preserves_source_permissions() {
+    let session = json!({
+        "key":"host/tmux:agent", "hostId":"host", "route":{"kind":"local"},
+        "cwd":"/display/truncated", "launchCwd":"/exact/fixture", "provider":"codex", "transport":"chat", "roeProfile":"gated",
+        "conversationId":"source-resume", "providerSessionId":"native-session"
+    });
+    let request = telemetry::alternate_launch_request(&session, "claude", "preset-2");
+    assert!(request.get("conversationId").is_none());
+    assert!(request.get("providerSessionId").is_none());
+    assert_eq!(request["transport"], "chat");
+    assert_eq!(request["roeProfile"], "gated");
+    assert_eq!(request["presetId"], "preset-2");
+    assert_eq!(request["provider"], "claude");
+    assert_eq!(request["cwd"], "/exact/fixture");
 }
 
 #[test]

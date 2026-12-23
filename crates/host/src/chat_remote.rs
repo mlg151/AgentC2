@@ -85,6 +85,31 @@ pub fn local_invocation(payload: &Value, helper: &str) -> Invocation {
     build(payload, helper, None).expect("local invocation has no failure mode")
 }
 
+/// Run a local helper in the default WSL distribution on Windows, matching the
+/// deployed local command route. Other platforms keep the native invocation.
+pub fn local_invocation_with_wsl(payload: &Value, helper: &str) -> Invocation {
+    let invocation = local_invocation(payload, helper);
+    #[cfg(windows)]
+    {
+        let system = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let mut args = vec!["--exec".to_string(), "python3".to_string()];
+        args.extend(invocation.args);
+        Invocation {
+            binary: std::path::Path::new(&system)
+                .join("System32")
+                .join("wsl.exe")
+                .to_string_lossy()
+                .into_owned(),
+            args,
+            stdin: invocation.stdin,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        invocation
+    }
+}
+
 /// The SSH invocation: the deployed strict, non-interactive arguments plus
 /// the target and `python3 -`. The target is rejected when it could be read
 /// as an OpenSSH option or when the port is unusable.

@@ -147,7 +147,7 @@ pub(crate) fn worker_digest() -> &'static str {
 /// worker `chat_worker_connect` already established. `timeout` bounds the whole
 /// exchange. This compiles on every desktop OS: SSH reaches a Linux worker from
 /// any desktop, while the local worker's directory, socket, and lifecycle are
-/// the deployed Linux ones, so a local request is refused off Linux.
+/// the deployed Linux ones; Windows uses the default WSL distribution.
 fn chat_request(
     host: &ChatHost,
     request: Value,
@@ -168,9 +168,22 @@ fn chat_request(
                 .map_err(|error| error.to_string())?
         }
         ChatHost::Local => {
-            let local = cfg!(target_os = "linux")
-                .then(|| agentc2_host::chat_remote::local_invocation(&payload, helper()));
-            local.ok_or_else(|| "The local persistent chat worker requires Linux".to_string())?
+            let local = if cfg!(target_os = "linux") {
+                Some(agentc2_host::chat_remote::local_invocation(
+                    &payload,
+                    helper(),
+                ))
+            } else if cfg!(windows) {
+                Some(agentc2_host::chat_remote::local_invocation_with_wsl(
+                    &payload,
+                    helper(),
+                ))
+            } else {
+                None
+            };
+            local.ok_or_else(|| {
+                "The local persistent chat worker requires Linux or Windows WSL".to_string()
+            })?
         }
     };
     agentc2_host::chat_remote::run(&invocation, timeout, "Chat worker request failed", |_| {})
@@ -179,15 +192,28 @@ fn chat_request(
 
 fn usage_history_reply<F>(first: &Value, mut fetch: F) -> Result<Value, String>
 where
-    F: FnMut(i64) -> Result<Value, String>,
+    F: FnMut(i64, u16) -> Result<Value, String>,
 {
     let latest = first["latestCursor"]
         .as_i64()
         .ok_or_else(|| "Invalid chat cursor".to_string())?;
     let session = &first["session"];
-    let history = agentc2_core::telemetry::collect_usage_history(latest, &mut fetch)?;
+    let mut rate_limit = None;
+    let mut rate_limit_cursor = i64::MIN;
+    let history = agentc2_core::telemetry::collect_usage_history(latest, |after, limit| {
+        let page = fetch(after, limit)?;
+        let cursor = page.get("cursor").and_then(Value::as_i64).unwrap_or(after);
+        if let Some(events) = page.get("events").and_then(Value::as_array)
+            && let Some(found) = agentc2_host::telemetry::rate_limit_from_chat_events(events)
+            && cursor >= rate_limit_cursor
+        {
+            rate_limit = Some(found);
+            rate_limit_cursor = cursor;
+        }
+        Ok::<_, String>(page)
+    })?;
     let complete = history.complete;
-    let page = json!({"usageModels": history.models});
+    let page = json!({"usageModels": history.models, "mixedModels": history.mixed_models});
     let chat = json!({"provider": session["provider"], "model": session["model"]});
     let samples =
         agentc2_core::telemetry::chat_usage_samples(&history.events, &chat, &page, complete)
@@ -195,7 +221,7 @@ where
             .map(agentc2_core::telemetry::usage_sample_summary)
             .collect::<Vec<_>>();
     let partial = !complete || samples.iter().any(|sample| sample["partial"] == true);
-    Ok(json!({"usageSamples": samples, "partial": partial}))
+    Ok(json!({"usageSamples": samples, "partial": partial, "rateLimit": rate_limit}))
 }
 
 /// Reduce bounded worker journal pages to metadata-only usage samples. The
@@ -214,8 +240,8 @@ pub(super) fn usage_history(host: ChatHost, session_id: String) -> Result<Value,
         })
     };
     let first = chat_request(&host, request(0, 1), false, HELPER_TIMEOUT)?;
-    usage_history_reply(&first, |after| {
-        chat_request(&host, request(after, 100), false, HELPER_TIMEOUT)
+    usage_history_reply(&first, |after, limit| {
+        chat_request(&host, request(after, limit), false, HELPER_TIMEOUT)
     })
 }
 
@@ -437,21 +463,14 @@ pub(super) struct WorkerChatBackend {
     bootstrapped: AtomicBool,
 }
 
-/// The persistent local worker needs Linux. Other platforms still build this
-/// module for the SSH path, so the local arms report this instead of the
-/// Linux-only `agentc2_host::worker` surface.
-#[cfg(not(target_os = "linux"))]
+/// Other platforms still build this module for the SSH path, so the local arms
+/// report this instead of the Linux-only `agentc2_host::worker` surface.
+#[cfg(not(any(target_os = "linux", windows)))]
 fn local_unavailable() -> io::Error {
-    io::Error::other("The local persistent chat worker requires Linux")
+    io::Error::other("The local persistent chat worker requires Linux or Windows WSL")
 }
 
 impl WorkerChatBackend {
-    /// Non-Linux: there is no persistent local worker to establish.
-    #[cfg(not(target_os = "linux"))]
-    async fn established_local(&self) -> io::Result<PathBuf> {
-        Err(local_unavailable())
-    }
-
     pub(super) fn new(host: ChatHost) -> Arc<Self> {
         Arc::new(Self {
             host,
@@ -534,7 +553,12 @@ impl ChatBackend for WorkerChatBackend {
                     })
                     .await
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(windows)]
+                ChatHost::Local => {
+                    self.exchange(json!({"protocolVersion": 1, "action": "capabilities"}))
+                        .await
+                }
+                #[cfg(not(any(target_os = "linux", windows)))]
                 ChatHost::Local => Err(local_unavailable()),
                 ChatHost::Ssh { .. } => {
                     self.exchange(json!({"protocolVersion": 1, "action": "capabilities"}))
@@ -549,7 +573,12 @@ impl ChatBackend for WorkerChatBackend {
             match &self.host {
                 #[cfg(target_os = "linux")]
                 ChatHost::Local => self.local_call(Read::List).await,
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(windows)]
+                ChatHost::Local => {
+                    self.exchange(json!({"protocolVersion": 1, "action": "list"}))
+                        .await
+                }
+                #[cfg(not(any(target_os = "linux", windows)))]
                 ChatHost::Local => Err(local_unavailable()),
                 ChatHost::Ssh { .. } => {
                     self.exchange(json!({"protocolVersion": 1, "action": "list"}))
@@ -577,7 +606,18 @@ impl ChatBackend for WorkerChatBackend {
                     })
                     .await
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(windows)]
+                ChatHost::Local => {
+                    self.exchange(json!({
+                        "protocolVersion": 1,
+                        "action": "history",
+                        "sessionId": session_id,
+                        "after": after,
+                        "limit": limit,
+                    }))
+                    .await
+                }
+                #[cfg(not(any(target_os = "linux", windows)))]
                 ChatHost::Local => Err(local_unavailable()),
                 ChatHost::Ssh { .. } => {
                     self.exchange(json!({
@@ -615,7 +655,18 @@ impl ChatBackend for WorkerChatBackend {
                     })
                     .await
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(windows)]
+                ChatHost::Local => {
+                    self.exchange(json!({
+                        "protocolVersion": 1,
+                        "action": "rename",
+                        "sessionId": session_id,
+                        "managedName": managed_name,
+                        "title": title,
+                    }))
+                    .await
+                }
+                #[cfg(not(any(target_os = "linux", windows)))]
                 ChatHost::Local => Err(local_unavailable()),
                 ChatHost::Ssh { .. } => {
                     self.exchange(json!({
@@ -640,7 +691,14 @@ impl ChatBackend for WorkerChatBackend {
             match &self.host {
                 #[cfg(target_os = "linux")]
                 ChatHost::Local => self.local_submit(&command).await,
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(windows)]
+                ChatHost::Local => {
+                    self.exchange(
+                        json!({"protocolVersion": 1, "action": "command", "command": command}),
+                    )
+                    .await
+                }
+                #[cfg(not(any(target_os = "linux", windows)))]
                 ChatHost::Local => Err(local_unavailable()),
                 ChatHost::Ssh { .. } => {
                     self.exchange(
@@ -666,7 +724,14 @@ impl ChatBackend for WorkerChatBackend {
                     })
                     .await
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(windows)]
+                ChatHost::Local => {
+                    self.exchange(
+                        json!({"protocolVersion": 1, "action": "receipt", "commandId": command_id}),
+                    )
+                    .await
+                }
+                #[cfg(not(any(target_os = "linux", windows)))]
                 ChatHost::Local => Err(local_unavailable()),
                 ChatHost::Ssh { .. } => {
                     self.exchange(
@@ -692,7 +757,14 @@ impl ChatBackend for WorkerChatBackend {
                     })
                     .await
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(windows)]
+                ChatHost::Local => {
+                    self.exchange(
+                        json!({"protocolVersion": 1, "action": "prune", "sessionId": session_id}),
+                    )
+                    .await
+                }
+                #[cfg(not(any(target_os = "linux", windows)))]
                 ChatHost::Local => Err(local_unavailable()),
                 ChatHost::Ssh { .. } => {
                     self.exchange(
@@ -713,8 +785,9 @@ mod tests {
     fn usage_history_collects_bounded_ranges_without_transcript_text() {
         let first =
             json!({"latestCursor": 2, "session": {"provider": "codex", "model": "fixture-model"}});
-        let reply = usage_history_reply(&first, |after| {
+        let reply = usage_history_reply(&first, |after, limit| {
             assert_eq!(after, 0);
+            assert_eq!(limit, 100);
             Ok::<_, String>(json!({
                 "events": [
                     {"type":"message.completed", "sequence":1, "data":{"text":"secret prompt"}},
@@ -734,6 +807,28 @@ mod tests {
         assert_eq!(reply["usageSamples"][0]["model"], "fixture-model");
         assert_eq!(reply["partial"], false);
         assert!(!reply.to_string().contains("secret prompt"));
+    }
+
+    #[test]
+    fn usage_history_classifies_raw_rate_limits_without_transcript_text() {
+        let first =
+            json!({"latestCursor": 1, "session": {"provider": "codex", "model": "fixture-model"}});
+        let reply = usage_history_reply(&first, |after, limit| {
+            assert_eq!(after, 0);
+            assert_eq!(limit, 100);
+            Ok::<_, String>(json!({
+                "events": [{
+                    "type": "error", "sequence": 1,
+                    "data": {"code": "rate_limit", "message": "secret provider detail"}
+                }],
+                "cursor": 1, "latestCursor": 1, "hasMore": false,
+                "retainedFrom": 1, "truncated": false
+            }))
+        })
+        .unwrap();
+        assert_eq!(reply["rateLimit"]["limited"], true);
+        assert_eq!(reply["rateLimit"]["confidence"], "confirmed");
+        assert!(!reply.to_string().contains("secret provider detail"));
     }
 
     #[test]

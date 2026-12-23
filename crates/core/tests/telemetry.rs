@@ -9,9 +9,9 @@ fn page(events: Vec<Value>, cursor: i64, latest: i64, has_more: bool) -> Value {
 #[test]
 fn history_is_bounded_and_an_overflowing_page_is_discarded() {
     let calls = std::cell::Cell::new(0);
-    let history = collect_usage_history(1000, |after| {
+    let history = collect_usage_history(1000, |after, limit| {
         calls.set(calls.get() + 1);
-        let events = (1..=100)
+        let events = (1..=limit as i64)
             .map(|sequence| {
                 json!({
                     "sequence": after + sequence, "type": "usage.updated",
@@ -19,12 +19,114 @@ fn history_is_bounded_and_an_overflowing_page_is_discarded() {
                 })
             })
             .collect();
-        Ok::<_, ()>(page(events, after + 100, 1000, true))
+        Ok::<_, ()>(page(events, after + limit as i64, 1000, true))
     })
     .unwrap();
-    assert_eq!(calls.get(), 4);
+    assert_eq!(calls.get(), 7);
     assert!(!history.complete);
-    assert_eq!(history.events.len(), 400);
+    assert_eq!(history.events.len(), 401);
+    assert_eq!(history.events[0]["baseline"], true);
+    assert_eq!(history.events.last().unwrap()["sequence"], 1000);
+}
+
+#[test]
+fn recent_history_uses_the_preceding_baseline_for_later_usage() {
+    let history = collect_usage_history(500, |after, limit| {
+        assert!(limit == 1 || limit == 100);
+        let events = (1..=limit as i64)
+            .map(|offset| {
+                let sequence = after + offset;
+                if sequence == 100 || sequence == 500 {
+                    json!({
+                        "sequence": sequence, "type": "usage.updated",
+                        "timestamp": if sequence == 100 { "2026-01-01T00:00:00Z" } else { "2026-01-02T00:00:00Z" },
+                        "data": {"totalTokens": if sequence == 100 { 10 } else { 15 }}
+                    })
+                } else {
+                    json!({"sequence": sequence, "type": "message.completed", "data": {"text": "not usage"}})
+                }
+            })
+            .collect();
+        Ok::<_, ()>(page(events, after + limit as i64, 500, true))
+    })
+    .unwrap();
+    let samples = chat_usage_samples(
+        &history.events,
+        &json!({"provider":"codex", "model":"current-model"}),
+        &json!({"usageModels": history.models}),
+        history.complete,
+    );
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0]["totalTokens"], 5.0);
+    assert_eq!(samples[0]["at"], "2026-01-02T00:00:00Z");
+    assert_eq!(samples[0]["partial"], true);
+}
+
+#[test]
+fn recent_history_clamps_the_baseline_cursor_and_reads_the_tail() {
+    let history = collect_usage_history(450, |after, limit| {
+        assert!(after >= 0);
+        let events = (1..=limit as i64)
+            .map(|offset| {
+                let sequence = after + offset;
+                json!({
+                    "sequence": sequence, "type": "usage.updated",
+                    "timestamp": "2026-01-01T00:00:00Z", "data": {"totalTokens": sequence}
+                })
+            })
+            .collect();
+        Ok::<_, ()>(page(events, after + limit as i64, 450, true))
+    })
+    .unwrap();
+    assert_eq!(history.events.last().unwrap()["sequence"], 450);
+}
+
+#[test]
+fn byte_limited_pages_keep_the_tail_and_mark_unknown_gaps() {
+    let history = collect_usage_history(600, |after, limit| {
+        let count = (limit as i64).min(20);
+        let events = (1..=count)
+            .map(|offset| {
+                let sequence = after + offset;
+                json!({
+                    "sequence": sequence, "type": "usage.updated",
+                    "timestamp": format!("2026-01-01T00:{:02}:{:02}Z", (sequence / 60) % 60, sequence % 60),
+                    "data": {"totalTokens": sequence}
+                })
+            })
+            .collect();
+        Ok::<_, ()>(page(events, after + count, 600, true))
+    })
+    .unwrap();
+    assert!(history.events.iter().any(|event| event["sequence"] == 600));
+    let samples = chat_usage_samples(
+        &history.events,
+        &json!({"provider":"codex"}),
+        &json!({"usageModels": history.models}),
+        history.complete,
+    );
+    assert_eq!(samples.last().unwrap()["at"], "2026-01-01T00:10:00Z");
+    assert_eq!(samples.last().unwrap()["totalTokens"], 1.0);
+    assert!(samples.iter().all(|sample| sample["partial"] == true));
+}
+
+#[test]
+fn small_byte_limited_read_falls_back_to_the_tail() {
+    let history = collect_usage_history(5, |after, _| {
+        let sequence = after + 1;
+        Ok::<_, ()>(page(
+            vec![json!({
+                "sequence": sequence, "type": "usage.updated",
+                "timestamp": "2026-01-01T00:00:00Z", "data": {"totalTokens": sequence}
+            })],
+            sequence,
+            5,
+            true,
+        ))
+    })
+    .unwrap();
+    assert!(!history.complete);
+    assert_eq!(history.events.last().unwrap()["sequence"], 5);
 }
 
 #[test]
@@ -59,6 +161,44 @@ fn model_provenance_and_unknown_components_are_not_guessed() {
 }
 
 #[test]
+fn claude_usage_without_model_evidence_is_not_attributed_to_the_configured_model() {
+    let events = vec![
+        json!({"sequence":1,"type":"usage.updated","timestamp":"2026-01-01T00:00:00Z","data":{"totalTokens":10}}),
+        json!({"sequence":2,"type":"usage.updated","timestamp":"2026-01-01T00:01:00Z","data":{"totalTokens":20}}),
+    ];
+    let samples = chat_usage_samples(
+        &events,
+        &json!({"provider":"claude","model":"configured-model"}),
+        &json!({}),
+        true,
+    );
+    assert_eq!(samples.len(), 2);
+    assert!(samples.iter().all(|sample| sample["model"] == "unknown"));
+}
+
+#[test]
+fn mixed_claude_provider_usage_overrides_session_switch_labels() {
+    let events = vec![
+        json!({"sequence":1,"type":"session.updated","data":{"detail":"Model changed to fallback"}}),
+        json!({"sequence":2,"type":"usage.updated","timestamp":"2026-01-01T00:00:00Z","data":{"totalTokens":10}}),
+        json!({"sequence":3,"type":"provider.event","data":{"method":"claude/ResultMessage","payload":{"model_usage":{"one":{},"two":{}}}}}),
+        json!({"sequence":4,"type":"usage.updated","timestamp":"2026-01-01T00:01:00Z","data":{"totalTokens":20}}),
+    ];
+    let history =
+        collect_usage_history(4, |_, _| Ok::<_, ()>(page(events.clone(), 4, 4, false))).unwrap();
+    assert!(history.mixed_models);
+    let page = json!({"usageModels":history.models, "mixedModels":history.mixed_models});
+    let samples = chat_usage_samples(
+        &history.events,
+        &json!({"provider":"claude","model":"configured-model"}),
+        &page,
+        history.complete,
+    );
+    assert_eq!(samples.len(), 2);
+    assert!(samples.iter().all(|sample| sample["model"] == "unknown"));
+}
+
+#[test]
 fn session_model_provenance_covers_samples_before_a_later_switch() {
     let events = vec![
         json!({"sequence":1,"type":"usage.updated","timestamp":"2026-01-01T00:00:00Z","data":{"totalTokens":4}}),
@@ -71,8 +211,16 @@ fn session_model_provenance_covers_samples_before_a_later_switch() {
         &json!({"usageModels":{"1":null}}),
         true,
     );
-    assert_eq!(samples[0]["model"], "initial-model");
+    assert_eq!(samples[0]["model"], "unknown");
     assert_eq!(samples[1]["model"], "fallback");
+
+    let without_switch = chat_usage_samples(
+        &events[..1],
+        &json!({"provider":"codex","model":"initial-model"}),
+        &json!({"usageModels":{"1":null}}),
+        true,
+    );
+    assert_eq!(without_switch[0]["model"], "initial-model");
 }
 
 #[test]
@@ -86,7 +234,7 @@ fn history_collection_drops_arbitrary_and_oversized_fields() {
         "usageModels":{"1":{"secret":"model"}, "not-a-sequence":"secret"},
         "cursor":1, "latestCursor":1, "hasMore":false, "retainedFrom":1, "truncated":false
     });
-    let history = collect_usage_history(1, move |_| Ok::<_, ()>(raw.clone())).unwrap();
+    let history = collect_usage_history(1, move |_, _| Ok::<_, ()>(raw.clone())).unwrap();
     assert_eq!(history.events.len(), 1);
     let event = &history.events[0];
     assert!(event.get("receipt").is_none());
@@ -119,7 +267,7 @@ fn usage_samples_validate_and_bound_ipc_provenance() {
 
 #[test]
 fn malformed_history_page_marks_partial_without_returning_its_events() {
-    let history = collect_usage_history(2, |_| {
+    let history = collect_usage_history(2, |_, _| {
         Ok::<_, ()>(json!({
             "events": [null], "cursor": 1, "latestCursor": 2,
             "hasMore": true, "retainedFrom": 1, "truncated": false

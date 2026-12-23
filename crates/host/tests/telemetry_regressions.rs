@@ -142,3 +142,29 @@ fn unknown_token_components_are_null_and_output_is_bounded() {
     assert!(partial);
     assert!(samples.iter().all(|sample| sample["partial"] == true));
 }
+
+#[test]
+fn raw_v1_chat_rate_limits_are_classified_without_provider_text() {
+    let events = vec![json!({
+        "type":"error", "data":{"code":"rate_limit", "message":"secret provider detail"}
+    })];
+    let alert = agentc2_host::telemetry::rate_limit_from_chat_events(&events).unwrap();
+    assert_eq!(alert["limited"], true);
+    assert_eq!(alert["confidence"], "confirmed");
+    assert!(!alert.to_string().contains("secret provider detail"));
+
+    let events = vec![json!({
+        "type":"turn.completed",
+        "data":{"outcome":"failed", "detail":"Provider returned HTTP 429"}
+    })];
+    let alert = agentc2_host::telemetry::rate_limit_from_chat_events(&events).unwrap();
+    assert_eq!(alert["limited"], true);
+    assert_eq!(alert["confidence"], "inferred");
+    assert!(!alert.to_string().contains("Provider returned"));
+
+    let events = vec![json!({
+        "type":"error",
+        "data":{"code":"upstream_1429", "message":"request 1429 timed out"}
+    })];
+    assert!(agentc2_host::telemetry::rate_limit_from_chat_events(&events).is_none());
+}

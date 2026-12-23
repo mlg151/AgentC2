@@ -15,6 +15,7 @@ const desktopTelemetry = fs.readFileSync(path.join(root, 'crates/desktop/src/tel
 const telemetryRemote = fs.readFileSync(path.join(root, 'crates/host/src/telemetry_remote.rs'), 'utf8');
 const hostMain = fs.readFileSync(path.join(root, 'crates/host/src/main.rs'), 'utf8');
 const telemetryCenter = fs.readFileSync(path.join(root, 'crates/ui/src/telemetry_center.rs'), 'utf8');
+const uiTelemetry = fs.readFileSync(path.join(root, 'crates/ui/src/telemetry.rs'), 'utf8');
 const capabilities = JSON.parse(fs.readFileSync(path.join(root, 'crates/desktop/capabilities/terminal.json'), 'utf8'));
 for (const command of ['telemetry_snapshot']) {
   assert(main.includes(command), `${command} is not registered in Tauri`);
@@ -28,7 +29,13 @@ assert(desktopTelemetry.includes('usage_history'), 'Remote inventory must collec
 assert(desktopTelemetry.includes('telemetry_remote::history'), 'Non-chat SSH rows must use the Rust history entrypoint');
 assert(telemetryRemote.includes('provider_telemetry') && hostMain.includes('telemetry_remote::serve'), 'The SSH entrypoint must expose Rust provider history');
 assert(telemetryCenter.includes('load_inbox'), 'Telemetry refresh must reload attention alerts');
-assert(telemetryCenter.includes('"hostId"') && telemetryCenter.includes('"route"'), 'Alternate launches must retain the alert host route');
+assert(uiTelemetry.includes('"hostId"') && uiTelemetry.includes('"route"'), 'Alternate launches must retain the alert host route');
+assert(telemetryCenter.includes('alternate_launch_request'), 'Alternate launches must use the validated request builder');
+assert(!telemetryCenter.includes('conversationId'), 'Alternate launches must not resume an account conversation');
+assert(uiTelemetry.includes('roeProfile'), 'Alternate launches must preserve the source ROE profile');
+assert(uiTelemetry.includes('launchCwd'), 'Alternate launches must use the exact source path');
+assert(telemetryCenter.includes('alternate_preset_compatible'), 'Alternate presets must be filtered by source compatibility');
+assert(telemetryCenter.includes('host_id') && telemetryCenter.includes('args'), 'Preset host and command metadata must reach the picker');
 assert(!fs.existsSync(path.join(root, 'electron')), 'Telemetry must not use the Electron implementation');
 
 execFileSync(cargo, ['test', '-p', 'agentc2-core', 'attention::tests'], { cwd: root, stdio: 'inherit' });

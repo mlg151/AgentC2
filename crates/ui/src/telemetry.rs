@@ -387,6 +387,30 @@ pub fn inventory_session_key(session_key: &str, attention_key: &str) -> Option<S
         .then(|| session_key.to_owned())
 }
 
+/// Build a fresh configured-preset launch without an account resume ID. The
+/// source transport and explicit ROE profile are preserved for backend validation.
+pub fn alternate_launch_request(session: &Value, provider: &str, preset_id: &str) -> Value {
+    let mut request = json!({
+        "hostId": session.get("hostId").cloned().unwrap_or(Value::Null),
+        "route": session.get("route").cloned().unwrap_or(Value::Null),
+        "cwd": session
+            .get("launchCwd")
+            .and_then(Value::as_str)
+            .map_or_else(|| json!(""), |cwd| json!(cwd)),
+        "provider": provider,
+        "transport": session.get("transport").cloned().unwrap_or(Value::Null),
+        "title": format!(
+            "{} (alternate)",
+            session.get("key").and_then(Value::as_str).unwrap_or("session")
+        ),
+        "presetId": preset_id,
+    });
+    if let Some(profile) = session.get("roeProfile").and_then(Value::as_str) {
+        request["roeProfile"] = json!(profile);
+    }
+    request
+}
+
 /// A rate-limit alert may offer a fallback only for a real provider session.
 /// Plain terminal output is evidence to inspect, not permission to launch an
 /// agent preset or resume a conversation.
@@ -400,7 +424,18 @@ pub fn can_switch_preset(session: &Value) -> bool {
         .get("transport")
         .and_then(Value::as_str)
         .unwrap_or("");
-    !key.is_empty() && provider != "terminal" && !provider.is_empty() && transport == "chat"
+    !key.is_empty()
+        && provider != "terminal"
+        && !provider.is_empty()
+        && transport == "chat"
+        && session
+            .get("launchCwd")
+            .and_then(Value::as_str)
+            .is_some_and(|cwd| cwd.len() <= 4096 && (cwd.is_empty() || cwd.starts_with('/')))
+        && matches!(
+            session.get("roeProfile").and_then(Value::as_str),
+            Some("full" | "gated" | "provider-default")
+        )
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -439,7 +474,13 @@ pub fn telemetry_panel(
             <table class="token-cost-table"><thead><tr><th>"Host"</th><th>"Project"</th><th>"Provider / model"</th><th>"Tokens"</th><th>"Est. cost USD"</th><th>"Samples"</th></tr></thead>
                 <tbody>{move || rows().into_iter().map(|row| {
                     let metric = |key: &str| row.get(key).and_then(Value::as_f64).map_or_else(|| "unknown".to_owned(), |value| value.to_string());
-                    let partial = |key: &str| (row.get(key).and_then(Value::as_bool) == Some(true)).then_some(" · partial").unwrap_or("");
+                    let partial = |key: &str| {
+                        if row.get(key).and_then(Value::as_bool) == Some(true) {
+                            " · partial"
+                        } else {
+                            ""
+                        }
+                    };
                     view! {
                         <tr><td>{row["hostName"].as_str().unwrap_or("Unknown host").to_owned()}</td>
                             <td>{row["project"].as_str().unwrap_or("Ungrouped").to_owned()}</td>

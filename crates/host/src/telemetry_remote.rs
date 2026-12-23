@@ -14,6 +14,7 @@ pub const PROTOCOL: &str = "v1";
 
 const INPUT_LIMIT: usize = 4 * 1024;
 const UNAVAILABLE: &str = "SSH telemetry helper unavailable; install the matching agentc2-host on the configured host's PATH";
+const LOCAL_UNAVAILABLE: &str = "Local telemetry helper unavailable; install the matching agentc2-host in the default WSL distribution";
 
 fn invocation(target: &str, port: u16, payload: &Value) -> Result<Invocation, String> {
     if !agentc2_core::terminal::valid_ssh_target(target, port) {
@@ -52,17 +53,43 @@ fn invocation(target: &str, port: u16, payload: &Value) -> Result<Invocation, St
     })
 }
 
-/// Fetch one provider's bounded usage history from a remote Rust host entrypoint.
-pub fn history(target: &str, port: u16, provider: &str, session_id: &str) -> Result<Value, String> {
-    let payload = json!({"provider": provider, "sessionId": session_id});
-    let invocation = invocation(target, port, &payload)?;
-    let unavailable = |detail: &str| format!("{UNAVAILABLE}: {detail}");
-    let output = run_output(&invocation, Duration::from_secs(45), UNAVAILABLE, |_| {})
-        .map_err(|error| unavailable(&error.to_string()))?;
+fn local_invocation(payload: &Value) -> Result<Invocation, String> {
+    let stdin = serde_json::to_vec(payload).map_err(|error| error.to_string())?;
+    if stdin.len() > INPUT_LIMIT {
+        return Err("Local telemetry request exceeds the size limit".to_owned());
+    }
+    #[cfg(windows)]
+    {
+        let system = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        Ok(Invocation {
+            binary: std::path::Path::new(&system)
+                .join("System32")
+                .join("wsl.exe")
+                .to_string_lossy()
+                .into_owned(),
+            args: ["--exec", "agentc2-host", MODE, PROTOCOL]
+                .map(str::to_owned)
+                .to_vec(),
+            stdin,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(Invocation {
+            binary: "agentc2-host".to_owned(),
+            args: [MODE, PROTOCOL].map(str::to_owned).to_vec(),
+            stdin,
+        })
+    }
+}
+
+fn history_result(invocation: &Invocation, unavailable: &str) -> Result<Value, String> {
+    let output = run_output(invocation, Duration::from_secs(45), unavailable, |_| {})
+        .map_err(|error| format!("{unavailable}: {error}"))?;
     let response: Value =
-        serde_json::from_slice(&output).map_err(|_| unavailable("invalid response"))?;
+        serde_json::from_slice(&output).map_err(|_| format!("{unavailable}: invalid response"))?;
     if response["protocol"] != PROTOCOL {
-        return Err(unavailable("helper build or protocol mismatch"));
+        return Err(format!("{unavailable}: helper build or protocol mismatch"));
     }
     if let Some(error) = response["error"].as_str() {
         return Err(error.to_owned());
@@ -70,7 +97,22 @@ pub fn history(target: &str, port: u16, provider: &str, session_id: &str) -> Res
     response
         .get("result")
         .cloned()
-        .ok_or_else(|| unavailable("missing result"))
+        .ok_or_else(|| format!("{unavailable}: missing result"))
+}
+
+/// Fetch one provider's bounded usage history through the local host, using
+/// WSL on Windows so Linux provider files are never read through a Windows path.
+pub fn local_history(provider: &str, session_id: &str) -> Result<Value, String> {
+    let payload = json!({"provider": provider, "sessionId": session_id});
+    let invocation = local_invocation(&payload)?;
+    history_result(&invocation, LOCAL_UNAVAILABLE)
+}
+
+/// Fetch one provider's bounded usage history from a remote Rust host entrypoint.
+pub fn history(target: &str, port: u16, provider: &str, session_id: &str) -> Result<Value, String> {
+    let payload = json!({"provider": provider, "sessionId": session_id});
+    let invocation = invocation(target, port, &payload)?;
+    history_result(&invocation, UNAVAILABLE)
 }
 
 /// Linux host CLI entrypoint. The response contains metadata only; transcript
@@ -135,6 +177,21 @@ mod tests {
         );
         assert!(invocation("-oProxyCommand", 22, &payload).is_err());
         assert!(invocation("fixture-ci", 0, &payload).is_err());
+    }
+
+    #[test]
+    fn local_history_uses_the_platform_host_route() {
+        let payload = json!({"provider":"codex", "sessionId":"fixture"});
+        let built = local_invocation(&payload).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&built.stdin).unwrap(),
+            payload
+        );
+        assert_eq!(&built.args[built.args.len() - 2..], [MODE, PROTOCOL]);
+        #[cfg(windows)]
+        assert!(built.binary.to_ascii_lowercase().ends_with("wsl.exe"));
+        #[cfg(not(windows))]
+        assert_eq!(built.binary, "agentc2-host");
     }
 
     #[test]
