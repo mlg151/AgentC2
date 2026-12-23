@@ -12,6 +12,9 @@ mod chat_live;
 mod commands;
 mod history_search;
 mod host_resources;
+#[path = "../../core/src/mission_board.rs"]
+mod mission_board;
+mod mission_board_ui;
 mod overwatch;
 mod race;
 mod race_ui;
@@ -1067,6 +1070,9 @@ pub fn mount_situation_room(
     snapshots_json: String,
     live_chat: JsValue,
     worktree_api: JsValue,
+    load_board: Function,
+    launch_board: Function,
+    control_specops: Function,
 ) -> Result<(), JsValue> {
     // The worktree surface is optional here the same way it is in the
     // preview: a build without it keeps the drawer unavailable.
@@ -1118,6 +1124,9 @@ pub fn mount_situation_room(
             undock_overwatch,
             history,
             worktree,
+            load_board,
+            launch_board,
+            control_specops,
         };
         let room = situation_room::Room {
             situation: RwSignal::new(initial_situation),

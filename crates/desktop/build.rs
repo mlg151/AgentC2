@@ -91,6 +91,8 @@ fn main() {
             "specops_list",
             "specops_launch",
             "specops_control",
+            "mission_board_snapshot",
+            "mission_board_launch",
             "specops_configure",
             "worktree_list",
             "worktree_files",
