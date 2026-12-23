@@ -258,6 +258,13 @@ impl Output {
         }
         self.record_activity(bytes.len());
         let sequence = self.mirror.feed(bytes);
+        if self.mirror.needs_resnapshot() {
+            // The mirror dropped an over-limit incomplete control sequence.
+            // Disconnect subscribers so the existing poll path takes a fresh
+            // snapshot instead of accumulating chunks behind a partial one.
+            self.subscribers.clear();
+            return;
+        }
         if let Some(tail) = &mut self.startup_tail {
             tail.extend_from_slice(bytes);
             let found = STARTUP_MARKERS

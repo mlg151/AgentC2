@@ -106,6 +106,30 @@ fn boundary_waits_at_each_split_inside_utf8_and_terminal_controls() {
 }
 
 #[test]
+fn incomplete_control_storage_is_bounded_and_forces_a_resnapshot() {
+    let mut mirror = Mirror::new(80, 24);
+    let mut chunk = b"\x1b]0;unterminated".to_vec();
+    chunk.extend(vec![b'x'; 10_000]);
+    for _ in 0..4 {
+        mirror.feed(&chunk);
+        assert!(mirror.boundary.pending_bytes <= MAX_INCOMPLETE_BYTES);
+    }
+    assert!(mirror.needs_resnapshot());
+    mirror.feed(b"http://localhost:517");
+    assert!(
+        mirror.needs_resnapshot(),
+        "continuation output must stay dropped"
+    );
+    let frame = mirror
+        .redraw()
+        .expect("the dropped sequence must not wedge redraw");
+    assert!(!frame.text.contains("http://localhost:517"));
+    assert!(!mirror.needs_resnapshot());
+    mirror.feed(b"after");
+    assert!(mirror.redraw().unwrap().text.contains("after"));
+}
+
+#[test]
 fn synchronized_update_cannot_advance_redraw_until_end_or_timeout() {
     let mut mirror = Mirror::new(80, 24);
     mirror.feed(b"\x1b[?2026hbuffered");

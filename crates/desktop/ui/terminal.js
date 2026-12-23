@@ -9,6 +9,12 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const encoder = new TextEncoder();
 const INPUT_CHUNK = 16 * 1024;
 const INPUT_LIMIT = 4 * INPUT_CHUNK;
+// URL detection retains at most 2048 plain characters plus 4096 characters
+// of an incomplete ANSI sequence (6144 UTF-16 code units). An over-limit
+// sequence is dropped and detection restarts at the next chunk, failing closed
+// rather than joining stale fragments across a reset.
+const URL_CARRY_LIMIT = 2048;
+const ANSI_PENDING_LIMIT = 4096;
 // Same scope the deployed renderer forwards; a remote target is never tunnelled.
 const LOOPBACK = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):\d{1,5}(?=[/?#]|$)/i;
 
@@ -134,7 +140,7 @@ function ansiSequenceEnd(input, start) {
   return null;
 }
 
-function ansiText(input, completeSnapshot) {
+function ansiText(input) {
   let plain = '';
   let pending = '';
   let i = 0;
@@ -146,9 +152,10 @@ function ansiText(input, completeSnapshot) {
     }
     const end = ansiSequenceEnd(input, i);
     if (end === null) {
-      // A complete snapshot has no future chunk to finish the sequence. Do
-      // not carry a truncated escape into the next redraw or output batch.
-      if (!completeSnapshot) pending = input.slice(i);
+      // Keep the suffix for streaming callers. A complete snapshot also gets
+      // this signal so it cannot finalize the partial URL immediately before
+      // a truncated sequence; feedUrls drops that snapshot's carry.
+      pending = input.slice(i);
       break;
     }
     i = end;
@@ -224,12 +231,19 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   function feedUrls(data, completeSnapshot = false) {
     const { name, attachment, autoForward } = frame;
     const input = carry + (typeof data === 'string' ? data : decoder.decode(data, { stream: true }));
-    const { plain, pending } = ansiText(input, completeSnapshot);
-    carry = plain.slice(-2048) + pending;
+    const { plain, pending } = ansiText(input);
+    const incompleteAnsi = pending.length > 0;
+    if (pending.length > ANSI_PENDING_LIMIT) {
+      carry = '';
+      return;
+    }
+    // A complete snapshot has no future chunk to finish its trailing sequence.
+    // Drop the whole carry instead of finalizing the URL before that sequence.
+    carry = completeSnapshot && incompleteAnsi ? '' : plain.slice(-URL_CARRY_LIMIT) + pending;
     for (const match of plain.matchAll(/https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):\d{1,5}(?:[/?#][^\s<>"'`\\\x00-\x1f]*)?(?=[\s<>"'`\\\x00-\x1f),;\]]|$)/gi)) {
       // Streaming output can end in the middle of a URL. Wait for a delimiter,
-      // unless this is a complete snapshot that can finalize the candidate.
-      if (!completeSnapshot && match.index + match[0].length === plain.length) continue;
+      // unless this is a complete snapshot with no trailing incomplete ANSI.
+      if ((!completeSnapshot || incompleteAnsi) && match.index + match[0].length === plain.length) continue;
       const url = match[0].replace(/[),.;!?]+$/, '');
       if (detected.size >= 8 || detected.has(url)) continue;
       let port;

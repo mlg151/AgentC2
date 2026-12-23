@@ -7,6 +7,9 @@ pub(super) struct Boundary {
     browser: Control,
     continuations: u8,
     c1_prefix: bool,
+    /// Length of the current incomplete UTF-8/control sequence. This is
+    /// metadata only; the parser remains responsible for executing bytes.
+    pub(super) pending_bytes: usize,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -23,6 +26,7 @@ enum Control {
 impl Boundary {
     pub(super) fn observe(&mut self, bytes: &[u8]) {
         for &byte in bytes {
+            let was_complete = self.complete();
             self.mirror.observe(byte);
             self.browser.observe(byte);
             // Xterm also interprets Unicode C1 controls. VTE interprets the
@@ -38,6 +42,13 @@ impl Boundary {
                 0xf0..=0xf4 => 3,
                 _ => 0,
             };
+            if self.complete() {
+                self.pending_bytes = 0;
+            } else if was_complete {
+                self.pending_bytes = 1;
+            } else {
+                self.pending_bytes = self.pending_bytes.saturating_add(1);
+            }
         }
     }
 
