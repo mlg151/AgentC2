@@ -15,6 +15,7 @@ use super::telemetry::{
 const RATE_LIMIT_DETAIL: &str =
     "Rate limit reported. Review the session before switching accounts or presets.";
 const CAPABILITY_DETAIL: &str = "Target provider capabilities are unknown or unsupported on the alert host. Alternate presets are disabled; use Terminal mode for the existing CLI flow.";
+const PRE_LAUNCH_REJECTION_PREFIX: &str = "AGENTC2_PRE_LAUNCH_REJECTION: ";
 
 async fn read_reply(promise: JsValue) -> Option<Value> {
     let reply = JsFuture::from(js_sys::Promise::resolve(&promise))
@@ -54,6 +55,18 @@ fn confirmed_create(value: &JsValue) -> bool {
         .ok()
         .and_then(|name| name.as_string())
         .is_some_and(|name| !name.is_empty())
+}
+
+fn confirmed_prelaunch_rejection(error: &JsValue) -> Option<String> {
+    error
+        .as_string()?
+        .strip_prefix(PRE_LAUNCH_REJECTION_PREFIX)
+        .map(str::to_owned)
+}
+
+fn clear_retained_launch(pending_request: &RwSignal<Option<Value>>, launch_id: &RwSignal<String>) {
+    pending_request.update(|request| *request = None);
+    launch_id.update(|id| id.clear());
 }
 
 fn start_refresh_polling(refresh: Callback<()>) {
@@ -401,6 +414,11 @@ pub fn telemetry_center(
                     switch_status.set("Starting alternate session…".into());
                     let create = create.clone();
                     spawn_local(async move {
+                        // Add transport-only flags after retry matching. The
+                        // retained request stays the exact launch identity.
+                        let mut request = request;
+                        request["deferAttach"] = json!(true);
+                        request["classifyLaunchErrors"] = json!(true);
                         let request = js_sys::JSON::parse(&request.to_string())
                             .unwrap_or(JsValue::UNDEFINED);
                         let result = match create.call1(&JsValue::UNDEFINED, &request) {
@@ -411,9 +429,10 @@ pub fn telemetry_center(
                         };
                         switch_busy.set(false);
                         // Only a CreateOutcome with a managed name confirms the
-                        // create. A rejection or malformed reply may have lost
-                        // the response after the host accepted it, so retain the
-                        // original request for an exact retry.
+                        // create. A malformed reply or ambiguous rejection may
+                        // have lost the response after acceptance, so retain the
+                        // original request for an exact retry. The fixed
+                        // pre-launch classification is the sole error exception.
                         match result {
                             Ok(value) if confirmed_create(&value) => {
                                 switch_status.set("Alternate session started; the source session is unchanged.".into());
@@ -423,7 +442,14 @@ pub fn telemetry_center(
                                 refresh.run(());
                             }
                             Ok(_) => switch_status.set("The create outcome was not confirmed; the original request is retained for an exact retry.".into()),
-                            Err(error) => switch_status.set(format!("Switch failed: {error:?}")),
+                            Err(error) => {
+                                if let Some(message) = confirmed_prelaunch_rejection(&error) {
+                                    clear_retained_launch(&pending_request, &launch_id);
+                                    switch_status.set(format!("Switch failed: {message}"));
+                                } else {
+                                    switch_status.set(format!("Switch failed: {error:?}"));
+                                }
+                            }
                         }
                     });
                 }>"Start alternate session"</button>

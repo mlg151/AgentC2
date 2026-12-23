@@ -578,7 +578,11 @@ pub fn rate_limit_from_items(items: &[Value]) -> Option<Value> {
         )
     };
 
-    let mut latest: Option<serde_json::Map<String, Value>> = None;
+    // Keep the latest limit and recovery as separate dated evidence. A later
+    // response only resolves a limit when it positively reports remaining
+    // capacity; an ordinary successful or incomplete record is not recovery.
+    let mut latest_limit: Option<(Option<f64>, serde_json::Map<String, Value>)> = None;
+    let mut latest_recovery: Option<(Option<f64>, serde_json::Map<String, Value>)> = None;
     for item in items {
         let Some(item_map) = item.as_object() else {
             continue;
@@ -587,6 +591,22 @@ pub fn rate_limit_from_items(items: &[Value]) -> Option<Value> {
         let payload_map = data_map
             .and_then(|d| d.get("payload"))
             .and_then(Value::as_object);
+        let timestamp = timestamp_field(first_field(
+            Some(item_map),
+            &["timestamp", "at", "created_at", "createdAt", "time"],
+        ))
+        .or_else(|| {
+            timestamp_field(first_field(
+                data_map,
+                &["timestamp", "at", "created_at", "createdAt", "time"],
+            ))
+        });
+        let at = timestamp.and_then(|at| {
+            let value = epoch_to_iso(at);
+            (!value.is_null()).then_some(value)
+        });
+        let mut item_limit: Option<serde_json::Map<String, Value>> = None;
+        let mut item_recovery: Option<serde_json::Map<String, Value>> = None;
         for source in [Some(item_map), data_map, payload_map]
             .into_iter()
             .flatten()
@@ -610,10 +630,18 @@ pub fn rate_limit_from_items(items: &[Value]) -> Option<Value> {
                     &["headers", "responseHeaders"],
                 )
             });
-            if let Some(Value::Object(parsed)) = parse_usage_headers(headers, status)
-                && parsed.get("limited").and_then(Value::as_bool) == Some(true)
-            {
-                latest = Some(parsed);
+            if let Some(Value::Object(parsed)) = parse_usage_headers(headers, status) {
+                if parsed.get("limited").and_then(Value::as_bool) == Some(true) {
+                    let mut map = item_limit.unwrap_or_default();
+                    map.extend(parsed);
+                    item_limit = Some(map);
+                } else if parsed
+                    .get("remaining")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|remaining| remaining > 0.0)
+                {
+                    item_recovery = Some(parsed);
+                }
             }
             let failure = first_field(
                 Some(source),
@@ -627,13 +655,60 @@ pub fn rate_limit_from_items(items: &[Value]) -> Option<Value> {
                 ],
             );
             if is_limit(failure) {
-                let mut map = latest.unwrap_or_default();
+                let mut map = item_limit.unwrap_or_default();
                 map.insert("limited".to_string(), Value::Bool(true));
-                latest = Some(map);
+                item_limit = Some(map);
             }
         }
+        let inferred = match item_map.get("type").and_then(Value::as_str) {
+            Some("error") => rate_limit_text(
+                first_field(Some(item_map), &["message", "detail"])
+                    .or_else(|| first_field(data_map, &["message", "detail"])),
+            ),
+            Some("turn.completed")
+                if data_map
+                    .and_then(|data| data.get("outcome"))
+                    .and_then(Value::as_str)
+                    == Some("failed") =>
+            {
+                rate_limit_text(first_field(data_map, &["detail"]))
+            }
+            _ => false,
+        };
+        if inferred && item_limit.is_none() {
+            let mut map = serde_json::Map::new();
+            map.insert("limited".to_string(), Value::Bool(true));
+            map.insert("confidence".to_string(), json!("inferred"));
+            item_limit = Some(map);
+        }
+        if let Some(mut map) = item_limit {
+            map.insert("limited".to_string(), Value::Bool(true));
+            if let Some(at) = at.clone() {
+                map.insert("at".to_string(), at);
+            }
+            latest_limit = Some((timestamp, map));
+        }
+        if let Some(mut map) = item_recovery {
+            map.insert("limited".to_string(), Value::Bool(false));
+            if let Some(at) = at {
+                map.insert("at".to_string(), at);
+            }
+            latest_recovery = Some((timestamp, map));
+        }
     }
-    latest.map(Value::Object)
+    match (latest_limit, latest_recovery) {
+        (Some((limit_at, _)), Some((recovery_at, mut recovery)))
+            if limit_at
+                .zip(recovery_at)
+                .is_some_and(|(limit, recovery)| recovery > limit) =>
+        {
+            recovery.insert("limited".to_string(), Value::Bool(false));
+            recovery.insert("resolved".to_string(), Value::Bool(true));
+            Some(Value::Object(recovery))
+        }
+        (Some((_, limit)), _) => Some(Value::Object(limit)),
+        _ => None,
+    }
 }
 
 fn rate_limit_code(value: Option<&Value>) -> bool {
@@ -648,13 +723,18 @@ fn rate_limit_code(value: Option<&Value>) -> bool {
 fn rate_limit_text(value: Option<&Value>) -> bool {
     value.and_then(Value::as_str).is_some_and(|text| {
         let text = text.trim().to_ascii_lowercase();
-        if text.contains("not a rate limit") || text.contains("no rate limit") {
+        if text.contains("not a rate limit")
+            || text.contains("no rate limit")
+            || text.contains("not a usage limit")
+            || text.contains("no usage limit")
+        {
             return false;
         }
         [
             "rate limit",
             "rate_limit",
             "rate-limit",
+            "usage limit",
             "too many requests",
             "http 429",
             "http/1.1 429",

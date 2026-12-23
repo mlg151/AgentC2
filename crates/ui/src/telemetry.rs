@@ -56,9 +56,62 @@ fn truthy(value: Option<&Value>) -> bool {
     }
 }
 
+type UsageIdentity = (String, String, Option<String>, String);
+
+fn usage_identity(session: &Value, sample: &Value, normalized: &Value) -> UsageIdentity {
+    let native_id = session.get("providerSessionId").or_else(|| {
+        (session.get("kind").and_then(Value::as_str) == Some("conversation"))
+            .then(|| session.get("id"))
+            .flatten()
+    });
+    let journal = serde_json::to_string(&json!([
+        session.get("hostId"),
+        session.get("provider"),
+        native_id.or_else(|| session.get("key")),
+    ]))
+    .unwrap_or_default();
+    let chat = session
+        .get("chatSessionId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let event = sample
+        .get("eventId")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    // Across resumed journals, identical dated usage can be the same native
+    // record even when each journal assigned it a different chat event ID.
+    // Different ID-bearing events within one journal never use this fallback.
+    let fingerprint = serde_json::to_string(&json!({
+        "at": normalized.get("at"),
+        "model": normalized.get("model"),
+        "project": normalized.get("project"),
+        "inputTokens": normalized.get("inputTokens"),
+        "outputTokens": normalized.get("outputTokens"),
+        "totalTokens": normalized.get("totalTokens"),
+        "costUsd": normalized.get("costUsd"),
+        "partial": normalized.get("partial"),
+    }))
+    .unwrap_or_default();
+    (journal, chat, event, fingerprint)
+}
+
+fn same_usage_sample(left: &UsageIdentity, right: &UsageIdentity) -> bool {
+    if left.0 != right.0 {
+        return false;
+    }
+    match (&left.2, &right.2) {
+        (Some(left_id), Some(right_id)) => {
+            left_id == right_id || (left.1 != right.1 && left.3 == right.3)
+        }
+        (None, None) if left.1 == right.1 => false,
+        _ => left.3 == right.3,
+    }
+}
+
 /// Flatten only the whitelisted metrics already present on inventory sessions.
 pub fn collect_usage_samples(sessions: &[Value], metadata: &Value) -> Vec<Value> {
-    let mut result = Vec::new();
+    let mut collected = Vec::new();
     for session in sessions {
         let Some(samples) = session.get("usageSamples").and_then(Value::as_array) else {
             continue;
@@ -108,7 +161,7 @@ pub fn collect_usage_samples(sessions: &[Value], metadata: &Value) -> Vec<Value>
                 .or_else(|| sample.get("project"))
                 .or_else(|| session.get("cwd"));
             let partial = partial || derived_overflow;
-            result.push(json!({
+            let normalized = json!({
                 "at": at.to_rfc3339_opts(SecondsFormat::Millis, true),
                 "hostId": host_id,
                 "hostName": host_name,
@@ -121,9 +174,29 @@ pub fn collect_usage_samples(sessions: &[Value], metadata: &Value) -> Vec<Value>
                 "totalTokens": total.map_or(Value::Null, Value::from),
                 "costUsd": cost.map_or(Value::Null, Value::from),
                 "partial": partial,
-            }));
+            });
+            let identity = usage_identity(session, sample, &normalized);
+            collected.push((normalized, identity));
         }
     }
+    // ponytail: linear dedup scan; use a hash map only if sample volume grows.
+    let mut deduplicated: Vec<(Value, UsageIdentity)> = Vec::new();
+    for (sample, identity) in collected {
+        if let Some(index) = deduplicated
+            .iter()
+            .position(|(_, previous)| same_usage_sample(previous, &identity))
+        {
+            // Later corrected evidence replaces the earlier sample; rows stay
+            // separate for alerts and routing while this series is aggregated.
+            deduplicated[index] = (sample, identity);
+        } else {
+            deduplicated.push((sample, identity));
+        }
+    }
+    let mut result = deduplicated
+        .into_iter()
+        .map(|(sample, _)| sample)
+        .collect::<Vec<_>>();
     result.sort_by_key(|sample| timestamp(sample.get("at")));
     result
 }

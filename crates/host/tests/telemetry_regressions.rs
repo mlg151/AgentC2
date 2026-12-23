@@ -326,3 +326,128 @@ fn claude_history_uses_the_most_complete_repeated_message() {
     assert_eq!(samples[0]["totalTokens"], 260.0);
     assert_eq!(samples[0]["at"], "2026-01-01T00:00:01.000Z");
 }
+
+#[test]
+fn deployed_v1_codex_usage_limit_wording_is_inferred_without_provider_text() {
+    // This is the frozen deployed worker's generic error path, not a new fixture.
+    let deployed = include_str!("fixtures/chat-worker-v1/chat_codex.py");
+    assert!(deployed.contains("codex_error"));
+    assert!(deployed.contains("params.get(\"error\", {}).get(\"message\""));
+    let message = "You've hit your usage limit";
+    let event = json!({
+        "sequence":4, "type":"error", "timestamp":"2026-01-01T00:00:00Z",
+        "protocolVersion":1, "provider":"codex",
+        "data":{"code":"codex_error", "message":message, "retryable":false}
+    });
+    let direct =
+        agentc2_host::telemetry::rate_limit_from_items(std::slice::from_ref(&event)).unwrap();
+    assert_eq!(direct["limited"], true);
+    assert_eq!(direct["confidence"], "inferred");
+    assert!(!direct.to_string().contains(message));
+
+    let alert =
+        agentc2_host::telemetry::rate_limit_from_chat_events(std::slice::from_ref(&event)).unwrap();
+    assert_eq!(alert["limited"], true);
+    assert_eq!(alert["confidence"], "inferred");
+    assert_eq!(alert["cursor"], 4);
+    assert!(!alert.to_string().contains(message));
+
+    let completed = json!({
+        "sequence":5, "type":"turn.completed", "timestamp":"2026-01-01T00:01:00Z",
+        "data":{"outcome":"completed"}
+    });
+    let recovered =
+        agentc2_host::telemetry::rate_limit_from_chat_events(&[event, completed]).unwrap();
+    assert_eq!(recovered["limited"], false);
+    assert_eq!(recovered["resolved"], true);
+    assert_eq!(recovered["cursor"], 5);
+    assert!(!recovered.to_string().contains(message));
+}
+
+#[test]
+fn provider_rate_limit_uses_only_later_dated_confirmed_recovery() {
+    let response = |at: Option<&str>, status: u64, headers: Value| {
+        let mut item = json!({
+            "type":"provider.event",
+            "data":{"payload":{"response":{"status":status, "headers":headers}}}
+        });
+        if let Some(at) = at {
+            item["timestamp"] = json!(at);
+        }
+        item
+    };
+    let limited = response(
+        Some("2026-01-01T00:00:00Z"),
+        429,
+        json!({"X-RateLimit-Remaining":"0", "Retry-After":"17", "Authorization":"secret header"}),
+    );
+    let active =
+        agentc2_host::telemetry::rate_limit_from_items(std::slice::from_ref(&limited)).unwrap();
+    assert_eq!(active["limited"], true);
+    assert_eq!(active["at"], "2026-01-01T00:00:00.000Z");
+    assert!(active.get("resolved").is_none());
+
+    let recovered = response(
+        Some("2026-01-01T00:01:00Z"),
+        200,
+        json!({"X-RateLimit-Remaining":"12", "X-RateLimit-Limit":"20"}),
+    );
+    let alert =
+        agentc2_host::telemetry::rate_limit_from_items(&[limited.clone(), recovered.clone()])
+            .unwrap();
+    assert_eq!(alert["limited"], false);
+    assert_eq!(alert["resolved"], true);
+    assert_eq!(alert["at"], "2026-01-01T00:01:00.000Z");
+    assert!(!alert.to_string().contains("secret header"));
+
+    let later_limit = response(
+        Some("2026-01-01T00:02:00Z"),
+        429,
+        json!({"X-RateLimit-Remaining":"0"}),
+    );
+    let alert =
+        agentc2_host::telemetry::rate_limit_from_items(&[limited.clone(), recovered, later_limit])
+            .unwrap();
+    assert_eq!(alert["limited"], true);
+    assert_eq!(alert["at"], "2026-01-01T00:02:00.000Z");
+}
+
+#[test]
+fn incomplete_or_undated_provider_evidence_does_not_imply_recovery() {
+    let response = |at: Option<&str>, status: u64, headers: Value| {
+        let mut item = json!({
+            "type":"provider.event",
+            "data":{"payload":{"response":{"status":status, "headers":headers}}}
+        });
+        if let Some(at) = at {
+            item["timestamp"] = json!(at);
+        }
+        item
+    };
+    let limited = response(
+        Some("2026-01-01T00:00:00Z"),
+        429,
+        json!({"X-RateLimit-Remaining":"0"}),
+    );
+    let incomplete = [
+        response(Some("2026-01-01T00:01:00Z"), 200, json!({})),
+        response(
+            Some("2026-01-01T00:01:00Z"),
+            200,
+            json!({"X-RateLimit-Limit":"20"}),
+        ),
+        response(None, 200, json!({"X-RateLimit-Remaining":"12"})),
+        response(
+            Some("2025-12-31T23:59:00Z"),
+            200,
+            json!({"X-RateLimit-Remaining":"12"}),
+        ),
+    ];
+    for later in incomplete {
+        let alert =
+            agentc2_host::telemetry::rate_limit_from_items(&[limited.clone(), later.clone()])
+                .unwrap();
+        assert_eq!(alert["limited"], true, "{later}");
+        assert!(alert.get("resolved").is_none(), "{later}");
+    }
+}

@@ -34,6 +34,13 @@ fn row_remaining(
     remaining
 }
 
+/// Keep inventory order within each class while reading managed chats first.
+fn prioritize_chat_history(rows: &mut [(Value, usize)]) {
+    rows.sort_by_key(|(session, _)| {
+        session.get("transport").and_then(Value::as_str) != Some("chat")
+    });
+}
+
 fn host_refresh_deadline(
     overall: std::time::Instant,
     now: std::time::Instant,
@@ -689,6 +696,7 @@ pub(super) async fn telemetry_snapshot(
                     continue;
                 };
                 partial |= response.get("partial").and_then(Value::as_bool) == Some(true);
+                let mut history_rows = Vec::new();
                 for session in inventory_sessions {
                     let mut session = session.clone();
                     session["route"] = route.clone();
@@ -699,6 +707,10 @@ pub(super) async fn telemetry_snapshot(
                     };
                     let row_index = sessions.len();
                     sessions.push(inventory_row);
+                    history_rows.push((session, row_index));
+                }
+                prioritize_chat_history(&mut history_rows);
+                for (mut session, row_index) in history_rows {
                     if row_remaining(&mut sessions, row_index, host_deadline).is_none() {
                         partial = true;
                         continue;
@@ -1344,6 +1356,57 @@ mod tests {
         assert_eq!(rows[0]["partial"], true);
         assert_eq!(rows[0]["rateLimit"]["limited"], true);
         assert_eq!(rows[1]["key"], "later");
+    }
+
+    #[test]
+    fn chat_history_priority_preserves_rows_after_a_timeout() {
+        let inventory = [
+            ("saved-a", "terminal"),
+            ("managed-a", "chat"),
+            ("saved-b", "terminal"),
+            ("managed-b", "chat"),
+        ];
+        let mut published = Vec::new();
+        let mut history_rows = Vec::new();
+        for (key, transport) in inventory {
+            let row_index = published.len();
+            published.push(json!({"key": key}));
+            history_rows.push((json!({"key": key, "transport": transport}), row_index));
+        }
+
+        prioritize_chat_history(&mut history_rows);
+        assert_eq!(
+            history_rows
+                .iter()
+                .map(|(session, _)| session["key"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["managed-a", "managed-b", "saved-a", "saved-b"]
+        );
+
+        // Model the managed-chat reads consuming the host budget. The saved
+        // rows were already published and must remain visible as partial rows.
+        let mut deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let mut processed = Vec::new();
+        for (session, row_index) in history_rows {
+            if row_remaining(&mut published, row_index, deadline).is_none() {
+                continue;
+            }
+            let key = session["key"].as_str().unwrap();
+            processed.push(key.to_owned());
+            if key == "managed-b" {
+                deadline = std::time::Instant::now() - Duration::from_secs(1);
+            }
+        }
+        assert_eq!(processed, ["managed-a".to_owned(), "managed-b".to_owned()]);
+        assert_eq!(
+            published
+                .iter()
+                .map(|row| row["key"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["saved-a", "managed-a", "saved-b", "managed-b"]
+        );
+        assert_eq!(published[0]["partial"], true);
+        assert_eq!(published[2]["partial"], true);
     }
 
     #[test]

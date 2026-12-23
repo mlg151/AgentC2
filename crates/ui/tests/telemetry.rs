@@ -85,6 +85,45 @@ fn partial_or_invalid_totals_are_not_derived_from_components() {
 }
 
 #[test]
+fn resumed_journals_deduplicate_native_usage_without_merging_distinct_events() {
+    let shared = json!({
+        "at":"2026-01-01T00:00:00Z", "model":"m", "project":"p", "totalTokens":100
+    });
+    let sessions = vec![
+        json!({
+            "key":"native", "hostId":"h", "provider":"codex", "providerSessionId":"native",
+            "usageSamples":[shared.clone()]
+        }),
+        json!({
+            "key":"chat-a", "hostId":"h", "provider":"codex", "providerSessionId":"native",
+            "chatSessionId":"chat:a", "usageSamples":[
+                json!({"at":"2026-01-01T00:00:00Z","model":"m","project":"p","totalTokens":100,"eventId":"chat:1"}),
+                json!({"at":"2026-01-01T00:01:00Z","model":"m","project":"p","totalTokens":20,"eventId":"chat:2"}),
+                json!({"at":"2026-01-01T00:01:00Z","model":"m","project":"p","totalTokens":20,"eventId":"chat:3"})
+            ]
+        }),
+        json!({
+            "key":"chat-b", "hostId":"h", "provider":"codex", "providerSessionId":"native",
+            "chatSessionId":"chat:b", "usageSamples":[
+                json!({"at":"2026-01-01T00:00:00Z","model":"m","project":"p","totalTokens":100,"eventId":"chat:4"}),
+                json!({"at":"2026-01-01T00:02:00Z","model":"m","project":"p","totalTokens":30,"eventId":"chat:5"})
+            ]
+        }),
+    ];
+    let samples = telemetry::collect_usage_samples(&sessions, &json!({}));
+    assert_eq!(
+        samples.len(),
+        4,
+        "one shared native sample, two distinct chat-a events, and one chat-b event"
+    );
+    let total = samples
+        .iter()
+        .map(|sample| sample["totalTokens"].as_f64().unwrap())
+        .sum::<f64>();
+    assert_eq!(total, 170.0);
+}
+
+#[test]
 fn confirmed_process_exit_429_is_not_a_rate_limit() {
     let process = json!({"confidence":"confirmed","signature":"process:failed","detail":"Process exited with code 429."});
     assert!(!telemetry::is_rate_limit_attention(&process));

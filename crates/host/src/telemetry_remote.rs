@@ -435,13 +435,29 @@ fn metadata_session(session: &Value) -> Option<Value> {
         {
             rate_limit = Some(event_rate);
         }
-    } else if rate_limit.is_none()
-        && let Some(output) = session.get("outputTail").and_then(Value::as_str)
-        && agentc2_core::attention::classify("terminal", "", None, output).is_some_and(|signal| {
-            signal.detail == agentc2_core::attention::RATE_LIMIT_INFERRED_DETAIL
-        })
-    {
-        rate_limit = Some(json!({"limited": true, "confidence": "inferred"}));
+    } else {
+        if transport == "terminal"
+            && rate_limit.is_none()
+            && let Some(events) = session.get("events").and_then(Value::as_array)
+            && let Some(event_rate) = metadata_rate_limit(
+                crate::telemetry::rate_limit_from_items(events).map(|mut value| {
+                    if value.get("confidence").and_then(Value::as_str) != Some("inferred") {
+                        value["confidence"] = json!("confirmed");
+                    }
+                    value
+                }),
+            )
+        {
+            rate_limit = Some(event_rate);
+        }
+        if rate_limit.is_none()
+            && let Some(output) = session.get("outputTail").and_then(Value::as_str)
+            && agentc2_core::attention::classify("terminal", "", None, output).is_some_and(
+                |signal| signal.detail == agentc2_core::attention::RATE_LIMIT_INFERRED_DETAIL,
+            )
+        {
+            rate_limit = Some(json!({"limited": true, "confidence": "inferred"}));
+        }
     }
     let partial = invalid_chat_id
         || session.get("partial").and_then(Value::as_bool) == Some(true)
@@ -693,6 +709,32 @@ mod tests {
         assert!(session.get("events").is_none());
         assert!(session["telemetry"].get("detail").is_none());
         assert!(session["telemetry"]["rateLimit"].get("detail").is_none());
+    }
+
+    #[test]
+    fn terminal_hook_rate_limit_precedes_pane_inference_without_text() {
+        let captured = json!({"sessions": [{
+            "key":"tmux:hook", "provider":"claude", "transport":"terminal",
+            "events":[{
+                "kind":"failed", "at":"2026-01-01T00:00:00Z",
+                "failureSignature":"api:rate_limit",
+                "failureLabel":"Provider API rate_limit",
+                "message":"secret provider detail"
+            }],
+            "outputTail":"HTTP 429 Too Many Requests; secret pane detail",
+            "telemetry":{"status":"unknown"}
+        }]});
+        let reduced = reduce_captured_inventory(&captured).unwrap();
+        let session = &reduced["sessions"][0];
+        let rate = &session["telemetry"]["rateLimit"];
+        assert_eq!(rate["limited"], true);
+        assert_eq!(rate["confidence"], "confirmed");
+        assert!(rate["at"].as_str().is_some());
+        let encoded = reduced.to_string();
+        assert!(!encoded.contains("secret provider detail"));
+        assert!(!encoded.contains("secret pane detail"));
+        assert!(session.get("events").is_none());
+        assert!(session.get("outputTail").is_none());
     }
 
     #[cfg(target_os = "linux")]
