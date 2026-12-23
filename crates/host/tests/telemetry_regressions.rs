@@ -77,6 +77,61 @@ fn host_chat_history_never_returns_transcript_or_provider_text() {
 }
 
 #[test]
+fn bounded_chat_history_keeps_a_resolved_rate_limit_with_contiguous_tail() {
+    let latest = 401_i64;
+    let events = (1..=latest)
+        .map(|sequence| {
+            let (kind, data) = match sequence {
+                1 | 2 => ("usage.updated", json!({"totalTokens": sequence * 10})),
+                400 => ("error", json!({"code":"rate_limit","message":"secret"})),
+                401 => ("turn.completed", json!({"outcome":"completed"})),
+                _ => (
+                    "message.completed",
+                    json!({"role":"assistant","text":"not usage"}),
+                ),
+            };
+            json!({
+                "sequence": sequence,
+                "type": kind,
+                "timestamp": "2026-01-01T00:00:00Z",
+                "data": data
+            })
+        })
+        .collect::<Vec<_>>();
+    let first = json!({
+        "latestCursor": latest,
+        "session": {
+            "provider":"codex", "model":"configured-model", "providerSessionId":"native"
+        }
+    });
+    let result = agentc2_host::telemetry::chat_usage_history(&first, |after, limit| {
+        let page_events = events
+            .iter()
+            .filter(|event| event["sequence"].as_i64().unwrap() > after)
+            .take(limit as usize)
+            .cloned()
+            .collect::<Vec<_>>();
+        let cursor = page_events
+            .last()
+            .and_then(|event| event["sequence"].as_i64())
+            .unwrap_or(after);
+        Ok::<_, String>(json!({
+            "events": page_events,
+            "cursor": cursor,
+            "latestCursor": latest,
+            "hasMore": cursor < latest,
+            "retainedFrom": 1,
+            "truncated": false
+        }))
+    })
+    .unwrap();
+    assert_eq!(result["partial"], true);
+    assert_eq!(result["usageSamples"].as_array().unwrap().len(), 1);
+    assert_eq!(result["rateLimit"]["limited"], false);
+    assert_eq!(result["rateLimit"]["resolved"], true);
+}
+
+#[test]
 fn first_cumulative_cost_is_a_baseline_not_new_spend() {
     let items = vec![
         json!({"type":"cost-state","timestamp":"2026-01-01T00:00:00Z","hasUnknownModelCost":false,"totalCostUSD":10}),

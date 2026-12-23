@@ -9,10 +9,25 @@ use serde_json::{Value, json};
 use crate::WorkspaceHandle;
 
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(45);
+const HOST_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn refresh_remaining(deadline: std::time::Instant) -> Option<Duration> {
     let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
     (!remaining.is_zero()).then_some(remaining)
+}
+
+fn host_refresh_deadline(
+    overall: std::time::Instant,
+    now: std::time::Instant,
+) -> std::time::Instant {
+    now + HOST_REFRESH_TIMEOUT.min(overall.saturating_duration_since(now))
+}
+
+fn snapshot_partial(partial: bool, sessions: &[Value]) -> bool {
+    partial
+        || sessions
+            .iter()
+            .any(|session| session.get("partial").and_then(Value::as_bool) == Some(true))
 }
 
 fn text(value: Option<&Value>, max: usize) -> Option<String> {
@@ -530,10 +545,11 @@ pub(super) async fn telemetry_snapshot(
         if host.get("enabled").and_then(Value::as_bool) != Some(true) {
             continue;
         }
-        let Some(remaining) = refresh_remaining(deadline) else {
+        if refresh_remaining(deadline).is_none() {
             partial = true;
             break;
-        };
+        }
+        let host_deadline = host_refresh_deadline(deadline, std::time::Instant::now());
         let Some(host_id) = text(host.get("id"), 80) else {
             continue;
         };
@@ -545,7 +561,7 @@ pub(super) async fn telemetry_snapshot(
                     partial = true;
                     continue;
                 };
-                u64::from(port)
+                port
             }
             None => 22,
         };
@@ -560,48 +576,59 @@ pub(super) async fn telemetry_snapshot(
         } else {
             super::chat_connect::ChatHost::Ssh {
                 target: target.clone(),
-                port: u16::try_from(port).map_err(|_| "Invalid SSH port")?,
+                port,
             }
         };
         let payload = inventory_payload(local);
-        let invocation = if local {
-            agentc2_host::chat_remote::local_invocation_with_wsl(
-                &payload,
-                agentc2_host::chat_remote::cleanup_helper(),
-            )
-        } else {
-            let Ok(invocation) = agentc2_host::chat_remote::ssh_invocation(
-                &target,
-                u16::try_from(port).map_err(|_| "Invalid SSH port")?,
-                &payload,
-                agentc2_host::chat_remote::cleanup_helper(),
-            ) else {
-                partial = true;
-                continue;
-            };
-            invocation
+        let Some(remaining) = refresh_remaining(host_deadline) else {
+            partial = true;
+            continue;
         };
-        let response = tauri::async_runtime::spawn_blocking(move || {
-            agentc2_host::chat_remote::run(
-                &invocation,
-                remaining,
-                "Provider telemetry request failed",
-                |_| {},
-            )
+        let inventory_target = target.clone();
+        let response = match tauri::async_runtime::spawn_blocking(move || {
+            if local {
+                let invocation = agentc2_host::chat_remote::local_invocation_with_wsl(
+                    &payload,
+                    agentc2_host::chat_remote::cleanup_helper(),
+                );
+                agentc2_host::chat_remote::run(
+                    &invocation,
+                    remaining,
+                    "Provider telemetry request failed",
+                    |_| {},
+                )
+                .map_err(|error| error.to_string())
+            } else {
+                // There is intentionally no legacy SSH fallback: an unavailable
+                // Rust host must produce a partial snapshot, never raw inventory.
+                agentc2_host::telemetry_remote::inventory_with_timeout(
+                    &inventory_target,
+                    port,
+                    &payload,
+                    remaining,
+                )
+            }
         })
         .await
-        .map_err(|_| "Provider telemetry task failed")?;
+        {
+            Ok(response) => response,
+            Err(_) => {
+                partial = true;
+                continue;
+            }
+        };
         match response {
             Ok(response) => {
-                for session in response
-                    .get("sessions")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    if refresh_remaining(deadline).is_none() {
+                let Some(inventory_sessions) = response.get("sessions").and_then(Value::as_array)
+                else {
+                    partial = true;
+                    continue;
+                };
+                partial |= response.get("partial").and_then(Value::as_bool) == Some(true);
+                for session in inventory_sessions {
+                    if refresh_remaining(host_deadline).is_none() {
                         partial = true;
-                        break 'hosts;
+                        continue 'hosts;
                     }
                     let mut session = session.clone();
                     session["route"] = route.clone();
@@ -614,11 +641,26 @@ pub(super) async fn telemetry_snapshot(
                         && let (Some((provider, session_id)), Some(home)) =
                             (telemetry_identity(&session), local_home.as_deref())
                     {
-                        let telemetry = agentc2_host::telemetry::provider_telemetry(
-                            &provider,
-                            &session_id,
-                            home,
-                        );
+                        let Some(remaining) = refresh_remaining(host_deadline) else {
+                            partial = true;
+                            continue 'hosts;
+                        };
+                        let home = home.to_path_buf();
+                        let telemetry_task = tauri::async_runtime::spawn_blocking(move || {
+                            agentc2_host::telemetry::provider_telemetry(
+                                &provider,
+                                &session_id,
+                                &home,
+                            )
+                        });
+                        let telemetry = match tokio::time::timeout(remaining, telemetry_task).await
+                        {
+                            Ok(Ok(telemetry)) => telemetry,
+                            _ => {
+                                partial = true;
+                                continue 'hosts;
+                            }
+                        };
                         session["usageSamples"] = telemetry["usageSamples"].clone();
                         session["telemetry"] = telemetry;
                     }
@@ -628,9 +670,9 @@ pub(super) async fn telemetry_snapshot(
                         && let Some((provider, session_id)) = telemetry_identity(&session)
                         && matches!(provider.as_str(), "codex" | "claude")
                     {
-                        let Some(remaining) = refresh_remaining(deadline) else {
+                        let Some(remaining) = refresh_remaining(host_deadline) else {
                             partial = true;
-                            break 'hosts;
+                            continue 'hosts;
                         };
                         let history = tauri::async_runtime::spawn_blocking(move || {
                             agentc2_host::telemetry_remote::local_history_with_timeout(
@@ -661,11 +703,10 @@ pub(super) async fn telemetry_snapshot(
                             && matches!(provider.as_str(), "codex" | "claude")
                         {
                             let history_target = target.clone();
-                            let history_port =
-                                u16::try_from(port).map_err(|_| "Invalid SSH port")?;
-                            let Some(remaining) = refresh_remaining(deadline) else {
+                            let history_port = port;
+                            let Some(remaining) = refresh_remaining(host_deadline) else {
                                 partial = true;
-                                break 'hosts;
+                                continue 'hosts;
                             };
                             let history = tauri::async_runtime::spawn_blocking(move || {
                                 agentc2_host::telemetry_remote::history_with_timeout(
@@ -707,9 +748,9 @@ pub(super) async fn telemetry_snapshot(
                             && let Some(chat_id) = chat_id
                         {
                             let history_host = chat_host.clone();
-                            let Some(remaining) = refresh_remaining(deadline) else {
+                            let Some(remaining) = refresh_remaining(host_deadline) else {
                                 partial = true;
-                                break 'hosts;
+                                continue 'hosts;
                             };
                             let history = tauri::async_runtime::spawn_blocking(move || {
                                 super::chat_connect::usage_history_with_timeout(
@@ -740,7 +781,9 @@ pub(super) async fn telemetry_snapshot(
             Err(_) => partial = true,
         }
     }
-    Ok(json!({"sessions": reconcile_sessions(sessions), "metadata": metadata, "partial": partial}))
+    let sessions = reconcile_sessions(sessions);
+    let partial = snapshot_partial(partial, &sessions);
+    Ok(json!({"sessions": sessions, "metadata": metadata, "partial": partial}))
 }
 
 #[cfg(test)]
@@ -1113,5 +1156,40 @@ mod tests {
         );
         assert_eq!(session["usageSamples"].as_array().unwrap().len(), 2);
         assert_eq!(session["partial"], true);
+    }
+
+    #[test]
+    fn host_refresh_budget_is_bounded_by_the_overall_deadline() {
+        let now = std::time::Instant::now();
+        let overall = now + REFRESH_TIMEOUT;
+        assert_eq!(
+            host_refresh_deadline(overall, now),
+            now + HOST_REFRESH_TIMEOUT
+        );
+        let soon = now + Duration::from_secs(2);
+        assert_eq!(host_refresh_deadline(soon, now), soon);
+        let later_host = now + HOST_REFRESH_TIMEOUT;
+        assert_eq!(
+            host_refresh_deadline(overall, later_host),
+            later_host + HOST_REFRESH_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn empty_partial_history_marks_the_snapshot_partial() {
+        let mut session = whitelist_session(
+            "local",
+            "Local",
+            &json!({"key":"tmux:empty", "provider":"codex", "transport":"chat"}),
+        )
+        .unwrap();
+        let reply = json!({"usageSamples": [], "partial": true});
+        apply_usage_history(&mut session, &reply);
+        session["partial"] = json!(
+            session["partial"].as_bool() == Some(true) || reply["partial"].as_bool() == Some(true)
+        );
+        let rows = reconcile_sessions(vec![session]);
+        assert!(rows[0]["usageSamples"].as_array().unwrap().is_empty());
+        assert!(snapshot_partial(false, &rows));
     }
 }

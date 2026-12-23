@@ -228,3 +228,70 @@ fn alternate_presets_exclude_the_source_provider() {
         &session, "claude", "remote", "claude", ""
     ));
 }
+
+#[test]
+fn gated_alternate_presets_use_the_conservative_launch_permission_subset() {
+    for (source, destination, command, expected) in [
+        ("claude", "codex", "codex", true),
+        ("codex", "claude", "claude", true),
+        ("claude", "antigravity", "agy", true),
+        ("claude", "opencode", "opencode", false),
+        ("claude", "terminal", "terminal", false),
+    ] {
+        let session = json!({
+            "provider": source, "transport": "chat", "hostId": "local", "roeProfile": "gated"
+        });
+        assert_eq!(
+            telemetry::alternate_preset_compatible_values(
+                &session,
+                destination,
+                "local",
+                command,
+                ""
+            ),
+            expected,
+            "{source} -> {destination}"
+        );
+    }
+    let gated = json!({
+        "provider": "claude", "transport": "chat", "hostId": "local", "roeProfile": "gated"
+    });
+    assert!(!telemetry::alternate_preset_compatible_values(
+        &gated,
+        "codex",
+        "local",
+        "custom-codex",
+        ""
+    ));
+    assert!(!telemetry::alternate_preset_compatible_values(
+        &gated,
+        "codex",
+        "local",
+        "codex",
+        "--model fixture"
+    ));
+    let full = json!({
+        "provider": "claude", "transport": "chat", "hostId": "local", "roeProfile": "full"
+    });
+    assert!(telemetry::alternate_preset_compatible_values(
+        &full, "opencode", "local", "opencode", ""
+    ));
+}
+
+#[test]
+fn alternate_dialog_keeps_one_operation_id_until_confirmed_success() {
+    let center = include_str!("../src/telemetry_center.rs");
+    assert_eq!(center.matches("launch_id.set(String::new())").count(), 1);
+    let success = center.split("Ok(_) =>").nth(1).unwrap();
+    assert!(success.contains("launch_id.set(String::new())"));
+    let error = center.rsplit("Err(error) =>").next().unwrap();
+    assert!(!error.contains("launch_id.set(String::new())"));
+}
+
+#[test]
+fn attention_panel_shares_the_refreshed_inbox_signal() {
+    let lib = include_str!("../src/lib.rs");
+    assert!(lib.contains(".with(|inbox| !inbox.items.is_empty() || inbox.error)"));
+    assert!(lib.contains("attention_panel(telemetry_inbox"));
+    assert!(!lib.contains("let state = RwSignal::new(inbox);"));
+}

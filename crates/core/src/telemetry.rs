@@ -16,6 +16,7 @@ const MAX_TIMESTAMP_BYTES: usize = 100;
 const MAX_PROVIDER_CHARS: usize = 200;
 const MAX_MODEL_CHARS: usize = 200;
 const MAX_DETAIL_CHARS: usize = 500;
+const MAX_TURN_ID_CHARS: usize = 200;
 const METRICS: [&str; 4] = ["inputTokens", "outputTokens", "totalTokens", "costUsd"];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -24,6 +25,8 @@ pub struct UsageHistory {
     pub models: Map<String, Value>,
     pub complete: bool,
     pub mixed_models: bool,
+    /// Sequences from validated pages, used for tail and gap completeness.
+    pub coverage: BTreeSet<i64>,
 }
 
 fn truthy(value: Option<&Value>) -> bool {
@@ -99,21 +102,25 @@ fn merge_models(models: &mut Map<String, Value>, page: &Value) {
     }
 }
 
+fn result_model_usage(event: &Value) -> Option<&Map<String, Value>> {
+    if event.get("type").and_then(Value::as_str) != Some("provider.event") {
+        return None;
+    }
+    let data = event.get("data").and_then(Value::as_object)?;
+    if data.get("method").and_then(Value::as_str) != Some("claude/ResultMessage") {
+        return None;
+    }
+    data.get("payload")
+        .and_then(Value::as_object)
+        .and_then(|payload| payload.get("model_usage"))
+        .and_then(Value::as_object)
+}
+
 fn mixed_model_page(events: &[Value]) -> bool {
-    events.iter().any(|event| {
-        event.get("type").and_then(Value::as_str) == Some("provider.event")
-            && event
-                .get("data")
-                .and_then(|data| data.get("method"))
-                .and_then(Value::as_str)
-                == Some("claude/ResultMessage")
-            && event
-                .get("data")
-                .and_then(|data| data.get("payload"))
-                .and_then(|payload| payload.get("model_usage"))
-                .and_then(Value::as_object)
-                .is_some_and(|models| models.len() > 1)
-    })
+    events
+        .iter()
+        .filter_map(result_model_usage)
+        .any(|models| models.len() > 1)
 }
 
 fn absorb_page(
@@ -149,10 +156,27 @@ fn unknown_interval(sequence: i64) -> Value {
     json!({
         "sequence": sequence,
         "type": "usage.updated",
+        "gap": true,
         "data": {
             "inputTokens": null, "outputTokens": null,
             "totalTokens": null, "costUsd": null
         }
+    })
+}
+
+fn is_unknown_interval(event: &Value) -> bool {
+    if event.get("gap").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    if event.get("type").and_then(Value::as_str) != Some("usage.updated")
+        || event.get("timestamp").is_some()
+    {
+        return false;
+    }
+    let data = event.get("data").and_then(Value::as_object);
+    METRICS.iter().all(|key| {
+        data.and_then(|data| data.get(*key))
+            .map_or(true, Value::is_null)
     })
 }
 
@@ -166,6 +190,7 @@ where
     if latest <= CHAT_USAGE_HISTORY_MAX_EVENTS as i64 {
         let mut events = Vec::new();
         let mut models = Map::new();
+        let mut coverage = BTreeSet::new();
         let mut mixed_models = false;
         let mut after = 0;
         let mut complete = true;
@@ -192,6 +217,11 @@ where
             };
             event_count += page_events.len();
             byte_count += page_bytes;
+            coverage.extend(
+                page_events
+                    .iter()
+                    .filter_map(|event| event.get("sequence").and_then(Value::as_i64)),
+            );
             events.extend(page_events.iter().filter_map(usage_event));
             mixed_models |= mixed_model_page(page_events);
             merge_models(&mut models, &page);
@@ -218,6 +248,7 @@ where
                 models,
                 complete,
                 mixed_models,
+                coverage,
             });
         }
     }
@@ -276,6 +307,7 @@ where
             models,
             complete: false,
             mixed_models,
+            coverage: sequences,
         });
     }
     let baseline = raw_events
@@ -320,6 +352,7 @@ where
         models,
         complete: false,
         mixed_models,
+        coverage: sequences,
     })
 }
 
@@ -344,9 +377,6 @@ fn event_id(value: Option<&Value>) -> Option<String> {
 fn usage_event(event: &Value) -> Option<Value> {
     let object = event.as_object()?;
     let kind = object.get("type")?.as_str()?;
-    if !matches!(kind, "usage.updated" | "session.updated") {
-        return None;
-    }
     let mut clean = Map::new();
     clean.insert("type".into(), json!(kind));
     if let Some(sequence) = object.get("sequence").and_then(Value::as_i64) {
@@ -354,6 +384,32 @@ fn usage_event(event: &Value) -> Option<Value> {
     }
     if let Some(at) = timestamp_text(object.get("timestamp")) {
         clean.insert("timestamp".into(), json!(at));
+    }
+    if matches!(kind, "usage.updated" | "provider.event")
+        && let Some(turn_id) = bounded_text(object.get("turnId"), MAX_TURN_ID_CHARS)
+    {
+        clean.insert("turnId".into(), json!(turn_id));
+    }
+    if kind == "provider.event" {
+        let models = result_model_usage(event)?;
+        let mut clean_models = Map::new();
+        for model in models.keys() {
+            let model = model.trim();
+            if !model.is_empty() {
+                clean_models.insert(
+                    model.chars().take(MAX_MODEL_CHARS).collect::<String>(),
+                    Value::Null,
+                );
+            }
+        }
+        clean.insert(
+            "data".into(),
+            json!({"method":"claude/ResultMessage","payload":{"model_usage":clean_models}}),
+        );
+        return Some(Value::Object(clean));
+    }
+    if !matches!(kind, "usage.updated" | "session.updated") {
+        return None;
     }
     let data = object.get("data").and_then(Value::as_object);
     let mut clean_data = Map::new();
@@ -465,19 +521,129 @@ pub fn chat_usage_samples(
                     .and_then(Value::as_str)
                     .is_some_and(|detail| detail.to_ascii_lowercase().contains("resum"))
         });
-    let model_at = |event: &Value| {
-        if provider == "claude" && page.get("mixedModels").and_then(Value::as_bool) == Some(true) {
-            return json!("unknown");
+    let coverage = page
+        .get("coverage")
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_i64)
+                .collect::<BTreeSet<i64>>()
+        });
+    let mut result_models: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
+    let mut mixed_result = false;
+    let mut ordered_events = journal_events.iter().collect::<Vec<_>>();
+    ordered_events.sort_by_key(|event| {
+        event
+            .get("sequence")
+            .and_then(Value::as_i64)
+            .unwrap_or(i64::MAX)
+    });
+    let mut gap_before = BTreeMap::new();
+    let mut previous_sequence = Some(0_i64);
+    let mut previous_unknown = false;
+    let mut latest_gap = None;
+    let mut latest_confirmed_gap = None;
+    let mut latest_usage: Option<(i64, Option<String>)> = None;
+    for event in ordered_events {
+        let Some(sequence) = event.get("sequence").and_then(Value::as_i64) else {
+            continue;
+        };
+        let unknown = is_unknown_interval(event);
+        let mut confirmed_gap = false;
+        if !previous_unknown && previous_sequence.is_some_and(|previous| sequence > previous) {
+            let previous = previous_sequence.unwrap();
+            if let Some(coverage) = &coverage {
+                let expected = i128::from(sequence) - i128::from(previous);
+                let covered = coverage
+                    .range(previous.saturating_add(1)..=sequence)
+                    .count() as i128;
+                confirmed_gap = covered != expected;
+            } else {
+                confirmed_gap = !complete && sequence > previous.saturating_add(1);
+            }
         }
+        if unknown {
+            latest_gap = Some(sequence);
+            latest_confirmed_gap = Some(sequence);
+        } else if confirmed_gap {
+            let gap = previous_sequence.unwrap().saturating_add(1);
+            latest_gap = Some(gap);
+            if coverage.is_some() {
+                latest_confirmed_gap = Some(gap);
+            }
+        }
+        gap_before.insert(sequence, latest_gap);
+        if event.get("type").and_then(Value::as_str) == Some("usage.updated") && !unknown {
+            let turn_id = event
+                .get("turnId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            latest_usage = Some((sequence, turn_id));
+        }
+        if let Some(models) = result_model_usage(event) {
+            mixed_result |= models.len() > 1;
+            let result_turn = event.get("turnId").and_then(Value::as_str);
+            let usage_sequence = latest_usage.as_ref().and_then(|(sequence, usage_turn)| {
+                match (usage_turn.as_deref(), result_turn) {
+                    (Some(usage), Some(result)) if usage == result => Some(*sequence),
+                    (None, None) => Some(*sequence),
+                    _ => None,
+                }
+            });
+            if let Some(usage_sequence) = usage_sequence {
+                if latest_confirmed_gap.is_none_or(|gap| gap <= usage_sequence) {
+                    let names = result_models.entry(usage_sequence).or_default();
+                    for model in models.keys() {
+                        let model = model.trim();
+                        if !model.is_empty() && model != "unknown" {
+                            names.insert(model.chars().take(MAX_MODEL_CHARS).collect::<String>());
+                        }
+                    }
+                }
+            }
+        }
+        previous_sequence = Some(sequence);
+        previous_unknown = unknown;
+    }
+    let model_at = |event: &Value| {
         let sequence = event
             .get("sequence")
             .and_then(Value::as_i64)
             .unwrap_or_default();
+        let gap = gap_before.get(&sequence).copied().flatten();
         let known_model = known_models
             .and_then(|models| models.get(&sequence.to_string()))
             .map(|model| model_value(Some(model)));
         let previous_switch = switches.iter().rev().find(|(at, _)| *at < sequence);
+        let result_model = if provider == "claude" {
+            result_models.get(&sequence).map(|models| {
+                if models.len() == 1 {
+                    json!(models.iter().next().unwrap())
+                } else {
+                    json!("unknown")
+                }
+            })
+        } else {
+            None
+        };
         if provider == "claude" {
+            if page.get("mixedModels").and_then(Value::as_bool) == Some(true) || mixed_result {
+                return json!("unknown");
+            }
+            if let Some(model) = result_model {
+                if model.as_str() == Some("unknown") {
+                    return model;
+                }
+                if let Some(known) = known_model
+                    .as_ref()
+                    .filter(|known| known.as_str() != Some("unknown"))
+                    && known != &model
+                {
+                    return json!("unknown");
+                }
+                return model;
+            }
             if let Some(model) = known_model.as_ref().filter(|model| {
                 model.as_str() != Some("unknown")
                     || previous_switch.is_some()
@@ -485,7 +651,10 @@ pub fn chat_usage_samples(
             }) {
                 return model.clone();
             }
-            if complete && let Some(model) = previous_switch {
+            if complete
+                && let Some(model) = previous_switch
+                && gap.is_none_or(|gap| gap < model.0)
+            {
                 return json!(model.1);
             }
             return json!("unknown");
@@ -497,10 +666,13 @@ pub fn chat_usage_samples(
         }) {
             return model.clone();
         }
-        if let Some(model) = previous_switch {
+        if let Some(model) = previous_switch
+            && gap.is_none_or(|gap| gap < model.0)
+        {
             return json!(model.1);
         }
         if switches.is_empty()
+            && gap.is_none()
             && complete
             && let Some(model) = &initial_model
         {

@@ -218,7 +218,23 @@ pub(super) fn usage_history_with_timeout(
             )
         }
         ChatHost::Local => {
-            agentc2_host::telemetry_remote::local_chat_history_with_timeout(&session_id, timeout)
+            #[cfg(target_os = "linux")]
+            {
+                let root = local_worker_root()
+                    .ok_or_else(|| "Cannot locate the local worker directory".to_string())?;
+                agentc2_host::telemetry_remote::chat_history_in_process(&root, &session_id, timeout)
+            }
+            #[cfg(windows)]
+            {
+                agentc2_host::telemetry_remote::local_chat_history_with_timeout(
+                    &session_id,
+                    timeout,
+                )
+            }
+            #[cfg(not(any(target_os = "linux", windows)))]
+            {
+                Err("The local persistent chat worker requires Linux or Windows WSL".to_string())
+            }
         }
     }
 }

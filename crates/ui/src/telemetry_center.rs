@@ -217,7 +217,6 @@ pub fn telemetry_center(
                                     let selected = presets.iter().find(|preset| alternate_preset_compatible(&switch_session, preset)).map(|preset| preset.id.clone()).unwrap_or_default();
                                     preset.set(selected);
                                     target.set(Some(switch_session.clone()));
-                                    launch_id.set(String::new());
                                     switch_status.set(String::new());
                                 }>"Switch preset/account"</button>
                         </article>
@@ -229,7 +228,7 @@ pub fn telemetry_center(
                 <h3>"Switch preset/account"</h3>
                 <p>"Start a separate managed session. The rate-limited source session is left running."</p>
                 <label>"Preset"
-                    <select aria-label="Replacement preset" prop:value=move || preset.get() on:change=move |event| { preset.set(event_target_value(&event)); launch_id.set(String::new()); }>
+                    <select aria-label="Replacement preset" prop:value=move || preset.get() on:change=move |event| preset.set(event_target_value(&event))>
                         {move || {
                             let session = target.get().unwrap_or_else(|| json!({}));
                             workspace.with(|workspace| workspace.launch_presets()).into_iter()
@@ -278,6 +277,9 @@ pub fn telemetry_center(
                             Err(error) => Err(error),
                         };
                         switch_busy.set(false);
+                        // A resolved CreateOutcome confirms the create. A rejection
+                        // may have lost the reply after the host accepted it, so
+                        // retain launch_id for a reconciling retry.
                         match result {
                             Ok(_) => {
                                 switch_status.set("Alternate session started; the source session is unchanged.".into());
@@ -289,7 +291,7 @@ pub fn telemetry_center(
                         }
                     });
                 }>"Start alternate session"</button>
-                <button type="button" on:click=move |_| { target.set(None); launch_id.set(String::new()); switch_status.set(String::new()); }>"Cancel"</button>
+                <button type="button" on:click=move |_| { target.set(None); switch_status.set(String::new()); }>"Cancel"</button>
                 <p role="status">{switch_status}</p>
             </div>
         </section>

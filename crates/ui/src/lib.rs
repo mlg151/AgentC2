@@ -572,24 +572,27 @@ pub fn mount_preview(
                             save_settings.clone(),
                             save_layout.clone(),
                         ))}
-                        {inbox.filter(|inbox| !inbox.items.is_empty() || inbox.error).map(|inbox| {
-                            let state = RwSignal::new(inbox);
-                            let ack = acknowledge_attention.clone();
-                            attention_panel(state, Callback::new(move |(session, signature): (String, String)| {
-                                state.update(|inbox| {
-                                    if let Some(item) = inbox.items.iter_mut().find(|item| {
-                                        item.session == session && item.signature == signature
-                                    }) {
-                                        item.acknowledged = true;
-                                    }
-                                });
-                                let _ = ack.call2(
-                                    &JsValue::UNDEFINED,
-                                    &JsValue::from_str(&session),
-                                    &JsValue::from_str(&signature),
-                                );
-                            }))
-                        })}
+                        {move || {
+                            let visible = telemetry_inbox
+                                .with(|inbox| !inbox.items.is_empty() || inbox.error);
+                            visible.then(|| {
+                                let ack = acknowledge_attention.clone();
+                                attention_panel(telemetry_inbox, Callback::new(move |(session, signature): (String, String)| {
+                                    telemetry_inbox.update(|inbox| {
+                                        if let Some(item) = inbox.items.iter_mut().find(|item| {
+                                            item.session == session && item.signature == signature
+                                        }) {
+                                            item.acknowledged = true;
+                                        }
+                                    });
+                                    let _ = ack.call2(
+                                        &JsValue::UNDEFINED,
+                                        &JsValue::from_str(&session),
+                                        &JsValue::from_str(&signature),
+                                    );
+                                }))
+                            })
+                        }}
                         {live.map(|rpc| view! {
                             <div id="live-chat" hidden=move || !show_chat.get()>{chat::live_panel(rpc)}</div>
                         })}

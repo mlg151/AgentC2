@@ -438,12 +438,10 @@ pub fn alternate_preset_compatible_values(
     preset_command: &str,
     preset_args: &str,
 ) -> bool {
+    let profile = session.get("roeProfile").and_then(Value::as_str);
     if session.get("transport").and_then(Value::as_str) != Some("chat")
         || session.get("provider").and_then(Value::as_str) == Some(preset_provider)
-        || !matches!(
-            session.get("roeProfile").and_then(Value::as_str),
-            Some("full" | "gated" | "provider-default")
-        )
+        || !matches!(profile, Some("full" | "gated" | "provider-default"))
     {
         return false;
     }
@@ -459,7 +457,13 @@ pub fn alternate_preset_compatible_values(
         "antigravity" => "agy",
         _ => return false,
     };
-    preset_command == binary && preset_args.trim().is_empty()
+    if preset_command != binary || !preset_args.trim().is_empty() {
+        return false;
+    }
+    // The request preserves the source profile. With the standard binary and
+    // no arguments already required above, this is the same conservative
+    // provider subset as the launch permission validator for Gated chat.
+    profile != Some("gated") || matches!(preset_provider, "codex" | "claude" | "antigravity")
 }
 
 /// Build a fresh configured-preset launch without an account resume ID. The

@@ -15,6 +15,10 @@ pub const PROTOCOL: &str = "v1";
 const INPUT_LIMIT: usize = 4 * 1024;
 const UNAVAILABLE: &str = "SSH telemetry helper unavailable; install the matching agentc2-host on the configured host's PATH";
 const LOCAL_UNAVAILABLE: &str = "Local telemetry helper unavailable; install the matching agentc2-host in the default WSL distribution";
+const INVENTORY_UNAVAILABLE: &str = "Telemetry inventory unavailable";
+const CHAT_HISTORY_UNAVAILABLE: &str = "Chat telemetry history unavailable";
+const INVENTORY_TIMEOUT: Duration = Duration::from_secs(45);
+const MAX_METRIC: f64 = 9_007_199_254_740_991.0;
 
 fn invocation(target: &str, port: u16, payload: &Value) -> Result<Invocation, String> {
     if !agentc2_core::terminal::valid_ssh_target(target, port) {
@@ -104,6 +108,95 @@ fn history_result_with_timeout(
         .ok_or_else(|| format!("{unavailable}: missing result"))
 }
 
+fn inventory_result_with_timeout(
+    invocation: &Invocation,
+    timeout: Duration,
+) -> Result<Value, String> {
+    history_result_with_timeout(invocation, UNAVAILABLE, timeout)
+        .map_err(|_| INVENTORY_UNAVAILABLE.to_owned())
+}
+
+/// Fetch inventory through the Rust host entrypoint. Inventory errors are
+/// deliberately collapsed: a legacy helper error can contain provider text.
+pub fn inventory_with_timeout(
+    target: &str,
+    port: u16,
+    payload: &Value,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let invocation =
+        invocation(target, port, payload).map_err(|_| INVENTORY_UNAVAILABLE.to_owned())?;
+    inventory_result_with_timeout(&invocation, timeout)
+}
+
+/// Reduce worker journal pages in this process on Linux. The raw pages never
+/// become an IPC response; only the fixed collector result is returned.
+#[cfg(target_os = "linux")]
+pub fn chat_history_in_process(
+    root: &Path,
+    session_id: &str,
+    timeout: Duration,
+) -> Result<Value, String> {
+    if !crate::chat_protocol::session_id(session_id) {
+        return Err("Invalid chat telemetry session ID".to_owned());
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .map_err(|_| CHAT_HISTORY_UNAVAILABLE.to_owned())?;
+    let deadline = std::time::Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| CHAT_HISTORY_UNAVAILABLE.to_owned())?;
+    let remaining = || {
+        deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| CHAT_HISTORY_UNAVAILABLE.to_owned())
+    };
+    let first = {
+        let wait = remaining()?;
+        runtime
+            .block_on(async {
+                tokio::time::timeout(
+                    wait,
+                    crate::worker::request(
+                        root,
+                        crate::worker::Read::History {
+                            session_id,
+                            after: 0,
+                            limit: 1,
+                        },
+                    ),
+                )
+                .await
+            })
+            .map_err(|_| CHAT_HISTORY_UNAVAILABLE.to_owned())?
+            .map_err(|_| CHAT_HISTORY_UNAVAILABLE.to_owned())?
+    };
+    crate::telemetry::chat_usage_history(&first, |after, limit| {
+        let wait = remaining()?;
+        runtime
+            .block_on(async {
+                tokio::time::timeout(
+                    wait,
+                    crate::worker::request(
+                        root,
+                        crate::worker::Read::History {
+                            session_id,
+                            after,
+                            limit,
+                        },
+                    ),
+                )
+                .await
+            })
+            .map_err(|_| CHAT_HISTORY_UNAVAILABLE.to_owned())?
+            .map_err(|_| CHAT_HISTORY_UNAVAILABLE.to_owned())
+    })
+    .map_err(|_| CHAT_HISTORY_UNAVAILABLE.to_owned())
+}
+
 /// Fetch one provider's bounded usage history through the local host, using
 /// WSL on Windows so Linux provider files are never read through a Windows path.
 pub fn local_history(provider: &str, session_id: &str) -> Result<Value, String> {
@@ -169,6 +262,242 @@ pub fn history_with_timeout(
     history_result_with_timeout(&invocation, UNAVAILABLE, timeout)
 }
 
+fn metadata_text(value: Option<&Value>, max: usize) -> Option<String> {
+    let value = value?.as_str()?.trim();
+    (!value.is_empty() && value.len() <= max * 4).then(|| value.chars().take(max).collect())
+}
+
+fn metadata_metric(value: Option<&Value>) -> Option<f64> {
+    let value = value?.as_f64()?;
+    (value.is_finite() && (0.0..=MAX_METRIC).contains(&value)).then_some(value)
+}
+
+fn metadata_timestamp(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(value)
+            if value.len() <= 100 && chrono::DateTime::parse_from_rfc3339(value).is_ok() =>
+        {
+            Some(value.clone())
+        }
+        Value::Number(value) => value
+            .as_f64()
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .map(crate::telemetry::epoch_to_iso)
+            .and_then(|value| value.as_str().map(str::to_owned)),
+        _ => None,
+    }
+}
+
+fn metadata_sample(value: &Value, provider: &str) -> Option<Value> {
+    let at = metadata_timestamp(value.get("at").or_else(|| value.get("sampledAt")))?;
+    let keys = ["inputTokens", "outputTokens", "totalTokens", "costUsd"];
+    let present = keys
+        .iter()
+        .any(|key| value.get(*key).is_some_and(|value| !value.is_null()));
+    let valid = keys
+        .iter()
+        .any(|key| metadata_metric(value.get(*key)).is_some());
+    let invalid = keys.iter().any(|key| {
+        value
+            .get(*key)
+            .is_some_and(|value| !value.is_null() && metadata_metric(Some(value)).is_none())
+    });
+    if !present || (!valid && !invalid) {
+        return None;
+    }
+    let mut sample = agentc2_core::telemetry::usage_sample_summary(value);
+    sample["at"] = json!(at);
+    sample["provider"] =
+        json!(metadata_text(value.get("provider"), 200).unwrap_or_else(|| provider.to_owned()));
+    sample["model"] =
+        json!(metadata_text(value.get("model"), 200).unwrap_or_else(|| "unknown".to_owned()));
+    if let Some(project) = metadata_text(value.get("project"), 500) {
+        sample["project"] = json!(project);
+    }
+    sample["partial"] = json!(
+        sample["partial"].as_bool() == Some(true)
+            || value.get("partial").and_then(Value::as_bool) == Some(true)
+            || invalid
+    );
+    Some(sample)
+}
+
+fn metadata_rate_limit(value: Option<Value>) -> Option<Value> {
+    let value = value?;
+    let limited = value.get("limited").and_then(Value::as_bool) == Some(true);
+    let resolved = !limited && value.get("resolved").and_then(Value::as_bool) == Some(true);
+    if !limited && !resolved {
+        return None;
+    }
+    let mut clean = json!({"limited": limited});
+    if resolved {
+        clean["resolved"] = Value::Bool(true);
+    }
+    if let Some(cursor) = value.get("cursor").and_then(Value::as_i64) {
+        clean["cursor"] = json!(cursor);
+    }
+    if let Some(confidence) = metadata_text(value.get("confidence"), 20)
+        && matches!(confidence.as_str(), "confirmed" | "inferred" | "unknown")
+    {
+        clean["confidence"] = Value::String(confidence);
+    }
+    if let Some(at) = metadata_timestamp(value.get("at")) {
+        clean["at"] = Value::String(at);
+    }
+    Some(clean)
+}
+
+fn metadata_samples(values: &[Value], provider: &str) -> (Vec<Value>, bool) {
+    let mut clean = Vec::new();
+    let mut partial = false;
+    for value in values {
+        if let Some(sample) = metadata_sample(value, provider) {
+            partial |= sample["partial"] == true;
+            clean.push(sample);
+        } else {
+            partial = true;
+        }
+    }
+    (clean, partial)
+}
+
+fn metadata_session(session: &Value) -> Option<Value> {
+    let provider = metadata_text(session.get("provider"), 200)?;
+    let key = metadata_text(session.get("key"), 300)?;
+    let transport = match session.get("transport").and_then(Value::as_str) {
+        Some("chat") => "chat",
+        Some("terminal") => "terminal",
+        _ => "unknown",
+    };
+    let mut clean = json!({"key": key, "provider": provider.clone(), "transport": transport});
+    for (field, max) in [("id", 200), ("providerSessionId", 200)] {
+        if let Some(value) = metadata_text(session.get(field), max) {
+            clean[field] = json!(value);
+        }
+    }
+    if let Some(kind) = session.get("kind").and_then(Value::as_str).filter(|kind| {
+        matches!(
+            *kind,
+            "conversation" | "managed" | "background" | "unmanaged" | "external-tmux"
+        )
+    }) {
+        clean["kind"] = json!(kind);
+    }
+    if let Some(cwd) = session
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|cwd| cwd.len() <= 4096)
+    {
+        clean["cwd"] = json!(cwd);
+    }
+    if let Some(profile) = session
+        .get("roeProfile")
+        .and_then(Value::as_str)
+        .filter(|profile| matches!(*profile, "full" | "gated" | "provider-default"))
+    {
+        clean["roeProfile"] = json!(profile);
+    }
+    let mut invalid_chat_id = false;
+    if let Some(id) = session.get("chatSessionId") {
+        if let Some(id) = metadata_text(Some(id), 200)
+            && crate::chat_protocol::session_id(&id)
+        {
+            clean["chatSessionId"] = json!(id);
+        } else {
+            invalid_chat_id = true;
+        }
+    }
+    let telemetry = session.get("telemetry").unwrap_or(&Value::Null);
+    let explicit = session
+        .get("usageSamples")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let legacy = telemetry
+        .get("usageSamples")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let (explicit, explicit_partial) = metadata_samples(&explicit, &provider);
+    let (legacy, legacy_partial) = metadata_samples(&legacy, &provider);
+    let status = match telemetry.get("status").and_then(Value::as_str) {
+        Some("reported") => "reported",
+        Some("stale") => "stale",
+        _ => "unknown",
+    };
+    let mut rate_limit = metadata_rate_limit(session.get("rateLimit").cloned())
+        .or_else(|| metadata_rate_limit(telemetry.get("rateLimit").cloned()));
+    if transport == "chat" {
+        if let Some(events) = session.get("events").and_then(Value::as_array) {
+            if let Some(event_rate) =
+                metadata_rate_limit(crate::telemetry::rate_limit_from_chat_events(events))
+            {
+                rate_limit = Some(event_rate);
+            }
+        }
+    } else if rate_limit.is_none()
+        && let Some(output) = session.get("outputTail").and_then(Value::as_str)
+        && agentc2_core::attention::classify("terminal", "", None, output).is_some_and(|signal| {
+            signal.detail == agentc2_core::attention::RATE_LIMIT_INFERRED_DETAIL
+        })
+    {
+        rate_limit = Some(json!({"limited": true, "confidence": "inferred"}));
+    }
+    let partial = invalid_chat_id
+        || session.get("partial").and_then(Value::as_bool) == Some(true)
+        || telemetry.get("partial").and_then(Value::as_bool) == Some(true)
+        || explicit_partial
+        || legacy_partial
+        || (explicit.is_empty() && legacy.is_empty() && status == "reported");
+    clean["usageSamples"] = Value::Array(explicit);
+    clean["telemetry"] = json!({
+        "status": status,
+        "partial": partial,
+        "rateLimit": rate_limit,
+        "usageSamples": legacy,
+    });
+    clean["partial"] = Value::Bool(partial);
+    Some(clean)
+}
+
+fn metadata_inventory(raw: &Value) -> Value {
+    let mut sessions = Vec::new();
+    let mut partial = false;
+    for session in raw
+        .get("sessions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(session) = metadata_session(session) {
+            sessions.push(session);
+        } else {
+            partial = true;
+        }
+    }
+    json!({"sessions": sessions, "partial": partial})
+}
+
+fn reduce_captured_inventory(captured: &Value) -> Result<Value, String> {
+    if captured.get("sessions").and_then(Value::as_array).is_none() {
+        return Err(INVENTORY_UNAVAILABLE.to_owned());
+    }
+    Ok(metadata_inventory(captured))
+}
+
+fn capture_inventory(payload: &Value) -> Result<Value, String> {
+    let invocation =
+        crate::chat_remote::local_invocation(payload, crate::chat_remote::cleanup_helper());
+    let captured = crate::chat_remote::run(
+        &invocation,
+        INVENTORY_TIMEOUT,
+        INVENTORY_UNAVAILABLE,
+        |_| {},
+    )
+    .map_err(|_| INVENTORY_UNAVAILABLE.to_owned())?;
+    reduce_captured_inventory(&captured)
+}
+
 /// Linux host CLI entrypoint. The response contains metadata only; transcript
 /// bodies and arbitrary provider fields never cross the SSH boundary.
 pub fn serve(version: &str, input: impl Read, home: &Path) -> Value {
@@ -186,6 +515,9 @@ pub fn serve(version: &str, input: impl Read, home: &Path) -> Value {
         }
         let payload: Value =
             serde_json::from_slice(&bytes).map_err(|_| "Invalid telemetry request".to_owned())?;
+        if payload.get("action").and_then(Value::as_str) == Some("inventory") {
+            return capture_inventory(&payload);
+        }
         if payload.get("chatSessionId").is_some() {
             let session_id = payload
                 .get("chatSessionId")
@@ -195,35 +527,8 @@ pub fn serve(version: &str, input: impl Read, home: &Path) -> Value {
                 .ok_or("Invalid chat telemetry session ID")?;
             #[cfg(target_os = "linux")]
             {
-                const FAILURE: &str = "Chat telemetry history unavailable";
                 let root = home.join(".cache").join("agentc2").join("chat-v1");
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_io()
-                    .enable_time()
-                    .build()
-                    .map_err(|_| FAILURE.to_owned())?;
-                let first = runtime
-                    .block_on(crate::worker::request(
-                        &root,
-                        crate::worker::Read::History {
-                            session_id,
-                            after: 0,
-                            limit: 1,
-                        },
-                    ))
-                    .map_err(|_| FAILURE.to_owned())?;
-                return crate::telemetry::chat_usage_history(&first, |after, limit| {
-                    runtime
-                        .block_on(crate::worker::request(
-                            &root,
-                            crate::worker::Read::History {
-                                session_id,
-                                after,
-                                limit,
-                            },
-                        ))
-                        .map_err(|_| FAILURE.to_owned())
-                });
+                return chat_history_in_process(&root, session_id, INVENTORY_TIMEOUT);
             }
             #[cfg(not(target_os = "linux"))]
             return Err("Chat telemetry requires the Linux host helper".to_owned());
@@ -327,5 +632,115 @@ mod tests {
             home.path(),
         );
         assert!(response["error"].as_str().is_some());
+    }
+
+    #[test]
+    fn unavailable_inventory_fails_closed() {
+        let invocation = Invocation {
+            binary: "agentc2-host-that-does-not-exist".to_owned(),
+            args: Vec::new(),
+            stdin: Vec::new(),
+        };
+        let error =
+            inventory_result_with_timeout(&invocation, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(error, INVENTORY_UNAVAILABLE);
+        assert!(!error.contains("secret prompt"));
+    }
+
+    #[test]
+    fn captured_inventory_helper_output_is_metadata_only() {
+        let captured = json!({"sessions": [{
+            "key":"tmux:one", "provider":"codex", "id":"native", "kind":"conversation",
+            "title":"secret prompt title", "outputTail":"secret output tail",
+            "cwd":"/fixture", "transport":"chat",
+            "chatSessionId":"chat-00000000000000000000000000000001",
+            "providerSessionId":"native",
+            "events":[{"type":"error", "data":{"code":"rate_limit", "message":"secret provider detail"}}],
+            "telemetry":{
+                "status":"reported", "detail":"secret provider error",
+                "rateLimit":{"limited":true, "detail":"secret rate detail"},
+                "usageSamples":[{
+                    "at":"2026-01-01T00:00:00Z", "model":"fixture-model",
+                    "totalTokens":7, "transcript":"secret sample prompt"
+                }]
+            }
+        }]});
+        let reduced = reduce_captured_inventory(&captured).unwrap();
+        assert_eq!(
+            reduce_captured_inventory(&json!({"error":"secret provider detail"})).unwrap_err(),
+            INVENTORY_UNAVAILABLE
+        );
+        let encoded = reduced.to_string();
+        for secret in [
+            "secret prompt title",
+            "secret output tail",
+            "secret provider detail",
+            "secret provider error",
+            "secret rate detail",
+            "secret sample prompt",
+        ] {
+            assert!(
+                !encoded.contains(secret),
+                "{secret} crossed the host boundary"
+            );
+        }
+        let session = &reduced["sessions"][0];
+        assert_eq!(session["key"], "tmux:one");
+        assert_eq!(session["telemetry"]["usageSamples"][0]["totalTokens"], 7.0);
+        assert_eq!(session["telemetry"]["rateLimit"]["limited"], true);
+        assert!(session.get("title").is_none());
+        assert!(session.get("outputTail").is_none());
+        assert!(session.get("events").is_none());
+        assert!(session["telemetry"].get("detail").is_none());
+        assert!(session["telemetry"]["rateLimit"].get("detail").is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_local_history_uses_the_in_process_worker_route() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::fs::PermissionsExt;
+
+        const SESSION: &str = "chat-00000000000000000000000000000001";
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = root.path().join("worker.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = Vec::new();
+                BufReader::new(&mut stream)
+                    .read_until(b'\n', &mut line)
+                    .unwrap();
+                let request: Value = serde_json::from_slice(&line).unwrap();
+                let result = if request["limit"] == 1 {
+                    json!({
+                        "latestCursor":2,
+                        "session":{"provider":"codex", "model":"fixture-model", "providerSessionId":"native"}
+                    })
+                } else {
+                    json!({
+                        "events":[
+                            {"type":"usage.updated", "sequence":1, "timestamp":"2026-01-01T00:00:00Z",
+                             "data":{"inputTokens":5, "outputTokens":2, "totalTokens":7, "text":"secret prompt"}},
+                            {"type":"usage.updated", "sequence":2, "timestamp":"2026-01-02T00:00:00Z",
+                             "data":{"inputTokens":8, "outputTokens":5, "totalTokens":13}}
+                        ],
+                        "cursor":2, "latestCursor":2, "hasMore":false,
+                        "retainedFrom":1, "truncated":false
+                    })
+                };
+                let mut response =
+                    serde_json::to_vec(&json!({"ok":true, "result":result})).unwrap();
+                response.push(b'\n');
+                stream.write_all(&response).unwrap();
+            }
+        });
+        let reply = chat_history_in_process(root.path(), SESSION, Duration::from_secs(2)).unwrap();
+        server.join().unwrap();
+        assert_eq!(reply["usageSamples"][0]["totalTokens"], 6.0);
+        assert!(!reply.to_string().contains("secret prompt"));
     }
 }

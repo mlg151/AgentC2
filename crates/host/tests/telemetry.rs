@@ -144,6 +144,27 @@ fn codex_reports_context_tokens_and_rate_from_recent_samples() {
 }
 
 #[test]
+fn codex_task_started_preserves_cumulative_usage_baseline() {
+    let home = tempfile::tempdir().unwrap();
+    let now = now_secs();
+    codex_home(
+        home.path(),
+        &[
+            token_count(now - 2.0, 50, 100),
+            json!({
+                "type": "event_msg",
+                "timestamp": iso(now - 1.0),
+                "payload": {"type": "task_started"}
+            }),
+            token_count(now, 100, 200),
+        ],
+    );
+    let result = provider_telemetry("codex", SESSION, home.path());
+    assert_eq!(result["usageSamples"].as_array().unwrap().len(), 1);
+    assert_eq!(result["usageSamples"][0]["totalTokens"], 100.0);
+}
+
+#[test]
 fn codex_stale_samples_and_missing_databases_stay_honest() {
     let home = tempfile::tempdir().unwrap();
     let now = now_secs();

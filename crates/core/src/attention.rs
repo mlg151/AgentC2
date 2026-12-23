@@ -44,6 +44,13 @@ pub fn classify(
             detail: "The provider reports that this agent needs attention.",
         });
     }
+    if looks_like_prompt(output_tail) {
+        return Some(Signal {
+            kind: "input",
+            confidence: "inferred",
+            detail: INFERRED_DETAIL,
+        });
+    }
     if looks_like_rate_limit(output_tail) {
         return Some(Signal {
             kind: "failed",
@@ -51,11 +58,7 @@ pub fn classify(
             detail: RATE_LIMIT_INFERRED_DETAIL,
         });
     }
-    looks_like_prompt(output_tail).then_some(Signal {
-        kind: "input",
-        confidence: "inferred",
-        detail: INFERRED_DETAIL,
-    })
+    None
 }
 
 /// Inspect the last eight non-blank lines after stripping ANSI SGR sequences.
@@ -192,6 +195,19 @@ mod tests {
         assert_eq!((signal.kind, signal.confidence), ("failed", "inferred"));
         assert_eq!(signal.detail, RATE_LIMIT_INFERRED_DETAIL);
         assert!(!looks_like_rate_limit("HTTP 1429"));
+    }
+
+    #[test]
+    fn inferred_prompt_takes_precedence_over_rate_limit_text() {
+        let signal = classify(
+            "terminal",
+            "live",
+            None,
+            "HTTP 429 Too Many Requests\nDo you want to proceed? [y/n]",
+        )
+        .unwrap();
+        assert_eq!((signal.kind, signal.confidence), ("input", "inferred"));
+        assert_eq!(signal.detail, INFERRED_DETAIL);
     }
 
     #[test]

@@ -781,14 +781,26 @@ where
             .as_ref()
             .is_some_and(|alert| alert.get("resolved").and_then(Value::as_bool) == Some(true))
     {
-        let cursor = rate_limit
+        let tail_complete = rate_limit
             .as_ref()
-            .and_then(|alert| alert.get("cursor"))
-            .cloned()
-            .unwrap_or(Value::Null);
-        rate_limit = Some(json!({"limited": true, "confidence": "unknown", "cursor": cursor}));
+            .and_then(|alert| alert.get("cursor").and_then(Value::as_i64))
+            .is_some_and(|cursor| {
+                cursor >= 0
+                    && cursor <= latest
+                    && latest - cursor
+                        <= agentc2_core::telemetry::CHAT_USAGE_HISTORY_MAX_EVENTS as i64
+                    && (cursor..=latest).all(|sequence| history.coverage.contains(&sequence))
+            });
+        if !tail_complete {
+            let cursor = rate_limit
+                .as_ref()
+                .and_then(|alert| alert.get("cursor"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            rate_limit = Some(json!({"limited": true, "confidence": "unknown", "cursor": cursor}));
+        }
     }
-    let page = json!({"usageModels": history.models, "mixedModels": history.mixed_models});
+    let page = json!({"usageModels": history.models, "mixedModels": history.mixed_models, "coverage": history.coverage});
     let chat = json!({"provider": session["provider"], "model": session["model"], "providerSessionId": session["providerSessionId"], "baselineRequired": true});
     let samples =
         agentc2_core::telemetry::chat_usage_samples(&history.events, &chat, &page, complete)
@@ -1086,23 +1098,29 @@ pub fn usage_samples(items: &[Value], provider: &str) -> (Vec<Value>, bool) {
         }
 
         let mut total = None;
+        let mut cumulative_token_count = false;
         if kind == Some("event_msg") {
-            let info = item_map
-                .get("payload")
-                .and_then(Value::as_object)
-                .and_then(|payload| payload.get("info"))
-                .and_then(Value::as_object);
-            total = info
-                .and_then(|info| info.get("total_token_usage"))
-                .and_then(Value::as_object)
-                .and_then(|total| number(total.get("total_tokens")));
-            if total.is_none() {
-                // `last_token_usage` can be repeated by rate-limit updates. It
-                // is not evidence of new tokens without a cumulative change.
-                previous_total = None;
-                token_baseline_unknown = true;
-                partial = true;
-                continue;
+            let payload = item_map.get("payload").and_then(Value::as_object);
+            cumulative_token_count = payload
+                .and_then(|payload| payload.get("type"))
+                .and_then(Value::as_str)
+                == Some("token_count");
+            if cumulative_token_count {
+                let info = payload
+                    .and_then(|payload| payload.get("info"))
+                    .and_then(Value::as_object);
+                total = info
+                    .and_then(|info| info.get("total_token_usage"))
+                    .and_then(Value::as_object)
+                    .and_then(|total| number(total.get("total_tokens")));
+                if total.is_none() {
+                    // `last_token_usage` can be repeated by rate-limit updates. It
+                    // is not evidence of new tokens without a cumulative change.
+                    previous_total = None;
+                    token_baseline_unknown = true;
+                    partial = true;
+                    continue;
+                }
             }
         }
         let Some(mut sample) = single_usage_sample(item, provider) else {
@@ -1120,7 +1138,7 @@ pub fn usage_samples(items: &[Value], provider: &str) -> (Vec<Value>, bool) {
         {
             continue;
         }
-        if kind == Some("event_msg") {
+        if cumulative_token_count {
             let total = total.unwrap();
             if token_baseline_unknown || previous_total.is_none() {
                 previous_total = Some(total);

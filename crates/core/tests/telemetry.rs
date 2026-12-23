@@ -243,6 +243,89 @@ fn session_model_provenance_covers_samples_before_a_later_switch() {
 }
 
 #[test]
+fn claude_result_message_model_keys_attribute_correlated_usage() {
+    let events = vec![
+        json!({"sequence":1,"type":"usage.updated","timestamp":"2026-01-01T00:00:00Z","data":{"totalTokens":10}}),
+        json!({"sequence":2,"type":"provider.event","data":{"method":"claude/ResultMessage","payload":{"model_usage":{"claude-test":{"inputTokens":10,"secret":"do not retain"}},"text":"secret provider body"}}}),
+        json!({"sequence":3,"type":"usage.updated","timestamp":"2026-01-01T00:01:00Z","data":{"totalTokens":20}}),
+        json!({"sequence":4,"type":"provider.event","data":{"method":"claude/ResultMessage","payload":{"model_usage":{"claude-test":{"inputTokens":10,"secret":"do not retain"}},"text":"secret provider body"}}}),
+    ];
+    let history =
+        collect_usage_history(4, |_, _| Ok::<_, ()>(page(events.clone(), 4, 4, false))).unwrap();
+    assert!(!history.mixed_models);
+    let page = json!({"usageModels":history.models.clone(), "mixedModels":history.mixed_models});
+    let samples = chat_usage_samples(
+        &history.events,
+        &json!({"provider":"claude","model":"configured-model"}),
+        &page,
+        history.complete,
+    );
+    assert_eq!(samples.len(), 2);
+    assert!(
+        samples
+            .iter()
+            .all(|sample| sample["model"] == "claude-test")
+    );
+    assert!(
+        !history
+            .events
+            .iter()
+            .any(|event| event.to_string().contains("do not retain"))
+    );
+    assert!(
+        !history
+            .events
+            .iter()
+            .any(|event| event.to_string().contains("secret provider body"))
+    );
+}
+
+#[test]
+fn claude_result_message_requires_matching_turn_evidence() {
+    let events = vec![
+        json!({"sequence":1,"type":"usage.updated","turnId":"turn-1","timestamp":"2026-01-01T00:00:00Z","data":{"totalTokens":10}}),
+        json!({"sequence":2,"type":"provider.event","turnId":"turn-2","data":{"method":"claude/ResultMessage","payload":{"origin":{"kind":"task-notification"},"model_usage":{"background-model":{}}}}}),
+        json!({"sequence":3,"type":"usage.updated","turnId":"turn-2","timestamp":"2026-01-01T00:01:00Z","data":{"totalTokens":20}}),
+        json!({"sequence":4,"type":"provider.event","turnId":"turn-2","data":{"method":"claude/ResultMessage","payload":{"model_usage":{"claude-test":{}}}}}),
+    ];
+    let history =
+        collect_usage_history(4, |_, _| Ok::<_, ()>(page(events.clone(), 4, 4, false))).unwrap();
+    let page = json!({"usageModels":history.models, "mixedModels":history.mixed_models});
+    let samples = chat_usage_samples(
+        &history.events,
+        &json!({"provider":"claude","model":"configured-model"}),
+        &page,
+        history.complete,
+    );
+    assert_eq!(samples.len(), 2);
+    assert_eq!(samples[0]["model"], "unknown");
+    assert_eq!(samples[1]["model"], "claude-test");
+}
+
+#[test]
+fn inferred_models_do_not_cross_an_unknown_journal_interval() {
+    let events = vec![
+        json!({"sequence":1,"type":"session.updated","data":{"detail":"Model changed to fallback"}}),
+        json!({"sequence":2,"type":"usage.updated","timestamp":"2026-01-01T00:00:00Z","data":{"totalTokens":10}}),
+        json!({"sequence":3,"type":"usage.updated","gap":true,"data":{"inputTokens":null,"outputTokens":null,"totalTokens":null,"costUsd":null}}),
+        json!({"sequence":4,"type":"usage.updated","timestamp":"2026-01-01T00:02:00Z","data":{"totalTokens":20}}),
+        json!({"sequence":5,"type":"usage.updated","timestamp":"2026-01-01T00:03:00Z","data":{"totalTokens":30}}),
+        json!({"sequence":6,"type":"usage.updated","timestamp":"2026-01-01T00:04:00Z","data":{"totalTokens":40}}),
+    ];
+    let samples = chat_usage_samples(
+        &events,
+        &json!({"provider":"codex","model":"initial-model","baselineRequired":true}),
+        &json!({"usageModels":{"6":"explicit-model"}}),
+        false,
+    );
+    assert_eq!(samples.len(), 2);
+    assert_eq!(samples[0]["eventId"], "chat:5");
+    assert_eq!(samples[0]["model"], "unknown");
+    assert_eq!(samples[1]["eventId"], "chat:6");
+    assert_eq!(samples[1]["model"], "explicit-model");
+}
+
+#[test]
 fn history_collection_drops_arbitrary_and_oversized_fields() {
     let raw = json!({
         "events":[{
