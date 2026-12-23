@@ -215,6 +215,7 @@ impl WorktreeDrawer {
                         scope["hostId"] = serde_json::json!(host);
                     }
                     let mut successful = true;
+                    let mut detail_error = None;
                     match api.call(2, &scope).await {
                         Ok(value) => {
                             // Discard a reply that resolved after the user
@@ -238,6 +239,12 @@ impl WorktreeDrawer {
                                 continue;
                             }
                             let listed = value.as_array().cloned().unwrap_or_default();
+                            let reviewed_tree = listed
+                                .first()
+                                .and_then(|entry| entry.get("indexTree"))
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
                             // The deployed selection: keep the current file
                             // when it survived, otherwise the first changed
                             // file.
@@ -263,11 +270,26 @@ impl WorktreeDrawer {
                                     .as_object_mut()
                                     .expect("scope is an object")
                                     .insert("fileId".into(), serde_json::json!(file_id));
+                                if !reviewed_tree.is_empty() {
+                                    detail_payload["indexTree"] = serde_json::json!(reviewed_tree);
+                                }
                                 match api.call(3, &detail_payload).await {
-                                    Ok(value) => detail = Some(value),
+                                    Ok(value) => {
+                                        if !reviewed_tree.is_empty()
+                                            && value["indexTree"]
+                                                .as_str()
+                                                .is_some_and(|tree| tree != reviewed_tree)
+                                        {
+                                            successful = false;
+                                            detail_error =
+                                                Some("The index changed; refresh the diff".into());
+                                        } else {
+                                            detail = Some(value);
+                                        }
+                                    }
                                     Err(error) => {
                                         successful = false;
-                                        diff_error.set(error);
+                                        detail_error = Some(error);
                                     }
                                 }
                             }
@@ -315,6 +337,9 @@ impl WorktreeDrawer {
                                     .to_owned()
                             };
                             if successful {
+                                if !reviewed_tree.is_empty() {
+                                    scope["indexTree"] = serde_json::json!(reviewed_tree);
+                                }
                                 let scope_key = format!("{scope}\u{0}{file_id}");
                                 if diff_scope_key.get_untracked() != scope_key {
                                     // A scope change invalidates any open
@@ -331,6 +356,12 @@ impl WorktreeDrawer {
                                 }
                                 diff_error.set(String::new());
                             }
+                            // A detail failure is published only after the
+                            // generation and target checks above. A response
+                            // for file A must not overwrite file B's state.
+                            if let Some(error) = detail_error {
+                                diff_error.set(error);
+                            }
                             diff_files.set(listed);
                             diff_file_id.set(file_id);
                             diff_detail.set(detail);
@@ -341,6 +372,14 @@ impl WorktreeDrawer {
                         Err(error) => {
                             if diff_generation.get_untracked() != generation
                                 || !open.get_untracked()
+                            {
+                                return;
+                            }
+                            let (fresh_host, fresh_name, fresh_operation, _) =
+                                diff_target(selection, inventory, api.read_only);
+                            if fresh_host != host
+                                || fresh_name != name
+                                || fresh_operation != operation_id
                             {
                                 return;
                             }
@@ -472,6 +511,13 @@ impl WorktreeDrawer {
                                                     let id = id.clone();
                                                     move |_| {
                                                         diff_file_id.set(id.clone());
+                                                        diff_detail.set(None);
+                                                        diff_snapshot.set(None);
+                                                        diff_hunk.set(String::new());
+                                                        diff_confirm.set(String::new());
+                                                        diff_stale.set(true);
+                                                        diff_loading.set(true);
+                                                        diff_error.set(String::new());
                                                         diff_action.update(|action| *action += 1);
                                                         diff_busy.set(false);
                                                         diff_generation
@@ -601,6 +647,12 @@ impl WorktreeDrawer {
                                                                                             let hunk_id = hunk_id.clone();
                                                                                             move |_| {
                                 diff_hunk.set(hunk_id.clone());
+                                diff_detail.set(None);
+                                diff_snapshot.set(None);
+                                diff_confirm.set(String::new());
+                                diff_stale.set(true);
+                                diff_loading.set(true);
+                                diff_error.set(String::new());
                                 diff_action.update(|action| *action += 1);
                                 diff_busy.set(false);
                                 diff_generation.update(|generation| *generation += 1);
@@ -757,39 +809,37 @@ fn diff_target(
         crate::TerminalAction::Attach(key) => key.clone(),
         _ => String::new(),
     });
-    // An unqualified selection is the fixed preview route's live inventory.
-    // Workspace host aliases have no SSH binding in the preview; never
-    // resolve an arbitrary host-qualified key by its session-name suffix.
-    let Some((host, name)) = crate::worktree_ui::review_selection(&key, ssh_read_only) else {
+    let Some((qualified_host, name)) = crate::worktree_ui::review_selection(&key, ssh_read_only)
+    else {
         return (None, String::new(), String::new(), Value::Null);
     };
-    let host = host
-        .map(str::to_owned)
-        .or_else(|| (!ssh_read_only).then(|| "local".to_owned()));
-    let (operation, head_commit, pull_request) = match inventory.get_untracked() {
-        crate::workspace::Inventory::Ready(sessions, _) => sessions
-            .iter()
-            .find(|session| {
-                session.id() == name
-                    && if key.contains('/') {
-                        session.inventory_key() == key
-                    } else {
-                        match host.as_deref() {
-                            Some(host) => session.host_id() == Some(host),
-                            None => session.host_id().is_none(),
-                        }
-                    }
-            })
-            .map(|session| {
-                (
-                    session.worktree_operation().to_owned(),
-                    session.head_commit().to_owned(),
-                    session.pull_request().cloned(),
-                )
-            })
-            .unwrap_or_default(),
-        _ => Default::default(),
+    let matched = match inventory.get_untracked() {
+        crate::workspace::Inventory::Ready(sessions, _) => {
+            let matches: Vec<_> = sessions
+                .iter()
+                .filter(|session| {
+                    session.id() == name && (!key.contains('/') || session.inventory_key() == key)
+                })
+                .collect();
+            // An unqualified name is safe only when the roster has one row;
+            // host-qualified fleet rows retain their configured identity.
+            if matches.len() == 1 || key.contains('/') {
+                matches.first().map(|session| {
+                    (
+                        session.host_id().map(str::to_owned),
+                        session.worktree_operation().to_owned(),
+                        session.head_commit().to_owned(),
+                        session.pull_request().cloned(),
+                    )
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
     };
+    let (inventory_host, operation, head_commit, pull_request) = matched.unwrap_or_default();
+    let host = qualified_host.map(str::to_owned).or(inventory_host);
     let metadata = serde_json::json!({"headCommit": head_commit, "pullRequest": pull_request});
     (host, name.to_owned(), operation, metadata)
 }
@@ -966,6 +1016,10 @@ fn diff_review(
                 &file_id,
             )
         };
+        if !current() {
+            finish_action(diff_action, diff_busy, action_id);
+            return;
+        }
         match api.call(4, &payload).await {
             Ok(result) if current() => {
                 diff_stale.set(false);
@@ -1061,17 +1115,46 @@ fn diff_change(
         .unwrap_or_default()
         .to_owned();
     let generation = diff_generation.get_untracked();
+    let review_host = scope["hostId"].as_str().map(str::to_owned);
+    let review_name = scope["name"].as_str().unwrap_or_default().to_owned();
+    let review_operation = scope["operationId"].as_str().unwrap_or_default().to_owned();
+    let current_detail = diff_detail.get_untracked();
+    let hunk_matches = crate::worktree_ui::mutation_target_matches(
+        &diff_file_id.get_untracked(),
+        &file_id,
+        current_detail.as_ref(),
+        &revision,
+        &diff_hunk.get_untracked(),
+        &hunk_id,
+        operation,
+    );
+    if api.read_only
+        || !completion_current(
+            open,
+            selection,
+            inventory,
+            diff_generation,
+            diff_snapshot,
+            diff_file_id,
+            api.read_only,
+            generation,
+            &review_host,
+            &review_name,
+            &review_operation,
+            &file_id,
+        )
+        || !hunk_matches
+    {
+        diff_snapshot.set(None);
+        diff_detail.set(None);
+        diff_confirm.set(String::new());
+        diff_stale.set(true);
+        diff_error.set("The reviewed file or hunk changed; refresh before acting".into());
+        return;
+    }
     let action_id = diff_action.get_untracked().wrapping_add(1);
     diff_action.set(action_id);
     diff_busy.set(true);
-    let payload =
-        crate::worktree_ui::hunk_payload(&scope, &file_id, &revision, &hunk_id, operation);
-    let review_host = payload["hostId"].as_str().map(str::to_owned);
-    let review_name = payload["name"].as_str().unwrap_or_default().to_owned();
-    let review_operation = payload["operationId"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
     let read_only = api.read_only;
     spawn_local(async move {
         let current = || {
@@ -1088,22 +1171,39 @@ fn diff_change(
                 &review_name,
                 &review_operation,
                 &file_id,
-            ) && diff_detail
-                .get_untracked()
-                .as_ref()
-                .and_then(|detail| detail.get("revision").and_then(serde_json::Value::as_str))
-                == Some(revision.as_str())
-                && (operation == "unstage" || diff_hunk.get_untracked() == hunk_id)
+            ) && crate::worktree_ui::mutation_target_matches(
+                &diff_file_id.get_untracked(),
+                &file_id,
+                diff_detail.get_untracked().as_ref(),
+                &revision,
+                &diff_hunk.get_untracked(),
+                &hunk_id,
+                operation,
+            )
         };
+        // No await occurs between this check and api.call: a selection event
+        // cannot slip between validating the target and sending the mutation.
+        if !current() {
+            finish_action(diff_action, diff_busy, action_id);
+            return;
+        }
+        let payload =
+            crate::worktree_ui::hunk_payload(&scope, &file_id, &revision, &hunk_id, operation);
         match api.call(4, &payload).await {
             Ok(_) if current() => {
                 diff_error.set(String::new());
-                diff_stale.set(false);
+                diff_detail.set(None);
+                diff_snapshot.set(None);
+                diff_confirm.set(String::new());
+                diff_stale.set(true);
                 diff_generation.update(|generation| *generation += 1);
             }
             Ok(_) => {}
             Err(error) if current() => {
                 diff_error.set(error);
+                diff_detail.set(None);
+                diff_snapshot.set(None);
+                diff_confirm.set(String::new());
                 diff_stale.set(true);
             }
             Err(_) => {}

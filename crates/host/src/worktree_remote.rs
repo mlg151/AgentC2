@@ -435,7 +435,8 @@ pub fn serve(version: &str, action: &str, input: impl std::io::Read) -> Value {
         let root = crate::worktree::default_root().ok_or("Worktree storage is unavailable")?;
         let service = crate::worktree::Service::open_ssh_review(root)?;
         match action {
-            "list" => Ok(Value::Array(service.list_bounded(OUTPUT_LIMIT / 2)?)),
+            // SSH review is read-only: do not refresh/save PR records here.
+            "list" => Ok(Value::Array(service.list_bounded(OUTPUT_LIMIT / 2, false)?)),
             "files" => service.files(&payload),
             "detail" => service.detail(&payload),
             "inspect" => service.inspect(&payload),

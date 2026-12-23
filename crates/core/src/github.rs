@@ -274,10 +274,26 @@ fn create_pull_request(
             "The reviewed commit changed before pull request creation",
         ));
     }
-    if remote_branch_head(runner, path, branch)? != head {
+    let published = remote_branch_head(runner, path, branch)?;
+    if published != head {
         return Err(GhError::new(
             "Published branch changed before pull request creation",
         ));
+    }
+    // A branch-name PR create is not atomic with the remote OID. Claim the
+    // exact reviewed ref with a compare-and-swap push immediately before the
+    // create; if another writer advanced it, the lease fails and no PR is
+    // attempted. A lost push response is never replayed automatically.
+    let push_url = remote_url(runner, path, true)?;
+    let reference = format!("refs/heads/{branch}");
+    let lease = format!("--force-with-lease={reference}:{published}");
+    let refspec = format!("{head}:{reference}");
+    if let Err(error) = runner.git(path, &["push", &lease, &push_url, &refspec]) {
+        let actual = remote_branch_head(runner, path, branch).ok();
+        return Err(GhError::new(format!(
+            "Remote branch lease failed; PR creation was not attempted; outcome is uncertain, actual published head is {}: {error}",
+            actual.as_deref().unwrap_or("unknown")
+        )));
     }
     let verify = |created: Value| -> Result<Value, GhError> {
         let number = created["number"].as_i64();
@@ -313,7 +329,7 @@ fn create_pull_request(
             || published["baseRefName"].as_str() != Some(base)
         {
             return Err(GhError::new(format!(
-                "Pull request {number} ({url}) or published branch changed; expected reviewed head {head}, found {}; review before retrying",
+                "Pull request {number} ({url}) or published branch changed; expected reviewed head {head}, found {}; PR creation outcome is uncertain; inspect or close the PR before retrying",
                 published["headRefOid"].as_str().unwrap_or("unknown")
             )));
         }
@@ -920,6 +936,12 @@ mod tests {
                 ok(r#"{"default_branch":"main"}"#),
             ),
             (
+                args(&format!(
+                    "push --force-with-lease=refs/heads/feature/review:{head} git@github.com:owner/repo.git {head}:refs/heads/feature/review"
+                )),
+                ok(""),
+            ),
+            (
                 args(
                     "pr create --repo owner/repo --base main --head feature/review --title Review --body Body --json url,number",
                 ),
@@ -973,6 +995,12 @@ mod tests {
             (
                 args("api repos/owner/repo"),
                 ok(r#"{"default_branch":"main"}"#),
+            ),
+            (
+                args(&format!(
+                    "push --force-with-lease=refs/heads/feature/review:{head} git@github.com:owner/repo.git {head}:refs/heads/feature/review"
+                )),
+                ok(""),
             ),
         ]);
         struct AdvanceOnSecondCheck<F> {
@@ -1030,6 +1058,73 @@ mod tests {
     }
 
     #[test]
+    fn pr_create_remote_lease_failure_never_creates_a_pr() {
+        let args = |value: &str| value.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        let head = "a".repeat(40);
+        let inner = FakeRunner::new(vec![
+            (
+                args("remote get-url origin"),
+                ok("https://github.com/owner/repo.git/"),
+            ),
+            (
+                args("remote get-url --push origin"),
+                ok("git@github.com:owner/repo.git"),
+            ),
+            (
+                args("ls-remote git@github.com:owner/repo.git refs/heads/feature/review"),
+                ok(&format!("{head}\trefs/heads/feature/review")),
+            ),
+            (
+                args("rev-parse HEAD feature/review^{commit}"),
+                ok(&format!("{head}\n{head}")),
+            ),
+            (
+                args("api repos/owner/repo"),
+                ok(r#"{"default_branch":"main"}"#),
+            ),
+        ]);
+        struct LeaseFailure<F>(F);
+        impl<F: GhRunner> GhRunner for LeaseFailure<F> {
+            fn gh(&self, args: &[String]) -> Result<String, GhError> {
+                self.0.gh(args)
+            }
+            fn git(&self, dir: &Path, args: &[&str]) -> Result<String, GhError> {
+                if args.first() == Some(&"push") {
+                    return Err(GhError::new("remote branch advanced"));
+                }
+                self.0.git(dir, args)
+            }
+            fn worktree_identity(&self, payload: &Value) -> Result<(), GhError> {
+                self.0.worktree_identity(payload)
+            }
+        }
+        let runner = LeaseFailure(inner);
+        let error = github_request(
+            &json!({
+                "repo": "owner/repo", "operation": "pr_create", "repository": "/tmp/repo",
+                "branch": "feature/review", "base": "", "title": "Review", "body": "Body",
+                "headCommit": head, "name": "hq-111111111111", "operationId": "a".repeat(32),
+            }),
+            &runner,
+        )
+        .unwrap_err();
+        assert!(
+            error.message.contains("Remote branch lease failed"),
+            "{error}"
+        );
+        assert!(
+            !runner
+                .0
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call.starts_with("gh pr create")),
+            "a failed remote lease must not fall through to gh pr create"
+        );
+    }
+
+    #[test]
     fn pr_create_reconciles_an_uncertain_create_without_replaying_it() {
         let args = |value: &str| value.split(' ').map(str::to_owned).collect::<Vec<_>>();
         let head = "a".repeat(40);
@@ -1054,6 +1149,12 @@ mod tests {
             (
                 args("api repos/owner/repo"),
                 ok(r#"{"default_branch":"main"}"#),
+            ),
+            (
+                args(&format!(
+                    "push --force-with-lease=refs/heads/feature/review:{head} git@github.com:owner/repo.git {head}:refs/heads/feature/review"
+                )),
+                ok(""),
             ),
             (
                 args(

@@ -336,11 +336,13 @@ fn commit_and_push_use_the_owned_reviewed_head() {
         .unwrap_err();
     assert!(stale.contains("HEAD changed"), "{stale}");
     assert_eq!(git(&fixture.worktree, &["rev-parse", "HEAD"]), before);
+    let reviewed_tree = fixture.file("changes.txt")["indexTree"].clone();
     let committed = fixture
         .service
         .review_action(&json!({
             "operationId": fixture.operation_id, "name": fixture.name,
             "operation": "commit", "message": "Reviewed change", "headCommit": before,
+            "indexTree": reviewed_tree,
         }))
         .unwrap();
     let head = committed["headCommit"].as_str().unwrap().to_owned();
@@ -712,6 +714,54 @@ print(json.dumps({"ok": True, "state": result["worktree"]["state"]}))
         git(&worktree, &["diff", "--cached", "--", "changes.txt"])
             .contains("line 31 changed by review")
     );
+}
+
+#[test]
+fn commit_requires_the_reviewed_index_tree_and_rejects_merge_heads() {
+    let fixture = Fixture::new(0x120);
+    std::fs::write(fixture.worktree.join("changes.txt"), "reviewed\n").unwrap();
+    git(&fixture.worktree, &["add", "changes.txt"]);
+    let reviewed_tree = fixture.file("changes.txt")["indexTree"].clone();
+    let head = git(&fixture.worktree, &["rev-parse", "HEAD"]);
+    // Simulate the active agent staging after the user's review snapshot.
+    std::fs::write(fixture.worktree.join("unreviewed.txt"), "not reviewed\n").unwrap();
+    git(&fixture.worktree, &["add", "unreviewed.txt"]);
+    let error = fixture
+        .service
+        .review_action(&json!({
+            "operationId": fixture.operation_id, "name": fixture.name,
+            "operation": "commit", "message": "Reviewed", "headCommit": head,
+            "indexTree": reviewed_tree,
+        }))
+        .unwrap_err();
+    assert!(error.contains("index changed"), "{error}");
+    assert_eq!(git(&fixture.worktree, &["rev-parse", "HEAD"]), head);
+
+    let merge = Fixture::new(0x121);
+    let original = git(&merge.worktree, &["branch", "--show-current"]);
+    git(&merge.worktree, &["checkout", "-qb", "side"]);
+    std::fs::write(merge.worktree.join("side.txt"), "side\n").unwrap();
+    git(&merge.worktree, &["add", "side.txt"]);
+    git(&merge.worktree, &["commit", "-qm", "Side"]);
+    git(&merge.worktree, &["checkout", "-q", &original]);
+    git(
+        &merge.worktree,
+        &["merge", "--no-ff", "side", "-m", "Merge"],
+    );
+    std::fs::write(merge.worktree.join("changes.txt"), "staged merge change\n").unwrap();
+    git(&merge.worktree, &["add", "changes.txt"]);
+    let merge_head = git(&merge.worktree, &["rev-parse", "HEAD"]);
+    let merge_tree = merge.file("changes.txt")["indexTree"].clone();
+    let error = merge
+        .service
+        .review_action(&json!({
+            "operationId": merge.operation_id, "name": merge.name,
+            "operation": "commit", "message": "Must not merge", "headCommit": merge_head,
+            "indexTree": merge_tree,
+        }))
+        .unwrap_err();
+    assert!(error.contains("Merge"), "{error}");
+    assert_eq!(git(&merge.worktree, &["rev-parse", "HEAD"]), merge_head);
 }
 
 #[test]

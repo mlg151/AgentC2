@@ -317,12 +317,20 @@ impl Preview {
         terminals.desktop_open(&host, name).await.map(Some)
     }
 
-    fn inventory_host(&self) -> Option<String> {
+    pub(super) fn inventory_host(&self) -> Option<String> {
         match &self.terminals {
             Some(terminals) => terminals.desktop_host(self.route()),
             None if self.ssh.is_none() => Some("local".into()),
             None => None,
         }
+    }
+
+    pub(super) fn configured_route(&self, host: &str) -> Option<ConfiguredRoute> {
+        self.terminals.as_ref()?.desktop_route(host)
+    }
+
+    pub(super) fn has_configured_routes(&self) -> bool {
+        self.terminals.is_some()
     }
 
     /// Route and home for a companion that must act without an attachment.

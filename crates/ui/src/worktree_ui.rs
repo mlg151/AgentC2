@@ -108,9 +108,9 @@ pub const REVERT_CONFIRMATION: &str = "Discard only this reviewed hunk?";
 /// The deployed drawer's scope for every diff call: the session identity
 /// plus the worktree operation it carries. An empty operation is never
 /// sent; the drawer refuses to open instead.
-pub fn review_selection(key: &str, ssh: bool) -> Option<(Option<&str>, &str)> {
+pub fn review_selection(key: &str, _ssh: bool) -> Option<(Option<&str>, &str)> {
     let (host, key) = match key.split_once('/') {
-        Some(("local", key)) if !ssh => (Some("local"), key),
+        Some((host, key)) if !host.is_empty() && !key.is_empty() => (Some(host), key),
         Some(_) => return None,
         None => (None, key),
     };
@@ -119,6 +119,44 @@ pub fn review_selection(key: &str, ssh: bool) -> Option<(Option<&str>, &str)> {
 
 pub fn diff_scope(name: &str, operation_id: &str) -> Value {
     json!({"name": name, "operationId": operation_id})
+}
+
+/// Check the exact file and hunk that a mutation will target before invoking
+/// the host. In particular, an old detail reply cannot authorize a mutation
+/// after the user has selected another file.
+pub fn mutation_target_matches(
+    current_file: &str,
+    snapshot_file: &str,
+    detail: Option<&Value>,
+    revision: &str,
+    selected_hunk: &str,
+    hunk_id: &str,
+    operation: &str,
+) -> bool {
+    if current_file != snapshot_file {
+        return false;
+    }
+    let Some(detail) = detail else {
+        return false;
+    };
+    if detail.get("revision").and_then(Value::as_str) != Some(revision) {
+        return false;
+    }
+    let section = if operation == "unstage" {
+        "staged"
+    } else {
+        "unstaged"
+    };
+    detail
+        .get(section)
+        .and_then(Value::as_array)
+        .is_some_and(|hunks| {
+            hunks.iter().any(|hunk| {
+                hunk.get("id").and_then(Value::as_str) == Some(hunk_id)
+                    && hunk.get("actionable").and_then(Value::as_bool) == Some(true)
+            })
+        })
+        && (operation == "unstage" || selected_hunk == hunk_id)
 }
 
 /// The deployed hunk-action payload: the scope plus the file, the hunk, the

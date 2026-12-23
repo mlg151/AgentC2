@@ -85,20 +85,45 @@ pub(super) fn require_local(route: Route<'_>) -> Result<(), String> {
     }
 }
 
-/// The target comes from the native preview's explicit route, never from IPC.
+fn validate_worktree_host(route_host: Option<&str>, ssh: bool, host: &str) -> Result<(), String> {
+    let matches_route = match (route_host, ssh) {
+        (Some(configured), _) => configured == host,
+        // Without a workspace registry the explicit preview route is the only
+        // available identity; SSH must not reject its qualified rows.
+        (None, true) => true,
+        (None, false) => host == "local",
+    };
+    matches_route
+        .then_some(())
+        .ok_or_else(|| "The selected host does not match the worktree route".to_owned())
+}
+
+/// The target comes from the native preview or a configured workspace route;
+/// an IPC host id is never accepted as an address.
 pub(super) async fn request(
     preview: &crate::terminal::Preview,
     action: Action,
     payload: Value,
 ) -> Result<Value, String> {
-    let (ssh, home) = preview.for_attachment()?.stop_target();
+    let view = preview.for_attachment()?;
+    let requested_host = payload.get("hostId").and_then(Value::as_str);
+    let configured_route = requested_host.and_then(|host| view.configured_route(host));
+    let (preview_ssh, home) = view.stop_target();
+    let (ssh, route_host) = if let Some(route) = configured_route {
+        // Fleet rows name a configured route, not necessarily the preview's
+        // current attachment. Resolve it through the workspace, never IPC.
+        (route.ssh.clone(), Some(route.id))
+    } else {
+        if requested_host.is_some() && view.has_configured_routes() {
+            return Err("The selected host does not match the worktree route".to_owned());
+        }
+        (preview_ssh, view.inventory_host())
+    };
     if ssh.is_some() && matches!(action, Action::Archive | Action::Hunk) {
         return Err("SSH worktree review is read-only".to_owned());
     }
-    if let Some(host) = payload.get("hostId")
-        && (ssh.is_some() || host.as_str() != Some("local"))
-    {
-        return Err("The selected host does not match the worktree route".to_owned());
+    if let Some(host) = requested_host {
+        validate_worktree_host(route_host.as_deref(), ssh.is_some(), host)?;
     }
     if ssh.is_none() && matches!(action, Action::Hunk) {
         assert_hunk_owner(
@@ -429,7 +454,7 @@ mod ownership_proof {
     }
 
     #[test]
-    fn ssh_desktop_refuses_writes_and_foreign_host_keys_before_connecting() {
+    fn ssh_desktop_refuses_writes_and_accepts_configured_route_identities() {
         let preview = crate::terminal::Preview::new(
             crate::terminal::Startup {
                 name: None,
@@ -446,16 +471,9 @@ mod ownership_proof {
                 "SSH worktree review is read-only"
             );
         }
-        assert_eq!(
-            runtime
-                .block_on(request(
-                    &preview,
-                    Action::Files,
-                    json!({"hostId":"foreign"})
-                ))
-                .unwrap_err(),
-            "The selected host does not match the worktree route"
-        );
+        assert!(validate_worktree_host(None, true, "ssh-alias").is_ok());
+        assert!(validate_worktree_host(Some("workstation"), false, "workstation").is_ok());
+        assert!(validate_worktree_host(Some("workstation"), false, "local").is_err());
     }
 
     #[test]

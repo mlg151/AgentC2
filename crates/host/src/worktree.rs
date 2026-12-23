@@ -553,6 +553,10 @@ fn valid_review_commit(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+fn valid_tree(value: &str) -> bool {
+    valid_review_commit(value)
+}
+
 fn base_commit_text(record: &Value) -> Result<String, String> {
     record
         .get("baseCommit")
@@ -941,49 +945,62 @@ impl Service {
         }))
     }
 
-    /// Refresh the saved PR through `gh pr view` on the execution host. A
-    /// failed refresh is explicitly stale instead of leaving a creation-time
-    /// green rollup looking current forever.
-    fn refresh_pull_request(&self, record: &mut Value) {
-        let Some(pr) = record.get("pullRequest").filter(|pr| pr.is_object()) else {
-            return;
-        };
-        let repo = pr["repo"].as_str().unwrap_or_default().to_owned();
-        let number = pr["number"].as_i64().unwrap_or_default();
-        if repo.is_empty() || number <= 0 {
-            record["pullRequest"]["statusStale"] = json!(true);
-            record["pullRequest"]["statusCheckRollup"] = json!([]);
-            return;
-        }
-        let refreshed = agentc2_core::github::github_request(
-            &json!({"repo": repo, "operation": "pr", "number": number}),
-            &HostGhRunner { service: self },
-        );
-        match refreshed {
-            Ok(mut fresh) => {
-                fresh["repo"] = json!(repo);
-                fresh["headCommit"] = fresh["headRefOid"].clone();
-                if let Some(object) = fresh.as_object_mut() {
-                    object.remove("statusStale");
-                }
-                record["pullRequest"] = fresh;
-                let _ = self.save_record(record);
+    /// Refresh the saved PR through `gh pr view` on the execution host. The
+    /// record is reloaded after taking the same lease as archive/confirm, so
+    /// a delayed list response cannot save over a newer lifecycle state.
+    fn refresh_pull_request(&self, operation_id: &str) -> Result<Option<Value>, String> {
+        self.with_lock(operation_id, || {
+            let Some(mut record) = self.load_record(operation_id)? else {
+                return Ok(None);
+            };
+            if record.get("state") == Some(&json!("archived")) {
+                return Ok(Some(record));
             }
-            Err(_) => {
+            let Some(pr) = record.get("pullRequest").filter(|pr| pr.is_object()) else {
+                return Ok(Some(record));
+            };
+            let repo = pr["repo"].as_str().unwrap_or_default().to_owned();
+            let number = pr["number"].as_i64().unwrap_or_default();
+            if repo.is_empty() || number <= 0 {
                 record["pullRequest"]["statusStale"] = json!(true);
                 record["pullRequest"]["statusCheckRollup"] = json!([]);
-                let _ = self.save_record(record);
+                let _ = self.save_record(&record);
+                return Ok(Some(record));
             }
-        }
+            let refreshed = agentc2_core::github::github_request(
+                &json!({"repo": repo, "operation": "pr", "number": number}),
+                &HostGhRunner { service: self },
+            );
+            match refreshed {
+                Ok(mut fresh) => {
+                    fresh["repo"] = json!(repo);
+                    fresh["headCommit"] = fresh["headRefOid"].clone();
+                    if let Some(object) = fresh.as_object_mut() {
+                        object.remove("statusStale");
+                    }
+                    record["pullRequest"] = fresh;
+                }
+                Err(_) => {
+                    record["pullRequest"]["statusStale"] = json!(true);
+                    record["pullRequest"]["statusCheckRollup"] = json!([]);
+                }
+            }
+            let _ = self.save_record(&record);
+            Ok(Some(record))
+        })
     }
 
     /// The deployed `worktree_list`: readable records with their status,
     /// unreadable ones as placeholders, capped at the first 200 records.
     pub fn list(&self) -> Result<Vec<Value>, String> {
-        self.list_bounded(usize::MAX)
+        self.list_bounded(usize::MAX, true)
     }
 
-    pub(crate) fn list_bounded(&self, mut budget: usize) -> Result<Vec<Value>, String> {
+    pub(crate) fn list_bounded(
+        &self,
+        mut budget: usize,
+        refresh: bool,
+    ) -> Result<Vec<Value>, String> {
         let directory = self.root.join("records");
         let mut entries = std::collections::BTreeSet::new();
         if let Ok(read) = fs::read_dir(&directory) {
@@ -1009,14 +1026,24 @@ impl Service {
                 continue;
             };
             let entry = match self.load_record(operation_id) {
-                Ok(Some(mut record)) => match self.state(&record, true) {
-                    Ok(status) => {
-                        record["status"] = status;
-                        self.refresh_pull_request(&mut record);
-                        record
+                Ok(Some(record)) => {
+                    let record = if refresh {
+                        self.refresh_pull_request(operation_id)
+                    } else {
+                        Ok(Some(record))
+                    };
+                    match record {
+                        Ok(Some(mut record)) => match self.state(&record, true) {
+                            Ok(status) => {
+                                record["status"] = status;
+                                record
+                            }
+                            Err(_) => unreadable_record(operation_id),
+                        },
+                        Ok(None) => continue,
+                        Err(_) => unreadable_record(operation_id),
                     }
-                    Err(_) => unreadable_record(operation_id),
-                },
+                }
                 Ok(None) => continue,
                 Err(_) => unreadable_record(operation_id),
             };
@@ -1780,10 +1807,16 @@ impl Service {
         let operation_id = payload
             .get("operationId")
             .and_then(Value::as_str)
+            .filter(|id| wt::valid_operation_id(id))
             .ok_or("Invalid worktree operation ID")?;
-        if !wt::valid_operation_id(operation_id) {
-            return Err("Invalid worktree operation ID".to_owned());
-        }
+        self.with_lock(operation_id, || self.archive_locked(payload))
+    }
+
+    fn archive_locked(&self, payload: &Value) -> Result<Value, String> {
+        let operation_id = payload
+            .get("operationId")
+            .and_then(Value::as_str)
+            .ok_or("Invalid worktree operation ID")?;
         let mut record = self
             .load_record(operation_id)?
             .filter(|record| record.get("state") != Some(&json!("archived")))
@@ -1972,10 +2005,39 @@ impl Service {
         wt::diff_paths(&staged, &changed, &untracked)
     }
 
+    fn index_tree(&self, path: &str) -> Result<String, String> {
+        let output = diff_git(
+            self.git_program(),
+            OsStr::new(path),
+            &[OsStr::new("write-tree")],
+            None,
+            1000,
+        )?;
+        let tree = std::str::from_utf8(&output)
+            .map_err(|_| "Git returned an invalid index tree".to_owned())?
+            .trim()
+            .to_owned();
+        if !valid_tree(&tree) {
+            return Err("Git returned an invalid index tree".into());
+        }
+        Ok(tree)
+    }
+
     /// The deployed `diff_files`: the changed-file list without raw bytes.
     pub fn files(&self, payload: &Value) -> Result<Value, String> {
         let record = self.diff_unit(payload)?;
         let entries = self.diff_paths(&record)?;
+        let path = record
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("This unit has no owned worktree")?;
+        // The SSH review sandbox is deliberately read-only and cannot lock
+        // the index for write-tree. Local commits still receive the tree.
+        let index_tree = self
+            .sandbox
+            .is_none()
+            .then(|| self.index_tree(path))
+            .transpose()?;
         Ok(Value::Array(
             entries
                 .iter()
@@ -1986,6 +2048,7 @@ impl Service {
                         "staged": entry.staged,
                         "unstaged": entry.unstaged,
                         "untracked": entry.untracked,
+                        "indexTree": index_tree.clone(),
                     })
                 })
                 .collect(),
@@ -2106,9 +2169,26 @@ impl Service {
             .iter()
             .find(|entry| entry.id == file_id)
             .ok_or("Changed file is unavailable; refresh the diff".to_owned())?;
+        let path = record
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("This unit has no owned worktree")?;
+        let index_tree = self
+            .sandbox
+            .is_none()
+            .then(|| self.index_tree(path))
+            .transpose()?;
+        if let (Some(reviewed), Some(actual)) = (
+            payload.get("indexTree").and_then(Value::as_str),
+            index_tree.as_deref(),
+        ) && reviewed != actual
+        {
+            return Err("The index changed; refresh the diff".into());
+        }
         let diff = self.diff_file(&record, file)?;
         Ok(json!({
             "revision": diff.revision,
+            "indexTree": index_tree,
             "staged": hunks_json(&diff.staged),
             "unstaged": hunks_json(&diff.unstaged),
             "summary": diff.summary,
@@ -2209,44 +2289,146 @@ impl Service {
         }
         if operation == "commit" {
             let message = commit_message.as_deref().unwrap_or_default();
+            let reviewed_tree = payload
+                .get("indexTree")
+                .and_then(Value::as_str)
+                .filter(|tree| valid_tree(tree))
+                .ok_or("A full reviewed index tree is required")?
+                .to_owned();
+            // The agent does not honor our flock. Capture and require the
+            // exact reviewed index tree; commit-tree below then commits those
+            // bytes even if the agent stages more work concurrently.
+            if self.index_tree(&path)? != reviewed_tree {
+                return Err("The index changed since review; refresh before committing".into());
+            }
+            let parent_line = diff_git(
+                self.git_program(),
+                OsStr::new(&path),
+                &[
+                    OsStr::new("rev-list"),
+                    OsStr::new("--parents"),
+                    OsStr::new("-n"),
+                    OsStr::new("1"),
+                    OsStr::new("HEAD"),
+                ],
+                None,
+                1000,
+            )?;
+            let parent_line = std::str::from_utf8(&parent_line)
+                .map_err(|_| "Git returned invalid commit parents".to_owned())?;
+            let mut fields = parent_line.split_whitespace();
+            let parent_commit = fields.next().unwrap_or_default();
+            let parents: Vec<&str> = fields.collect();
+            if parent_commit != reviewed || parents.len() > 1 {
+                return Err("Merge or multiple-parent commits are not supported".into());
+            }
+            let branch_ref = format!("refs/heads/{branch}");
+            let symbolic = diff_git(
+                self.git_program(),
+                OsStr::new(&path),
+                &[
+                    OsStr::new("symbolic-ref"),
+                    OsStr::new("-q"),
+                    OsStr::new("HEAD"),
+                ],
+                None,
+                1000,
+            )?;
+            if String::from_utf8_lossy(&symbolic).trim() != branch_ref {
+                return Err("Worktree branch changed before commit".into());
+            }
+            // Do not let a concurrent index update change the commit. The
+            // compare-and-swap ref update also rejects a concurrent commit.
             let committed = diff_git(
                 self.git_program(),
                 OsStr::new(&path),
-                &[OsStr::new("commit"), OsStr::new("-m"), OsStr::new(message)],
+                &[
+                    OsStr::new("commit-tree"),
+                    OsStr::new(&reviewed_tree),
+                    OsStr::new("-p"),
+                    OsStr::new(&reviewed),
+                    OsStr::new("-m"),
+                    OsStr::new(message),
+                ],
                 None,
                 10_000,
             );
-            let new_head = current_head().map_err(|error| {
-                format!("Commit outcome is uncertain; could not read HEAD: {error}")
-            })?;
-            match committed {
-                Ok(_) => {
-                    let parent = diff_git(
-                        self.git_program(),
-                        OsStr::new(&path),
-                        &[OsStr::new("rev-parse"), OsStr::new("HEAD^")],
-                        None,
-                        1000,
-                    )
-                    .map_err(|error| {
-                        format!(
-                            "Commit outcome is uncertain at HEAD {new_head}; could not verify its parent: {error}"
-                        )
-                    })?;
-                    let parent = String::from_utf8_lossy(&parent).trim().to_owned();
-                    if parent != reviewed {
-                        return Err(format!(
-                            "Commit outcome changed: HEAD {new_head} has parent {parent}, not reviewed {reviewed}; review before pushing"
-                        ));
+            let new_head = match committed {
+                Ok(output) => {
+                    let head = String::from_utf8_lossy(&output).trim().to_owned();
+                    if !valid_review_commit(&head) {
+                        return Err("Git returned an invalid commit".into());
                     }
-                    return Ok(json!({"changed": true, "headCommit": new_head}));
+                    head
                 }
                 Err(error) => {
+                    let head = current_head().unwrap_or_else(|_| "unknown".into());
                     return Err(format!(
-                        "{error}; commit outcome is uncertain at HEAD {new_head}; inspect the actual commit before retrying"
+                        "{error}; commit outcome is uncertain at HEAD {head}; inspect the actual commit before retrying"
                     ));
                 }
+            };
+            if let Err(error) = diff_git(
+                self.git_program(),
+                OsStr::new(&path),
+                &[
+                    OsStr::new("update-ref"),
+                    OsStr::new(&branch_ref),
+                    OsStr::new(&new_head),
+                    OsStr::new(&reviewed),
+                ],
+                None,
+                10_000,
+            ) {
+                let head = current_head().unwrap_or_else(|_| "unknown".into());
+                return Err(format!(
+                    "{error}; commit outcome is uncertain at HEAD {head}; inspect the actual commit before retrying"
+                ));
             }
+            let head = current_head()?;
+            let tree = diff_git(
+                self.git_program(),
+                OsStr::new(&path),
+                &[OsStr::new("rev-parse"), OsStr::new("HEAD^{tree}")],
+                None,
+                1000,
+            )?;
+            let tree = String::from_utf8_lossy(&tree).trim().to_owned();
+            let parent_line = diff_git(
+                self.git_program(),
+                OsStr::new(&path),
+                &[
+                    OsStr::new("rev-list"),
+                    OsStr::new("--parents"),
+                    OsStr::new("-n"),
+                    OsStr::new("1"),
+                    OsStr::new("HEAD"),
+                ],
+                None,
+                1000,
+            )?;
+            let parent_line = String::from_utf8_lossy(&parent_line);
+            let mut fields = parent_line.split_whitespace();
+            let parent_commit = fields.next().unwrap_or_default();
+            let parents: Vec<&str> = fields.collect();
+            let second_parent = run_tolerant(
+                self.git_program(),
+                &["-C", &path, "rev-parse", "--verify", "HEAD^2"],
+                SHORT_TIMEOUT,
+            );
+            let no_second_parent = second_parent.0 != 0
+                && String::from_utf8_lossy(&second_parent.2).contains("Needed a single revision");
+            if head != new_head
+                || tree != reviewed_tree
+                || parent_commit != new_head
+                || parents != [reviewed.as_str()]
+                || !no_second_parent
+            {
+                return Err(format!(
+                    "Commit outcome changed at HEAD {head}; expected one parent {reviewed}, tree {reviewed_tree}, and no HEAD^2; review before pushing"
+                ));
+            }
+            return Ok(json!({"changed": true, "headCommit": new_head}));
         }
         let runner = HostGhRunner { service: self };
         if operation == "push" {
