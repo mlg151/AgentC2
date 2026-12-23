@@ -689,6 +689,15 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Mutex;
 
+    /// Absolute repository path that is valid on the current platform; tests
+    /// must not assume a Unix-style path since Windows rejects `/tmp/...`.
+    fn repo_dir() -> String {
+        std::env::temp_dir()
+            .join("agentc2-github-pr-test")
+            .display()
+            .to_string()
+    }
+
     /// Synthetic gh/git runner: canned outputs keyed by the joined argv.
     struct FakeRunner {
         responses: Mutex<BTreeMap<String, Result<String, String>>>,
@@ -958,7 +967,7 @@ mod tests {
         ]);
         let result = github_request(
             &json!({
-                "repo": "owner/repo", "operation": "pr_create", "repository": "/tmp/repo",
+                "repo": "owner/repo", "operation": "pr_create", "repository": repo_dir(),
                 "branch": "feature/review", "base": "", "title": "Review", "body": "Body",
                 "headCommit": head, "name": "hq-111111111111", "operationId": "a".repeat(32),
             }),
@@ -1033,7 +1042,7 @@ mod tests {
         };
         let error = github_request(
             &json!({
-                "repo": "owner/repo", "operation": "pr_create", "repository": "/tmp/repo",
+                "repo": "owner/repo", "operation": "pr_create", "repository": repo_dir(),
                 "branch": "feature/review", "base": "", "title": "Review", "body": "Body",
                 "headCommit": head, "name": "hq-111111111111", "operationId": "a".repeat(32),
             }),
@@ -1101,7 +1110,7 @@ mod tests {
         let runner = LeaseFailure(inner);
         let error = github_request(
             &json!({
-                "repo": "owner/repo", "operation": "pr_create", "repository": "/tmp/repo",
+                "repo": "owner/repo", "operation": "pr_create", "repository": repo_dir(),
                 "branch": "feature/review", "base": "", "title": "Review", "body": "Body",
                 "headCommit": head, "name": "hq-111111111111", "operationId": "a".repeat(32),
             }),
@@ -1181,7 +1190,7 @@ mod tests {
         ]);
         let result = github_request(
             &json!({
-                "repo": "owner/repo", "operation": "pr_create", "repository": "/tmp/repo",
+                "repo": "owner/repo", "operation": "pr_create", "repository": repo_dir(),
                 "branch": "feature/review", "base": "", "title": "Review", "body": "Body",
                 "headCommit": head, "name": "hq-111111111111", "operationId": "a".repeat(32),
             }),
