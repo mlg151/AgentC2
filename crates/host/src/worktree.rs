@@ -2309,9 +2309,14 @@ impl Service {
             if meta.starts_with(b"160000") {
                 continue;
             }
+            // A regular-file checkpoint entry collides with a live submodule
+            // when it sits on the gitlink path, under it, or above it: Git's
+            // forced checkout would remove the populated gitlink's directory
+            // (including ignored files inside it) in every case.
             if gitlinks.iter().any(|gitlink| {
                 name == *gitlink
                     || (name.starts_with(gitlink) && name.get(gitlink.len()) == Some(&b'/'))
+                    || (gitlink.starts_with(name) && gitlink.get(name.len()) == Some(&b'/'))
             }) {
                 return Err("Restore would replace a submodule; no changes made".to_owned());
             }
@@ -2896,6 +2901,10 @@ impl Service {
                         &[
                             "-C",
                             path,
+                            // Never let a user's submodule.recurse=true make the
+                            // restore update a populated submodule's working tree.
+                            "-c",
+                            "submodule.recurse=false",
                             "restore",
                             format!("--source={commit}").as_str(),
                             "--staged",
@@ -3153,27 +3162,39 @@ impl Service {
         } else {
             (["apply", "--reverse", "--check"], ["apply", "--reverse"])
         };
-        let check: Vec<&OsStr> = check.iter().map(OsStr::new).collect();
-        diff_git(
-            self.git_program(),
-            OsStr::new(path_text),
-            &check,
-            Some(&patch),
-            HUNK_APPLY_LIMIT,
-        )?;
-        if self.diff_unit(payload)? != record || self.diff_file(&record, file)?.revision != revision
-        {
-            return Err("The diff changed; refresh before acting".to_owned());
-        }
-        let apply: Vec<&OsStr> = apply.iter().map(OsStr::new).collect();
-        diff_git(
-            self.git_program(),
-            OsStr::new(path_text),
-            &apply,
-            Some(&patch),
-            HUNK_APPLY_LIMIT,
-        )?;
-        Ok(json!({"changed": true}))
+        // Serialize hunk mutations with checkpoint restores of the same worktree.
+        // `stage` runs `git apply --cached`, which rewrites the index without
+        // touching HEAD or worktree bytes, so a restore's freshness check cannot
+        // otherwise notice it landing mid-restore.
+        let operation_id = record
+            .get("operationId")
+            .and_then(Value::as_str)
+            .ok_or("This unit has no owned worktree")?
+            .to_owned();
+        self.with_lock(&operation_id, || {
+            let check: Vec<&OsStr> = check.iter().map(OsStr::new).collect();
+            diff_git(
+                self.git_program(),
+                OsStr::new(path_text),
+                &check,
+                Some(&patch),
+                HUNK_APPLY_LIMIT,
+            )?;
+            if self.diff_unit(payload)? != record
+                || self.diff_file(&record, file)?.revision != revision
+            {
+                return Err("The diff changed; refresh before acting".to_owned());
+            }
+            let apply: Vec<&OsStr> = apply.iter().map(OsStr::new).collect();
+            diff_git(
+                self.git_program(),
+                OsStr::new(path_text),
+                &apply,
+                Some(&patch),
+                HUNK_APPLY_LIMIT,
+            )?;
+            Ok(json!({"changed": true}))
+        })
     }
 
     /// Inspect only the exact changed file and revision shown in the drawer.

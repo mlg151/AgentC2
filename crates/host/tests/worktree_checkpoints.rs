@@ -1058,11 +1058,7 @@ fn checkpoint_restore_rejects_replacing_a_live_submodule() {
     let fixture = Fixture::new();
     // Take a checkpoint while "module" is still a regular file.
     std::fs::write(fixture.worktree.join("module"), "regular file\n").unwrap();
-    git(
-        &fixture.real_git,
-        &fixture.worktree,
-        &["add", "module"],
-    );
+    git(&fixture.real_git, &fixture.worktree, &["add", "module"]);
     git(
         &fixture.real_git,
         &fixture.worktree,
@@ -1074,11 +1070,7 @@ fn checkpoint_restore_rejects_replacing_a_live_submodule() {
     // `ls-files --others` never lists gitlink contents, so only the staged
     // mode reveals the collision; a forced checkout would otherwise remove a
     // populated submodule's working tree.
-    let head = git(
-        &fixture.real_git,
-        &fixture.worktree,
-        &["rev-parse", "HEAD"],
-    );
+    let head = git(&fixture.real_git, &fixture.worktree, &["rev-parse", "HEAD"]);
     git(
         &fixture.real_git,
         &fixture.worktree,
