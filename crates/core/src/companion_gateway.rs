@@ -878,7 +878,12 @@ fn apply_terminal_roster(
             continue;
         };
         rows.retain(|row| {
-            row_key(row).is_some_and(|key| !deleted.contains(key) && !chat_keys.contains(key))
+            // Chat placeholders belong to the chat roster; a terminal-roster
+            // copy would advertise an unusable chat as attachable whenever
+            // the worker roster omits it.
+            row["transport"] != "chat"
+                && row_key(row)
+                    .is_some_and(|key| !deleted.contains(key) && !chat_keys.contains(key))
         });
         let name = settings["name"].as_str().unwrap_or(host_id);
         for row in &mut rows {
@@ -3820,6 +3825,45 @@ mod inventory_tests {
         assert_eq!(inventory["faults"][0]["status"], "interrupted");
         super::apply_terminal_roster(&mut inventory, &workspace, vec![roster("91/$2/1797710401")]);
         assert_eq!(inventory["faults"], json!([]));
+    }
+
+    #[test]
+    fn terminal_roster_never_advertises_chat_placeholders_to_the_phone() {
+        // A chat placeholder whose worker roster omitted it must not ride the
+        // terminal roster onto the phone as an attachable session.
+        use super::{HostTerminals, WorkspaceStore, routes::ConfiguredRoute};
+        let home = tempfile::tempdir().unwrap();
+        let workspace = WorkspaceStore::open(&home.path().join("workspace.json")).unwrap();
+        workspace
+            .commit_transaction(|document| {
+                document["settings"]["hosts"] = json!([{
+                    "id":"local", "name":"Fixture", "kind":"local", "enabled":true,
+                    "target":"localhost", "port":22
+                }]);
+                Ok(())
+            })
+            .unwrap();
+        let roster = HostTerminals {
+            route: ConfiguredRoute {
+                id: "local".into(),
+                ssh: None,
+            },
+            rows: Some(vec![
+                json!({"key":"local/tmux:hq-chat","hostId":"local","id":"hq-chat","title":"Chat placeholder","kind":"managed","provider":"codex","state":"live","transport":"chat","chatSessionId":"chat-1"}),
+                json!({"key":"local/tmux:hq-term","hostId":"local","id":"hq-term","title":"Terminal","kind":"managed","provider":"codex","state":"live","transport":"terminal"}),
+            ]),
+            chat_worktrees: Default::default(),
+            loop_generations: Default::default(),
+        };
+        let mut inventory = json!({"hosts":[],"sessions":[],"faults":[]});
+        super::apply_terminal_roster(&mut inventory, &workspace, vec![roster]);
+        let keys: Vec<_> = inventory["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["key"].as_str())
+            .collect();
+        assert_eq!(keys, ["local/tmux:hq-term"]);
     }
 
     #[test]
