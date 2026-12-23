@@ -123,7 +123,10 @@ struct Open {
     queue: Vec<Value>,
     busy: bool,
     // Receipt readback is not a mutation and must not disable Stop/Interrupt.
-    receipt_busy: bool,
+    // Each command has its own request generation; a stalled readback for A
+    // must not fence B, and cancellation can invalidate just its own request.
+    receipt_busy: BTreeMap<String, u64>,
+    receipt_generation: u64,
     error: Option<String>,
     // The last submit whose outcome is uncertain: the same command ID can be
     // retried (the journal deduplicates) but never a new one.
@@ -443,10 +446,10 @@ fn apply_page(open: &mut Open, page: &Value) {
         let existing_unknown = open.settling.iter().any(|existing| {
             existing["commandId"].as_str() == Some(command_id)
                 && existing["state"].as_str() == Some("unknown")
-        }) || open
-            .uncertain
-            .as_ref()
-            .is_some_and(|uncertain| uncertain["receipt"]["state"].as_str() == Some("unknown"));
+        }) || open.uncertain.as_ref().is_some_and(|uncertain| {
+            uncertain["command"]["commandId"].as_str() == Some(command_id)
+                && uncertain["receipt"]["state"].as_str() == Some("unknown")
+        });
         let receipt_state = if existing_unknown {
             "unknown"
         } else {
@@ -603,7 +606,7 @@ fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value)
                 return None;
             }
             let open = live.open.as_mut()?;
-            if open.busy || (open.receipt_busy && !control) {
+            if open.busy || (open.receipt_busy.contains_key(&command_id) && !control) {
                 return None;
             }
             let same_uncertain = open.uncertain.as_ref().is_some_and(|uncertain| {
@@ -834,7 +837,8 @@ fn live_open(state: RwSignal<Live>, rpc: LiveChat, session: LiveSession) {
             settling: Vec::new(),
             queue: load_queue(&session.host_id, &session.id),
             busy: true,
-            receipt_busy: false,
+            receipt_busy: BTreeMap::new(),
+            receipt_generation: 0,
             error: None,
             uncertain: None,
         });
@@ -888,7 +892,8 @@ fn live_open(state: RwSignal<Live>, rpc: LiveChat, session: LiveSession) {
                 }
                 (Some(open), Err(error)) => {
                     open.handle = handle.clone();
-                    open.busy = false;
+                    // Without a ready journal snapshot, restored review entries
+                    // are not known to be orphaned. Keep the recovery fence busy.
                     open.error = Some(error);
                 }
                 _ => {}
@@ -1145,21 +1150,24 @@ fn live_receipt(state: RwSignal<Live>, rpc: LiveChat, generation: u64, requested
     let acquired = state
         .try_update(|live| {
             if live.generation != generation {
-                return false;
+                return None;
             }
             let Some(open) = live.open.as_mut() else {
-                return false;
+                return None;
             };
-            if open.busy || open.receipt_busy {
-                return false;
+            if open.busy || open.receipt_busy.contains_key(&command_id) {
+                return None;
             }
-            open.receipt_busy = true;
-            true
+            open.receipt_generation += 1;
+            let receipt_generation = open.receipt_generation;
+            open.receipt_busy
+                .insert(command_id.clone(), receipt_generation);
+            Some(receipt_generation)
         })
-        .unwrap_or(false);
-    if !acquired {
+        .flatten();
+    let Some(receipt_generation) = acquired else {
         return;
-    }
+    };
     let receipt = rpc.receipt.clone();
     spawn_local(async move {
         let result = call_rpc(
@@ -1175,7 +1183,12 @@ fn live_receipt(state: RwSignal<Live>, rpc: LiveChat, generation: u64, requested
             let Some(open) = live.open.as_mut() else {
                 return;
             };
-            open.receipt_busy = false;
+            // A confirmed cancellation removes this command's marker. A late
+            // response must not recreate its recovery state or restore text.
+            if open.receipt_busy.get(&command_id) != Some(&receipt_generation) {
+                return;
+            }
+            open.receipt_busy.remove(&command_id);
             match result {
                 Ok(receipt) => {
                     let receipt_state = receipt["state"].as_str().unwrap_or("unknown").to_owned();
@@ -1653,7 +1666,8 @@ fn live_transcript(
         }) || settling
             .iter()
             .any(|receipt| receipt["commandId"].as_str() == Some(command_id.as_str()));
-        let orphaned_review = review && !queue_ambiguous && !recovery_pending;
+        let orphaned_review = review && !busy && !queue_ambiguous && !recovery_pending;
+        let receipt_in_flight = receipt_busy.contains_key(&command_id);
         let up = {
             move |_| {
                 state.update(|live| {
@@ -1701,6 +1715,9 @@ fn live_transcript(
             live_receipt(state, rpc_check.clone(), generation, check_id.clone());
         };
         let cancel = move |_| {
+            if cancel_review && busy {
+                return;
+            }
             let confirmed = if queue_ambiguous {
                 confirm("Remove this duplicate entry to resolve the queue?")
             } else {
@@ -1711,6 +1728,9 @@ fn live_transcript(
             }
             state.update(|live| {
                 if let Some(open) = live.open.as_mut() {
+                    if open.busy {
+                        return;
+                    }
                     let mut next = open.queue.clone();
                     let removed = if queue_ambiguous {
                         chat_live::cancel_prompt_at(&mut next, index, &cancel_id, confirmed)
@@ -1729,13 +1749,18 @@ fn live_transcript(
                     } else {
                         chat_live::cancel_prompt(&mut next, &cancel_id, confirmed)
                     };
-                    if removed {
-                        let _ = update_queue(
+                    if removed
+                        && update_queue(
                             open,
                             next,
                             "The prompt queue could not be persisted; the cancellation was not applied.",
                             queue_ambiguous,
-                        );
+                        )
+                        && !open.queue.iter().any(|entry| {
+                            entry["commandId"].as_str() == Some(cancel_id.as_str())
+                        })
+                    {
+                        open.receipt_busy.remove(&cancel_id);
                     }
                 }
             });
@@ -1748,7 +1773,7 @@ fn live_transcript(
                     <button type="button" aria-label=format!("Move queued prompt {} up", index + 1) disabled=busy || queue_ambiguous || !queued || index == 0 on:click=up>"↑"</button>
                     <button type="button" aria-label=format!("Move queued prompt {} down", index + 1) disabled=busy || queue_ambiguous || !queued || index + 1 == queue.len() on:click=down>"↓"</button>
                     {orphaned_review.then(|| view! {
-                        <button type="button" disabled=busy || receipt_busy on:click=check>"Check action status"</button>
+                        <button type="button" disabled=busy || receipt_in_flight on:click=check>"Check action status"</button>
                     })}
                     {review.then(|| view! {
                         <button type="button" disabled=true title="The original send is uncertain; inspect the conversation and provider history before repeating it.">"Retry unavailable"</button>
@@ -1861,6 +1886,7 @@ fn live_transcript(
                     .to_owned();
                 let rpc_check = rpc_receipt.clone();
                 let rpc_retry = rpc_retry;
+                let receipt_in_flight = receipt_busy.contains_key(&check_command);
                 let retry_blocked = uncertain["receipt"]["state"].as_str() == Some("unknown")
                     || (retry_command["operation"].as_str() == Some("send")
                         && (!writable || session_state != "idle" || queue_blocked));
@@ -1868,10 +1894,10 @@ fn live_transcript(
                     <div class="chat-uncertain" role="alert">
                         <p>{error_text}</p>
                         <small>"The prompt will not be resent automatically."</small>
-                        <button type="button" disabled=busy || receipt_busy on:click=move |_| {
+                        <button type="button" disabled=busy || receipt_in_flight on:click=move |_| {
                             live_receipt(state, rpc_check.clone(), generation, check_command.clone());
                         }>"Check action status"</button>
-                        <button type="button" disabled=busy || receipt_busy || retry_blocked on:click=move |_| {
+                        <button type="button" disabled=busy || receipt_in_flight || retry_blocked on:click=move |_| {
                             // Reuses the original action ID, so the journal
                             // deduplicates an accepted command.
                             submit(state, rpc_retry.clone(), generation, retry_command.clone());
@@ -1886,8 +1912,9 @@ fn live_transcript(
                     .filter_map(|receipt| {
                         let command_id = receipt["commandId"].as_str()?.to_owned();
                         let rpc_check = rpc_check.clone();
+                        let receipt_in_flight = receipt_busy.contains_key(&command_id);
                         Some(view! {
-                            <button type="button" disabled=busy || receipt_busy on:click=move |_| {
+                            <button type="button" disabled=busy || receipt_in_flight on:click=move |_| {
                                 live_receipt(state, rpc_check.clone(), generation, command_id.clone());
                             }>"Check action status"</button>
                         }.into_any())

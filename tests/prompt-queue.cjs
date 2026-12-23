@@ -42,10 +42,13 @@ assert.deepEqual(queue.applyReceiptToQueue(receipts, id, 'failed'), []);
 // Load validation retains valid evidence while rejecting every unsafe shape.
 values.clear();
 assert.deepEqual(queue.loadPromptQueue('host', 'session'), []);
-localStorage.setItem(key, '{}');
-assert.deepEqual(queue.loadPromptQueue('host', 'session'), []);
-localStorage.setItem(key, '{bad json');
-assert.deepEqual(queue.loadPromptQueue('host', 'session'), []);
+for (const rawValue of ['{}', 'null', '', '{bad json']) {
+  localStorage.setItem(key, rawValue);
+  assert.deepEqual(queue.loadPromptQueue('host', 'session'), []);
+  assert.equal(queue.savePromptQueue('host', 'session', [entry('fresh')]), false, `malformed raw ${JSON.stringify(rawValue)} must fail closed`);
+  assert.equal(queue.savePromptQueue('host', 'session', [], true), false, 'explicit resolution cannot erase malformed raw evidence');
+  assert.equal(localStorage.getItem(key), rawValue, 'blocked save must preserve malformed raw evidence');
+}
 assert.equal(queue.queueHasDuplicateCommandIds([null, 1, 'bad', {}, { commandId: 7 }, entry('unique')]), false);
 assert.equal(queue.queueHasDuplicateCommandIds([entry('one'), entry('two')]), true);
 const other = '22222222-2222-4222-8222-222222222222';
@@ -71,19 +74,15 @@ assert.deepEqual(queue.loadPromptQueue('host', 'session'), [
   { commandId: id, text: 'queued', status: 'queued' },
 ]);
 
-// Normal saves inspect both raw and incoming duplicates; explicit resolution is
-// the only bypass, and storage/parse failures fail closed.
+// Normal saves inspect both raw and incoming duplicates; explicit resolution
+// only bypasses duplicate quarantine for a valid stored array.
 values.clear();
 assert.equal(queue.savePromptQueue('host', 'session', [entry('fresh')]), true);
-assert.equal(queue.savePromptQueue('host', 'session', [entry('fresh')]), true);
-localStorage.setItem(key, '{}');
 assert.equal(queue.savePromptQueue('host', 'session', [entry('fresh')]), true);
 const stored = JSON.stringify([entry('stored')]);
 localStorage.setItem(key, stored);
 assert.equal(queue.savePromptQueue('host', 'session', [entry('incoming'), entry('incoming')]), false);
 assert.equal(localStorage.getItem(key), stored);
-localStorage.setItem(key, '{bad json');
-assert.equal(queue.savePromptQueue('host', 'session', [entry('fresh')]), false);
 values.clear();
 const setItem = localStorage.setItem;
 localStorage.setItem = () => { throw Error('storage blocked'); };

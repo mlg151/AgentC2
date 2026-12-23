@@ -25,7 +25,8 @@ export function queueHasDuplicateCommandIds(queue: readonly unknown[]): boolean 
 
 export function loadPromptQueue(hostId: string, sessionId: string): QueuedPrompt[] {
   try {
-    const value: unknown = JSON.parse(localStorage.getItem(storageKey(hostId, sessionId)) || '[]');
+    const raw = localStorage.getItem(storageKey(hostId, sessionId));
+    const value: unknown = JSON.parse(raw ?? '[]');
     if (!Array.isArray(value)) return [];
     const entries = value.flatMap((entry): QueuedPrompt[] => {
       if (!entry || typeof entry !== 'object') return [];
@@ -44,13 +45,20 @@ export function loadPromptQueue(hostId: string, sessionId: string): QueuedPrompt
 export function savePromptQueue(hostId: string, sessionId: string, queue: QueuedPrompt[], resolveDuplicates = false): boolean {
   try {
     const key = storageKey(hostId, sessionId);
-    if (!resolveDuplicates) {
-      const raw = localStorage.getItem(key);
-      const current: unknown = raw ? JSON.parse(raw) : [];
-      // A normal write must not erase an ambiguous stored queue, even when
-      // the caller accidentally supplies a filtered replacement.
-      if ((Array.isArray(current) && queueHasDuplicateCommandIds(current)) || queueHasDuplicateCommandIds(queue)) return false;
+    const raw = localStorage.getItem(key);
+    let current: unknown[] = [];
+    if (raw !== null) {
+      // Missing storage is empty; an empty or non-array value is evidence that
+      // must not be replaced by the loader's empty projection.
+      if (raw === '') return false;
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return false;
+      current = parsed;
     }
+    // A normal write must not erase an ambiguous stored queue, even when
+    // the caller accidentally supplies a filtered replacement. Explicit
+    // duplicate resolution still requires a valid stored array.
+    if (queueHasDuplicateCommandIds(queue) || (!resolveDuplicates && queueHasDuplicateCommandIds(current))) return false;
     localStorage.setItem(key, JSON.stringify(queue));
     return true;
   } catch { return false; }

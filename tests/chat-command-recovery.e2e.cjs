@@ -214,6 +214,42 @@ async function reconnect(label) { const previous = current; await mount({ connec
     await page.locator('.chat-queue-text').filter({ hasText: cancelText }).waitFor({ state: 'hidden' });
     assert.equal(commands().length, beforeCancel, 'cancelling an orphan must not submit its command');
 
+    // A restored review entry is not orphaned until the ready journal arrives.
+    const deferredId = '99999999-9999-4999-8999-999999999999', deferredText = 'Deferred ready review prompt';
+    const deferredHost = 'deferred-ready-host', deferredKey = `agentc2.prompt-queue.v1.${deferredHost}.${sessionId}`;
+    pendingCommandSnapshot = []; session.state = 'idle'; session.activeTurnId = null;
+    await page.evaluate(({ key, entry }) => localStorage.setItem(key, JSON.stringify([entry])), { key: deferredKey, entry: { commandId: deferredId, text: deferredText, status: 'review' } });
+    let releaseReady;
+    handlers.set('ready', async () => new Promise((resolve) => { releaseReady = () => resolve(snapshot()); }));
+    await mount({ hostId: deferredHost });
+    await page.getByText(deferredText, { exact: true }).waitFor();
+    await until(() => releaseReady, 'Deferred ready call missing');
+    const deferredCancel = page.getByRole('button', { name: 'Cancel queued prompt 1', exact: true });
+    assert.equal(await deferredCancel.isDisabled(), true, 'review entry must stay fenced before ready recovery');
+    releaseReady(); await settled('ready', current);
+    await page.waitForFunction(() => !document.querySelector('button[aria-label="Cancel queued prompt 1"]')?.disabled);
+    handlers.set('ready', async () => snapshot());
+
+    // Cancelling while a journal receipt is pending invalidates that readback;
+    // a late failed receipt must not resurrect the cancelled prompt.
+    const lateId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', lateText = 'Cancelled while receipt pending';
+    const lateHost = 'late-cancel-host', lateKey = `agentc2.prompt-queue.v1.${lateHost}.${sessionId}`;
+    await page.evaluate(({ key, entry }) => localStorage.setItem(key, JSON.stringify([entry])), { key: lateKey, entry: { commandId: lateId, text: lateText, status: 'review' } });
+    let releaseLateReceipt;
+    handlers.set('receipt', async (_id, commandId) => new Promise((resolve) => { releaseLateReceipt = () => resolve(receipt(commandId, 'failed')); }));
+    await mount({ hostId: lateHost });
+    await page.getByText(lateText, { exact: true }).waitFor();
+    const lateCancel = page.getByRole('button', { name: 'Cancel queued prompt 1', exact: true });
+    await page.waitForFunction(() => !document.querySelector('button[aria-label="Cancel queued prompt 1"]')?.disabled);
+    await draft.fill('');
+    await page.getByRole('button', { name: 'Check action status', exact: true }).click();
+    await until(() => releaseLateReceipt, 'Deferred receipt call missing');
+    page.once('dialog', (dialog) => dialog.accept()); await lateCancel.click();
+    await page.locator('.chat-queue-text').filter({ hasText: lateText }).waitFor({ state: 'hidden' });
+    releaseLateReceipt(); await settled('receipt', current);
+    assert.equal(await draft.inputValue(), '', 'late failed receipt must not restore cancelled text');
+    handlers.set('receipt', async (_id, commandId) => receipt(commandId));
+
     // Changing session or host props reloads the persisted queue and never
     // combines the new session ID with the previous session's entry.
     pendingCommandSnapshot = [];

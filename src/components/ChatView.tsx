@@ -67,6 +67,7 @@ function ChatViewInner({ api, sessionId, hostId, enabled = true, connected = tru
   const [queue, setQueue] = useState<QueuedPrompt[]>(() => loadPromptQueue(hostId, sessionId));
   const [error, setError] = useState('');
   const [receiptError, setReceiptError] = useState('');
+  const [recoveryKnown, setRecoveryKnown] = useState(false);
   const [wanted, setWanted] = useState(true);
   const [connecting, setConnecting] = useState(false);
   const [taking, setTaking] = useState(false);
@@ -82,6 +83,8 @@ function ChatViewInner({ api, sessionId, hostId, enabled = true, connected = tru
   const pendingRef = useRef<PendingCommand[]>([]);
   const pendingCommandsRef = useRef<ChatReceipt[]>([]);
   const resolvedCommands = useRef(new Set<string>());
+  const recoveryKnownRef = useRef(false);
+  const recoveryGenerations = useRef(new Map<string, number>());
   const pendingSequence = useRef(0);
   const queueRef = useRef<QueuedPrompt[]>(queue);
   const cursor = useRef(0);
@@ -106,6 +109,16 @@ function ChatViewInner({ api, sessionId, hostId, enabled = true, connected = tru
     setQueue(next);
     return next;
   }, [hostId, sessionId]);
+  const cancelPersistedPrompt = (commandId: string, update: (current: QueuedPrompt[]) => QueuedPrompt[], resolveDuplicates = false) => {
+    const current = queueRef.current;
+    const next = updateQueue(update, 'The prompt queue could not be persisted; the cancellation was not applied.', resolveDuplicates);
+    if (next !== current && !next.some((entry) => entry.commandId === commandId)) {
+      // Invalidate an in-flight journal readback before a late failed receipt
+      // can put the cancelled text back into the composer.
+      recoveryGenerations.current.set(commandId, (recoveryGenerations.current.get(commandId) ?? 0) + 1);
+    }
+    return next;
+  };
   const reconcileReceipt = useCallback((receipt: ChatReceipt) => {
     const terminal = receipt.state === 'completed' || receipt.state === 'failed';
     if (terminal) resolvedCommands.current.add(receipt.commandId);
@@ -144,7 +157,9 @@ function ChatViewInner({ api, sessionId, hostId, enabled = true, connected = tru
   const active = session?.state === 'running' || session?.state === 'waiting';
   const queuing = writable && ['starting', 'running', 'waiting'].includes(session?.state || '') && !pending;
   const queueAmbiguous = queueHasDuplicateCommandIds(queue);
+  const recoveryPending = !enabled || !wanted || !connected || connecting || !recoveryKnown || !recoveryKnownRef.current;
   const isOrphanedReview = (entry: QueuedPrompt) => entry.status === 'review'
+    && !recoveryPending
     && !queueHasDuplicateCommandIds(queueRef.current)
     && !pendingCommandsRef.current.some((receipt) => receipt.commandId === entry.commandId)
     && !pendingRef.current.some((item) => item.command.commandId === entry.commandId);
@@ -160,6 +175,8 @@ function ChatViewInner({ api, sessionId, hostId, enabled = true, connected = tru
   useEffect(() => {
     pendingCommandsRef.current = [];
     resolvedCommands.current.clear();
+    recoveryKnownRef.current = false;
+    setRecoveryKnown(false);
     setPendingCommands([]);
   }, [hostId, sessionId]);
 
@@ -181,6 +198,8 @@ function ChatViewInner({ api, sessionId, hostId, enabled = true, connected = tru
   }, [settleReceipt]);
 
   useEffect(() => {
+    recoveryKnownRef.current = false;
+    setRecoveryKnown(false);
     if (!enabled || !wanted || !connected) return;
     const epoch = ++generation.current;
     let cancelled = false, id: string | null = null, ready = false;
@@ -202,9 +221,11 @@ function ChatViewInner({ api, sessionId, hostId, enabled = true, connected = tru
       if (cancelled) return;
       apply(snapshot); setControl(snapshot.state); ready = true;
       for (const page of buffered) { apply(page); setControl(page.state); }
+      recoveryKnownRef.current = true;
+      setRecoveryKnown(true);
     }).catch((cause) => { if (!cancelled) setError(String(cause)); }).finally(() => { if (!cancelled) setConnecting(false); });
     return () => {
-      cancelled = true; generation.current++; offEvents(); offState();
+      cancelled = true; generation.current++; recoveryKnownRef.current = false; offEvents(); offState();
       if (id) void api.close(id).catch(() => {});
       handle.current = null;
     };
@@ -394,16 +415,18 @@ function ChatViewInner({ api, sessionId, hostId, enabled = true, connected = tru
     const id = handle.current;
     if (!id || !connected || !control) return;
     const epoch = generation.current;
+    const recoveryGeneration = (recoveryGenerations.current.get(commandId) ?? 0) + 1;
+    recoveryGenerations.current.set(commandId, recoveryGeneration);
     const queuedText = queueRef.current.find((entry) => entry.commandId === commandId)?.text;
     try {
       const receipt = await api.receipt(id, commandId);
-      if (epoch !== generation.current) return;
+      if (epoch !== generation.current || recoveryGenerations.current.get(commandId) !== recoveryGeneration) return;
       if (!settleReceipt(receipt)) return;
       if (receipt.state === 'failed' && queuedText !== undefined) setDraft((current) => current || queuedText);
       if (receipt.state === 'completed' || receipt.state === 'failed') onRefresh?.();
       else if (receipt.state === 'unknown') setError(receipt.error || 'The action remains uncertain; inspect it before repeating it.');
     } catch (cause) {
-      if (epoch !== generation.current) return;
+      if (epoch !== generation.current || recoveryGenerations.current.get(commandId) !== recoveryGeneration) return;
       settleReceipt(unknownReceipt(commandId, sessionId, cause));
       setError(String(cause));
     }
@@ -427,7 +450,7 @@ function ChatViewInner({ api, sessionId, hostId, enabled = true, connected = tru
     {!following ? <button className="chat-latest" onClick={() => { follow.current = true; setFollowing(true); if (viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight; }}><ArrowDown size={14} />Latest</button> : null}
     {requests.length ? <div className="chat-pending" aria-label="Pending agent requests">{requests.map((request) => <RequestCard key={request.requestId} request={request} disabled={!writable || Boolean(pending)} onRespond={respond} />)}</div> : null}
     <ChatModelSelector key={sessionId} model={session?.model || null} disabled={!writable || session?.state !== 'idle' || Boolean(pending) || requests.length > 0} onChange={(model) => void submit({ protocolVersion: 1, commandId: chatCommandId(), sessionId, operation: 'model', payload: { model } })} />
-    {queue.length ? <div className="chat-queue" aria-label="Queued prompts"><div className="chat-queue-heading"><strong>Up next</strong><span>{queueAmbiguous ? 'Resolve duplicate IDs' : `${queue.length} queued`}</span></div><ol>{queue.map((entry, index) => <li key={`${entry.commandId}-${index}`} data-status={entry.status}><span className="chat-queue-text" title={entry.text}>{entry.text}</span>{entry.status !== 'queued' ? <small>{entry.status === 'dispatching' ? 'Sending…' : 'Review needed'}</small> : null}<div className="chat-queue-actions"><button type="button" aria-label={`Move queued prompt ${index + 1} up`} disabled={queueLocked || queueAmbiguous || entry.status !== 'queued' || index === 0} onClick={() => updateQueue((current) => { const next = [...current]; const [item] = next.splice(index, 1); next.splice(index - 1, 0, item); return next; })}><ArrowUp size={13} /></button><button type="button" aria-label={`Move queued prompt ${index + 1} down`} disabled={queueLocked || queueAmbiguous || entry.status !== 'queued' || index === queue.length - 1} onClick={() => updateQueue((current) => { const next = [...current]; const [item] = next.splice(index, 1); next.splice(index + 1, 0, item); return next; })}><ArrowDown size={13} /></button>{entry.status === 'review' ? <button type="button" disabled title="The original send is uncertain; inspect the conversation and provider history before repeating it.">Retry unavailable</button> : null}<button type="button" aria-label={`Cancel queued prompt ${index + 1}`} disabled={queueLocked || entry.status === 'dispatching' || (entry.status === 'review' && !queueAmbiguous && !isOrphanedReview(entry))} onClick={() => { if (queueAmbiguous) { if (typeof window.confirm !== 'function' || !window.confirm('Remove this duplicate entry to resolve the queue?')) return; updateQueue((current) => removeQueuedPrompt(current, entry.commandId, index), 'The prompt queue could not be persisted; the cancellation was not applied.', true); return; } if (entry.status === 'review') { if (typeof window.confirm !== 'function' || !window.confirm('Remove this prompt without retrying its uncertain send?')) return; updateQueue((current) => removeOrphanedQueuedPrompt(current, entry.commandId, true, pendingCommandsRef.current.some((receipt) => receipt.commandId === entry.commandId) || pendingRef.current.some((item) => item.command.commandId === entry.commandId)), 'The prompt queue could not be persisted; the cancellation was not applied.'); return; } updateQueue((current) => removeQueuedPrompt(current, entry.commandId), 'The prompt queue could not be persisted; the cancellation was not applied.'); }}><X size={13} /></button></div></li>)}</ol></div> : null}
+    {queue.length ? <div className="chat-queue" aria-label="Queued prompts"><div className="chat-queue-heading"><strong>Up next</strong><span>{queueAmbiguous ? 'Resolve duplicate IDs' : `${queue.length} queued`}</span></div><ol>{queue.map((entry, index) => <li key={`${entry.commandId}-${index}`} data-status={entry.status}><span className="chat-queue-text" title={entry.text}>{entry.text}</span>{entry.status !== 'queued' ? <small>{entry.status === 'dispatching' ? 'Sending…' : 'Review needed'}</small> : null}<div className="chat-queue-actions"><button type="button" aria-label={`Move queued prompt ${index + 1} up`} disabled={queueLocked || queueAmbiguous || entry.status !== 'queued' || index === 0} onClick={() => updateQueue((current) => { const next = [...current]; const [item] = next.splice(index, 1); next.splice(index - 1, 0, item); return next; })}><ArrowUp size={13} /></button><button type="button" aria-label={`Move queued prompt ${index + 1} down`} disabled={queueLocked || queueAmbiguous || entry.status !== 'queued' || index === queue.length - 1} onClick={() => updateQueue((current) => { const next = [...current]; const [item] = next.splice(index, 1); next.splice(index + 1, 0, item); return next; })}><ArrowDown size={13} /></button>{entry.status === 'review' ? <button type="button" disabled title="The original send is uncertain; inspect the conversation and provider history before repeating it.">Retry unavailable</button> : null}<button type="button" aria-label={`Cancel queued prompt ${index + 1}`} disabled={queueLocked || entry.status === 'dispatching' || (entry.status === 'review' && (recoveryPending || (!queueAmbiguous && !isOrphanedReview(entry))))} onClick={() => { if (entry.status === 'review' && recoveryPending) return; if (queueAmbiguous) { if (typeof window.confirm !== 'function' || !window.confirm('Remove this duplicate entry to resolve the queue?')) return; cancelPersistedPrompt(entry.commandId, (current) => removeQueuedPrompt(current, entry.commandId, index), true); return; } if (entry.status === 'review') { if (typeof window.confirm !== 'function' || !window.confirm('Remove this prompt without retrying its uncertain send?')) return; cancelPersistedPrompt(entry.commandId, (current) => removeOrphanedQueuedPrompt(current, entry.commandId, true, pendingCommandsRef.current.some((receipt) => receipt.commandId === entry.commandId) || pendingRef.current.some((item) => item.command.commandId === entry.commandId))); return; } cancelPersistedPrompt(entry.commandId, (current) => removeQueuedPrompt(current, entry.commandId)); }}><X size={13} /></button></div></li>)}</ol></div> : null}
     <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); submitDraft(); }}><label className="sr-only" htmlFor={`chat-draft-${sessionId}`}>Message to agent</label><textarea id={`chat-draft-${sessionId}`} aria-label="Message to agent" rows={3} maxLength={200000} value={draft} disabled={!writable} placeholder={!wanted ? 'Attach this chat to continue' : !canControl ? 'Take control to send a message' : session?.state === 'unknown' ? 'Inspect the uncertain session before resuming' : 'Message your agent…'} onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing && (sendable || canQueue)) { event.preventDefault(); submitDraft(); } }} /><div className="chat-composer-footer"><span>{queuing ? 'Ctrl/⌘ + Enter to queue · sends when idle' : 'Text messages · Ctrl/⌘ + Enter to send'}</span><div>{session?.capabilities.steering && session.state === 'running' && session.activeTurnId ? <button type="button" disabled={!writable || Boolean(pending) || !draft.trim()} onClick={() => void submit({ protocolVersion: 1, commandId: chatCommandId(), operation: 'steer', sessionId, payload: { text: draft, expectedTurnId: session.activeTurnId! } })}>Send to active turn</button> : null}<button className="button-primary" type="submit" disabled={!sendable && !canQueue}><Send size={15} />{pending?.command.operation === 'send' ? 'Sending…' : queuing ? 'Queue' : 'Send'}</button></div></div></form>
     <div className="chat-usage" aria-label="Chat usage"><span>{session?.provider || 'Agent'} · {session?.model || 'Provider default'} · {session?.capabilities.version || 'Version unavailable'}</span><span>Tokens {timeline.usage?.totalTokens == null ? 'unknown' : timeline.usage.totalTokens.toLocaleString()}</span><span>Est. cost {timeline.usage?.costUsd == null ? 'unknown' : `$${timeline.usage.costUsd.toFixed(4)}`}</span><span>Context {timeline.usage?.contextUsedTokens == null || !timeline.usage.contextCapacityTokens ? 'unknown' : `${Math.round(timeline.usage.contextUsedTokens / timeline.usage.contextCapacityTokens * 100)}%`}</span></div>
     {session?.capabilities.reason ? <p className="chat-capability-note">{session.capabilities.reason}</p> : null}
