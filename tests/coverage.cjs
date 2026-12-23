@@ -41,6 +41,7 @@ assert.equal(resolveBrowserFile('https://example.test/@fs/home/matthew/repo/src/
 assert.equal(resolveBrowserFile('file:///C:/agentc2/src/%2Fnew.js', windowsRoot, path.win32), null);
 assert.equal(resolveBrowserFile('https://example.test/@fs/C:/agentc2/src/%E0%A4%A.js', windowsRoot, path.win32), null);
 assert.equal(resolveBrowserFile('https://example.test/@fs/C:/agentc2/src/new.js', windowsRoot, path.posix), null);
+assert.equal(resolveBrowserFile('not a url', windowsRoot, path.posix), null);
 const { localFile } = require('./helpers/browser-coverage.cjs');
 assert.equal(localFile('https://example.test/@fs/C:/agentc2/src/new%20file.js', path.win32, windowsRoot), windowsFile);
 assert.equal(localFile(windowsFile, path.win32, windowsRoot), windowsFile);
@@ -98,7 +99,7 @@ assert.equal(baseline({ release: false, run: (args) => { assert.equal(args[1], '
     assert.ok(await convertBrowser([{ url: `https://example.test/@fs${path.join(cwd, 'src/new.js')}`, source: 'module.exports = 1;\n', functions }], cwd));
     const nativeReport = await convertBrowser([{ url: path.join(cwd, 'src/new.js'), source: 'module.exports = 1;\n', functions }, { url: 'data:text/plain,fixture', source: 'module.exports = 1;\n', functions }], cwd);
     assert.ok(nativeReport[path.join(cwd, 'src/new.js')]);
-    assert.equal(Object.keys(await convertBrowser([{ url: 'file:///outside.js' }, { url: 'https://example.test/@fs/outside.js' }, { url: 'https://example.test/node_modules/x.js' }, { url: 'https://example.test/logo.png' }], cwd)).length, 0);
+    assert.equal(Object.keys(await convertBrowser([{ url: 'file:///outside.js' }, { url: 'https://example.test/@fs/outside.js' }, { url: 'https://example.test/node_modules/x.js' }, { url: 'https://example.test/logo.png' }, { url: 'not a url', source: 'module.exports = 1;\n', functions: [] }], cwd)).length, 0);
     const traversalUrl = `https://example.test/@fs${cwd}/%2E%2E%2Foutside.js`;
     assert.equal(Object.keys(await convertBrowser([{ url: traversalUrl, source: 'module.exports = 1;\n', functions }], cwd)).length, 0);
     // A malformed percent encoding must be skipped like the guarded resolver
