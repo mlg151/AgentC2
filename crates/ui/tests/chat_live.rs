@@ -192,3 +192,63 @@ fn a_later_review_entry_fences_queue_dispatch() {
     assert!(chat_live::queue_blocked(&duplicates, later_id, "idle"));
     assert!(chat_live::queue_blocked(&duplicates, later_id, "running"));
 }
+
+#[test]
+fn failed_queued_prompt_text_survives_until_terminal_settlement() {
+    let id = "33333333-3333-4333-8333-333333333333";
+    let mut queue = vec![chat_live::queued_prompt(id, "accepted then failed")];
+    assert!(chat_live::settle_queued_prompt(&mut queue, id, "accepted"));
+    assert_eq!(
+        chat_live::unique_queued_prompt_text(&queue, id).as_deref(),
+        Some("accepted then failed")
+    );
+    assert!(chat_live::settle_queued_prompt(&mut queue, id, "failed"));
+    assert!(queue.is_empty());
+    assert_eq!(chat_live::unique_queued_prompt_text(&queue, id), None);
+}
+
+#[test]
+fn orphaned_review_entries_have_confirmed_recovery_and_cancel_paths() {
+    let id = "44444444-4444-4444-8444-444444444444";
+    let mut entry = chat_live::queued_prompt(id, "persisted review");
+    entry["status"] = serde_json::json!("review");
+    let mut queue = vec![entry];
+    assert_eq!(
+        chat_live::recovery_command_ids(None, &[], &queue),
+        vec![id.to_owned()]
+    );
+    assert!(!chat_live::cancel_orphaned_prompt(
+        &mut queue, id, false, false
+    ));
+    assert!(!chat_live::cancel_orphaned_prompt(
+        &mut queue, id, true, true
+    ));
+    assert_eq!(queue.len(), 1);
+    assert!(chat_live::cancel_orphaned_prompt(
+        &mut queue, id, true, false
+    ));
+    assert!(queue.is_empty());
+}
+
+#[test]
+fn receipt_recovery_selects_a_and_b_independently() {
+    let a = "55555555-5555-4555-8555-555555555555";
+    let b = "66666666-6666-4666-8666-666666666666";
+    let uncertain = serde_json::json!({
+        "command": {"commandId": a},
+        "receipt": {"state": "unknown"}
+    });
+    let settling = vec![serde_json::json!({"commandId": b, "state": "unknown"})];
+    assert_eq!(
+        chat_live::recovery_command_ids(Some(&uncertain), &settling, &[]),
+        vec![a.to_owned(), b.to_owned()]
+    );
+    assert_eq!(
+        chat_live::recovery_command_id(Some(&uncertain), &settling, &[], a),
+        Some(a.to_owned())
+    );
+    assert_eq!(
+        chat_live::recovery_command_id(Some(&uncertain), &settling, &[], b),
+        Some(b.to_owned())
+    );
+}

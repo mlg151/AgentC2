@@ -82,6 +82,15 @@ export function removeQueuedPrompt(queue: QueuedPrompt[], commandId: string, ind
   return queue.filter((_, index) => index !== matches[0]);
 }
 
+/** Remove a persisted review entry only after the caller verifies that no
+ * receipt recovery state owns it. Known uncertain entries stay fenced. */
+export function removeOrphanedQueuedPrompt(queue: QueuedPrompt[], commandId: string, confirmed: boolean, recoveryPending: boolean): QueuedPrompt[] {
+  if (!confirmed || recoveryPending || queueHasDuplicateCommandIds(queue)) return queue;
+  const matches = queue.flatMap((entry, index) => entry.commandId === commandId ? [index] : []);
+  if (matches.length !== 1 || queue[matches[0]].status !== 'review') return queue;
+  return queue.filter((_, index) => index !== matches[0]);
+}
+
 export function applyReceiptToQueue(queue: QueuedPrompt[], commandId: string, receiptState: ChatCommandState): QueuedPrompt[] {
   const matches = queue.flatMap((entry, index) => entry.commandId === commandId ? [index] : []);
   if (matches.length !== 1) return queue;

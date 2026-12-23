@@ -633,6 +633,32 @@ pub fn cancel_prompt_at(
     true
 }
 
+/// Cancel a review entry only when no receipt recovery state owns its command.
+/// The caller supplies that state explicitly so a known uncertain send stays
+/// fenced even after a reload or a failed receipt readback.
+pub fn cancel_orphaned_prompt(
+    queue: &mut Vec<Value>,
+    command_id: &str,
+    review_confirmed: bool,
+    recovery_pending: bool,
+) -> bool {
+    if !review_confirmed || recovery_pending || queue_has_duplicate_ids(queue) {
+        return false;
+    }
+    let mut matches = queue
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry["commandId"].as_str() == Some(command_id));
+    let Some((index, entry)) = matches.next() else {
+        return false;
+    };
+    if matches.next().is_some() || entry["status"].as_str() != Some("review") {
+        return false;
+    }
+    queue.remove(index);
+    true
+}
+
 /// Duplicate IDs quarantine the queue until a confirmed per-entry resolution.
 pub fn queue_has_duplicate_ids(queue: &[Value]) -> bool {
     let mut ids = HashMap::new();
@@ -714,6 +740,65 @@ pub fn settle_queued_prompt(queue: &mut Vec<Value>, command_id: &str, receipt_st
     }
     queue[index]["status"] = json!(status);
     true
+}
+
+/// Text is captured before a terminal receipt removes its queue entry so the
+/// composer can restore a failed queued prompt without overwriting new edits.
+pub fn unique_queued_prompt_text(queue: &[Value], command_id: &str) -> Option<String> {
+    let mut matches = queue
+        .iter()
+        .filter(|entry| entry["commandId"].as_str() == Some(command_id));
+    let entry = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    entry["text"].as_str().map(str::to_owned)
+}
+
+/// Every command that can be reconciled explicitly, including review entries
+/// restored from local storage. No unresolved command is hidden behind first().
+pub fn recovery_command_ids(
+    uncertain: Option<&Value>,
+    settling: &[Value],
+    queue: &[Value],
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut push = |id: &str| {
+        if !id.is_empty() && !ids.iter().any(|existing| existing == id) {
+            ids.push(id.to_owned());
+        }
+    };
+    if let Some(id) = uncertain.and_then(|uncertain| uncertain["command"]["commandId"].as_str()) {
+        push(id);
+    }
+    for receipt in settling {
+        if let Some(id) = receipt["commandId"].as_str() {
+            push(id);
+        }
+    }
+    if !queue_has_duplicate_ids(queue) {
+        for entry in queue {
+            if entry["status"].as_str() == Some("review") {
+                if let Some(id) = entry["commandId"].as_str() {
+                    push(id);
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// Select a requested recovery command, rather than allowing the first
+/// unresolved command to starve every other receipt readback.
+pub fn recovery_command_id(
+    uncertain: Option<&Value>,
+    settling: &[Value],
+    queue: &[Value],
+    requested: &str,
+) -> Option<String> {
+    recovery_command_ids(uncertain, settling, queue)
+        .into_iter()
+        .find(|id| id == requested)
 }
 
 #[cfg(test)]

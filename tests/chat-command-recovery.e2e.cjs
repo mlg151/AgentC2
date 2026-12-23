@@ -164,6 +164,56 @@ async function reconnect(label) { const previous = current; await mount({ connec
     assert.equal(await page.getByRole('button', { name: 'Check action status', exact: true }).count(), 0);
     assert.equal(commands().length, beforeQueueFailure);
 
+    // An accepted queued prompt that later fails must return its text to the
+    // composer, without replaying the original command.
+    const queuedFailureId = '66666666-6666-4666-8666-666666666666', queuedFailureText = 'Accepted then failed queued prompt';
+    const queuedFailureHost = 'queued-failure-host', queuedFailureKey = `agentc2.prompt-queue.v1.${queuedFailureHost}.${sessionId}`;
+    pendingCommandSnapshot = []; session.state = 'idle'; session.activeTurnId = null;
+    await page.evaluate(({ key, entry }) => localStorage.setItem(key, JSON.stringify([entry])), { key: queuedFailureKey, entry: { commandId: queuedFailureId, text: queuedFailureText, status: 'queued' } });
+    let queuedFailureReads = 0;
+    handlers.set('submit', async (_id, command) => receipt(command.commandId, 'accepted'));
+    handlers.set('receipt', async (_id, commandId) => {
+      if (commandId === queuedFailureId) queuedFailureReads += 1;
+      return receipt(commandId, commandId === queuedFailureId && queuedFailureReads === 1 ? 'accepted' : 'failed');
+    });
+    const beforeQueuedFailure = commands().length;
+    await mount({ hostId: queuedFailureHost });
+    await until(() => commands().some((call) => call[2].payload.text === queuedFailureText), 'Queued prompt was not dispatched');
+    await page.getByRole('alert').filter({ hasText: 'The provider did not confirm this action' }).waitFor();
+    assert.equal(await draft.inputValue(), queuedFailureText, 'failed queued text must return to the composer');
+    assert.equal(commands().filter((call) => call[2].commandId === queuedFailureId).length, 1, 'failed queued prompt must not be replayed');
+    assert.equal(commands().length, beforeQueuedFailure + 1);
+
+    // A review entry restored from storage has an explicit receipt path even
+    // when the journal has no unresolved command for it.
+    const orphanId = '77777777-7777-4777-8777-777777777777', orphanText = 'Orphaned review prompt';
+    const orphanHost = 'orphan-review-host', orphanKey = `agentc2.prompt-queue.v1.${orphanHost}.${sessionId}`;
+    pendingCommandSnapshot = [];
+    await page.evaluate(({ key, entry }) => localStorage.setItem(key, JSON.stringify([entry])), { key: orphanKey, entry: { commandId: orphanId, text: orphanText, status: 'review' } });
+    handlers.set('receipt', async (_id, commandId) => receipt(commandId, 'failed'));
+    await mount({ hostId: orphanHost });
+    await page.getByText(orphanText, { exact: true }).waitFor();
+    const orphanCheck = page.getByRole('button', { name: 'Check action status', exact: true });
+    await orphanCheck.waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Cancel queued prompt 1', exact: true }).isDisabled(), false, 'orphaned review entries must be cancellable after confirmation');
+    await orphanCheck.click();
+    await page.locator('.chat-queue-text').filter({ hasText: orphanText }).waitFor({ state: 'hidden' });
+    assert.equal(await draft.inputValue(), orphanText, 'failed orphaned prompt must also be recoverable');
+
+    // Abandoning an orphan is explicit, confirmed, and never a resubmission.
+    const cancelId = '88888888-8888-4888-8888-888888888888', cancelText = 'Cancel orphaned review prompt';
+    const cancelHost = 'cancel-orphan-host', cancelKey = `agentc2.prompt-queue.v1.${cancelHost}.${sessionId}`;
+    await page.evaluate(({ key, entry }) => localStorage.setItem(key, JSON.stringify([entry])), { key: cancelKey, entry: { commandId: cancelId, text: cancelText, status: 'review' } });
+    await mount({ hostId: cancelHost });
+    await page.getByText(cancelText, { exact: true }).waitFor();
+    const cancelOrphan = page.getByRole('button', { name: 'Cancel queued prompt 1', exact: true });
+    const beforeCancel = commands().length;
+    page.once('dialog', (dialog) => dialog.dismiss()); await cancelOrphan.click();
+    assert.equal(await page.getByText(cancelText, { exact: true }).count(), 1, 'declining cancellation must retain the entry');
+    page.once('dialog', (dialog) => dialog.accept()); await cancelOrphan.click();
+    await page.locator('.chat-queue-text').filter({ hasText: cancelText }).waitFor({ state: 'hidden' });
+    assert.equal(commands().length, beforeCancel, 'cancelling an orphan must not submit its command');
+
     // Changing session or host props reloads the persisted queue and never
     // combines the new session ID with the previous session's entry.
     pendingCommandSnapshot = [];
