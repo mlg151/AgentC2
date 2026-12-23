@@ -883,7 +883,21 @@ where
         }
     }
     let page = json!({"usageModels": history.models, "mixedModels": history.mixed_models, "coverage": history.coverage});
-    let chat = json!({"provider": session["provider"], "model": session["model"], "providerSessionId": session["providerSessionId"], "baselineRequired": true});
+    // A complete journal that still begins with the worker's session-creation
+    // marker proves the conversation started here, so its first cumulative
+    // usage sample is new usage, not a resumed baseline. Resumed journals keep
+    // the baseline through core's resume-detail check; incomplete histories
+    // keep it through this flag.
+    let fresh_start = complete
+        && history.events.first().is_some_and(|event| {
+            event.get("type").and_then(Value::as_str) == Some("session.updated")
+                && event
+                    .get("data")
+                    .and_then(|data| data.get("detail"))
+                    .and_then(Value::as_str)
+                    == Some("Starting remote provider")
+        });
+    let chat = json!({"provider": session["provider"], "model": session["model"], "providerSessionId": session["providerSessionId"], "baselineRequired": !fresh_start});
     let samples =
         agentc2_core::telemetry::chat_usage_samples(&history.events, &chat, &page, complete)
             .iter()

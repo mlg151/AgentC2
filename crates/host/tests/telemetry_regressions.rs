@@ -451,3 +451,100 @@ fn incomplete_or_undated_provider_evidence_does_not_imply_recovery() {
         assert!(alert.get("resolved").is_none(), "{later}");
     }
 }
+
+#[test]
+fn fresh_single_turn_journal_counts_its_first_cumulative_sample() {
+    let usage = |sequence: i64| json!({"sequence":sequence,"type":"usage.updated","timestamp":"2026-01-01T00:00:00Z","data":{"inputTokens":50,"outputTokens":50,"totalTokens":150,"costUsd":0.01}});
+    let created = json!({"sequence":1,"type":"session.updated","timestamp":"2026-01-01T00:00:00Z","data":{"state":"starting","detail":"Starting remote provider"}});
+    let resumed = json!({"sequence":2,"type":"session.updated","timestamp":"2026-01-01T00:00:00Z","data":{"state":"idle","detail":"Codex conversation resumed"}});
+    let session = json!({"provider":"codex","model":"fixture","providerSessionId":"native"});
+    let page = |latest: i64, events: Vec<Value>, truncated: bool| {
+        json!({
+            "events": events, "cursor": latest, "latestCursor": latest, "hasMore": false,
+            "retainedFrom": if truncated { 2 } else { 1 }, "truncated": truncated
+        })
+    };
+    let run = |first: &Value, latest: i64, events: Vec<Value>, truncated: bool| {
+        agentc2_host::telemetry::chat_usage_history(first, move |_, _| {
+            Ok::<_, String>(page(latest, events.clone(), truncated))
+        })
+        .unwrap()
+    };
+
+    // The deployed single-turn Codex fixture: a complete fresh journal with one
+    // 150-token cumulative update must yield one usage row.
+    let first = json!({"latestCursor":2,"session":session.clone()});
+    let fresh = run(&first, 2, vec![created.clone(), usage(2)], false);
+    let samples = fresh["usageSamples"].as_array().unwrap();
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0]["totalTokens"], 150.0);
+    assert_eq!(samples[0]["eventId"], "chat:2");
+
+    // A resumed history still discards the first sample as a baseline.
+    let resumed_first = json!({"latestCursor":3,"session":session});
+    let resumed_result = run(
+        &resumed_first,
+        3,
+        vec![created.clone(), resumed, usage(3)],
+        false,
+    );
+    assert!(
+        resumed_result["usageSamples"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // A truncated history keeps the conservative baseline even with the
+    // creation marker present.
+    let truncated = run(&first, 2, vec![created.clone(), usage(2)], true);
+    assert!(truncated["usageSamples"].as_array().unwrap().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn inventory_probe_leaves_a_stale_worker_socket_untouched() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(".cache").join("agentc2").join("chat-v1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o750)).unwrap();
+    // An isolated stale-socket fixture: a socket pathname with no worker
+    // behind it. The deployed helper's inventory() drives chat_remote()
+    // here, which chmods the worker directory to 0700 and creates
+    // bootstrap.lock with O_CREAT. The telemetry probe must discover the
+    // sessions read-only instead, never mutating the deployed worker.
+    let socket = root.join("worker.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    drop(listener); // Only the stale pathname remains, like a dead worker.
+    // The helper resolves the worker directory from HOME; point it at the
+    // fixture so a mutating regression would land on this directory. This
+    // binary's other tests are pure JSON reductions that never read the
+    // environment, so controlling process-wide HOME here cannot race them.
+    unsafe { std::env::set_var("HOME", home.path()) };
+    let payload = json!({
+        "action": "inventory", "localHost": true, "sourceDigest": "f".repeat(64),
+    });
+    let response = agentc2_host::telemetry_remote::serve(
+        agentc2_host::telemetry_remote::PROTOCOL,
+        payload.to_string().as_bytes(),
+        home.path(),
+    );
+    // The finding's mutations come first: a regression that drives the
+    // helper changes the directory mode and creates the lock before any
+    // response can be inspected.
+    let mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o750, "the probe must not chmod the worker directory");
+    assert!(
+        !root.join("bootstrap.lock").exists(),
+        "the probe must not create the bootstrap lock"
+    );
+    assert!(
+        socket.exists(),
+        "the probe must not unlink the worker socket"
+    );
+    let result = response
+        .get("result")
+        .unwrap_or_else(|| panic!("the probe must degrade read-only, not error: {response}"));
+    assert_eq!(result["partial"], true);
+}

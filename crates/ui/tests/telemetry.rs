@@ -437,6 +437,84 @@ fn alternate_retry_reuses_id_only_for_the_identical_request() {
 }
 
 #[test]
+fn retained_launch_reconciles_from_inventory_without_replaying() {
+    let source = json!({
+        "key":"host/tmux:agent", "hostId":"host", "route":{"kind":"local"},
+        "launchCwd":"/fixture", "provider":"codex", "transport":"chat", "roeProfile":"gated"
+    });
+    let mut other_host = source.clone();
+    other_host["hostId"] = json!("other");
+    let launch_id = "0123456789abcdef0123456789abcdef";
+    let pending =
+        telemetry::alternate_launch_request_with_id(&source, "claude", "preset-1", launch_id);
+    let owned_alert = json!({"session": {"key":"host/tmux:agent"}});
+    let other_alert = json!({"session": {"key":"other/tmux:agent"}});
+    let inventory = vec![source.clone()];
+    let different =
+        telemetry::alternate_launch_request_with_id(&other_host, "claude", "preset-1", "");
+    assert!(!telemetry::alternate_launch_retry_matches(
+        &different, &pending
+    ));
+
+    // The retained receipt keeps holding a different launch only while an
+    // alert still owns it, and the identical selection stays the exact retry.
+    assert!(telemetry::retained_launch_holds_switch(
+        &pending,
+        &inventory,
+        std::slice::from_ref(&owned_alert)
+    ));
+    let exact = telemetry::alternate_launch_request_with_id(&source, "claude", "preset-1", "");
+    assert!(telemetry::alternate_launch_retry_matches(&exact, &pending));
+
+    // Once the source recovers or drops out of a partial refresh its alert is
+    // gone, so a different alternate launch is no longer blocked.
+    assert!(!telemetry::retained_launch_holds_switch(
+        &pending,
+        &inventory,
+        std::slice::from_ref(&other_alert)
+    ));
+    assert!(!telemetry::retained_launch_holds_switch(
+        &pending,
+        &inventory,
+        &[]
+    ));
+
+    // Recovery reads state instead of resending: the launch's own managed
+    // session is the receipt, and nothing else settles it.
+    assert!(!telemetry::retained_launch_receipt(&pending, &inventory));
+    assert!(!telemetry::retained_launch_receipt(
+        &pending,
+        &[json!({"key":"host/tmux:unrelated"})]
+    ));
+    let settled = vec![json!({"key":"host/hq-3eb1bd439947"})];
+    assert!(telemetry::retained_launch_receipt(&pending, &settled));
+    assert!(!telemetry::retained_launch_holds_switch(
+        &pending,
+        &settled,
+        std::slice::from_ref(&owned_alert)
+    ));
+    // Without a launch identity there is no receipt to reconcile.
+    let anonymous = telemetry::alternate_launch_request_with_id(&source, "claude", "preset-1", "");
+    assert!(!telemetry::retained_launch_receipt(&anonymous, &settled));
+
+    // The reachable reconcile path reads telemetry and clears the retained
+    // request; it never calls the create bridge again.
+    let center = include_str!("../src/telemetry_center.rs");
+    let reconcile = center
+        .split("let reconcile_receipt = Callback::new(")
+        .nth(1)
+        .unwrap()
+        .split("view! {")
+        .next()
+        .unwrap();
+    assert!(reconcile.contains("read_telemetry"));
+    assert!(reconcile.contains("retained_launch_receipt"));
+    assert!(reconcile.contains("clear_retained_launch"));
+    assert!(!reconcile.contains("create"));
+    assert!(center.contains("retained_launch_holds_switch"));
+}
+
+#[test]
 fn rate_limit_alerts_merge_only_matching_stable_evidence() {
     let alert = |evidence: Value| json!({"session":{"key":"host/tmux:a","hostId":"host"},"evidence":evidence});
     let merged = telemetry::merge_rate_limit_alerts(vec![

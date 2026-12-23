@@ -9,8 +9,8 @@ use super::telemetry::{
     alternate_launch_request_with_id, alternate_launch_retry_matches,
     alternate_preset_compatible_values, attention_inventory_session, can_switch_preset,
     host_error_labels, is_rate_limit_attention, merge_rate_limit_alerts,
-    recovery_suppresses_incident, target_provider_supported, telemetry_capability_route,
-    telemetry_panel,
+    recovery_suppresses_incident, retained_launch_holds_switch, retained_launch_receipt,
+    target_provider_supported, telemetry_capability_route, telemetry_panel,
 };
 
 const RATE_LIMIT_DETAIL: &str =
@@ -166,6 +166,9 @@ pub fn telemetry_center(
     let partial = RwSignal::new(false);
     let host_errors = RwSignal::new(Vec::<String>::new());
     let refreshing = RwSignal::new(false);
+    // `refresh` consumes the loader param; reconciliation reads the same
+    // inventory on its own, so it keeps its own handle.
+    let load_for_reconcile = load.clone();
     let refresh = Callback::new({
         move |()| {
             if refreshing.get_untracked() {
@@ -348,6 +351,41 @@ pub fn telemetry_center(
         };
         !alternate_preset_supported(&session, &option, capability_reports.get().as_deref())
     };
+    // Receipt reconciliation stays reachable on its own: it reads the
+    // inventory the launch was sent to and clears the retained request only
+    // when that inventory shows the launch. Nothing is resent to force an
+    // answer, so an alert that has already cleared cannot strand the switch.
+    let reconcile_receipt = Callback::new({
+        let load = load_for_reconcile;
+        move |()| {
+            let load = load.clone();
+            spawn_local(async move {
+                let Some(reply) = read_telemetry(load).await else {
+                    switch_status.set("The inventory could not be read, so the launch is still unconfirmed; nothing was resent.".into());
+                    return;
+                };
+                let inventory = reply
+                    .get("sessions")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let settled = pending_request.with(|pending| {
+                    pending
+                        .as_ref()
+                        .is_some_and(|pending| retained_launch_receipt(pending, &inventory))
+                });
+                if settled {
+                    clear_retained_launch(&pending_request, &launch_id);
+                    switch_status.set(
+                        "The retained launch is present in the inventory; nothing was resent."
+                            .into(),
+                    );
+                } else {
+                    switch_status.set("The retained launch is still unconfirmed in the inventory; nothing was resent. Review the host's session list before repeating it.".into());
+                }
+            });
+        }
+    });
     view! {
         <section class="telemetry-center" aria-label="Token cost and rate-limit telemetry">
             <div class="telemetry-center-heading">
@@ -391,6 +429,13 @@ pub fn telemetry_center(
                 }).collect_view()}
                 {move || (alerts.with(Vec::is_empty)).then(|| view! { <p>"No rate-limit alerts."</p> })}
             </section>
+            {move || pending_request.get().is_some().then(|| view! {
+                <div class="retained-launch" role="status">
+                    <strong>"An alternate launch has an unconfirmed outcome."</strong>
+                    <p>"The request is retained for reconciliation and is never resent automatically."</p>
+                    <button type="button" on:click=move |_| reconcile_receipt.run(())>"Check launch receipt"</button>
+                </div>
+            })}
             <div class="switch-preset-dialog" role="dialog" aria-label="Switch preset/account" hidden=move || target.get().is_none()>
                 <h3>"Switch preset/account"</h3>
                 <p>"Start a separate managed session. The rate-limited source session is left running."</p>
@@ -422,10 +467,21 @@ pub fn telemetry_center(
                     }
                     let provider = option.provider;
                     let candidate = alternate_launch_request_with_id(&session, &provider, &selected, "");
-                    if let Some(pending) = pending_request.get_untracked()
-                        && !alternate_launch_retry_matches(&candidate, &pending)
-                    {
-                        switch_status.set("The launch outcome is still uncertain; the retained retry belongs to a different host or request. Restore the original alert and preset to retry it.".into());
+                    let retained = pending_request.get_untracked();
+                    // One operation identity is never reused for a different
+                    // launch. The retained receipt holds the switch only while
+                    // it still owns an alert and the inventory has no receipt
+                    // for it; reconciliation reads that inventory, it never
+                    // resends the request.
+                    let holds = retained.as_ref().is_some_and(|pending| {
+                        retained_launch_holds_switch(pending, &sessions.get(), &alerts.get())
+                    });
+                    let retrying = holds
+                        && retained
+                            .as_ref()
+                            .is_some_and(|pending| alternate_launch_retry_matches(&candidate, pending));
+                    if holds && !retrying {
+                        switch_status.set("The launch outcome is still uncertain and its receipt belongs to a different host or request. Check the retained launch above, or reopen its alert to retry it exactly.".into());
                         return;
                     }
                     let reports = capability_reports.get_untracked();
@@ -433,25 +489,29 @@ pub fn telemetry_center(
                         switch_status.set(CAPABILITY_DETAIL.into());
                         return;
                     }
-                    let retrying = pending_request.get_untracked().is_some();
-                    let request = if let Some(pending) = pending_request.get_untracked() {
-                        pending
-                    } else {
-                        if launch_id.get_untracked().is_empty() {
+                    let request = match retained {
+                        // The identical selection is the retained launch, so
+                        // the exact request keeps its existing identity.
+                        Some(pending) if retrying => pending,
+                        // Anything else is a new operation — including one the
+                        // inventory already settled — and takes its own
+                        // identity instead of folding into the retained one.
+                        _ => {
+                            clear_retained_launch(&pending_request, &launch_id);
                             let Some(id) = crate::crypto_launch_entropy() else {
                                 switch_status.set("Could not create a safe launch identity.".into());
                                 return;
                             };
+                            let request = alternate_launch_request_with_id(
+                                &session,
+                                &provider,
+                                &selected,
+                                &id,
+                            );
                             launch_id.set(id);
+                            pending_request.set(Some(request.clone()));
+                            request
                         }
-                        let request = alternate_launch_request_with_id(
-                            &session,
-                            &provider,
-                            &selected,
-                            &launch_id.get_untracked(),
-                        );
-                        pending_request.set(Some(request.clone()));
-                        request
                     };
                     switch_busy.set(true);
                     switch_status.set("Starting alternate session…".into());
@@ -501,8 +561,10 @@ pub fn telemetry_center(
                     });
                 }>"Start alternate session"</button>
                 <button type="button" on:click=move |_| { target.set(None); switch_status.set(String::new()); }>"Cancel"</button>
-                <p role="status">{switch_status}</p>
             </div>
+            // Outside the dialog: a reconciled or released launch must stay
+            // readable after the switch dialog closes.
+            <p role="status">{switch_status}</p>
         </section>
     }
 }

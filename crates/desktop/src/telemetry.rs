@@ -4,7 +4,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -51,6 +54,75 @@ fn prioritize_chat_history(rows: &mut [(Value, usize)]) {
     rows.sort_by_key(|(session, _)| {
         session.get("transport").and_then(Value::as_str) != Some("chat")
     });
+}
+
+/// Bounded retention of normalized usage history so a host budget spent on
+/// the newest rows does not starve older rows on every refresh. Entries hold
+/// only fixed dashboard fields and are served only while fresh, so usage is
+/// never presented older than HISTORY_CACHE_TTL.
+const HISTORY_CACHE_TTL: Duration = Duration::from_secs(300);
+const HISTORY_CACHE_LIMIT: usize = 512;
+type HistoryKey = (String, String, String, String);
+
+static HISTORY_CACHE: Mutex<BTreeMap<HistoryKey, (std::time::Instant, Value)>> =
+    Mutex::new(BTreeMap::new());
+
+fn history_cache_key(host_id: &str, session: &Value) -> Option<HistoryKey> {
+    let (provider, session_id) = telemetry_identity(session)?;
+    let transport = text(session.get("transport"), 40).unwrap_or_else(|| "unknown".to_owned());
+    Some((host_id.to_owned(), provider, session_id, transport))
+}
+
+fn cached_history(host_id: &str, session: &Value, ttl: Duration) -> Option<Value> {
+    let key = history_cache_key(host_id, session)?;
+    let cache = HISTORY_CACHE.lock().ok()?;
+    let (fetched_at, cached) = cache.get(&key)?;
+    (fetched_at.elapsed() <= ttl).then(|| cached.clone())
+}
+
+fn fresh_history(host_id: &str, session: &Value) -> Option<Value> {
+    cached_history(host_id, session, HISTORY_CACHE_TTL)
+}
+
+/// Cache only normalized reply fields; raw provider payloads never enter the
+/// cache, and a poisoned lock degrades to a cache miss.
+fn store_history(host_id: &str, session: &Value, reply: &Value) {
+    let Some(key) = history_cache_key(host_id, session) else {
+        return;
+    };
+    let Some((provider, _)) = telemetry_identity(session) else {
+        return;
+    };
+    let samples: Vec<Value> = reply
+        .get("usageSamples")
+        .and_then(Value::as_array)
+        .map(|samples| {
+            samples
+                .iter()
+                .filter_map(|sample| usage_sample(sample, &provider))
+                .collect()
+        })
+        .unwrap_or_default();
+    let entry = json!({
+        "usageSamples": samples,
+        "rateLimit": rate_limit(reply.get("rateLimit").cloned()).unwrap_or(Value::Null),
+        "partial": reply.get("partial").and_then(Value::as_bool) == Some(true),
+    });
+    let Ok(mut cache) = HISTORY_CACHE.lock() else {
+        return;
+    };
+    // Bounded retention: evict the oldest-sampled rows first.
+    while cache.len() >= HISTORY_CACHE_LIMIT {
+        let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, (fetched_at, _))| *fetched_at)
+            .map(|(key, _)| key.clone())
+        else {
+            break;
+        };
+        cache.remove(&oldest);
+    }
+    cache.insert(key, (std::time::Instant::now(), entry));
 }
 
 fn host_refresh_deadline(
@@ -287,12 +359,39 @@ fn merge_rate_limit(existing: Option<Value>, incoming: Option<Value>) -> Option<
 }
 
 fn apply_usage_history(session: &mut Value, history: &Value) {
+    let provider = session
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
     let explicit = explicit_usage_samples(session);
-    let history_samples = history
+    let raw_history = history
         .get("usageSamples")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    // Chat history is merged after this row may already have been whitelisted,
+    // so re-validate every incoming sample at the merge point: only the fixed
+    // dashboard fields survive, and a dropped or partial sample marks the row
+    // partial exactly as whitelist_session does at the IPC boundary.
+    let mut rejected = false;
+    let history_samples: Vec<Value> = raw_history
+        .into_iter()
+        .filter_map(|sample| {
+            let normalized = usage_sample(&sample, &provider);
+            if normalized.is_none() {
+                rejected = true;
+            }
+            normalized
+        })
+        .collect();
+    if rejected
+        || history_samples
+            .iter()
+            .any(|sample| sample["partial"] == true)
+    {
+        session["partial"] = Value::Bool(true);
+    }
     let stable_history = history_samples
         .iter()
         .any(|sample| sample_event_id(sample).is_some());
@@ -757,6 +856,26 @@ pub(super) async fn telemetry_snapshot(
                 }
                 prioritize_chat_history(&mut history_rows);
                 for (mut session, row_index) in history_rows {
+                    // A row sampled within the freshness window keeps its
+                    // cached, whitelisted samples without spending budget, so
+                    // rows that have not been sampled yet get the budget and
+                    // older rows eventually get their first sample.
+                    let cached_history = fresh_history(&host_id, &session);
+                    if let Some(cached_history) = cached_history.as_ref() {
+                        if let Some(mut session) = whitelist_session(&host_id, &host_name, &session)
+                        {
+                            apply_usage_history(&mut session, cached_history);
+                            session["partial"] = json!(
+                                session["partial"].as_bool() == Some(true)
+                                    || cached_history["partial"].as_bool() == Some(true)
+                            );
+                            sessions[row_index] = session;
+                        } else {
+                            partial = true;
+                            sessions[row_index]["partial"] = Value::Bool(true);
+                        }
+                        continue;
+                    }
                     if row_remaining(&mut sessions, row_index, host_deadline).is_none() {
                         partial = true;
                         continue;
@@ -794,6 +913,10 @@ pub(super) async fn telemetry_snapshot(
                             }
                         };
                         session["usageSamples"] = telemetry["usageSamples"].clone();
+                        // Provider telemetry replaces the inventory samples for
+                        // this row; a cached replay merges them with the
+                        // inventory samples, so no sample is dropped.
+                        store_history(&host_id, &session, &telemetry);
                         session["telemetry"] = telemetry;
                     }
                     #[cfg(windows)]
@@ -823,6 +946,7 @@ pub(super) async fn telemetry_snapshot(
                                     session["partial"].as_bool() == Some(true)
                                         || reply["partial"].as_bool() == Some(true)
                                 );
+                                store_history(&host_id, &session, &reply);
                             }
                             _ => {
                                 session["partial"] = Value::Bool(true);
@@ -861,6 +985,7 @@ pub(super) async fn telemetry_snapshot(
                                         session["partial"].as_bool() == Some(true)
                                             || reply["partial"].as_bool() == Some(true)
                                     );
+                                    store_history(&host_id, &session, &reply);
                                 }
                                 _ => {
                                     session["partial"] = Value::Bool(true);
@@ -905,6 +1030,7 @@ pub(super) async fn telemetry_snapshot(
                                         session["partial"].as_bool() == Some(true)
                                             || reply["partial"].as_bool() == Some(true)
                                     );
+                                    store_history(&host_id, &session, &reply);
                                 }
                                 _ => {
                                     session["partial"] = Value::Bool(true);
@@ -1460,6 +1586,87 @@ mod tests {
         );
         assert_eq!(published[0]["partial"], true);
         assert_eq!(published[2]["partial"], true);
+    }
+
+    #[test]
+    fn cached_history_prevents_row_starvation_and_stays_private() {
+        let host = "cache-test-host";
+        let row = |id: &str| {
+            json!({
+                "key": format!("tmux:{id}"),
+                "provider": "codex",
+                "transport": "chat",
+                "providerSessionId": format!("native-{id}"),
+            })
+        };
+        let reply = |event: u64, total: u64| {
+            json!({"usageSamples": [{
+                "eventId": format!("chat:{event}"),
+                "at": "2026-01-01T00:00:00Z",
+                "model": "fixture-model",
+                "totalTokens": total,
+                "transcript": "secret prompt body",
+            }]})
+        };
+
+        // The cache keeps only normalized fixed dashboard fields, scoped to
+        // the session identity and host, and serves only within the window.
+        let first = row("first");
+        store_history(host, &first, &reply(1, 5));
+        let cached = fresh_history(host, &first).unwrap();
+        assert_eq!(cached["usageSamples"].as_array().unwrap().len(), 1);
+        assert_eq!(cached["usageSamples"][0]["totalTokens"], 5.0);
+        assert_eq!(cached["usageSamples"][0]["eventId"], "chat:1");
+        assert!(cached["usageSamples"][0].get("transcript").is_none());
+        assert!(!cached.to_string().contains("secret prompt body"));
+        assert!(fresh_history(host, &row("second")).is_none());
+        assert!(fresh_history("other-host", &first).is_none());
+        assert!(cached_history(host, &first, Duration::ZERO).is_none());
+
+        // Three newest-first rows with a one-read budget: rows served from
+        // the cache keep their samples for free, so the oldest row eventually
+        // gets its first sample instead of starving on every refresh.
+        let rows = [row("alpha"), row("beta"), row("gamma")];
+        let mut published: Vec<Value> = rows
+            .iter()
+            .map(|row| whitelist_session(host, "Host", row).unwrap())
+            .collect();
+        let refresh = |published: &mut Vec<Value>| {
+            let mut reads = 1;
+            for (index, row) in rows.iter().enumerate() {
+                if let Some(cached) = fresh_history(host, row) {
+                    apply_usage_history(&mut published[index], &cached);
+                    continue;
+                }
+                if reads == 0 {
+                    published[index]["partial"] = Value::Bool(true);
+                    continue;
+                }
+                reads -= 1;
+                let history_reply = reply(index as u64 + 1, index as u64 + 1);
+                apply_usage_history(&mut published[index], &history_reply);
+                store_history(host, row, &history_reply);
+            }
+        };
+
+        refresh(&mut published);
+        // The oldest row starved on the first refresh, as before the fix.
+        assert_eq!(published[2]["usageSamples"].as_array().unwrap().len(), 0);
+        assert_eq!(published[2]["partial"], true);
+
+        refresh(&mut published);
+        assert_eq!(published[0]["usageSamples"].as_array().unwrap().len(), 1);
+        assert_eq!(published[1]["usageSamples"].as_array().unwrap().len(), 1);
+        assert_eq!(published[2]["usageSamples"].as_array().unwrap().len(), 0);
+
+        // The oldest row gets its turn on the third refresh; sampled rows
+        // retain their valid samples without spending budget.
+        refresh(&mut published);
+        assert_eq!(published[2]["usageSamples"].as_array().unwrap().len(), 1);
+        assert_eq!(published[2]["usageSamples"][0]["totalTokens"], 3.0);
+        assert_eq!(published[0]["usageSamples"].as_array().unwrap().len(), 1);
+        assert_eq!(published[0]["usageSamples"][0]["totalTokens"], 1.0);
+        assert_eq!(published[0]["partial"], false);
     }
 
     #[test]

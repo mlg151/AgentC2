@@ -286,6 +286,10 @@ main.situation-room.fullscreen .room-body { grid-template-columns: minmax(0, 1fr
 .diff-hunk-actions { display: flex; gap: 0.4rem; }
 /* Native telemetry dashboard (issue #126). */
 .telemetry-center { display: flex; flex-direction: column; gap: 0.65rem; min-width: 0; }
+/* P2 review: on the preview surface the dashboard is a grid child of the
+   fixed-height main next to .preview-content; cap its row and scroll it
+   internally so usage groups can never squeeze #terminal to 0px. */
+main > .telemetry-center { max-height: 35dvh; overflow-y: auto; }
 .telemetry-center-heading { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
 .telemetry-center h2, .telemetry-center h3 { margin: 0; font-size: 1rem; }
 .telemetry-center table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
@@ -295,6 +299,8 @@ main.situation-room.fullscreen .room-body { grid-template-columns: minmax(0, 1fr
 .telemetry-partial { color: #f2c14e; }
 .rate-limit-alert { border: 1px solid #b86b5e; border-radius: 0.3rem; padding: 0.5rem; margin-top: 0.4rem; }
 .rate-limit-alert p { margin: 0.25rem 0; }
+.retained-launch { border: 1px solid #f2c14e; border-radius: 0.3rem; padding: 0.5rem; margin-top: 0.4rem; display: flex; flex-direction: column; gap: 0.35rem; align-items: start; }
+.retained-launch p { margin: 0; font-size: 0.85rem; }
 .switch-preset-dialog { border: 1px solid #b86b5e; border-radius: 0.4rem; padding: 0.75rem; display: flex; flex-direction: column; gap: 0.5rem; }
 .switch-preset-dialog[hidden] { display: none; }
 .telemetry-drawer { margin-top: 0.75rem; border-top: 1px solid #365752; padding-top: 0.5rem; }

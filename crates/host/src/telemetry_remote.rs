@@ -510,7 +510,91 @@ fn reduce_captured_inventory(captured: &Value) -> Result<Value, String> {
     Ok(metadata_inventory(captured))
 }
 
-fn capture_inventory(payload: &Value) -> Result<Value, String> {
+/// Read-only session discovery for a worker home that holds a `worker.sock`.
+/// The helper's inventory() would otherwise drive chat_remote(), which chmods
+/// the worker directory and creates bootstrap.lock. Chat sessions come from
+/// the live worker's own RPC — a stale socket yields no chat sessions and
+/// never a mutation — and unmanaged provider processes come from `ps`. The
+/// helper's tmux and provider-conversation rows cannot be discovered
+/// read-only here, so the result is marked partial. `None` when no socket is
+/// present and the helper can run without mutating the worker directory.
+#[cfg(target_os = "linux")]
+fn read_only_inventory(home: &Path) -> Result<Option<Value>, String> {
+    let root = home.join(".cache").join("agentc2").join("chat-v1");
+    if !root.join("worker.sock").exists() {
+        return Ok(None);
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .map_err(|_| INVENTORY_UNAVAILABLE.to_owned())?;
+    let chats = runtime
+        .block_on(crate::worker::request(&root, crate::worker::Read::List))
+        .ok();
+    let mut sessions = Vec::new();
+    if let Some(Value::Array(chats)) = &chats {
+        for chat in chats {
+            let name = chat
+                .get("managedName")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            // The deployed inventory reports only chat sessions that own a
+            // valid managed tmux name.
+            if !crate::chat_protocol::prefixed_hex(name, "hq-", 12) {
+                continue;
+            }
+            let mut session = json!({
+                "key": format!("tmux:{name}"), "id": name, "kind": "managed",
+                "transport": "chat",
+            });
+            for (field, source) in [
+                ("provider", "provider"),
+                ("chatSessionId", "id"),
+                ("providerSessionId", "providerSessionId"),
+                ("cwd", "cwd"),
+                ("roeProfile", "roeProfile"),
+            ] {
+                if let Some(value) = chat.get(source) {
+                    session[field] = value.clone();
+                }
+            }
+            sessions.push(session);
+        }
+    }
+    // Unmanaged provider processes, excluding the worker's own descendants
+    // while it is alive, mirroring the deployed inventory.
+    let processes = runtime
+        .block_on(crate::process_inventory::sessions(
+            chats.is_some().then_some(root.as_path()),
+        ))
+        .unwrap_or_default();
+    if let Value::Array(processes) = processes {
+        sessions.extend(processes);
+    }
+    let mut reduced = reduce_captured_inventory(&json!({"sessions": sessions}))?;
+    // The helper inventory did not run; its tmux and provider-conversation
+    // rows are unavailable through this read-only path.
+    reduced["partial"] = json!(true);
+    Ok(Some(reduced))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_only_inventory(_home: &Path) -> Result<Option<Value>, String> {
+    Ok(None)
+}
+
+fn capture_inventory(payload: &Value, home: &Path) -> Result<Value, String> {
+    // The deployed helper's inventory() drives chat_remote() whenever the
+    // worker directory holds a worker.sock, and chat_remote() chmods the
+    // worker directory and creates bootstrap.lock with O_CREAT. A telemetry
+    // probe must never mutate the deployed worker, so when a socket is
+    // present the sessions are discovered read-only instead of running the
+    // helper. The check races a concurrent bootstrap only in the deployed
+    // helper's own behavior, never a probe mutation.
+    if let Some(captured) = read_only_inventory(home)? {
+        return Ok(captured);
+    }
     // Rebuild the helper request from the inventory fields only. The deployed
     // helper spreads the payload into its chat_remote path, so a caller-supplied
     // payload must never carry worker lifecycle options (bootstrap, upgrade, or
@@ -550,7 +634,7 @@ pub fn serve(version: &str, input: impl Read, home: &Path) -> Value {
         let payload: Value =
             serde_json::from_slice(&bytes).map_err(|_| "Invalid telemetry request".to_owned())?;
         if payload.get("action").and_then(Value::as_str) == Some("inventory") {
-            return capture_inventory(&payload);
+            return capture_inventory(&payload, home);
         }
         if payload.get("chatSessionId").is_some() {
             let _session_id = payload

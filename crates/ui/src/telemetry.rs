@@ -738,6 +738,10 @@ pub fn alternate_preset_compatible_values(
     profile != Some("gated") || matches!(preset_provider, "codex" | "claude" | "antigravity")
 }
 
+/// The title suffix that marks a launch as an alternate of one source session.
+/// The retained receipt is matched back to its source through it.
+const ALTERNATE_TITLE_SUFFIX: &str = " (alternate)";
+
 /// Build a fresh configured-preset launch without an account resume ID. The
 /// source transport and explicit ROE profile are preserved for backend validation.
 #[cfg(test)]
@@ -763,7 +767,7 @@ pub fn alternate_launch_request_with_id(
         "provider": provider,
         "transport": session.get("transport").cloned().unwrap_or(Value::Null),
         "title": format!(
-            "{} (alternate)",
+            "{}{ALTERNATE_TITLE_SUFFIX}",
             session.get("key").and_then(Value::as_str).unwrap_or("session")
         ),
         "presetId": preset_id,
@@ -795,6 +799,77 @@ pub fn alternate_launch_retry_matches(candidate: &Value, pending: &Value) -> boo
     candidate.remove("launchId");
     pending.remove("launchId");
     candidate == pending
+}
+
+/// The managed session name the backend derives for one launch: `hq-` plus the
+/// first twelve hex digits of the launch ID's SHA-256, mirroring
+/// `agentc2_core::launch::managed_name_from_launch_id`. The UI crate cannot
+/// depend on core, and a divergence can only hide a receipt, never invent one.
+fn managed_launch_name(launch_id: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if launch_id.len() != 32
+        || !launch_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return None;
+    }
+    let mut digest = Sha256::new();
+    digest.update(launch_id.as_bytes());
+    let hex: String = digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Some(format!("hq-{}", &hex[..12]))
+}
+
+/// Reconcile one retained, uncertain launch by reading the inventory it was
+/// sent to. The request is never resent here: a managed session carrying the
+/// launch's own identity is the receipt that proves it already ran.
+pub fn retained_launch_receipt(pending: &Value, sessions: &[Value]) -> bool {
+    let Some(name) = pending
+        .get("launchId")
+        .and_then(Value::as_str)
+        .and_then(managed_launch_name)
+    else {
+        return false;
+    };
+    sessions.iter().any(|session| {
+        session
+            .get("key")
+            .and_then(Value::as_str)
+            .is_some_and(|key| key.rsplit('/').next() == Some(name.as_str()))
+    })
+}
+
+/// The source session a retained launch was started from.
+fn retained_launch_source(pending: &Value) -> Option<&str> {
+    pending
+        .get("title")
+        .and_then(Value::as_str)?
+        .strip_suffix(ALTERNATE_TITLE_SUFFIX)
+}
+
+/// Whether a retained, unconfirmed launch still holds the alternate switch for
+/// a *different* request. Its one operation identity is never reused for
+/// another launch, so the switch stays held only while an alert still owns it:
+/// that alert is the only way to rebuild the identical request. Once the source
+/// recovers or drops out of a partial refresh — or the inventory settles the
+/// receipt — the switch is released and the receipt stays reconcilable on its
+/// own. Nothing here replays the uncertain request.
+pub fn retained_launch_holds_switch(pending: &Value, sessions: &[Value], alerts: &[Value]) -> bool {
+    let Some(source) = retained_launch_source(pending) else {
+        return true;
+    };
+    !retained_launch_receipt(pending, sessions)
+        && alerts.iter().any(|alert| {
+            alert
+                .get("session")
+                .and_then(|session| session.get("key"))
+                .and_then(Value::as_str)
+                == Some(source)
+        })
 }
 
 /// Validate the small ChatHost metadata already whitelisted on telemetry rows.
