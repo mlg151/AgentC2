@@ -79,13 +79,21 @@ const repository = 'owner/app', baseSha = 'a'.repeat(40), headSha = 'b'.repeat(4
       if (!endpoint.includes('/issues/')) return releaseApi(endpoint);
       const number = Number(endpoint.split('/').pop());
       requested.add(number);
-      return { number, state: number === blocked ? 'open' : 'closed' };
+      return { number, state: number === blocked ? 'open' : 'closed', state_reason: 'completed' };
     };
     const count = commands.length;
     await assert.rejects(publishRelease(v1), /#171/);
     assert.equal(commands.length, count, 'no draft or upload while blocked');
     assert.deepEqual([...requested], [93, 107, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128,
-      144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 171]);
+      144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 171, 184, 185]);
+    for (const issue of [{ state_reason: 'not_planned' }, { state_reason: 'duplicate' },
+      { state_reason: null }, { number: 1 }, { pull_request: {} }]) {
+      await assert.rejects(publishRelease({ ...v1, api: async endpoint => {
+        const result = await v1.api(endpoint);
+        return endpoint.endsWith('/issues/185') ? { ...result, ...issue } : result;
+      } }), /#185/);
+    }
+    assert.equal(commands.length, count);
     await assert.rejects(publishRelease({ ...v1, api: releaseApi }), /#93/);
     blocked = null;
     await assert.rejects(publishRelease({ ...v1, execute: async args => {

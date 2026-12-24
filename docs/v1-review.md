@@ -1,12 +1,12 @@
 # v1.0.0 review and cutover
 
-**Hold publication.** The 28 open issues below form the review set for the candidate. Keep them open through the independent review, including end-to-end UI checks. Record evidence for each acceptance criterion and close only after it passes. The release publisher reads the issue states before drafting and again just before publishing. The maintainer must also reconcile any newly reported issues before tagging.
+**Hold publication.** The 30 issues below form the review set for the candidate. Keep the release PR in draft through independent review, including end-to-end UI checks. Record evidence for every acceptance criterion before merging. The PR targets `main` and should contain a separate closing reference for each issue. Compare GitHub's `closingIssuesReferences` with the open issue list before merge. Reconcile any new reports and verify that every tracked issue closed as completed after merge. The publisher requires that resolution before drafting and again just before publishing.
 
-The base for this review is [v1.0.0 at eeed0bc](https://github.com/mlg151/AgentC2/commit/eeed0bcda10e3e50ebe770fc0f56b09245941028). Compare the candidate with that commit and review the whole branch against [main at 0832dd6](https://github.com/mlg151/AgentC2/commit/0832dd6). The release branch already includes five feature implementations. The staged changes incorporate the work from PRs #175, #176 and #177. Older overlapping PRs #118, #166 and #167 do not need a second application. PR #181 concerns CI separately. The linked Rust port issues #94 through #106 were already closed. Verify the platform evidence again for this candidate.
+The base for this review is [v1.0.0 at eeed0bc](https://github.com/mlg151/AgentC2/commit/eeed0bcda10e3e50ebe770fc0f56b09245941028). Compare the candidate with that commit and review the whole branch against [main at 0832dd6](https://github.com/mlg151/AgentC2/commit/0832dd6). The release branch incorporates the work from PRs #175, #176 and #177. Older overlapping PRs #118, #166 and #167 do not need a second application. PR #181 concerns CI separately. The linked Rust port issues #94 through #106 were already closed. Verify the platform evidence again for this candidate.
 
 ## Issue reconciliation
 
-“Present” identifies existing branch work. “Staged” identifies additions or corrections in this working tree. Neither status constitutes independent acceptance. “Blocked” identifies missing implementation or release evidence.
+“Present” identifies existing branch work. “Staged” identifies additions or corrections in candidate 7c09781. Neither status constitutes independent acceptance. “Blocked” identifies missing implementation or release evidence.
 
 | Issue | State | What to verify |
 | --- | --- | --- |
@@ -38,6 +38,8 @@ The base for this review is [v1.0.0 at eeed0bc](https://github.com/mlg151/AgentC
 | #157 | Staged | Inspect controls and forms at 1000, 1366 and 1440 pixels, with zoom, keyboard navigation and long labels. |
 | #158 | Staged | Check visible focus, accessible names, shortcut conflicts, dialog containment and focus return with assistive technology. |
 | #171 | Blocked | Native Android, alerts, unattended monitoring and live CENTCOM are staged. Complete the parity and physical-device work below. |
+| #184 | Blocked | Reconcile the candidate review findings, including production RPC routing, authority checks, alerts, permissions and upgrade safety. Record verification against the proposed merge revision. |
+| #185 | Blocked | Verify repeated Settings saves, selected-only SSH checks, overlay focus and PTY isolation. Repeat Windows, DEB, AppImage, macOS, Android, both coverage checks and the upgrade matrix before merge. |
 
 ## Independent review
 

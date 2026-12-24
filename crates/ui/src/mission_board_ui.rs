@@ -445,12 +445,12 @@ pub(super) fn mission_board(
 
     view! {
         <div class="mission-board-backdrop" hidden=move || !open.get()>
-            <section class="mission-board" role="dialog" aria-label="Mission board">
+            <section id="mission-board" class="mission-board" role="dialog" aria-label="Mission board">
                 <header class="mission-board-header">
                     <div><h1>"Mission board"</h1><p>"OpOrders and SPECOPS missions with owned SSH worktrees and live unit signals."</p></div>
                     <div>
                         <button type="button" on:click=move |_| { reload.update(|generation| *generation += 1); }>"Refresh"</button>
-                        <button type="button" on:click=move |_| { open.set(false); detail.set(None); }>"Close board"</button>
+                        <button type="button" data-close-board="" on:click=move |_| { open.set(false); detail.set(None); }>"Close board"</button>
                     </div>
                 </header>
                 <p class="mission-board-note">"Drag a card or use its column selector. In Progress opens an assigned session, resumes recoverable SPECOPS, or launches a gated OpOrder worktree."</p>

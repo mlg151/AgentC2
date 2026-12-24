@@ -756,7 +756,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
       (route) => chatEntryPoints.capabilities(route).then(JSON.stringify),
       (key, field, value) => invoke('workspace_export_metadata', { key, edit: { [field]: value } }),
       () => invoke('workspace_snapshot').then(JSON.stringify),
-      (payload) => invoke('workspace_save_settings', payload),
+      (payload) => invoke('workspace_save_settings', payload).then(JSON.stringify),
       () => invoke('overwatch_undock'),
       () => invoke('terminal_history').then(JSON.stringify),
       initial,
@@ -859,7 +859,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     () => invoke('terminal_history').then(JSON.stringify),
     (key, field, value) => invoke('workspace_export_metadata', { key, edit: { [field]: value } }),
     () => invoke('workspace_snapshot').then(JSON.stringify),
-    (payload) => invoke('workspace_save_settings', payload),
+    (payload) => invoke('workspace_save_settings', payload).then(JSON.stringify),
     (layout) => invoke('workspace_save_layout', { layout }),
     () => invoke('local_host_resources').then(JSON.stringify),
     (session, signature) => invoke('attention_acknowledge', { session, signature }),
@@ -921,6 +921,10 @@ window._agentc2_open_session_tool = id => {
   return true;
 };
 
+// Remember the element that invoked the diff shortcut, including xterm's
+// textarea. The drawer itself is replaced as each review snapshot arrives.
+let diffOpener;
+
 // The Situation Room's global key handler: forward every keydown to the
 // WASM hook and preventDefault exactly when it consumed the event, so the
 // deployed command bindings, command mode, and Overwatch jump keys work
@@ -928,6 +932,19 @@ window._agentc2_open_session_tool = id => {
 window.addEventListener('keydown', (event) => {
   if (event.isComposing || event.keyCode === 229 || document.querySelector('dialog[open]')) return;
   if (event.key === 'Escape') {
+    const board = document.querySelector('.mission-board-backdrop:not([hidden]) [data-close-board]');
+    const diff = document.querySelector('[aria-label="Close worktree diff"]');
+    if (board || (diff && !document.querySelector('.quick-switcher, .overwatch-overlay'))) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat) return;
+      // Use the normal close actions to discard board details and retire
+      // pending diff requests without changing the attached sessions.
+      (board || diff).click();
+      const opener = board ? document.querySelector('[aria-controls="mission-board"]') : diffOpener;
+      opener?.focus({ preventScroll: true });
+      return;
+    }
     const menu = document.querySelector('.maintenance[open], .session-tool-shelf[open]');
     if (menu) {
       menu.open = false;
@@ -965,6 +982,7 @@ window.addEventListener('keydown', (event) => {
     // A broken hook must not brick the keyboard.
   }
   if (consumed) {
+    if (!document.querySelector('.diff-drawer')) diffOpener = target;
     event.preventDefault();
     if (terminal) event.stopPropagation();
   }

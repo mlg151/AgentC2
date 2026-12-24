@@ -58,7 +58,7 @@ export async function mountOnboarding(invoke, workspace) {
   let busy = false;
 
   function render() {
-    hostsNode.replaceChildren(...candidates.map(host => {
+    hostsNode.replaceChildren(...candidates.map((host, index) => {
       const label = document.createElement('label');
       const checkbox = document.createElement('input');
       checkbox.type = 'checkbox';
@@ -67,7 +67,9 @@ export async function mountOnboarding(invoke, workspace) {
       checkbox.onchange = () => {
         if (checkbox.checked) selected.add(host.id);
         else selected.delete(host.id);
+        reports = reports.filter(report => selected.has(report.host.id));
         render();
+        hostsNode.querySelectorAll('input')[index]?.focus();
       };
       label.append(checkbox, document.createTextNode(` ${host.name} (${host.target})`));
       return label;
@@ -75,7 +77,8 @@ export async function mountOnboarding(invoke, workspace) {
     reportsNode.replaceChildren(...reports.map(report => {
       const row = document.createElement('p');
       const providers = report.providers.map(provider => `${provider.id}: ${provider.status}`).join(', ');
-      row.textContent = `${report.host.name}: tmux ${report.tmux.status}; Python ${report.python.status}; ${providers}${report.error ? ` — ${report.error}` : ''}`;
+      const details = [`tmux ${report.tmux.status}`, `Python ${report.python.status}`, providers].filter(Boolean);
+      row.textContent = `${report.host.name}: ${report.error || details.join('; ')}`;
       if (report.error) row.textContent += ' · Verify the destination, network, SSH key and host fingerprint, then check again.';
       else if (report.tmux.status !== 'ok' || report.python.status !== 'ok') row.textContent += ' · Install tmux and Python 3.10 or later, then check again.';
       return row;
@@ -85,15 +88,21 @@ export async function mountOnboarding(invoke, workspace) {
   }
 
   async function check() {
-    if (busy || !candidates.length) return;
+    if (busy) return;
+    const chosen = candidates.filter(host => selected.has(host.id));
+    if (!chosen.length) {
+      errorNode.textContent = 'Select at least one host.';
+      errorNode.hidden = false;
+      return;
+    }
     busy = true;
     errorNode.hidden = true;
     errorNode.textContent = '';
     render();
     try {
-      reports = [];
-      reports = await api.verify(candidates);
+      reports = await api.verify(chosen);
     } catch (error) {
+      reports = [];
       errorNode.textContent = String(error);
       errorNode.hidden = false;
     } finally {
@@ -135,7 +144,7 @@ export async function mountOnboarding(invoke, workspace) {
     }
     const id = 'ssh-' + crypto.randomUUID();
     candidates.push({ id, target, kind: 'ssh', name: target, port, enabled: true, autoForward: false });
-    selected = new Set([id]);
+    selected.add(id);
     manual.elements.destination.value = '';
     void check();
   };

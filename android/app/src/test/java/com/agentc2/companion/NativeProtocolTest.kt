@@ -3,6 +3,10 @@ package com.agentc2.companion
 import android.app.Notification
 import android.app.NotificationManager
 import android.content.Intent
+import android.app.Service
+import okhttp3.Request
+import okhttp3.WebSocket
+import okio.ByteString
 import org.robolectric.Robolectric
 import org.robolectric.Shadows.shadowOf
 import org.json.JSONArray
@@ -19,6 +23,111 @@ import org.robolectric.annotation.Config
 class NativeProtocolTest {
     private val origin = "https://desk.tail.ts.net:443"
     private val model by lazy { CompanionModel(RuntimeEnvironment.getApplication()) }
+
+    // Exercise the actual request/response callbacks without opening a socket
+    // or provisioning a credential on a test machine.
+    private class TestSocket : WebSocket {
+        val sent = mutableListOf<JSONObject>()
+        override fun request() = Request.Builder().url("https://fixture.invalid/").build()
+        override fun queueSize() = 0L
+        override fun send(text: String): Boolean = sent.add(JSONObject(text))
+        override fun send(bytes: ByteString) = error("Unexpected binary request")
+        override fun close(code: Int, reason: String?) = true
+        override fun cancel() {}
+
+        fun reply(client: CompanionModel, method: String, result: Any) {
+            val request = sent.removeAt(sent.indexOfFirst { it.getString("method") == method })
+            client.receive(obj("id" to request.getString("id"), "result" to result))
+        }
+    }
+
+    private fun attachSocket(client: CompanionModel): TestSocket {
+        val wire = TestSocket()
+        CompanionModel::class.java.getDeclaredField("socket").apply {
+            isAccessible = true
+            set(client, wire)
+        }
+        client.address = origin
+        client.connected = true
+        return wire
+    }
+
+    @Test fun pendingChatReceiptSurvivesClientRestartWithoutReplay() {
+        val row = obj("key" to "desk/tmux:build", "hostId" to "desk", "transport" to "chat",
+            "chatSessionId" to "build-chat")
+        fun open(client: CompanionModel): TestSocket {
+            val wire = attachSocket(client)
+            client.open(row)
+            wire.reply(client, "chat:open", "handle")
+            wire.reply(client, "chat:ready", obj("state" to obj("canControl" to false)))
+            client.submit("prompt", obj())
+            assertTrue(wire.sent.isEmpty())
+            client.take()
+            wire.reply(client, "chat:take", obj("canControl" to true))
+            return wire
+        }
+        val wire = open(model)
+        model.submit("prompt", obj("text" to "fixture"))
+        val command = wire.sent.single().getJSONArray("args").getJSONObject(1)
+        val id = command.getString("commandId")
+        assertTrue(model.unresolved)
+        model.detach()
+        val restored = CompanionModel(RuntimeEnvironment.getApplication())
+        val next = open(restored)
+        assertTrue(restored.unresolved)
+        restored.submit("prompt", obj())
+        assertTrue(next.sent.isEmpty())
+        for ((session, state) in listOf("wrong" to "completed", "build-chat" to "accepted", "build-chat" to "completed")) {
+            restored.checkReceipt()
+            assertEquals(id, next.sent.single().getJSONArray("args").getString(1))
+            next.reply(restored, "chat:receipt", obj("commandId" to id, "sessionId" to session, "state" to state))
+            assertEquals(session != "build-chat" || state != "completed", restored.unresolved)
+        }
+        assertFalse(restored.busy)
+        assertTrue(next.sent.isEmpty())
+    }
+
+    @Test fun terminalObserverRejectsOldHandlesAndResynchronizesAfterAGap() {
+        val wire = attachSocket(model)
+        val row = obj("id" to "build", "hostId" to "desk", "key" to "desk/tmux:build")
+        model.open(row)
+        model.detach()
+        wire.reply(model, "terminal:open", "old")
+        assertEquals("old", wire.sent.single().getJSONArray("args").getString(0))
+        wire.reply(model, "terminal:close", obj())
+        model.open(row)
+        wire.reply(model, "terminal:open", "new")
+        wire.reply(model, "terminal:ready", obj("sequence" to 3, "text" to "ready",
+            "state" to obj("cols" to 100, "rows" to 40)))
+        assertEquals("ready", model.transcript)
+        assertFalse(model.control)
+        model.receive(obj("event" to "terminal:data", "value" to obj("id" to "new", "sequence" to 5)))
+        wire.reply(model, "terminal:ready", obj("sequence" to 5, "text" to "recovered"))
+        assertEquals("recovered", model.transcript)
+        model.take()
+        wire.reply(model, "terminal:take", obj("canControl" to true))
+        assertTrue(model.control)
+        model.detach()
+        assertFalse(model.control)
+        assertEquals("terminal:close", wire.sent.single().getString("method"))
+    }
+
+    @Test fun monitorRequiresPermissionAndASavedOrigin() {
+        val controller = Robolectric.buildService(AlertService::class.java).create()
+        val service = controller.get()
+        val manager = service.getSystemService(NotificationManager::class.java)
+        try {
+            assertNull(service.onBind(null))
+            assertEquals(Service.START_NOT_STICKY, service.onStartCommand(null, 0, 1))
+            model.keys.prefs.edit().putString("monitor", origin).commit()
+            shadowOf(manager).setNotificationsEnabled(false)
+            assertEquals(Service.START_NOT_STICKY, service.onStartCommand(Intent(), 0, 2))
+            assertFalse(model.keys.prefs.contains("monitor"))
+            assertTrue(manager.activeNotifications.isEmpty())
+        } finally {
+            controller.destroy()
+        }
+    }
 
     @Test fun receiveOnlyServiceReconcilesPrivateAlertsWithoutRepeatingThem() {
         val controller = Robolectric.buildService(AlertService::class.java).create()

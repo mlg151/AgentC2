@@ -4,15 +4,16 @@ const { execFileSync } = require('node:child_process');
 const { github, parse, nextVersion } = require('./auto-version.cjs');
 const { checkVersion } = require('./check-version.cjs');
 
-// The release review covers this frozen set. Later reports are triaged separately.
+// Keep in sync with the release PR and docs/v1-review.md.
 const v1Issues = [93, 107, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128,
-  144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 171];
+  144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 171, 184, 185];
 
 async function requireClosedIssues(root, api) {
   const unresolved = [];
   for (const number of v1Issues) {
     const issue = await api(`${root}/issues/${number}`);
-    if (issue?.number !== number || issue.pull_request || issue.state !== 'closed') unresolved.push(`#${number}`);
+    if (issue?.number !== number || issue.pull_request || issue.state !== 'closed' ||
+        issue.state_reason !== 'completed') unresolved.push(`#${number}`);
   }
   if (unresolved.length) throw Error(`Unverified or open v1.0.0 issues: ${unresolved.join(', ')}`);
 }

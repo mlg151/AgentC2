@@ -29,13 +29,28 @@ async function checkSituationRoom(page, origin, output) {
         id: 'review', name: 'Review', provider: 'codex', cwd: '/fixture', instructions: 'Review changes',
       }] },
     };
+    const saved = localStorage.getItem('settings');
+    if (saved) workspace.settings = JSON.parse(saved);
     const attached = {}, previewCalls = [], externalPreviewCalls = [];
-    window.room = { attached, sessions, input: [], focused: 'A', previewCalls, externalPreviewCalls };
+    window.room = { attached, sessions, input: [], focused: 'A', previewCalls, externalPreviewCalls, probes: [], saves: 0 };
     window.__TAURI_INTERNALS__ = { invoke: async (method, args) => {
       switch (method) {
-        case 'onboarding_discover': return { local: {id:'local',name:'Local',kind:'local',target:'local'}, hosts:[], omitted:0 };
-        case 'onboarding_verify': return args.hosts.map(host => ({host, providers:[], tmux:{status:'ok'},
-          python:{status:'ok'}, error: host.kind === 'ssh' ? 'Host unavailable' : ''}));
+        case 'onboarding_discover': return { local: {id:'local',name:'Local',kind:'local',target:'local'},
+          hosts: ['alpha','beta','gamma','delta'].map(id => ({id,name:id,kind:'ssh',target:id,port:22})), omitted:0 };
+        case 'onboarding_verify':
+          window.room.probes.push(args.hosts.map(host => host.target));
+          return args.hosts.map(host => ({host, providers:[], tmux:{status:'ok'},
+            python:{status:'ok'}, error: host.target === 'user@fixture' ? 'Host unavailable' : ''}));
+        case 'workspace_save_settings': {
+          const current = JSON.parse(localStorage.getItem('settings')) || workspace.settings;
+          if (args.previous.hosts[0].name !== current.hosts[0].name) {
+            throw 'Settings changed on another desktop; reload before saving';
+          }
+          workspace.settings = structuredClone(args.settings);
+          localStorage.setItem('settings', JSON.stringify(workspace.settings));
+          window.room.saves++;
+          return structuredClone(workspace.settings);
+        }
         case 'workspace_snapshot': return structuredClone(workspace);
         case 'workspace_save_layout': Object.assign(workspace, args.layout); return;
         case 'centcom_request': {
@@ -119,6 +134,25 @@ async function checkSituationRoom(page, origin, output) {
   const button = name => page.getByRole('button', { name, exact: true });
   await page.getByText('Connected to tmux: alpha', { exact: true }).waitFor();
   await page.getByText('Connected to tmux: bravo', { exact: true }).waitFor();
+  const terminal = pane => page.locator(`[data-pane="${pane}"] .xterm-helper-textarea`);
+  const attachments = await page.evaluate(() => window.room.attached);
+  await terminal('B').focus();
+  await page.keyboard.press('Alt+d');
+  const diff = page.getByRole('dialog', { name: 'Worktree diff' });
+  await diff.waitFor();
+  await button('Mission board').click();
+  const board = page.getByRole('dialog', { name: 'Mission board' });
+  await board.waitFor();
+  await page.keyboard.press('Escape');
+  await board.waitFor({ state: 'hidden', timeout: 2000 });
+  assert.ok(await button('Mission board').evaluate(node => node === document.activeElement));
+  assert.ok(await diff.isVisible());
+  await page.keyboard.press('Escape');
+  await diff.waitFor({ state: 'hidden', timeout: 2000 });
+  assert.ok(await terminal('B').evaluate(node => node === document.activeElement));
+  assert.deepEqual(await page.evaluate(() => window.room.attached), attachments);
+  assert.deepEqual(await page.evaluate(() => window.room.input), []);
+  await terminal('A').focus();
   const paneA = page.locator('.session-pane[aria-label^="Pane A"]');
   assert.equal(await button('alpha').getAttribute('aria-current'), 'true');
   await paneA.getByRole('button', { name: 'Stop', exact: true }).click();
@@ -186,15 +220,51 @@ async function checkSituationRoom(page, origin, output) {
   assert.equal(await name.inputValue(), 'Edited host');
   await page.setViewportSize({width:1000,height:650});
   await page.screenshot({path: path.join(output,'settings-hosts.png')});
+  const save = settings.getByRole('button', { name: 'Save the workspace settings' });
+  for (const [index, value] of ['Edited host', 'Renamed host'].entries()) {
+    await name.fill(value);
+    await save.click();
+    await page.waitForFunction(count => window.room.saves === count, index + 1);
+    await settings.getByText('Unsaved edits').waitFor({ state: 'hidden', timeout: 2000 });
+  }
+  await name.fill('Discard me');
+  await settings.getByRole('button', { name: 'Cancel', exact: true }).click();
+  assert.equal(await name.inputValue(), 'Renamed host');
+  await page.reload();
+  await button('Settings').click();
+  assert.equal(await name.inputValue(), 'Renamed host');
+  await page.evaluate(() => {
+    const settings = JSON.parse(localStorage.getItem('settings'));
+    settings.hosts[0].name = 'Peer edit';
+    localStorage.setItem('settings', JSON.stringify(settings));
+  });
+  await name.fill('Stale edit');
+  await save.click();
+  await settings.getByText(/Settings changed on another desktop/).waitFor();
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('settings')).hosts[0].name), 'Peer edit');
+  await settings.getByRole('button', { name: 'Cancel', exact: true }).click();
   await settings.getByRole('button', {name:'Presets', exact:true}).click();
   assert.ok(await settings.getByText('Add preset', {exact:true}).isVisible());
   await settings.getByRole('button', { name: 'Hosts', exact: true }).click();
   await settings.getByRole('button', { name: 'Run setup', exact: true }).click();
   const setup = page.getByRole('dialog', { name: 'Welcome to AgentC2' });
-  await setup.getByText(/tmux ok/).waitFor();
+  await setup.getByText(/Local: tmux ok/).waitFor();
+  const check = setup.getByRole('button', { name: 'Check again' });
+  await check.click();
+  assert.deepEqual(await page.evaluate(() => window.room.probes), [['local'], ['local']]);
+  await setup.getByLabel('Local (local)').uncheck();
+  await check.click();
+  await setup.getByText('Select at least one host.').waitFor();
+  assert.equal(await page.evaluate(() => window.room.probes.length), 2);
+  await setup.getByLabel('Local (local)').check();
+  await setup.getByLabel('beta (beta)').check();
+  await check.click();
+  assert.deepEqual(await page.evaluate(() => window.room.probes.at(-1)), ['local', 'beta']);
+  await setup.getByLabel('beta (beta)').uncheck();
   await setup.getByLabel('SSH destination').fill('user@fixture');
   await setup.getByRole('button', { name: 'Add and check' }).click();
   await setup.getByText(/Host unavailable.*host fingerprint/).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.room.probes.at(-1)), ['local', 'user@fixture']);
   await setup.getByRole('button', { name: 'Save and finish' }).click();
   await setup.getByText(/Choose verified hosts/).waitFor();
   await page.screenshot({path: path.join(output, 'setup.png')});
@@ -245,7 +315,6 @@ async function checkSituationRoom(page, origin, output) {
   await page.screenshot({ path: path.join(output, 'situation-room-preview-narrow.png') });
   await page.setViewportSize({ width: 1120, height: 1140 });
   await paneA.getByRole('button', { name: 'Hide preview', exact: true }).click();
-  const terminal = pane => page.locator(`[data-pane="${pane}"] .xterm-helper-textarea`);
   await terminal('A').focus();
   await page.keyboard.press('Alt+l');
   assert.ok(await terminal('B').evaluate(node => node === document.activeElement), 'Alt+L must focus B from xterm');

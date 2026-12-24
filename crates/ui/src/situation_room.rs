@@ -1082,7 +1082,7 @@ pub(super) fn situation_room(
                 <span class="mission-clock" title="Mission elapsed">
                     {move || situation::elapsed_clock(situation.get().mission_started_at, now.get())}
                 </span>
-                <button type="button" on:click=move |_| board_open.set(true)>"Mission board"</button>
+                <button type="button" aria-controls="mission-board" on:click=move |_| board_open.set(true)>"Mission board"</button>
                 <button type="button" hidden=move || situation.with(|s|s.anchor_key.is_none() || s.target_key.is_some())
                     on:click=move |_|cycle_target(1)>"Open pane B"</button>
                 <button type="button" hidden=move || situation.with(|s|s.anchor_key.is_some() || s.target_key.is_none())

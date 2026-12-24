@@ -95,7 +95,19 @@ function Assert-InstalledWorkspace([string]$executable, [string]$evidence) {
     $close.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     $create = Wait-WorkspaceElement $window 'Create session'
     $create.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $type = Wait-WorkspaceElement $window 'Session type'
+    $value = $type.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+    if ($value.Current.Value -ne 'Shell') { throw "Unexpected default session type: $($value.Current.Value)" }
+    $providerName = [System.Windows.Automation.PropertyCondition]::new(
+      [System.Windows.Automation.AutomationElement]::NameProperty, 'Launch provider')
+    foreach ($provider in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $providerName)) {
+      if (!$provider.Current.IsOffscreen) { throw 'Shell should not show a provider selector' }
+    }
+    Save-DesktopScreenshot (Join-Path $evidence 'normal-startup-shell.png')
+    $type.SetFocus()
+    [System.Windows.Forms.SendKeys]::SendWait('{DOWN}')
     $null = Wait-WorkspaceElement $window 'Launch provider'
+    if ($value.Current.Value -ne 'New agent') { throw "Expected New agent, got $($value.Current.Value)" }
     Save-DesktopScreenshot (Join-Path $evidence 'normal-startup-launch.png')
     'PASS Windows NSIS opens the Situation Room, host settings, and provider launch with no launch arguments'
   } catch {

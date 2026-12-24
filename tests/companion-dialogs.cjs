@@ -271,6 +271,80 @@ async function updates() {
   assert.ok(detached);
 }
 
+async function overwatch() {
+  const sessions = Array.from({ length: 18 }, (_, i) => ({
+    ...session, key: 'host/tmux:unit-' + i, title: 'Unit ' + i,
+  }));
+  const selected = [], reads = [], listeners = new Map();
+  let tick, focused = false, fail = false;
+  const document = {
+    hidden: false,
+    querySelector: () => ({ focus: () => { focused = true; } }),
+    addEventListener: (type, fn) => listeners.set(type, fn),
+    removeEventListener: (type, fn) => { if (listeners.get(type) === fn) listeners.delete(type); },
+  };
+  const props = { sessions, situation: { callsigns: { [sessions[3].key]: '01' } },
+    attention: [], onSelect: unit => selected.push(unit.key) };
+  const view = dialog('Overwatch', props, {
+    terminalPreviews: async keys => {
+      reads.push(keys);
+      if (fail) throw Error('Preview offline');
+      return keys.map((key, index) => ({ key, text: key,
+        sampledAt: index === 1 ? Date.now() - 30000 : index === 2 ? null : Date.now(), error: index === 2 }));
+    },
+  }, {
+    modules: { '../workspace': { isManagedSession: () => true, unitState: () => ({ tone: 'ok', code: 'LIVE' }) } },
+    globals: { document, requestAnimationFrame: fn => { fn(); return 1; }, cancelAnimationFrame() {},
+      setTimeout: fn => { tick = fn; return 1; }, clearTimeout: () => { tick = null; } },
+  });
+  await view.flush();
+  assert.ok(focused);
+  assert.equal(reads[0].length, 12);
+  assert.equal(reads[0][0], sessions[3].key);
+  assert.match(view.body(), /Stale snapshot/);
+  assert.match(view.body(), /Unavailable/);
+  const key = (value, extra = {}) => {
+    let consumed = false;
+    listeners.get('keydown')({ key: value, preventDefault: () => { consumed = true; }, stopPropagation() {}, ...extra });
+    view.render();
+    return consumed;
+  };
+  assert.equal(key('a', { ctrlKey: true }), false);
+  assert.equal(key('a', { target: { closest: () => true } }), false);
+  assert.ok(key('a'));
+  assert.deepEqual(selected, [sessions[3].key]);
+  assert.ok(key('ArrowRight'));
+  await view.flush();
+  assert.equal(reads.at(-1).length, 6);
+  assert.ok(key('ArrowLeft'));
+  await view.flush();
+  for (const direction of ['Next', 'Previous']) {
+    view.find(node => node.props?.['aria-label'] === direction + ' Overwatch page').props.onClick();
+    await view.flush();
+  }
+  view.change('Overwatch grid size', '16');
+  await view.flush();
+  assert.equal(reads.at(-1).length, 16);
+  view.find(node => node.props?.['data-session-key'] === sessions[3].key).props.onClick();
+  assert.equal(selected.length, 2);
+  assert.equal(view.component('Modal').props.restoreFocus.current, false);
+  fail = true;
+  tick();
+  await view.flush();
+  assert.match(view.body(), /Preview offline/);
+  const count = reads.length;
+  document.hidden = true;
+  tick();
+  await view.flush();
+  assert.equal(reads.length, count);
+  view.render({ ...props, sessions: [], standalone: true });
+  assert.match(view.body(), /No runtime units/);
+  assert.match(view.body(), /Dock to main window/);
+  view.close();
+  assert.equal(listeners.size, 0);
+  assert.equal(tick, null);
+}
+
 async function chat() {
   const { desktopChatApi, companionChatApi } = loadRenderer('chatClient.ts');
   const client = companionChatApi({
@@ -300,7 +374,7 @@ async function chat() {
 }
 
 (async () => {
-  for (const test of [missions, diff, cleanup, flash, handoff, updates, chat]) {
+  for (const test of [missions, diff, cleanup, flash, handoff, updates, overwatch, chat]) {
     await test();
     console.log('PASS companion ' + test.name);
   }

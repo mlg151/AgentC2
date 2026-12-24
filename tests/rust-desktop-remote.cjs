@@ -1994,7 +1994,17 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
       assert.equal(findText(window, 'Launch contestant').length, 0);
       assert.equal(findText(window, 'Run verification').length, 0);
       writeFileSync(path.join(evidence, 'native-deployed-exercise.png'), screen(window));
-      await click(window, 'Joint Exercises');
+      // Patch review scrolls the inner details panel. Scroll that same
+      // panel back until its summary is on screen before toggling it.
+      const summary = await until('Joint Exercises summary after patch review', () => {
+        const visible = findText(window, 'Joint Exercises')[0];
+        if (visible) return visible;
+        xdotool('click', '4');
+        return false;
+      });
+      xdotool('mousemove', '--window', window, ...summary, 'click', '1');
+      await until('exercise history collapsed', () =>
+        findText(window, 'Joint Exercises').length && !findText(window, 'Exercise history is').length);
       await survivors();
       console.log('PASS saved v1 exercise remains visible with its original live contestant and read-only patch review');
     }

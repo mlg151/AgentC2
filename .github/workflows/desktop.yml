@@ -783,7 +783,8 @@ jobs:
       matrix:
         arch: ${{ fromJSON(inputs.macos_architecture == 'x64' && '["x64"]' || inputs.macos_architecture == 'arm64' && '["arm64"]' || '["x64","arm64"]') }}
     runs-on: ${{ matrix.arch == 'x64' && 'macos-15-intel' || 'macos-15' }}
-    timeout-minutes: 50
+    # The Apple Silicon job also builds and verifies both universal slices.
+    timeout-minutes: ${{ matrix.arch == 'arm64' && 90 || 50 }}
     permissions:
       actions: read
       contents: read
@@ -936,7 +937,13 @@ jobs:
           ditto "$app" "$stage/AgentC2.app"
           ln -s /Applications "$stage/Applications"
           dmg="$RUNNER_TEMP/rust-tested-packages/AgentC2-$version-mac-universal.dmg"
-          hdiutil create -srcfolder "$stage" -volname AgentC2 -format UDZO -o "$dmg"
+          image=(-srcfolder "$stage" -volname AgentC2 -format UDZO -o "$dmg")
+          if ! output=$(hdiutil create "${image[@]}" 2>&1); then
+            echo "$output" >&2
+            [[ "$output" == *'hdiutil: create failed - Resource busy'* ]] || exit 1
+            sleep 5
+            hdiutil create -ov "${image[@]}"
+          fi
           hdiutil verify "$dmg"
           if [[ "$SIGNED_PACKAGE" == true ]]; then cp "$dmg" "$RUNNER_TEMP/rust-release/"; fi
       - name: Upload tested macOS release inputs
@@ -1093,6 +1100,7 @@ jobs:
           if-no-files-found: error
           path: android/app/build/outputs/apk/debug/app-debug.apk
       - name: Upload Android coverage
+        if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
           name: Android-coverage
@@ -1105,6 +1113,9 @@ jobs:
   companion-coverage:
     name: New code 100% line and branch coverage
     needs: [android]
+    # A JaCoCo threshold failure still produces a report. Run both checks
+    # independently and keep both required by the Quality gate.
+    if: ${{ !cancelled() && needs.android.result != 'skipped' }}
     runs-on: [self-hosted, Linux, X64, agentc2]
     timeout-minutes: 30
     steps:
