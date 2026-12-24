@@ -17,12 +17,14 @@ fn review_never_drops_a_workspace_host_qualifier() {
         Some((None, "hq-one"))
     );
     assert_eq!(
-        review_selection("local/tmux:hq-one", false),
-        Some((Some("local"), "hq-one"))
+        review_selection("workstation/tmux:hq-one", false),
+        Some((Some("workstation"), "hq-one"))
     );
-    assert_eq!(review_selection("local/tmux:hq-one", true), None);
-    assert_eq!(review_selection("other/tmux:hq-one", false), None);
-    assert_eq!(review_selection("other/tmux:hq-one", true), None);
+    assert_eq!(
+        review_selection("ssh-host/tmux:hq-one", true),
+        Some((Some("ssh-host"), "hq-one"))
+    );
+    assert_eq!(review_selection("bad/", false), None);
 }
 
 #[test]
@@ -127,6 +129,44 @@ fn the_diff_scope_and_hunk_payload_carry_the_deployed_keys() {
     );
     let revert = hunk_payload(&scope, "file-1", "rev-1", "hunk-1", "revert");
     assert_eq!(revert["operation"], json!("revert"));
+}
+
+#[test]
+fn selecting_file_b_invalidates_a_pending_file_a_mutation() {
+    let detail = json!({
+        "revision": "rev-a",
+        "unstaged": [{"id": "hunk-a", "actionable": true}],
+        "staged": []
+    });
+    assert!(mutation_target_matches(
+        "file-a",
+        "file-a",
+        Some(&detail),
+        "rev-a",
+        "hunk-a",
+        "hunk-a",
+        "stage"
+    ));
+    // File B is selected while A's detail request is still pending. The old
+    // snapshot must not authorize a mutation even though its hunk is valid.
+    assert!(!mutation_target_matches(
+        "file-b",
+        "file-a",
+        Some(&detail),
+        "rev-a",
+        "hunk-a",
+        "hunk-a",
+        "stage"
+    ));
+    assert!(!mutation_target_matches(
+        "file-a",
+        "file-a",
+        Some(&detail),
+        "rev-a",
+        "hunk-b",
+        "hunk-a",
+        "stage"
+    ));
 }
 
 #[test]

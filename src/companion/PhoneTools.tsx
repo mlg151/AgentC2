@@ -104,8 +104,6 @@ export function PhoneTools({ client, state, inventory, selected, connected, onSe
     finally { setBusy(false); }
   }
   async function saveSettings(value: Settings, previous = state.settings) {
-    // Send the baseline through the companion RPC; the desktop bridge keeps
-    // its legacy one-argument Electron contract.
     const updated = await client.request<Settings>('settings:save', value, previous);
     onSettings(updated);
     return updated;

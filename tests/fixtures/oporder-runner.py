@@ -6,7 +6,7 @@ import sys
 root = Path(__file__).resolve().parents[2]
 scope = {"__name__": "centcom_oporder_fixture"}
 for name in ("remote.py", "oporders.py"):
-    source = root / "electron" / name
+    source = root / "workers" / name
     exec(compile(source.read_text(), str(source), "exec"), scope)
 request = json.load(sys.stdin)
 scope["HOME"] = Path(request.pop("fixtureHome"))

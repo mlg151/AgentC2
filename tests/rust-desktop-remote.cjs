@@ -1,13 +1,13 @@
 // Run under disposable Xvfb + dbus with a 1280x1200x24 screen.
 // Pass --deb PACKAGE, --debian-upgrade PACKAGE, --appimage-upgrade PACKAGE,
-// or BINARY PWA_BUILD. Supply the verified v0.4.19 artifact via
+// or BINARY PWA_BUILD. Supply the verified v0.5.1 artifact via
 // AGENTC2_LEGACY_DEB or AGENTC2_LEGACY_APPIMAGE for the matching upgrade.
-// Set AGENTC2_LEGACY_VERSION when rehearsing from another v0.4 release.
+// Set AGENTC2_LEGACY_VERSION when rehearsing from another Rust release.
 const assert = require('node:assert/strict');
 const { createHash, randomUUID } = require('node:crypto');
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const { on } = require('node:events');
-const { chmodSync, copyFileSync, createReadStream, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } = require('node:fs');
+const { chmodSync, copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } = require('node:fs');
 const http = require('node:http');
 const net = require('node:net');
 const os = require('node:os');
@@ -44,8 +44,8 @@ async function main() {
   const legacyEnv = appImageUpgrade ? 'AGENTC2_LEGACY_APPIMAGE' : 'AGENTC2_LEGACY_DEB';
   const legacyPackage = process.env[legacyEnv] && realpathSync(process.env[legacyEnv]);
   const writableExercises = debian && !installed && !legacyPackage;
-  const legacyVersion = process.env.AGENTC2_LEGACY_VERSION || '0.4.19';
-  assert.match(legacyVersion, /^0\.4\.\d+$/);
+  const legacyVersion = process.env.AGENTC2_LEGACY_VERSION || '0.5.1';
+  assert.match(legacyVersion, /^0\.5\.\d+$/);
   if (installed) assert.ok(legacyPackage, `The installed upgrade requires ${legacyEnv}.`);
   const candidateVersion = debianUpgrade ? require('../package.json').version : null;
   if (debianUpgrade) {
@@ -108,7 +108,6 @@ async function main() {
   let localDevelopment;
   let legacy;
   let legacyDesktop;
-  let updaterDesktopPid;
   let providerPid;
   let phoneProviderPid;
   let worker;
@@ -173,7 +172,7 @@ async function main() {
       received = lines.pop();
       messages.push(...lines);
     });
-    child.stdin.write(JSON.stringify({ name, source: readFileSync(path.join(__dirname, '..', 'electron', 'session-hook.py'), 'utf8') }) + '\n');
+    child.stdin.write(JSON.stringify({ name, source: readFileSync(path.join(__dirname, '..', 'workers', 'session-hook.py'), 'utf8') }) + '\n');
     const next = (label) => until(label, () => messages.length && JSON.parse(messages.shift()));
     return { ...await next('provider hook records its permission request'),
       decision: async () => (await next('provider hook receives its decision')).decision,
@@ -190,7 +189,7 @@ async function main() {
     assert.ok(sshTarget, 'The isolated SSH chat fixture requires a test host');
     const root = path.join(__dirname, '..');
     const source = readFileSync(path.join(__dirname, 'fixtures/companion-ssh-worker.py'), 'utf8');
-    const archive = execFileSync('tar', ['-czf', '-', '-C', root, 'electron', 'tests/chat-upgrade.py',
+    const archive = execFileSync('tar', ['-czf', '-', '-C', root, 'workers', 'tests/chat-upgrade.py',
       'tests/chat-worker.py', 'tests/fixtures/legacy-chat-worker.py', 'crates/host/tests/fixtures/chat-worker-v1'],
     { maxBuffer: 4_000_000, timeout: 8000 }).toString('base64');
     sshWorker = spawn('ssh', [...sshArgs(), ['python3', '-u', '-c', source].map(shellWord).join(' ')],
@@ -683,8 +682,8 @@ for label, role, action in json.loads(sys.argv[2]):
   const legacyRead = async (phase) => {
     if (!legacyPackage) return;
     const legacyBinary = appImageUpgrade ? binary
-      : path.join(debianUpgrade ? extracted : path.join(fixture, 'electron'), 'opt', 'AgentC2', 'agentc2');
-    legacyDesktop = launch(legacyBinary, ['--no-sandbox', '--disable-gpu']);
+      : path.join(debianUpgrade ? extracted : path.join(fixture, 'previous'), 'usr', 'bin', 'agentc2-rust');
+    legacyDesktop = launch(legacyBinary, production);
     try {
       await until(`v${legacyVersion} gateway ${phase}`, async () =>
         await get('/api/v1/state', { Cookie: cookie }) === 200);
@@ -697,136 +696,19 @@ for label, role, action in json.loads(sys.argv[2]):
       await until(`v${legacyVersion} listener closes ${phase}`, offline);
     }
   };
-  const appImageChecksum = async (file) => {
-    const hash = createHash('sha512');
-    for await (const chunk of createReadStream(file)) hash.update(chunk);
-    return hash.digest('base64');
-  };
-  const updateAppImage = async () => {
-    const unpacked = path.join(fixture, 'legacy-appimage');
-    mkdirSync(unpacked);
-    execFileSync(legacyPackage, ['--appimage-extract'], { cwd: unpacked, stdio: 'ignore', timeout: 60000 });
-    const app = path.join(unpacked, 'squashfs-root');
-    const version = require('../package.json').version;
-    const asset = `AgentC2-${version}-linux-x86_64.AppImage`;
-    const sha512 = await appImageChecksum(packagePath);
-    const size = statSync(packagePath).size;
-    let finishedDownloads = 0;
-    const feed = http.createServer((request, response) => {
-      const pathname = (request.url || '').split('?')[0];
-      if (pathname === '/latest-linux.yml') {
-        response.end(JSON.stringify({ version, path: asset, sha512, files: [{ url: asset, size, sha512 }] }));
-      } else if (pathname === `/${asset}` && !request.headers.range) {
-        response.writeHead(200, { 'Content-Length': size });
-        response.once('finish', () => { finishedDownloads++; });
-        const download = createReadStream(packagePath);
-        download.once('error', (error) => response.destroy(error));
-        response.once('close', () => download.destroy());
-        download.pipe(response);
-      } else {
-        response.writeHead(request.headers.range ? 416 : 404).end();
-      }
-    });
-    await new Promise((resolve, reject) => {
-      feed.once('error', reject);
-      feed.listen(0, '127.0.0.1', resolve);
-    });
-    let oldWindow;
-    let updatedWindow;
-    try {
-      writeFileSync(path.join(app, 'resources', 'app-update.yml'), JSON.stringify({
-        provider: 'generic', url: `http://127.0.0.1:${feed.address().port}`,
-        useMultipleRangeRequest: false, updaterCacheDirName: 'agentc2-appimage-rehearsal',
-      }));
-      legacyDesktop = launch(path.join(app, 'agentc2'), ['--no-sandbox', '--disable-gpu'],
-        { ...env, APPIMAGE: binary });
-      await until('published Electron AppImage serves the existing pairing', async () =>
-        await get('/api/v1/state', { Cookie: cookie }) === 200);
-      oldWindow = await until('published Electron AppImage window', mappedWindow);
-      xdotool('windowsize', '--sync', oldWindow, '1000', '1040');
-      xdotool('windowactivate', '--sync', oldWindow);
-      await click(oldWindow, 'Update available');
-      await locate(oldWindow, 'Application updates');
-      await locate(oldWindow, `Installed version: ${legacyVersion}`);
-      // The deployed dialog focuses Close and wraps Shift+Tab to its primary action.
-      shortcut(oldWindow, 'shift+Tab');
-      shortcut(oldWindow, 'Return');
-      await until('the legacy updater downloads the candidate', () => finishedDownloads > 0);
-      assert.equal(await appImageChecksum(binary), await appImageChecksum(legacyPackage));
-      await locate(oldWindow, 'Your update is ready.');
-      shortcut(oldWindow, 'shift+Tab');
-      shortcut(oldWindow, 'Return');
-      await until('Electron exits during AppImage restart', () => legacyDesktop.exitCode !== null);
-      assert.equal(legacyDesktop.exitCode, 0);
-      const window = await until('Rust AppImage window after the updater restart', () => {
-        const candidate = mappedWindow();
-        return candidate && /"agentc2-rust"/.test(run('xprop', '-id', candidate, 'WM_CLASS')) && candidate;
-      });
-      updatedWindow = window;
-      updaterDesktopPid = Number(xdotool('getwindowpid', window));
-      assert.equal(await appImageChecksum(binary), sha512);
-      await until('Rust AppImage serves the existing pairing after the updater restart', async () =>
-        await get('/api/v1/state', { Cookie: cookie }) === 200);
-      assert.equal(await get('/api/v1/state'), 401);
-      assert.equal((await health()).bootId, worker.bootId);
-      if (process.env.AGENTC2_PREVIEW_REQUIRE_UPDATES === '1') {
-        // This window was started by Electron's updater, outside the test's
-        // launch environment. Its toolbar buttons arrive asynchronously and
-        // may wrap to another line. Use the visible window, not the old PID
-        // or an accessibility bridge inherited from the legacy updater.
-        try {
-          xdotool('windowactivate', '--sync', window);
-          let lastButton;
-          await until('visible Application updates dialog after restart', () => {
-            if (findText(window, 'Application updates').length) return true;
-            // Some WebKit font layouts split the heading across OCR blocks.
-            // The installed version and update action also identify this modal.
-            if (findText(window, `Installed version: ${version}`).length &&
-                findText(window, 'Check for updates').length) return true;
-            // Only the toolbar button can open the dialog. Never click
-            // "Check for updates" or another action inside the dialog.
-            const button = findText(window, 'Updates').find(([, y]) => y < 145);
-            if (button && lastButton && button[0] === lastButton[0] && button[1] === lastButton[1]) {
-              xdotool('mousemove', '--window', window, ...button, 'click', '1');
-              lastButton = undefined;
-            } else {
-              lastButton = button;
-            }
-            return false;
-          });
-        } catch (error) {
-          writeFileSync(path.join(evidence, 'native-signed-updates-failure.png'), screen(window));
-          throw error;
-        }
-        writeFileSync(path.join(evidence, 'native-signed-updates.png'), screen(window));
-        shortcut(window, 'Escape');
-        console.log('PASS installed Rust AppImage exposes the native signed update dialog');
-      }
-      shortcut(window, 'ctrl+q');
-      await until('updated Rust AppImage exits on request', async () => await offline() && !mappedWindow());
-      updaterDesktopPid = undefined;
-      console.log('PASS published Electron AppImage downloads and verifies Rust, replaces the installed image, and restarts with the existing pairing and worker');
-    } catch (error) {
-      try {
-        const window = updatedWindow || oldWindow;
-        if (window && visible(window)) writeFileSync(path.join(evidence, 'appimage-update-failure.png'), screen(window));
-      } catch { /* The window may have closed during the update. */ }
-      throw error;
-    } finally {
-      feed.closeAllConnections();
-      await new Promise((resolve) => feed.close(resolve));
-    }
-  };
   try {
     if (appImageUpgrade) {
       switchAppImage(legacyPackage);
     } else if (debianUpgrade) {
       installation = debianInstall(extracted);
-      installation.install(legacyPackage, legacyVersion, '/opt/AgentC2/agentc2');
+      installation.install(legacyPackage, legacyVersion, '/usr/bin/agentc2-rust');
     } else {
       if (debian) run('dpkg-deb', '-x', packagePath, extracted);
-      if (legacyPackage) run('dpkg-deb', '-x', legacyPackage, path.join(fixture, 'electron'));
+      if (legacyPackage) run('dpkg-deb', '-x', legacyPackage, path.join(fixture, 'previous'));
     }
+    // Both releases install at the same path. Verify which binary is present.
+    const installedHash = () => createHash('sha256').update(readFileSync(binary)).digest('hex');
+    const previousHash = installed ? installedHash() : null;
     await reserve(0);
     port = reservation.address().port;
     await freePort();
@@ -1015,13 +897,12 @@ while True:
     assert.equal((await health()).canRetire, false);
     const dispatchLog = path.join(workerRoot, 'dispatched.txt');
 
-    if (appImageUpgrade) {
-      await updateAppImage();
-    } else if (debianUpgrade) {
+    if (installed) {
       await legacyRead('before installing Rust');
       assert.equal((await health()).bootId, worker.bootId);
-      installation.assertUpgradeWaitsForDesktop(packagePath);
+      if (debianUpgrade) installation.assertUpgradeWaitsForDesktop(packagePath);
       installCandidate();
+      assert.notEqual(installedHash(), previousHash, 'Upgrade must replace the previous executable');
     }
     for (const [flags, expected] of [
       [['--production-companion'], 'requires --discover-workspace --workspace-writable'],
@@ -1391,7 +1272,7 @@ directory.mkdir(parents=True)
 (directory / 'hook.py').write_text(sys.argv[2])
 print(directory)
 `;
-      const source = readFileSync(path.join(__dirname, '..', 'electron', 'session-hook.py'), 'utf8');
+      const source = readFileSync(path.join(__dirname, '..', 'workers', 'session-hook.py'), 'utf8');
       const dir = remoteRun('python3', '-c', install, name, source);
       const failure = JSON.stringify({ hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', tool_input: { command: 'synthetic fixture' }, error: 'Exit code 7' });
       const provider = `
@@ -2102,7 +1983,7 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
       writeFileSync(path.join(evidence, 'native-deployed-exercise.png'), screen(window));
       await click(window, 'Joint Exercises');
       await survivors();
-      console.log('PASS saved Electron exercise remains visible with its original live contestant and read-only patch review');
+      console.log('PASS saved v1 exercise remains visible with its original live contestant and read-only patch review');
     }
     await phoneCleanup(phoneHistoryId, phoneHistoryKey);
     assert.equal(existsSync(phoneTranscript), false);
@@ -2140,9 +2021,9 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
       if (appImageUpgrade) {
         switchAppImage(legacyPackage);
       } else if (debianUpgrade) {
-        installation.install(legacyPackage, legacyVersion, '/opt/AgentC2/agentc2');
-        assert.equal(existsSync(binary), false);
+        installation.install(legacyPackage, legacyVersion, '/usr/bin/agentc2-rust');
       }
+      if (installed) assert.equal(installedHash(), previousHash, 'Rollback must restore the previous executable');
       await legacyRead('after Rust');
       const rolledBack = JSON.parse(readFileSync(workspacePath, 'utf8'));
       assert.ok(rolledBack.deletedSessions.includes(historyKey));
@@ -2151,7 +2032,7 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
       if (installed) assert.equal(readFileSync(previewWorkspace, 'utf8'), previewMarker);
       await survivors();
       const format = appImageUpgrade ? 'AppImage' : debianUpgrade ? 'installed DEB' : 'extracted DEB';
-      console.log(`PASS ${format} Electron ${legacyVersion} → Rust → Electron ${legacyVersion} with the same phone credential, live processes, and cleanup tombstone`);
+      console.log(`PASS ${format} Rust ${legacyVersion} → Rust → Rust ${legacyVersion} with the same phone credential, live processes, and cleanup tombstone`);
       if (installed) installCandidate();
     }
     window = await start(...production, '--local-session', terminalName);
@@ -2227,14 +2108,6 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     for (const child of flashProbes) await closeFlash(child).catch((error) => console.error(error));
     stop(desktop);
     stop(legacyDesktop);
-    if (updaterDesktopPid) {
-      try {
-        const environment = readFileSync(`/proc/${updaterDesktopPid}/environ`, 'utf8').split('\0');
-        if (environment.includes(`HOME=${home}`) && environment.includes(`APPIMAGE=${binary}`)) {
-          process.kill(updaterDesktopPid, 'SIGTERM');
-        }
-      } catch { /* The AppImage launched by the updater already exited. */ }
-    }
     manager.kill();
     try { tmux('kill-server'); } catch { /* No fixture server left. */ }
     if (sshTerminalId) {

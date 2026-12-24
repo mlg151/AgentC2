@@ -1,0 +1,307 @@
+const assert = require('node:assert/strict');
+const { phoneComponent } = require('./fixtures/phone-component.cjs');
+const { phoneFixture } = require('./fixtures/companion-browser.cjs');
+const { loadRenderer } = require('./helpers/load-renderer.cjs');
+const settings = phoneFixture().data.settings;
+const hostId = settings.hosts[0].id;
+const session = { hostId, key: 'primary/tmux:hq-abc', title: 'Work', id: 'hq-abc', provider: 'codex', worktreeOperation: 'op', branch: 'feature' };
+
+function dialog(name, props, api, environment = {}) {
+  const view = phoneComponent('../components/' + name + '.tsx', { settings, onClose() {}, ...props }, {
+    ...environment, window: { agentHQ: api, ...environment.window },
+  });
+  view.click = async label => {
+    const button = view.button(label);
+    assert.ok(!button.props.disabled, label + ' must be enabled');
+    await button.props.onClick();
+    await view.flush();
+  };
+  view.change = (label, value) => {
+    const field = view.all().find(node => node.props?.['aria-label'] === label)
+      || view.all(view.find(node => node.type === 'label' && view.text(node).trim().startsWith(label))).find(node => node.props?.onChange);
+    field.props.onChange({ target: { value, checked: value } });
+    view.render();
+  };
+  view.body = () => view.text(view.tree);
+  return view;
+}
+
+async function missions() {
+  const definition = { yaml: 'v1', profiles: [{ id: 'p', name: 'Reviewer', ranks: ['review'] }],
+    workflows: [{ id: 'issue-to-pr', trigger: 'github_issue' }, { id: 'audit', trigger: 'search' }] };
+  const controls = [], calls = [], launches = [];
+  let runs = [];
+  const api = {
+    specopsDefinition: async () => definition, listSpecops: async () => runs,
+    configureSpecops: async yaml => ({ ...definition, yaml }),
+    launchSpecops: async input => {
+      launches.push(input);
+      runs = [{ id: 'mission', workflow: { stages: [{ id: 'review' }, { id: 'plan' }] }, stage: 'review',
+        state: 'halted', costUsd: 1, costKnown: false, canResume: true, canRetry: true, error: 'needs review',
+        visits: [{ id: 1 }, { id: 2, outcome: 'ready', output: 'report' }] }];
+    },
+    controlSpecops: async (...args) => controls.push(args),
+    githubRequest: async input => {
+      calls.push(input);
+      return { isDraft: true, headRefOid: 'revision', number: 7, state: 'OPEN', updatedAt: 'reviewed' };
+    },
+  };
+  const view = dialog('SpecopsDialog', {}, api);
+  await view.flush();
+  await view.click('workflows & ranks');
+  view.change('Workflow and rank YAML', 'edited');
+  await view.click('Save workflows and ranks');
+  assert.equal(view.find(node => node.type === 'textarea').props.value, 'edited');
+  await view.click('missions');
+  view.change('Target host', hostId);
+  view.change('GitHub repository', 'owner/project');
+  view.change('Repository path', '/repo');
+  view.change('Issue number', '7');
+  view.change('Mission template', 'audit');
+  view.change('Issue filter', 'is:open');
+  await view.click('Check GitHub access');
+  await view.click('Launch mission');
+  assert.equal(launches[0].workflowId, 'audit');
+  assert.match(view.body(), /needs review/);
+  for (const label of ['Resume observation', 'Authorize one stage retry', 'Cancel routing']) await view.click(label);
+  assert.deepEqual(controls, ['resume', 'retry', 'cancel'].map(action => ['mission', action]));
+  runs = [{ ...runs[0], state: 'completed', costKnown: true, canRetry: false, canResume: false, error: null }];
+  for (const tick of view.intervals.values()) tick();
+  await view.flush();
+  assert.doesNotMatch(view.body(), /Cancel routing/);
+  await view.click('GitHub');
+  await view.click('Check access');
+  view.change('PR number', '9');
+  assert.equal(view.button('Mark reviewed PR ready').props.disabled, true);
+  await view.click('Inspect PR');
+  await view.click('Mark reviewed PR ready');
+  assert.equal(calls.at(-1).headCommit, 'revision');
+  view.change('Issue number', '7');
+  await view.click('Read issue');
+  view.change('Full commit SHA', 'a'.repeat(40));
+  view.change('Evidence summary', 'tested');
+  await view.click('Post reviewed evidence and close issue');
+  assert.equal(calls.at(-1).updatedAt, 'reviewed');
+  assert.equal(calls.at(-1).evidence.summary, 'tested');
+  api.githubRequest = async () => { throw Error('offline'); };
+  await view.click('Read issue');
+  assert.match(view.body(), /offline/);
+  view.close();
+}
+
+async function diff() {
+  const mutations = [];
+  const hunks = [{ id: 'main', text: '+patch', actionable: true }, { id: 'binary' }];
+  const api = {
+    diffFiles: async () => [{ id: 'a', path: 'file', staged: true, unstaged: true }, { id: 'b', path: 'new', untracked: true }],
+    diffDetail: async ({ fileId }) => ({ revision: 'r1', binary: fileId === 'b', staged: hunks, unstaged: hunks }),
+    diffHunk: async input => mutations.push(input),
+  };
+  const props = { session, visible: true, inspect: async input => ({ text: 'revision ' + input.revision }) };
+  const view = dialog('DiffDrawer', props, api, { globals: { HTMLInputElement: class {} }, element: { focus() {} } });
+  const key = async (key, mods = {}) => {
+    view.tree.props.onKeyDown({ key, nativeEvent: {}, preventDefault() {}, ...mods });
+    await view.flush();
+  };
+  const settle = async () => { await view.flush(); await view.flush(); };
+  try {
+    await settle();
+    assert.match(view.body(), /patch/);
+    await view.click('Inspect file');
+    assert.match(view.body(), /revision r1/);
+    await view.click('Back to diff');
+    await key('j');
+    await settle();
+    assert.match(view.body(), /Binary change/);
+    await key('k');
+    await settle();
+    await view.click('Select hunk');
+    await view.click('Review revert');
+    await view.click('Cancel');
+    await key('s', { ctrlKey: true });
+    assert.deepEqual(mutations, []);
+    await key('s');
+    await settle();
+    await key('r');
+    await view.click('Confirm revert');
+    await settle();
+    assert.deepEqual(mutations.map(({ operation, revision }) => [operation, revision]), [['stage', 'r1'], ['revert', 'r1']]);
+    api.diffHunk = async () => { throw Error('revision changed'); };
+    await view.click('Stage hunk');
+    assert.match(view.body(), /revision changed/);
+    assert.equal(view.button('Stage hunk').props.disabled, true);
+    view.render({ ...props, visible: false });
+    view.render({ ...props, readOnly: true, inspect: async () => { throw Error('stale file'); } });
+    await settle();
+    await view.click('Inspect file');
+    assert.match(view.body(), /stale file/);
+    await key('s');
+    assert.doesNotMatch(view.body(), /Stage hunk/);
+    api.diffFiles = async () => [];
+    view.render({ ...props, session: { ...session, key: 'empty' } });
+    await settle();
+    assert.match(view.body(), /No changed files/);
+    api.diffFiles = async () => { throw Error('lost connection'); };
+    view.render(props);
+    await settle();
+    assert.match(view.body(), /lost connection/);
+  } finally { view.close(); }
+}
+
+async function cleanup() {
+  const deleted = [], reviews = [];
+  const api = {
+    cleanupState: async () => ({ lastRuns: {}, results: [] }),
+    previewCleanup: async input => {
+      reviews.push(input);
+      return { hostId, token: 'reviewed', truncated: true, items: [
+        { key: 'owned', title: 'Archived', bytes: 42, estimated: true, files: ['history'], eligible: true, updatedAt: 1 },
+        { key: 'active', title: 'Live', reason: 'active', bytes: null, files: [], eligible: false },
+      ] };
+    },
+    executeCleanup: async (...args) => { deleted.push(args); return [{ status: 'deleted', hostId, key: 'owned', bytes: 42 }]; },
+  };
+  let saved;
+  const view = dialog('SessionCleanupDialog', { onSave: async draft => saved = draft }, api);
+  await view.flush();
+  view.change('History host', hostId);
+  view.change('History provider', 'antigravity');
+  view.change('Minimum age', 12);
+  view.change('Allow manual', true);
+  await view.click('Preview old histories');
+  assert.equal(reviews[0].days, 12);
+  assert.equal(view.button('Delete selected histories').props.disabled, true);
+  view.change('Delete history Archived', false);
+  assert.doesNotMatch(view.body(), /Delete selected histories/);
+  view.change('Delete history Archived', true);
+  view.change('Confirm permanent history deletion', true);
+  await view.click('Delete selected histories');
+  assert.deepEqual(deleted, [['reviewed', ['owned']]]);
+  assert.match(view.body(), /deleted/);
+  view.change('Enable automatic history cleanup', true);
+  view.change('Retention age in days', 42);
+  await view.click('Save retention');
+  assert.equal(saved.cleanup[0].days, 42);
+  await view.click('Preview retention / run now');
+  assert.equal(reviews.at(-1).days, 42);
+  api.executeCleanup = async () => { throw Error('expired'); };
+  view.change('Confirm permanent history deletion', true);
+  await view.click('Delete selected histories');
+  assert.match(view.body(), /expired/);
+  view.close();
+}
+
+async function flash() {
+  const requests = ['a', 'b'].map(id => ({ id, state: 'pending', action: 'command ' + id, connected: true }));
+  const decisions = [];
+  let selectedId;
+  const props = { requests, onSelect: id => { selectedId = id; }, onDecide: action => decisions.push([selectedId, action]) };
+  const view = dialog('FlashTraffic', props);
+  view.find(node => node.props?.role === 'option').props.onClick();
+  await view.click('Approve once Alt+Y');
+  view.render({ ...props, busy: true, selectedId });
+  assert.equal(view.button('Deny Alt+N').props.disabled, true);
+  view.render({ ...props, requests: requests.slice(1) });
+  view.find(node => node.props?.role === 'option').props.onClick();
+  view.render({ ...props, selectedId, requests: requests.slice(1) });
+  assert.match(view.body(), /command b/);
+  await view.click('Deny Alt+N');
+  assert.deepEqual(decisions, [['a', 'allow'], ['b', 'deny']]);
+  view.close();
+}
+
+async function handoff() {
+  const launches = [];
+  const api = {
+    previewSitrep: async () => ({
+      id: 'review', ready: true, source: { baseCommit: 'base' }, target: { ready: true },
+      patchBytes: 120, warnings: ['warning'], untracked: ['new'], test: { exitCode: 0, durationMs: 1, command: 'check', output: 'pass' },
+    }),
+    launchSitrep: async input => { launches.push(input); return { name: 'new', hostId }; },
+  };
+  const received = [];
+  const view = dialog('SitRepDialog', { source: session, onLaunched: (...args) => received.push(args) }, api,
+    { modules: { '../companion/identifier': { randomIdentifier: () => 'x'.repeat(32) } }, element: { scrollHeight: 421 } });
+  for (const [label, value] of Object.entries({
+    'Target host': hostId, 'Recipient provider': 'codex', 'Launch preset': 'codex', 'Rules of Engagement': 'gated',
+    'Task slug': 'task', 'Primary Git': '/repo', 'Recipient title': 'Next unit',
+    'Objective': 'ship', 'What changed': 'context', 'Next steps': 'test', 'Run test': 'check',
+  })) view.change(label, value);
+  await view.click('Preview SitRep and target');
+  assert.match(view.body(), /Ready to send/);
+  await view.click('Send and launch recipient');
+  assert.deepEqual(received, [['new', hostId]]);
+  assert.equal(launches[0].id, 'review');
+  assert.equal(launches[0].objective, 'ship');
+  api.launchSitrep = async () => { throw Error('preview expired'); };
+  await view.click('Send and launch recipient');
+  assert.match(view.body(), /preview expired/);
+  assert.equal(view.button('Send and launch recipient').props.disabled, true);
+  view.close();
+}
+
+async function updates() {
+  let emit, timer, detached;
+  const api = {
+    updateState: async () => ({ status: 'idle' }),
+    onUpdateState(callback) { emit = callback; return () => { detached = true; }; },
+    checkForUpdates: async () => ({ status: 'available', version: '1', latest: '2' }),
+    downloadUpdate: async () => ({ status: 'ready' }),
+    installUpdate: async () => ({ status: 'installing' }),
+  };
+  const view = dialog('UpdateButton', {}, api, { window: { setInterval: fn => { timer = fn; }, clearInterval() {} } });
+  await view.flush();
+  await view.click('Update available');
+  await view.click('Download update');
+  await view.click('Restart and install');
+  assert.equal(view.button('Check for updates').props.disabled, true);
+  for (const status of ['checking', 'pending', 'downloading', 'current', 'error']) {
+    emit({ status, source: true, percent: 45, error: 'retry' });
+    view.render();
+    assert.match(view.body(), /retry/);
+  }
+  await view.click('Retry check');
+  api.checkForUpdates = async () => { throw Error('offline'); };
+  await view.click('Check for updates');
+  timer();
+  await view.flush();
+  assert.match(view.body(), /offline/);
+  await view.click('Close');
+  view.close();
+  assert.ok(detached);
+}
+
+async function chat() {
+  const { desktopChatApi, companionChatApi } = loadRenderer('chatClient.ts');
+  const client = companionChatApi({
+    request: (...args) => args,
+    on: (event, callback) => { callback(event); return () => {}; },
+  });
+  const calls = [];
+  const prior = global.window;
+  global.window = { agentHQ: new Proxy({}, { get: (_, name) => (...args) => calls.push([name, ...args]) }) };
+  try {
+    for (const [method, bridge, args] of [
+      ['open', 'openChat', ['chat', hostId]], ['ready', 'readyChat', ['id', 1]], ['history', 'chatHistory', ['id', 1, 2]],
+      ['take', 'takeChat', ['id']], ['submit', 'submitChat', ['id', {}]], ['receipt', 'chatReceipt', ['id', 'receipt']],
+      ['close', 'closeChat', ['id']], ['prune', 'pruneChat', ['id']],
+    ]) {
+      assert.deepEqual(client[method](...args), ['chat:' + method, ...args]);
+      desktopChatApi[method](...args);
+      assert.deepEqual(calls.pop(), [bridge, ...args]);
+    }
+    for (const [method, event, name] of [['onEvents', 'chat:events', 'onChatEvents'], ['onState', 'chat:state', 'onChatState']]) {
+      const listen = value => assert.equal(value, event);
+      client[method](listen);
+      desktopChatApi[method](listen);
+      assert.deepEqual(calls.pop(), [name, listen]);
+    }
+  } finally { global.window = prior; }
+}
+
+(async () => {
+  for (const test of [missions, diff, cleanup, flash, handoff, updates, chat]) {
+    await test();
+    console.log('PASS companion ' + test.name);
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });

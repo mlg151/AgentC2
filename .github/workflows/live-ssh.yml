@@ -34,32 +34,13 @@ jobs:
           QA_SSH_PRIVATE_KEY: ${{ secrets.AGENTC2_QA_PRIVATE_KEY }}
           QA_SSH_KNOWN_HOSTS: ${{ secrets.AGENTC2_QA_KNOWN_HOSTS }}
         run: node .github/scripts/configure-qa-ssh.cjs
-      - name: Linux prerequisites
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb openbox libnotify4 dunst dbus-x11 libglib2.0-bin
-      - run: npm ci
-      - run: npm run build
-      - run: npx playwright-core install chromium
-      - name: Desktop, terminal, workspace, and companion checks
-        if: runner.os == 'Windows'
-        run: |
-          npm run test:desktop
-          node tests/terminal.e2e.cjs
-          node tests/oporders.e2e.cjs
-          node tests/oporders.ui.e2e.cjs
-          node tests/sitrep.e2e.cjs
-          node tests/workspace.e2e.cjs
-          node tests/companion.e2e.cjs
+      - name: Test the Rust SSH transport on the dedicated host
+        shell: bash
         env:
-          # Use the downloaded browser, including on Windows runners without Edge.
-          AGENTC2_COMPANION_CHROMIUM: '1'
-      - name: Linux desktop and SSH checks
-        if: runner.os == 'Linux'
+          AGENTC2_CHAT_SSH_TARGET: agentc2-live-qa
         run: |
-          xvfb-run -a npm run test:desktop
-          xvfb-run -a dbus-run-session -- bash .github/scripts/test-linux-ssh.sh
+          cargo test --locked -p agentc2-core --test workspace_store
+          cargo test --locked -p agentc2-host --test chat_lifecycle
       - name: Provider argv and adapter checks (explicit opt-in)
         if: inputs.providers
         run: npm run test:launch-modes

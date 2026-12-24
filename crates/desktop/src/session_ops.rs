@@ -5,6 +5,22 @@
 //! detach and never goes through here. Every rule below mirrors the deployed
 //! managed-session-only rule: the preview may only stop what it attached.
 
+/// Fixed IPC classification for a refusal made before any launch mutation.
+/// Other errors remain unclassified because their delivery may be uncertain.
+pub(crate) const PRE_LAUNCH_REJECTION_PREFIX: &str = "AGENTC2_PRE_LAUNCH_REJECTION: ";
+
+pub(crate) fn prelaunch_rejection(message: impl Into<String>) -> String {
+    format!("{PRE_LAUNCH_REJECTION_PREFIX}{}", message.into())
+}
+
+pub(crate) fn split_prelaunch_rejection(error: String) -> (String, bool) {
+    if let Some(message) = error.strip_prefix(PRE_LAUNCH_REJECTION_PREFIX) {
+        (message.to_owned(), true)
+    } else {
+        (error, false)
+    }
+}
+
 /// A session name is safe to pass to tmux when it is the managed shape.
 pub fn is_managed(name: &str) -> bool {
     name.len() == 15
@@ -124,6 +140,8 @@ pub struct CreateRequest {
     pub conversation_id: Option<String>,
     pub agent_id: Option<String>,
     pub transport: Option<String>,
+    pub host_id: Option<String>,
+    pub route: Option<serde_json::Value>,
     pub roe_profile: Option<String>,
     pub model: Option<String>,
     /// The deployed launch identity: one per dialog operation, so a retry of
@@ -511,7 +529,7 @@ pub async fn create_provider(
     authorize: impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     if !is_managed(name) {
-        return Err("Only managed sessions can be created".into());
+        return Err(prelaunch_rejection("Only managed sessions can be created"));
     }
     // The caller holds the host's history lock for the whole launch: a Rust
     // launch and another desktop's cleanup must never interleave on the same
@@ -563,7 +581,9 @@ pub async fn create_provider(
             Err("The previous launch could not be confirmed; inspect the session before trying again".into())
         };
     }
-    authorize()?;
+    // The absence read above confirms that this attempt has not created a
+    // session yet; authorization refusal is therefore a safe pre-launch rejection.
+    authorize().map_err(prelaunch_rejection)?;
     let wrapper = launch_wrapper_fragment(launch.launch);
     let id = create_tmux_session(
         route,
@@ -733,7 +753,7 @@ pub async fn create_chat_session(
     authorize: impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     if !is_managed(name) {
-        return Err("Only managed sessions can be created".into());
+        return Err(prelaunch_rejection("Only managed sessions can be created"));
     }
     // The caller holds the host's history lock for the whole launch: a Rust
     // launch and another desktop's cleanup must never interleave on the same
@@ -772,7 +792,8 @@ pub async fn create_chat_session(
         }
         return Ok(());
     }
-    authorize()?;
+    // As in the provider path, a confirmed absence precedes this authorization.
+    authorize().map_err(prelaunch_rejection)?;
     let id = {
         let wrapper = "printf 'AgentC2 structured chat session. Open Chat to interact.\\n'; while :; do sleep 86400; done";
         let id = create_tmux_session(

@@ -51,18 +51,6 @@ async function closed() { await page.getByText('Dialog closed', { exact: true })
     await page.getByRole('dialog').focus(); await page.keyboard.press('Shift+Tab'); assert.equal(await last.evaluate((node) => node === document.activeElement), true);
     await page.keyboard.press('Escape'); await closed();
 
-    await mount('keyboard', { overrides: {}, actions: { search: { available: false, reason: 'No available fixture units' } } });
-    await page.getByText('No available fixture units', { exact: true }).waitFor();
-    await page.getByText('Primary means Control.', { exact: false }).waitFor();
-    const cycle = page.getByRole('textbox', { name: 'Shortcut Cycle Pane B forward', exact: true });
-    await cycle.fill('Primary+K'); await page.getByRole('button', { name: 'Save shortcuts', exact: true }).click();
-    await page.getByRole('alert').filter({ hasText: 'conflicts' }).waitFor(); assert.equal(calls.filter((call) => call[0] === 'saveShortcuts').length, 0);
-    await page.getByRole('button', { name: 'Restore defaults', exact: true }).click(); assert.equal(await page.getByRole('alert').count(), 0); assert.equal(await cycle.inputValue(), 'Alt+J');
-    await cycle.fill('Ctrl+'); await page.getByRole('button', { name: 'Save shortcuts', exact: true }).click(); await page.getByRole('alert').filter({ hasText: 'Choose a modified key' }).waitFor();
-    await cycle.fill('Ctrl+Shift+J'); await page.getByRole('button', { name: 'Save shortcuts', exact: true }).click(); await closed();
-    assert.deepEqual(calls.findLast((call) => call[0] === 'saveShortcuts'), ['saveShortcuts', { cycleNext: 'Ctrl+Shift+J' }]);
-    await mount('keyboard', { overrides: {}, actions: {} }); await page.getByRole('button', { name: 'Close keyboard help', exact: true }).click(); await closed();
-
     await mount('model', { model: 'fixture-model', disabled: false });
     const model = page.getByLabel('Chat model', { exact: true });
     await model.waitFor();
@@ -103,18 +91,8 @@ async function closed() { await page.getByText('Dialog closed', { exact: true })
     assert.ok(deleted); deleted(); await page.getByText('Dialog unmounted', { exact: true }).waitFor();
     assert.deepEqual(calls.findLast((call) => call[0] === 'deleteSession'), ['deleteSession', session.key]);
 
-    await context.addInitScript(() => { window.qaPlatform = 'darwin'; window.agentHQ = { platform: 'darwin' }; });
-    const mac = await context.newPage(); mac.setDefaultNavigationTimeout(60000);
-    mac.on('pageerror', (error) => errors.push(error.message)); mac.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
-    await mac.route('**/favicon.ico', (route) => route.fulfill({ status: 204 }));
-    await mac.exposeFunction('invokeBridge', async (name, ...args) => { calls.push([name, ...args]); });
-    await mac.goto(`http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/component-ui.html`);
-    await mac.evaluate(() => window.qaMount('keyboard', { overrides: {}, actions: {} }));
-    await mac.getByText('Primary means Command.', { exact: false }).waitFor();
-    await mac.screenshot({ path: path.join(directory, 'keyboard-macos.png') });
-    await mac.getByRole('button', { name: 'Close keyboard help', exact: true }).click(); await mac.getByText('Dialog closed', { exact: true }).waitFor();
     assert.deepEqual(errors, []);
-    console.log('PASS modal focus wrapping/restoration and empty dialogs, keyboard remapping conflict/reset/close behavior, and guarded current/invalid/disabled model form submission, provider defaults, exact delete/recovery/busy focus, and macOS shortcut labels');
+    console.log('PASS modal focus wrapping/restoration and empty dialogs, and guarded current/invalid/disabled model form submission, provider defaults, exact delete/recovery/busy focus');
   } catch (error) { if (page && !page.isClosed()) { await page.screenshot({ path: path.join(directory, 'navigation-failure.png') }).catch(() => {}); fs.writeFileSync(path.join(directory, 'failure-body.txt'), await page.locator('body').innerText().catch(() => 'Page unavailable')); } throw error; }
   finally { await browser?.close(); await server?.close(); fs.rmSync(cache, { recursive: true, force: true }); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

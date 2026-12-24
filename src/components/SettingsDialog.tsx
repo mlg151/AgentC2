@@ -5,18 +5,16 @@ import { Modal } from './Modal';
 import { RemoteAccess } from './RemoteAccess';
 import { PeerSyncSettings } from './PeerSyncSettings';
 import { OpOrdersSettings } from './OpOrdersSettings';
-import { ProjectInspector } from './ProjectInspector';
 
-export function SettingsDialog({ settings, onSave, onExternalSettings, onSpecops, onClose, capabilities, projects }: { settings: Settings; onSave: (value: Settings) => Promise<void>; onExternalSettings: (value: Settings) => void; onSpecops?: () => void; onClose: () => void; capabilities?: string[]; projects?: { hostId: string; project: string }[] }) {
+export function SettingsDialog({ settings, onSave, onExternalSettings, onSpecops, onClose, capabilities }: { settings: Settings; onSave: (value: Settings) => Promise<void>; onExternalSettings: (value: Settings) => void; onSpecops?: () => void; onClose: () => void; capabilities?: string[] }) {
   const [draft, setDraft] = useState(() => structuredClone(settings));
-  const [section, setSection] = useState<'hosts' | 'presets' | 'oporders' | 'inspector' | 'remote' | 'peers'>('hosts');
+  const [section, setSection] = useState<'hosts' | 'presets' | 'oporders' | 'remote' | 'peers'>('hosts');
   const supported = (methods: string[]) => capabilities === undefined || methods.every((method) => capabilities.includes(method));
   const opOrdersSupported = supported(['oporder:preview', 'oporder:enroll']);
-  const inspectorSupported = supported(['project:inspect', 'project:save']);
   const remoteSupported = supported(['remote:status', 'remote:save', 'remote:pair', 'remote:revoke', 'remote:tailscale']);
   const peersSupported = supported(['peer-sync:status', 'peer-sync:save', 'peer-sync:pair', 'peer-sync:connect', 'peer-sync:revoke', 'peer-sync:pull-tabs']);
   const specopsSupported = supported(['specops:list', 'specops:definition', 'specops:configure', 'specops:launch', 'specops:control', 'github:request']);
-  const activeSection = (section === 'oporders' && !opOrdersSupported) || (section === 'remote' && !remoteSupported) || (section === 'peers' && !peersSupported) || (section === 'inspector' && !inspectorSupported) ? 'hosts' : section;
+  const activeSection = (section === 'oporders' && !opOrdersSupported) || (section === 'remote' && !remoteSupported) || (section === 'peers' && !peersSupported) ? 'hosts' : section;
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [presetId, setPresetId] = useState(settings.presets[0]?.id || '');
@@ -29,9 +27,9 @@ export function SettingsDialog({ settings, onSave, onExternalSettings, onSpecops
   }
   return <Modal title="Settings" onClose={onClose} wide>
     <div className="dialog-heading"><div><h2>Settings</h2><p>Connection profiles and repeatable agent launches.</p></div><button aria-label="Close settings" onClick={onClose} className="icon-button">×</button></div>
-    <div className="segmented"><button className={activeSection === 'hosts' ? 'active' : ''} onClick={() => setSection('hosts')}>Hosts</button><button className={activeSection === 'presets' ? 'active' : ''} onClick={() => setSection('presets')}>Launch presets</button>{opOrdersSupported ? <button className={activeSection === 'oporders' ? 'active' : ''} onClick={() => setSection('oporders')}>OpOrders</button> : null}{inspectorSupported ? <button className={activeSection === 'inspector' ? 'active' : ''} onClick={() => setSection('inspector')}>Project inspector</button> : null}{remoteSupported ? <button className={activeSection === 'remote' ? 'active' : ''} onClick={() => setSection('remote')}>Remote access</button> : null}{peersSupported ? <button className={activeSection === 'peers' ? 'active' : ''} onClick={() => setSection('peers')}>Desktop sync</button> : null}</div>
+    <div className="segmented"><button className={activeSection === 'hosts' ? 'active' : ''} onClick={() => setSection('hosts')}>Hosts</button><button className={activeSection === 'presets' ? 'active' : ''} onClick={() => setSection('presets')}>Launch presets</button>{opOrdersSupported ? <button className={activeSection === 'oporders' ? 'active' : ''} onClick={() => setSection('oporders')}>OpOrders</button> : null}{remoteSupported ? <button className={activeSection === 'remote' ? 'active' : ''} onClick={() => setSection('remote')}>Remote access</button> : null}{peersSupported ? <button className={activeSection === 'peers' ? 'active' : ''} onClick={() => setSection('peers')}>Desktop sync</button> : null}</div>
     <div className="settings-body">
-      {activeSection === 'peers' ? <PeerSyncSettings /> : activeSection === 'remote' ? <RemoteAccess /> : activeSection === 'oporders' ? <OpOrdersSettings settings={draft} onSave={onSave} onApplied={(updated) => { setDraft(updated); onExternalSettings(updated); }} /> : activeSection === 'inspector' ? <ProjectInspector settings={draft} projects={projects} /> : activeSection === 'hosts' ? <>
+      {activeSection === 'peers' ? <PeerSyncSettings /> : activeSection === 'remote' ? <RemoteAccess /> : activeSection === 'oporders' ? <OpOrdersSettings settings={draft} onSave={onSave} onApplied={(updated) => { setDraft(updated); onExternalSettings(updated); }} /> : activeSection === 'hosts' ? <>
         <p className="field-note">Add this computer to run agents locally, or use an SSH config alias or user@hostname. Local sessions need Python 3 and tmux; Windows uses the default WSL distribution. SSH keys, ProxyJump, and host-key verification come from OpenSSH.</p>
         {draft.hosts.map((h) => <fieldset key={h.id} className="host-editor"><legend>{h.name || 'New host'}</legend>
           <div className="form-grid"><label>Name<input value={h.name} onChange={(e) => setDraft({ ...draft, hosts: draft.hosts.map((item) => item.id === h.id ? { ...item, name: e.target.value } : item) })} /></label>{h.kind !== 'local' ? <><label>SSH target<input value={h.target} placeholder="user@server or ssh-alias" onChange={(e) => setDraft({ ...draft, hosts: draft.hosts.map((item) => item.id === h.id ? { ...item, target: e.target.value } : item) })} /></label><label>Port<input type="number" min="1" max="65535" value={h.port} onChange={(e) => setDraft({ ...draft, hosts: draft.hosts.map((item) => item.id === h.id ? { ...item, port: Number(e.target.value) } : item) })} /></label></> : <p className="field-note">This computer · no SSH connection{window.agentHQ?.platform === 'win32' ? ' · default WSL distribution' : ''}</p>}</div>
@@ -55,8 +53,8 @@ export function SettingsDialog({ settings, onSave, onExternalSettings, onSpecops
         </div> : <p>Add a preset to save a launch command.</p>}
       </>}
     </div>
-    {!['oporders', 'peers', 'remote', 'inspector'].includes(activeSection) ? <label className="checkbox-label"><input type="checkbox" checked={draft.notifications} onChange={(e) => setDraft({ ...draft, notifications: e.target.checked })} /> Desktop notifications for new attention items</label> : null}
+    {!['oporders', 'peers', 'remote'].includes(activeSection) ? <label className="checkbox-label"><input type="checkbox" checked={draft.notifications} onChange={(e) => setDraft({ ...draft, notifications: e.target.checked })} /> Desktop notifications for new attention items</label> : null}
     {error ? <p role="alert" className="form-error">{error}</p> : null}
-    <div className="dialog-actions">{onSpecops && specopsSupported ? <button className="button-secondary" onClick={onSpecops}>SPECOPS ranks and workflows</button> : null}<button className="button-secondary" disabled={busy} onClick={onClose}>{['oporders', 'peers', 'remote', 'inspector'].includes(activeSection) ? 'Close' : 'Cancel'}</button>{!['oporders', 'peers', 'remote', 'inspector'].includes(activeSection) ? <button className="button-primary" disabled={busy} onClick={() => void save()}>{busy ? 'Saving…' : 'Save settings'}</button> : null}</div>
+    <div className="dialog-actions">{onSpecops && specopsSupported ? <button className="button-secondary" onClick={onSpecops}>SPECOPS ranks and workflows</button> : null}<button className="button-secondary" disabled={busy} onClick={onClose}>{['oporders', 'peers', 'remote'].includes(activeSection) ? 'Close' : 'Cancel'}</button>{!['oporders', 'peers', 'remote'].includes(activeSection) ? <button className="button-primary" disabled={busy} onClick={() => void save()}>{busy ? 'Saving…' : 'Save settings'}</button> : null}</div>
   </Modal>;
 }

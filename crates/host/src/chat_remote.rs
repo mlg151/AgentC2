@@ -12,9 +12,9 @@ use std::{
     collections::BTreeMap,
     io::{self, Read, Write},
     process::{Command, Stdio},
+    sync::Arc,
     sync::atomic::{AtomicBool, Ordering},
     sync::mpsc,
-    sync::{Arc, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -34,30 +34,7 @@ const MAX_RESPONSE_BYTES: usize = 20_000_000;
 /// triggers the response overrun; excess is drained and discarded.
 const MAX_ERROR_BYTES: usize = 1_000_000;
 
-/// The deployed cleanup helper source: the twelve Python modules in the
-/// exact order `service.cjs` concatenates them. The cleanup actions
-/// (`cleanup_preview` / `cleanup_delete` / `inventory`) ride it unchanged;
-/// one source of truth for the desktop service and the adapter tests.
-pub fn cleanup_helper() -> &'static str {
-    static HELPER: OnceLock<String> = OnceLock::new();
-    HELPER.get_or_init(|| {
-        [
-            include_str!("../../../electron/github.py"),
-            include_str!("../../../electron/antigravity-cleanup.py"),
-            include_str!("../../../electron/session-cleanup.py"),
-            include_str!("../../../electron/worktrees.py"),
-            include_str!("../../../electron/worktree-diff.py"),
-            include_str!("../../../electron/sitrep.py"),
-            include_str!("../../../electron/exercises.py"),
-            include_str!("../../../electron/flash.py"),
-            include_str!("../../../electron/provider_telemetry.py"),
-            include_str!("../../../electron/oporders.py"),
-            include_str!("../../../electron/chat_remote.py"),
-            include_str!("../../../electron/remote.py"),
-        ]
-        .join("\n")
-    })
-}
+pub use crate::cleanup_remote::cleanup_helper;
 
 /// How long the post-exit drain may wait for a reader thread after the helper
 /// process is gone. Normal EOF is immediate; the bound only matters when a
@@ -106,6 +83,31 @@ pub struct Invocation {
 pub fn local_invocation(payload: &Value, helper: &str) -> Invocation {
     // No SSH arguments, so building cannot fail; see `build`.
     build(payload, helper, None).expect("local invocation has no failure mode")
+}
+
+/// Run a local helper in the default WSL distribution on Windows, matching the
+/// deployed local command route. Other platforms keep the native invocation.
+pub fn local_invocation_with_wsl(payload: &Value, helper: &str) -> Invocation {
+    let invocation = local_invocation(payload, helper);
+    #[cfg(windows)]
+    {
+        let system = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let mut args = vec!["--exec".to_string(), "python3".to_string()];
+        args.extend(invocation.args);
+        Invocation {
+            binary: std::path::Path::new(&system)
+                .join("System32")
+                .join("wsl.exe")
+                .to_string_lossy()
+                .into_owned(),
+            args,
+            stdin: invocation.stdin,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        invocation
+    }
 }
 
 /// The SSH invocation: the deployed strict, non-interactive arguments plus

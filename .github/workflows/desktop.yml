@@ -61,19 +61,15 @@ jobs:
         run: |
           version=$(node -p 'require("./scripts/check-version.cjs").checkVersion()')
           rust_release=false
-          if [[ "$version" =~ ^0\.[0-4]\. ]]; then
-            echo 'rust=false' >> "$GITHUB_OUTPUT"
-          else
-            echo 'rust=true' >> "$GITHUB_OUTPUT"
-            if [[ "$GITHUB_EVENT_NAME:$GITHUB_REF" == "push:refs/tags/v$version" ]]; then
-              comparison=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" --jq .status)
-              [[ "$comparison" == ahead || "$comparison" == identical ]]
-              if [[ "$HAS_UPDATER_PRIVATE_KEY:$HAS_UPDATER_PUBLIC_KEY" != true:true ]]; then
-                echo 'Configure TAURI_SIGNING_PRIVATE_KEY and AGENTC2_UPDATER_PUBLIC_KEY for production Rust updates' >&2
-                exit 1
-              fi
-              rust_release=true
+          echo 'rust=true' >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME:$GITHUB_REF" == "push:refs/tags/v$version" ]]; then
+            comparison=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" --jq .status)
+            [[ "$comparison" == ahead || "$comparison" == identical ]]
+            if [[ "$HAS_UPDATER_PRIVATE_KEY:$HAS_UPDATER_PUBLIC_KEY" != true:true ]]; then
+              echo 'Configure TAURI_SIGNING_PRIVATE_KEY and AGENTC2_UPDATER_PUBLIC_KEY for production Rust updates' >&2
+              exit 1
             fi
+            rust_release=true
           fi
           signed_build=$rust_release
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$(jq -r '.inputs.signed_rehearsal' "$GITHUB_EVENT_PATH")" == true ]]; then
@@ -84,7 +80,7 @@ jobs:
           printf '%s\n' "rust_release=$rust_release" "signed_build=$signed_build" >> "$GITHUB_OUTPUT"
 
   desktop:
-    name: ${{ matrix.platform }}-${{ matrix.arch }}
+    name: Cross-platform contracts (${{ matrix.platform }}-${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
@@ -120,11 +116,6 @@ jobs:
           echo "AGENTC2_QA_SCREENSHOT_DIR=$RUNNER_TEMP/agentc2-screenshots" >> "$GITHUB_ENV"
           node scripts/check-version.cjs
           node -e "if(process.arch !== process.env.TARGET_ARCH) throw Error('Native runner architecture mismatch')"
-      - name: Linux packaging and display prerequisites
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libarchive-tools libfuse2 xvfb
       - run: npm ci
       - name: Install pinned Python coverage (Windows)
         if: runner.os == 'Windows'
@@ -134,47 +125,6 @@ jobs:
         run: python3 -m pip install -r tests/requirements.txt
       - run: node scripts/coverage.cjs reset
       - run: npm run test:ci
-      - name: Desktop regression checks
-        if: runner.os == 'Windows'
-        run: npm run test:desktop
-      - name: Desktop regression checks (Linux)
-        if: runner.os == 'Linux'
-        run: xvfb-run -a npm run test:desktop
-      - name: Native updater download and verification
-        if: runner.os == 'Windows'
-        run: node scripts/run-tests.cjs updater
-      - name: Native updater download and verification (Linux)
-        if: runner.os == 'Linux'
-        run: xvfb-run -a node scripts/run-tests.cjs updater
-      - name: Provision Ubuntu WSL1
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: .github/scripts/setup-windows-wsl.ps1
-      - name: Windows local path startup regressions (requires WSL)
-        if: runner.os == 'Windows'
-        run: node scripts/run-tests.cjs windows
-      - name: Build optimized release renderer
-        env:
-          AGENTC2_COVERAGE: '0'
-        run: npm run build
-      - name: Package native application
-        shell: bash
-        env:
-          # Only protected main pushes and release tags receive signing credentials.
-          CSC_LINK: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && matrix.platform == 'win' && secrets.WIN_CSC_LINK || '' }}
-          CSC_KEY_PASSWORD: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && matrix.platform == 'win' && secrets.WIN_CSC_KEY_PASSWORD || '' }}
-          LINUX_GPG_PRIVATE_KEY: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && matrix.platform == 'linux' && secrets.LINUX_GPG_PRIVATE_KEY || '' }}
-          LINUX_GPG_KEY_PASSWORD: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && matrix.platform == 'linux' && secrets.LINUX_GPG_KEY_PASSWORD || '' }}
-          TARGET_PLATFORM: ${{ matrix.platform }}
-          TARGET_ARCH: ${{ matrix.arch }}
-        run: |
-          node scripts/package-native.cjs --"$TARGET_PLATFORM" --"$TARGET_ARCH" --publish never
-      - name: Packaged startup and native PTY smoke
-        if: runner.os == 'Windows'
-        run: npm run test:package
-      - name: Packaged startup and native PTY smoke (Linux)
-        if: runner.os == 'Linux'
-        run: xvfb-run -a npm run test:package
       - name: Export native coverage with suite evidence
         run: node scripts/coverage.cjs export desktop-${{ matrix.platform }}-${{ matrix.arch }}
       - name: Upload native coverage shard
@@ -184,23 +134,7 @@ jobs:
           path: test-results/coverage/artifact/*.json
           if-no-files-found: error
           retention-days: 14
-      - name: Upload packages
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: AgentC2-${{ matrix.platform }}-${{ matrix.arch }}
-          if-no-files-found: error
-          retention-days: 14
-          path: |
-            release/*.exe
-            release/*.AppImage
-            release/*.deb
-            release/*.dmg
-            release/*.zip
-            release/*.asc
-            release/*.blockmap
-            release/latest*.yml
-            release/*-signing.txt
-      - name: Upload desktop screenshots
+      - name: Upload contract diagnostics
         if: always()
         uses: actions/upload-artifact@v7.0.2
         with:
@@ -210,56 +144,6 @@ jobs:
             test-results/
           if-no-files-found: ignore
           retention-days: 14
-
-  # Legacy Electron releases still need native Developer ID packages. Rust
-  # releases use the signed Rust candidates below and skip this legacy job.
-  electron-macos:
-    name: Legacy macOS Electron installer (${{ matrix.arch }})
-    needs: [release-plan]
-    if: needs.release-plan.outputs.rust == 'false'
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [x64, arm64]
-    runs-on: ${{ matrix.arch == 'x64' && 'macos-15-intel' || 'macos-15' }}
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-node@v7.1.0
-        with:
-          node-version-file: .nvmrc
-          architecture: ${{ matrix.arch }}
-      - name: Verify native runner architecture
-        shell: bash
-        env:
-          TARGET_ARCH: ${{ matrix.arch }}
-        run: node -e "if(process.arch !== process.env.TARGET_ARCH) throw Error('Native runner architecture mismatch')"
-      - run: npm ci
-      - name: Build optimized release renderer
-        env:
-          AGENTC2_COVERAGE: '0'
-        run: npm run build
-      - name: Package and sign native application
-        shell: bash
-        env:
-          CSC_LINK: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && secrets.MAC_CSC_LINK || '' }}
-          CSC_KEY_PASSWORD: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && secrets.MAC_CSC_KEY_PASSWORD || '' }}
-          APPLE_ID: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && secrets.APPLE_ID || '' }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
-          APPLE_TEAM_ID: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && secrets.APPLE_TEAM_ID || '' }}
-        run: node scripts/package-native.cjs --mac --"${{ matrix.arch }}" --publish never
-      - name: Upload signed macOS packages
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: AgentC2-mac-${{ matrix.arch }}
-          if-no-files-found: error
-          retention-days: 14
-          path: |
-            release/*.dmg
-            release/*.zip
-            release/*.blockmap
-            release/latest-mac*.yml
-            release/*-signing.txt
 
   linux-ssh:
     name: Linux Rust, Python and SSH worktrees
@@ -288,7 +172,6 @@ jobs:
       - run: npm ci
       - run: python3 -m pip install -r tests/requirements.txt
       - run: node scripts/coverage.cjs reset
-      - run: npm run build
       - name: Install the pinned Rust toolchain
         env:
           # Install the preview toolchain outside the checkout so artifacts and
@@ -400,7 +283,7 @@ jobs:
           retention-days: 14
 
   linux-suites:
-    name: Isolated SSH (${{ matrix.shard }})
+    name: Worker and companion regressions (${{ matrix.shard }})
     runs-on: ubuntu-22.04
     timeout-minutes: 35
     strategy:
@@ -426,14 +309,13 @@ jobs:
       - run: npm ci
       - run: python3 -m pip install -r tests/requirements.txt
       - run: node scripts/coverage.cjs reset
-      - run: npm run build
-      - run: npx playwright-core install chromium
       - if: matrix.shard == 'linux-chat'
-        run: xvfb-run -a node scripts/run-tests.cjs linux-chat
+        run: node scripts/run-tests.cjs linux-chat
       - if: matrix.shard == 'linux-ui'
-        run: node scripts/run-tests.cjs linux-web
-      - if: matrix.shard == 'linux-ui'
-        run: xvfb-run -a dbus-run-session -- bash .github/scripts/test-linux-ssh.sh
+        run: |
+          npm run build:companion
+          npx playwright-core install --with-deps chromium
+          node scripts/run-tests.cjs linux-web
       - name: Export isolated SSH coverage with suite evidence
         run: node scripts/coverage.cjs export ${{ matrix.shard }}
       - name: Upload isolated SSH coverage shard
@@ -508,6 +390,10 @@ jobs:
         if: matrix.shard == 'companion'
         timeout-minutes: 5
         run: AGENTC2_PREVIEW_EVIDENCE_DIR="$PWD/test-results/rust-preview/remote-ui" node tests/rust-desktop-remote-ui.cjs
+      - name: Check the Mission Board WASM renderer
+        if: matrix.shard == 'companion'
+        timeout-minutes: 5
+        run: AGENTC2_PREVIEW_EVIDENCE_DIR="$PWD/test-results/rust-preview/mission-board" node tests/rust-mission-board.cjs
       - name: Run packaged probes
         timeout-minutes: 18
         run: ./scripts/check-rust-packaged.sh --ci "${{ matrix.shard }}"
@@ -545,8 +431,7 @@ jobs:
       - run: npm ci
       - run: python3 -m pip install -r tests/requirements.txt
       - run: node scripts/coverage.cjs reset
-      - run: npm run build
-      - run: xvfb-run -a node scripts/run-tests.cjs cleanup
+      - run: node scripts/run-tests.cjs cleanup
       - name: Export isolated cleanup coverage with suite evidence
         run: node scripts/coverage.cjs export linux-cleanup
       - name: Upload isolated cleanup coverage shard
@@ -598,13 +483,6 @@ jobs:
       - uses: actions/setup-node@v7.1.0
         with:
           node-version-file: .nvmrc
-      - name: Install the lockfile's production dependencies
-        # The mixed-fleet peer-sync test drives the deployed Electron peer
-        # sync under plain Node, which requires the lockfile's ws dependency;
-        # production deps only, so the suite stays fast. Scripts stay off:
-        # the postinstall rebuilds electron-builder app deps and the builder
-        # itself is a dev dependency, which --omit=dev excludes.
-        run: npm ci --omit=dev --ignore-scripts
       # The desktop shell cannot *link* without a webview, but `cargo check`
       # never links: it is the only place a non-Linux build break (an
       # unconditional import of a Linux-only module, say) gets caught before a
@@ -740,19 +618,19 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: .github/scripts/setup-windows-wsl.ps1
-      - name: Download and verify the deployed Electron NSIS installer
+      - name: Download and verify the deployed Rust NSIS installer
         if: env.CANDIDATE == 'true'
         shell: pwsh
         run: |
-          $base = 'https://github.com/mlg151/AgentC2/releases/download/v0.4.20'
-          $name = 'AgentC2-0.4.20-win-x64-setup.exe'
+          $base = 'https://github.com/mlg151/AgentC2/releases/download/v0.5.1'
+          $name = 'AgentC2-0.5.1-win-x64-setup.exe'
           $installer = Join-Path $env:RUNNER_TEMP $name
-          $sums = Join-Path $env:RUNNER_TEMP 'agentc2-v0.4.20-SHA256SUMS.txt'
+          $sums = Join-Path $env:RUNNER_TEMP 'agentc2-v0.5.1-SHA256SUMS.txt'
           Invoke-WebRequest "$base/$name" -OutFile $installer
           Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile $sums
           $match = @(Get-Content $sums | Where-Object { $_ -match "^([0-9a-f]{64})  $([regex]::Escape($name))$" })
           if ($match.Count -ne 1 -or (Get-FileHash $installer -Algorithm SHA256).Hash -ine ($match[0] -split '  ')[0]) {
-            throw 'Published Electron NSIS checksum mismatch'
+            throw 'Published Rust NSIS checksum mismatch'
           }
           "LEGACY_INSTALLER=$installer" >> $env:GITHUB_ENV
       - name: Install NSIS and test the Windows workspace and WSL terminal
@@ -804,7 +682,6 @@ jobs:
     name: Rust Linux candidate (Ubuntu 22.04 build, Ubuntu 26.04 upgrade)
     needs: [release-plan]
     if: (needs.release-plan.outputs.rust == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.macos_architecture != 'disabled')) || (github.event_name == 'workflow_dispatch' && (inputs.linux_candidate || inputs.macos_candidate))
-    # Published Electron v0.4.19's node-pty requires GLIBC_2.42.
     runs-on: ubuntu-26.04
     timeout-minutes: 55
     steps:
@@ -819,6 +696,11 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ needs.release-plan.outputs.rust_release == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
           AGENTC2_UPDATER_PUBLIC_KEY: ${{ vars.AGENTC2_UPDATER_PUBLIC_KEY }}
         run: bash scripts/build-rust-linux-candidate.sh "$RUNNER_TEMP/rust-linux-candidate"
+      - name: Sign native Linux publisher packages
+        env:
+          LINUX_GPG_PRIVATE_KEY: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && secrets.LINUX_GPG_PRIVATE_KEY || '' }}
+          LINUX_GPG_KEY_PASSWORD: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && secrets.LINUX_GPG_KEY_PASSWORD || '' }}
+        run: node scripts/sign-rust-linux-packages.cjs "$RUNNER_TEMP/rust-linux-candidate"
       - name: Install native rehearsal prerequisites
         run: |
           sudo apt-get update
@@ -832,7 +714,7 @@ jobs:
           set -euo pipefail
           directory=$(mktemp -d "$RUNNER_TEMP/agentc2-legacy-linux.XXXXXX")
           cd "$directory"
-          version=0.4.19
+          version=0.5.1
           base="https://github.com/$GITHUB_REPOSITORY/releases/download/v$version"
           curl -fsSL --retry 3 "$base/SHA256SUMS.txt" -o SHA256SUMS.txt
           for asset in "AgentC2-$version-linux-x86_64.AppImage" "AgentC2-$version-linux-amd64.deb"; do
@@ -844,8 +726,6 @@ jobs:
             "AGENTC2_LEGACY_APPIMAGE=$directory/AgentC2-$version-linux-x86_64.AppImage" \
             "AGENTC2_LEGACY_DEB=$directory/AgentC2-$version-linux-amd64.deb" >> "$GITHUB_ENV"
       - name: Rehearse the installed DEB and AppImage with the native desktop and PWA
-        env:
-          AGENTC2_PREVIEW_REQUIRE_UPDATES: '1'
         run: |
           set -euo pipefail
           version=$(node -p 'require("./package.json").version')
@@ -988,14 +868,14 @@ jobs:
           [[ "$source" == "workflow_dispatch:$GITHUB_REF_NAME" ]]
           gh run download "$PACKAGE_RUN" --repo "$GITHUB_REPOSITORY" --name "Rust-Mac-Candidate-$TARGET_ARCH" --dir "$RUNNER_TEMP/rust-tested-packages"
           printf '%s\n' "https://github.com/$GITHUB_REPOSITORY/actions/runs/$PACKAGE_RUN" > "$RUNNER_TEMP/rust-tested-packages/SOURCE_RUN.txt"
-      - name: Download and verify the deployed Electron ZIP
+      - name: Download and verify the deployed Rust ZIP
         env:
           TARGET_ARCH: ${{ matrix.arch }}
         run: |
           directory=$(mktemp -d "$RUNNER_TEMP/agentc2-legacy-mac.XXXXXX")
           cd "$directory"
-          base=https://github.com/mlg151/AgentC2/releases/download/v0.4.19
-          asset="AgentC2-0.4.19-mac-$TARGET_ARCH.zip"
+          base=https://github.com/mlg151/AgentC2/releases/download/v0.5.1
+          asset="AgentC2-0.5.1-mac-$TARGET_ARCH.zip"
           curl -fsSL --retry 3 "$base/$asset" -o "$asset"
           curl -fsSL --retry 3 "$base/SHA256SUMS.txt" -o SHA256SUMS.txt
           awk -v asset="$asset" '$2 == asset {print}' SHA256SUMS.txt | shasum -a 256 -c -
@@ -1223,7 +1103,7 @@ jobs:
     name: Quality gate
     timeout-minutes: 5
     if: always()
-    needs: [release-plan, desktop, electron-macos, linux-ssh, linux-suites, linux-preview, linux-cleanup, coverage, rust-platforms, rust-packaged-native, rust-linux-candidate, rust-macos-candidate, android, companion-coverage]
+    needs: [release-plan, desktop, linux-ssh, linux-suites, linux-preview, linux-cleanup, coverage, rust-platforms, rust-packaged-native, rust-linux-candidate, rust-macos-candidate, android, companion-coverage]
     runs-on: [self-hosted, Linux, X64, agentc2]
     steps:
       - uses: actions/checkout@v7.0.1
@@ -1238,7 +1118,7 @@ jobs:
 
   release:
     name: Publish verified release
-    if: github.event_name == 'push' && (needs.release-plan.outputs.rust_release == 'true' || (needs.release-plan.outputs.rust == 'false' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))))
+    if: github.event_name == 'push' && needs.release-plan.outputs.rust_release == 'true'
     needs: [quality-gate, release-plan]
     concurrency:
       group: publish-release
@@ -1252,12 +1132,6 @@ jobs:
         with:
           node-version-file: .nvmrc
       - run: node scripts/check-version.cjs
-      - uses: actions/download-artifact@v8.0.2
-        if: needs.release-plan.outputs.rust != 'true'
-        with:
-          pattern: AgentC2-*
-          path: release-assets
-          merge-multiple: true
       - uses: actions/download-artifact@v8.0.2
         if: needs.release-plan.outputs.rust_release == 'true'
         with:
@@ -1308,7 +1182,5 @@ jobs:
           AGENTC2_RUST_RELEASE: ${{ needs.release-plan.outputs.rust_release }}
         run: |
           npm ci --ignore-scripts
-          format=()
-          if [[ "$AGENTC2_RUST_RELEASE" == true ]]; then format=(--rust); fi
-          node scripts/prepare-release.cjs release-assets "${format[@]}"
+          node scripts/prepare-release.cjs release-assets
           node scripts/publish-release.cjs release-assets

@@ -62,7 +62,7 @@ function runCli(args, env) {
   try {
     const installed = spawnSync('claude', ['--version'], { encoding: 'utf8', timeout: 5000 });
     assert.equal(installed.status, 0, 'Install Claude Code CLI before running this provider test');
-    const python = `import json\nfrom pathlib import Path\nr=Path(${JSON.stringify(path.join(root, 'electron'))})\ns={'__name__':'claude_gate_fixture'}\nexec((r/'provider_telemetry.py').read_text()+'\\n'+(r/'remote.py').read_text(),s)\nprint(json.dumps({'command':s['agent_command']('claude',roe_profile='gated'),'hookArgs':s['hook_arguments']('claude','hq-123456abcdef',{'roeProfile':'gated'})}))`;
+    const python = `import json\nfrom pathlib import Path\nr=Path(${JSON.stringify(path.join(root, 'workers'))})\ns={'__name__':'claude_gate_fixture'}\nexec((r/'provider_telemetry.py').read_text()+'\\n'+(r/'remote.py').read_text(),s)\nprint(json.dumps({'command':s['agent_command']('claude',roe_profile='gated'),'hookArgs':s['hook_arguments']('claude','hq-123456abcdef',{'roeProfile':'gated'})}))`;
     const generated = spawnSync('python3', ['-c', python], { encoding: 'utf8', timeout: 5000 });
     assert.equal(generated.status, 0, generated.stderr);
     const launch = JSON.parse(generated.stdout);

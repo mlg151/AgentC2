@@ -2,8 +2,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
-const root = path.resolve(__dirname, '..');
+const root = process.cwd();
 const directory = path.join(root, 'test-results/coverage');
+const workers = path.join(root, 'workers');
 const metrics = ['statements', 'branches', 'functions', 'lines'];
 let pythonBootstrap;
 
@@ -110,7 +111,7 @@ function pythonSummary(report, lambdas = null) {
 
 function javascriptReport() {
   const source = require('./source-coverage.cjs');
-  const coverage = source.report(path.join(directory, 'source'));
+  const coverage = source.report(path.join(directory, 'source'), root);
   require('./coverage-artifacts.cjs').writeJavascriptReports(coverage, root, path.join(directory, 'javascript'));
   return coverage;
 }
@@ -135,7 +136,7 @@ function report() {
   if (!run(python, ['-m', 'coverage', 'json', '--rcfile', reportConfig, '-o', pythonFile], { env })) return false;
   if (!run(python, ['-m', 'coverage', 'html', '--rcfile', reportConfig], { env })) return false;
   const lambdaFile = path.join(directory, 'python/lambdas.json');
-  if (!run(python, ['scripts/normalize-coverage.py', '--functions', reportData, path.join(root, 'electron'), lambdaFile], { env })) return false;
+  if (!run(python, ['scripts/normalize-coverage.py', '--functions', reportData, workers, lambdaFile], { env })) return false;
   return summarize(pythonFile, lambdaFile, javascript.files().filter((file) => javascript.fileCoverageFor(file).data.all === true));
 }
 
@@ -200,7 +201,7 @@ function aggregate(input, acceptance = false) {
   const expected = artifactTools.metadata(root);
   const files = fs.readdirSync(input, { recursive: true }).filter((file) => file.endsWith('.json')).map((file) => path.resolve(input, file)).sort();
   const artifacts = files.map((file) => JSON.parse(fs.readFileSync(file, 'utf8')));
-  const coverage = artifactTools.mergeArtifacts(artifacts, expected, require('../tests/suites.json'), require('./source-coverage.cjs').manifest(root));
+  const coverage = artifactTools.mergeArtifacts(artifacts, expected, require(path.join(root, 'tests/suites.json')), require('./source-coverage.cjs').manifest(root));
   fs.mkdirSync(directory, { recursive: true });
   artifactTools.writeJavascriptReports(coverage, root, path.join(directory, 'javascript'));
   const manifest = path.join(directory, 'artifact-inputs.json');
@@ -215,7 +216,7 @@ function aggregate(input, acceptance = false) {
     ['scripts/coverage-data.py', 'merge', manifest, dataFile],
     ['-m', 'coverage', 'json', '--rcfile', reportConfig, '-o', pythonFile],
     ['-m', 'coverage', 'html', '--rcfile', reportConfig],
-    ['scripts/normalize-coverage.py', '--functions', dataFile, path.join(root, 'electron'), lambdaFile],
+    ['scripts/normalize-coverage.py', '--functions', dataFile, workers, lambdaFile],
   ]) if (!run(python, args, { env })) throw Error('Combined Python coverage reporting failed');
   fs.writeFileSync(path.join(directory, 'provenance.json'), JSON.stringify({ metadata: expected, shards: artifacts.map(({ label, platform, arch, suites }) => ({ label, platform, arch, suites })) }, null, 2) + '\n');
   return summarize(pythonFile, lambdaFile, coverage.files().filter((file) => coverage.fileCoverageFor(file).data.all === true), acceptance);

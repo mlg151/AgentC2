@@ -29,24 +29,23 @@ assert.throws(() => jacocoRecords('<report><package name="x"><sourcefile name="M
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const windowsRoot = 'C:\\agentc2';
-const windowsFile = 'C:\\agentc2\\src\\new file.js';
-assert.equal(resolveBrowserFile('https://example.test/@fs/C:/agentc2/src/new%20file.js', windowsRoot, path.win32), windowsFile);
-assert.equal(resolveBrowserFile(windowsFile, windowsRoot, path.win32), windowsFile);
-assert.equal(resolveBrowserFile('file:///C:/agentc2/src/new%20file.js', windowsRoot, path.win32), windowsFile);
-assert.equal(resolveBrowserFile('https://example.test/@fs/C:%5Cagentc2%5Csrc%5Cnew%20file.js', windowsRoot, path.win32), windowsFile);
-assert.equal(resolveBrowserFile('https://example.test/@fs/C:/agentc2/src/%2E%2E/%2E%2E/outside.js', windowsRoot, path.win32), 'C:\\outside.js');
-assert.equal(resolveBrowserFile('https://example.test/@fs/home/matthew/repo/src/new%20file.js', '/home/matthew/repo', path.posix), '/home/matthew/repo/src/new file.js');
-assert.equal(resolveBrowserFile('not a valid URL', windowsRoot, path.win32), null);
-assert.equal(resolveBrowserFile('file:///C:/agentc2/src/%2Fnew.js', windowsRoot, path.win32), null);
-assert.equal(resolveBrowserFile('data:text/plain,fixture', windowsRoot, path.win32), null);
-assert.equal(resolveBrowserFile('https://example.test/@fs/C:/agentc2/src/%E0%A4%A.js', windowsRoot, path.win32), null);
-assert.equal(resolveBrowserFile('https://example.test/@fs/C:/agentc2/src/new.js', windowsRoot, path.posix), null);
-assert.equal(resolveBrowserFile('https://example.test/src/new.js', windowsRoot, path.win32, 'dist'), 'C:\\agentc2\\src\\new.js');
-assert.equal(resolveBrowserFile('https://example.test/assets/new.js', windowsRoot, path.win32, 'dist'), 'C:\\agentc2\\dist\\assets\\new.js');
 const { execFileSync, spawnSync } = require('node:child_process');
 const { check, main: checkMain } = require('../scripts/coverage-check.cjs');
 const { collect, main: collectMain } = require('../scripts/coverage-collect.cjs');
+const windowsRoot = 'C:\\agentc2';
+const windowsFile = 'C:\\agentc2\\src\\new file.js';
+assert.equal(resolveBrowserFile('https://example.test/@fs/C:/agentc2/src/new%20file.js', windowsRoot, path.win32), windowsFile);
+assert.equal(resolveBrowserFile('file:///C:/agentc2/src/new%20file.js', windowsRoot, path.win32), windowsFile);
+assert.equal(resolveBrowserFile('https://example.test/@fs/C:%5Cagentc2%5Csrc%5Cnew%20file.js', windowsRoot, path.win32), windowsFile);
+assert.equal(resolveBrowserFile('https://example.test/@fs/home/matthew/repo/src/new%20file.js', '/home/matthew/repo', path.posix), '/home/matthew/repo/src/new file.js');
+assert.equal(resolveBrowserFile('file:///C:/agentc2/src/%2Fnew.js', windowsRoot, path.win32), null);
+assert.equal(resolveBrowserFile('https://example.test/@fs/C:/agentc2/src/%E0%A4%A.js', windowsRoot, path.win32), null);
+assert.equal(resolveBrowserFile('https://example.test/@fs/C:/agentc2/src/new.js', windowsRoot, path.posix), null);
+assert.equal(resolveBrowserFile('not a url', windowsRoot, path.posix), null);
+const { localFile } = require('./helpers/browser-coverage.cjs');
+assert.equal(localFile('https://example.test/@fs/C:/agentc2/src/new%20file.js', path.win32, windowsRoot), windowsFile);
+assert.equal(localFile(windowsFile, path.win32, windowsRoot), windowsFile);
+assert.equal(localFile('https://example.test/assets/app%20file.js', path.win32, windowsRoot), 'C:\\agentc2\\dist\\assets\\app file.js');
 assert.match(evaluate('bad', { ...record, branchMap: { 0: {} } }, null).join(), /Invalid branch/);
 assert.match(evaluate('bad', { ...record, b: { 0: [] } }, null).join(), /Invalid branch/);
 assert.match(evaluate('bad', { ...record, s: null }, null).join(), /Invalid source/);
@@ -100,23 +99,13 @@ assert.equal(baseline({ release: false, run: (args) => { assert.equal(args[1], '
     assert.ok(await convertBrowser([{ url: `https://example.test/@fs${path.join(cwd, 'src/new.js')}`, source: 'module.exports = 1;\n', functions }], cwd));
     const nativeReport = await convertBrowser([{ url: path.join(cwd, 'src/new.js'), source: 'module.exports = 1;\n', functions }, { url: 'data:text/plain,fixture', source: 'module.exports = 1;\n', functions }], cwd);
     assert.ok(nativeReport[path.join(cwd, 'src/new.js')]);
-    assert.equal(Object.keys(nativeReport).length, 1);
-    assert.equal(Object.keys(await convertBrowser([{ url: 'file:///outside.js' }, { url: 'https://example.test/@fs/outside.js', source: 'module.exports = 1;\n', functions }, { url: 'https://example.test/node_modules/x.js' }, { url: 'https://example.test/logo.png' }], cwd)).length, 0);
-    const traversalCwd = path.join(cwd, 'repo');
-    fs.mkdirSync(traversalCwd);
-    fs.writeFileSync(path.join(cwd, 'outside.js'), 'module.exports = 1;\n');
-    const traversalUrl = `https://example.test/@fs${traversalCwd}/%2E%2E%2Foutside.js`;
-    assert.equal(Object.keys(await convertBrowser([{ url: traversalUrl, source: 'module.exports = 1;\n', functions }], traversalCwd)).length, 0);
-    for (const target of [`src/${path.basename(cwd)}.js`, `coverage/browser/${path.basename(cwd)}.js`]) {
-      const fallback = path.join(traversalCwd, target);
-      fs.mkdirSync(path.dirname(fallback), { recursive: true });
-      fs.writeFileSync(fallback, 'module.exports = 1;\n');
-      // The initial path is /<target> (missing), while the dist fallback is
-      // <traversalCwd>/<target> (present). Neither may be reached through @fs.
-      assert.equal(fs.existsSync(path.resolve(`/${target}`)), false);
-      const url = `https://example.test/@fs/tmp/repo/${'%2E%2E%2F'.repeat(4)}${target}`;
-      assert.equal(Object.keys(await convertBrowser([{ url, source: 'module.exports = 1;\n', functions }], traversalCwd)).length, 0, 'Outside @fs mappings must not use the dist fallback');
-    }
+    assert.equal(Object.keys(await convertBrowser([{ url: 'file:///outside.js' }, { url: 'https://example.test/@fs/outside.js' }, { url: 'https://example.test/node_modules/x.js' }, { url: 'https://example.test/logo.png' }, { url: 'not a url', source: 'module.exports = 1;\n', functions: [] }], cwd)).length, 0);
+    const traversalUrl = `https://example.test/@fs${cwd}/%2E%2E%2Foutside.js`;
+    assert.equal(Object.keys(await convertBrowser([{ url: traversalUrl, source: 'module.exports = 1;\n', functions }], cwd)).length, 0);
+    // A malformed percent encoding must be skipped like the guarded resolver
+    // does, never abort collection with a URIError before the resolver runs.
+    const malformedUrl = 'https://example.test/@fs/C:/agentc2/src/%E0%A4%A.js';
+    assert.equal(Object.keys(await convertBrowser([{ url: malformedUrl, source: 'module.exports = 1;\n', functions }], cwd)).length, 0);
     await assert.rejects(convertBrowser([{ url: 'https://example.test/src/new.js' }], cwd), /Missing browser/);
     const nodeDir = path.join(cwd, 'coverage/node');
     fs.mkdirSync(nodeDir);

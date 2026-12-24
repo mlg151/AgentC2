@@ -28,7 +28,7 @@ class Worktrees(unittest.TestCase):
         (self.repo / "README.md").write_text("fixture\n")
         git("add", "README.md")
         git("commit", "-qm", "Base")
-        source = (Path(__file__).resolve().parents[1] / "electron")
+        source = (Path(__file__).resolve().parents[1] / "workers")
         self.scope = {"__name__": "worktree_fixture"}
         exec_sources(self.scope, *(source / name for name in ("worktrees.py", "provider_telemetry.py", "remote.py")))
         self.scope["WORKTREE_ROOT"] = self.root / "owned"

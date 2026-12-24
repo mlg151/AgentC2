@@ -22,7 +22,7 @@ class CleanupBoundaries(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.home = Path(self.temp.name)
         self.scope = {"__name__": "history_boundary_fixture"}
-        exec_sources(self.scope, *(ROOT / "electron" / name for name in ("antigravity-cleanup.py", "session-cleanup.py", "remote.py")))
+        exec_sources(self.scope, *(ROOT / "workers" / name for name in ("antigravity-cleanup.py", "session-cleanup.py", "remote.py")))
         self.scope.update(HOME=self.home, run=lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0, "delete --force", ""))
         environment = patch.dict(os.environ, {"CODEX_HOME": str(self.home / ".codex"), "CODEX_SQLITE_HOME": str(self.home / ".codex")})
         environment.start()
