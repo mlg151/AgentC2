@@ -18,39 +18,39 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
+// Exercise the actual request/response callbacks without opening a socket
+// or provisioning a credential on a test machine.
+internal class TestSocket : WebSocket {
+    val sent = mutableListOf<JSONObject>()
+    override fun request() = Request.Builder().url("https://fixture.invalid/").build()
+    override fun queueSize() = 0L
+    override fun send(text: String): Boolean = sent.add(JSONObject(text))
+    override fun send(bytes: ByteString) = error("Unexpected binary request")
+    override fun close(code: Int, reason: String?) = true
+    override fun cancel() {}
+
+    fun reply(client: CompanionModel, method: String, result: Any) {
+        val request = sent.removeAt(sent.indexOfFirst { it.getString("method") == method })
+        client.receive(obj("id" to request.getString("id"), "result" to result))
+    }
+}
+
+internal fun attachSocket(client: CompanionModel): TestSocket {
+    val wire = TestSocket()
+    CompanionModel::class.java.getDeclaredField("socket").apply {
+        isAccessible = true
+        set(client, wire)
+    }
+    client.address = "https://desk.tail.ts.net:443"
+    client.connected = true
+    return wire
+}
+
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29, 33, 36])
 class NativeProtocolTest {
     private val origin = "https://desk.tail.ts.net:443"
     private val model by lazy { CompanionModel(RuntimeEnvironment.getApplication()) }
-
-    // Exercise the actual request/response callbacks without opening a socket
-    // or provisioning a credential on a test machine.
-    private class TestSocket : WebSocket {
-        val sent = mutableListOf<JSONObject>()
-        override fun request() = Request.Builder().url("https://fixture.invalid/").build()
-        override fun queueSize() = 0L
-        override fun send(text: String): Boolean = sent.add(JSONObject(text))
-        override fun send(bytes: ByteString) = error("Unexpected binary request")
-        override fun close(code: Int, reason: String?) = true
-        override fun cancel() {}
-
-        fun reply(client: CompanionModel, method: String, result: Any) {
-            val request = sent.removeAt(sent.indexOfFirst { it.getString("method") == method })
-            client.receive(obj("id" to request.getString("id"), "result" to result))
-        }
-    }
-
-    private fun attachSocket(client: CompanionModel): TestSocket {
-        val wire = TestSocket()
-        CompanionModel::class.java.getDeclaredField("socket").apply {
-            isAccessible = true
-            set(client, wire)
-        }
-        client.address = origin
-        client.connected = true
-        return wire
-    }
 
     @Test fun pendingChatReceiptSurvivesClientRestartWithoutReplay() {
         val row = obj("key" to "desk/tmux:build", "hostId" to "desk", "transport" to "chat",

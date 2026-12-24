@@ -271,6 +271,76 @@ async function updates() {
   assert.ok(detached);
 }
 
+async function schedules() {
+  const job = { id: 'nightly', name: 'Nightly', hostId, presetId: 'review', enabled: true,
+    prompt: 'Check the build', schedule: { type: 'interval', minutes: 60 } };
+  const run = { id: 'run-1', jobName: 'Nightly', hostId, provider: 'codex', startedAt: 1, status: 'uncertain',
+    exitCode: null, durationMs: null, retryBlocked: true, sessionKey: session.key, error: 'No receipt' };
+  const saved = [], opened = [], retries = [];
+  const props = { sessions: [session], settings: { ...settings, scheduledJobs: [job] },
+    onSave: async value => saved.push(value), onOpenOutput: key => opened.push(key) };
+  const api = {
+    scheduledRuns: async () => [run],
+    scheduledRetry: async id => {
+      retries.push(id);
+      return [{ ...run, status: 'completed', exitCode: 0, durationMs: 2500, retryBlocked: false, error: '' }];
+    },
+  };
+  const view = dialog('ScheduledJobsDialog', props, api, {
+    modules: { '../companion/identifier': { randomIdentifier: () => 'extra' } },
+  });
+  await view.flush();
+  assert.match(view.body(), /No receipt/);
+  await view.click('Open session output');
+  assert.deepEqual(opened, [session.key]);
+  await view.click('Reconcile / retry');
+  assert.deepEqual(retries, [run.id]);
+  assert.match(view.body(), /2.5s/);
+  assert.doesNotMatch(view.body(), /Reconcile \/ retry/);
+  await view.click('Add scheduled job');
+  view.change('Job name', 'Morning');
+  view.change('Host', hostId);
+  view.change('Preset', 'review');
+  view.change('Interval minutes', '15');
+  view.change('Schedule type', 'cron');
+  view.change('Cron expression', '0 8 * * *');
+  view.change('Prompt', 'Review the results');
+  view.change('Enabled', false);
+  await view.click('Save schedules');
+  assert.deepEqual(saved[0].scheduledJobs, [job, { ...job, id: 'extra', name: 'Morning', prompt: 'Review the results',
+    enabled: false, schedule: { type: 'cron', expression: '0 8 * * *' } }]);
+  view.change('Schedule type', 'interval');
+  await view.click('Remove job');
+  view.change('Saved job', job.id);
+  await view.click('Save schedules');
+  assert.deepEqual(saved[1].scheduledJobs, [job]);
+  await view.click('Refresh history');
+  await view.click('Remove job');
+  assert.match(view.body(), /Add a scheduled job to define/);
+  view.close();
+
+  const chat = { ...session, transport: 'chat', chatSessionId: 'chat-1' };
+  const fallback = dialog('ScheduledJobsDialog', { ...props, sessions: [chat] }, {
+    scheduledRuns: api.scheduledRuns, scheduledReconcile: async () => [],
+  });
+  await fallback.flush();
+  await fallback.click('Open session output');
+  assert.deepEqual(opened, [session.key, chat.key]);
+  await fallback.click('Reconcile / retry');
+  assert.match(fallback.body(), /no retry was requested/);
+  assert.deepEqual(retries, [run.id]);
+  fallback.close();
+
+  const unavailable = dialog('ScheduledJobsDialog', { ...props, settings, onSave: async () => { throw Error('Conflict'); } }, {},
+    { modules: { '../companion/identifier': { randomIdentifier: () => 'new' } } });
+  await unavailable.flush();
+  assert.match(unavailable.body(), /desktop app to read/);
+  await unavailable.click('Add scheduled job');
+  await unavailable.click('Save schedules');
+  assert.match(unavailable.body(), /Conflict/);
+  unavailable.close();
+}
+
 async function overwatch() {
   const sessions = Array.from({ length: 18 }, (_, i) => ({
     ...session, key: 'host/tmux:unit-' + i, title: 'Unit ' + i,
@@ -374,7 +444,7 @@ async function chat() {
 }
 
 (async () => {
-  for (const test of [missions, diff, cleanup, flash, handoff, updates, overwatch, chat]) {
+  for (const test of [missions, diff, cleanup, flash, handoff, updates, schedules, overwatch, chat]) {
     await test();
     console.log('PASS companion ' + test.name);
   }

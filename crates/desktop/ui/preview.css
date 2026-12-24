@@ -477,6 +477,10 @@ main > .telemetry-drawer { max-height: 35dvh; overflow-y: auto; }
 .session-tool-shelf > details[open] { max-height: 40dvh; overflow: auto; }
 #desktop-onboarding { box-sizing: border-box; width: min(42rem, 94vw); max-height: 90dvh; overflow: auto; padding: 1.3rem; border: 1px solid #42546a; background: #111c2a; color: #dbe7f5; }
 #desktop-onboarding label { display: block; margin-block: .6rem; }
+#desktop-onboarding [data-role=manual] { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem; }
+#desktop-onboarding [data-role=hosts] { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr)); gap: .4rem; margin-block: .75rem; }
+#desktop-onboarding [data-role=hosts] label { margin: 0; overflow-wrap: anywhere; }
+#desktop-onboarding .dialog-actions { position: sticky; bottom: 0; flex-wrap: wrap; background: #111c2a; }
 #desktop-onboarding :is(input, button) { padding: .45rem; color: inherit; background: #0b1119; border: 1px solid #42546a; }
 #desktop-onboarding .form-error { color: #ffadad; }
 #desktop-onboarding [data-action=finish] { background: #35def4; color: #08141e; }

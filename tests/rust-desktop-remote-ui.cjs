@@ -143,6 +143,7 @@ async function checkSituationRoom(page, origin, output) {
   await button('Mission board').click();
   const board = page.getByRole('dialog', { name: 'Mission board' });
   await board.waitFor();
+  await page.screenshot({ path: path.join(output, 'mission-over-diff.png') });
   await page.keyboard.press('Escape');
   await board.waitFor({ state: 'hidden', timeout: 2000 });
   assert.ok(await button('Mission board').evaluate(node => node === document.activeElement));
@@ -152,6 +153,7 @@ async function checkSituationRoom(page, origin, output) {
   assert.ok(await terminal('B').evaluate(node => node === document.activeElement));
   assert.deepEqual(await page.evaluate(() => window.room.attached), attachments);
   assert.deepEqual(await page.evaluate(() => window.room.input), []);
+  await page.screenshot({ path: path.join(output, 'overlay-focus-restored.png') });
   await terminal('A').focus();
   const paneA = page.locator('.session-pane[aria-label^="Pane A"]');
   assert.equal(await button('alpha').getAttribute('aria-current'), 'true');
@@ -221,6 +223,13 @@ async function checkSituationRoom(page, origin, output) {
   await page.setViewportSize({width:1000,height:650});
   await page.screenshot({path: path.join(output,'settings-hosts.png')});
   const save = settings.getByRole('button', { name: 'Save the workspace settings' });
+  const port = settings.locator('#host-0-port');
+  await port.fill('65536');
+  await save.click();
+  assert.equal(await port.evaluate(input => input.validity.rangeOverflow), true);
+  assert.equal(await page.evaluate(() => window.room.saves), 0);
+  await port.fill('1');
+  await settings.locator('#host-0-target').fill('127.0.0.1');
   for (const [index, value] of ['Edited host', 'Renamed host'].entries()) {
     await name.fill(value);
     await save.click();
@@ -233,6 +242,8 @@ async function checkSituationRoom(page, origin, output) {
   await page.reload();
   await button('Settings').click();
   assert.equal(await name.inputValue(), 'Renamed host');
+  assert.equal(await port.inputValue(), '1');
+  await page.screenshot({ path: path.join(output, 'settings-restored.png') });
   await page.evaluate(() => {
     const settings = JSON.parse(localStorage.getItem('settings'));
     settings.hosts[0].name = 'Peer edit';
@@ -267,6 +278,10 @@ async function checkSituationRoom(page, origin, output) {
   assert.deepEqual(await page.evaluate(() => window.room.probes.at(-1)), ['local', 'user@fixture']);
   await setup.getByRole('button', { name: 'Save and finish' }).click();
   await setup.getByText(/Choose verified hosts/).waitFor();
+  assert.ok(await setup.evaluate(dialog => {
+    const actions = dialog.querySelector('.dialog-actions').getBoundingClientRect();
+    return actions.bottom <= dialog.getBoundingClientRect().bottom && actions.right <= dialog.getBoundingClientRect().right;
+  }), 'Setup actions must remain visible with multiple discovered hosts');
   await page.screenshot({path: path.join(output, 'setup.png')});
   await setup.getByRole('button', { name: 'Skip for now' }).click();
   await setup.waitFor({state:'hidden'});

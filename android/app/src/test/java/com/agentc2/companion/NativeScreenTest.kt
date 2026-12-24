@@ -4,6 +4,8 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
 import org.json.JSONArray
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -26,6 +28,92 @@ class NativeScreenTest {
         java.io.File(directory, "$name.png").outputStream().use {
             image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
         }
+    }
+
+    @Test fun terminalToolsKeepRequestsScopedToTheObservedHost() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.selected = obj("id" to "alpha", "key" to "build/tmux:alpha", "hostId" to "build",
+                "hostName" to "Build", "title" to "alpha", "worktreeOperation" to "1".repeat(32))
+            model.handle = "observer"
+            model.bootstrap = obj("capabilities" to JSONArray(listOf("metadata:read", "metadata:update",
+                "tunnel:list", "tunnel:open", "flash:list", "flash:decide", "diff:files")))
+            attachSocket(model)
+        }
+        fun tap(label: String) = compose.onNodeWithText(label).performScrollTo().performClick()
+        fun reply(method: String, result: Any) = compose.runOnIdle { wire.reply(model, method, result) }
+        compose.onNodeWithText("Tools").performClick()
+        tap("Notes & project")
+        reply("metadata:read", obj("notes" to "Test notes", "project" to "Release"))
+        compose.onNodeWithText("Test notes").performScrollTo().performTextReplacement("Updated notes")
+        tap("Save notes")
+        compose.runOnIdle {
+            val args = wire.sent.single { it.getString("method") == "metadata:update" }.getJSONArray("args")
+            assertEquals("build/tmux:alpha", args.getString(0))
+            assertEquals("Updated notes", args.getJSONObject(1).getString("notes"))
+        }
+        reply("metadata:update", obj())
+        tap("Development previews")
+        reply("tunnel:list", JSONArray().put(obj("url" to "http://localhost:5173")))
+        tap("Open http://localhost:5173 in browser")
+        reply("tunnel:open", "https://other.tail.ts.net:8443")
+        compose.runOnIdle { assertEquals("Invalid isolated preview address.", model.status) }
+        tap("Changed files")
+        reply("diff:files", JSONArray().put(obj("id" to "file-1", "path" to "src/main.rs")))
+        tap("src/main.rs")
+        reply("diff:detail", obj("summary" to "one change"))
+        compose.runOnIdle { assertTrue(model.detail.contains("one change")) }
+        tap("Flash Traffic")
+        reply("flash:list", JSONArray(listOf("other", "build").map { host ->
+            obj("hostId" to host, "name" to "alpha", "state" to "pending", "connected" to true,
+                "id" to "request-$host", "tool" to "test", "action" to "review")
+        }))
+        compose.onNodeWithText("Take control to respond.").assertExists()
+        compose.onNodeWithText("allow").assertIsNotEnabled()
+        compose.onNodeWithText("Take control").performClick()
+        reply("terminal:take", obj("canControl" to true))
+        tap("deny")
+        compose.onNodeWithText("Cancel").performClick()
+        compose.runOnIdle { assertTrue(wire.sent.none { it.getString("method") == "flash:decide" }) }
+        tap("deny")
+        compose.onNodeWithText("Confirm").performClick()
+        compose.runOnIdle {
+            val decision = wire.sent.single { it.getString("method") == "flash:decide" }
+                .getJSONArray("args").getJSONObject(0)
+            assertEquals("request-build", decision.getString("id"))
+            assertEquals("deny", decision.getString("decision"))
+        }
+        reply("flash:decide", obj())
+        compose.onNodeWithText("deny").assertDoesNotExist()
+    }
+
+    @Test fun pendingChatApprovalNeedsConfirmationAndRetainsTheReceipt() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.selected = obj("key" to "desk/tmux:chat", "transport" to "chat", "chatSessionId" to "chat")
+            model.handle = "chat-handle"
+            model.control = true
+            model.requests = listOf(obj("type" to "approval.requested", "state" to "pending",
+                "requestId" to "review-1", "data" to obj("action" to "Check", "detail" to "Run the tests")))
+            attachSocket(model)
+        }
+        compose.onNodeWithText("deny").performScrollTo().performClick()
+        compose.runOnIdle { assertTrue(wire.sent.none { it.getString("method") == "chat:submit" }) }
+        compose.onNodeWithText("Confirm").performClick()
+        compose.runOnIdle {
+            val submission = wire.sent.single { it.getString("method") == "chat:submit" }
+                .getJSONArray("args").getJSONObject(1)
+            val payload = submission.getJSONObject("payload")
+            assertEquals("review-1", payload.getString("requestId"))
+            assertEquals("deny", payload.getString("decision"))
+            wire.reply(model, "chat:submit", obj("commandId" to submission.getString("commandId"),
+                "sessionId" to "chat", "state" to "accepted"))
+        }
+        compose.onNodeWithText("deny").assertIsNotEnabled()
+        compose.onNodeWithText("Check command receipt").performClick()
+        compose.runOnIdle { assertEquals(1, wire.sent.count { it.getString("method") == "chat:receipt" }) }
     }
 
     @Test fun sessionToolsShowOnlyAdvertisedActionsAndKeepObserversReadOnly() {

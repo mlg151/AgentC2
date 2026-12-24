@@ -82,7 +82,7 @@ assert.equal(android.find(step => step.with?.name === 'Android-coverage').if, 'a
 assert.match(workflow.jobs['companion-coverage'].if, /!cancelled\(\).*needs.android.result != 'skipped'/);
 assert.equal(workflow.jobs['companion-coverage']['continue-on-error'], undefined);
 const nsisProbe = fs.readFileSync(path.join(__dirname, '../.github/scripts/test-rust-nsis.ps1'), 'utf8');
-assert.match(nsisProbe, /'Session type'[\s\S]+Value -ne 'Shell'[\s\S]+SetFocus\(\)[\s\S]+SendWait\('\{DOWN\}'\)[\s\S]+Wait-WorkspaceElement \$window 'Launch provider'[\s\S]+Value -ne 'New agent'/);
+assert.match(nsisProbe, /'Session type'.*::ComboBox[\s\S]+· Shell ·[\s\S]+SetFocus\(\)[\s\S]+SendWait\('\{DOWN\}'\)[\s\S]+Wait-WorkspaceElement \$window 'Launch provider'[\s\S]+Wait-WorkspaceElement \$window 'Starting instructions'/);
 const manualBuild = android.find((step) => step.run === './gradlew --no-daemon assembleDebug');
 const manualApk = android.find((step) => step.with?.name === 'Android-development' && step.if === "github.event_name == 'workflow_dispatch'");
 assert.ok(manualBuild && manualApk, 'Manual test builds must retain a debug APK even if device tests fail');

@@ -30,9 +30,14 @@ function Save-DesktopScreenshot([string]$path) {
   } finally { $image.Dispose() }
 }
 
-function Wait-WorkspaceElement([IntPtr]$window, [string]$name) {
+function Wait-WorkspaceElement([IntPtr]$window, [string]$name, $controlType = $null) {
   $condition = [System.Windows.Automation.PropertyCondition]::new(
     [System.Windows.Automation.AutomationElement]::NameProperty, $name)
+  if ($controlType) {
+    $role = [System.Windows.Automation.PropertyCondition]::new(
+      [System.Windows.Automation.AutomationElement]::ControlTypeProperty, $controlType)
+    $condition = [System.Windows.Automation.AndCondition]::new($condition, $role)
+  }
   $deadline = [DateTime]::UtcNow.AddSeconds(20)
   do {
     $root = [System.Windows.Automation.AutomationElement]::FromHandle($window)
@@ -95,9 +100,11 @@ function Assert-InstalledWorkspace([string]$executable, [string]$evidence) {
     $close.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     $create = Wait-WorkspaceElement $window 'Create session'
     $create.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-    $type = Wait-WorkspaceElement $window 'Session type'
-    $value = $type.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-    if ($value.Current.Value -ne 'Shell') { throw "Unexpected default session type: $($value.Current.Value)" }
+    # WebView2 exposes both the label and the combo as "Session type".
+    # Its select need not support ValuePattern. Verify the rendered summary
+    # and the mode-specific fields while driving the actual keyboard control.
+    $type = Wait-WorkspaceElement $window 'Session type' ([System.Windows.Automation.ControlType]::ComboBox)
+    $null = Wait-WorkspaceElement $window 'Primary fixture · host default directory · Shell · shared directory'
     $providerName = [System.Windows.Automation.PropertyCondition]::new(
       [System.Windows.Automation.AutomationElement]::NameProperty, 'Launch provider')
     foreach ($provider in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $providerName)) {
@@ -107,7 +114,8 @@ function Assert-InstalledWorkspace([string]$executable, [string]$evidence) {
     $type.SetFocus()
     [System.Windows.Forms.SendKeys]::SendWait('{DOWN}')
     $null = Wait-WorkspaceElement $window 'Launch provider'
-    if ($value.Current.Value -ne 'New agent') { throw "Expected New agent, got $($value.Current.Value)" }
+    # Starting instructions are unique to New agent, unlike Launch provider.
+    $null = Wait-WorkspaceElement $window 'Starting instructions'
     Save-DesktopScreenshot (Join-Path $evidence 'normal-startup-launch.png')
     'PASS Windows NSIS opens the Situation Room, host settings, and provider launch with no launch arguments'
   } catch {
