@@ -20,6 +20,7 @@ process.on('exit', (code) => {
   let takeControl;
   let takeClick;
   let takes = 0;
+  let terminal;
   const button = { addEventListener(type, fn) { assert.equal(type, 'click'); takeClick = fn; }, remove() {} };
   const toolbar = { append(node) { takeControl = node; } };
   const container = {
@@ -48,6 +49,7 @@ process.on('exit', (code) => {
       disconnect() {}
     },
     Terminal: class {
+      constructor() { terminal = this; }
       element = { style: {} };
       options = {};
       loadAddon() {}
@@ -180,6 +182,27 @@ process.on('exit', (code) => {
   poll.resolve({ ready: true, events: [{ type: 'output', sequence: 17, bytes: [66] }] });
   await flush();
   assert.equal(scrolls, 1, 'catching up after startup must preserve the current scroll position');
+
+  // A delayed native event must not overwrite a newer container fit.
+  proposal = { cols: 80, rows: 3 };
+  notify();
+  await paint();
+  const staleCall = calls.at(-1);
+  proposal = { cols: 80, rows: 12 };
+  notify();
+  await paint();
+  staleCall.resolve();
+  await flush();
+  await paint();
+  assert.deepEqual([calls.at(-1).cols, calls.at(-1).rows], [80, 12]);
+  poll.resolve({ ready: true, events: [{ type: 'resize', cols: 80, rows: 3 }] });
+  await flush();
+  assert.equal(terminal.rows, 12, 'stale native resize event must not clip xterm');
+  calls.at(-1).resolve();
+  await flush();
+  poll.resolve({ ready: true, events: [{ type: 'resize', cols: 80, rows: 3 }] });
+  await flush();
+  assert.equal(terminal.rows, 12, 'delayed stale event must not clip xterm after invoke');
 
   controller.abort();
   poll.resolve({ ready: true, events: [] });
