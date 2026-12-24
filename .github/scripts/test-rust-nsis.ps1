@@ -307,7 +307,9 @@ time.sleep(120)
     [PreviewWindow]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
     [PreviewWindow]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
     [PreviewWindow]::Focus($window) | Tee-Object -Append -FilePath (Join-Path $evidence 'input-focus.txt')
-    [System.Windows.Forms.SendKeys]::SendWait('AGENTC2{ENTER}')
+    # Hold Shift for the letters as a group. Toggling it per keystroke can
+    # deliver a lowercase letter to WebView2 even with uninterrupted focus.
+    [System.Windows.Forms.SendKeys]::SendWait('+(agentc)2{ENTER}')
     [PreviewWindow]::Focus($window) | Tee-Object -Append -FilePath (Join-Path $evidence 'input-focus.txt')
   } finally { [System.Windows.Forms.Cursor]::Position = $originalCursor }
   $deadline = [DateTime]::UtcNow.AddSeconds(15)

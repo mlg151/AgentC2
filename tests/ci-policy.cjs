@@ -82,6 +82,8 @@ assert.equal(android.find(step => step.with?.name === 'Android-coverage').if, 'a
 assert.match(workflow.jobs['companion-coverage'].if, /!cancelled\(\).*needs.android.result != 'skipped'/);
 assert.equal(workflow.jobs['companion-coverage']['continue-on-error'], undefined);
 const nsisProbe = fs.readFileSync(path.join(__dirname, '../.github/scripts/test-rust-nsis.ps1'), 'utf8');
+assert.ok(nsisProbe.includes("SendWait('+(agentc)2{ENTER}')") && nsisProbe.includes("-cnotcontains 'RECEIVED AGENTC2'"),
+  'Hold Shift through the alphabetic token and require an exact case-sensitive WSL round trip');
 assert.match(nsisProbe, /'Session type'.*::ComboBox[\s\S]+· Shell ·[\s\S]+SetFocus\(\)[\s\S]+SendWait\('\{DOWN\}'\)[\s\S]+Wait-WorkspaceElement \$window 'Launch provider'[\s\S]+Wait-WorkspaceElement \$window 'Starting instructions'/);
 const manualBuild = android.find((step) => step.run === './gradlew --no-daemon assembleDebug');
 const manualApk = android.find((step) => step.with?.name === 'Android-development' && step.if === "github.event_name == 'workflow_dispatch'");
