@@ -1,6 +1,7 @@
 package com.agentc2.companion
 
 import okhttp3.*
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.json.JSONObject
@@ -22,6 +23,39 @@ class NativeGatewayTest {
         override fun read(origin: String) = values[origin]
         override fun save(origin: String, cookie: String) { values[origin] = cookie }
         override fun forget(origin: String) { values.remove(origin) }
+    }
+
+    @Test fun secureInvitationsRejectBadCookiesAndKeepPairingUntilLogoutIsConfirmed() {
+        val origin = "https://desk.tail.ts.net:443"
+        val requests = mutableListOf<Request>()
+        var code = 403
+        var cookie = "agenthq-tailnet=wrong"
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            requests.add(request)
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(code).message("Fixture")
+                .addHeader("Set-Cookie", cookie).body("".toResponseBody()).build()
+        }.build()
+        val gateway = Gateway(credentials, ConnectionPolicy.parse("$origin/#pair=invite")!!, client)
+        gateway.logout()
+        assertThrows(IllegalArgumentException::class.java) { gateway.socket(object : WebSocketListener() {}) }
+        assertTrue(requests.isEmpty())
+        assertThrows(IllegalStateException::class.java) { gateway.pair() }
+        code = 200
+        assertThrows(NoSuchElementException::class.java) { gateway.pair() }
+        cookie = "__Host-agenthq="
+        assertThrows(IllegalArgumentException::class.java) { gateway.pair() }
+        assertNull(credentials.read(origin))
+        cookie = "__Host-agenthq=fixture; Secure; HttpOnly"
+        gateway.pair()
+        assertTrue(requests.all { it.header("Origin") == "https://desk.tail.ts.net" && it.header("Cookie") == null })
+        code = 503
+        assertThrows(IllegalStateException::class.java) { gateway.logout() }
+        assertEquals("__Host-agenthq=fixture", credentials.read(origin))
+        code = 401
+        gateway.logout()
+        assertEquals("__Host-agenthq=fixture", requests.last().header("Cookie"))
+        assertNull(credentials.read(origin))
     }
 
     @Test fun invitationControlAndAlertsUseOnlyAuthenticatedApiEndpoints() {

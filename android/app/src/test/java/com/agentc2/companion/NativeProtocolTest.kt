@@ -254,4 +254,17 @@ class NativeProtocolTest {
         screen.write("\u001b[3J\u001b[H\u001b]8;secret\u001b\\done")
         assertEquals("done", screen.render())
     }
+
+    @Test fun handlesSplitControlStringsAccentsWideWrapAndAlternateBuffer() {
+        val screen = TerminalScreen(5, 3)
+        screen.write("Cafe\u0301\u001b[31m\u001b]title")
+        screen.write(" hidden\u0007界\u007f")
+        assertEquals("Cafe\u0301\n界", screen.render())
+        screen.write("\u001b[?47h1\r\n2\r\n3\r\n4")
+        assertEquals("2\n3\n4", screen.render())
+        screen.write("\u001b[?47l\u001b[?25h\u001b[1;2f\u001b[1K")
+        assertEquals("  fe\u0301\n界", screen.render())
+        screen.write("\u001b[H\u001b[0J\u001b[?1047h한😀\u001b[?1047l")
+        assertEquals("", screen.render())
+    }
 }

@@ -88,6 +88,41 @@ class NativeScreenTest {
         compose.onNodeWithText("deny").assertDoesNotExist()
     }
 
+    @Test fun chatQuestionRequiresConfirmationAndPreservesRequestIdentity() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.selected = obj("key" to "desk/tmux:chat", "transport" to "chat", "chatSessionId" to "chat")
+            model.handle = "chat-handle"
+            model.control = true
+            val question = obj("id" to "tests", "question" to "Which tests?", "multiple" to true,
+                "options" to JSONArray(listOf("Unit", "Device")))
+            model.requests = listOf(obj("type" to "question.requested", "state" to "pending",
+                "requestId" to "review-2", "turnId" to "turn", "itemId" to "item",
+                "data" to obj("questions" to JSONArray().put(question))))
+            attachSocket(model)
+        }
+        compose.onNodeWithText("Which tests?").assertExists()
+        val choices = compose.onAllNodes(isToggleable())
+        choices[0].performScrollTo().performClick()
+        choices[1].performScrollTo().performClick()
+        choices[0].performScrollTo().performClick()
+        compose.onNodeWithText("Written response").performScrollTo().performTextInput("  Emulator  ")
+        compose.onNodeWithText("Submit answers").performScrollTo().performClick()
+        compose.runOnIdle { assertTrue(wire.sent.none { it.getString("method") == "chat:submit" }) }
+        compose.onNodeWithText("Confirm").performClick()
+        compose.runOnIdle {
+            val payload = wire.sent.single { it.getString("method") == "chat:submit" }
+                .getJSONArray("args").getJSONObject(1).getJSONObject("payload")
+            assertEquals("review-2", payload.getString("requestId"))
+            assertEquals("turn", payload.getString("turnId"))
+            assertEquals("item", payload.getString("itemId"))
+            val answer = payload.getJSONArray("answers").getJSONObject(0)
+            assertEquals("tests", answer.getString("questionId"))
+            assertEquals(JSONArray(listOf("Device", "Emulator")).toString(), answer.getJSONArray("answers").toString())
+        }
+    }
+
     @Test fun pendingChatApprovalNeedsConfirmationAndRetainsTheReceipt() {
         val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
         val wire = compose.runOnIdle {

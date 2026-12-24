@@ -28,6 +28,20 @@ try {
   fs.writeFileSync(appimage, 'appimage');
   fs.writeFileSync(deb, 'deb');
   fs.writeFileSync(path.join(directory, 'README.txt'), 'skip unrelated files');
+  // Exercise the successful CLI summary with a disposable process and no real keyring.
+  const signed = spawnSync(process.execPath, ['-e', `
+    const assert = require('node:assert/strict');
+    const { mock } = require('node:test');
+    const gpg = mock.method(require('node:child_process'), 'spawnSync', (file, args, options) => {
+      assert.equal(file, 'gpg');
+      assert.equal(options.env.LINUX_GPG_PRIVATE_KEY, undefined);
+      return { status: 0 };
+    });
+    process.exitCode = require(process.argv[1]).main([process.argv[2]]);
+    assert.equal(gpg.mock.callCount(), 5);
+  `, cli, directory], { env: { ...env, LINUX_GPG_PRIVATE_KEY: 'fixture' }, encoding: 'utf8' });
+  assert.equal(signed.status, 0, signed.stderr);
+  assert.match(signed.stdout, /Verified detached signatures for 2 Linux packages/);
   for (const [failure, reason] of [
     [{ error: Error('missing gpg') }, /missing gpg/],
     [{ status: 1, stderr: 'bad signature' }, /bad signature/],

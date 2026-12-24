@@ -331,6 +331,45 @@ async function schedules() {
   assert.deepEqual(retries, [run.id]);
   fallback.close();
 
+  const chats = [];
+  for (const chatSessionId of ['chat-1', '', undefined]) {
+    const output = dialog('ScheduledJobsDialog', { ...props, sessions: [{ ...chat, chatSessionId }] }, {
+      scheduledRuns: api.scheduledRuns, openChat: async (...args) => chats.push(args),
+    });
+    await output.flush();
+    await output.click('Open session output');
+    if (!chatSessionId) assert.match(output.body(), /Chat session ID is unavailable/);
+    await output.click('Reconcile / retry');
+    assert.match(output.body(), /desktop app to retry/);
+    output.close();
+  }
+  assert.deepEqual(chats, [['chat-1', hostId]]);
+  assert.deepEqual(opened, [session.key, chat.key], 'a missing chat ID must never open a terminal');
+
+  let offline = true;
+  const interrupted = dialog('ScheduledJobsDialog', { ...props,
+    settings: { ...settings, hosts: [], presets: [], scheduledJobs: [] },
+  }, {
+    scheduledRuns: async () => {
+      if (offline) throw Error('History offline');
+      return [{ ...run, sessionKey: null }];
+    },
+    scheduledRetry: async () => { throw Error('Retry refused'); },
+  }, { modules: { '../companion/identifier': { randomIdentifier: () => 'without-host' } } });
+  await interrupted.flush();
+  assert.match(interrupted.body(), /History offline/);
+  offline = false;
+  await interrupted.click('Refresh history');
+  assert.match(interrupted.body(), /No session output/);
+  assert.equal(interrupted.button('Open session output').props.disabled, true);
+  await interrupted.click('Reconcile / retry');
+  assert.match(interrupted.body(), /Retry refused/);
+  await interrupted.click('Add scheduled job');
+  await interrupted.click('Save schedules');
+  assert.equal(saved.at(-1).scheduledJobs[0].hostId, '');
+  assert.equal(saved.at(-1).scheduledJobs[0].presetId, '');
+  interrupted.close();
+
   const unavailable = dialog('ScheduledJobsDialog', { ...props, settings, onSave: async () => { throw Error('Conflict'); } }, {},
     { modules: { '../companion/identifier': { randomIdentifier: () => 'new' } } });
   await unavailable.flush();

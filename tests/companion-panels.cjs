@@ -33,6 +33,8 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   const chat = phoneComponent('PhoneChat.tsx', chatProps, { modules: { '../chatClient': { companionChatApi: () => ({}) } } });
   assert.equal(chat.component('PhoneDevUrls').props.target, session.key); chat.render({ ...chatProps, capabilities: [] }); assert.deepEqual(chat.component('PhoneDevUrls').props.capabilities, []); chat.render(chatProps); chat.button('Resume').props.onClick(); assert.equal(resumed, 1);
   chat.render({ ...chatProps, session: { ...chatProps.session, stale: true }, connected: false }); assert.equal(chat.button('Resume').props.disabled, true);
+  chat.render({ ...chatProps, session: { ...chatProps.session, chatSessionId: '' } });
+  assert.match(chat.text(chat.tree), /Chat session ID unavailable/);
   chat.render({ ...chatProps, session: { ...chatProps.session, canResume: false, chatSessionId: undefined }, connected: true }); assert.equal(chat.all().some((node) => node.type === 'button'), false); chat.close();
   console.log('PASS phone retained history search, partial/error results, safe navigation, and isolated preview success/failure');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

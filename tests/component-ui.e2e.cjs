@@ -8,6 +8,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { phoneFixture } = require('./fixtures/companion-browser.cjs');
+const { startBrowserCoverage } = require('./fixtures/browser-coverage.cjs');
 const centcomDefaults = hostId => ({
   version: 1, hostId, provider: 'codex', model: 'gpt-6-astra', authority: 'gated', objective: '',
   triggers: { onSpecopsHalt: true, onLoopFault: true, onFlashTraffic: true, onUnitFailed: true,
@@ -298,6 +299,7 @@ async function projectOrders(page) {
 }
 
 (async () => {
+  let stopCoverage;
   try {
     fs.mkdirSync(directory, { recursive: true });
     // `strictPort: false` must be explicit: the repo config sets it true, and without
@@ -305,6 +307,7 @@ async function projectOrders(page) {
     server = await createServer({ root: path.resolve(__dirname, '..'), server: { port: 0, host: '127.0.0.1', strictPort: false } }); await server.listen();
     browser = await chromium.launch({ executablePath: process.env.AGENTC2_CHROMIUM || chromium.executablePath(), headless: true, args: ['--no-sandbox'] });
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } }); const page = await context.newPage();
+    stopCoverage = await startBrowserCoverage(page, 'component-ui');
     // Give cold Vite transforms the browser navigation budget, separate from UI assertions.
     page.setDefaultNavigationTimeout(30000);
     page.setDefaultTimeout(5000); page.on('pageerror', (error) => errors.push(error.message)); page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
@@ -316,5 +319,8 @@ async function projectOrders(page) {
     await page.setViewportSize({ width: 960, height: 800 }); await mount(page, 'settings', { settings: settings() }); await page.screenshot({ path: path.join(directory, 'settings-narrow.png') }); await close(page);
     assert.deepEqual(errors, []);
     console.log('PASS rendered scheduled jobs and settings persistence/error recovery, pairing/revocation, exact CENTCOM decisions/configuration/reset confirmation, focus restoration, and narrow layout');
-  } finally { await browser?.close(); await server?.close(); }
+  } finally {
+    try { await stopCoverage?.(); }
+    finally { await browser?.close(); await server?.close(); }
+  }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

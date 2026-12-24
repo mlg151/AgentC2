@@ -283,9 +283,15 @@ async function main() {
     return matches.length >= minimum && (last ? matches.at(-1) : matches[0]);
   });
   const revealMaintenance = async (window, label) => {
-    if (findText(window, label).length) return;
-    const more = findText(window, 'More')[0];
-    if (more) xdotool('mousemove', '--window', window, ...more, 'click', '1');
+    // A mapped Tauri window can still be loading WASM. Do not fall through
+    // to waiting for a hidden command before its disclosure has mounted.
+    await until(`toolbar for ${label}`, () => {
+      if (findText(window, label).length) return true;
+      const more = findText(window, 'More')[0];
+      if (!more) return false;
+      xdotool('mousemove', '--window', window, ...more, 'click', '1');
+      return true;
+    });
   };
   const click = async (window, text, last, minimum) => {
     if (['Remote access', 'Session cleanup'].includes(text)) {
