@@ -215,6 +215,7 @@ fn with_terminal<R: tauri::Runtime>(
             worktree_list,
             worktree_files,
             worktree_detail,
+            worktree_hunk,
             worktree_artifact,
             worktree_checkpoints,
             worktree_checkpoint_create,
@@ -627,6 +628,19 @@ async fn worktree_detail(
     worktree_ops::request(
         &preview,
         worktree_ops::Action::Detail,
+        worktree_payload(&payload)?,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn worktree_hunk(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
+    worktree_ops::request(
+        &preview,
+        worktree_ops::Action::Hunk,
         worktree_payload(&payload)?,
     )
     .await

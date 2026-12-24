@@ -98,6 +98,7 @@ fn main() {
             "worktree_list",
             "worktree_files",
             "worktree_detail",
+            "worktree_hunk",
             "worktree_artifact",
             "worktree_checkpoints",
             "worktree_checkpoint_create",

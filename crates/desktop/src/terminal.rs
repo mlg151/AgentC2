@@ -368,6 +368,14 @@ impl Preview {
         }
     }
 
+    pub(super) fn configured_route(&self, host: &str) -> Option<ConfiguredRoute> {
+        self.terminals.as_ref()?.desktop_route(host)
+    }
+
+    pub(super) fn has_configured_routes(&self) -> bool {
+        self.terminals.is_some()
+    }
+
     /// Route and home for a companion that must act without an attachment.
     pub(super) fn stop_target(&self) -> (Option<(String, u16)>, PathBuf) {
         (self.ssh.clone(), self.home.clone())
@@ -381,6 +389,10 @@ impl Preview {
         } else {
             self.for_attachment()
         }
+    }
+
+    pub(super) fn is_route_pinned(&self) -> bool {
+        self.route_pinned
     }
 
     /// The host the selected persistent chat worker targets: `None` is the
@@ -1948,7 +1960,9 @@ pub(super) async fn inventory(
         }
     };
     if qualify && let Some(registry) = &preview.terminals {
-        let (reachable, sessions) = registry.desktop_inventory(board).await?;
+        let (reachable, mut sessions) = registry.desktop_inventory(board).await?;
+        #[cfg(target_os = "linux")]
+        super::worktree_ops::enrich_fleet_inventory(registry, &mut sessions).await;
         observe(
             preview
                 .inventory_host()
@@ -1964,7 +1978,16 @@ pub(super) async fn inventory(
     if qualify && let Some(host) = preview.inventory_host() {
         qualify_inventory(&mut sessions, &host);
     }
-    Ok(serde_json::json!(sessions))
+    let mut rows = serde_json::to_value(sessions).map_err(|error| error.to_string())?;
+    #[cfg(target_os = "linux")]
+    if let Some(rows) = rows.as_array_mut() {
+        let host = preview.inventory_host();
+        let host = host
+            .as_deref()
+            .or_else(|| preview.selected_chat_host().is_none().then_some("local"));
+        super::worktree_ops::enrich_inventory(rows, preview.selected_chat_host(), host).await;
+    }
+    Ok(rows)
 }
 
 #[tauri::command]

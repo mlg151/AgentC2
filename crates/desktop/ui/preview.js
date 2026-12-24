@@ -70,6 +70,7 @@ window.agentc2Worktree = {
   list: () => invoke('worktree_list').then(JSON.stringify),
   files: (payload) => invoke('worktree_files', { payload }).then(JSON.stringify),
   detail: (payload) => invoke('worktree_detail', { payload }).then(JSON.stringify),
+  hunk: (payload) => invoke('worktree_hunk', { payload }).then(JSON.stringify),
   inspect: (payload) => invoke('worktree_artifact', { payload }).then(JSON.stringify),
   checkpoints: (payload) => invoke('worktree_checkpoints', { payload }).then(JSON.stringify),
   createCheckpoint: (payload) => invoke('worktree_checkpoint_create', { payload }).then(JSON.stringify),

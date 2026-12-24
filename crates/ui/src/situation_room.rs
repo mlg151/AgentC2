@@ -89,6 +89,79 @@ enum QuickKind {
     Panels,
 }
 
+fn pull_request_badge(pr: Option<&Value>) -> Option<(String, String, String, String)> {
+    let pr = pr?;
+    let url = pr["url"].as_str()?.to_owned();
+    let number = pr["number"].as_i64().filter(|number| *number > 0)?;
+    let checks = pr["statusCheckRollup"].as_array();
+    let mut failing = false;
+    let mut running = false;
+    let mut unknown = false;
+    let mut successful = false;
+    let mut all_success_or_neutral = true;
+    if pr["statusStale"].as_bool() == Some(true) {
+        unknown = true;
+    } else if let Some(checks) = checks {
+        if checks.is_empty() {
+            unknown = true;
+        }
+        for check in checks {
+            let state = check["state"].as_str();
+            let status = check["status"].as_str();
+            let conclusion = check["conclusion"].as_str();
+            if matches!(state, Some("FAILURE" | "ERROR" | "CANCELLED"))
+                || matches!(
+                    conclusion,
+                    Some(
+                        "FAILURE"
+                            | "ERROR"
+                            | "CANCELLED"
+                            | "TIMED_OUT"
+                            | "ACTION_REQUIRED"
+                            | "STARTUP_FAILURE"
+                    )
+                )
+            {
+                failing = true;
+            }
+            if matches!(state, Some("PENDING" | "EXPECTED"))
+                || matches!(status, Some("QUEUED" | "IN_PROGRESS" | "PENDING"))
+            {
+                running = true;
+            }
+            let success = state == Some("SUCCESS")
+                || (status == Some("COMPLETED") && conclusion == Some("SUCCESS"));
+            let neutral =
+                status == Some("COMPLETED") && matches!(conclusion, Some("SKIPPED" | "NEUTRAL"));
+            if success {
+                successful = true;
+            } else if !neutral {
+                all_success_or_neutral = false;
+                if !running && !failing {
+                    unknown = true;
+                }
+            }
+        }
+    } else {
+        unknown = true;
+    }
+    let (label, class) = if failing {
+        ("CI fail", "failing")
+    } else if running {
+        ("CI run", "running")
+    } else if successful && all_success_or_neutral && !unknown {
+        ("CI pass", "passing")
+    } else {
+        ("CI wait", "pending")
+    };
+    Some((
+        url,
+        format!("PR #{number}"),
+        label.to_owned(),
+        class.to_owned(),
+    ))
+}
+
 fn provider_mark(provider: &str) -> &'static str {
     match provider {
         "codex" => "C",
@@ -1180,6 +1253,16 @@ pub(super) fn situation_room(
                                     }.into_any();
                                 };
                                 let unit_key = key.clone();
+                                let pr_key = unit_key.clone();
+                                let pr = move || {
+                                    match inventory.get() {
+                                        Inventory::Ready(sessions, _) => sessions
+                                            .iter()
+                                            .find(|session| session.inventory_key() == pr_key)
+                                            .and_then(|session| session.pull_request().cloned()),
+                                        _ => None,
+                                    }
+                                };
                                 let unit = Memo::new(move |_| {
                                     units.with(|rows| unit_for(rows, Some(&unit_key)).cloned())
                                 });
@@ -1235,6 +1318,20 @@ pub(super) fn situation_room(
                                             <span class="pane-slot">{if pane == Pane::Anchor { "PINNED ANCHOR" } else { "CYCLING TARGET" }}</span>
                                             <span class="pane-title">{title}</span>
                                             <span class="pane-host">{move || unit.with(|row| row.as_ref().map(|row| host_label(&row.host)).unwrap_or_default())}</span>
+                                            {move || {
+                                                let pr = pr();
+                                                if let Some((url, label, ci, class)) = pull_request_badge(pr.as_ref()) {
+                                                    let ci_class = format!("ci-badge ci-{class}");
+                                                    view! {
+                                                        <span class="pane-pr">
+                                                            <a href=url target="_blank" rel="noreferrer">{label}</a>
+                                                            <span class=ci_class>{ci}</span>
+                                                        </span>
+                                                    }.into_any()
+                                                } else {
+                                                    ().into_any()
+                                                }
+                                            }}
                                             <span class="pane-actions">
                                                 <button type="button" hidden=move || focused.get() on:click=move |_| command("focus")>"Focus pane"</button>
                                                 {(pane == Pane::Anchor).then(|| view! {
