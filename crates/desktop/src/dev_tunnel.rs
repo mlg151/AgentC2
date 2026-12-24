@@ -12,6 +12,7 @@ async fn resolve_dev_url(
     url: &str,
 ) -> Result<String, String> {
     let dev = DevUrl::parse(url)?;
+    let preview = preview.for_dev_url(name, attachment)?;
     let _forward = preview.opening_forward.lock().await;
     let (_selection, current) = preview.tool_scope(false).await?;
     let preview = preview.for_attachment()?;

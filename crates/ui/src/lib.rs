@@ -16,6 +16,7 @@ mod host_resources;
 mod mission_board;
 mod mission_board_ui;
 mod overwatch;
+mod preview_pane;
 mod race;
 mod race_ui;
 mod situation;
@@ -28,6 +29,7 @@ mod worktree_drawer;
 mod worktree_ui;
 use attention::{Inbox, attention_panel};
 use chat::{ChatSnapshot, LiveChat, chat_panel};
+use preview_pane::PreviewPane;
 use workspace::{
     Inventory, InventoryRequests, Session, Workspace, inventory_panel, workspace_panel,
 };
@@ -443,6 +445,21 @@ pub fn mount_preview(
         let can_detach = RwSignal::new(false);
         let can_reconnect = RwSignal::new(false);
         let selection = RwSignal::new(TerminalAction::Open);
+        let preview_api = RwSignal::new_local(None::<Function>);
+        let embedded_preview = PreviewPane::new(preview_api);
+        // Keep one slot for the lifetime of the single terminal so selection
+        // changes abort the previous attachment instead of creating a new slot.
+        let preview_slot = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(
+            &preview_slot,
+            &JsValue::from_str("onFrame"),
+            &embedded_preview.callback().into_js_value(),
+        );
+        let _ = js_sys::Reflect::set(
+            &preview_slot,
+            &JsValue::from_str("onUrls"),
+            &embedded_preview.urls_callback().into_js_value(),
+        );
         // The worktree review is reachable from the normal launch and attach
         // flows on this surface, exactly as it is in the Situation Room.
         let drawer = worktree_drawer::WorktreeDrawer::new(worktree, selection, inventory);
@@ -473,6 +490,7 @@ pub fn mount_preview(
             let Some(container) = terminal.get() else {
                 return;
             };
+            embedded_preview.reset();
             let set_status = Closure::<dyn FnMut(String)>::new(move |message| status.set(message));
             let set_can_attach =
                 Closure::<dyn FnMut(bool)>::new(move |allowed| can_attach.set(allowed));
@@ -491,8 +509,10 @@ pub fn mount_preview(
                 TerminalAction::Reconnect => JsValue::TRUE,
                 TerminalAction::Attach(id) => JsValue::from_str(id),
             });
+            let _ =
+                js_sys::Reflect::set(&preview_slot, &JsValue::from_str("previewKey"), &selected);
             if start_terminal
-                .call6(
+                .call7(
                     &JsValue::UNDEFINED,
                     container.as_ref(),
                     &set_status.into_js_value(),
@@ -500,6 +520,7 @@ pub fn mount_preview(
                     &set_can_detach.into_js_value(),
                     &selected,
                     &set_rows.into_js_value(),
+                    preview_slot.as_ref(),
                 )
                 .is_err()
             {
@@ -515,6 +536,7 @@ pub fn mount_preview(
                         disabled=move || inventory.with(|state| matches!(state, Inventory::Loading))
                         on:click=move |_| requests.refresh(&load_inventory)
                     >"List tmux sessions"</button>
+                    {embedded_preview.toggle_button()}
                     {live.is_some().then(|| view! {
                         <button type="button" aria-controls="live-chat" aria-expanded=move || show_chat.get().to_string()
                             on:click=move |_| show_chat.update(|shown| *shown = !*shown)>"Live chat"</button>
@@ -576,7 +598,8 @@ pub fn mount_preview(
                     {host_resources::resources_dialog(load_resources)}
                 </header>
                 {launch_form}
-                <div class="preview-content" class:with-workspace=show_sidebar>
+                <div class="preview-content" class:with-workspace=show_sidebar
+                    class:preview-open=move || embedded_preview.is_open()>
                     <aside id="workspace" aria-label="Workspace and session inventory" hidden=move || !show_sidebar()>
                         {inventory_panel(inventory, can_attach, can_detach, Callback::new(move |id| {
                             if can_attach.get_untracked() {
@@ -620,6 +643,7 @@ pub fn mount_preview(
                         {chat.map(|chat| chat_panel(chat, load_history, load_chat_listing, plan_chat_rename))}
                     </aside>
                     <div id="terminal" aria-label="tmux terminal" hidden=true node_ref=terminal></div>
+                    {embedded_preview.view()}
                 </div>
                 {has_snapshot.then(|| view! {
                     <details class="telemetry-drawer">

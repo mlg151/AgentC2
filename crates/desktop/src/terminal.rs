@@ -339,6 +339,32 @@ impl Preview {
         Ok(view)
     }
 
+    /// Resolve a preview by its validated snapshot identity rather than by the
+    /// focused room pane. This keeps the wire payload exactly name/attachment/url
+    /// while still forwarding the correct A or B terminal.
+    pub(super) fn for_dev_url(&self, name: &str, attachment: &str) -> Result<Self, String> {
+        for pane in [TerminalPane::A, TerminalPane::B] {
+            let slot = match pane {
+                TerminalPane::A => &self.terminal,
+                TerminalPane::B => &self.secondary,
+            };
+            let matches = {
+                let state = slot
+                    .lock()
+                    .map_err(|_| "Terminal preview is unavailable".to_owned())?;
+                state.as_ref().is_some_and(|terminal| {
+                    terminal.name == name && terminal.attachment.as_str() == attachment
+                })
+            };
+            if matches {
+                return Ok(self.in_pane(Some(pane)));
+            }
+        }
+        // Preserve the existing selected-terminal error when the snapshot is
+        // stale instead of forwarding to an unrelated attachment.
+        Ok(self.in_pane(None))
+    }
+
     async fn inventory(&self) -> Result<Vec<TmuxSession>, String> {
         list_sessions(self.route(), &self.home)
             .await

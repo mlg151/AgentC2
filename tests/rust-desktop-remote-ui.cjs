@@ -29,8 +29,8 @@ async function checkSituationRoom(page, origin, output) {
         id: 'review', name: 'Review', provider: 'codex', cwd: '/fixture', instructions: 'Review changes',
       }] },
     };
-    const attached = {};
-    window.room = { attached, sessions, input: [], focused: 'A' };
+    const attached = {}, previewCalls = [], externalPreviewCalls = [];
+    window.room = { attached, sessions, input: [], focused: 'A', previewCalls, externalPreviewCalls };
     window.__TAURI_INTERNALS__ = { invoke: async (method, args) => {
       switch (method) {
         case 'workspace_snapshot': return structuredClone(workspace);
@@ -48,11 +48,13 @@ async function checkSituationRoom(page, origin, output) {
         case 'terminal_snapshot': {
           const key = attached[args.pane];
           return key ? { status: 'ready', name: key.split(':')[1], attachment: key,
-            detachable: true, text: key, sequence: 0, cols: 80, rows: 24 } : { status: 'disabled' };
+            detachable: true, text: `${key} http://localhost:5173/${key.split(':')[1]}\n`, sequence: 0, cols: 80, rows: 24 } : { status: 'disabled' };
         }
         case 'terminal_poll': return { events: [], ready: true };
         case 'chat_worker_selected_host': return 'local';
         case 'chat_worker_capabilities': return [{ provider: 'codex', status: 'supported' }];
+        case 'terminal_dev_url': previewCalls.push({ command: method, args }); return 'http://127.0.0.1:41234/mapped';
+        case 'terminal_open_dev_url': externalPreviewCalls.push({ command: method, args }); return 'http://127.0.0.1:41234/external';
         case 'terminal_focus': window.room.focused = args.pane; return;
         case 'terminal_input': window.room.input.push([args.pane, ...args.bytes]); return;
         case 'terminal_create':
@@ -94,6 +96,45 @@ async function checkSituationRoom(page, origin, output) {
   const button = name => page.getByRole('button', { name, exact: true });
   await page.getByText('Connected to tmux: alpha', { exact: true }).waitFor();
   await page.getByText('Connected to tmux: bravo', { exact: true }).waitFor();
+  const paneA = page.locator('.session-pane[aria-label^="Pane A"]');
+  await paneA.getByRole('button', { name: 'Preview', exact: true }).click();
+  const preview = paneA.locator('.dev-preview');
+  await preview.getByLabel('Preview URL').fill('http://localhost:5173/room');
+  await preview.getByRole('button', { name: 'Load', exact: true }).click();
+  await page.waitForFunction(() => window.room.previewCalls.length === 1);
+  assert.deepEqual(await page.evaluate(() => window.room.previewCalls), [{
+    command: 'terminal_dev_url',
+    args: { name: 'alpha', attachment: 'local/tmux:alpha', url: 'http://localhost:5173/room' },
+  }]);
+  assert.deepEqual(await page.evaluate(() => window.room.externalPreviewCalls), []);
+  await paneA.locator('[aria-label="Development URLs"]').waitFor();
+  const previewLayout = () => paneA.locator('.pane-body').evaluate(body => {
+    const rect = selector => {
+      const box = body.querySelector(selector).getBoundingClientRect();
+      return { x: box.x, y: box.y, right: box.right, bottom: box.bottom };
+    };
+    return {
+      toolbar: rect('[aria-label="Development URLs"]'), terminal: rect('.pane-terminal'),
+      preview: rect('.dev-preview'), rows: getComputedStyle(body).gridTemplateRows,
+    };
+  });
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.waitForTimeout(50);
+  const desktop = await previewLayout();
+  assert.ok(desktop.terminal.right <= desktop.preview.x + 1, 'terminal and preview must be side by side');
+  assert.ok(desktop.terminal.y < desktop.preview.bottom && desktop.preview.y < desktop.terminal.bottom,
+    'preview must span the terminal rows');
+  assert.equal(desktop.rows.split(' ').length, 2, 'desktop split must have toolbar and terminal rows');
+  await page.screenshot({ path: path.join(output, 'situation-room-preview-desktop.png') });
+  await page.setViewportSize({ width: 700, height: 1000 });
+  await page.waitForTimeout(50);
+  const narrow = await previewLayout();
+  assert.ok(narrow.toolbar.bottom <= narrow.terminal.y + 1, 'narrow toolbar must precede the terminal');
+  assert.ok(narrow.terminal.bottom <= narrow.preview.y + 1, 'narrow preview must follow the terminal');
+  assert.equal(narrow.rows.split(' ').length, 3, 'narrow split must have toolbar, terminal, and preview rows');
+  await page.screenshot({ path: path.join(output, 'situation-room-preview-narrow.png') });
+  await page.setViewportSize({ width: 1120, height: 1140 });
+  await paneA.getByRole('button', { name: 'Hide preview', exact: true }).click();
   const terminal = pane => page.locator(`[data-pane="${pane}"] .xterm-helper-textarea`);
   await terminal('A').focus();
   await page.keyboard.press('Alt+l');

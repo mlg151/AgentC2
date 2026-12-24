@@ -69,6 +69,25 @@ fn subscribers_get_a_snapshot_then_ordered_chunks_or_disconnect() {
 }
 
 #[test]
+fn overlong_incomplete_control_disconnects_for_a_fresh_snapshot() {
+    let mut output = Output::new(80, 24);
+    output.feed(b"http://localhost:517");
+    let subscription = output.subscribe().unwrap();
+    let mut chunk = b"\x1b]0;unterminated".to_vec();
+    chunk.extend(vec![b'x'; 10_000]);
+    for _ in 0..4 {
+        output.feed(&chunk);
+    }
+    assert!(matches!(
+        subscription.events().try_recv(),
+        Err(TryRecvError::Disconnected)
+    ));
+    let snapshot = output.subscribe().unwrap();
+    assert_eq!(snapshot.snapshot.sequence, 5);
+    assert!(!snapshot.snapshot.text.contains("http://localhost:517"));
+}
+
+#[test]
 fn conpty_repaint_does_not_unlock_input_until_tmux_starts() {
     let mut output = Output::new(100, 30);
     output.feed(b"\x1b[2J\x1b[m\x1b[H\x1b]0;ssh.exe\x07\x1b[?25h\x1b[25l\x1b[K\r\n");
