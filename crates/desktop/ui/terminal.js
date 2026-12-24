@@ -277,6 +277,9 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
     // Poll events can arrive on either side of the invoke result. xterm's
     // mirror dimensions alone cannot confirm a successful native resize.
     if (key === requestedSize) return;
+    // Keep xterm matched to the container while the native resize is in flight;
+    // waiting for the tmux event leaves the old screen clipped after a shrink.
+    term.resize(cols, rows);
     requestedSize = key;
     const { attachment } = frame;
     resizing = call('terminal_resize', { attachment, cols, rows }).catch(error => {
