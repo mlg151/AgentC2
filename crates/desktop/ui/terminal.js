@@ -314,6 +314,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
   let requestedSize;
   let fitFrame;
   let fitPending = false;
+  let pendingResizeEvent;
 
   // Opt-in: name why typed bytes were dropped instead of losing them
   // silently. This is purely observational: it must never alter the status the
@@ -380,6 +381,18 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
     }).finally(() => { if (epoch === inputEpoch) pendingInput -= bytes.length; });
   }
 
+  function mirrorResize(event) {
+    const key = `${event.cols}x${event.rows}`;
+    if (requestedSize && key !== requestedSize) {
+      // A newer container fit owns the renderer. If the native request is still
+      // in flight, retain the event so a failed request can mirror its fallback.
+      if (resizing) pendingResizeEvent = event;
+      return;
+    }
+    pendingResizeEvent = undefined;
+    term.resize(event.cols, event.rows);
+  }
+
   function resize() {
     if (signal.aborted || !acceptingInput) return;
     if (resizing) {
@@ -405,13 +418,22 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
     // Poll events can arrive on either side of the invoke result. xterm's
     // mirror dimensions alone cannot confirm a successful native resize.
     if (key === requestedSize) return;
+    // Keep xterm matched to the container while the native resize is in flight;
+    // waiting for the tmux event leaves the old screen clipped after a shrink.
+    term.resize(cols, rows);
     requestedSize = key;
+    pendingResizeEvent = undefined;
     const { attachment } = frame;
     resizing = call('terminal_resize', { attachment, cols, rows }).catch(error => {
       requestedSize = undefined;
+      if (pendingResizeEvent) {
+        term.resize(pendingResizeEvent.cols, pendingResizeEvent.rows);
+        pendingResizeEvent = undefined;
+      }
       if (!signal.aborted) setStatus(`Resize failed: ${error}`);
     }).finally(() => {
       resizing = undefined;
+      pendingResizeEvent = undefined;
       if (fitPending) {
         fitPending = false;
         resize();
@@ -506,7 +528,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
             if (frame.diagnostics && !acceptingInput) {
               setStatus(`Waiting for tmux… resize event: ${event.cols}×${event.rows}`);
             }
-            term.resize(event.cols, event.rows);
+            mirrorResize(event);
             void resize();
           } else {
             if (event.sequence !== sequence + 1) { gap = true; break; }

@@ -267,17 +267,25 @@ impl Terminals {
     }
 
     /// The desktop shares the bounded, host-verified tmux probes with the
-    /// companion, without its cached conversations or chat placeholders.
-    pub async fn desktop_inventory(&self) -> Result<(Vec<String>, Vec<Value>), String> {
+    /// companion. Board projection additionally retains chat placeholders and
+    /// terminal exit states; the ordinary roster remains live-terminal-only.
+    pub async fn desktop_inventory(
+        &self,
+        board: bool,
+    ) -> Result<(Vec<String>, Vec<Value>), String> {
         let hosts = self.roster().await;
         let document = self
             .workspace
             .current_document()
             .map_err(|error| error.to_string())?;
-        Ok(Self::desktop_rows(hosts, &document))
+        Ok(Self::desktop_rows(hosts, &document, board))
     }
 
-    fn desktop_rows(hosts: Vec<HostTerminals>, document: &Value) -> (Vec<String>, Vec<Value>) {
+    fn desktop_rows(
+        hosts: Vec<HostTerminals>,
+        document: &Value,
+        board: bool,
+    ) -> (Vec<String>, Vec<Value>) {
         let deleted = document["deletedSessions"].as_array();
         let mut reachable = Vec::new();
         let mut sessions = Vec::new();
@@ -287,10 +295,12 @@ impl Terminals {
             {
                 reachable.push(host.route.id);
                 sessions.extend(rows.into_iter().filter(|row| {
-                    row["state"] == "live"
-                        && row["exitCode"].is_null()
-                        && row["stale"] != true
-                        && !deleted.is_some_and(|keys| keys.contains(&row["key"]))
+                    !deleted.is_some_and(|keys| keys.contains(&row["key"]))
+                        && (board
+                            || (row["state"] == "live"
+                                && row["exitCode"].is_null()
+                                && row["stale"] != true
+                                && row["transport"] != "chat"))
                 }));
             }
         }
@@ -674,18 +684,22 @@ impl Terminals {
                     sessions
                         .into_iter()
                         .filter_map(|session| {
-                            if let Some(chat) = session.chat_session_id {
+                            if let Some(chat) = session.chat_session_id.clone() {
                                 if session.row.kind == "managed"
                                     && crate::worktree::valid_operation_id(
                                         &session.row.worktree_operation,
                                     )
                                 {
                                     chat_worktrees.insert(
-                                        session.row.id,
-                                        (chat, session.row.worktree_operation),
+                                        session.row.id.clone(),
+                                        (chat, session.row.worktree_operation.clone()),
                                     );
                                 }
-                                None
+                                // Chat placeholders are not terminal attachments, but
+                                // the Mission Board must still project their live and
+                                // exited states. desktop_rows filters them out for the
+                                // ordinary terminal roster.
+                                (session.row.kind == "managed").then(|| self.row(&route, session))
                             } else {
                                 if (cfg!(target_os = "linux") || route.ssh.is_some())
                                     && session.row.kind == "managed"
@@ -715,18 +729,20 @@ impl Terminals {
     }
 
     fn row(&self, route: &ConfiguredRoute, session: LiveTmuxSession) -> Value {
+        let chat_session_id = session.chat_session_id.clone();
+        let identity = session.identity.clone();
         let row = session.row;
         if route.ssh.is_some()
             && row.kind == "managed"
             && row.state == "live"
-            && session.chat_session_id.is_none()
+            && chat_session_id.is_none()
             && let Ok(mut hints) = self.desktop_hints.lock()
         {
             hints.insert(
                 (route.clone(), row.id.clone()),
                 DesktopHint {
                     seen: Instant::now(),
-                    identity: session.identity.clone(),
+                    identity,
                     provider: row.provider,
                 },
             );
@@ -741,9 +757,9 @@ impl Terminals {
         {
             activity = active.observer().activity();
         }
-        json!({
+        let mut value = json!({
             "key": format!("{}/tmux:{}", route.id, row.id), "id": row.id,
-            "provider": row.provider, "transport": "terminal", "kind": row.kind,
+            "provider": row.provider, "transport": if chat_session_id.is_some() { "chat" } else { "terminal" }, "kind": row.kind,
             "state": row.state, "managed": row.kind == "managed", "stale": false,
             "hostId": route.id, "cwd": row.cwd, "updatedAt": null,
             "worktreeOperation": (row.kind == "managed" && crate::worktree::valid_operation_id(&row.worktree_operation)).then_some(row.worktree_operation),
@@ -752,7 +768,11 @@ impl Terminals {
             "canStop": row.kind == "managed" && row.state == "live",
             "canInterrupt": row.kind == "managed" && row.state == "live",
             "presetId": row.preset_id,
-        })
+        });
+        if let Some(chat) = chat_session_id {
+            value["chatSessionId"] = json!(chat);
+        }
+        value
     }
 }
 
@@ -959,7 +979,7 @@ impl Drop for TerminalViews {
 
 #[cfg(test)]
 #[test]
-fn desktop_roster_requires_a_current_route_and_live_session() {
+fn desktop_roster_separates_live_terminals_from_board_history() {
     let doc = json!({
         "settings":{"hosts":[
             {"id":"alpha","target":"alpha.test","port":22,"enabled":true},
@@ -989,6 +1009,7 @@ fn desktop_roster_requires_a_current_route_and_live_session() {
                 json!({"key":"alpha/tmux:ended","state":"exited"}),
                 json!({"key":"alpha/tmux:dead","state":"live","exitCode":0}),
                 json!({"key":"alpha/tmux:stale","state":"live","stale":true}),
+                json!({"key":"alpha/tmux:hq-chat","state":"live","transport":"chat","chatSessionId":"chat-1"}),
             ]),
         ),
         host("beta", "beta.test", None),
@@ -999,7 +1020,19 @@ fn desktop_roster_requires_a_current_route_and_live_session() {
             Some(vec![json!({"key":"beta/tmux:old","state":"live"})]),
         ),
     ];
-    let (reachable, rows) = Terminals::desktop_rows(hosts, &doc);
+    let (reachable, rows) = Terminals::desktop_rows(hosts.clone(), &doc, false);
     assert_eq!(reachable, ["alpha", "empty"]);
     assert_eq!(rows, [live]);
+    let (_, board_rows) = Terminals::desktop_rows(hosts, &doc, true);
+    let keys = board_rows
+        .iter()
+        .map(|row| row["key"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(keys.contains(&"alpha/tmux:current"));
+    assert!(keys.contains(&"alpha/tmux:ended"));
+    assert!(keys.contains(&"alpha/tmux:dead"));
+    assert!(keys.contains(&"alpha/tmux:stale"));
+    assert!(keys.contains(&"alpha/tmux:hq-chat"));
+    assert!(!keys.contains(&"alpha/tmux:deleted"));
+    assert!(!keys.contains(&"beta/tmux:old"));
 }

@@ -43,6 +43,8 @@ pub(super) struct Bridge {
     pub save_layout: Function,
     pub create_session: Function,
     pub load_capabilities: Function,
+    pub load_telemetry: Function,
+    pub load_inbox: Function,
     pub export_metadata: Function,
     pub reload_workspace: Function,
     pub save_settings: Function,
@@ -51,6 +53,9 @@ pub(super) struct Bridge {
     pub history: Function,
     /// The worktree RPC surface, when the build publishes one.
     pub worktree: Option<crate::WorktreeApi>,
+    pub load_board: Function,
+    pub launch_board: Function,
+    pub control_specops: Function,
 }
 
 /// All mutable room state. Signals so every panel re-renders from one place.
@@ -75,6 +80,7 @@ pub(super) struct Room {
     pub fullscreen: RwSignal<bool>,
     pub now: RwSignal<i64>,
     pub previews: RwSignal<BTreeMap<String, PreviewRow>>,
+    pub inbox: RwSignal<crate::attention::Inbox>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -82,6 +88,79 @@ enum QuickKind {
     Unit,
     Command,
     Panels,
+}
+
+fn pull_request_badge(pr: Option<&Value>) -> Option<(String, String, String, String)> {
+    let pr = pr?;
+    let url = pr["url"].as_str()?.to_owned();
+    let number = pr["number"].as_i64().filter(|number| *number > 0)?;
+    let checks = pr["statusCheckRollup"].as_array();
+    let mut failing = false;
+    let mut running = false;
+    let mut unknown = false;
+    let mut successful = false;
+    let mut all_success_or_neutral = true;
+    if pr["statusStale"].as_bool() == Some(true) {
+        unknown = true;
+    } else if let Some(checks) = checks {
+        if checks.is_empty() {
+            unknown = true;
+        }
+        for check in checks {
+            let state = check["state"].as_str();
+            let status = check["status"].as_str();
+            let conclusion = check["conclusion"].as_str();
+            if matches!(state, Some("FAILURE" | "ERROR" | "CANCELLED"))
+                || matches!(
+                    conclusion,
+                    Some(
+                        "FAILURE"
+                            | "ERROR"
+                            | "CANCELLED"
+                            | "TIMED_OUT"
+                            | "ACTION_REQUIRED"
+                            | "STARTUP_FAILURE"
+                    )
+                )
+            {
+                failing = true;
+            }
+            if matches!(state, Some("PENDING" | "EXPECTED"))
+                || matches!(status, Some("QUEUED" | "IN_PROGRESS" | "PENDING"))
+            {
+                running = true;
+            }
+            let success = state == Some("SUCCESS")
+                || (status == Some("COMPLETED") && conclusion == Some("SUCCESS"));
+            let neutral =
+                status == Some("COMPLETED") && matches!(conclusion, Some("SKIPPED" | "NEUTRAL"));
+            if success {
+                successful = true;
+            } else if !neutral {
+                all_success_or_neutral = false;
+                if !running && !failing {
+                    unknown = true;
+                }
+            }
+        }
+    } else {
+        unknown = true;
+    }
+    let (label, class) = if failing {
+        ("CI fail", "failing")
+    } else if running {
+        ("CI run", "running")
+    } else if successful && all_success_or_neutral && !unknown {
+        ("CI pass", "passing")
+    } else {
+        ("CI wait", "pending")
+    };
+    Some((
+        url,
+        format!("PR #{number}"),
+        label.to_owned(),
+        class.to_owned(),
+    ))
 }
 
 fn provider_mark(provider: &str) -> &'static str {
@@ -299,6 +378,7 @@ pub(super) fn situation_room(
         fullscreen,
         now,
         previews,
+        inbox,
     } = room;
 
     // The deployed worktree diff drawer: Alt+D toggles it for the attached
@@ -930,6 +1010,22 @@ pub(super) fn situation_room(
     };
 
     let undock_overwatch = bridge.undock_overwatch.clone();
+    let telemetry_load = bridge.load_telemetry.clone();
+    let telemetry_inbox_load = bridge.load_inbox.clone();
+    let telemetry_create = bridge.create_session.clone();
+
+    let board_open = RwSignal::new(false);
+    let open_session = Callback::new(move |key: String| {
+        select_card(key);
+    });
+    let board = crate::mission_board_ui::mission_board(
+        board_open,
+        bridge.load_board.clone(),
+        bridge.launch_board.clone(),
+        Some(bridge.control_specops.clone()),
+        bridge.worktree.clone(),
+        open_session,
+    );
 
     view! {
         <main class="situation-room" class:zen=move || situation.get().zen class:fullscreen=move || fullscreen.get()>
@@ -975,6 +1071,7 @@ pub(super) fn situation_room(
                 <span class="mission-clock" title="Mission elapsed">
                     {move || situation::elapsed_clock(situation.get().mission_started_at, now.get())}
                 </span>
+                <button type="button" on:click=move |_| board_open.set(true)>"Mission board"</button>
                 <button type="button" class="new-session" on:click=move |_| toggle_launch.run(())>"Create session"</button>
                 {race}
                 <button type="button" on:click=move |_| overwatch_open.set(true)>"Overwatch"</button>
@@ -1105,6 +1202,10 @@ pub(super) fn situation_room(
                             nodes
                         }}
                     </div>
+                    <details class="telemetry-drawer">
+                        <summary>"Token costs & rate limits"</summary>
+                        {crate::telemetry_center::telemetry_center(telemetry_load, telemetry_inbox_load, telemetry_create, bridge.load_capabilities.clone(), inbox, workspace)}
+                    </details>
                     <div class="roster-nav">
                         <button type="button" on:click=move |_| {
                             situation.update(|situation| situation.urgent_first = !situation.urgent_first);
@@ -1153,6 +1254,16 @@ pub(super) fn situation_room(
                                     }.into_any();
                                 };
                                 let unit_key = key.clone();
+                                let pr_key = unit_key.clone();
+                                let pr = move || {
+                                    match inventory.get() {
+                                        Inventory::Ready(sessions, _) => sessions
+                                            .iter()
+                                            .find(|session| session.inventory_key() == pr_key)
+                                            .and_then(|session| session.pull_request().cloned()),
+                                        _ => None,
+                                    }
+                                };
                                 let unit = Memo::new(move |_| {
                                     units.with(|rows| unit_for(rows, Some(&unit_key)).cloned())
                                 });
@@ -1214,6 +1325,20 @@ pub(super) fn situation_room(
                                             <span class="pane-slot">{if pane == Pane::Anchor { "PINNED ANCHOR" } else { "CYCLING TARGET" }}</span>
                                             <span class="pane-title">{title}</span>
                                             <span class="pane-host">{move || unit.with(|row| row.as_ref().map(|row| host_label(&row.host)).unwrap_or_default())}</span>
+                                            {move || {
+                                                let pr = pr();
+                                                if let Some((url, label, ci, class)) = pull_request_badge(pr.as_ref()) {
+                                                    let ci_class = format!("ci-badge ci-{class}");
+                                                    view! {
+                                                        <span class="pane-pr">
+                                                            <a href=url target="_blank" rel="noreferrer">{label}</a>
+                                                            <span class=ci_class>{ci}</span>
+                                                        </span>
+                                                    }.into_any()
+                                                } else {
+                                                    ().into_any()
+                                                }
+                                            }}
                                             <span class="pane-actions">
                                                 <button type="button" hidden=move || focused.get() on:click=move |_| command("focus")>"Focus pane"</button>
                                                 {(pane == Pane::Anchor).then(|| view! {
@@ -1424,6 +1549,7 @@ pub(super) fn situation_room(
                     Inventory::Ready(..) => "Roster ready.".to_owned(),
                 })
             }}</p>
+            {board}
             <dialog class="room-dialog room-settings" aria-label="Settings" node_ref=settings>
                 <form method="dialog"><button type="submit">"Close settings"</button></form>
                 {crate::workspace_panel(workspace, bridge.export_metadata, bridge.reload_workspace, bridge.save_settings, bridge.save_layout)}

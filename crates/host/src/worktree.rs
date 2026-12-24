@@ -20,15 +20,17 @@ use std::{
         ffi::OsStrExt,
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Stdio,
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+use chrono::{DateTime, SecondsFormat, Utc};
 
 use rustix::{
     fs::{FlockOperation, Mode, OFlags, flock, open, openat},
@@ -36,6 +38,7 @@ use rustix::{
 };
 use serde_json::{Value, json};
 
+use agentc2_core::github::{GhError, GhRunner};
 use agentc2_core::worktree as wt;
 
 /// The deployed worktree root relative to the home directory.
@@ -58,6 +61,9 @@ const LONG_TIMEOUT: Duration = Duration::from_secs(30);
 const SHORT_TIMEOUT: Duration = Duration::from_secs(5);
 const STDERR_LIMIT: usize = 8192;
 const HUNK_APPLY_LIMIT: usize = 10_000;
+const CHECKPOINT_SUBJECT: &str = "AgentC2 checkpoint: ";
+const CHECKPOINT_INDEX_MARKER: &str = "AgentC2-Index-Blob: ";
+const CHECKPOINT_INDEX_LIMIT: usize = 64 * 1024 * 1024;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -67,6 +73,7 @@ use crate::worktree_git::Sandbox;
 enum Program<'a> {
     Git(Option<&'a Sandbox>),
     Tmux,
+    Gh,
 }
 
 impl Program<'_> {
@@ -74,6 +81,7 @@ impl Program<'_> {
         match self {
             Self::Git(_) => "git",
             Self::Tmux => "tmux",
+            Self::Gh => "gh",
         }
     }
 }
@@ -137,9 +145,37 @@ fn run_capped(
     stdout_limit: usize,
     stderr_limit: usize,
 ) -> io::Result<Outcome> {
+    run_capped_env(
+        program,
+        args,
+        stdin,
+        timeout,
+        stdout_limit,
+        stderr_limit,
+        &[],
+    )
+}
+
+fn run_capped_env(
+    program: Program<'_>,
+    args: &[&OsStr],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    stdout_limit: usize,
+    stderr_limit: usize,
+    env: &[(&OsStr, &OsStr)],
+) -> io::Result<Outcome> {
     let sandbox = matches!(program, Program::Git(Some(_)));
     let mut command = match program {
         Program::Git(Some(sandbox)) => sandbox.command(),
+        Program::Gh => {
+            let mut command = agentc2_core::host_process::command("gh");
+            command
+                .env("GH_HOST", "github.com")
+                .env("GH_PROMPT_DISABLED", "1")
+                .env("GH_PAGER", "cat");
+            command
+        }
         _ => agentc2_core::host_process::command(program.name()),
     };
     if matches!(program, Program::Git(_)) {
@@ -148,7 +184,13 @@ fn run_capped(
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env_remove("GIT_DIR")
             .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_WORK_TREE");
+            .env_remove("GIT_WORK_TREE")
+            // Clear inherited repository redirection so a caller's GIT_INDEX_FILE
+            // (or object store) can never route this subprocess at an external
+            // index. The explicit alternate index below is applied afterwards.
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
     }
     command
         .args(args)
@@ -159,6 +201,9 @@ fn run_capped(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (key, value) in env {
+        command.env(key, value);
+    }
     let mut child = command.spawn()?;
     if let Some(data) = stdin {
         let data = data.to_vec();
@@ -247,8 +292,25 @@ fn run_capped(
 /// The deployed `run`: a missing binary or a timeout never raises; it reads
 /// back as exit code 127/124 with a message on stderr.
 fn run_tolerant(program: Program<'_>, args: &[&str], timeout: Duration) -> (i32, Vec<u8>, Vec<u8>) {
+    run_tolerant_env(program, args, timeout, &[])
+}
+
+fn run_tolerant_env(
+    program: Program<'_>,
+    args: &[&str],
+    timeout: Duration,
+    env: &[(&OsStr, &OsStr)],
+) -> (i32, Vec<u8>, Vec<u8>) {
     let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
-    match run_capped(program, &args, None, timeout, 2 * 1024 * 1024, STDERR_LIMIT) {
+    match run_capped_env(
+        program,
+        &args,
+        None,
+        timeout,
+        2 * 1024 * 1024,
+        STDERR_LIMIT,
+        env,
+    ) {
         Ok(Outcome::Done {
             code,
             stdout,
@@ -275,7 +337,16 @@ fn run_tolerant(program: Program<'_>, args: &[&str], timeout: Duration) -> (i32,
 /// The deployed `worktree_git`: trimmed stdout on success, and on failure the
 /// first 500 characters of stderr (or stdout) as the error.
 fn git(program: Program<'_>, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let (code, stdout, stderr) = run_tolerant(program, args, timeout);
+    git_env(program, args, timeout, &[])
+}
+
+fn git_env(
+    program: Program<'_>,
+    args: &[&str],
+    timeout: Duration,
+    env: &[(&OsStr, &OsStr)],
+) -> Result<String, String> {
+    let (code, stdout, stderr) = run_tolerant_env(program, args, timeout, env);
     if code != 0 {
         let source = if stderr.is_empty() { &stdout } else { &stderr };
         let message = String::from_utf8_lossy(source)
@@ -292,8 +363,98 @@ fn git(program: Program<'_>, args: &[&str], timeout: Duration) -> Result<String,
     Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
 }
 
-/// The deployed `diff_git`: raw output with the diff caps, stdin patch data,
-/// and the diff helper's own error messages.
+/// Binary Git output is needed for exact index blobs. Unlike `git`, this does
+/// not trim or UTF-8-convert stdout, and it fails rather than truncating a
+/// snapshot that exceeds the bounded representation limit.
+fn git_bytes(program: Program<'_>, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
+    let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    match run_capped(
+        program,
+        &args,
+        None,
+        timeout,
+        CHECKPOINT_INDEX_LIMIT,
+        STDERR_LIMIT,
+    )
+    .map_err(|error| format!("Git operation failed: {error}"))?
+    {
+        Outcome::Done {
+            code: 0, stdout, ..
+        } => Ok(stdout),
+        Outcome::Done {
+            code,
+            stdout,
+            stderr,
+        } => {
+            let source = if stderr.is_empty() { &stdout } else { &stderr };
+            let message = String::from_utf8_lossy(source).trim().to_owned();
+            Err(if message.is_empty() {
+                format!("Git operation exited {code}")
+            } else {
+                message.chars().take(500).collect()
+            })
+        }
+        Outcome::TimedOut => Err("Git operation timed out".to_owned()),
+        Outcome::LimitExceeded { .. } => {
+            Err("Checkpoint index snapshot exceeds the size limit".to_owned())
+        }
+    }
+}
+
+/// Reject redirection through any existing path component. Missing components
+/// are allowed because Git creates ref directories and the index lock itself.
+fn reject_symlink_components(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("Git path is not absolute".to_owned());
+    }
+    let mut current = PathBuf::from("/");
+    for component in path.components().skip(1) {
+        let Component::Normal(part) = component else {
+            return Err("Git path contains an unsafe component".to_owned());
+        };
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(format!(
+                    "Git path redirection is unsafe: {}",
+                    current.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "Git path could not be validated: {}: {error}",
+                    current.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn checkpoint_path_collision(tracked: &std::collections::BTreeSet<&[u8]>, entry: &[u8]) -> bool {
+    // Git collapses an untracked nested repository to `directory/`.
+    let entry = entry.strip_suffix(b"/").unwrap_or(entry);
+    if tracked.contains(entry)
+        || entry
+            .iter()
+            .enumerate()
+            .any(|(index, byte)| *byte == b'/' && tracked.contains(&entry[..index]))
+    {
+        return true;
+    }
+    // A tracked path below an untracked file, directory, or symlink is a
+    // collision too. Git reports the untracked descendant, not the ancestor.
+    let mut descendant = entry.to_vec();
+    descendant.push(b'/');
+    let start = descendant.as_slice();
+    tracked
+        .range::<&[u8], _>(&start..)
+        .next()
+        .is_some_and(|candidate| candidate.starts_with(start))
+}
+
 /// The deployed pathspec is literal: `--` ends option parsing but Git still
 /// applies pathspec magic and globs, so a filename like `*:x` or `a?.md`
 /// would select another file's changes. The `:(literal)` magic makes the
@@ -304,6 +465,8 @@ fn literal_path_arg(path: &[u8]) -> std::ffi::OsString {
     std::ffi::OsStr::from_bytes(&literal).to_os_string()
 }
 
+/// The deployed `diff_git`: raw output with the diff caps, stdin patch data,
+/// and the diff helper's own error messages.
 fn diff_git(
     program: Program<'_>,
     worktree: &OsStr,
@@ -507,6 +670,7 @@ struct FileDiff {
     binary: bool,
     large: bool,
     header: Vec<u8>,
+    staged_header: Vec<u8>,
 }
 
 fn hunks_json(hunks: &[wt::ParsedHunk]) -> Vec<Value> {
@@ -534,6 +698,17 @@ fn unreadable_record(operation_id: &str) -> Value {
     json!({"operationId": operation_id, "state": "unreadable", "status": {"owned": false}})
 }
 
+fn valid_review_commit(value: &str) -> bool {
+    matches!(value.len(), 40 | 64)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn valid_tree(value: &str) -> bool {
+    valid_review_commit(value)
+}
+
 fn base_commit_text(record: &Value) -> Result<String, String> {
     record
         .get("baseCommit")
@@ -547,6 +722,58 @@ fn base_commit_text(record: &Value) -> Result<String, String> {
 pub struct Service {
     root: PathBuf,
     sandbox: Option<Sandbox>,
+}
+
+struct HostGhRunner<'a> {
+    service: &'a Service,
+}
+
+impl GhRunner for HostGhRunner<'_> {
+    fn gh(&self, args: &[String]) -> Result<String, GhError> {
+        let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+        match run_capped(
+            Program::Gh,
+            &args,
+            None,
+            Duration::from_secs(25),
+            500_000,
+            STDERR_LIMIT,
+        ) {
+            Ok(Outcome::Done {
+                code: 0, stdout, ..
+            }) => String::from_utf8(stdout)
+                .map_err(|_| GhError::new("GitHub returned a non-UTF-8 response")),
+            Ok(Outcome::LimitExceeded { stderr: false }) => Err(GhError::new(
+                "GitHub response is too large; narrow the query",
+            )),
+            _ => Err(GhError::new(
+                "GitHub request failed; check host gh authentication, repository access, and network",
+            )),
+        }
+    }
+
+    fn git(&self, dir: &Path, args: &[&str]) -> Result<String, GhError> {
+        let directory = dir
+            .to_str()
+            .ok_or_else(|| GhError::new("Repository path is not UTF-8"))?;
+        let mut full = Vec::with_capacity(args.len() + 2);
+        full.push("-C");
+        full.push(directory);
+        full.extend_from_slice(args);
+        git(self.service.git_program(), &full, SHORT_TIMEOUT).map_err(GhError::new)
+    }
+
+    fn worktree_identity(&self, payload: &Value) -> Result<(), GhError> {
+        let record = self.service.diff_unit(payload).map_err(GhError::new)?;
+        if record["path"].as_str() != payload["repository"].as_str()
+            || record["branch"].as_str() != payload["branch"].as_str()
+        {
+            return Err(GhError::new(
+                "PR creation requires managed worktree identity",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Service {
@@ -566,6 +793,44 @@ impl Service {
                 .map_err(|error| format!("SSH Git isolation is unavailable: {error}"))?,
         );
         git(service.git_program(), &["--version"], SHORT_TIMEOUT)?;
+        Ok(service)
+    }
+
+    /// Checkpoint mutations use the same seccomp boundary as review, but
+    /// Landlock grants only the owned checkout, its Git admin/common dirs,
+    /// and this operation's lock directory. The alternate index lives in the
+    /// admin dir, so no broad temporary-directory write is needed.
+    pub(super) fn open_ssh_checkpoint(root: PathBuf, record: &Value) -> Result<Self, String> {
+        let mut service = Self::open_ssh_review(root)?;
+        let path = record
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("This unit has no owned worktree")?;
+        let index = service.checkpoint_git_path(path, "index")?;
+        let admin = index
+            .parent()
+            .ok_or("Worktree Git administration directory is unavailable")?
+            .to_path_buf();
+        let common = service.checkpoint_common_directory(path)?;
+        let locks = service.root.join("locks");
+        reject_symlink_components(&locks)
+            .map_err(|error| format!("Worktree lock directory is unsafe: {error}"))?;
+        fs::create_dir_all(&locks)
+            .map_err(|error| format!("Worktree lock directory is unavailable: {error}"))?;
+        reject_symlink_components(&locks)
+            .map_err(|error| format!("Worktree lock directory is unsafe: {error}"))?;
+        let sandbox = service
+            .sandbox
+            .as_ref()
+            .ok_or("SSH checkpoint isolation is unavailable")?
+            .provision(&[
+                Path::new(path),
+                admin.as_path(),
+                common.as_path(),
+                locks.as_path(),
+            ])
+            .map_err(|error| format!("SSH checkpoint isolation is unavailable: {error}"))?;
+        service.sandbox = Some(sandbox);
         Ok(service)
     }
 
@@ -870,13 +1135,62 @@ impl Service {
         }))
     }
 
+    /// Refresh the saved PR through `gh pr view` on the execution host. The
+    /// record is reloaded after taking the same lease as archive/confirm, so
+    /// a delayed list response cannot save over a newer lifecycle state.
+    fn refresh_pull_request(&self, operation_id: &str) -> Result<Option<Value>, String> {
+        self.with_lock(operation_id, || {
+            let Some(mut record) = self.load_record(operation_id)? else {
+                return Ok(None);
+            };
+            if record.get("state") == Some(&json!("archived")) {
+                return Ok(Some(record));
+            }
+            let Some(pr) = record.get("pullRequest").filter(|pr| pr.is_object()) else {
+                return Ok(Some(record));
+            };
+            let repo = pr["repo"].as_str().unwrap_or_default().to_owned();
+            let number = pr["number"].as_i64().unwrap_or_default();
+            if repo.is_empty() || number <= 0 {
+                record["pullRequest"]["statusStale"] = json!(true);
+                record["pullRequest"]["statusCheckRollup"] = json!([]);
+                let _ = self.save_record(&record);
+                return Ok(Some(record));
+            }
+            let refreshed = agentc2_core::github::github_request(
+                &json!({"repo": repo, "operation": "pr", "number": number}),
+                &HostGhRunner { service: self },
+            );
+            match refreshed {
+                Ok(mut fresh) => {
+                    fresh["repo"] = json!(repo);
+                    fresh["headCommit"] = fresh["headRefOid"].clone();
+                    if let Some(object) = fresh.as_object_mut() {
+                        object.remove("statusStale");
+                    }
+                    record["pullRequest"] = fresh;
+                }
+                Err(_) => {
+                    record["pullRequest"]["statusStale"] = json!(true);
+                    record["pullRequest"]["statusCheckRollup"] = json!([]);
+                }
+            }
+            let _ = self.save_record(&record);
+            Ok(Some(record))
+        })
+    }
+
     /// The deployed `worktree_list`: readable records with their status,
     /// unreadable ones as placeholders, capped at the first 200 records.
     pub fn list(&self) -> Result<Vec<Value>, String> {
-        self.list_bounded(usize::MAX)
+        self.list_bounded(usize::MAX, true)
     }
 
-    pub(crate) fn list_bounded(&self, mut budget: usize) -> Result<Vec<Value>, String> {
+    pub(crate) fn list_bounded(
+        &self,
+        mut budget: usize,
+        refresh: bool,
+    ) -> Result<Vec<Value>, String> {
         let directory = self.root.join("records");
         let mut entries = std::collections::BTreeSet::new();
         if let Ok(read) = fs::read_dir(&directory) {
@@ -902,13 +1216,24 @@ impl Service {
                 continue;
             };
             let entry = match self.load_record(operation_id) {
-                Ok(Some(mut record)) => match self.state(&record, true) {
-                    Ok(status) => {
-                        record["status"] = status;
-                        record
+                Ok(Some(record)) => {
+                    let record = if refresh {
+                        self.refresh_pull_request(operation_id)
+                    } else {
+                        Ok(Some(record))
+                    };
+                    match record {
+                        Ok(Some(mut record)) => match self.state(&record, true) {
+                            Ok(status) => {
+                                record["status"] = status;
+                                record
+                            }
+                            Err(_) => unreadable_record(operation_id),
+                        },
+                        Ok(None) => continue,
+                        Err(_) => unreadable_record(operation_id),
                     }
-                    Err(_) => unreadable_record(operation_id),
-                },
+                }
                 Ok(None) => continue,
                 Err(_) => unreadable_record(operation_id),
             };
@@ -1672,10 +1997,16 @@ impl Service {
         let operation_id = payload
             .get("operationId")
             .and_then(Value::as_str)
+            .filter(|id| wt::valid_operation_id(id))
             .ok_or("Invalid worktree operation ID")?;
-        if !wt::valid_operation_id(operation_id) {
-            return Err("Invalid worktree operation ID".to_owned());
-        }
+        self.with_lock(operation_id, || self.archive_locked(payload))
+    }
+
+    fn archive_locked(&self, payload: &Value) -> Result<Value, String> {
+        let operation_id = payload
+            .get("operationId")
+            .and_then(Value::as_str)
+            .ok_or("Invalid worktree operation ID")?;
         let mut record = self
             .load_record(operation_id)?
             .filter(|record| record.get("state") != Some(&json!("archived")))
@@ -1864,10 +2195,949 @@ impl Service {
         wt::diff_paths(&staged, &changed, &untracked)
     }
 
+    fn index_tree(&self, path: &str) -> Result<String, String> {
+        let output = diff_git(
+            self.git_program(),
+            OsStr::new(path),
+            &[OsStr::new("write-tree")],
+            None,
+            1000,
+        )?;
+        let tree = std::str::from_utf8(&output)
+            .map_err(|_| "Git returned an invalid index tree".to_owned())?
+            .trim()
+            .to_owned();
+        if !valid_tree(&tree) {
+            return Err("Git returned an invalid index tree".into());
+        }
+        Ok(tree)
+    }
+
+    fn checkpoint_git_directory(&self, path: &str, common: bool) -> Result<PathBuf, String> {
+        // Do not use --git-path here: Git resolves symlinked ref namespaces
+        // before returning them, which would hide the redirection from the
+        // validator. Resolve only the relative admin path lexically instead.
+        let value = git(
+            self.git_program(),
+            &[
+                "-C",
+                path,
+                "rev-parse",
+                if common {
+                    "--git-common-dir"
+                } else {
+                    "--git-dir"
+                },
+            ],
+            STATE_TIMEOUT,
+        )?;
+        let directory = PathBuf::from(value);
+        let directory = if directory.is_absolute() {
+            directory
+        } else {
+            Path::new(path).join(directory)
+        };
+        reject_symlink_components(&directory)?;
+        Ok(directory)
+    }
+
+    fn checkpoint_git_path(&self, path: &str, field: &str) -> Result<PathBuf, String> {
+        if field == "index" {
+            return Ok(self.checkpoint_git_directory(path, false)?.join("index"));
+        }
+        if let Some(reference) = field.strip_prefix("refs/") {
+            let value = self
+                .checkpoint_git_directory(path, true)?
+                .join("refs")
+                .join(reference);
+            reject_symlink_components(&value)?;
+            return Ok(value);
+        }
+        Err("Unsupported checkpoint Git path".to_owned())
+    }
+
+    fn checkpoint_common_directory(&self, path: &str) -> Result<PathBuf, String> {
+        self.checkpoint_git_directory(path, true)?
+            .canonicalize()
+            .map_err(|error| format!("Worktree Git common directory is unavailable: {error}"))
+    }
+
+    fn checkpoint_index_supported(&self, path: &str) -> Result<(), String> {
+        self.checkpoint_index_supported_at(path, None)
+    }
+
+    fn checkpoint_index_supported_at(
+        &self,
+        path: &str,
+        index: Option<&Path>,
+    ) -> Result<(), String> {
+        let index_env = index.map(|index| [(OsStr::new("GIT_INDEX_FILE"), index.as_os_str())]);
+        let env = match index_env.as_ref() {
+            Some(env) => &env[..],
+            None => &[],
+        };
+        let debug = git_env(
+            self.git_program(),
+            &["-C", path, "ls-files", "--debug"],
+            LONG_TIMEOUT,
+            env,
+        )?;
+        let mut unsupported = Vec::new();
+        for line in debug.lines() {
+            let Some((_, flags)) = line.rsplit_once("flags: ") else {
+                continue;
+            };
+            let flags = u32::from_str_radix(flags, 16)
+                .map_err(|_| "Checkpoint index flags could not be validated".to_owned())?;
+            if flags & 0x2000_0000 != 0 && !unsupported.contains(&"intent-to-add") {
+                unsupported.push("intent-to-add");
+            }
+            if flags & 0x4000_0000 != 0 && !unsupported.contains(&"skip-worktree") {
+                unsupported.push("skip-worktree");
+            }
+            if flags & !0x6000_0000 != 0 && !unsupported.contains(&"extended flags") {
+                unsupported.push("extended flags");
+            }
+        }
+        let entries = git_env(
+            self.git_program(),
+            &["-C", path, "ls-files", "--stage", "-z"],
+            LONG_TIMEOUT,
+            env,
+        )?;
+        for entry in entries.split('\0').filter(|entry| !entry.is_empty()) {
+            let metadata = entry
+                .split('\t')
+                .next()
+                .ok_or("Checkpoint index entry could not be validated")?;
+            let mut fields = metadata.split_whitespace();
+            let (_mode, _oid, stage) = (fields.next(), fields.next(), fields.next());
+            if stage.is_none() || fields.next().is_some() {
+                return Err("Checkpoint index entry could not be validated".to_owned());
+            }
+            if stage != Some("0") && !unsupported.contains(&"unmerged") {
+                unsupported.push("unmerged");
+            }
+        }
+        if unsupported.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Checkpoint unsupported index state: {}; no changes made",
+                unsupported.join(", ")
+            ))
+        }
+    }
+
+    fn checkpoint_index_bytes(&self, path: &str, blob: &str) -> Result<Vec<u8>, String> {
+        let bytes = git_bytes(
+            self.git_program(),
+            &["-C", path, "cat-file", "blob", blob],
+            LONG_TIMEOUT,
+        )
+        .map_err(|error| {
+            format!("Checkpoint index snapshot is unsupported; no changes made: {error}")
+        })?;
+        if bytes.len() > CHECKPOINT_INDEX_LIMIT {
+            return Err("Checkpoint index snapshot exceeds the size limit".to_owned());
+        }
+        let index = self.checkpoint_git_path(path, "index")?;
+        let admin = index
+            .parent()
+            .ok_or("Checkpoint index directory is unavailable")?;
+        let temporary = admin.join(format!(
+            "agentc2-checkpoint-validate-{}",
+            Self::checkpoint_id()?
+        ));
+        let result = (|| -> Result<(), String> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temporary)
+                .map_err(|error| {
+                    format!("Checkpoint index validation could not be created: {error}")
+                })?;
+            file.write_all(&bytes).map_err(|error| {
+                format!("Checkpoint index snapshot could not be validated: {error}")
+            })?;
+            drop(file);
+            self.checkpoint_index_supported_at(path, Some(&temporary))
+                .map_err(|error| {
+                    format!("Checkpoint index snapshot is unsupported; no changes made: {error}")
+                })?;
+            let index_env = [(OsStr::new("GIT_INDEX_FILE"), temporary.as_os_str())];
+            git_env(
+                self.git_program(),
+                &["-C", path, "write-tree"],
+                LONG_TIMEOUT,
+                &index_env,
+            )
+            .map(|_| ())
+            .map_err(|error| {
+                format!("Checkpoint index snapshot is unsupported; no changes made: {error}")
+            })
+        })();
+        let _ = fs::remove_file(&temporary);
+        result?;
+        Ok(bytes)
+    }
+
+    fn checkpoint_index_blob(&self, path: &str, commit: &str) -> Result<String, String> {
+        let index_commit = git(
+            self.git_program(),
+            &[
+                "-C",
+                path,
+                "rev-parse",
+                "--verify",
+                format!("{commit}^2").as_str(),
+            ],
+            LONG_TIMEOUT,
+        )?;
+        let message = git(
+            self.git_program(),
+            &[
+                "-C",
+                path,
+                "show",
+                "-s",
+                "--format=%B",
+                index_commit.as_str(),
+            ],
+            LONG_TIMEOUT,
+        )?;
+        if message.lines().next() != Some("AgentC2 checkpoint index") {
+            return Err("Checkpoint index snapshot is unsupported; no changes made".to_owned());
+        }
+        let blob = message
+            .lines()
+            .find_map(|line| line.strip_prefix(CHECKPOINT_INDEX_MARKER))
+            // SHA-1 object IDs are 40 hex characters, SHA-256 ones 64. A blob
+            // whose length does not match the repository's object format is
+            // rejected by cat-file below, so accepting both is safe.
+            .filter(|blob| {
+                (blob.len() == 40 || blob.len() == 64)
+                    && blob.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+            .ok_or("Checkpoint index snapshot is unsupported; no changes made")?;
+        self.checkpoint_index_bytes(path, blob)?;
+        Ok(blob.to_owned())
+    }
+
+    /// Returns whether the checkpoint tree is empty after checking collisions.
+    fn checkpoint_untracked_collision(&self, path: &str, commit: &str) -> Result<bool, String> {
+        let tree = git_bytes(
+            self.git_program(),
+            &["-C", path, "ls-tree", "-r", "-z", commit],
+            LONG_TIMEOUT,
+        )?;
+        let untracked = git_bytes(
+            self.git_program(),
+            &["-C", path, "ls-files", "--others", "-z"],
+            LONG_TIMEOUT,
+        )?;
+        let staged = git_bytes(
+            self.git_program(),
+            &["-C", path, "ls-files", "--stage", "-z"],
+            LONG_TIMEOUT,
+        )?;
+        // Submodule entries in the live index. `ls-files --others` never lists
+        // the contents of a populated gitlink, so the untracked check below
+        // cannot see them; a checkpoint regular file landing on one would let
+        // Git's forced checkout remove the submodule's working tree.
+        let gitlinks = staged
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .filter_map(|entry| {
+                let tab = entry.iter().position(|byte| *byte == b'\t')?;
+                entry.starts_with(b"160000 ").then(|| &entry[tab + 1..])
+            })
+            .collect::<Vec<_>>();
+        let mut tracked = std::collections::BTreeSet::new();
+        for entry in tree
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+        {
+            // `<mode> <type> <oid>\t<path>`; the path may contain further tabs.
+            let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+                continue;
+            };
+            let (meta, name) = (&entry[..tab], &entry[tab + 1..]);
+            tracked.insert(name);
+            if meta.starts_with(b"160000") {
+                continue;
+            }
+            // A regular-file checkpoint entry collides with a live submodule
+            // when it sits on the gitlink path, under it, or above it: Git's
+            // forced checkout would remove the populated gitlink's directory
+            // (including ignored files inside it) in every case.
+            if gitlinks.iter().any(|gitlink| {
+                name == *gitlink
+                    || (name.starts_with(gitlink) && name.get(gitlink.len()) == Some(&b'/'))
+                    || (gitlink.starts_with(name) && gitlink.get(name.len()) == Some(&b'/'))
+            }) {
+                return Err("Restore would replace a submodule; no changes made".to_owned());
+            }
+        }
+        if untracked
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .any(|entry| checkpoint_path_collision(&tracked, entry))
+        {
+            return Err(
+                "Restore would overwrite an untracked or ignored file; no changes made".to_owned(),
+            );
+        }
+        Ok(tracked.is_empty())
+    }
+
+    fn revalidate_checkpoint(&self, payload: &Value, expected: &Value) -> Result<(), String> {
+        let current = self.checkpoint_mutation_unit(payload)?;
+        if &current != expected {
+            return Err("Managed worktree or session changed; restore aborted".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Abort a restore whose safety snapshot no longer matches the live state.
+    /// A running agent or a hunk action can write between the safety snapshot
+    /// and the target restore; those writes would be erased by the restore and
+    /// are absent from the recovery checkpoint, so a moved HEAD or worktree is
+    /// refused before the first destructive write. This narrows the window to
+    /// the gap between this check and the restore; full writer coordination
+    /// would require holding the operation lock across hunk actions, which is
+    /// a separate change. Index-content drift is not byte-compared here: the
+    /// index carries stat-cache data that Git refreshes opportunistically, so
+    /// a raw compare false-positives on an untouched worktree. The worktree
+    /// diff is the signal that catches the writes `git restore` would erase.
+    fn revalidate_snapshot_fresh(&self, record: &Value, safety_commit: &str) -> Result<(), String> {
+        let path = record
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("This unit has no owned worktree")?;
+        let stale = || "Worktree changed after the safety snapshot; restore aborted".to_owned();
+        let head = git(
+            self.git_program(),
+            &["-C", path, "rev-parse", "HEAD"],
+            LONG_TIMEOUT,
+        )
+        .map_err(|_| stale())?;
+        let safety_head = git(
+            self.git_program(),
+            &["-C", path, "rev-parse", &format!("{safety_commit}^1")],
+            LONG_TIMEOUT,
+        )
+        .map_err(|_| stale())?;
+        if head != safety_head {
+            return Err(stale());
+        }
+        // The tracked worktree must still match the safety tree; `git diff
+        // --quiet` exits nonzero once it has moved. Submodule dirtiness is
+        // ignored so an already-dirty submodule is not mistaken for worktree
+        // drift (and so no nested `git status`, which the SSH sandbox denies,
+        // is spawned); a gitlink commit change is still reported.
+        git(
+            self.git_program(),
+            &[
+                "-C",
+                path,
+                "diff",
+                "--quiet",
+                "--ignore-submodules=dirty",
+                safety_commit,
+            ],
+            LONG_TIMEOUT,
+        )
+        .map_err(|_| stale())?;
+        Ok(())
+    }
+
+    fn restore_checkpoint_index(
+        &self,
+        payload: &Value,
+        expected: &Value,
+        blob: &str,
+    ) -> Result<(), String> {
+        let path = expected
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("This unit has no owned worktree")?;
+        self.revalidate_checkpoint(payload, expected)?;
+        let index = self.checkpoint_git_path(path, "index")?;
+        let admin = index
+            .parent()
+            .ok_or("Checkpoint index directory is unavailable")?;
+        let lock = admin.join("index.lock");
+        // Validate the exact object again immediately before creating the
+        // live index lock. A malformed or legacy blob must never replace the
+        // live index, even if a checkpoint was crafted outside this service.
+        let bytes = self.checkpoint_index_bytes(path, blob)?;
+        let mut lock_created = false;
+        let result = (|| -> Result<(), String> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&lock)
+                .map_err(|error| format!("Checkpoint index lock could not be created: {error}"))?;
+            lock_created = true;
+            file.write_all(&bytes)
+                .and_then(|()| file.sync_all())
+                .map_err(|error| {
+                    format!("Checkpoint index snapshot could not be written: {error}")
+                })?;
+            drop(file);
+            // The rename replaces the live index, so validate the checkout and
+            // session again immediately before this destructive step.
+            self.revalidate_checkpoint(payload, expected)?;
+            if let Ok(metadata) = fs::symlink_metadata(&index)
+                && (metadata.file_type().is_symlink() || !metadata.is_file())
+            {
+                return Err("Checkpoint index path is unsafe".to_owned());
+            }
+            fs::rename(&lock, &index)
+                .map_err(|error| format!("Checkpoint index could not be restored: {error}"))?;
+            // The rename moved this lock onto the index. Clearing the flag
+            // keeps cleanup from unlinking a lock another Git process may
+            // have acquired at that pathname in the meantime.
+            lock_created = false;
+            Ok(())
+        })();
+        if lock_created {
+            let _ = fs::remove_file(&lock);
+        }
+        result
+    }
+
+    /// Resolve the launched record and bind it to the exact tmux identity.
+    /// Listing may inspect a stopped session; mutations require a live owner.
+    pub(super) fn checkpoint_unit(&self, payload: &Value) -> Result<Value, String> {
+        self.checkpoint_unit_mode(payload, false)
+    }
+
+    pub(super) fn checkpoint_mutation_unit(&self, payload: &Value) -> Result<Value, String> {
+        self.checkpoint_unit_mode(payload, true)
+    }
+
+    fn checkpoint_unit_mode(&self, payload: &Value, require_active: bool) -> Result<Value, String> {
+        let operation_id = payload
+            .get("operationId")
+            .and_then(Value::as_str)
+            .ok_or("Invalid worktree operation ID")?;
+        if !wt::valid_operation_id(operation_id) {
+            return Err("Invalid worktree operation ID".to_owned());
+        }
+        let name = payload
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let record = self
+            .load_record(operation_id)?
+            .filter(|record| {
+                record.get("state") == Some(&json!("launched"))
+                    && record.get("name") == Some(&json!(name))
+            })
+            .ok_or("This unit has no owned worktree")?;
+        let status = self.state(&record, false)?;
+        if status.get("owned").and_then(Value::as_bool) != Some(true) {
+            return Err("Checkpoint requires an owned managed worktree".to_owned());
+        }
+        let record_name = record
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let path = record
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        match tmux_identity(record_name)? {
+            Some(id) => {
+                // Option reads must distinguish an empty marker from a failed
+                // or timed-out read; uncertainty is never ownership proof.
+                if archive_session_option(&id, "@hq_worktree")? != operation_id
+                    || archive_session_option(&id, "@hq_cwd")? != path
+                {
+                    return Err(
+                        "Unit/worktree association is unavailable; refresh inventory".to_owned(),
+                    );
+                }
+            }
+            None if require_active => {
+                return Err(
+                    "Checkpoint requires an active managed session; no changes made".to_owned(),
+                );
+            }
+            None => {}
+        }
+        Ok(record)
+    }
+
+    fn checkpoint_ref(record: &Value, checkpoint_id: &str) -> Result<String, String> {
+        if !wt::valid_operation_id(checkpoint_id) {
+            return Err("Invalid checkpoint ID".to_owned());
+        }
+        let operation_id = record
+            .get("operationId")
+            .and_then(Value::as_str)
+            .ok_or("Invalid worktree operation ID")?;
+        Ok(format!(
+            "refs/agentc2/checkpoints/{operation_id}/{checkpoint_id}"
+        ))
+    }
+
+    fn checkpoint_id() -> Result<String, String> {
+        let mut bytes = [0u8; 16];
+        fs::File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(&mut bytes))
+            .map_err(|error| format!("Checkpoint ID could not be generated: {error}"))?;
+        Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
+    fn checkpoint_timestamp() -> Result<(String, i64), String> {
+        let duration = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| format!("Checkpoint clock is unavailable: {error}"))?;
+        let seconds = i64::try_from(duration.as_secs())
+            .map_err(|_| "Checkpoint clock is outside the supported range".to_owned())?;
+        let date = DateTime::<Utc>::from_timestamp(seconds, duration.subsec_nanos())
+            .ok_or("Checkpoint clock is outside the supported range")?;
+        Ok((date.to_rfc3339_opts(SecondsFormat::Millis, true), seconds))
+    }
+
+    fn checkpoint_summary(payload: &Value) -> Result<String, String> {
+        let summary = match payload.get("summary") {
+            None | Some(Value::Null) => "Manual checkpoint",
+            Some(Value::String(summary)) => summary,
+            Some(_) => return Err("Invalid checkpoint summary".to_owned()),
+        };
+        let normalized = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+        let normalized = normalized.chars().take(200).collect::<String>();
+        Ok(if normalized.is_empty() {
+            "Manual checkpoint".to_owned()
+        } else {
+            normalized
+        })
+    }
+
+    /// Store the exact index bytes as a Git blob and a second parent commit.
+    /// The full tree contains only index-tracked paths; untracked and ignored
+    /// files are deliberately left out so restore never cleans them away.
+    fn checkpoint_create_record(&self, record: &Value, summary: &str) -> Result<Value, String> {
+        let path = record
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("This unit has no owned worktree")?;
+        let operation_id = record
+            .get("operationId")
+            .and_then(Value::as_str)
+            .ok_or("Invalid worktree operation ID")?;
+        self.checkpoint_index_supported(path)?;
+        let head = git(
+            self.git_program(),
+            &["-C", path, "rev-parse", "HEAD"],
+            LONG_TIMEOUT,
+        )?;
+        let index = self.checkpoint_git_path(path, "index")?;
+        let metadata = fs::symlink_metadata(&index)
+            .map_err(|error| format!("Checkpoint index is unavailable: {error}"))?;
+        if !metadata.is_file() || metadata.len() as usize > CHECKPOINT_INDEX_LIMIT {
+            return Err("Checkpoint index is unsafe or too large".to_owned());
+        }
+        let index_bytes = fs::read(&index)
+            .map_err(|error| format!("Checkpoint index could not be read: {error}"))?;
+        let admin = index
+            .parent()
+            .ok_or("Checkpoint index directory is unavailable")?;
+        let id = Self::checkpoint_id()?;
+        let temporary = admin.join(format!("agentc2-checkpoint-{id}"));
+        let reference = Self::checkpoint_ref(record, &id)?;
+        self.checkpoint_git_path(path, &reference)?;
+        // A commit message is not a Git reachability root. Keep the exact
+        // index blob alive from a dedicated ref so `git gc --prune=now` cannot
+        // prune the snapshot needed by restore.
+        let index_reference = format!("refs/agentc2/checkpoint-index/{operation_id}/{id}");
+        self.checkpoint_git_path(path, &index_reference)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(|error| format!("Checkpoint index could not be created: {error}"))?;
+        file.write_all(&index_bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|error| format!("Checkpoint index could not be copied: {error}"))?;
+        drop(file);
+        let result = (|| -> Result<Value, String> {
+            let index_env = [(OsStr::new("GIT_INDEX_FILE"), temporary.as_os_str())];
+            let temporary_text = temporary
+                .to_str()
+                .ok_or("Checkpoint index path is not valid UTF-8")?;
+            // Hash before write-tree: Git may add cache-tree extensions to the
+            // temporary index, and the saved blob must be the exact original.
+            let index_blob = git(
+                self.git_program(),
+                &[
+                    "-C",
+                    path,
+                    "hash-object",
+                    "-w",
+                    "--no-filters",
+                    temporary_text,
+                ],
+                LONG_TIMEOUT,
+            )?;
+            let index_tree = git_env(
+                self.git_program(),
+                &["-C", path, "write-tree"],
+                LONG_TIMEOUT,
+                &index_env,
+            )?;
+            // Start with the real index, then update only tracked paths. This
+            // retains staged additions/deletions while excluding untracked files.
+            git_env(
+                self.git_program(),
+                &["-C", path, "add", "-u"],
+                LONG_TIMEOUT,
+                &index_env,
+            )?;
+            let full_tree = git_env(
+                self.git_program(),
+                &["-C", path, "write-tree"],
+                LONG_TIMEOUT,
+                &index_env,
+            )?;
+            let (created_at, _) = Self::checkpoint_timestamp()?;
+            let identity = [
+                (OsStr::new("GIT_AUTHOR_NAME"), OsStr::new("AgentC2")),
+                (
+                    OsStr::new("GIT_AUTHOR_EMAIL"),
+                    OsStr::new("agentc2@localhost"),
+                ),
+                (OsStr::new("GIT_COMMITTER_NAME"), OsStr::new("AgentC2")),
+                (
+                    OsStr::new("GIT_COMMITTER_EMAIL"),
+                    OsStr::new("agentc2@localhost"),
+                ),
+                (
+                    OsStr::new("GIT_AUTHOR_DATE"),
+                    OsStr::new(created_at.as_str()),
+                ),
+                (
+                    OsStr::new("GIT_COMMITTER_DATE"),
+                    OsStr::new(created_at.as_str()),
+                ),
+            ];
+            let index_message =
+                format!("AgentC2 checkpoint index\n\n{CHECKPOINT_INDEX_MARKER}{index_blob}");
+            let index_commit = git_env(
+                self.git_program(),
+                &[
+                    "-C",
+                    path,
+                    "commit-tree",
+                    index_tree.as_str(),
+                    "-p",
+                    head.as_str(),
+                    "-m",
+                    index_message.as_str(),
+                ],
+                LONG_TIMEOUT,
+                &identity,
+            )?;
+            let subject = format!("{CHECKPOINT_SUBJECT}{summary}");
+            let commit = git_env(
+                self.git_program(),
+                &[
+                    "-C",
+                    path,
+                    "commit-tree",
+                    full_tree.as_str(),
+                    "-p",
+                    head.as_str(),
+                    "-p",
+                    index_commit.as_str(),
+                    "-m",
+                    subject.as_str(),
+                ],
+                LONG_TIMEOUT,
+                &identity,
+            )?;
+            // Revalidate the namespace immediately before the ref writes. The
+            // --no-deref flag also prevents a final symref from being followed.
+            self.checkpoint_git_path(path, &reference)?;
+            self.checkpoint_git_path(path, &index_reference)?;
+            // Write the blob root first: if the process stops between the two
+            // writes, an orphaned blob ref is safer than a saved checkpoint
+            // whose only index reference was text in a commit message.
+            git(
+                self.git_program(),
+                &[
+                    "-C",
+                    path,
+                    "update-ref",
+                    "--no-deref",
+                    index_reference.as_str(),
+                    index_blob.as_str(),
+                ],
+                LONG_TIMEOUT,
+            )?;
+            git(
+                self.git_program(),
+                &[
+                    "-C",
+                    path,
+                    "update-ref",
+                    "--no-deref",
+                    reference.as_str(),
+                    commit.as_str(),
+                ],
+                LONG_TIMEOUT,
+            )?;
+            Ok(json!({
+                "id": id,
+                "operationId": operation_id,
+                "createdAt": created_at,
+                "summary": summary,
+                "commit": commit,
+            }))
+        })();
+        let _ = fs::remove_file(&temporary);
+        result
+    }
+
+    pub fn create_checkpoint(&self, payload: &Value) -> Result<Value, String> {
+        let operation_id = payload
+            .get("operationId")
+            .and_then(Value::as_str)
+            .ok_or("Invalid worktree operation ID")?;
+        if !wt::valid_operation_id(operation_id) {
+            return Err("Invalid worktree operation ID".to_owned());
+        }
+        self.with_lock(operation_id, || {
+            let record = self.checkpoint_mutation_unit(payload)?;
+            let summary = Self::checkpoint_summary(payload)?;
+            self.checkpoint_create_record(&record, &summary)
+        })
+    }
+
+    pub fn checkpoints(&self, payload: &Value) -> Result<Value, String> {
+        let operation_id = payload
+            .get("operationId")
+            .and_then(Value::as_str)
+            .ok_or("Invalid worktree operation ID")?;
+        if !wt::valid_operation_id(operation_id) {
+            return Err("Invalid worktree operation ID".to_owned());
+        }
+        // Listing is read-only. In particular, do not create a lock file in
+        // the SSH review sandbox just to serialize a for-each-ref snapshot.
+        let record = self.checkpoint_unit(payload)?;
+        let path = record
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("This unit has no owned worktree")?;
+        let prefix = format!("refs/agentc2/checkpoints/{operation_id}/");
+        self.checkpoint_git_path(path, prefix.trim_end_matches('/'))?;
+        let output = git(
+            self.git_program(),
+            &[
+                "-C",
+                path,
+                "for-each-ref",
+                "--format=%(refname)%00%(objectname)%00%(committerdate:unix)%00%(subject)",
+                prefix.as_str(),
+            ],
+            LONG_TIMEOUT,
+        )?;
+        let mut entries = Vec::new();
+        for line in output.lines() {
+            let fields = line.split('\0').collect::<Vec<_>>();
+            if fields.len() != 4 {
+                continue;
+            }
+            let Some(id) = fields[0].strip_prefix(&prefix) else {
+                continue;
+            };
+            if !wt::valid_operation_id(id) || !fields[3].starts_with(CHECKPOINT_SUBJECT) {
+                continue;
+            }
+            let Ok(timestamp) = fields[2].parse::<i64>() else {
+                continue;
+            };
+            let Some(date) = DateTime::<Utc>::from_timestamp(timestamp, 0) else {
+                continue;
+            };
+            let item = json!({
+                "id": id,
+                "operationId": operation_id,
+                "createdAt": date.to_rfc3339_opts(SecondsFormat::Millis, true),
+                "summary": &fields[3][CHECKPOINT_SUBJECT.len()..],
+                "commit": fields[1],
+            });
+            entries.push((timestamp, id.to_owned(), item));
+        }
+        entries.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+        Ok(Value::Array(
+            entries
+                .into_iter()
+                .take(100)
+                .map(|(_, _, item)| item)
+                .collect(),
+        ))
+    }
+
+    pub fn restore_checkpoint(&self, payload: &Value) -> Result<Value, String> {
+        let operation_id = payload
+            .get("operationId")
+            .and_then(Value::as_str)
+            .ok_or("Invalid worktree operation ID")?;
+        if !wt::valid_operation_id(operation_id) {
+            return Err("Invalid worktree operation ID".to_owned());
+        }
+        let checkpoint_id = payload
+            .get("checkpointId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !wt::valid_operation_id(checkpoint_id) {
+            return Err("Invalid checkpoint ID".to_owned());
+        }
+        self.with_lock(operation_id, || {
+            let record = self.checkpoint_mutation_unit(payload)?;
+            let path = record
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("This unit has no owned worktree")?;
+            let reference = Self::checkpoint_ref(&record, checkpoint_id)?;
+            self.checkpoint_git_path(path, &reference)?;
+            let commit = git(
+                self.git_program(),
+                &[
+                    "-C",
+                    path,
+                    "rev-parse",
+                    "--verify",
+                    format!("{reference}^{{commit}}").as_str(),
+                ],
+                LONG_TIMEOUT,
+            )?;
+            let subject = git(
+                self.git_program(),
+                &["-C", path, "show", "-s", "--format=%s", commit.as_str()],
+                LONG_TIMEOUT,
+            )?;
+            if !subject.starts_with(CHECKPOINT_SUBJECT) {
+                return Err("Checkpoint ref is not an AgentC2 checkpoint".to_owned());
+            }
+            // Legacy tree-only checkpoints cannot restore index flags or
+            // unmerged state exactly, so refuse them before writing a safety
+            // checkpoint or touching the worktree.
+            let target_index = self.checkpoint_index_blob(path, &commit)?;
+            self.checkpoint_untracked_collision(path, &commit)?;
+            // The safety ref is written before the first destructive Git
+            // command, so even a partial restore remains recoverable.
+            let safety = self.checkpoint_create_record(
+                &record,
+                &format!("Before restore {}", &checkpoint_id[..8]),
+            )?;
+            let safety_id = safety["id"]
+                .as_str()
+                .ok_or("Safety checkpoint ID is invalid")?
+                .to_owned();
+            let safety_commit = safety["commit"]
+                .as_str()
+                .ok_or("Safety checkpoint commit is invalid")?
+                .to_owned();
+            let safety_index = self.checkpoint_index_blob(path, &safety_commit)?;
+            // Refuse the restore if anything wrote between the safety snapshot
+            // and now; those writes would be erased by the target restore and
+            // are not recoverable from the safety checkpoint.
+            self.revalidate_snapshot_fresh(&record, &safety_commit)?;
+            // Tracks whether a mutation may have started. A preflight rejection
+            // (the collision/revalidation checks below) means nothing was
+            // mutated, so the error is returned directly instead of rolling the
+            // safety tree back over a tracked edit an agent may have made after
+            // the freshness check.
+            let mutated = std::cell::Cell::new(false);
+            let apply = |commit: &str, index_blob: &str| -> Result<(), String> {
+                self.revalidate_checkpoint(payload, &record)?;
+                let empty_restore = self.checkpoint_untracked_collision(path, commit)?
+                    && git_bytes(
+                        self.git_program(),
+                        &["-C", path, "ls-files", "-z"],
+                        LONG_TIMEOUT,
+                    )?
+                    .is_empty();
+                // `git restore` updates both the index and tracked worktree
+                // files. Revalidate again immediately before that mutation.
+                self.revalidate_checkpoint(payload, &record)?;
+                if !empty_restore {
+                    mutated.set(true);
+                    git(
+                        self.git_program(),
+                        &[
+                            "-C",
+                            path,
+                            // Never let a user's submodule.recurse=true make the
+                            // restore update a populated submodule's working tree.
+                            "-c",
+                            "submodule.recurse=false",
+                            "restore",
+                            format!("--source={commit}").as_str(),
+                            "--staged",
+                            "--worktree",
+                            ":/",
+                        ],
+                        LONG_TIMEOUT,
+                    )?;
+                }
+                // The index-only helper publishes the index atomically and
+                // returns success only after doing so; with `empty_restore`
+                // there was no `git restore`, so a failure here means the
+                // index was never republished and there is nothing to roll
+                // back. `mutated` stays false, so the caller returns the error
+                // directly instead of rolling over an agent's staged file.
+                // No clean: untracked, ignored, and outside files are never
+                // passed to a destructive cleanup command.
+                self.restore_checkpoint_index(payload, &record, index_blob)
+            };
+            if let Err(error) = apply(&commit, &target_index) {
+                if !mutated.get() {
+                    // Preflight rejection before any mutation: nothing was
+                    // changed, so there is nothing to roll back.
+                    return Err(error);
+                }
+                return match apply(&safety_commit, &safety_index) {
+                    Ok(()) => Err(format!(
+                        "Restore failed; current work is preserved in safety checkpoint {safety_id}: {error}"
+                    )),
+                    Err(rollback) => Err(format!(
+                        "Restore failed and safety checkpoint {safety_id} could not be reapplied: {rollback}; original error: {error}"
+                    )),
+                };
+            }
+            Ok(json!({
+                "restored": checkpoint_id,
+                "safetyCheckpoint": safety_id,
+                "changed": true,
+            }))
+        })
+    }
+
     /// The deployed `diff_files`: the changed-file list without raw bytes.
     pub fn files(&self, payload: &Value) -> Result<Value, String> {
         let record = self.diff_unit(payload)?;
         let entries = self.diff_paths(&record)?;
+        let path = record
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("This unit has no owned worktree")?;
+        // The SSH review sandbox is deliberately read-only and cannot lock
+        // the index for write-tree. Local commits still receive the tree.
+        let index_tree = self
+            .sandbox
+            .is_none()
+            .then(|| self.index_tree(path))
+            .transpose()?;
         Ok(Value::Array(
             entries
                 .iter()
@@ -1878,6 +3148,7 @@ impl Service {
                         "staged": entry.staged,
                         "unstaged": entry.unstaged,
                         "untracked": entry.untracked,
+                        "indexTree": index_tree.clone(),
                     })
                 })
                 .collect(),
@@ -1894,6 +3165,7 @@ impl Service {
                 binary: false,
                 large: false,
                 header: Vec::new(),
+                staged_header: Vec::new(),
             });
         }
         let path_text = record
@@ -1950,6 +3222,7 @@ impl Service {
                         binary: false,
                         large: true,
                         header: Vec::new(),
+                        staged_header: Vec::new(),
                     });
                 }
                 return Err(error);
@@ -1979,6 +3252,7 @@ impl Service {
             binary: staged_binary || unstaged_binary,
             large: false,
             header: unstaged_header,
+            staged_header,
         })
     }
 
@@ -1995,9 +3269,26 @@ impl Service {
             .iter()
             .find(|entry| entry.id == file_id)
             .ok_or("Changed file is unavailable; refresh the diff".to_owned())?;
+        let path = record
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("This unit has no owned worktree")?;
+        let index_tree = self
+            .sandbox
+            .is_none()
+            .then(|| self.index_tree(path))
+            .transpose()?;
+        if let (Some(reviewed), Some(actual)) = (
+            payload.get("indexTree").and_then(Value::as_str),
+            index_tree.as_deref(),
+        ) && reviewed != actual
+        {
+            return Err("The index changed; refresh the diff".into());
+        }
         let diff = self.diff_file(&record, file)?;
         Ok(json!({
             "revision": diff.revision,
+            "indexTree": index_tree,
             "staged": hunks_json(&diff.staged),
             "unstaged": hunks_json(&diff.unstaged),
             "summary": diff.summary,
@@ -2006,15 +3297,357 @@ impl Service {
         }))
     }
 
+    /// Commit, push, or open a PR for the same owned worktree reviewed above.
+    /// The per-worktree lease is shared with hunk writers; the reviewed OID is
+    /// also carried into each Git/GitHub boundary rather than trusting a
+    /// check-then-act branch name.
+    pub fn review_action(&self, payload: &Value) -> Result<Value, String> {
+        let operation_id = payload
+            .get("operationId")
+            .and_then(Value::as_str)
+            .filter(|id| wt::valid_operation_id(id))
+            .ok_or("Invalid worktree operation ID")?;
+        self.with_lock(operation_id, || self.review_action_locked(payload))
+    }
+
+    fn review_action_locked(&self, payload: &Value) -> Result<Value, String> {
+        let operation = payload
+            .get("operation")
+            .and_then(Value::as_str)
+            .filter(|operation| matches!(*operation, "commit" | "push" | "pr"))
+            .ok_or("Invalid worktree review action")?;
+        let reviewed = payload
+            .get("headCommit")
+            .and_then(Value::as_str)
+            .filter(|head| valid_review_commit(head))
+            .ok_or("A full reviewed HEAD commit is required")?
+            .to_owned();
+        let mut record = self.diff_unit(payload)?;
+        let path = record
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("This unit has no owned worktree")?
+            .to_owned();
+        let branch = record
+            .get("branch")
+            .and_then(Value::as_str)
+            .ok_or("Worktree ownership record is invalid")?
+            .to_owned();
+        let current_head = || -> Result<String, String> {
+            let output = diff_git(
+                self.git_program(),
+                OsStr::new(&path),
+                &[OsStr::new("rev-parse"), OsStr::new("HEAD")],
+                None,
+                1000,
+            )?;
+            let head = std::str::from_utf8(&output)
+                .map_err(|_| "Git returned an invalid HEAD".to_owned())?
+                .trim()
+                .to_owned();
+            if !valid_review_commit(&head) {
+                return Err("Git returned an invalid HEAD".into());
+            }
+            Ok(head)
+        };
+        let commit_message = if operation == "commit" {
+            Some(
+                payload
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .filter(|message| {
+                        !message.trim().is_empty()
+                            && message.len() <= 4000
+                            && !message.contains('\0')
+                    })
+                    .ok_or("Enter a commit message between 1 and 4000 characters")?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        if operation == "commit" {
+            let staged = diff_git(
+                self.git_program(),
+                OsStr::new(&path),
+                &[
+                    OsStr::new("diff"),
+                    OsStr::new("--cached"),
+                    OsStr::new("--name-only"),
+                    OsStr::new("-z"),
+                ],
+                None,
+                wt::DIFF_LIMIT,
+            )?;
+            if !staged.iter().any(|byte| *byte != 0) {
+                return Err("Stage at least one hunk before committing".into());
+            }
+        }
+        let head = current_head()?;
+        if head != reviewed {
+            return Err("Worktree HEAD changed; review the commit before continuing".into());
+        }
+        if operation == "commit" {
+            let message = commit_message.as_deref().unwrap_or_default();
+            let reviewed_tree = payload
+                .get("indexTree")
+                .and_then(Value::as_str)
+                .filter(|tree| valid_tree(tree))
+                .ok_or("A full reviewed index tree is required")?
+                .to_owned();
+            // The agent does not honor our flock. Capture and require the
+            // exact reviewed index tree; commit-tree below then commits those
+            // bytes even if the agent stages more work concurrently.
+            if self.index_tree(&path)? != reviewed_tree {
+                return Err("The index changed since review; refresh before committing".into());
+            }
+            let parent_line = diff_git(
+                self.git_program(),
+                OsStr::new(&path),
+                &[
+                    OsStr::new("rev-list"),
+                    OsStr::new("--parents"),
+                    OsStr::new("-n"),
+                    OsStr::new("1"),
+                    OsStr::new("HEAD"),
+                ],
+                None,
+                1000,
+            )?;
+            let parent_line = std::str::from_utf8(&parent_line)
+                .map_err(|_| "Git returned invalid commit parents".to_owned())?;
+            let mut fields = parent_line.split_whitespace();
+            let parent_commit = fields.next().unwrap_or_default();
+            let parents: Vec<&str> = fields.collect();
+            if parent_commit != reviewed || parents.len() > 1 {
+                return Err("Merge or multiple-parent commits are not supported".into());
+            }
+            let branch_ref = format!("refs/heads/{branch}");
+            let symbolic = diff_git(
+                self.git_program(),
+                OsStr::new(&path),
+                &[
+                    OsStr::new("symbolic-ref"),
+                    OsStr::new("-q"),
+                    OsStr::new("HEAD"),
+                ],
+                None,
+                1000,
+            )?;
+            if String::from_utf8_lossy(&symbolic).trim() != branch_ref {
+                return Err("Worktree branch changed before commit".into());
+            }
+            // Do not let a concurrent index update change the commit. The
+            // compare-and-swap ref update also rejects a concurrent commit.
+            let committed = diff_git(
+                self.git_program(),
+                OsStr::new(&path),
+                &[
+                    OsStr::new("commit-tree"),
+                    OsStr::new(&reviewed_tree),
+                    OsStr::new("-p"),
+                    OsStr::new(&reviewed),
+                    OsStr::new("-m"),
+                    OsStr::new(message),
+                ],
+                None,
+                10_000,
+            );
+            let new_head = match committed {
+                Ok(output) => {
+                    let head = String::from_utf8_lossy(&output).trim().to_owned();
+                    if !valid_review_commit(&head) {
+                        return Err("Git returned an invalid commit".into());
+                    }
+                    head
+                }
+                Err(error) => {
+                    let head = current_head().unwrap_or_else(|_| "unknown".into());
+                    return Err(format!(
+                        "{error}; commit outcome is uncertain at HEAD {head}; inspect the actual commit before retrying"
+                    ));
+                }
+            };
+            if let Err(error) = diff_git(
+                self.git_program(),
+                OsStr::new(&path),
+                &[
+                    OsStr::new("update-ref"),
+                    OsStr::new(&branch_ref),
+                    OsStr::new(&new_head),
+                    OsStr::new(&reviewed),
+                ],
+                None,
+                10_000,
+            ) {
+                let head = current_head().unwrap_or_else(|_| "unknown".into());
+                return Err(format!(
+                    "{error}; commit outcome is uncertain at HEAD {head}; inspect the actual commit before retrying"
+                ));
+            }
+            let head = current_head()?;
+            let tree = diff_git(
+                self.git_program(),
+                OsStr::new(&path),
+                &[OsStr::new("rev-parse"), OsStr::new("HEAD^{tree}")],
+                None,
+                1000,
+            )?;
+            let tree = String::from_utf8_lossy(&tree).trim().to_owned();
+            let parent_line = diff_git(
+                self.git_program(),
+                OsStr::new(&path),
+                &[
+                    OsStr::new("rev-list"),
+                    OsStr::new("--parents"),
+                    OsStr::new("-n"),
+                    OsStr::new("1"),
+                    OsStr::new("HEAD"),
+                ],
+                None,
+                1000,
+            )?;
+            let parent_line = String::from_utf8_lossy(&parent_line);
+            let mut fields = parent_line.split_whitespace();
+            let parent_commit = fields.next().unwrap_or_default();
+            let parents: Vec<&str> = fields.collect();
+            let second_parent = run_tolerant(
+                self.git_program(),
+                &["-C", &path, "rev-parse", "--verify", "HEAD^2"],
+                SHORT_TIMEOUT,
+            );
+            let no_second_parent = second_parent.0 != 0
+                && String::from_utf8_lossy(&second_parent.2).contains("Needed a single revision");
+            if head != new_head
+                || tree != reviewed_tree
+                || parent_commit != new_head
+                || parents != [reviewed.as_str()]
+                || !no_second_parent
+            {
+                return Err(format!(
+                    "Commit outcome changed at HEAD {head}; expected one parent {reviewed}, tree {reviewed_tree}, and no HEAD^2; review before pushing"
+                ));
+            }
+            return Ok(json!({"changed": true, "headCommit": new_head}));
+        }
+        let runner = HostGhRunner { service: self };
+        if operation == "push" {
+            agentc2_core::github::assert_matching_remotes_for_path(&runner, Path::new(&path))
+                .map_err(|error| error.to_string())?;
+            // Push the reviewed object, not the mutable branch name. A local
+            // branch advance after the check therefore cannot publish a
+            // different, unreviewed commit.
+            let refspec = format!("{reviewed}:refs/heads/{branch}");
+            let pushed = diff_git(
+                self.git_program(),
+                OsStr::new(&path),
+                &[
+                    OsStr::new("push"),
+                    OsStr::new("--set-upstream"),
+                    OsStr::new("origin"),
+                    OsStr::new(&refspec),
+                ],
+                None,
+                10_000,
+            );
+            let published =
+                agentc2_core::github::remote_branch_head(&runner, Path::new(&path), &branch);
+            return match (pushed, published) {
+                (Ok(_), Ok(published)) if published == reviewed => {
+                    Ok(json!({"changed": true, "pushed": true, "headCommit": published}))
+                }
+                (Ok(_), Ok(published)) => Err(format!(
+                    "Published branch changed during push: expected {reviewed}, found {published}; inspect it before retrying"
+                )),
+                (Ok(_), Err(error)) => Err(format!(
+                    "Push outcome is uncertain; could not verify published branch: {error}"
+                )),
+                (Err(error), Ok(published)) => Err(format!(
+                    "{error}; push outcome is uncertain; published branch is {published}; inspect before retrying"
+                )),
+                (Err(error), Err(remote_error)) => Err(format!(
+                    "{error}; push outcome is uncertain; could not verify published branch: {remote_error}"
+                )),
+            };
+        }
+        let title = payload
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|title| !title.trim().is_empty() && title.len() <= 250 && !title.contains('\0'))
+            .ok_or("Enter a pull request title between 1 and 250 characters")?
+            .to_owned();
+        let body = payload
+            .get("body")
+            .and_then(Value::as_str)
+            .or_else(|| payload.get("title").and_then(Value::as_str))
+            .filter(|body| body.len() <= 20_000 && !body.contains('\0'))
+            .ok_or("Invalid pull request body or base branch")?
+            .to_owned();
+        let base = payload
+            .get("base")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if base.len() > 250 || base.contains('\0') {
+            return Err("Invalid pull request body or base branch".into());
+        }
+        let origin = runner
+            .git(Path::new(&path), &["remote", "get-url", "origin"])
+            .map_err(|error| error.to_string())?;
+        let repo = wt::github_repository(origin.trim())
+            .ok_or("The worktree origin must be a GitHub repository")?;
+        let result = agentc2_core::github::github_request(
+            &json!({
+                "repo": repo,
+                "operation": "pr_create",
+                "repository": path,
+                "branch": branch,
+                "base": base,
+                "title": title.trim(),
+                "body": body,
+                "headCommit": head,
+                "name": record["name"],
+                "operationId": record["operationId"],
+            }),
+            &runner,
+        )
+        .map_err(|error| error.to_string())?;
+        let published = result["headRefOid"].as_str().unwrap_or_default();
+        if !valid_review_commit(published) || published != head {
+            return Err(
+                "Published branch changed; review before recording the pull request".into(),
+            );
+        }
+        record["pullRequest"] = result.clone();
+        record["pullRequest"]["headRefName"] = json!(branch);
+        self.save_record(&record)?;
+        Ok(result)
+    }
+
     /// The deployed `diff_hunk_action`: recompute the raw patch host-side
     /// (never trust the renderer's bytes), verify the revision twice, and
     /// apply with a `--check` pass first.
     pub fn hunk_action(&self, payload: &Value) -> Result<Value, String> {
+        if matches!(
+            payload.get("operation").and_then(Value::as_str),
+            Some("commit" | "push" | "pr")
+        ) {
+            return self.review_action(payload);
+        }
+        let operation_id = payload
+            .get("operationId")
+            .and_then(Value::as_str)
+            .filter(|id| wt::valid_operation_id(id))
+            .ok_or("Invalid worktree operation ID")?;
+        self.with_lock(operation_id, || self.hunk_action_locked(payload))
+    }
+
+    fn hunk_action_locked(&self, payload: &Value) -> Result<Value, String> {
         let action = payload
             .get("operation")
             .and_then(Value::as_str)
-            .filter(|action| matches!(*action, "stage" | "revert"))
+            .filter(|action| matches!(*action, "stage" | "unstage" | "revert"))
             .ok_or("Invalid hunk action".to_owned())?;
+        let staged = action == "unstage";
         let record = self.diff_unit(payload)?;
         let entries = self.diff_paths(&record)?;
         let file_id = payload
@@ -2023,8 +3656,13 @@ impl Service {
             .unwrap_or_default();
         let file = entries
             .iter()
-            .find(|entry| entry.id == file_id && entry.unstaged)
-            .ok_or("Unstaged file is unavailable; refresh the diff".to_owned())?;
+            .find(|entry| entry.id == file_id && if staged { entry.staged } else { entry.unstaged })
+            .ok_or_else(|| {
+                format!(
+                    "{} file is unavailable; refresh the diff",
+                    if staged { "Staged" } else { "Unstaged" }
+                )
+            })?;
         let detail = self.diff_file(&record, file)?;
         let revision = payload
             .get("revision")
@@ -2037,8 +3675,12 @@ impl Service {
             .get("hunkId")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let selected = detail
-            .unstaged
+        let hunks = if staged {
+            &detail.staged
+        } else {
+            &detail.unstaged
+        };
+        let selected = hunks
             .iter()
             .find(|hunk| hunk.id == hunk_id)
             .filter(|hunk| hunk.actionable)
@@ -2050,15 +3692,18 @@ impl Service {
             .and_then(Value::as_str)
             .ok_or("This unit has no owned worktree".to_owned())?;
         let file_arg = literal_path_arg(&file.path);
-        let args = vec![
-            OsStr::new("diff"),
+        let mut args = vec![OsStr::new("diff")];
+        if staged {
+            args.push(OsStr::new("--cached"));
+        }
+        args.extend([
             OsStr::new("--no-ext-diff"),
             OsStr::new("--no-textconv"),
             OsStr::new("--no-renames"),
             OsStr::new("--unified=3"),
             OsStr::new("--"),
             file_arg.as_os_str(),
-        ];
+        ]);
         let source = diff_git(
             self.git_program(),
             OsStr::new(path_text),
@@ -2078,18 +3723,38 @@ impl Service {
             let end = positions.get(number + 1).copied().unwrap_or(lines.len());
             let raw: Vec<u8> = lines[*start..end].concat();
             if wt::hunk_id(number, &raw) == selected.id {
-                let mut combined = detail.header.clone();
+                let mut combined = if staged {
+                    detail.staged_header.clone()
+                } else {
+                    detail.header.clone()
+                };
                 combined.extend_from_slice(&raw);
                 patch = Some(combined);
                 break;
             }
         }
         let patch = patch.ok_or("Hunk changed; refresh before acting".to_owned())?;
-        let (check, apply) = if action == "stage" {
-            (["apply", "--cached", "--check"], ["apply", "--cached"])
+        let (check, apply): (Vec<&str>, Vec<&str>) = if staged {
+            (
+                vec!["apply", "--cached", "--reverse", "--check"],
+                vec!["apply", "--cached", "--reverse"],
+            )
+        } else if action == "stage" {
+            (
+                vec!["apply", "--cached", "--check"],
+                vec!["apply", "--cached"],
+            )
         } else {
-            (["apply", "--reverse", "--check"], ["apply", "--reverse"])
+            (
+                vec!["apply", "--reverse", "--check"],
+                vec!["apply", "--reverse"],
+            )
         };
+        // hunk_action holds the operation lock across this function, which
+        // serializes hunk mutations with checkpoint restores of the same worktree.
+        // `stage` runs `git apply --cached`, which rewrites the index without
+        // touching HEAD or worktree bytes, so a restore's freshness check cannot
+        // otherwise notice it landing mid-restore.
         let check: Vec<&OsStr> = check.iter().map(OsStr::new).collect();
         diff_git(
             self.git_program(),

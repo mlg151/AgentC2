@@ -114,11 +114,14 @@ dependencies = [
 name = "agentc2-ui"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "js-sys",
  "leptos",
  "pulldown-cmark",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "uuid",
  "wasm-bindgen",
  "wasm-bindgen-futures",
 ]
