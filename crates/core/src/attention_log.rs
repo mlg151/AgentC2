@@ -50,7 +50,7 @@ const MAX_CURSORS: usize = 512;
 /// The canonical empty state, seeded when the file is first created.
 const EMPTY_STATE: &[u8] = b"{\"acknowledged\":{},\"items\":[],\"cursors\":{}}";
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct AttentionState {
     /// Session key to the set of signatures the user has acknowledged.
     #[serde(default)]
@@ -295,10 +295,14 @@ impl AttentionLog {
         apply: impl FnOnce(&mut AttentionState) -> Result<T, io::Error>,
     ) -> Result<T, io::Error> {
         let _guard = self.locked()?;
-        let mut state = read_state(&self.directory)?;
+        let previous = read_state(&self.directory)?;
+        let mut state = previous.clone();
         let result = apply(&mut state)?;
         bound(&mut state);
-        write_state(&self.directory, &state)?;
+        // Unattended inventory may observe the same snapshot for hours.
+        if state != previous {
+            write_state(&self.directory, &state)?;
+        }
         Ok(result)
     }
 
@@ -769,8 +773,13 @@ mod tests {
             .unwrap();
         let before = std::fs::read(directory.path().join(FILE)).unwrap();
         set_write_fault(1);
+        let unchanged = log.transaction(|_| Ok(()));
         let error = log.acknowledge("s", "hook:new", "2026-01-01T00:00:01.000Z");
         set_write_fault(0);
+        assert!(
+            unchanged.is_ok(),
+            "idle monitoring should not replace the log"
+        );
         assert!(
             error.is_err(),
             "the interrupted write must fail, not half-land"

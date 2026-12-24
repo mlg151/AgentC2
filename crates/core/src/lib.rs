@@ -19,6 +19,7 @@ pub mod peer_sync;
 pub mod project_inspector;
 pub mod readiness;
 pub mod remote_access;
+pub mod scheduled_jobs;
 pub mod specops;
 pub mod telemetry;
 pub mod terminal;

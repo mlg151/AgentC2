@@ -518,7 +518,9 @@ impl WorktreeDrawer {
                         let checkpoint_action_failure = checkpoint_action_error.get();
                         let confirm_checkpoint = checkpoint_confirm.get();
                         let api = worktree_api.get_untracked();
-                        let checkpoint_supported = api.as_ref().is_some_and(|api| {
+                        let no_worktree = error.contains("no worktree");
+                        let has_files = !files.is_empty();
+                        let checkpoint_supported = !no_worktree && api.as_ref().is_some_and(|api| {
                             api.checkpoints.is_some()
                                 && api.create_checkpoint.is_some()
                                 && api.restore_checkpoint.is_some()
@@ -552,13 +554,17 @@ impl WorktreeDrawer {
                             .and_then(|pr| pr["number"].as_i64())
                             .unwrap_or_default();
                         view! {
-                            <aside class="diff-drawer" role="dialog" aria-label="Worktree diff">
+                            <aside class="diff-drawer" class:confirming=(!confirm_checkpoint.is_empty()) role="dialog" aria-label="Worktree diff">
                                 <header class="diff-header">
                                     <strong>"WORKTREE DIFF"</strong>
-                                    {if let Some(banner) = crate::worktree_ui::stale_banner(stale) {
-                                        view! { <em role="status">{banner}</em> }.into_any()
+                                    {if !error.is_empty() {
+                                        view! { <em class="diff-error" role="status">{error.clone()}</em> }.into_any()
                                     } else if loading {
-                                        view! { <em>"Loading…"</em> }.into_any()
+                                        view! { <em role="status">"Loading…"</em> }.into_any()
+                                    } else if let Some(banner) = crate::worktree_ui::stale_banner(stale) {
+                                        view! { <em role="status">{banner}</em> }.into_any()
+                                    } else if !has_files {
+                                        view! { <em role="status">"Worktree clean"</em> }.into_any()
                                     } else {
                                         view! { <em>{format!("{} changed", files.len())}</em> }.into_any()
                                     }}
@@ -804,6 +810,7 @@ impl WorktreeDrawer {
                                                 </div>
                                             }.into_any()
                                         }
+                                        None if !has_files || stale || loading || !error.is_empty() => ().into_any(),
                                         None => view! {
                                             <p>{if selected_file.is_empty() {
                                                 "Select a changed file."
@@ -813,7 +820,7 @@ impl WorktreeDrawer {
                                         }.into_any(),
                                     }}
                                 </div>
-                                {if api.as_ref().is_some_and(|api| !api.read_only && api.hunk.is_some()) {
+                                {if !no_worktree && api.as_ref().is_some_and(|api| !api.read_only && api.hunk.is_some()) {
                                     view! {
                                         <div class="diff-review">
                                             <label>"Commit message"
@@ -929,11 +936,6 @@ impl WorktreeDrawer {
                                         </section>
                                     }.into_any()
                                 } else { ().into_any() }}
-                                {if !error.is_empty() {
-                                    view! { <p class="diff-error" role="status">{error}</p> }.into_any()
-                                } else {
-                                    ().into_any()
-                                }}
                             </aside>
                         }
         })

@@ -1,9 +1,13 @@
 import { readPhoneClipboard, writePhoneClipboard } from './clipboard';
-import type { AgentHQApi, CompanionState } from '../types';
+import type { AgentHQApi, CompanionState, ScheduledRun } from '../types';
 import type { CompanionClient } from './client';
 
 /** Share typed workflow components without exposing a desktop IPC bridge. */
-export function createCompanionApi(client: Pick<CompanionClient, 'request' | 'on'>): AgentHQApi {
+export function createCompanionApi(client: Pick<CompanionClient, 'request' | 'on'>): AgentHQApi & {
+  scheduledRuns(): Promise<ScheduledRun[]>;
+  scheduledRetry(runId: string): Promise<ScheduledRun[]>;
+  scheduledReconcile(): Promise<ScheduledRun[]>;
+} {
   return {
     platform: 'android',
     peerSyncStatus: () => client.request('peer-sync:status'),
@@ -33,9 +37,9 @@ export function createCompanionApi(client: Pick<CompanionClient, 'request' | 'on
     interruptCentcom: () => client.request('centcom:interrupt'),
     pauseCentcom: (paused) => client.request('centcom:pause', paused),
     resetCentcomSession: () => client.request('centcom:reset'),
-    decideCentcomDirective: (id, decision) => client.request('centcom:decide-directive', id, decision),
-    decideAllCentcomDirectives: (decision) => client.request('centcom:decide-all-directives', decision),
-    applyCentcomAutomation: (id, decision) => client.request('centcom:apply-automation', id, decision),
+    decideCentcomDirective: (id, decision, revision) => client.request('centcom:decide-directive', id, decision, ...(revision ? [revision] : [])),
+    decideAllCentcomDirectives: (decision, ids, revision) => client.request('centcom:decide-all-directives', decision, ...(revision ? [ids, revision] : [])),
+    applyCentcomAutomation: (id, decision, revision) => client.request('centcom:apply-automation', id, decision, ...(revision ? [revision] : [])),
     renameSession: (key, title) => client.request('session:rename', key, title),
     onPeerSyncStatus: (callback) => client.on('peer-sync:status', (value) => callback(value as Parameters<typeof callback>[0])),
     onPeerSyncApplied: (callback) => client.on('peer-sync:applied', (value) => callback(value as Parameters<typeof callback>[0])),
@@ -69,6 +73,9 @@ export function createCompanionApi(client: Pick<CompanionClient, 'request' | 'on
     previewCleanup: (input) => client.request('cleanup:preview', input),
     executeCleanup: (token, keys) => client.request('cleanup:execute', token, keys),
     cleanupState: () => client.request('cleanup:state'),
+    scheduledRuns: () => client.request('scheduled:runs'),
+    scheduledRetry: (runId) => client.request('scheduled:retry', runId),
+    scheduledReconcile: () => client.request('scheduled:reconcile'),
     terminalPreviews: (keys) => client.request('terminal:previews', keys),
     searchHistory: (query, keys) => client.request('terminal:search', query, keys),
     acknowledge: (id) => client.request('attention:ack', id),

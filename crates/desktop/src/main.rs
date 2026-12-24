@@ -17,11 +17,13 @@ mod orchestration;
 mod peer_guard;
 mod project_inspector;
 mod reopen;
+mod scheduled_jobs;
 mod session_ops;
 mod session_tools;
 mod sitrep;
 mod telemetry;
 mod terminal;
+mod unattended;
 mod updates;
 mod workspace_source;
 mod worktree_ops;
@@ -223,6 +225,9 @@ fn with_terminal<R: tauri::Runtime>(
             cleanup_preview,
             cleanup_execute,
             cleanup_state,
+            scheduled_jobs::scheduled_runs,
+            scheduled_jobs::scheduled_reconcile,
+            scheduled_jobs::scheduled_retry,
             remote_status,
             remote_save,
             remote_pair,
@@ -230,6 +235,7 @@ fn with_terminal<R: tauri::Runtime>(
             remote_tailscale,
             desktop_quit,
             updates::desktop_update,
+            centcom_request,
             centcom_state,
             centcom_outcomes,
             centcom_coordination,
@@ -253,6 +259,7 @@ fn with_terminal<R: tauri::Runtime>(
 /// persists the inbox items and the durable replay cursors beside the
 /// acknowledgements.
 struct Inbox {
+    fleet: bool,
     home: std::path::PathBuf,
     /// Shared with the companion listener so phone and desktop acknowledgements
     /// commit to one store.
@@ -310,6 +317,7 @@ mod durable_attention_tests {
         // reducer does; working events never raise, so only the completion does.
         let items = {
             let inbox = Inbox {
+                fleet: false,
                 home: home.path().to_path_buf(),
                 log: Arc::new(reopen(attention.path())),
             };
@@ -323,6 +331,7 @@ mod durable_attention_tests {
         // A restart with the same retained log raises nothing new.
         {
             let inbox = Inbox {
+                fleet: false,
                 home: home.path().to_path_buf(),
                 log: Arc::new(reopen(attention.path())),
             };
@@ -340,6 +349,7 @@ mod durable_attention_tests {
         );
         {
             let inbox = Inbox {
+                fleet: false,
                 home: home.path().to_path_buf(),
                 log: Arc::new(reopen(attention.path())),
             };
@@ -351,6 +361,7 @@ mod durable_attention_tests {
         // inbox both persist, and the cursor still suppresses e2/e3.
         {
             let inbox = Inbox {
+                fleet: false,
                 home: home.path().to_path_buf(),
                 log: Arc::new(reopen(attention.path())),
             };
@@ -361,6 +372,7 @@ mod durable_attention_tests {
         }
         {
             let inbox = Inbox {
+                fleet: false,
                 home: home.path().to_path_buf(),
                 log: Arc::new(reopen(attention.path())),
             };
@@ -448,34 +460,36 @@ fn attention_ipc_detail(kind: &str, detail: &str) -> String {
 }
 
 fn attention_items(inbox: &Inbox) -> Result<Vec<Value>, String> {
-    let mut sessions: std::collections::BTreeSet<String> = inbox
-        .log
-        .load()
-        .map_err(|_| "Could not read attention state")?
-        .cursors
-        .keys()
-        .cloned()
-        .collect();
-    if let Ok(entries) = std::fs::read_dir(inbox.home.join(hook_events::HOOK_ROOT)) {
-        for entry in entries.flatten() {
-            if let Ok(name) = entry.file_name().into_string() {
-                sessions.insert(name);
+    if !inbox.fleet {
+        let mut sessions: std::collections::BTreeSet<String> = inbox
+            .log
+            .load()
+            .map_err(|_| "Could not read attention state")?
+            .cursors
+            .keys()
+            .cloned()
+            .collect();
+        if let Ok(entries) = std::fs::read_dir(inbox.home.join(hook_events::HOOK_ROOT)) {
+            for entry in entries.flatten() {
+                if let Ok(name) = entry.file_name().into_string() {
+                    sessions.insert(name);
+                }
             }
         }
-    }
-    inbox
-        .log
-        .transaction(|state| {
-            for session in &sessions {
-                let events = hook_events::read_events(&inbox.home, session);
-                if events.is_empty() {
-                    continue;
+        inbox
+            .log
+            .transaction(|state| {
+                for session in &sessions {
+                    let events = hook_events::read_events(&inbox.home, session);
+                    if events.is_empty() {
+                        continue;
+                    }
+                    agentc2_core::attention_log::replay(state, session, &events);
                 }
-                agentc2_core::attention_log::replay(state, session, &events);
-            }
-            Ok(())
-        })
-        .map_err(|_| "Could not save attention state")?;
+                Ok(())
+            })
+            .map_err(|_| "Could not save attention state")?;
+    }
     let state = inbox
         .log
         .load()
@@ -1406,8 +1420,32 @@ fn orchestration_or_err(
     state: &OrchestrationState,
 ) -> Result<Arc<orchestration::Orchestration>, String> {
     state.as_ref().cloned().ok_or_else(|| {
-        "Orchestration state is unavailable; check the .agentc2-preview directory".to_string()
+        "Orchestration is unavailable. Check the workspace directory and its owner.".to_string()
     })
+}
+
+#[tauri::command]
+async fn centcom_request(
+    orchestration: tauri::State<'_, OrchestrationState>,
+    remote: tauri::State<'_, Option<DesktopRemote>>,
+    method: String,
+    args: Vec<Value>,
+) -> Result<Value, String> {
+    use agentc2_core::companion_gateway::Commander;
+    let engine = orchestration_or_err(orchestration.inner())?;
+    let changed = method != "centcom:state";
+    let state = async_runtime::spawn_blocking(move || engine.invoke(&method, &args, &|| Ok(())))
+        .await
+        .map_err(|_| "Commander unavailable".to_owned())??;
+    if changed
+        && let Some(controller) = remote
+            .inner()
+            .as_ref()
+            .and_then(|remote| remote.control.as_ref().ok())
+    {
+        controller.publish_commander(state.clone());
+    }
+    Ok(state)
 }
 
 #[tauri::command]
@@ -1861,6 +1899,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             terminals
         });
+    if let (Some(engine), Some(registry)) = (&orchestration, &production_terminals) {
+        engine.attach_terminals(registry.clone())?;
+    }
     preview.terminals = production_terminals.clone();
     // The deployed cleanupMonitor: one due catch-up at startup, then one due
     // pass every sixty seconds. A pass that cannot verify the host or the
@@ -1880,13 +1921,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // resumes across restarts without recomputing a resume point. The desktop
     // and the companion share one store, so their acknowledgements commit
     // together.
-    let attention_log = match attention {
-        Some(directory) => {
-            let directory = std::path::absolute(directory)?;
-            Some(Arc::new(AttentionLog::open(&directory)?))
+    let attention_log = if let Some(directory) = attention {
+        Some(Arc::new(AttentionLog::open(&std::path::absolute(
+            directory,
+        )?)?))
+    } else if production_companion && let Some(store) = &companion_workspace {
+        let directory = store
+            .path()
+            .parent()
+            .ok_or("Missing workspace directory")?
+            .join("attention");
+        if !directory.exists() {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&directory)?;
         }
-        None => None,
+        Some(Arc::new(AttentionLog::open(&directory)?))
+    } else {
+        None
     };
+    if production_companion && let (Some(store), Some(log)) = (&companion_workspace, &attention_log)
+    {
+        unattended::start(store.clone(), log.clone());
+    }
     // The live structured chat: the #97 worker behind the gateway's handle-and-
     // subscription layer, on the host this preview targets. The registry is
     // built with or without the companion: the desktop's IPC bridge serves the
@@ -1913,6 +1974,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(chat_connect::WorkerChatBackend::new(host))
             })
         });
+    let scheduled_jobs = companion_workspace
+        .as_ref()
+        .map(|store| {
+            scheduled_jobs::ScheduledJobs::new(
+                Arc::clone(store),
+                cleanup_service.clone(),
+                home.clone(),
+                production_chats.clone(),
+                attention_log.clone(),
+            )
+        })
+        .transpose()?;
+    if production_companion && let Some(jobs) = scheduled_jobs.clone() {
+        async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if let Err(error) = jobs.run_once().await {
+                    eprintln!("Scheduled jobs reconciliation failed: {error}");
+                }
+            }
+        });
+    }
     let chats = if let Some(hosts) = &production_chats {
         let route = match preview.selected_chat_host() {
             Some((target, port)) => ChatRoute::Ssh { target, port },
@@ -1974,6 +2059,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .transpose()?;
     let bridge_chats = chats.clone();
     let inbox = attention_log.clone().map(|log| Inbox {
+        fleet: production_companion,
         home: home.clone(),
         log,
     });
@@ -2017,6 +2103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cleanup_service.clone(),
         peer_sync,
     )
+    .manage(scheduled_jobs)
     .manage(orchestration)
     .on_window_event(|window, event| {
         if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
@@ -2121,6 +2208,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )),
                 Some(workspace),
             ) => {
+                if let Some(engine) = app.state::<OrchestrationState>().inner().clone() {
+                    let initial = engine.centcom.lock().unwrap().review_state();
+                    control.attach_commander(engine.clone(), initial)?;
+                    let sender = control.clone();
+                    async_runtime::spawn(async move {
+                        loop {
+                            let engine = engine.clone();
+                            if let Ok(Ok(Some(state))) =
+                                async_runtime::spawn_blocking(move || engine.reconcile()).await
+                            {
+                                sender.publish_commander(state);
+                            }
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        }
+                    });
+                }
                 let reviews = Arc::clone(app.state::<Arc<oporders::OpOrders>>().inner());
                 let oporder_store = Arc::clone(&workspace);
                 let oporder_cleanup = cleanup_service.clone();
@@ -2678,6 +2781,7 @@ mod tests {
             Some(WorkspaceHandle::Snapshot(workspace)),
             Some(chat),
             Some(Inbox {
+                fleet: false,
                 home: directory.path().to_path_buf(),
                 log: Arc::new(AttentionLog::open(&attention_dir).unwrap()),
             }),
@@ -2924,7 +3028,10 @@ mod tests {
             "Invalid working directory"
         );
         for (cmd, body) in [
-            ("terminal_stop", InvokeBody::default()),
+            (
+                "terminal_stop",
+                InvokeBody::Json(json!({"attachment":"detached"})),
+            ),
             ("terminal_interrupt", InvokeBody::default()),
             (
                 "terminal_rename",

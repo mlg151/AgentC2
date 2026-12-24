@@ -78,6 +78,14 @@ const deviceTests = android.find((step) => step.with?.script?.includes('connecte
 const diagnostics = android.find((step) => step.with?.name === 'Android-connected-test-diagnostics');
 assert.match(deviceTests.with.script, /connectedDebugAndroidTest coverageReport verifyCoverage assembleDebug/);
 assert.equal(deviceTests['continue-on-error'], undefined);
+const manualBuild = android.find((step) => step.run === './gradlew --no-daemon assembleDebug');
+const manualApk = android.find((step) => step.with?.name === 'Android-development' && step.if === "github.event_name == 'workflow_dispatch'");
+assert.ok(manualBuild && manualApk, 'Manual test builds must retain a debug APK even if device tests fail');
+assert.equal(manualBuild.if, manualApk.if);
+assert.equal(manualBuild['working-directory'], 'android');
+assert.equal(manualApk.with.path, 'android/app/build/outputs/apk/debug/app-debug.apk');
+assert.ok(android.indexOf(manualBuild) < android.indexOf(manualApk) && android.indexOf(manualApk) < android.indexOf(deviceTests));
+assert.equal(android.filter((step) => step.with?.name === 'Android-development' && step.if === "github.event_name == 'pull_request'").length, 1);
 assert.equal(diagnostics.if, 'always()');
 assert.equal(diagnostics['continue-on-error'], true);
 assert.match(diagnostics.uses, /^actions\/upload-artifact@/);

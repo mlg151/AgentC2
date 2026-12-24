@@ -13,6 +13,7 @@ pub mod journal;
 pub mod opencode;
 #[cfg(target_os = "linux")]
 pub mod process_inventory;
+pub mod project_remote;
 mod provider_snapshot;
 pub mod telemetry;
 pub mod telemetry_remote;

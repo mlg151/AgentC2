@@ -258,6 +258,92 @@ impl Terminals {
         self.current(&terminal.route)
     }
 
+    /// Inspect without creating a terminal view. A command is admitted only
+    /// against the exact same tmux generation, route and controller as review.
+    pub async fn commander_target(
+        &self,
+        key: &str,
+        send: Option<(&Value, &str)>,
+    ) -> Result<Value, crate::centcom::DirectiveFailure> {
+        use crate::centcom::DirectiveFailure as Failure;
+        let (host, name) = key
+            .split_once("/tmux:")
+            .ok_or_else(|| Failure::new("Choose a qualified terminal"))?;
+        let route = self
+            .desktop_route(host)
+            .ok_or_else(|| Failure::new("Host is unavailable"))?;
+        let session = list_live_terminals(route.route(), &self.home)
+            .await
+            .map_err(|_| Failure::new("Cannot verify the live roster"))?
+            .into_iter()
+            .find(|s| {
+                s.row.id == name
+                    && s.row.state == "live"
+                    && s.row.kind == "managed"
+                    && s.chat_session_id.is_none()
+            })
+            .ok_or_else(|| Failure::new("No live managed terminal matches the target"))?;
+        let slot = {
+            let mut records = self
+                .records
+                .lock()
+                .map_err(|_| Failure::new("Registry unavailable"))?;
+            Arc::clone(records.entry((route.clone(), name.to_owned())).or_default())
+        };
+        let current = slot.lock().await;
+        let attached = current.upgrade();
+        let _permit = if let Some(source) = attached {
+            if source.identity != session.identity || !source.desktop_has_control() {
+                return Err(Failure::new(
+                    "The desktop does not control the current target",
+                ));
+            }
+            Some(source.desktop_action().map_err(Failure::new)?)
+        } else {
+            None
+        };
+        let evidence = json!({"identity":{"key":key,"generation":session.identity.generation(),"provider":session.row.provider,
+            "route":crate::centcom::fingerprint(&json!(route.ssh))},"controller":_permit.as_ref().map(|_|"desktop")});
+        let Some((expected, text)) = send else {
+            return Ok(evidence);
+        };
+        if expected != &evidence
+            || !route.current(&self.workspace)
+            || text.trim().is_empty()
+            || text.len() > 4096
+            || text.chars().any(char::is_control)
+        {
+            return Err(Failure::new(
+                "The target changed or the reviewed single-line input is invalid",
+            ));
+        }
+        let bytes = text
+            .bytes()
+            .chain([13])
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>();
+        let mut args = vec!["send-keys", "-t", session.identity.target(), "-H"];
+        args.extend(bytes.iter().map(String::as_str));
+        let guarded = session
+            .identity
+            .guard_managed(name, session.row.provider, &args);
+        let output = run_tmux_output(
+            route.route(),
+            &self.home,
+            &guarded.each_ref().map(String::as_str),
+        )
+        .await
+        .map_err(|_| {
+            Failure::uncertain("tmux receipt unavailable. Inspect the unit before any retry.")
+        })?;
+        if !output.is_empty() {
+            return Err(Failure::new("The managed session changed"));
+        }
+        Ok(
+            json!({"state":"completed","sessionId":key,"commandId":uuid::Uuid::new_v4().to_string(),"operation":"unit.send","receipt":"tmux acknowledged input"}),
+        )
+    }
+
     /// Resolve a workspace id through the same enabled, unambiguous routes as
     /// desktop_open. Neither inventory nor attachment accepts an IPC address.
     pub fn desktop_route(&self, id: &str) -> Option<ConfiguredRoute> {
@@ -279,6 +365,30 @@ impl Terminals {
             .current_document()
             .map_err(|error| error.to_string())?;
         Ok(Self::desktop_rows(hosts, &document, board))
+    }
+
+    /// A manual retry only probes the selected, still-enabled route. Do not
+    /// republish the partial result as a whole-fleet cache entry.
+    pub async fn retry_desktop_host(&self, id: &str) -> Result<(Vec<String>, Vec<Value>), String> {
+        let hosts = self
+            .workspace
+            .configured_hosts()
+            .map_err(|err| err.to_string())?;
+        let route = ConfiguredRoute::enabled(&hosts)
+            .into_iter()
+            .find(|route| route.id == id)
+            .ok_or_else(|| "Unknown or disabled host".to_owned())?;
+        let mut cached = self.roster.lock().await;
+        *cached = None;
+        if let Ok(mut hints) = self.desktop_hints.lock() {
+            hints.retain(|(host, _), _| host.id != id);
+        }
+        let rows = self.probe_routes(vec![route]).await;
+        let document = self
+            .workspace
+            .current_document()
+            .map_err(|error| error.to_string())?;
+        Ok(Self::desktop_rows(rows, &document, false))
     }
 
     fn desktop_rows(
@@ -672,7 +782,13 @@ impl Terminals {
         if let Ok(mut hints) = self.desktop_hints.lock() {
             hints.clear();
         }
-        let rows: Vec<_> = stream::iter(routes.iter().cloned().map(|route| async move {
+        let rows = self.probe_routes(routes.clone()).await;
+        *cached = Some((Instant::now(), routes, rows.clone()));
+        rows
+    }
+
+    async fn probe_routes(&self, routes: Vec<ConfiguredRoute>) -> Vec<HostTerminals> {
+        stream::iter(routes.into_iter().map(|route| async move {
             let _probe = self.probes.acquire().await.ok();
             let mut chat_worktrees = HashMap::new();
             let mut loop_generations = HashMap::new();
@@ -723,9 +839,7 @@ impl Terminals {
         }))
         .buffered(8)
         .collect()
-        .await;
-        *cached = Some((Instant::now(), routes, rows.clone()));
-        rows
+        .await
     }
 
     fn row(&self, route: &ConfiguredRoute, session: LiveTmuxSession) -> Value {

@@ -30,6 +30,9 @@ const { createOnboardingApi, mergeOnboardingHosts, mountOnboarding } = vm.runInN
     [host],
   );
   assert.deepEqual(Array.from(merged, item => item.id), ['ssh-alpha', 'ssh-beta']);
+  const local = { id: 'local', kind: 'local', enabled: true };
+  assert.deepEqual(Array.from(mergeOnboardingHosts([local], [host]), row => row.id), ['ssh-alpha', 'local']);
+  assert.throws(() => mergeOnboardingHosts(Array.from({ length: 30 }, (_, i) => ({id: 'host' + i})), [host]), /30/);
   assert.equal(await mountOnboarding(async () => {}, { writable: false }), undefined);
   const main = fs.readFileSync(path.join(root, 'crates/desktop/src/main.rs'), 'utf8');
   for (const command of ['onboarding_discover', 'onboarding_verify', 'onboarding_complete']) {

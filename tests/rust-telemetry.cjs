@@ -23,7 +23,7 @@ for (const command of ['telemetry_snapshot']) {
   assert(capabilities.permissions.includes(`allow-${command.replaceAll('_', '-')}`), `${command} permission is missing`);
 }
 assert.equal((preview.match(/invoke\('telemetry_snapshot'\)/g) || []).length, 2, 'Both native mount paths load telemetry');
-assert.equal((preview.match(/invoke\('attention_inbox'\)/g) || []).length, 3, 'Telemetry refresh reloads the inbox on both mount paths');
+assert.equal((preview.match(/invoke\('attention_inbox'\)/g) || []).length, 4, 'Telemetry and the session tools badge reload the inbox on both native mount paths');
 assert(!chatRemote.includes('provider_telemetry.py'), 'Chat transport must not embed the Python provider telemetry helper');
 assert(desktopTelemetry.includes('usage_history'), 'Remote inventory must collect usage history in Rust');
 assert(desktopTelemetry.includes('telemetry_remote::history'), 'Non-chat SSH rows must use the Rust history entrypoint');

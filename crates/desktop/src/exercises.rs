@@ -267,7 +267,7 @@ async fn run(
         let create_fingerprint =
             worktree::sha256_hex(&serde_json::to_vec(&input).map_err(|error| error.to_string())?);
         if let Some(key) = create_key
-            && let Some(existing) = create_replay(&records, &host, key, &create_fingerprint)?
+            && let Some(existing) = create_replay(&records, host, key, &create_fingerprint)?
         {
             return Ok(existing.clone());
         }

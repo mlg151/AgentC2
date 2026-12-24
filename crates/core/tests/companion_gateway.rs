@@ -979,7 +979,7 @@ async fn authenticates_real_http_and_websocket_requests_and_preserves_v1_message
     let state: Value = serde_json::from_str(body).unwrap();
     assert_eq!(
         state,
-        json!({"settings":{"hosts":[]},"metadata":{},"attention":[],"capabilities":["session-tools:desktop-only"]})
+        json!({"settings":{"hosts":[]},"metadata":{},"attention":[],"capabilities":["session-tools:desktop-only","alerts:stream"]})
     );
     assert!(
         server
@@ -1404,6 +1404,12 @@ async fn phone_settings_save_shares_workspace_validation_and_ledger() {
             .unwrap()
             .contains(&json!("settings:save"))
     );
+    assert!(
+        connected["value"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("scheduled:runs"))
+    );
 
     let previous = store.document().unwrap()["settings"].clone();
     let mut draft = previous.clone();
@@ -1460,6 +1466,54 @@ async fn phone_settings_save_shares_workspace_validation_and_ledger() {
         invalid["error"],
         "Settings save requires a draft and its previous baseline"
     );
+
+    let runs = send_request(
+        &mut socket,
+        json!({"id":"scheduled-runs", "method":"scheduled:runs", "args":[]}),
+    )
+    .await;
+    assert_eq!(runs["result"], json!([]));
+
+    let settings = store.document().unwrap()["settings"].clone();
+    let host = settings["hosts"][0]["id"].clone();
+    let preset = settings["presets"][0]["id"].clone();
+    let launch_id = "d".repeat(32);
+    store
+        .commit_transaction(|document| {
+            document["settings"]["scheduledJobs"] = json!([{
+                "id": "job-1", "name": "Nightly", "hostId": host, "presetId": preset,
+                "prompt": "Run tests", "enabled": true,
+                "schedule": {"type": "interval", "minutes": 60}
+            }]);
+            document["scheduledState"] = json!({
+                "nextRuns": {}, "runs": [{
+                    "id": "run-1", "jobId": "job-1", "jobName": "Nightly",
+                    "hostId": host, "provider": "codex", "sessionKey": null,
+                    "status": "uncertain", "exitCode": null,
+                    "startedAt": "2026-01-01T00:00:00.000Z", "finishedAt": null,
+                    "durationMs": null, "error": "lost", "launchId": launch_id,
+                    "retryBlocked": true, "launching": true,
+                    "launchLeaseUntil": "2026-01-01T00:05:00.000Z"
+                }]
+            });
+            Ok(())
+        })
+        .unwrap();
+    let reconcile = send_request(
+        &mut socket,
+        json!({"id":"scheduled-reconcile", "method":"scheduled:reconcile", "args":[]}),
+    )
+    .await;
+    assert!(reconcile["result"].is_array());
+    assert_eq!(
+        store.document().unwrap()["scheduledState"]["runs"][0]["retryRequested"],
+        serde_json::Value::Null
+    );
+    let retry = json!({"id":"scheduled-retry", "method":"scheduled:retry", "args":["run-1"]});
+    let first = send_request(&mut socket, retry.clone()).await;
+    assert_eq!(first["result"][0]["retryRequested"], true);
+    assert_eq!(first["result"][0]["launchId"], json!(launch_id));
+    assert_eq!(send_request(&mut socket, retry).await, first);
 }
 
 #[tokio::test]
@@ -1961,8 +2015,12 @@ async fn production_remote_methods_configure_pair_and_revoke() {
             "remote:pair",
             "remote:revoke",
             "remote:tailscale",
+            "scheduled:runs",
+            "scheduled:retry",
+            "scheduled:reconcile",
             "session:pin",
             "session-tools:desktop-only",
+            "alerts:stream",
             "metadata:read",
             "metadata:update"
         ])
@@ -2860,4 +2918,97 @@ async fn cleanup_methods_refuse_without_the_desktop_service() {
         refused["error"],
         "Cleanup needs the desktop's cleanup service; start the companion from the desktop workspace."
     );
+}
+
+#[tokio::test]
+async fn alerts_require_pairing_and_are_strictly_receive_only() {
+    let server = Fixture::start(CompanionAssets::default()).await;
+    let mut request = format!("ws://{}/api/v1/alerts", server.addr)
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert("host", HOST.parse().unwrap());
+    request
+        .headers_mut()
+        .insert("origin", ORIGIN.parse().unwrap());
+    assert!(connect_async(request.clone()).await.is_err());
+    request
+        .headers_mut()
+        .insert("cookie", server.cookie.parse().unwrap());
+    let (mut stream, _) = connect_async(request).await.unwrap();
+    assert_eq!(
+        message(&mut stream).await,
+        json!({"event":"alerts:snapshot","items":[]})
+    );
+    stream
+        .send(Message::Text(
+            r#"{"method":"input","id":"bad","args":[]}"#.into(),
+        ))
+        .await
+        .unwrap();
+    let next = tokio::time::timeout(std::time::Duration::from_secs(3), stream.next())
+        .await
+        .unwrap();
+    assert!(matches!(next, Some(Ok(Message::Close(_))) | None));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn alerts_recover_without_a_control_socket_and_stop_on_logout() {
+    let directory = private_attention_dir();
+    let log = Arc::new(agentc2_core::attention_log::AttentionLog::open(directory.path()).unwrap());
+    let (access, cookie) = access_fixture();
+    let (addr, task) = start_listener(access, Some(log.clone())).await;
+    let server = Fixture { addr, cookie, task };
+    let mut request = format!("ws://{addr}/api/v1/alerts")
+        .into_client_request()
+        .unwrap();
+    for (key, value) in [
+        ("host", HOST),
+        ("origin", ORIGIN),
+        ("cookie", server.cookie.as_str()),
+    ] {
+        request.headers_mut().insert(key, value.parse().unwrap());
+    }
+    let (mut stream, _) = connect_async(request.clone()).await.unwrap();
+    assert_eq!(message(&mut stream).await["items"], json!([]));
+    // Publish once, after assigning both host identities.
+    let source = private_attention_dir();
+    let seed = Arc::new(agentc2_core::attention_log::AttentionLog::open(source.path()).unwrap());
+    seed_shared_store(&seed);
+    let items = seed.load().unwrap().items;
+    log.transaction(|state| {
+        state.items = items;
+        for (i, row) in state.items.iter_mut().enumerate() {
+            row.session = format!("node-{i}/tmux:hq-aaaaaaaaaaaa");
+            row.detail = "private output".into();
+        }
+        Ok(())
+    })
+    .unwrap();
+    let update = message(&mut stream).await;
+    assert_eq!(update["items"][0]["target"], "node-1/tmux:hq-aaaaaaaaaaaa");
+    assert_eq!(update["items"][1]["target"], "node-0/tmux:hq-aaaaaaaaaaaa");
+    assert!(!update.to_string().contains("private"));
+    assert!(!update.to_string().contains("hook:"));
+    drop(stream);
+    let (mut stream, _) = connect_async(request.clone()).await.unwrap();
+    assert_eq!(message(&mut stream).await, update);
+    log.acknowledge_item_ids(&["item-2".into()]).unwrap();
+    assert_eq!(
+        message(&mut stream).await["items"],
+        json!([update["items"][1]])
+    );
+    let logout = server
+        .request(
+            "POST",
+            "/api/v1/logout",
+            &format!("Cookie: {}\r\nOrigin: {ORIGIN}\r\n", server.cookie),
+        )
+        .await;
+    assert!(logout.starts_with("HTTP/1.1 2"));
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        .await
+        .unwrap();
+    assert!(matches!(frame,Some(Ok(Message::Close(Some(f)))) if u16::from(f.code)==4001));
+    assert!(connect_async(request).await.is_err());
 }

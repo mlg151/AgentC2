@@ -176,6 +176,20 @@ pub async fn list_sessions(route: Route<'_>, home: &Path) -> io::Result<Vec<Tmux
     list(&inventory_command(route, home)?).await
 }
 
+/// Inventory rows plus the structured-chat identity stamped on placeholders.
+/// Scheduled observation uses this to avoid treating a placeholder as a
+/// completed terminal process when the chat roster is unavailable.
+pub async fn list_sessions_with_chat(
+    route: Route<'_>,
+    home: &Path,
+) -> io::Result<Vec<(TmuxSession, Option<String>)>> {
+    Ok(list_live_terminals(route, home)
+        .await?
+        .into_iter()
+        .map(|session| (session.row, session.chat_session_id))
+        .collect())
+}
+
 fn inventory_command(route: Route<'_>, home: &Path) -> io::Result<CommandBuilder> {
     tmux_command(route, home, false, &["list-sessions", "-F", FORMAT])
 }

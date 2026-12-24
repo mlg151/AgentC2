@@ -1,47 +1,40 @@
 package com.agentc2.companion
 
-import android.app.Activity
-import android.content.Intent
-import android.webkit.WebView
-import android.widget.Button
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.TextView
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.annotation.Config
+import org.robolectric.RuntimeEnvironment
+import java.io.File
+import org.json.JSONObject
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [29])
+@org.robolectric.annotation.Config(sdk = [29, 33, 35])
 class MainActivityTest {
-    @Test fun connectRejectsPublicOriginsAndRemembersOnlySafeOrigin() {
-        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
-        val activity = controller.get()
-        val input = activity.findViewById<EditText>(1)
-        input.setText("https://evil.com")
-        activity.findViewById<Button>(2).performClick()
-        assertNotNull(input.error)
-        val root = activity.findViewById<LinearLayout>(3)
-        root.setPadding(0, 40, 0, 20)
-        input.setText("https://desktop.tail.ts.net/companion.html#pair=secret")
-        activity.findViewById<Button>(2).performClick()
-        assertEquals("Connect must preserve safe system insets", 40, root.paddingTop)
-        assertEquals(20, root.paddingBottom)
-        assertEquals("https://desktop.tail.ts.net:443", activity.getPreferences(Activity.MODE_PRIVATE).getString("origin", ""))
-        assertTrue(activity.findViewById<LinearLayout>(3).childCount > 0)
-        activity.findViewById<Button>(4).performClick()
-        assertEquals("https://desktop.tail.ts.net:443", activity.findViewById<EditText>(1).text.toString())
-        activity.findViewById<Button>(5).performClick()
-        assertEquals("", activity.getPreferences(Activity.MODE_PRIVATE).getString("origin", ""))
-        activity.findViewById<EditText>(1).setText("http://100.64.0.1")
-        activity.findViewById<Button>(2).performClick()
-        activity.findViewById<Button>(4).performClick()
-        activity.findViewById<EditText>(1).setText("https://other.tail.ts.net")
-        activity.findViewById<Button>(2).performClick()
-        assertEquals(setOf("http://100.64.0.1:80", "https://other.tail.ts.net:443"), activity.getPreferences(Activity.MODE_PRIVATE).getStringSet("origins", emptySet()))
-        controller.pause().stop().destroy()
+    @Test fun oldAddressBookSurvivesWithoutImportingBrowserAuthority() {
+        val app = RuntimeEnvironment.getApplication()
+        val origin = "https://desktop.tail.ts.net:443"
+        app.getSharedPreferences("MainActivity", 0).edit().putString("origin", origin).commit()
+        val model = CompanionModel(app)
+        assertEquals(origin, model.address)
+        assertNull(model.keys.read(origin))
+        model.connect("https://untrusted.example")
+        assertFalse(model.connected)
+        assertFalse(model.paired)
+        assertTrue(model.status.contains("Tailscale"))
+        model.call("terminal:write", "bad", "input")
+        assertTrue(model.status.contains("Offline"))
+    }
+
+    @Test fun nativeReadyAndIncrementalOutputUseTheDeployedWireFixture() {
+        val fixture = JSONObject(File("../../tests/fixtures/companion-terminal-v1.json").readText())
+        val ready = fixture.getJSONObject("readyReply").getJSONObject("result")
+        val screen = TerminalScreen(100, 30)
+        ready.getString("text").forEach { screen.write(it.toString()) }
+        assertTrue(screen.render().contains("HQ_PHONE_OUTPUT"))
+        screen.write(fixture.getJSONObject("liveData").getJSONObject("value").getString("data"))
+        assertTrue(screen.render().contains("NEXT_OUTPUT"))
+        screen.write("\u001b]52;c;PRIVATE\u0007")
+        assertFalse(screen.render().contains("PRIVATE"))
     }
 }

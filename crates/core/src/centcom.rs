@@ -1018,6 +1018,22 @@ pub fn validate_config(input: &Value) -> Result<CentcomConfig, String> {
 /// Executable adapter for directive operations (synthetic providers in tests,
 /// live host services in the desktop layer).
 pub trait DirectiveExecutor: Send + Sync {
+    fn query(&self, operation: &str, _input: &Value) -> Result<Value, String> {
+        Err(format!(
+            "Query {operation} has no wired executor in this build; no live fleet evidence"
+        ))
+    }
+
+    fn execute_reviewed(
+        &self,
+        operation: &str,
+        input: &Value,
+        preconditions: &Value,
+        _evidence: &Value,
+    ) -> Result<Value, DirectiveFailure> {
+        self.execute(operation, input, preconditions)
+    }
+
     /// Capture the current target, controller, revision, and authorization
     /// evidence used to bind a directive before review or dispatch.
     fn capture_evidence(
@@ -1067,6 +1083,9 @@ impl DirectiveFailure {
 /// definition, commander triggers). Preview is read-only; saving a draft never
 /// applies its configuration.
 pub trait AutomationAdapter: Send + Sync {
+    fn applies_commander_triggers(&self) -> bool {
+        false
+    }
     /// Validate and normalize a draft payload; returns `{ payload, artifact, before, baseRevision }`.
     fn validate(&self, kind: &str, payload: &Value) -> Result<Value, String>;
     /// Read the saved artifact back from disk for a draft; `None` when absent.
@@ -1985,6 +2004,90 @@ impl CentcomEngine {
         let _ = self.save();
     }
 
+    /// Bind a review to the exact set shown, including authorization and
+    /// target evidence. Never use the changing UI clock as a revision.
+    pub fn review_state(&self) -> Value {
+        let mut state = self.public_state();
+        state["revision"] = json!(fingerprint(&json!([
+            self.state["config"],
+            self.state["session"],
+            self.state["directives"],
+            self.state["automations"]
+        ])));
+        for field in ["directives", "automations"] {
+            if let Some(rows) = state[field].as_array_mut() {
+                for row in rows {
+                    row["generation"] = json!(fingerprint(row));
+                }
+            }
+        }
+        state["outcomes"] = self
+            .read_outcomes(
+                &json!({"after":(self.state["outcomeSequence"].as_i64().unwrap_or(0)-20).max(0)}),
+            )
+            .unwrap_or_default();
+        state["lastMessage"] = self.state["lastMessage"].clone();
+        state
+    }
+
+    pub fn decide_reviewed(
+        &mut self,
+        decision: &str,
+        ids: &[String],
+        revision: &str,
+        bulk: bool,
+    ) -> Result<(), String> {
+        if self.review_state()["revision"] != revision
+            || ids.is_empty()
+            || (bulk && ids != self.pending_directives())
+            || (!bulk && ids.len() != 1)
+        {
+            return Err("The reviewed set changed. Refresh before deciding.".into());
+        }
+        for id in ids {
+            self.decide_directive(id, decision)?;
+        }
+        Ok(())
+    }
+
+    pub fn provider_reservation(&self) -> Value {
+        self.state["providerTurn"].clone()
+    }
+
+    pub fn finish_advisory(
+        &mut self,
+        text: &str,
+        turn: &str,
+        cost: Option<f64>,
+    ) -> Result<(), String> {
+        self.state["lastMessage"] = redact(&json!(js_slice(text, 12000)));
+        self.account_cost(cost);
+        match parse_envelope(text) {
+            EnvelopeParse::Ok(envelope) => {
+                for query in envelope.queries {
+                    self.run_query(&query, turn);
+                }
+                for directive in envelope
+                    .directives
+                    .into_iter()
+                    .take(self.config()["maxDirectivesPerTurn"].as_u64().unwrap_or(0) as usize)
+                {
+                    self.submit_directive(&directive, turn, "commander");
+                }
+                for draft in envelope.automations {
+                    self.propose_automation(&draft, turn);
+                }
+            }
+            EnvelopeParse::Error(message) => {
+                self.set_error(Some(&message));
+            }
+            EnvelopeParse::None => {}
+        }
+        self.set_provider_turn(None);
+        self.set_status("idle");
+        self.save()
+    }
+
     /// Decide one staged directive (deployed `decideDirective`).
     pub fn decide_directive(&mut self, id: &str, decision: &str) -> Result<(), String> {
         if !["approve", "deny"].contains(&decision) {
@@ -2229,7 +2332,12 @@ impl CentcomEngine {
             .ok_or_else(|| DirectiveFailure::new("No directive executor is wired"))?;
         let (operation, input) =
             Self::operation_request(record, "action").map_err(DirectiveFailure::new)?;
-        executor.execute(&operation, &input, &record["preconditions"])
+        executor.execute_reviewed(
+            &operation,
+            &input,
+            &record["preconditions"],
+            &record["binding"]["evidence"],
+        )
     }
 
     /// Normalize a directive/query request into `{ operation, input }`
@@ -2493,19 +2601,14 @@ impl CentcomEngine {
         self.record_outcome_value(running);
         let _ = self.save();
         let result = match Self::operation_request(query, "query") {
-            Ok((operation, _input)) => match self
+            Ok((operation, input)) => match self
                 .operations
                 .iter()
                 .find(|spec| spec.operation == operation)
             {
                 Some(spec) if spec.classification == "query" && spec.available => {
-                    // This build wires no query executor, so there is no live
-                    // fleet evidence to return. Report that honestly instead of
-                    // fabricating an "executed" success; real fleet reads land
-                    // with the executor that discovers the fleet.
-                    Err(format!(
-                        "Query {operation} has no wired executor in this build; no live fleet evidence"
-                    ))
+                    self.executor.as_ref().ok_or_else(||format!("Query {operation} has no wired executor in this build; no live fleet evidence"))
+                        .and_then(|executor|executor.query(&operation,&input))
                 }
                 Some(spec) => Err(spec
                     .unavailable_reason
@@ -2697,7 +2800,16 @@ impl CentcomEngine {
                 "Automation could not be persisted before apply: {error}"
             ));
         }
-        let outcome = adapter.apply(&kind, &payload).and_then(|_| {
+        let apply = if kind == "centcom_trigger" && adapter.applies_commander_triggers() {
+            let previous = self.state["config"]["triggers"].clone();
+            self.state["config"]["triggers"] = current["artifact"].clone();
+            self.save().map(|_| Value::Null).inspect_err(|_| {
+                self.state["config"]["triggers"] = previous;
+            })
+        } else {
+            adapter.apply(&kind, &payload)
+        };
+        let outcome = apply.and_then(|_| {
             adapter.readback(&kind, &payload).map(|readback| {
                 let reviewed = fingerprint(&record["preview"]["after"]);
                 let matches = readback

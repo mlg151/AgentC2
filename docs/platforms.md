@@ -11,7 +11,9 @@ Remote inventory and provider support still require **Linux SSH hosts**, regardl
 | macOS 13 Ventura or newer | Intel x64 | `.dmg`, `.zip` | macOS 15 Intel |
 | macOS 13 Ventura or newer | Apple Silicon arm64 | `.dmg`, `.zip` | macOS 15 Apple Silicon |
 
-Linux targets GNOME and KDE Plasma with X11 or XWayland available. Native Wayland, other distributions/desktops, Linux/Windows arm64, and macOS universal bundles are outside this matrix. CI's Xvfb/Openbox session validates desktop mechanics, not every GNOME/KDE integration. Minimum OS versions and physical desktop integrations still need the manual checks below.
+The v1 macOS workflow also builds a universal DMG on Apple Silicon. Verify both architectures and the ad hoc code signature, mount the image and launch the bundled app on both native platforms. Updates still use the architecture-specific signed archives.
+
+Linux targets GNOME and KDE Plasma with X11 or XWayland available. Native Wayland, other distributions/desktops, and Linux/Windows arm64 are outside this matrix. CI's Xvfb/Openbox session validates desktop mechanics, not every GNOME/KDE integration. Minimum OS versions and physical desktop integrations still need the manual checks below.
 
 ## Rust upgrade and rollback
 

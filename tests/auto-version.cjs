@@ -72,6 +72,28 @@ const repository = 'owner/app', baseSha = 'a'.repeat(40), headSha = 'b'.repeat(4
     await assert.rejects(publishRelease({ ...input, version: '1.0.0' }), /Rust releases require the matching version tag/);
     mainSha = headSha;
     published = false;
+    const v1 = { ...input, version: '1.0.0', ref: 'refs/tags/v1.0.0' };
+    const requested = new Set();
+    let blocked = 171;
+    v1.api = async endpoint => {
+      if (!endpoint.includes('/issues/')) return releaseApi(endpoint);
+      const number = Number(endpoint.split('/').pop());
+      requested.add(number);
+      return { number, state: number === blocked ? 'open' : 'closed' };
+    };
+    const count = commands.length;
+    await assert.rejects(publishRelease(v1), /#171/);
+    assert.equal(commands.length, count, 'no draft or upload while blocked');
+    assert.deepEqual([...requested], [93, 107, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128,
+      144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 171]);
+    await assert.rejects(publishRelease({ ...v1, api: releaseApi }), /#93/);
+    blocked = null;
+    await assert.rejects(publishRelease({ ...v1, execute: async args => {
+      assert.notEqual(args[1], 'edit');
+      if (args[1] === 'upload') blocked = 119;
+    } }), /#119/);
+    blocked = null;
+    assert.equal((await publishRelease(v1)).tag, 'v1.0.0');
     assert.equal((await publishRelease({ ...input, version: '0.5.0', ref: 'refs/tags/v0.5.0' })).tag, 'v0.5.0');
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
   const workflow = yaml.load(fs.readFileSync(path.join(__dirname, '../.github/workflows/desktop.yml'), 'utf8'));

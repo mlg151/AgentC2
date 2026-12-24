@@ -23,7 +23,7 @@ export function installCleanup(invoke) {
   const error = document.createElement('p');
   error.setAttribute('role', 'alert');
   error.hidden = true;
-  document.querySelector('main > header').append(button, error);
+  (document.querySelector('.maintenance > div') || document.querySelector('main > header')).append(button, error);
 
   button.onclick = async () => {
     button.disabled = true;

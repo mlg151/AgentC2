@@ -126,6 +126,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
     #[cfg(target_os = "linux")]
     if let [mode, version, action] = args.as_slice()
+        && mode == agentc2_host::project_remote::MODE
+        && version == "v1"
+    {
+        let mut input = Vec::new();
+        io::stdin()
+            .lock()
+            .take(agentc2_host::project_remote::LIMIT as u64 + 1)
+            .read_to_end(&mut input)?;
+        let result = match agentc2_host::project_remote::serve(text(action)?, &input) {
+            Ok(value) => serde_json::json!({"ok":true,"result":value}),
+            Err(error) => serde_json::json!({"ok":false,"error":error}),
+        };
+        serde_json::to_writer(io::stdout().lock(), &result)?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if let [mode, version, action] = args.as_slice()
         && mode == agentc2_host::worktree_remote::MODE
     {
         use agentc2_host::worktree_remote::{

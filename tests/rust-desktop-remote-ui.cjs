@@ -29,13 +29,32 @@ async function checkSituationRoom(page, origin, output) {
         id: 'review', name: 'Review', provider: 'codex', cwd: '/fixture', instructions: 'Review changes',
       }] },
     };
-    const attached = {};
-    window.room = { attached, sessions, input: [], focused: 'A' };
+    const attached = {}, previewCalls = [], externalPreviewCalls = [];
+    window.room = { attached, sessions, input: [], focused: 'A', previewCalls, externalPreviewCalls };
     window.__TAURI_INTERNALS__ = { invoke: async (method, args) => {
       switch (method) {
+        case 'onboarding_discover': return { local: {id:'local',name:'Local',kind:'local',target:'local'}, hosts:[], omitted:0 };
+        case 'onboarding_verify': return args.hosts.map(host => ({host, providers:[], tmux:{status:'ok'},
+          python:{status:'ok'}, error: host.kind === 'ssh' ? 'Host unavailable' : ''}));
         case 'workspace_snapshot': return structuredClone(workspace);
         case 'workspace_save_layout': Object.assign(workspace, args.layout); return;
+        case 'centcom_request': {
+          if (args.method === 'centcom:state') {
+            window.room.commandReads = (window.room.commandReads || 0) + 1;
+            if (window.room.commandReads === 1) await new Promise(resolve => { window.room.finishRead = resolve; });
+          }
+          const pending = [{id:'r1',state:'pending',params:{operation:'unit.send',input:{text:'fixture only'}}}];
+          if (args.method !== 'centcom:state') window.room.decision = args;
+          return { revision: 'revision-1', status: 'idle', config: {authority:'gated'}, directives: window.room.decision ? [] : pending, automations: [] };
+        }
+        case 'attention_inbox': return {items:[{session:'alpha',signature:'a',kind:'input',detail:'Ready',confidence:'inferred',at:'2026-01-01T00:00:00Z',acknowledged:false}]};
         case 'terminal_inventory': {
+          if (args.hostId) {
+            window.room.retry = args.hostId;
+            return { sessions: sessions.filter(row => row.key.startsWith(args.hostId + '/')), reachable: [args.hostId] };
+          }
+          if (window.room.failed) throw new Error('unreachable');
+
           const listing = structuredClone({ sessions, reachable: ['local', 'ssh'] });
           if (window.room.hold) {
             window.room.hold = false;
@@ -48,11 +67,17 @@ async function checkSituationRoom(page, origin, output) {
         case 'terminal_snapshot': {
           const key = attached[args.pane];
           return key ? { status: 'ready', name: key.split(':')[1], attachment: key,
-            detachable: true, text: key, sequence: 0, cols: 80, rows: 24 } : { status: 'disabled' };
+            detachable: true, text: `${key} http://localhost:5173/${key.split(':')[1]}\n`, sequence: 0, cols: 80, rows: 24 } : { status: 'disabled' };
         }
         case 'terminal_poll': return { events: [], ready: true };
         case 'chat_worker_selected_host': return 'local';
         case 'chat_worker_capabilities': return [{ provider: 'codex', status: 'supported' }];
+        case 'terminal_dev_url': previewCalls.push({ command: method, args }); return 'http://127.0.0.1:41234/mapped';
+        case 'terminal_open_dev_url': externalPreviewCalls.push({ command: method, args }); return 'http://127.0.0.1:41234/external';
+        case 'terminal_stop':
+          if (!args.expectedId) return '$1';
+          window.room.stop = args;
+          return '';
         case 'terminal_focus': window.room.focused = args.pane; return;
         case 'terminal_input': window.room.input.push([args.pane, ...args.bytes]); return;
         case 'terminal_create':
@@ -94,6 +119,132 @@ async function checkSituationRoom(page, origin, output) {
   const button = name => page.getByRole('button', { name, exact: true });
   await page.getByText('Connected to tmux: alpha', { exact: true }).waitFor();
   await page.getByText('Connected to tmux: bravo', { exact: true }).waitFor();
+  const paneA = page.locator('.session-pane[aria-label^="Pane A"]');
+  assert.equal(await button('alpha').getAttribute('aria-current'), 'true');
+  await paneA.getByRole('button', { name: 'Stop', exact: true }).click();
+  const stop = page.getByRole('dialog', { name: 'Stop session' });
+  assert.match(await stop.textContent(), /alpha.*local/);
+  await page.screenshot({path:path.join(output,'stop.png')});
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Cancel');
+  await page.keyboard.press('Escape');
+  await stop.waitFor({ state: 'detached' });
+  assert.equal(await page.evaluate(() => window.room.stop), undefined);
+  await paneA.getByRole('button', { name: 'Stop', exact: true }).click();
+  await stop.getByRole('button', { name: 'Stop session', exact: true }).click();
+  await page.waitForFunction(() => window.room.stop);
+  assert.deepEqual(await page.evaluate(() => window.room.stop), { pane: 'A', attachment: 'local/tmux:alpha', expectedId: '$1' });
+  await page.getByLabel('Search the ORBAT roster').fill('no such session');
+  await button('Clear filters').click();
+  assert.ok(await button('alpha').isVisible());
+  await page.evaluate(() => { window.room.failed = true; });
+  await button('List tmux sessions').click();
+  await page.locator('.roster-unit.stale').first().waitFor({ timeout: 2500 });
+  assert.equal(await page.locator('.pane-terminal .xterm').count(), 2);
+  await page.screenshot({ path: path.join(output, 'stale.png') });
+  await page.getByLabel('Theater filter').selectOption('ssh');
+  await button('Retry').click();
+  await page.waitForFunction(() => window.room.retry === 'ssh');
+  await page.getByLabel('Theater filter').selectOption('');
+  assert.ok(await button('alpha').isDisabled());
+  assert.ok(await button('bravo').isEnabled());
+  await page.evaluate(() => { window.room.failed = false; });
+  await button('List tmux sessions').click();
+  await page.locator('.roster-unit.stale').first().waitFor({state:'detached'});
+  await page.locator('.maintenance > summary').click();
+  // A slow first response must survive the next poll. Trigger that tick
+  // directly so the test need not depend on SSH or wall-clock latency.
+  await page.evaluate(() => {
+    const original = window.setInterval;
+    window.setInterval = (callback, delay, ...args) => {
+      if (delay === 3000) window.room.pollCommander = callback;
+      return original.call(window, callback, delay, ...args);
+    };
+    window.room.restoreTimer = () => { window.setInterval = original; };
+  });
+  await button('CENTCOM').click();
+  await page.waitForFunction(() => window.room.finishRead && window.room.pollCommander);
+  assert.equal(await page.evaluate(() => {
+    window.room.restoreTimer();
+    window.room.pollCommander();
+    window.room.finishRead();
+    return window.room.commandReads;
+  }), 1);
+  const commandDeck = page.getByRole('dialog', { name: 'CENTCOM' });
+  await commandDeck.getByText(/fixture only/).waitFor();
+  await page.screenshot({ path: path.join(output, 'commander.png') });
+  await commandDeck.getByRole('button', { name: 'Deny', exact:true }).click();
+  assert.equal(await page.evaluate(() => window.room.decision), undefined);
+  await commandDeck.getByRole('button', { name:'Confirm deny' }).click();
+  await page.waitForFunction(() => window.room.decision);
+  assert.deepEqual(await page.evaluate(() => window.room.decision.args), ['r1','deny','revision-1']);
+  await page.keyboard.press('Escape');
+  await button('Settings').click();
+  const settings = page.getByRole('dialog', { name: 'Settings' });
+  const name = settings.locator('#host-0-name');
+  await name.fill('');
+  await name.pressSequentially('Edited host');
+  assert.equal(await name.inputValue(), 'Edited host');
+  await page.setViewportSize({width:1000,height:650});
+  await page.screenshot({path: path.join(output,'settings-hosts.png')});
+  await settings.getByRole('button', {name:'Presets', exact:true}).click();
+  assert.ok(await settings.getByText('Add preset', {exact:true}).isVisible());
+  await settings.getByRole('button', { name: 'Hosts', exact: true }).click();
+  await settings.getByRole('button', { name: 'Run setup', exact: true }).click();
+  const setup = page.getByRole('dialog', { name: 'Welcome to AgentC2' });
+  await setup.getByText(/tmux ok/).waitFor();
+  await setup.getByLabel('SSH destination').fill('user@fixture');
+  await setup.getByRole('button', { name: 'Add and check' }).click();
+  await setup.getByText(/Host unavailable.*host fingerprint/).waitFor();
+  await setup.getByRole('button', { name: 'Save and finish' }).click();
+  await setup.getByText(/Choose verified hosts/).waitFor();
+  await page.screenshot({path: path.join(output, 'setup.png')});
+  await setup.getByRole('button', { name: 'Skip for now' }).click();
+  await setup.waitFor({state:'hidden'});
+  assert.equal(await page.evaluate(() => window.room.request), undefined);
+  await button('Live chat').click();
+  assert.ok(await page.locator('.room-main .workspace-chat').isVisible());
+  await page.screenshot({path:path.join(output,'workspace-chat.png')});
+  await button('Back to terminals').click();
+  await page.setViewportSize({width:1120,height:1140});
+  assert.equal(await page.locator('.pane-terminal .xterm').count(), 2);
+  await paneA.getByRole('button', { name: 'Preview', exact: true }).click();
+  const preview = paneA.locator('.dev-preview');
+  await preview.getByLabel('Preview URL').fill('http://localhost:5173/room');
+  await preview.getByRole('button', { name: 'Load', exact: true }).click();
+  await page.waitForFunction(() => window.room.previewCalls.length === 1);
+  assert.deepEqual(await page.evaluate(() => window.room.previewCalls), [{
+    command: 'terminal_dev_url',
+    args: { name: 'alpha', attachment: 'local/tmux:alpha', url: 'http://localhost:5173/room' },
+  }]);
+  assert.deepEqual(await page.evaluate(() => window.room.externalPreviewCalls), []);
+  await paneA.locator('[aria-label="Development URLs"]').waitFor();
+  const previewLayout = () => paneA.locator('.pane-body').evaluate(body => {
+    const rect = selector => {
+      const box = body.querySelector(selector).getBoundingClientRect();
+      return { x: box.x, y: box.y, right: box.right, bottom: box.bottom };
+    };
+    return {
+      toolbar: rect('[aria-label="Development URLs"]'), terminal: rect('.pane-terminal'),
+      preview: rect('.dev-preview'), rows: getComputedStyle(body).gridTemplateRows,
+    };
+  });
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.waitForTimeout(50);
+  const desktop = await previewLayout();
+  assert.ok(desktop.terminal.right <= desktop.preview.x + 1, 'terminal and preview must be side by side');
+  assert.ok(desktop.terminal.y < desktop.preview.bottom && desktop.preview.y < desktop.terminal.bottom,
+    'preview must span the terminal rows');
+  assert.equal(desktop.rows.split(' ').length, 2, 'desktop split must have toolbar and terminal rows');
+  await page.screenshot({ path: path.join(output, 'situation-room-preview-desktop.png') });
+  await page.setViewportSize({ width: 700, height: 1000 });
+  await page.waitForTimeout(50);
+  const previewNarrow = await previewLayout();
+  assert.ok(previewNarrow.toolbar.bottom <= previewNarrow.terminal.y + 1, 'narrow toolbar must precede the terminal');
+  assert.ok(previewNarrow.terminal.bottom <= previewNarrow.preview.y + 1, 'narrow preview must follow the terminal');
+  assert.equal(previewNarrow.rows.split(' ').length, 3, 'narrow split must have toolbar, terminal, and preview rows');
+  await page.screenshot({ path: path.join(output, 'situation-room-preview-narrow.png') });
+  await page.setViewportSize({ width: 1120, height: 1140 });
+  await paneA.getByRole('button', { name: 'Hide preview', exact: true }).click();
   const terminal = pane => page.locator(`[data-pane="${pane}"] .xterm-helper-textarea`);
   await terminal('A').focus();
   await page.keyboard.press('Alt+l');
@@ -155,7 +306,25 @@ async function checkSituationRoom(page, origin, output) {
   assert.ok(await button('delta').isVisible(), 'an older inventory response replaced a fresh roster');
   await button('Create session').click();
   const form = page.locator('.create-session');
+  assert.equal(await form.getByLabel('Session type').inputValue(), 'shell');
+  await page.screenshot({path:path.join(output,'shell.png')});
+  await page.keyboard.press('Escape');
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Create session');
+  await button('Create session').click();
+  assert.equal(await form.getByLabel('Launch provider').isVisible(), false);
+  await form.getByLabel('Session type').selectOption('new');
   await form.getByLabel('Launch preset').selectOption('review');
+  assert.match(await form.locator('.launch-summary').textContent(), /Full permissions/);
+  await form.getByLabel('Permissions profile').selectOption('gated');
+  assert.match(await form.locator('.launch-summary').textContent(), /Gated.*override/);
+  await form.getByLabel('Permissions profile').selectOption('');
+  for (const [width, height] of [[1000, 650], [1366, 820], [1440, 900]]) {
+    await page.setViewportSize({ width, height });
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.screenshot({ path: path.join(output, 'launch-' + width + '.png') });
+  }
+  await page.setViewportSize({ width: 1120, height: 1140 });
   const provider = form.getByLabel('Launch provider');
   const transport = form.getByLabel('Launch transport');
   assert.equal(await provider.inputValue(), 'codex', 'preset provider must be visible before launch');
@@ -166,7 +335,12 @@ async function checkSituationRoom(page, origin, output) {
   await provider.selectOption('claude');
   assert.equal(await transport.inputValue(), 'terminal', 'unsupported providers must not retain chat');
   assert.equal(await form.getByLabel('Launch preset').inputValue(), '', 'discard incompatible preset');
+  await form.getByLabel('Session type').selectOption('resume');
+  await form.getByRole('button', { name: 'Start', exact: true }).click();
+  assert.ok(await form.isVisible());
+  assert.equal(await page.evaluate(() => window.room.request), undefined);
   await form.getByLabel('Conversation ID to resume').fill('fixture-claude');
+  await page.screenshot({path:path.join(output,'resume.png')});
   await provider.selectOption('terminal');
   await form.getByLabel('Working directory for the new session').fill('/edited');
   await form.getByRole('button', { name: 'Start', exact: true }).click();
@@ -290,6 +464,122 @@ async function checkSituationRoom(page, origin, output) {
   console.log('PASS Situation Room roster, native worktree review/publication, CI badge, shortcuts, terminal isolation, Overwatch, presets and two-pane launch');
 }
 
+async function checkLiveChatRecovery(page, origin, output) {
+  const a = '55555555-5555-4555-8555-555555555555';
+  const b = '66666666-6666-4666-8666-666666666666';
+  const c = '77777777-7777-4777-8777-777777777777';
+  const chatId = 'chat-00000000000000000000000000000002';
+  await page.addInitScript(({ a, b, c, chatId }) => {
+    const chat = { id: chatId, hostId: 'local', provider: 'codex', title: 'Recovery fixture', state: 'running', managedName: 'hq-recovery' };
+    const key = `agentc2.prompt-queue.v1.local.${chatId}`;
+    localStorage.setItem(key, JSON.stringify([
+      { commandId: a, text: 'Receipt A', status: 'queued' },
+      { commandId: b, text: 'Receipt B', status: 'queued' },
+      { commandId: c, text: 'Deferred ready review', status: 'review' },
+    ]));
+    const receipt = (commandId, state) => ({ commandId, sessionId: chatId, state, result: null, error: null });
+    const page = (pendingCommands = []) => ({
+      id: 'fixture-live-handle', session: structuredClone(chat), events: [], cursor: 1, latestCursor: 1, retainedFrom: 1,
+      hasMore: false, truncated: false, pendingRequests: [], pendingCommands,
+      state: { id: 'fixture-live-handle', sessionId: chatId, canControl: true, controller: null, connection: 'connected' },
+    });
+    const calls = [], pushes = [], pendingReceipts = new Map();
+    window.__chatRecovery = {
+      calls, failReady: true, readyCalls: 0,
+      push(pendingCommands = [], state) {
+        if (state) chat.state = state;
+        pushes.push({ id: 'fixture-live-handle', event: 'chat:events', value: page(pendingCommands) });
+      },
+      release(commandId, state) {
+        const resolve = pendingReceipts.get(commandId);
+        if (!resolve) throw Error(`No pending receipt for ${commandId}`);
+        pendingReceipts.delete(commandId);
+        resolve(receipt(commandId, state));
+      },
+    };
+    const settings = { hosts: [{ id: 'local', name: 'Fixture host', enabled: true, units: [] }], presets: [], cleanup: [] };
+    window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
+      switch (command) {
+        case 'workspace_snapshot': return { writable: true, selectedKey: '', tabs: [], hosts: settings.hosts, metadata: {}, settings: structuredClone(settings) };
+        case 'chat_live_capabilities': return [{ provider: 'codex', status: 'supported' }];
+        case 'chat_live_list': return [chat];
+        case 'chat_live_open': return { handle: 'fixture-live-handle' };
+        case 'chat_live_ready':
+          window.__chatRecovery.readyCalls += 1;
+          if (window.__chatRecovery.failReady) throw Error('Deferred ready failed');
+          return page();
+        case 'chat_live_drain': return pushes.splice(0);
+        case 'chat_live_submit':
+          calls.push(['submit', args.command]);
+          return receipt(args.command.commandId, 'unknown');
+        case 'chat_live_receipt':
+          calls.push(['receipt', args.commandId]);
+          return new Promise((resolve) => pendingReceipts.set(args.commandId, resolve));
+        case 'chat_live_close': return { closed: true };
+        case 'terminal_inventory': return [];
+        case 'chat_worker_selected_host': return 'local';
+        case 'chat_worker_capabilities': return [{ provider: 'codex', status: 'supported' }];
+        default: return null;
+      }
+    } };
+  }, { a, b, c, chatId });
+  await page.goto(`${origin}/?chat-recovery`);
+  const button = name => page.getByRole('button', { name, exact: true });
+  await button('Live chat').click();
+  await button('Load live sessions').click();
+  await button('Recovery fixture').click();
+  const chat = page.getByRole('region', { name: 'Structured agent chat' });
+  await chat.getByRole('heading', { name: 'Live chat: Recovery fixture' }).waitFor();
+  const item = text => chat.locator('li.chat-queue-item').filter({ hasText: text });
+  const cancelC = item('Deferred ready review').getByRole('button', { name: /Cancel queued prompt/ });
+  await page.waitForFunction(() => window.__chatRecovery.readyCalls === 1);
+  assert.equal(await cancelC.isDisabled(), true, 'failed ready must retain the recovery fence');
+  await chat.getByRole('button', { name: 'Close', exact: true }).click();
+  await page.evaluate(() => { window.__chatRecovery.failReady = false; });
+  await button('Recovery fixture').click();
+  await item('Deferred ready review').waitFor();
+  const checkC = item('Deferred ready review').getByRole('button', { name: 'Check action status', exact: true });
+  await checkC.waitFor();
+  assert.equal(await cancelC.isDisabled(), false, 'ready recovery must make an orphaned review cancellable');
+  await checkC.click();
+  await page.waitForFunction(id => window.__chatRecovery.calls.some(call => call[0] === 'receipt' && call[1] === id), c);
+  page.once('dialog', dialog => dialog.accept()); await cancelC.click();
+  await item('Deferred ready review').waitFor({ state: 'hidden' });
+  await page.evaluate(id => window.__chatRecovery.release(id, 'failed'), c);
+  await page.waitForTimeout(100);
+  assert.equal(await chat.getByRole('textbox', { name: 'Message to agent' }).inputValue(), '', 'late failure restored cancelled Rust prompt');
+
+  // A unknown must not convert B's accepted journal receipt to unknown.
+  await page.evaluate(() => window.__chatRecovery.push([], 'idle'));
+  await page.waitForFunction(text => {
+    const row = [...document.querySelectorAll('li.chat-queue-item')].find(node => node.textContent.includes(text));
+    return row?.dataset.status === 'review';
+  }, 'Receipt A').catch(async error => {
+    console.error('Rust recovery fixture state:', await page.evaluate(() => ({ calls: window.__chatRecovery.calls, body: document.body.innerText })));
+    throw error;
+  });
+  await page.evaluate(id => window.__chatRecovery.push([{ commandId: id, sessionId: 'chat-00000000000000000000000000000002', state: 'accepted', result: null, error: null }], 'idle'), b);
+  await page.waitForFunction(text => {
+    const row = [...document.querySelectorAll('li.chat-queue-item')].find(node => node.textContent.includes(text));
+    return row?.dataset.status === 'dispatching';
+  }, 'Receipt B');
+
+  // Hold A's receipt RPC and complete B independently through the real UI.
+  const checkA = chat.locator('.chat-uncertain[role="alert"]').getByRole('button', { name: 'Check action status', exact: true });
+  await checkA.click();
+  await page.waitForFunction(id => window.__chatRecovery.calls.some(call => call[0] === 'receipt' && call[1] === id), a);
+  const checkB = chat.locator('.chat-uncertain[role="status"]').getByRole('button', { name: 'Check action status', exact: true });
+  assert.equal(await checkB.isDisabled(), false, 'stalled A blocked B receipt recovery');
+  await checkB.click();
+  await page.waitForFunction(id => window.__chatRecovery.calls.some(call => call[0] === 'receipt' && call[1] === id), b);
+  await page.evaluate(id => window.__chatRecovery.release(id, 'completed'), b);
+  await item('Receipt B').waitFor({ state: 'hidden' });
+  await page.evaluate(id => window.__chatRecovery.release(id, 'completed'), a);
+  await item('Receipt A').waitFor({ state: 'hidden' });
+  await chat.screenshot({ path: path.join(output, 'live-chat-independent-receipts.png') });
+  console.log('PASS Rust deferred-ready fencing, cancelled late receipt, per-command A/B receipt recovery, and command-scoped journal uncertainty');
+}
+
 async function main() {
   const root = path.resolve('crates/desktop/frontend-dist');
   const output = path.resolve(process.env.AGENTC2_PREVIEW_EVIDENCE_DIR || 'test-results/rust-production-remote');
@@ -307,7 +597,11 @@ async function main() {
       const contentType = { '.wasm': 'application/wasm', '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html' }[path.extname(file)];
       await route.fulfill({ path: file, contentType });
     });
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
     await checkSituationRoom(page, origin, output);
+    assert.deepEqual(errors, []);
+    await checkLiveChatRecovery(page, origin, output);
     await page.addInitScript(() => {
       const origin = 'https://desktop-fixture.example.ts.net';
       const device = { id: 'fixture-phone', name: 'Fixture phone', createdAt: '2026-01-01T00:00:00Z', expiresAt: Date.now() + 45 * 86400000 };

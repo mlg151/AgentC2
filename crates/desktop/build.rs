@@ -11,6 +11,7 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/updates.js");
     println!("cargo:rerun-if-changed=ui/project_inspector.js");
     println!("cargo:rerun-if-changed=ui/onboarding.js");
+    println!("cargo:rerun-if-changed=ui/scheduled_jobs.js");
     println!("cargo:rerun-if-changed=companion-dist");
     #[cfg(feature = "preview")]
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
@@ -78,6 +79,9 @@ fn main() {
             "cleanup_preview",
             "cleanup_execute",
             "cleanup_state",
+            "scheduled_runs",
+            "scheduled_reconcile",
+            "scheduled_retry",
             "remote_status",
             "remote_save",
             "remote_pair",
@@ -85,6 +89,7 @@ fn main() {
             "remote_tailscale",
             "desktop_quit",
             "desktop_update",
+            "centcom_request",
             "centcom_state",
             "centcom_outcomes",
             "centcom_coordination",

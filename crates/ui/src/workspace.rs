@@ -146,8 +146,8 @@ enum Listing {
     },
 }
 
-async fn load_listing(load: &Function) -> Inventory {
-    let Ok(promise) = load.call0(&JsValue::UNDEFINED) else {
+async fn load_listing(load: &Function, host: &str) -> Inventory {
+    let Ok(promise) = load.call1(&JsValue::UNDEFINED, &JsValue::from_str(host)) else {
         return Inventory::Failed;
     };
     let result = JsFuture::from(Promise::resolve(&promise))
@@ -171,6 +171,8 @@ pub(super) struct InventoryRequests {
     inventory: RwSignal<Inventory>,
     generation: RwSignal<u64>,
     pending: RwSignal<bool>,
+    pub(super) failed: RwSignal<bool>,
+    pub(super) last_success: RwSignal<String>,
 }
 
 impl InventoryRequests {
@@ -179,6 +181,8 @@ impl InventoryRequests {
             inventory,
             generation: RwSignal::new(0),
             pending: RwSignal::new(false),
+            failed: RwSignal::new(false),
+            last_success: RwSignal::new(String::new()),
         }
     }
 
@@ -193,6 +197,10 @@ impl InventoryRequests {
     }
 
     pub fn refresh(self, load: &Function) {
+        self.retry(load, String::new());
+    }
+
+    pub fn retry(self, load: &Function, host: String) {
         let generation = self.generation.get_untracked() + 1;
         self.generation.set(generation);
         self.pending.set(true);
@@ -204,9 +212,38 @@ impl InventoryRequests {
         }
         let load = load.clone();
         spawn_local(async move {
-            let result = load_listing(&load).await;
+            let mut result = load_listing(&load, &host).await;
             if self.generation.try_get_untracked() == Some(generation) {
                 self.pending.set(false);
+                self.failed.set(matches!(result, Inventory::Failed));
+                if let Inventory::Ready(_, Some(reached)) = &result
+                    && !reached.is_empty()
+                {
+                    self.last_success
+                        .set(js_sys::Date::new_0().to_locale_time_string("en-US").into());
+                }
+                // A missing row is authoritative only for hosts which answered.
+                if let Inventory::Ready(previous, Some(others)) = self.inventory.get_untracked() {
+                    if matches!(result, Inventory::Failed) {
+                        result = Inventory::Ready(Vec::new(), Some(Vec::new()));
+                    }
+                    if let Inventory::Ready(rows, Some(reached)) = &mut result {
+                        for row in previous {
+                            if row
+                                .host_id()
+                                .is_some_and(|id| !reached.iter().any(|name| name == id))
+                                && !rows
+                                    .iter()
+                                    .any(|new| new.inventory_key() == row.inventory_key())
+                            {
+                                rows.push(row);
+                            }
+                        }
+                        if !host.is_empty() {
+                            reached.extend(others.into_iter().filter(|id| id != &host));
+                        }
+                    }
+                }
                 self.inventory.set(result);
             }
         });
@@ -319,7 +356,7 @@ pub(super) struct Workspace {
     /// The deployed settings section verbatim: the settings editor edits
     /// this and saves it back through the store.
     #[serde(default)]
-    settings: Option<serde_json::Value>,
+    pub(super) settings: Option<serde_json::Value>,
     /// The situation room verbatim, so a layout save cannot lose it.
     #[serde(default)]
     situation: Option<serde_json::Value>,
@@ -583,6 +620,7 @@ pub(super) fn workspace_panel(
         RwSignal::new(workspace.with_untracked(|workspace| workspace.settings.clone()));
     let layout_selected: RwSignal<Option<String>> =
         RwSignal::new(workspace.with_untracked(|workspace| workspace.selected_key.clone()));
+    let settings_section = RwSignal::new("Hosts");
     let settings_status = RwSignal::new(SectionStatus::Ready);
     let layout_status = RwSignal::new(SectionStatus::Ready);
     let section_busy = move || {
@@ -645,7 +683,13 @@ pub(super) fn workspace_panel(
     // js_sys::Function is Clone but not Copy, so clone before the captures.
     let reload_for_settings = reload_workspace.clone();
     let reload_for_layout = reload_workspace.clone();
-    let save_base = Callback::new(move |committed: Value| settings_base.set(Some(committed)));
+    // Replacing a focused input on every keystroke loses its caret and IME state.
+    let editor_revision = RwSignal::new(0u64);
+    let save_base = Callback::new(move |committed: Value| {
+        settings_base.set(Some(committed.clone()));
+        settings_draft.set(Some(committed));
+        editor_revision.update(|revision| *revision += 1);
+    });
     let save_settings = Callback::new(move |()| {
         let Some(draft) = settings_draft.get_untracked() else {
             return;
@@ -745,6 +789,7 @@ pub(super) fn workspace_panel(
                 }));
             }
         });
+        editor_revision.update(|revision| *revision += 1);
     };
     let remove_setting = move |array_key: &str, index: usize| {
         settings_draft.update(|draft| {
@@ -757,6 +802,7 @@ pub(super) fn workspace_panel(
                 items.remove(index);
             }
         });
+        editor_revision.update(|revision| *revision += 1);
     };
     let add_preset = move |_| {
         settings_draft.update(|draft| {
@@ -777,6 +823,7 @@ pub(super) fn workspace_panel(
                 }));
             }
         });
+        editor_revision.update(|revision| *revision += 1);
     };
     let set_notifications = move |event: leptos::ev::Event| {
         let enabled = event_target_checked(&event);
@@ -970,7 +1017,8 @@ pub(super) fn workspace_panel(
             .unwrap_or(false)
     };
     let host_rows = move || {
-        let settings = settings_draft.get()?;
+        editor_revision.track();
+        let settings = settings_draft.get_untracked()?;
         let hosts = settings.get("hosts").and_then(Value::as_array)?;
         Some(hosts
             .iter()
@@ -1004,21 +1052,19 @@ pub(super) fn workspace_panel(
                 view! {
                     <li>
                         <label for=name_for>"Name "
-                            <input id=name_input type="text" maxlength="100" prop:value=name
+                            <input id=name_input required type="text" maxlength="100" prop:value=name
                                 on:input=move |event| {
                                     edit_setting("hosts", index, "name", json!(event_target_value(&event)));
                                 } /></label>
                         <label for=target_for>"Target "
-                            <input id=target_input type="text" maxlength="500" prop:value=target
+                            <input id=target_input required={host["kind"]=="ssh"} type="text" maxlength="500" prop:value=target
                                 on:input=move |event| {
                                     edit_setting("hosts", index, "target", json!(event_target_value(&event)));
                                 } /></label>
                         <label for=port_for>"Port "
-                            <input id=port_input type="number" min="1" max="65535" prop:value=port
+                            <input id=port_input required type="number" min="1" max="65535" prop:value=port
                                 on:input=move |event| {
-                                    if let Ok(port) = event_target_value(&event).parse::<u64>() {
-                                        edit_setting("hosts", index, "port", json!(port));
-                                    }
+                                    edit_setting("hosts", index, "port", json!(event_target_value(&event).parse::<u16>().ok()));
                                 } /></label>
                         <label><input type="checkbox" prop:checked=enabled
                             on:change=move |event| {
@@ -1031,7 +1077,8 @@ pub(super) fn workspace_panel(
             .collect_view())
     };
     let preset_rows = move || {
-        let settings = settings_draft.get()?;
+        editor_revision.track();
+        let settings = settings_draft.get_untracked()?;
         let presets = settings.get("presets").and_then(Value::as_array)?;
         Some(presets
             .iter()
@@ -1054,7 +1101,7 @@ pub(super) fn workspace_panel(
                 view! {
                     <li>
                         <label for=name_for>"Name "
-                            <input id=name_input type="text" maxlength="100" prop:value=name
+                            <input id=name_input required type="text" maxlength="100" prop:value=name
                                 on:input=move |event| {
                                     edit_setting("presets", index, "name", json!(event_target_value(&event)));
                                 } /></label>
@@ -1138,18 +1185,35 @@ pub(super) fn workspace_panel(
                         save_settings.run(());
                     }>
                     <h3 id="settings-heading">"Workspace settings"</h3>
-                    <p>"Hosts, notifications, and presets edit the deployed settings section; saving commits it to the workspace file."</p>
-                    <h4>"SSH hosts"</h4>
-                    <ol>{host_rows}</ol>
-                    <button type="button" disabled=section_busy
-                        on:click=add_host>"Add host"</button>
-                    <label><input type="checkbox" prop:checked=notifications_on on:change=set_notifications />"Notifications"</label>
-                    <h4>"Presets"</h4>
-                    <ol>{preset_rows}</ol>
-                    <button type="button" disabled=section_busy
-                        on:click=add_preset>"Add preset"</button>
-                    <button type="submit" disabled=section_busy
-                        aria-label="Save the workspace settings">"Save settings"</button>
+                    <nav class="settings-sections" aria-label="Settings sections">
+                        {["Hosts","Presets","Notifications"].into_iter().map(|section| view!{
+                            <button type="button" aria-pressed=move || (settings_section.get()==section).to_string()
+                                on:click=move |_| settings_section.set(section)>{section}</button>
+                        }).collect_view()}
+                    </nav>
+                    <div hidden=move || settings_section.get()!="Hosts">
+                        <h4>"SSH hosts"</h4>
+                        <ol>{host_rows}</ol>
+                        <button type="button" disabled=section_busy on:click=add_host>"Add host"</button>
+                        <button type="button" data-setup="">"Run setup"</button>
+                    </div>
+                    <div hidden=move || settings_section.get()!="Notifications">
+                        <label><input type="checkbox" prop:checked=notifications_on on:change=set_notifications />"Notifications"</label>
+                    </div>
+                    <div hidden=move || settings_section.get()!="Presets">
+                        <h4>"Presets"</h4>
+                        <ol>{preset_rows}</ol>
+                        <button type="button" disabled=section_busy on:click=add_preset>"Add preset"</button>
+                    </div>
+                    <div class="settings-footer">
+                        <span>{move || if settings_draft.get()!=settings_base.get() {"Unsaved edits"}else{""}}</span>
+                        <button type="button" class="cancel-settings" on:click=move |_| {
+                            settings_draft.set(settings_base.get_untracked());
+                            editor_revision.update(|revision| *revision+=1);
+                            settings_status.set(SectionStatus::Ready);
+                        }>"Cancel"</button>
+                        <button type="submit" disabled=section_busy aria-label="Save the workspace settings">"Save settings"</button>
+                    </div>
                     <p role="status">{move || match settings_status.get() {
                         SectionStatus::Ready => "Settings changes save to the workspace file.".to_owned(),
                         SectionStatus::Saving => "Saving the workspace settings…".to_owned(),

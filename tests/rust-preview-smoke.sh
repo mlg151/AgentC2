@@ -534,6 +534,8 @@ if [[ ${AGENTC2_PREVIEW_CHECK_ATTENTION:-0} == 1 ]]; then
   printf 'PASS packaged preview lists hook attention and persists acknowledgement\n'
 fi
 if [[ ${AGENTC2_PREVIEW_CHECK_WORKSPACE:-0} == 1 ]]; then
+  # Keep the search controls visible when the export instructions wrap.
+  xdotool windowsize --sync "$window" 1000 830
   wait_rendered 'Offline workspace' "$evidence/workspace.png"
   for text in 'Managed fixture' 'Local terminal fixture' 'Pinned'; do
     [[ $(<"$evidence/rendered.txt") == *"$text"* ]]
@@ -546,18 +548,18 @@ if [[ ${AGENTC2_PREVIEW_CHECK_WORKSPACE:-0} == 1 ]]; then
   # The roster is scrollable; bring its status into view before OCR.
   xdotool mousemove --window "$window" 150 400 click --repeat 6 5
   sleep 0.2
-  wait_rendered 'Cached sessions shown: 1' "$evidence/workspace-searched.png" '285x480+0+110'
+  wait_rendered 'Cached sessions shown: 1' "$evidence/workspace-searched.png" '285x705+0+110'
   [[ $(<"$evidence/rendered.txt") == *'Local fixture'* && $(<"$evidence/rendered.txt") != *'Primary fixture'* ]]
   read -r pin_x pin_y < <(preview_ocr "$evidence/workspace-searched.png" "" tsv |
     awk '$1 == 5 && $12 == "Pinned" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
   xdotool mousemove --window "$window" "$pin_x" "$pin_y" click 1
-  wait_rendered 'No matching cached sessions' "$evidence/workspace-no-matches.png" '285x480+0+110'
+  wait_rendered 'No matching cached sessions' "$evidence/workspace-no-matches.png" '285x705+0+110'
   # The pinned checkbox has focus; Shift+Tab returns to the search field without
   # relying on its old, now-scrolled coordinates.
   xdotool key shift+Tab ctrl+a BackSpace
   xdotool mousemove --window "$window" 150 400 click --repeat 6 5
   sleep 0.2
-  wait_rendered 'Primary fixture' "$evidence/workspace-pinned.png" '285x480+0+110'
+  wait_rendered 'Primary fixture' "$evidence/workspace-pinned.png" '285x705+0+110'
   [[ $(<"$evidence/rendered.txt") != *'Local fixture'* ]]
   if [[ ${AGENTC2_PREVIEW_CHECK_PIN_EXPORT:-0} == 1 ]]; then
     # The export control sits below the fold of the scrolling roster, so scroll it
@@ -635,7 +637,8 @@ JS
     # Shift+Return inserts a newline in the notes field; plain Return submits.
     xdotool key shift+Return
     xdotool type --clearmodifiers 'Second line'
-    wait_rendered 'Second line' "$evidence/workspace-notes-form.png"
+    xdotool mousemove --window "$window" 150 400 click --repeat 5 5
+    wait_rendered 'Second line' "$evidence/workspace-notes-form.png" '285x705+0+110'
     xdotool key Tab Return
     xdotool mousemove --window "$window" 170 500 click --repeat 12 4
     wait_rendered 'Workspace copy exported.' "$evidence/workspace-notes-export.png" '285x540+0+110'
@@ -876,13 +879,9 @@ if [[ ${AGENTC2_PREVIEW_CHECK_CREATE:-0} == 1 ]]; then
   xdotool type --delay 40 --clearmodifiers '/tmp'
   sleep 0.3
   import -window "$window" "$evidence/create-typed.png"
-  read -r start_x start_y < <(preview_ocr "$evidence/create-typed.png" '' tsv |
-    awk '$1 == 5 && $12 == "Start" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }') || true
-  if [[ -z ${start_x:-} ]]; then
-    printf 'Start button not located; see %s\n' "$evidence/create-typed.png" >&2
-    exit 1
-  fi
-  xdotool mousemove --window "$window" "$start_x" "$start_y" click 1
+  # The working-directory field still owns focus. Exercise native form
+  # submission independently of the rendered color of the primary button.
+  xdotool key Return
   if ! wait_rendered 'Connected to tmux' "$evidence/created.png"; then
     wait_for_diagnostic 'input connected hq-'
   fi
@@ -912,6 +911,16 @@ if [[ ${AGENTC2_PREVIEW_CHECK_STOP:-0} == 1 ]]; then
   read -r stop_x stop_y < <(preview_ocr "$evidence/before-stop.png" "" tsv |
     awk '$1 == 5 && $12 == "Stop" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
   xdotool mousemove --window "$window" "$stop_x" "$stop_y" click 1
+  # OCR can miss the focus ring around Cancel. Verify default cancellation by
+  # exercising it, then reopen the same target and confirm explicitly.
+  wait_rendered 'Running processes' "$evidence/cancel-stop.png"
+  xdotool windowactivate --sync "$window" key Return
+  wait_rendered 'Connected to tmux' "$evidence/after-cancel.png"
+  tmux_cmd has-session -t "=$session" || exit 1
+  xdotool mousemove --window "$window" "$stop_x" "$stop_y" click 1
+  wait_rendered 'Running processes' "$evidence/confirm-stop.png"
+  tmux_cmd has-session -t "=$session" || exit 1
+  xdotool windowactivate --sync "$window" key Tab Return
   for _ in {1..50}; do
     if ! tmux_cmd has-session -t "=$session" 2>/dev/null; then break; fi
     sleep 0.2

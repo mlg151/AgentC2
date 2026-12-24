@@ -42,6 +42,9 @@ try {
     if (!fs.existsSync(path.join(directory, asset))) fs.writeFileSync(path.join(directory, asset), `fixture ${asset}\n`);
   }
   const rustArgs = [directory];
+  assert.match(run('prepare-release', rustArgs).stderr, /mac-universal.dmg/);
+  const universal = 'AgentC2-' + version + '-mac-universal.dmg';
+  fs.writeFileSync(path.join(directory, universal), 'universal macOS');
   assert.match(run('prepare-release', rustArgs).stderr, /\.sig/);
   const fixtureSignature = (target) => Buffer.from(`test signature placeholder ${target}`).toString('base64');
   for (const [target, asset] of Object.entries(targets)) {

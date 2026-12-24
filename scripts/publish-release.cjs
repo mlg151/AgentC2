@@ -4,6 +4,19 @@ const { execFileSync } = require('node:child_process');
 const { github, parse, nextVersion } = require('./auto-version.cjs');
 const { checkVersion } = require('./check-version.cjs');
 
+// The release review covers this frozen set. Later reports are triaged separately.
+const v1Issues = [93, 107, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128,
+  144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 171];
+
+async function requireClosedIssues(root, api) {
+  const unresolved = [];
+  for (const number of v1Issues) {
+    const issue = await api(`${root}/issues/${number}`);
+    if (issue?.number !== number || issue.pull_request || issue.state !== 'closed') unresolved.push(`#${number}`);
+  }
+  if (unresolved.length) throw Error(`Unverified or open v1.0.0 issues: ${unresolved.join(', ')}`);
+}
+
 async function publishRelease({ repository, sha, ref, version, directory, api = github, execute = (args) => execFileSync('gh', args, { stdio: 'inherit' }) }) {
   const [major, minor] = parse(version);
   if (!/^[\w.-]+\/[\w.-]+$/.test(repository) || !/^[a-f0-9]{40}$/.test(sha)) throw Error('Invalid release repository or revision');
@@ -26,12 +39,14 @@ async function publishRelease({ repository, sha, ref, version, directory, api = 
   if (existing && !existing.draft) return { alreadyPublished: true, url: existing.html_url };
   const latest = await api(`${root}/releases/latest`);
   if (latest && latest.tag_name !== tag && nextVersion(latest.tag_name.replace(/^v/, ''), version) !== version) throw Error('Refusing to replace the latest release with an older version');
+  if (version === '1.0.0') await requireClosedIssues(root, api);
   if (!existingTag) await api(`${root}/git/refs`, 'POST', { ref: `refs/tags/${tag}`, sha });
   const common = ['--repo', repository];
   if (!existing) await execute(['release', 'create', tag, ...common, '--verify-tag', '--draft', '--title', `AgentC2 ${tag}`, '--generate-notes', '--notes', 'Checked native packages, signing reports, update feeds, and SHA256SUMS.txt are attached. See docs/platforms.md for installation details and platform-specific CI deferrals.']);
   const files = fs.readdirSync(directory).sort().map((name) => path.join(directory, name));
   if (!files.length) throw Error('No release assets');
   await execute(['release', 'upload', tag, ...common, ...files, '--clobber']);
+  if (version === '1.0.0') await requireClosedIssues(root, api);
   await execute(['release', 'edit', tag, ...common, '--draft=false', '--latest']);
   return { tag, sha, url: `https://github.com/${repository}/releases/tag/${tag}` };
 }

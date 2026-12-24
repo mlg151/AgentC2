@@ -85,7 +85,7 @@ export function mountProjectInspector(invoke, appendTool, workspace) {
     }
   }
 
-  host.onchange = project.onchange = () => {
+  host.onchange = project.oninput = () => {
     generation++;
     selected = null;
     entries = [];

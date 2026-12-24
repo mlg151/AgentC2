@@ -491,6 +491,20 @@ fn check_identity(path: &Path, expected_dev: u64, expected_ino: u64) -> Result<(
 }
 
 #[cfg(unix)]
+fn real_parents(root: &Path, child: &str) -> Result<(), String> {
+    let mut directory = root.to_owned();
+    for segment in child.split('/').take(child.matches('/').count()) {
+        directory.push(segment);
+        match std::fs::symlink_metadata(&directory) {
+            Ok(meta) if meta.is_dir() => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            _ => return Err("Unsafe project file parent".into()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 pub fn inspect_local_project(req: &ProjectInspectRequest) -> Result<ProjectInspectResult, String> {
     validate_project_dir(&req.project)?;
     let root = Path::new(&req.project);
@@ -498,7 +512,7 @@ pub fn inspect_local_project(req: &ProjectInspectRequest) -> Result<ProjectInspe
         return Err("Project must be a real absolute directory".to_string());
     }
 
-    let targets: Vec<String> = if let Some(ref p) = req.path {
+    let mut targets: Vec<String> = if let Some(ref p) = req.path {
         validate_project_file(p)?;
         vec![p.clone()]
     } else {
@@ -509,9 +523,28 @@ pub fn inspect_local_project(req: &ProjectInspectRequest) -> Result<ProjectInspe
             .collect()
     };
 
+    if req.path.is_none() {
+        for base in PROJECT_SKILL_ROOTS {
+            real_parents(root, &format!("{base}/SKILL.md"))?;
+            if let Ok(entries) = std::fs::read_dir(root.join(base)) {
+                for entry in entries.take(100).flatten() {
+                    let path = format!("{base}/{}/SKILL.md", entry.file_name().to_string_lossy());
+                    if entry.file_type().is_ok_and(|ty| ty.is_dir())
+                        && validate_project_file(&path).is_ok()
+                        && root.join(&path).is_file()
+                    {
+                        targets.push(path);
+                    }
+                }
+            }
+        }
+        targets.sort();
+    }
+    let mut bytes_read = 0;
     let mut files = Vec::with_capacity(targets.len());
     for rel in targets {
         let kind = validate_project_file(&rel)?;
+        real_parents(root, &rel)?;
         let full = root.join(&rel);
         let missing = match std::fs::symlink_metadata(&full) {
             Ok(_) => false,
@@ -529,20 +562,25 @@ pub fn inspect_local_project(req: &ProjectInspectRequest) -> Result<ProjectInspe
             });
             continue;
         }
-        let mut f = OpenOptions::new()
+        let f = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&full)
             .map_err(|e| format!("Failed to open {rel}: {e}"))?;
         let meta = f
             .metadata()
             .map_err(|e| format!("Stat failed for {rel}: {e}"))?;
-        if meta.len() as usize > PROJECT_MAX_BYTES {
+        if !meta.is_file() || meta.nlink() != 1 || meta.len() > PROJECT_MAX_BYTES as u64 {
             return Err(format!("Project file {rel} exceeds maximum size"));
         }
         let mut buf = Vec::new();
-        f.read_to_end(&mut buf)
+        f.take(PROJECT_MAX_BYTES as u64 + 1)
+            .read_to_end(&mut buf)
             .map_err(|e| format!("Read failed for {rel}: {e}"))?;
+        bytes_read += buf.len();
+        if buf.len() > PROJECT_MAX_BYTES || bytes_read > 3_000_000 {
+            return Err("Inspector read limit exceeded".into());
+        }
         let revision = sha256_hex(&buf);
         let raw_text =
             String::from_utf8(buf).map_err(|_| format!("Project file {rel} is not valid UTF-8"))?;
@@ -590,6 +628,21 @@ pub fn save_local_project_file(req: &ProjectSaveRequest) -> Result<ProjectSaveRe
     }
 
     let root = Path::new(&req.project);
+    if !root.is_dir() {
+        return Err("Project directory is unavailable".into());
+    }
+    real_parents(root, &req.path)?;
+    let current = inspect_local_project(&ProjectInspectRequest {
+        host_id: req.host_id.clone(),
+        project: req.project.clone(),
+        path: Some(req.path.clone()),
+    })?;
+    if current.files[0].redacted {
+        return Err("Files containing credentials are read-only".into());
+    }
+    if current.files[0].revision.as_deref() != Some(req.revision.as_str()) {
+        return Err("Project file changed remotely; reload before saving".into());
+    }
     let target = root.join(&req.path);
     let parent = target
         .parent()
@@ -605,7 +658,7 @@ pub fn save_local_project_file(req: &ProjectSaveRequest) -> Result<ProjectSaveRe
     if target_exists {
         let existing = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&target)
             .map_err(|e| format!("Failed to open target for locking: {e}"))?;
         flock_exclusive(&existing)?;
@@ -614,6 +667,7 @@ pub fn save_local_project_file(req: &ProjectSaveRequest) -> Result<ProjectSaveRe
             .map_err(|e| format!("Failed to stat target: {e}"))?;
         let mut current_bytes = Vec::new();
         (&existing)
+            .take(PROJECT_MAX_BYTES as u64 + 1)
             .read_to_end(&mut current_bytes)
             .map_err(|e| format!("Failed to read target: {e}"))?;
         if sha256_hex(&current_bytes) != req.revision {
@@ -654,7 +708,7 @@ pub fn save_local_project_file(req: &ProjectSaveRequest) -> Result<ProjectSaveRe
     // Post-replace readback verification
     let mut verify_file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&target)
         .map_err(|e| format!("Post-replace readback failed: {e}"))?;
     let mut verify_bytes = Vec::new();

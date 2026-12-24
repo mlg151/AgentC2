@@ -1,217 +1,476 @@
 package com.agentc2.companion
 
-import android.app.Activity
-import android.content.ActivityNotFoundException
+import android.Manifest
 import android.content.Intent
-import android.graphics.Color
-import android.net.Uri
-import android.net.http.SslError
+import android.os.Build
 import android.os.Bundle
-import android.view.View
-import android.view.WindowManager
-import android.webkit.CookieManager
-import android.webkit.SslErrorHandler
-import android.webkit.ValueCallback
-import android.webkit.WebChromeClient
-import android.webkit.WebResourceError
-import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
-import android.webkit.WebStorage
-import android.webkit.WebView
-import android.webkit.WebViewClient
-import android.widget.ArrayAdapter
-import android.widget.AutoCompleteTextView
-import android.widget.Button
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.TextView
+import android.util.Base64
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.*
+import org.json.JSONArray
+import org.json.JSONObject
 
-/** A scoped browser for the desktop-hosted companion. No JavaScript/native bridge. */
-@Suppress("DEPRECATION")
-class MainActivity : Activity() {
-    private lateinit var root: LinearLayout
-    private var web: WebView? = null
-    private var connection: ConnectionPolicy? = null
-    private var picker: ValueCallback<Array<Uri>>? = null
-    private lateinit var status: TextView
-    private val popups = mutableSetOf<WebView>()
-
+class MainActivity : ComponentActivity() {
+    private val model by viewModels<CompanionModel>()
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-        root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; id = 3; fitsSystemWindows = true }
-        setContentView(root)
-        showConnection()
-    }
-
-    private fun button(text: String, identifier: Int, action: () -> Unit): Button {
-        return Button(this).apply { this.text = text; id = identifier; setOnClickListener { action() } }
-    }
-
-    private fun closePopups() {
-        popups.forEach { it.destroy() }
-        popups.clear()
-    }
-
-    private fun showConnection() {
-        picker?.onReceiveValue(null)
-        picker = null
-        closePopups()
-        web?.destroy()
-        web = null
-        connection = null
-        root.removeAllViews()
-        val spacing = (24 * resources.displayMetrics.density).toInt()
-        val form = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(spacing, spacing, spacing, spacing)
-        }
-        root.addView(form)
-        form.addView(TextView(this).apply { text = "AgentC2 Companion\nConnect to your desktop on Tailscale. Paste its address or pairing link."; textSize = 20f })
-        val input = AutoCompleteTextView(this).apply {
-            id = 1
-            hint = "https://desktop.tailnet.ts.net"
-            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
-            setSingleLine(true)
-            setAdapter(ArrayAdapter(this@MainActivity, android.R.layout.simple_dropdown_item_1line,
-                getPreferences(MODE_PRIVATE).getStringSet("origins", emptySet())!!.sorted()))
-            threshold = 1
-            setText(getPreferences(MODE_PRIVATE).getString("origin", ""))
-        }
-        form.addView(input)
-        form.addView(button("Connect", 2) {
-            val target = ConnectionPolicy.parse(input.text.toString())
-            if (target == null) input.error = "Use a Tailscale HTTPS address or http://100.64–127.x.x address and optional pairing link."
-            else connect(target)
-        })
-        form.addView(button("Forget device", 5) {
-            getPreferences(MODE_PRIVATE).edit().clear().apply()
-            CookieManager.getInstance().removeAllCookies(null)
-            CookieManager.getInstance().flush()
-            WebStorage.getInstance().deleteAllData()
-            input.setText("")
-        })
-    }
-
-    private fun connect(target: ConnectionPolicy) {
-        val preferences = getPreferences(MODE_PRIVATE)
-        preferences.edit().putString("origin", target.origin)
-            .putStringSet("origins", preferences.getStringSet("origins", emptySet())!! + target.origin).apply()
-        connection = target
-        root.removeAllViews()
-        val controls = LinearLayout(this)
-        controls.addView(button("Change desktop", 4) { showConnection() })
-        controls.addView(button("Reconnect", 6) { status.visibility = View.GONE; web!!.loadUrl(target.origin + "/companion.html") })
-        root.addView(controls)
-        status = TextView(this).apply { setTextColor(Color.RED); visibility = View.GONE }
-        root.addView(status)
-        val browser = WebView(this)
-        web = browser
-        browser.settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            allowFileAccess = false
-            allowContentAccess = false
-            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            javaScriptCanOpenWindowsAutomatically = true
-            setSupportMultipleWindows(true)
-            userAgentString += " AgentC2Android/0.4.17"
-        }
-        CookieManager.getInstance().setAcceptThirdPartyCookies(browser, false)
-        browser.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                val uri = request.url
-                if (target.contains(uri.toString())) return false
-                if (request.isForMainFrame) openExternal(uri)
-                return true
-            }
-            override fun onPageFinished(view: WebView, url: String) { CookieManager.getInstance().flush() }
-            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-                if (request.isForMainFrame) showError("Cannot reach desktop. Check Tailscale and that AgentC2 is running, then reconnect.")
-            }
-            override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
-                handler.cancel()
-                showError("Desktop certificate is invalid. Check its HTTPS setup before reconnecting.")
+        if (savedInstanceState == null) model.route(intent)
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xff67dfd0), background = Color(0xff09121c))) {
+                Surface(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) { Companion(model) }
             }
         }
-        browser.webChromeClient = object : WebChromeClient() {
-            override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message): Boolean {
-                if (!target.contains(view.url ?: "")) return false
-                val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
-                val popup = WebView(this@MainActivity)
-                popups.add(popup)
-                popup.settings.apply { allowFileAccess = false; allowContentAccess = false }
-                popup.webViewClient = object : WebViewClient() {
-                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                        if (request.url.toString() == "about:blank") return false
-                        if (request.isForMainFrame) openExternal(request.url)
-                        android.os.Handler(mainLooper).post { popups.remove(popup); popup.destroy() }
-                        return true
-                    }
-                }
-                transport.webView = popup
-                resultMsg.sendToTarget()
-                return true
-            }
-            override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
-                picker?.onReceiveValue(null)
-                picker = null
-                if (!target.contains(view.url ?: "")) { callback.onReceiveValue(null); return true }
-                picker = callback
-                try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "image/*" }, 7) }
-                catch (_: ActivityNotFoundException) { callback.onReceiveValue(null); picker = null; showError("No image picker is installed.") }
-                return true
-            }
-        }
-        root.addView(browser, LinearLayout.LayoutParams(-1, 0, 1f))
-        browser.loadUrl(target.url)
     }
-
-    private fun openExternal(uri: Uri) {
-        if (uri.scheme !in listOf("https", "http")) return
-        try { startActivity(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)) }
-        catch (_: ActivityNotFoundException) { showError("No browser is installed to open this link.") }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        model.route(intent)
     }
-
-    private fun showError(message: String) { status.text = message; status.visibility = View.VISIBLE }
-
-    @Deprecated("Platform activity result callback")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 7) {
-            val result = if (resultCode == RESULT_OK && data?.data?.scheme == "content") arrayOf(data.data!!) else null
-            picker?.onReceiveValue(result)
-            picker = null
-        }
-    }
-
     override fun onResume() {
         super.onResume()
-        web?.let { browser ->
-            browser.onResume()
-            if (connection!!.contains(browser.url ?: "")) {
-                browser.evaluateJavascript("window.dispatchEvent(new Event('agentc2:foreground'))", null)
+        model.monitoring = model.keys.prefs.getString("monitor", null) == model.address
+        if (model.connected) model.refresh()
+    }
+}
+
+@Composable
+internal fun Action(label: String, enabled: Boolean = true, click: () -> Unit) {
+    OutlinedButton(onClick = click, enabled = enabled, modifier = Modifier.heightIn(min = 48.dp)) { Text(label) }
+}
+
+@Composable
+internal fun Confirm(label: String, message: String, enabled: Boolean = true, submit: () -> Unit) {
+    var shown by remember(message) { mutableStateOf(false) }
+    Action(label, enabled) { shown = true }
+    if (shown) AlertDialog(onDismissRequest = { shown = false }, title = { Text(label) },
+        text = { SelectionContainer { Text(message, Modifier.verticalScroll(rememberScrollState())) } },
+        dismissButton = { Action("Cancel") { shown = false } },
+        confirmButton = { Button(enabled = enabled, onClick = { shown = false; submit() }) { Text("Confirm") } })
+}
+
+@Composable
+internal fun Field(label: String, value: String, update: (String) -> Unit) {
+    OutlinedTextField(value, update, label = { Text(label) }, modifier = Modifier.fillMaxWidth(), maxLines = 4)
+}
+
+@Composable
+private fun Companion(m: CompanionModel) {
+    val holder = rememberSaveableStateHolder()
+    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (m.status.isNotEmpty()) Text(m.status, color = MaterialTheme.colorScheme.primary, maxLines = 3)
+        if (!m.paired) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("AgentC2", style = MaterialTheme.typography.headlineMedium)
+                Text("In Remote access on your desktop, choose Pair device. Paste the invitation here while connected to Tailscale.")
+                Field("Desktop address or pairing link", m.address) { m.address = it }
+                Button(onClick = { m.connect() }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Connect") }
+                m.keys.prefs.getStringSet("origins", emptySet()).orEmpty().forEach { Action(it) { m.address = it } }
+            }
+            return@Column
+        }
+        if (m.selected != null) {
+            BackHandler { m.detach() }
+            holder.SaveableStateProvider("session." + m.draftKey) { Session(m) }
+            return@Column
+        }
+        LaunchedEffect(m.connected) {
+            while (m.connected) { delay(12000); if (m.selected == null) m.refresh() }
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(m.tab, style = MaterialTheme.typography.headlineSmall)
+            Action("Refresh", m.connected) { m.refresh() }
+        }
+        holder.SaveableStateProvider(m.tab) {
+            Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                when (m.tab) {
+                    "Sessions" -> Roster(m)
+                    "Attention" -> Inbox(m)
+                    "CENTCOM" -> Commander(m)
+                    else -> Tools(m)
+                }
+            }
+        }
+        NavigationBar {
+            listOf("Sessions", "Attention", "CENTCOM", "Tools").forEachIndexed { index, name ->
+                val count = when (index) { 1 -> m.inbox.size; 2 -> m.pending.size + m.proposals.size; else -> 0 }
+                NavigationBarItem(m.tab == name, { m.tab = name }, icon = {
+                    Text(if (count > 0) count.toString() else listOf("▤", "◇", "◎", "⚙")[index])
+                }, label = { Text(name, fontSize = 11.sp) })
             }
         }
     }
+}
 
-    override fun onPause() {
-        web?.onPause()
-        super.onPause()
+@Composable
+private fun Roster(m: CompanionModel) {
+    Field("Search sessions, hosts or projects", m.query) { m.query = it }
+    var launch by rememberSaveable { mutableStateOf(false) }
+    Row {
+        Action(if (m.pins) "All sessions" else "Pinned only") { m.pins = !m.pins }
+        Action("New session") { launch = !launch }
     }
+    if (launch) Launch(m)
+    val metadata = m.bootstrap.optJSONObject("metadata")
+    val sessions = m.sessions.filter { row ->
+        val tags = metadata?.optJSONObject(row.optString("key"))
+        (!m.pins || tags?.optBoolean("pinned") == true) &&
+            (listOf("title", "id", "provider", "hostName", "hostId", "cwd").any { row.optString(it).contains(m.query, true) }
+                || tags?.optString("project")?.contains(m.query, true) == true)
+    }
+    if (sessions.isEmpty()) Text(if (m.pins || m.query.isNotEmpty()) "No matches. Clear the filters to see all sessions." else "No live sessions.")
+    sessions.forEach { row ->
+        val key = row.optString("key")
+        val pinned = metadata?.optJSONObject(key)?.optBoolean("pinned") == true
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(12.dp)) {
+                Text(row.optString("title", key), style = MaterialTheme.typography.titleMedium)
+                Text(listOf("hostName", "provider", "state").joinToString(" · ") { row.optString(it) })
+                Text(row.optString("cwd"), maxLines = 2)
+                Row {
+                    Action("Open", !row.optBoolean("stale") && m.connected) { m.open(row) }
+                    Action(if (pinned) "Unpin" else "Pin") { m.call("session:pin", key, !pinned) { m.refresh() } }
+                }
+                if (row.optBoolean("canResume")) Launch(m, row)
+            }
+        }
+    }
+}
 
-    @Deprecated("Platform back callback for API 29 compatibility")
-    override fun onBackPressed() {
-        val browser = web
-        if (browser == null) super.onBackPressed()
-        else if (browser.canGoBack()) browser.goBack()
-        else showConnection()
+@Composable
+private fun Launch(m: CompanionModel, row: JSONObject? = null) {
+    val settings = m.bootstrap.optJSONObject("settings")
+    val hosts = settings?.optJSONArray("hosts").rows().filter { it.optBoolean("enabled", true) }
+    var host by rememberSaveable { mutableStateOf(row?.optString("hostId") ?: hosts.firstOrNull()?.optString("id").orEmpty()) }
+    var provider by rememberSaveable { mutableStateOf(row?.optString("provider") ?: "terminal") }
+    var transport by rememberSaveable { mutableStateOf("terminal") }
+    var cwd by rememberSaveable { mutableStateOf(row?.optString("cwd").orEmpty()) }
+    var profile by rememberSaveable { mutableStateOf("gated") }
+    var preset by rememberSaveable { mutableStateOf("") }
+    var title by rememberSaveable { mutableStateOf("") }
+    val presets = settings?.optJSONArray("presets").rows()
+    val chosen = presets.find { it.optString("id") == preset }
+    val resume = row?.optString("providerSessionId", "")?.ifBlank { row.optString("id") }
+    if (row == null) {
+        Row(Modifier.horizontalScroll(rememberScrollState())) {
+            hosts.forEach { item -> Action(item.optString("name")) { host = item.optString("id"); preset = ""; transport = "terminal" } }
+        }
+        Row(Modifier.horizontalScroll(rememberScrollState())) {
+            listOf("terminal", "codex", "claude", "antigravity", "opencode").forEach { Action(it) { provider = it; preset = ""; transport = "terminal"; profile = "gated" } }
+        }
     }
+    if (row == null && presets.isNotEmpty()) {
+        Row(Modifier.horizontalScroll(rememberScrollState())) {
+            presets.forEach { item ->
+                Action(item.optString("name")) {
+                    preset = item.optString("id")
+                    item.optString("hostId", "").takeIf { it.isNotBlank() }?.let { host = it }
+                    provider = item.optString("provider")
+                    cwd = item.optString("cwd")
+                    transport = "terminal"
+                    profile = item.optString("roeProfile", "").ifBlank { if (item.optBoolean("fullPermissions")) "full" else "gated" }
+                }
+            }
+        }
+        chosen?.let { Text("Preset · " + it.optString("name")) }
+    }
+    Field("Title", title) { title = it.take(100) }
+    Field("Working directory", cwd) { cwd = it }
+    val agent = provider != "terminal"
+    if (agent) {
+        Row(Modifier.horizontalScroll(rememberScrollState())) {
+            listOf("gated", "provider-default", "full").forEach { Action(it) { profile = it } }
+            Action(if (transport == "chat") "Use terminal" else "Use chat", chosen?.optBoolean("requiresTerminal") != true && m.supports("chat:open")) { transport = if (transport == "chat") "terminal" else "chat" }
+        }
+    }
+    val input = obj("title" to title, "presetId" to preset.ifBlank { null }, "hostId" to host, "provider" to provider, "cwd" to cwd, "conversationId" to resume,
+        "roeProfile" to if (agent) profile else null, "transport" to if (agent) transport else "terminal")
+    Text("$host · $provider · " + if (agent) "$transport · $profile permissions" else "shell")
+    Confirm(if (resume == null) "Start" else "Resume", input.toString(2), m.connected && hosts.any { it.optString("id") == host } && !m.busy && (preset.isEmpty() || chosen != null)) {
+        m.busy = true
+        if (agent && transport == "chat") input.put("launchId", java.util.UUID.randomUUID().toString().replace("-", ""))
+        m.call("create", input) { m.busy = false; m.refresh() }
+    }
+}
 
-    override fun onDestroy() {
-        picker?.onReceiveValue(null)
-        closePopups()
-        web?.destroy()
-        super.onDestroy()
+@Composable
+private fun Inbox(m: CompanionModel) {
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        if (it) m.monitor(true) else m.status = "Notifications disabled. Your inbox still works."
     }
+    if (m.monitoring) {
+        Text("Last sync · " + m.keys.prefs.getString("sync." + m.address, "Connecting"))
+        Action("Stop monitoring") { m.monitor(false) }
+    } else if (m.supports("alerts:stream")) {
+        Action("Enable live alerts") {
+            if (Build.VERSION.SDK_INT >= 33) permission.launch(Manifest.permission.POST_NOTIFICATIONS) else m.monitor(true)
+        }
+    } else Text("This desktop does not offer live alerts.")
+    if (m.inbox.isEmpty()) Text("No pending items.")
+    m.inbox.forEach { item ->
+        Text(item.optString("kind") + " · " + item.optString("confidence"))
+        Text(item.optString("sessionKey") + " · " + item.optString("createdAt"))
+        val row = m.sessions.find { it.optString("key") == item.optString("sessionKey") }
+        Row {
+            Action("Open", row != null) { row?.let { m.open(it) } }
+            Action("Acknowledge") { m.call("acknowledge", item.optString("id")) { m.refresh() } }
+        }
+        HorizontalDivider()
+    }
+}
+
+@Composable
+private fun Session(m: CompanionModel) {
+    val row = m.selected ?: return
+    val key = m.draftKey
+    val draft = m.drafts[key].orEmpty()
+    val id = m.handle
+    var extra by rememberSaveable { mutableStateOf(false) }
+    var rename by rememberSaveable { mutableStateOf(row.optString("title")) }
+    var model by rememberSaveable { mutableStateOf("") }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val image = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) scope.launch {
+            val bytes = withContext(Dispatchers.IO) {
+                runCatching { context.contentResolver.openInputStream(uri)?.use { input -> input.readBounded(750001) } }.getOrNull()
+            }
+            if (bytes == null || bytes.size > 750000 || !bytes.take(8).toByteArray().contentEquals(byteArrayOf(-119,80,78,71,13,10,26,10))) {
+                m.status = "Choose a PNG up to 750 KB."
+            } else if (id == m.handle && m.control) {
+                m.call("image:upload", id, Base64.encodeToString(bytes, Base64.NO_WRAP)) { path ->
+                    if (path is String && id == m.handle && m.control) m.drafts[key] = m.drafts[key].orEmpty() + " '" + path.replace("'", "'\\''") + "'"
+                }
+            }
+        }
+    }
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(row.optString("title") + "\n" + row.optString("hostName"), Modifier.weight(1f), maxLines = 2)
+            Action("Detach") { m.detach() }
+            Action("Tools") { extra = !extra }
+        }
+        if (extra) Column(Modifier.heightIn(max = 235.dp).verticalScroll(rememberScrollState())) {
+            Field("Session title", rename) { rename = it }
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                Action("Rename") { m.call("session:rename", m.current, rename) { m.refresh() } }
+                if (!m.chat) {
+                    Action("History") { m.call("terminal:history", id) { m.detail = (it as? JSONObject)?.optString("text").orEmpty() } }
+                    Action("Resize", m.control) { m.call("terminal:resize", id, 48, 24) }
+                    Action("PNG", m.control && m.supports("image:upload")) { image.launch("image/png") }
+                }
+                Action("Interrupt", m.control) {
+                    if (m.chat) m.submit("interrupt", JSONObject())
+                    else m.call("interrupt", row.optString("id"), row.optString("hostId"))
+                }
+                if (row.optBoolean("canStop")) Confirm("Stop", "End " + m.current + " and its running processes?", m.control) {
+                    if (m.chat) m.submit("stop", JSONObject()) else m.call("stop", row.optString("id"), row.optString("hostId")) { m.detach(); m.refresh() }
+                }
+            }
+            if (m.chat) {
+                Field("Model", model) { model = it }
+                Action("Set model", m.control) { m.submit("model", obj("model" to model)) }
+            }
+            SessionTools(m, row)
+            if (m.detail.isNotBlank()) SelectionContainer { Text(m.detail) }
+        }
+        val scroll = rememberScrollState()
+        LaunchedEffect(m.transcript) { if (scroll.maxValue - scroll.value < 180) scroll.scrollTo(scroll.maxValue) }
+        SelectionContainer(Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll)) {
+            if (m.chat) Text(remember(m.transcript) { chatText(m.transcript) }) else Text(m.transcript, Modifier.horizontalScroll(rememberScrollState()),
+                fontFamily = FontFamily.Monospace, fontSize = 13.sp, lineHeight = 16.sp, softWrap = false)
+        }
+        if (!m.control) {
+            Text("Observer · " + if (id.isEmpty()) "Opening…" else "read only")
+            Button(onClick = { m.take() }, enabled = m.connected && id.isNotEmpty(), modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Take control") }
+        } else {
+            if (!m.chat && extra) Row(Modifier.horizontalScroll(rememberScrollState())) {
+                mapOf("Esc" to "\u001b", "Tab" to "\t", "Ctrl+C" to "\u0003", "↑" to "\u001b[A", "↓" to "\u001b[B",
+                    "←" to "\u001b[D", "→" to "\u001b[C", "Enter" to "\r").forEach { (name, bytes) ->
+                    Action(name) { m.call("terminal:write", id, bytes) }
+                }
+            }
+            m.requests.firstOrNull()?.let { request ->
+                key(request.optString("requestId")) { ReviewRequest(m, request) }
+            }
+            if (m.unresolved) Action("Check command receipt") { m.checkReceipt() }
+            Row(Modifier.fillMaxWidth()) {
+                OutlinedTextField(draft, { m.drafts[key] = it }, Modifier.weight(1f), maxLines = 4, label = { Text("Message") })
+                val steer = m.chat && m.turn.isNotEmpty()
+                Action(if (steer) "Steer" else "Send", draft.isNotBlank() && !m.busy && !m.unresolved) {
+                    if (m.chat) m.submit(if (steer) "steer" else "send", obj("text" to draft, "expectedTurnId" to m.turn.ifEmpty { null }))
+                    else {
+                        val text = if (draft.contains('\n')) "\u001b[200~$draft\u001b[201~" else draft
+                        m.call("terminal:write", id, text + "\r")
+                    }
+                    m.drafts[key] = ""
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Commander(m: CompanionModel) {
+    if (!m.supports("centcom:state")) {
+        Text("Live CENTCOM is unavailable on this desktop.")
+        return
+    }
+    val state = m.commander
+    val revision = state.optString("revision")
+    val cfg = state.optJSONObject("config") ?: JSONObject()
+    val paused = state.optBoolean("paused")
+    var section by rememberSaveable(m.review, m.reviewSection) { mutableStateOf(m.reviewSection) }
+    var prompt by rememberSaveable { mutableStateOf("") }
+    fun command(action: String, vararg args: Any) {
+        if (m.busy) return
+        m.busy = true
+        m.call("centcom:$action", *args) {
+            if (it is JSONObject) m.commander = it
+            m.busy = false
+            m.refresh()
+        }
+    }
+    val cost = if (state.optBoolean("costKnown")) "USD " + state.optDouble("costUsd") else "Cost unknown"
+    Text(listOf(state.optString("status"), cfg.optString("authority"), cost)
+        .filter(String::isNotBlank).joinToString(" · "))
+    listOf("Command Deck", "Directives", "Automations", "Configuration & ROE").chunked(2).forEach { pair ->
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            pair.forEach { name ->
+                val size = Modifier.weight(1f).heightIn(min = 48.dp)
+                val padding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                if (section == name) Button({ section = name }, size, contentPadding = padding) { Text(name) }
+                else OutlinedButton({ section = name }, size, contentPadding = padding) { Text(name) }
+            }
+        }
+    }
+    when (section) {
+        "Command Deck" -> {
+            Text(state.optString("error", ""))
+            SelectionContainer { Text(state.optString("lastMessage", "")) }
+            Field("Commander message", prompt) { prompt = it }
+            Action("Quick prompt · Fleet status") { prompt = "Summarize the current fleet and pending decisions." }
+            val action = if (state.isNull("session")) "start" else "submit"
+            Action(if (action == "start") "Initialize commander" else "Send", !m.busy && prompt.isNotBlank()) { command(action, prompt) }
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                Action(if (paused) "Resume" else "Pause") { command("pause", !paused) }
+                Action("Interrupt") { command("interrupt") }
+                Confirm("Reset", "Stop and retire this commander?") { command("reset") }
+            }
+            SelectionContainer { Text(state.opt("outcomes")?.toString().orEmpty()) }
+        }
+        "Configuration & ROE" -> {
+            var edit by rememberSaveable(cfg.toString()) { mutableStateOf(cfg.toString(2)) }
+            Field("Commander configuration", edit) { edit = it }
+            Confirm("Save configuration", edit) {
+                runCatching { command("configure", JSONObject(edit)) }.onFailure { m.status = "Invalid configuration." }
+            }
+        }
+        else -> {
+            val directives = section == "Directives"
+            val list = state.optJSONArray(if (directives) "directives" else "automations").rows()
+            if (list.isEmpty()) Text("No $section")
+            list.sortedByDescending { it.optString("id") == m.review }.forEach { record ->
+                val id = record.optString("id")
+                val evidence = record.toString(2)
+                val stage = record.optString("state", record.optString("status"))
+                val input = record.optJSONObject("params")?.optJSONObject("input")
+                val title = record.optString(if (directives) "summary" else "title").ifBlank {
+                    record.optString("kind").ifBlank { "Review request" }
+                }
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(stage, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                        Text(title, style = MaterialTheme.typography.titleMedium)
+                        record.optString("rationale").takeIf(String::isNotBlank)?.let { Text(it) }
+                        if (input != null) {
+                            input.optString("key").takeIf(String::isNotBlank)?.let { Text(it) }
+                            input.optString("text").takeIf(String::isNotBlank)?.let { SelectionContainer { Text(it, fontFamily = FontFamily.Monospace) } }
+                        }
+                        var expanded by rememberSaveable(id, revision) { mutableStateOf(false) }
+                        Action(if (expanded) "Hide evidence" else "Review evidence") { expanded = !expanded }
+                        if (expanded) SelectionContainer { Text(evidence, fontFamily = FontFamily.Monospace) }
+                        if (stage in listOf("pending", "proposed")) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                val actions = if (directives) listOf("deny", "approve") else listOf("dismiss", "apply")
+                                actions.forEach { action ->
+                                    key(revision, id, action) {
+                                        Confirm(action, evidence, !m.busy && revision.isNotEmpty()) {
+                                            command(if (directives) "decide-directive" else "apply-automation", id, action, revision)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (directives && m.pending.size > 1) {
+                val ids = JSONArray(m.pending.map { it.optString("id") })
+                listOf("approve", "deny").forEach { decision ->
+                    key(revision, decision) {
+                        Confirm("$decision reviewed set", JSONArray(m.pending).toString(2), !m.busy) {
+                            command("decide-all-directives", decision, ids, revision)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Tools(m: CompanionModel) {
+    Text(m.address)
+    Action("Hosts & presets") { m.detail = m.bootstrap.optJSONObject("settings")?.toString(2).orEmpty() }
+    if (m.supports("terminal:previews")) Action("Overwatch") {
+        m.call("terminal:previews", JSONArray(m.sessions.map { it.optString("key") }.take(12))) { m.detail = it.toString() }
+    } else Text("Overwatch · available on desktop")
+    if (m.supports("terminal:search")) {
+        var query by rememberSaveable { mutableStateOf("") }
+        Field("Search retained history", query) { query = it }
+        Action("Search", query.isNotBlank()) {
+            m.call("terminal:search", query, JSONArray(m.sessions.map { it.optString("key") }.take(12))) { m.detail = it.toString() }
+        }
+    }
+    Action("Faults") { m.detail = m.inventory.optJSONArray("faults")?.toString(2) ?: "No faults" }
+    val tools = mapOf("Host health" to "health", "History cleanup" to "cleanup:state", "OpOrders" to "oporder:list",
+        "Flash Traffic" to "flash:list", "Scheduled jobs" to "scheduled:runs", "SPECOPS" to "specops:list",
+        "Exercises" to "exercise:list")
+    tools.forEach { (label, method) ->
+        if (m.supports(method) || method == "health") Action(label) {
+            m.call(method) { m.detail = if (it is JSONObject) it.toString(2) else it.toString() }
+        } else Text("$label · available on desktop")
+    }
+    if (m.detail.isNotBlank()) SelectionContainer { Text(m.detail) }
+    Confirm("Forget this device", "Revoke this phone on " + m.address + "?") { m.logout() }
+}
+
+// InputStream.readNBytes is unavailable on older supported Android releases.
+internal fun java.io.InputStream.readBounded(limit: Int): ByteArray {
+    val buffer = ByteArray(limit)
+    var count = 0
+    while (count < limit) {
+        val n = read(buffer, count, limit - count)
+        if (n <= 0) break
+        count += n
+    }
+    return buffer.copyOf(count)
 }

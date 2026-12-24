@@ -56,6 +56,10 @@ export function CentcomDialog({ settings, onClose }: { settings: Settings; onClo
   }
 
   const pendingDirectives = (state?.directives || []).filter((d) => d.state === 'pending');
+  const review: [string] | [] = state?.revision ? [state.revision] : [];
+  const decideAll = (decision: 'approve' | 'deny') => state?.revision
+    ? window.agentHQ?.decideAllCentcomDirectives(decision, pendingDirectives.map(d => d.id), state.revision)
+    : window.agentHQ?.decideAllCentcomDirectives(decision);
   const pendingAutomations = (state?.automations || []).filter((a) => a.state === 'proposed');
 
   return (
@@ -219,7 +223,7 @@ export function CentcomDialog({ settings, onClose }: { settings: Settings; onClo
                     disabled={busy}
                     onClick={() =>
                       void perform(async () => {
-                        const next = await window.agentHQ?.decideAllCentcomDirectives('approve');
+                        const next = await decideAll('approve');
                         if (next) setState(next);
                       })
                     }
@@ -231,7 +235,7 @@ export function CentcomDialog({ settings, onClose }: { settings: Settings; onClo
                     disabled={busy}
                     onClick={() =>
                       void perform(async () => {
-                        const next = await window.agentHQ?.decideAllCentcomDirectives('deny');
+                        const next = await decideAll('deny');
                         if (next) setState(next);
                       })
                     }
@@ -261,7 +265,7 @@ export function CentcomDialog({ settings, onClose }: { settings: Settings; onClo
                           disabled={busy}
                           onClick={() =>
                             void perform(async () => {
-                              const next = await window.agentHQ?.decideCentcomDirective(d.id, 'deny');
+                              const next = await window.agentHQ?.decideCentcomDirective(d.id, 'deny', ...review);
                               if (next) setState(next);
                             })
                           }
@@ -273,7 +277,7 @@ export function CentcomDialog({ settings, onClose }: { settings: Settings; onClo
                           disabled={busy}
                           onClick={() =>
                             void perform(async () => {
-                              const next = await window.agentHQ?.decideCentcomDirective(d.id, 'approve');
+                              const next = await window.agentHQ?.decideCentcomDirective(d.id, 'approve', ...review);
                               if (next) setState(next);
                             })
                           }
@@ -344,7 +348,7 @@ export function CentcomDialog({ settings, onClose }: { settings: Settings; onClo
                           disabled={busy}
                           onClick={() =>
                             void perform(async () => {
-                              const next = await window.agentHQ?.applyCentcomAutomation(a.id, 'dismiss');
+                              const next = await window.agentHQ?.applyCentcomAutomation(a.id, 'dismiss', ...review);
                               if (next) setState(next);
                             })
                           }
@@ -356,7 +360,7 @@ export function CentcomDialog({ settings, onClose }: { settings: Settings; onClo
                           disabled={busy}
                           onClick={() =>
                             void perform(async () => {
-                              const next = await window.agentHQ?.applyCentcomAutomation(a.id, 'apply');
+                              const next = await window.agentHQ?.applyCentcomAutomation(a.id, 'apply', ...review);
                               if (next) setState(next);
                             })
                           }

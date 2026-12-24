@@ -5,13 +5,14 @@ const os = require('node:os');
 const path = require('node:path');
 const { chromium } = require('playwright-core');
 const { createServer } = require('vite');
+const { startBrowserCoverage } = require('./fixtures/browser-coverage.cjs');
 const { contract, validateCommand } = require('./helpers/chat-contract.cjs');
 const directory = process.env.AGENTC2_SUITE_ARTIFACTS || fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-chat-recovery-'));
 const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-vite-chat-'));
 const id = 'chat-0123456789abcdef0123456789abcdef', stamp = '2026-01-01T00:00:00Z';
 const capabilities = { provider: 'codex', version: 'fixture', status: 'supported', reason: null, ...Object.fromEntries(contract.capabilities.map((key) => [key, true])) };
 const session = { id, provider: 'codex', providerSessionId: null, title: 'Recovery fixture', cwd: '/fixture', roeProfile: 'gated', state: 'idle', activeTurnId: null, createdAt: stamp, updatedAt: stamp, capabilities };
-let server, browser, page, handle = 'view-1', sequence = 0, openFailure = true, canControl = true;
+let server, browser, page, stopCoverage, handle = 'view-1', sequence = 0, openFailure = true, canControl = true;
 const calls = [], errors = [], handlers = new Map(), events = [], requests = [], pendingCommands = [];
 const state = () => ({ id: handle, sessionId: id, canControl, controller: canControl ? { id: 'desktop', name: 'Desktop' } : { id: 'phone', name: 'Companion' }, connection: 'connected' });
 const snapshot = () => ({ id: handle, session: structuredClone(session), events: structuredClone(events), cursor: sequence, latestCursor: sequence, retainedFrom: 1, hasMore: false, truncated: false, pendingRequests: structuredClone(requests), pendingCommands: structuredClone(pendingCommands), state: state() });
@@ -28,6 +29,7 @@ const commandCalls = () => calls.filter((call) => call[0] === 'submit');
     browser = await chromium.launch({ executablePath: process.env.AGENTC2_CHROMIUM || chromium.executablePath(), headless: true, args: ['--no-sandbox'] });
     const context = await browser.newContext({ viewport: { width: 1100, height: 900 } });
     page = await context.newPage(); page.setDefaultTimeout(10000); page.setDefaultNavigationTimeout(60000);
+    stopCoverage = await startBrowserCoverage(page, 'chat-recovery');
     page.on('pageerror', (error) => errors.push(error.message)); page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
     await page.route('**/favicon.ico', (route) => route.fulfill({ status: 204 }));
     await page.route('https://**', (route) => { errors.push('Unexpected network request'); return route.abort(); });
@@ -104,7 +106,7 @@ const commandCalls = () => calls.filter((call) => call[0] === 'submit');
     await draft.fill('Do not resend after lost receipt'); await page.getByRole('button', { name: 'Send', exact: true }).click();
     await page.getByRole('alert').filter({ hasText: 'Receipt fixture offline' }).waitFor();
     const before = commandCalls().length;
-    failReceipt = false; await page.getByRole('button', { name: 'Check action status', exact: true }).click();
+    failReceipt = false; await page.getByRole('alert').filter({ hasText: 'Receipt fixture offline' }).getByRole('button', { name: 'Check action status', exact: true }).click();
     await page.getByRole('button', { name: 'Send', exact: true }).waitFor(); assert.equal(commandCalls().length, before);
 
     handlers.set('receipt', async (_view, commandId) => ({ commandId, sessionId: id, state: 'failed', result: null, error: null }));
@@ -136,7 +138,12 @@ const commandCalls = () => calls.filter((call) => call[0] === 'submit');
     assert.equal(await page.getByRole('button', { name: 'Remove managed transcript', exact: true }).isDisabled(), true);
     pendingCommands[0].state = 'dispatching'; await publish();
     assert.equal(await page.getByRole('button', { name: 'Remove managed transcript', exact: true }).isDisabled(), true);
-    pendingCommands[0].state = 'completed'; await publish();
+    // Journal pages contain only unresolved receipts; terminal settlement requires the receipt RPC.
+    handlers.set('receipt', async (_view, commandId) => ({ commandId, sessionId: id, state: 'completed', result: {}, error: null }));
+    await page.getByRole('button', { name: 'Check action status', exact: true }).click();
+    await page.getByRole('button', { name: 'Check action status', exact: true }).waitFor({ state: 'hidden' });
+    assert.equal(calls.filter((call) => call[0] === 'receipt').at(-1)[2], pendingCommands[0].commandId);
+    assert.equal(await page.getByRole('button', { name: 'Remove managed transcript', exact: true }).isDisabled(), false);
     page.once('dialog', (dialog) => dialog.dismiss()); await page.getByRole('button', { name: 'Remove managed transcript', exact: true }).click();
     assert.equal(calls.filter((call) => call[0] === 'prune').length, 0);
     handlers.set('prune', async () => { throw Error('Prune acknowledgement fixture lost'); });
@@ -153,5 +160,5 @@ const commandCalls = () => calls.filter((call) => call[0] === 'submit');
     assert.deepEqual(errors, []);
     console.log('PASS ChatView attachment recovery, single/multiple/written question semantics, real receipt polling and manual status recovery without resend, rejected draft restoration, active-turn steering, and unknown-outcome fencing');
   } catch (error) { if (page && !page.isClosed()) { await page.screenshot({ path: path.join(directory, 'chat-recovery-failure.png') }).catch(() => {}); fs.writeFileSync(path.join(directory, 'failure-body.txt'), await page.locator('body').innerText().catch(() => 'Page unavailable')); } throw error; }
-  finally { await browser?.close(); await server?.close(); fs.rmSync(cache, { recursive: true, force: true }); }
+  finally { await stopCoverage?.(); await browser?.close(); await server?.close(); fs.rmSync(cache, { recursive: true, force: true }); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

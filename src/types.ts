@@ -88,7 +88,9 @@ export interface ExerciseInspection { operationId: string; baseCommit: string; b
 export interface ExercisePromotionPreview { contestantId: string; target: string; branch: string; headCommit: string; revision: string; patchBytes: number; paths: number; ready: boolean; test: ExerciseTest | null }
 export interface FlashRequest { id: string; name: string; provider: 'claude'; tool: string; action: string; session: string; turn: string; createdAt: number; expiresAt: number; state: 'pending' | 'submitted' | 'resolved' | 'expired'; decision: 'allow' | 'deny' | null; resolvedAt?: number; hostId: string; hostName: string; connected: boolean; branch: string }
 export interface CleanupPolicy { hostId: string; provider: Exclude<Provider, 'terminal'>; enabled: boolean; days: number }
-export interface Settings { hosts: HostConfig[]; presets: LaunchPreset[]; notifications: boolean; cleanup?: CleanupPolicy[]; roe?: { version: 1; hostDefaults: Record<string, RoeProfile> }; opOrders?: OpOrder[] }
+export interface ScheduledJob { id: string; name: string; hostId: string; presetId: string; prompt: string; enabled: boolean; schedule: { type: 'interval'; minutes: number } | { type: 'cron'; expression: string } }
+export interface ScheduledRun { id: string; jobId: string; jobName: string; hostId: string; provider: Exclude<Provider, 'terminal'>; sessionKey: string | null; status: 'running' | 'unknown' | 'uncertain' | 'completed' | 'failed'; exitCode: number | null; startedAt: string; finishedAt: string | null; durationMs: number | null; error: string; launchId?: string; retryBlocked?: boolean; launching?: boolean; launchLeaseUntil?: string; retryRequested?: boolean }
+export interface Settings { hosts: HostConfig[]; presets: LaunchPreset[]; notifications: boolean; cleanup?: CleanupPolicy[]; roe?: { version: 1; hostDefaults: Record<string, RoeProfile> }; opOrders?: OpOrder[]; scheduledJobs?: ScheduledJob[] }
 export interface CleanupInput { hostId: string; provider: Exclude<Provider, 'terminal'>; days: number; ids?: string[]; allowPinned?: boolean }
 export interface CleanupItem { key: string; id: string; provider: Provider; title: string; eligible: boolean; reason: string; bytes: number | null; updatedAt: string | null; files: string[]; estimated: boolean; missing?: boolean }
 export interface CleanupPreview { token: string; hostId: string; provider: Provider; items: CleanupItem[]; expiresAt: number; truncated: boolean }
@@ -234,6 +236,7 @@ export interface CentcomAuditEntry {
 }
 
 export interface CentcomState {
+  revision?: string;
   providerTurn?: { commandId: string; turnId: string | null; status: 'submitting' | 'running' | 'cancelling' | 'uncertain'; hostId: string; sessionId: string; cursor: number } | null;
   config: CentcomConfig;
   session: {
@@ -285,9 +288,9 @@ export interface AgentHQApi {
   interruptCentcom(): Promise<CentcomState>;
   pauseCentcom(paused: boolean): Promise<CentcomState>;
   resetCentcomSession(): Promise<CentcomState>;
-  decideCentcomDirective(id: string, decision: 'approve' | 'deny'): Promise<CentcomState>;
-  decideAllCentcomDirectives(decision: 'approve' | 'deny'): Promise<CentcomState>;
-  applyCentcomAutomation(id: string, decision: 'apply' | 'dismiss'): Promise<CentcomState>;
+  decideCentcomDirective(id: string, decision: 'approve' | 'deny', revision?: string): Promise<CentcomState>;
+  decideAllCentcomDirectives(decision: 'approve' | 'deny', ids?: string[], revision?: string): Promise<CentcomState>;
+  applyCentcomAutomation(id: string, decision: 'apply' | 'dismiss', revision?: string): Promise<CentcomState>;
   onCentcomState(callback: (state: CentcomState) => void): () => void;
   checkForUpdates(): Promise<AppUpdate>;
   updateState(): Promise<AppUpdate>;

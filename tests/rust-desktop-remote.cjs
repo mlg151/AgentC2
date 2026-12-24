@@ -282,7 +282,20 @@ async function main() {
     const matches = findText(window, text);
     return matches.length >= minimum && (last ? matches.at(-1) : matches[0]);
   });
+  const revealMaintenance = async (window, label) => {
+    if (findText(window, label).length) return;
+    const more = findText(window, 'More')[0];
+    if (more) xdotool('mousemove', '--window', window, ...more, 'click', '1');
+  };
   const click = async (window, text, last, minimum) => {
+    if (['Remote access', 'Session cleanup'].includes(text)) {
+      await revealMaintenance(window, text);
+      // Use the accessible name when toolbar wrapping joins adjacent OCR words.
+      if (!findText(window, text).length) {
+        try { nativeControls(window, [[text, 'PUSH_BUTTON', 'click']]); return; }
+        catch { /* The minimal preview image can lack AT-SPI. */ }
+      }
+    }
     const [x, y] = await locate(window, text, last, minimum);
     xdotool('mousemove', '--window', window, x, y, 'click', '1');
   };
@@ -335,8 +348,8 @@ for label, role, action in json.loads(sys.argv[2]):
   const reviewCleanup = async (window) => {
     try {
       if (appImageUpgrade) {
+        await click(window, 'Session cleanup');
         nativeControls(window, [
-          ['Session cleanup', 'PUSH_BUTTON', 'click'],
           ['Preview selected history', 'PUSH_BUTTON', 'click'],
         ]);
         await until('cleanup review allows explicit confirmation', () => {
@@ -945,8 +958,7 @@ while True:
     if (installed) assert.match(run('xprop', '-id', window, 'WM_CLASS'), /"agentc2-rust"/);
     xdotool('windowsize', '--sync', window, '1000', '1040');
     try {
-      if (installed) nativeControls(window, [['Remote access', 'PUSH_BUTTON', 'click']]);
-      else await click(window, 'Remote access');
+      await click(window, 'Remote access');
       await locate(window, 'Could not listen');
     } catch (error) {
       writeFileSync(path.join(evidence, 'native-remote-bind-failed.png'), screen(window));
@@ -1929,6 +1941,7 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     });
     assert.equal(readFileSync(transcript, 'utf8'), history);
     await closeDialog(window); // Hide the consumed link before opening the device list.
+    shortcut(window, 'ctrl+Home');
     await click(window, 'Remote access');
     await click(window, 'Revoke', true, 2);
     await until('device revoked from the native panel', async () => await get('/api/v1/state', { Cookie: newCookie }) === 401);
@@ -2070,8 +2083,7 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     });
     writeFileSync(path.join(evidence, 'native-terminal-control.png'), screen(window));
     console.log('PASS shared production terminal handles, I/O, resize, ownership handoff, and non-destructive detach');
-    if (appImageUpgrade) nativeControls(window, [['Remote access', 'PUSH_BUTTON', 'click']]);
-    else await click(window, 'Remote access');
+    await click(window, 'Remote access');
     await locate(window, 'Gateway running');
     if (appImageUpgrade) {
       nativeControls(window, [

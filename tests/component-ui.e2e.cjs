@@ -74,6 +74,61 @@ async function configuration(page) {
   await page.getByRole('button', { name: 'Close settings', exact: true }).click(); await page.getByText('Dialog closed', { exact: true }).waitFor();
 }
 
+async function scheduledJobs(page) {
+  let saved;
+  const key = 'alpha/tmux:hq-0123456789ab';
+  const chatKey = 'alpha/tmux:hq-chat123456';
+  const run = { id: 'run-1', jobId: 'job-1', jobName: 'Nightly audit', hostId: 'alpha', provider: 'codex', sessionKey: key, status: 'completed', exitCode: 0, startedAt: '2026-01-01T00:00:00.000Z', finishedAt: '2026-01-01T00:00:01.250Z', durationMs: 1250, error: '' };
+  handlers.set('scheduledRuns', async () => [run]);
+  handlers.set('saveSettings', async (input) => { saved = input; });
+  handlers.set('openOutput', async () => {});
+  const config = settings();
+  config.scheduledJobs = [];
+  config.presets = [...config.presets, { ...config.presets[0], id: 'claude', provider: 'claude', name: 'Claude', command: 'claude' }];
+  await mount(page, 'scheduled', { settings: config, sessions: [
+    { key, hostId: 'alpha', provider: 'codex', title: 'Nightly audit' },
+    { key: chatKey, id: 'hq-chat123456', chatSessionId: 'chat-123', transport: 'chat', hostId: 'alpha', provider: 'codex', title: 'Chat audit' },
+  ] });
+  await page.getByRole('heading', { name: 'Execution history', exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Add scheduled job', exact: true }).click();
+  await page.getByLabel('Job name', { exact: true }).fill('Nightly audit');
+  await page.getByLabel(/^Host/).selectOption('beta');
+  await page.getByLabel(/^Preset/).selectOption('claude');
+  await page.getByLabel(/^Schedule type/).selectOption('cron');
+  await page.getByLabel(/^Cron expression/).fill('15 3 * * *');
+  await page.getByLabel('Prompt', { exact: true }).fill('Audit dependencies and report failures.');
+  await page.getByRole('button', { name: 'Save schedules', exact: true }).click();
+  await page.getByRole('status').filter({ hasText: 'Schedules saved' }).waitFor();
+  assert.equal(saved.scheduledJobs[0].hostId, 'beta');
+  assert.equal(saved.scheduledJobs[0].presetId, 'claude');
+  assert.equal(saved.scheduledJobs[0].schedule.expression, '15 3 * * *');
+  assert.equal(saved.scheduledJobs[0].prompt, 'Audit dependencies and report failures.');
+  await page.getByLabel(/^Schedule type/).selectOption('interval');
+  await page.getByLabel(/^Interval minutes/).fill('30');
+  await page.getByRole('button', { name: 'Save schedules', exact: true }).click();
+  await page.getByRole('status').filter({ hasText: 'Schedules saved' }).waitFor();
+  assert.deepEqual(saved.scheduledJobs[0].schedule, { type: 'interval', minutes: 30 });
+  await page.getByRole('button', { name: 'Open session output', exact: true }).click();
+  assert.deepEqual(last('openOutput'), ['openOutput', key]);
+  const chatRun = { ...run, id: 'run-chat', sessionKey: chatKey, status: 'uncertain', retryBlocked: true };
+  handlers.set('scheduledRuns', async () => [chatRun]);
+  handlers.set('scheduledRetry', async () => [chatRun]);
+  handlers.set('openChat', async () => {});
+  await page.getByRole('button', { name: 'Refresh history', exact: true }).click();
+  await page.getByRole('button', { name: 'Reconcile / retry', exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Reconcile / retry', exact: true }).click();
+  assert.deepEqual(last('scheduledRetry'), ['scheduledRetry', 'run-chat']);
+  await page.getByRole('button', { name: 'Open session output', exact: true }).click();
+  assert.deepEqual(last('openChat'), ['openChat', 'chat-123', 'alpha']);
+  await page.screenshot({ path: path.join(directory, 'scheduled-jobs.png') });
+  await page.setViewportSize({ width: 960, height: 800 });
+  await page.screenshot({ path: path.join(directory, 'scheduled-jobs-narrow.png') });
+  const dimensions = await page.evaluate(() => ({ viewport: innerWidth, scroll: document.documentElement.scrollWidth, dialog: document.querySelector('.create-dialog')?.scrollWidth || 0 }));
+  assert.ok(dimensions.scroll <= dimensions.viewport, `Scheduled jobs overflow the narrow viewport: ${JSON.stringify(dimensions)}`);
+  await close(page);
+  await page.setViewportSize({ width: 1440, height: 1000 });
+}
+
 async function remoteAccess(page) {
   let remote = { enabled: false, running: false, port: 43127, transport: 'https', url: '', devices: [], error: '' };
   let failure = '', expiry = 60000;
@@ -131,6 +186,14 @@ async function commander(page) {
   await page.getByRole('button', { name: 'Deny All', exact: true }).click(); assert.deepEqual(last('decideAllCentcomDirectives'), ['decideAllCentcomDirectives', 'deny']);
   const first = page.locator('article.centcom-directive-card').first(); await first.getByRole('button', { name: 'Deny', exact: true }).click(); assert.deepEqual(last('decideCentcomDirective'), ['decideCentcomDirective', 'approve-one', 'deny']);
   await first.getByRole('button', { name: 'Approve & Execute', exact: true }).click(); assert.deepEqual(last('decideCentcomDirective'), ['decideCentcomDirective', 'approve-one', 'approve']);
+  state = { ...state, revision: 'reviewed' };
+  await publish();
+  await page.getByRole('button', { name: 'Approve All Pending (2)', exact: true }).click();
+  assert.deepEqual(last('decideAllCentcomDirectives'), ['decideAllCentcomDirectives', 'approve', ['approve-one', 'deny-two'], 'reviewed']);
+  await first.getByRole('button', { name: 'Deny', exact: true }).click();
+  assert.deepEqual(last('decideCentcomDirective'), ['decideCentcomDirective', 'approve-one', 'deny', 'reviewed']);
+  state = { ...state, revision: undefined };
+  await publish();
   for (const summary of ['Directive Parameters & Preconditions', 'Reviewed targets and authorization']) await first.locator('summary').filter({ hasText: summary }).click();
   await page.getByRole('button', { name: 'Automations', exact: true }).click(); await page.getByText(/No automation suggestions generated yet/).waitFor();
   state = { ...state, automations: [{ id: 'draft', kind: 'preset', state: 'proposed', title: 'Reviewed automation', rationale: 'Fixture', evidence: ['Reviewed evidence'], payload: {}, preview: { revision: 'fixture' }, createdAt: now }, { id: 'uncertain', kind: 'preset', state: 'uncertain', title: 'Uncertain automation', rationale: '', error: 'Readback unavailable', result: { matchesDraft: false }, createdAt: now }] }; await publish();
@@ -249,9 +312,9 @@ async function projectOrders(page) {
     await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/component-ui.html`);
     assert.equal(await page.title(), 'AgentC2 Component QA'); await page.getByRole('button', { name: 'Fixture focus anchor', exact: true }).waitFor();
     assert.equal(await page.locator('vite-error-overlay').count(), 0);
-    await configuration(page); await remoteAccess(page); await peerSettings(page); await projectOrders(page); await commander(page); await commanderDraft(page);
+    await configuration(page); await scheduledJobs(page); await remoteAccess(page); await peerSettings(page); await projectOrders(page); await commander(page); await commanderDraft(page);
     await page.setViewportSize({ width: 960, height: 800 }); await mount(page, 'settings', { settings: settings() }); await page.screenshot({ path: path.join(directory, 'settings-narrow.png') }); await close(page);
     assert.deepEqual(errors, []);
-    console.log('PASS rendered settings persistence/error recovery, pairing/revocation, exact CENTCOM decisions/configuration/reset confirmation, focus restoration, and narrow layout');
+    console.log('PASS rendered scheduled jobs and settings persistence/error recovery, pairing/revocation, exact CENTCOM decisions/configuration/reset confirmation, focus restoration, and narrow layout');
   } finally { await browser?.close(); await server?.close(); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

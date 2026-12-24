@@ -910,6 +910,35 @@ jobs:
             cp "$RUNNER_TEMP/native-updater.pub" "$stage/REHEARSAL_UPDATER_KEY.pub"
           fi
           codesign --display --verbose=2 "$bundle/AgentC2.app" > "$stage/$stem-signing.txt" 2>&1
+      - name: Build and verify the universal DMG
+        if: matrix.arch == 'arm64' && inputs.macos_package_run == ''
+        run: |
+          set -euo pipefail
+          export CARGO_HOME="$RUNNER_TEMP/rust/cargo" RUSTUP_HOME="$RUNNER_TEMP/rust/rustup"
+          export PATH="$CARGO_HOME/bin:$PATH"
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          version=$(node -p 'require("./package.json").version')
+          profile=(--debug --features preview)
+          if [[ "$SIGNED_PACKAGE" == true ]]; then
+            # Reuse the verified public key, without creating a third updater feed.
+            node - "$RUNNER_TEMP/native-updater.pub" > "$RUNNER_TEMP/universal.json" <<'NODE'
+          const pubkey = require('node:fs').readFileSync(process.argv[2], 'utf8').trim();
+          console.log(JSON.stringify({plugins:{updater:{pubkey}},bundle:{macOS:{signingIdentity:'-'}}}));
+          NODE
+            profile=(--features preview,signed-updater --config "$RUNNER_TEMP/universal.json")
+          fi
+          (cd crates/desktop && npx tauri build --target universal-apple-darwin --config tauri.native-candidate.conf.json "${profile[@]}" --bundles app -- --locked)
+          app="target/universal-apple-darwin/$BUNDLE_PROFILE/bundle/macos/AgentC2.app"
+          lipo "$app/Contents/MacOS/AgentC2" -verify_arch x86_64 arm64
+          codesign --force --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          stage=$(mktemp -d "$RUNNER_TEMP/universal.XXXXXX")
+          ditto "$app" "$stage/AgentC2.app"
+          ln -s /Applications "$stage/Applications"
+          dmg="$RUNNER_TEMP/rust-tested-packages/AgentC2-$version-mac-universal.dmg"
+          hdiutil create -srcfolder "$stage" -volname AgentC2 -format UDZO -o "$dmg"
+          hdiutil verify "$dmg"
+          if [[ "$SIGNED_PACKAGE" == true ]]; then cp "$dmg" "$RUNNER_TEMP/rust-release/"; fi
       - name: Upload tested macOS release inputs
         if: env.SIGNED_PACKAGE == 'true'
         uses: actions/upload-artifact@v7.0.2
@@ -985,6 +1014,17 @@ jobs:
         with:
           # The emulator runner installs the emulator and system image itself.
           packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
+      - name: Build an Android debug APK for manual testing
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: android
+        run: ./gradlew --no-daemon assembleDebug
+      - name: Retain the manual debug APK before device checks
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Android-development
+          if-no-files-found: error
+          path: android/app/build/outputs/apk/debug/app-debug.apk
       - name: Enable emulator acceleration
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -1046,7 +1086,7 @@ jobs:
             release/*-android.apk
             release/*-android-signing.txt
       - name: Upload development APK
-        if: github.event_name != 'push' || (github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v'))
+        if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@v7.0.2
         with:
           name: Android-development
@@ -1126,6 +1166,7 @@ jobs:
     runs-on: ubuntu-22.04
     permissions:
       contents: write
+      issues: read
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-node@v7.1.0

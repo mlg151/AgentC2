@@ -2,9 +2,7 @@
 
 The Android application connects to the existing desktop companion gateway. The desktop and Android device must be connected to Tailscale; the desktop must stay running. Tailscale is a separate app. The existing web companion remains available.
 
-On the desktop enable remote access, generate a pairing link, then paste that link into the Android connection screen. HTTPS `*.ts.net` origins and HTTP/HTTPS addresses in Tailscale's `100.64.0.0/10` range are accepted. Pairing credentials are consumed by the desktop; only the origin is saved natively. Cookies stay in the app's private WebView storage. "Forget device" clears local cookies and web storage. Revoke the paired device on the desktop to invalidate server authorization.
-
-The companion page supplies the same workflows as the web companion. Android Back traverses page history, then returns to the connection screen. Returning from the background signals the shared companion to refresh authoritative server state while preserving its current page and drafts. Reconnect loads the companion entrypoint without replaying a prior request. Image attachment uses Android's document picker; clipboard actions use the WebView's normal, user-initiated web platform support. There is no native JavaScript bridge. Preview/external sites open in your browser. Invalid TLS certificates are never bypassed.
+The Android 10+ candidate uses Kotlin, Jetpack Compose and OkHttp. See [pairing, notifications and migration](../docs/android-companion.md). The Android app exchanges JSON and WebSocket frames with the desktop. It does not load the browser companion. The original saved addresses remain available. Existing WebView cookies cannot prove an unambiguous device binding, so obtain a fresh one-use invitation. Per-origin credentials are encrypted using Android Keystore.
 
 ## Build and test
 
@@ -25,4 +23,4 @@ For release, provide a persistent keystore outside the repository and these envi
 - `AGENTC2_ANDROID_KEY_ALIAS`
 - `AGENTC2_ANDROID_KEY_PASSWORD`
 
-Run `./gradlew assembleRelease`. Release packaging fails if any signing variable is absent. Never replace an existing release keystore: upgrades require the same signing key. CI must verify the release APK with `apksigner verify --verbose --print-certs` and publish a SHA256 checksum alongside `AgentC2-0.4.17-android.apk`. No signing secret is committed.
+Run `./gradlew assembleRelease`. Release packaging fails if any signing variable is absent. Never replace an existing release keystore: upgrades require the same signing key. CI must verify the release APK with `apksigner verify --verbose --print-certs` and publish a SHA256 checksum alongside `AgentC2-1.0.0-android.apk`. No signing secret is committed.

@@ -1,16 +1,22 @@
 # Android companion
 
-AgentC2 v0.4.17 adds an Android 10+ companion APK. It uses the same phone-specific interface as the browser companion, served by the paired desktop. Keep AgentC2 running and the computer awake. Install Tailscale separately and connect both devices to your tailnet.
+The Android 10+ v1.0.0 candidate uses a native Kotlin and Jetpack Compose interface. The browser companion remains available separately. Both use the paired desktop for SSH, provider sessions and permissions.
 
-Download `AgentC2-0.4.17-android.apk` from the release, verify it against `SHA256SUMS.txt`, and allow installation from your chosen download app when Android prompts. Release APKs use a persistent signing key so a later APK can update the installation. Development APKs use a different key and cannot update a release installation.
+## Pair and upgrade
 
-In desktop Settings → Remote access, enable the existing HTTPS or private-IP transport and generate a pairing link. Paste that link into the Android connection screen. The app retains the desktop address and its private WebView cookies; it does not retain pairing tokens. You can change desktops, reconnect, or forget the connection from the native controls. Existing browser links and paired devices continue working.
+Verify the APK checksum and signing certificate against the release evidence. A signed upgrade requires the same application ID and signing key. Never uninstall the old app as part of the upgrade test. Keep the paired desktop running over a private Tailscale connection. In **Remote access**, generate a one-use link and paste it into **Desktop address or pairing link**. The app parses the invitation locally and exchanges it at the pairing endpoint. It accepts HTTPS tailnet names and private Tailscale IPv4 addresses. Prefer HTTPS. Invalid certificates fail the connection.
+
+Saved desktop addresses survive the transition. A fresh link is required when the old browser cookie cannot be verified as a native device credential. **Forget this device** requests server logout. If the desktop is unavailable, revoke the phone in **Remote access**.
 
 ## Phone workflows
 
-Use **Tools** for settings/hosts/presets/OpOrders, Exercises, Flash Traffic, cleanup, Overwatch, and history search. Open a session and use **Session tools** for notes/projects, deletion, faults, SitRep, and worktree diffs. Session creation uses the same launch choices and permission profiles as desktop. Terminal/chat input and destructive session actions retain the existing Take control handoff. Opening or closing a phone view does not change desktop navigation or stop a session.
+Open **Sessions** to filter by name, host, provider, project or pin. Verify the host before taking control. Back and Detach release only the view. Check the command receipt after a disconnect. A draft or an unanswered request does not prove delivery. Review the roster before repeating a launch. **Tools** shows the operations available from the connected desktop. Some workflows still require the desktop.
 
-Clipboard operations use the phone clipboard. On private HTTP, browsers without clipboard APIs offer a paste prompt or a copy fallback. Terminal image selection converts the image to PNG and limits the transfer to 768 KiB; SSH credentials remain on the desktop. External links open in the phone browser. Foreground return refreshes state; actions whose outcome is uncertain are not automatically repeated. Background notifications are not part of this release.
+Open **Attention** and choose **Enable live alerts** to allow notifications and start the receive-only service. Denying notification permission leaves the inbox usable. The first snapshot establishes a silent baseline. While enabled, monitoring uses the desktop’s private alerts socket with a persistent connection notification. Stop it from that notification or **Attention**. Closing the desktop window with remote access enabled keeps the desktop running. Quitting it stops delivery. Android can delay the network in deep sleep. Reconnection reconciles items still pending on the desktop. Force-stop requires reopening the app.
+
+In an open terminal, choose **Tools → Flash Traffic** to see pending requests for that exact host and terminal. Take control before deciding. On a managed worktree choose **Send SitRep**, select the destination, and enter the objective and summary. A different host needs an absolute path to its primary checkout. Review the patch, destination and gated permissions before confirming. Run verification commands on the desktop. A changed, incompatible or truncated patch requires further review.
+
+Open **CENTCOM** to review evidence and the current authority. A notification opens the refreshed review after unlock. A changed or missing target returns to the list. Confirm decisions inside the app. The desktop validates the revision and target before it sends input. Only the exact reviewed set is eligible for a bulk decision.
 
 ## Isolated development previews
 
@@ -51,4 +57,4 @@ PR checks compare against their merge base; release checks compare against the p
 
 Release signing requires `AGENTC2_ANDROID_KEYSTORE`, `AGENTC2_ANDROID_STORE_PASSWORD`, `AGENTC2_ANDROID_KEY_ALIAS`, and `AGENTC2_ANDROID_KEY_PASSWORD`. GitHub Actions receives the key through `ANDROID_KEYSTORE_BASE64` and corresponding password/alias secrets. It refuses a release build without signing material, verifies the APK signature, and includes the APK/signing evidence in release checksums. Never commit the keystore or credentials.
 
-On headless Linux, wrap coverage collection with `xvfb-run -a`; the suite includes actual Electron desktop checks. Gradle files contain declarative build configuration; standard AGP signing validation is exercised by the release task, and custom executable release logic lives in the covered Node scripts.
+On headless Linux, wrap coverage collection with `xvfb-run -a`; the suite includes native desktop checks. Gradle files contain declarative build configuration; standard AGP signing validation is exercised by the release task, and custom executable release logic lives in the covered Node scripts.

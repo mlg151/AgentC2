@@ -1,10 +1,13 @@
 //! Read-only v1 companion listener. The caller supplies an already-bound
 //! loopback socket, a phone-safe bootstrap, and optionally a terminal to observe.
 
+mod alerts;
 mod assets;
 mod chat;
 mod chat_hosts;
+mod commander;
 mod control;
+pub use commander::Commander;
 #[cfg(feature = "development-preview")]
 mod development;
 mod launch;
@@ -74,6 +77,7 @@ use crate::{
     cleanup::CleanupService,
     companion_access::{AccessError, AccessState},
     companion_wire::{MAX_MESSAGE_BYTES, Message, Request, SOCKET_PATH},
+    scheduled_jobs::ScheduledJobsEngine,
     terminal::MAX_HISTORY_CHARS,
     workspace_store::{MetadataField, WorkspaceStore, host_port, js_truthy},
 };
@@ -127,6 +131,7 @@ struct Gateway {
     /// `session:pinned` and `state:updated` to all sockets.
     events: broadcast::Sender<(String, Value)>,
     connections: Arc<Semaphore>,
+    alert_connections: Arc<Semaphore>,
     stopped: watch::Receiver<bool>,
     terminal: Option<ObservedTerminal>,
     live_terminals: Option<Arc<Terminals>>,
@@ -200,14 +205,19 @@ fn seed_attention(items: &[Item], host_id: &str) -> Value {
     Value::Array(
         items
             .iter()
-            .map(|item| {
-                json!({
+            .filter_map(|item| {
+                let (host_id,name)=item.session.split_once("/tmux:").unwrap_or((host_id,item.session.as_str()));
+                if host_id.is_empty() || name.is_empty() {return None;}
+                let id=if item.id.is_empty() { format!("legacy:{}", item.signature) } else { item.id.clone() };
+                let key=format!("{host_id}/tmux:{name}");
+                Some(json!({
+                    "generation":crate::centcom::fingerprint(&json!([id,key,item.signature,item.at])),
                     // A pre-id state file still loads; give its items a
                     // stable derived id so the phone can acknowledge them.
-                    "id": if item.id.is_empty() { format!("legacy:{}", item.signature) } else { item.id.clone() },
-                    "sessionKey": format!("{host_id}/tmux:{}", item.session),
+                    "id":id,
+                    "sessionKey":key,
                     "hostId": host_id,
-                    "title": item.session,
+                    "title": name,
                     "provider": if item.provider.is_empty() { "terminal" } else { item.provider.as_str() },
                     "createdAt": item.at,
                     "acknowledged": item.acknowledged,
@@ -216,7 +226,7 @@ fn seed_attention(items: &[Item], host_id: &str) -> Value {
                     "kind": item.kind,
                     "confidence": item.confidence,
                     "detail": item.detail,
-                })
+                }))
             })
             .collect::<Vec<_>>(),
     )
@@ -243,6 +253,7 @@ fn live_bootstrap(
     let supports_launch = capabilities.iter().any(|capability| capability == "create");
     // SitRep, Exercises and Loop Breaker still use the desktop workflow.
     capabilities.push("session-tools:desktop-only".into());
+    capabilities.push("alerts:stream".into());
     let Some(workspace) = workspace else {
         return Bootstrap {
             settings: if production {
@@ -455,7 +466,10 @@ pub fn save_workspace_settings(
         workspace
             .save_reviewed_settings(&current, settings)
             .map_err(|error| format!("Could not save settings: {error}"))?;
-        Ok(settings.clone())
+        let saved = workspace
+            .current_document()
+            .map_err(|error| format!("Could not read saved settings: {error}"))?;
+        Ok(saved["settings"].clone())
     };
     match cleanup {
         Some(service) => service.with_settings_gate(save),
@@ -1160,6 +1174,14 @@ async fn serve_inner(
             .capabilities
             .extend(oporders::RPCS.map(str::to_owned));
     }
+    if control
+        .as_ref()
+        .is_some_and(|control| control.commander.get().is_some())
+    {
+        bootstrap
+            .capabilities
+            .extend(commander::RPCS.map(str::to_owned));
+    }
     if control.is_some() && chat.is_some() {
         bootstrap
             .capabilities
@@ -1245,6 +1267,9 @@ async fn serve_inner(
         (cleanup.is_some(), "cleanup:preview"),
         (cleanup.is_some(), "cleanup:execute"),
         (cleanup.is_some(), "cleanup:state"),
+        (workspace.is_some(), "scheduled:runs"),
+        (workspace.is_some(), "scheduled:retry"),
+        (workspace.is_some(), "scheduled:reconcile"),
         (
             cleanup.is_some() && workspace.is_some() && control.is_some(),
             "cleanup:save-retention",
@@ -1318,9 +1343,8 @@ async fn serve_inner(
     // so both clients see one list and phone acknowledgements survive a
     // desktop restart. Without a store the startup copy stands in.
     let attention_seed = match &attention {
-        // Saved items carry an unqualified session name, not a host identity.
-        // Production has no observed terminal that can qualify it.
-        _ if control.is_some() => json!([]),
+        // Only an explicitly bound preview may qualify a legacy bare name.
+        Some(store) if control.is_some() => seed_attention(&store.load()?.items, ""),
         Some(store) => seed_attention(
             &store.load()?.items,
             &attention_host_id(terminal.as_ref(), &bootstrap),
@@ -1333,6 +1357,7 @@ async fn serve_inner(
         .route("/api/v1/pair", post(pairing::pair).fallback(static_asset))
         .route("/api/v1/logout", post(logout).fallback(static_asset))
         .route(SOCKET_PATH, get(upgrade))
+        .route("/api/v1/alerts", get(alerts::upgrade))
         .fallback(static_asset)
         .layer(middleware::map_response(response_headers))
         .with_state(Arc::new(Gateway {
@@ -1348,6 +1373,7 @@ async fn serve_inner(
             workspace,
             events: events_tx.clone(),
             connections: Arc::new(Semaphore::new(CONNECTION_LIMIT)),
+            alert_connections: Arc::new(Semaphore::new(CONNECTION_LIMIT)),
             stopped,
             terminal,
             live_terminals,
@@ -2021,6 +2047,13 @@ async fn connection_session(
                 .await
             }
             Ok(request) if request.method == "inventory" => {
+                if production.is_some()
+                    && let Some(log) = attention
+                    && let Ok(state) = log.load()
+                    && let Ok(mut list) = attention_list.lock()
+                {
+                    *list = seed_attention(&state.items, "");
+                }
                 let mut inventory = observed_inventory(
                     terminal,
                     &current_attention(&attention_list),
@@ -2350,6 +2383,29 @@ async fn connection_session(
                     sent = send_outcome(&mut socket, &request.id, outcome) => sent,
                 }
             }
+            Ok(request) if commander::RPCS.contains(&request.method.as_str()) => {
+                let authority = DeviceAuthority {
+                    device_id: device_id.clone(),
+                    expires_at,
+                    revocation: revocation.clone(),
+                    stopped: stopped.clone(),
+                    production: production.cloned(),
+                };
+                let outcome = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
+                    _ = &mut deadline => { close_expired(&mut socket).await; break; }
+                    result = commander::outcome(&request, ledger, authority) => result,
+                };
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => false,
+                    _ = stopped.changed() => false,
+                    _ = &mut deadline => false,
+                    sent = send_outcome(&mut socket, &request.id, outcome) => sent,
+                }
+            }
             Ok(request) if oporders::RPCS.contains(&request.method.as_str()) => {
                 let authority = DeviceAuthority {
                     device_id: device_id.clone(),
@@ -2374,11 +2430,12 @@ async fn connection_session(
                 }
             }
             Ok(request)
-                if production.is_some()
-                    && !(cleanup.is_some()
-                        && CLEANUP_METHODS.contains(&request.method.as_str()))
-                    && !(chats.is_some() && CHAT_METHODS.contains(&request.method.as_str()))
-                    && !(workspace.is_some() && request.method == "session:pin") =>
+                if !(production.is_none()
+                    || attention.is_some()
+                        && matches!(request.method.as_str(), "acknowledge" | "attention:ack")
+                    || cleanup.is_some() && CLEANUP_METHODS.contains(&request.method.as_str())
+                    || chats.is_some() && CHAT_METHODS.contains(&request.method.as_str())
+                    || workspace.is_some() && request.method == "session:pin") =>
             {
                 let control = production.unwrap();
                 let mut stop_wait = stopped.clone();
@@ -2441,7 +2498,7 @@ async fn connection_session(
                     sent = send_outcome(&mut socket, &request.id, outcome) => sent,
                 }
             }
-            Ok(request) if request.method == "acknowledge" => {
+            Ok(request) if matches!(request.method.as_str(), "acknowledge" | "attention:ack") => {
                 // Idempotent: an unknown or already-acknowledged id still
                 // succeeds, as the deployed `acknowledge` does. Storage
                 // failures are reported, never swallowed.
@@ -2498,7 +2555,11 @@ async fn connection_session(
                         if let Some(store) = attention {
                             match store.load() {
                                 Ok(state) => {
-                                    let host = attention_host_id(terminal, bootstrap);
+                                    let host = if production.is_some() {
+                                        String::new()
+                                    } else {
+                                        attention_host_id(terminal, bootstrap)
+                                    };
                                     if let Ok(mut current) = attention_list.lock() {
                                         *current = seed_attention(&state.items, &host);
                                     }
@@ -2578,6 +2639,110 @@ async fn connection_session(
                         false
                     }
                     sent = handle_chat_request(&mut socket, &request, chats, chat_views, &client_id) => sent,
+                }
+            }
+            Ok(request) if request.method == "scheduled:runs" => {
+                let result = match (workspace, request.args.as_slice()) {
+                    (Some(store), []) => store
+                        .document()
+                        .map(|document| {
+                            document
+                                .get("scheduledState")
+                                .and_then(|state| state.get("runs"))
+                                .cloned()
+                                .unwrap_or_else(|| json!([]))
+                        })
+                        .map(Some)
+                        .map_err(|error| error.to_string()),
+                    (None, _) => Err("Scheduled job history requires a writable workspace".into()),
+                    _ => Err("Invalid scheduled job history request".into()),
+                };
+                match result {
+                    Ok(result) => {
+                        let reply: Message<'_, Value> = Message::Reply {
+                            id: &request.id,
+                            result,
+                        };
+                        send_json(&mut socket, reply).await
+                    }
+                    Err(error) => send_json_error(&mut socket, Some(&request.id), &error).await,
+                }
+            }
+            Ok(request)
+                if matches!(
+                    request.method.as_str(),
+                    "scheduled:retry" | "scheduled:reconcile"
+                ) =>
+            {
+                let outcome = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => {
+                        close_revoked(&mut socket).await;
+                        None
+                    }
+                    _ = stopped.changed() => {
+                        close_disabled(&mut socket).await;
+                        None
+                    }
+                    _ = &mut deadline => {
+                        close_expired(&mut socket).await;
+                        None
+                    }
+                    outcome = ledger.once(&device_id, &request, || async {
+                        let Some(workspace) = workspace else {
+                            return Err("Scheduled operations require a writable workspace".into());
+                        };
+                        let reconcile = request.method == "scheduled:reconcile";
+                        let run_id = if reconcile {
+                            if !request.args.is_empty() {
+                                return Err("Scheduled reconcile takes no arguments".into());
+                            }
+                            None
+                        } else {
+                            let [run_id] = request.args.as_slice() else {
+                                return Err("Scheduled retry requires one run id".into());
+                            };
+                            let Some(run_id) = run_id.as_str() else {
+                                return Err("Scheduled retry requires one run id".into());
+                            };
+                            Some(run_id.to_owned())
+                        };
+                        let workspace = Arc::clone(workspace);
+                        tokio::task::spawn_blocking(move || {
+                            let engine = ScheduledJobsEngine::default();
+                            if let Some(run_id) = run_id {
+                                engine
+                                    .request_retry(&workspace, &run_id)
+                                    .map_err(|error| error.to_string())?;
+                            } else {
+                                engine
+                                    .reconcile(&workspace)
+                                    .map_err(|error| error.to_string())?;
+                            }
+                            let document = workspace.document().map_err(|error| error.to_string())?;
+                            Ok::<Value, String>(document
+                                .get("scheduledState")
+                                .and_then(|state| state.get("runs"))
+                                .cloned()
+                                .unwrap_or_else(|| json!([])))
+                        })
+                        .await
+                        .map_err(|_| "Could not update scheduled jobs".to_owned())?
+                        .map(Some)
+                    }) => Some(outcome),
+                };
+                match outcome {
+                    None => false,
+                    Some(Err(error)) => {
+                        send_json_error(&mut socket, Some(&request.id), &error).await
+                    }
+                    Some(Ok(result)) => {
+                        let reply: Message<'_, Value> = Message::Reply {
+                            id: &request.id,
+                            result,
+                        };
+                        send_json(&mut socket, reply).await
+                    }
                 }
             }
             Ok(request) if request.method == "settings:save" => {

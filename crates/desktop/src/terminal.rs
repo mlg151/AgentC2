@@ -339,6 +339,32 @@ impl Preview {
         Ok(view)
     }
 
+    /// Resolve a preview by its validated snapshot identity rather than by the
+    /// focused room pane. This keeps the wire payload exactly name/attachment/url
+    /// while still forwarding the correct A or B terminal.
+    pub(super) fn for_dev_url(&self, name: &str, attachment: &str) -> Result<Self, String> {
+        for pane in [TerminalPane::A, TerminalPane::B] {
+            let slot = match pane {
+                TerminalPane::A => &self.terminal,
+                TerminalPane::B => &self.secondary,
+            };
+            let matches = {
+                let state = slot
+                    .lock()
+                    .map_err(|_| "Terminal preview is unavailable".to_owned())?;
+                state.as_ref().is_some_and(|terminal| {
+                    terminal.name == name && terminal.attachment.as_str() == attachment
+                })
+            };
+            if matches {
+                return Ok(self.in_pane(Some(pane)));
+            }
+        }
+        // Preserve the existing selected-terminal error when the snapshot is
+        // stale instead of forwarding to an unrelated attachment.
+        Ok(self.in_pane(None))
+    }
+
     async fn inventory(&self) -> Result<Vec<TmuxSession>, String> {
         list_sessions(self.route(), &self.home)
             .await
@@ -1544,10 +1570,18 @@ async fn check_workdir(route: Route<'_>, home: &Path, cwd: &str) -> Result<(), S
 /// managed session this preview attached may be interrupted.
 #[tauri::command]
 pub(super) async fn terminal_interrupt(
+    pane: Option<TerminalPane>,
+    attachment: Option<String>,
     preview: State<'_, Preview>,
     bridge: State<'_, Option<super::chat_bridge::ChatBridge>>,
 ) -> Result<(), String> {
+    let preview = preview.in_pane(pane);
     let (_action, name) = preview.action_scope().await?;
+    if let Some(expected) = attachment
+        && *preview.tool_attachment()? != expected
+    {
+        return Err("Terminal attachment changed".into());
+    }
     let bound = preview.for_attachment()?;
     // The chat bridge belongs to the startup host. Never dispatch a
     // replacement placeholder through a different host's worker.
@@ -1695,8 +1729,32 @@ pub(super) async fn terminal_stop(
     preview: State<'_, Preview>,
     workspace: State<'_, Option<crate::WorkspaceHandle>>,
     bridge: State<'_, Option<super::chat_bridge::ChatBridge>>,
-) -> Result<(), String> {
-    stop_attached(&preview, workspace.inner(), bridge.inner().as_ref()).await
+    pane: Option<TerminalPane>,
+    attachment: String,
+    expected_id: Option<String>,
+) -> Result<String, String> {
+    let preview = preview.in_pane(pane);
+    if let Some(id) = expected_id {
+        stop_attached(
+            &preview,
+            workspace.inner(),
+            bridge.inner().as_ref(),
+            Some((&attachment, &id)),
+        )
+        .await?;
+        return Ok(String::new());
+    }
+    let (_action, name) = preview.action_scope().await?;
+    if *preview.tool_attachment()? != attachment {
+        return Err("Terminal attachment changed".into());
+    }
+    let bound = preview.for_attachment()?;
+    let id = agentc2_core::terminal::session_presence(bound.route(), &bound.home, &name)
+        .await
+        .map_err(|error| format!("Could not verify the session: {error}"))?
+        .ok_or("Session ended")?;
+    super::session_ops::verify_owner_id(bound.route(), &bound.home, &id).await?;
+    Ok(id)
 }
 
 async fn cleanup_stopped_session_hook(
@@ -1827,8 +1885,14 @@ pub(super) async fn stop_attached(
     preview: &Preview,
     workspace: &Option<crate::WorkspaceHandle>,
     bridge: Option<&super::chat_bridge::ChatBridge>,
+    expected: Option<(&str, &str)>,
 ) -> Result<(), String> {
     let (_action, name) = preview.action_scope().await?;
+    if let Some((token, _)) = expected
+        && preview.tool_attachment()?.as_str() != token
+    {
+        return Err("Terminal attachment changed. Refresh before stopping.".into());
+    }
     let bound = preview.for_attachment()?;
     let bridge = bridge.filter(|_| bound.ssh == preview.ssh);
     let preview = bound;
@@ -1841,6 +1905,9 @@ pub(super) async fn stop_attached(
         .await
         .map_err(|error| format!("The session state could not be read: {error}"))?
     {
+        Some(id) if expected.is_some_and(|(_, expected_id)| id != expected_id) => {
+            return Err("Session changed. Review the new session before stopping.".into());
+        }
         Some(id) => id,
         None => {
             preview
@@ -1996,7 +2063,18 @@ pub(super) async fn terminal_inventory(
     workspace: State<'_, Option<crate::WorkspaceHandle>>,
     oporders: State<'_, Arc<crate::oporders::OpOrders>>,
     qualify: Option<bool>,
+    host_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    if let Some(host) = host_id {
+        let registry = preview
+            .terminals
+            .as_ref()
+            .ok_or("Fleet inventory unavailable")?;
+        let (reachable, mut sessions) = registry.retry_desktop_host(&host).await?;
+        #[cfg(target_os = "linux")]
+        super::worktree_ops::enrich_fleet_inventory(registry, &mut sessions).await;
+        return Ok(serde_json::json!({"reachable":reachable,"sessions":sessions}));
+    }
     inventory(
         preview.inner(),
         workspace.inner(),
@@ -3439,7 +3517,7 @@ mod tests {
             },
             scratch.path().to_path_buf(),
         );
-        let result = stop_attached(&preview, &None, None).await;
+        let result = stop_attached(&preview, &None, None, None).await;
         let _ = tmux(&["kill-session", "-t", name]);
         unsafe {
             match previous {
@@ -3769,7 +3847,7 @@ print(json.dumps({"ok": True, "result": {"name": result_name, "action": "cleanup
         denied.set_mode(0o000);
         std::fs::set_permissions(home, denied).unwrap();
 
-        let result = stop_attached(&preview, &None, None).await;
+        let result = stop_attached(&preview, &None, None, None).await;
         std::fs::set_permissions(home, original).unwrap();
         assert!(
             result.is_err(),

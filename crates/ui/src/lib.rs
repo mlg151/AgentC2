@@ -16,6 +16,7 @@ mod host_resources;
 mod mission_board;
 mod mission_board_ui;
 mod overwatch;
+mod preview_pane;
 mod race;
 mod race_ui;
 mod situation;
@@ -28,6 +29,7 @@ mod worktree_drawer;
 mod worktree_ui;
 use attention::{Inbox, attention_panel};
 use chat::{ChatSnapshot, LiveChat, chat_panel};
+use preview_pane::PreviewPane;
 use workspace::{
     Inventory, InventoryRequests, Session, Workspace, inventory_panel, workspace_panel,
 };
@@ -149,8 +151,9 @@ async fn load_capability_reports(
     capabilities: RwSignal<Vec<CapabilityReport>>,
     launch: RwSignal<String>,
     generation: String,
+    route: JsValue,
 ) {
-    let Ok(reply) = load_capabilities.call0(&JsValue::UNDEFINED) else {
+    let Ok(reply) = load_capabilities.call1(&JsValue::UNDEFINED, &route) else {
         return;
     };
     let Ok(value) = JsFuture::from(Promise::resolve(&reply)).await else {
@@ -443,6 +446,21 @@ pub fn mount_preview(
         let can_detach = RwSignal::new(false);
         let can_reconnect = RwSignal::new(false);
         let selection = RwSignal::new(TerminalAction::Open);
+        let preview_api = RwSignal::new_local(None::<Function>);
+        let embedded_preview = PreviewPane::new(preview_api);
+        // Keep one slot for the lifetime of the single terminal so selection
+        // changes abort the previous attachment instead of creating a new slot.
+        let preview_slot = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(
+            &preview_slot,
+            &JsValue::from_str("onFrame"),
+            &embedded_preview.callback().into_js_value(),
+        );
+        let _ = js_sys::Reflect::set(
+            &preview_slot,
+            &JsValue::from_str("onUrls"),
+            &embedded_preview.urls_callback().into_js_value(),
+        );
         // The worktree review is reachable from the normal launch and attach
         // flows on this surface, exactly as it is in the Situation Room.
         let drawer = worktree_drawer::WorktreeDrawer::new(worktree, selection, inventory);
@@ -473,6 +491,7 @@ pub fn mount_preview(
             let Some(container) = terminal.get() else {
                 return;
             };
+            embedded_preview.reset();
             let set_status = Closure::<dyn FnMut(String)>::new(move |message| status.set(message));
             let set_can_attach =
                 Closure::<dyn FnMut(bool)>::new(move |allowed| can_attach.set(allowed));
@@ -491,8 +510,10 @@ pub fn mount_preview(
                 TerminalAction::Reconnect => JsValue::TRUE,
                 TerminalAction::Attach(id) => JsValue::from_str(id),
             });
+            let _ =
+                js_sys::Reflect::set(&preview_slot, &JsValue::from_str("previewKey"), &selected);
             if start_terminal
-                .call6(
+                .call7(
                     &JsValue::UNDEFINED,
                     container.as_ref(),
                     &set_status.into_js_value(),
@@ -500,6 +521,7 @@ pub fn mount_preview(
                     &set_can_detach.into_js_value(),
                     &selected,
                     &set_rows.into_js_value(),
+                    preview_slot.as_ref(),
                 )
                 .is_err()
             {
@@ -515,6 +537,7 @@ pub fn mount_preview(
                         disabled=move || inventory.with(|state| matches!(state, Inventory::Loading))
                         on:click=move |_| requests.refresh(&load_inventory)
                     >"List tmux sessions"</button>
+                    {embedded_preview.toggle_button()}
                     {live.is_some().then(|| view! {
                         <button type="button" aria-controls="live-chat" aria-expanded=move || show_chat.get().to_string()
                             on:click=move |_| show_chat.update(|shown| *shown = !*shown)>"Live chat"</button>
@@ -558,9 +581,7 @@ pub fn mount_preview(
                     <button type="button" hidden=move || !can_detach.get()
                         aria-label="Stop the managed session"
                         on:click=move |_| {
-                            if stop_session.call0(&JsValue::UNDEFINED).is_ok() {
-                                status.set(String::from("Stopping the managed session…"));
-                            } else {
+                            if stop_session.call0(&JsValue::UNDEFINED).is_err() {
                                 status.set(String::from("The session could not be stopped"));
                             }
                         }>"Stop session"</button>
@@ -576,7 +597,8 @@ pub fn mount_preview(
                     {host_resources::resources_dialog(load_resources)}
                 </header>
                 {launch_form}
-                <div class="preview-content" class:with-workspace=show_sidebar>
+                <div class="preview-content" class:with-workspace=show_sidebar
+                    class:preview-open=move || embedded_preview.is_open()>
                     <aside id="workspace" aria-label="Workspace and session inventory" hidden=move || !show_sidebar()>
                         {inventory_panel(inventory, can_attach, can_detach, Callback::new(move |id| {
                             if can_attach.get_untracked() {
@@ -620,6 +642,7 @@ pub fn mount_preview(
                         {chat.map(|chat| chat_panel(chat, load_history, load_chat_listing, plan_chat_rename))}
                     </aside>
                     <div id="terminal" aria-label="tmux terminal" hidden=true node_ref=terminal></div>
+                    {embedded_preview.view()}
                 </div>
                 {has_snapshot.then(|| view! {
                     <details class="telemetry-drawer">
@@ -687,14 +710,205 @@ fn launch_form(
                 .any(|report| report.provider == provider && report.status == "supported")
         })
     };
-    let fetch_capabilities = move || {
+    let settings = move || {
+        workspace_signal
+            .and_then(|signal| signal.with(|w| w.settings.clone()))
+            .unwrap_or_default()
+    };
+    let hosts = move || {
+        settings()["hosts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|h| h["enabled"] == true)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let create_host = RwSignal::new(String::new());
+    let mode = RwSignal::new(String::from("shell"));
+    let shell = move || mode.get() == "shell";
+    let resume = move || mode.get() == "resume";
+    let problem = RwSignal::new(String::new());
+    let host = move || {
+        hosts()
+            .into_iter()
+            .find(|h| h["id"] == create_host.get())
+            .unwrap_or_default()
+    };
+    let policy = move || {
+        let data = settings();
+        let id = create_preset.get();
+        let preset = data["presets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| p["id"] == id);
+        let override_value = create_roe.get();
+        if !override_value.is_empty() {
+            return (override_value, "override");
+        }
+        if let Some(value) = preset
+            .and_then(|p| p["roeProfile"].as_str())
+            .filter(|s| !s.is_empty())
+        {
+            return (value.to_owned(), "preset");
+        }
+        if let Some(value) = data["roe"]["hostDefaults"][create_host.get()]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        {
+            return (value.to_owned(), "host policy");
+        }
+        (
+            (if preset.is_some_and(|p| p["fullPermissions"] == false) {
+                "provider-default"
+            } else {
+                "full"
+            })
+            .into(),
+            "legacy behavior",
+        )
+    };
+    let selection_issue = move || {
+        let target = create_host.get();
+        if !hosts().is_empty() && host().is_null() {
+            return "Select an enabled host.";
+        }
+        if shell() {
+            return "";
+        }
+        let id = create_preset.get();
+        let data = settings();
+        let preset = data["presets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| p["id"] == id);
+        if preset
+            .and_then(|p| p["hostId"].as_str())
+            .is_some_and(|h| !h.is_empty() && h != target)
+        {
+            return "This preset is restricted to another host. Change the host or preset.";
+        }
+        let provider = create_provider.get();
+        let transport = create_transport.get();
+        if transport == "chat" && !chat_supported(&provider) {
+            return "Structured chat is unavailable. Select Terminal.";
+        }
+        if policy().0 == "gated" {
+            if !(matches!(provider.as_str(), "codex" | "claude")
+                || provider == "antigravity" && transport == "chat")
+            {
+                return "This provider and transport do not support gated permissions.";
+            }
+            if preset.is_some_and(|p| {
+                p["command"].as_str().is_some_and(|cmd| {
+                    cmd != provider && !(provider == "antigravity" && cmd == "agy")
+                }) || p["args"].as_str().is_some_and(|args| {
+                    args.split_whitespace().any(|arg| {
+                        [
+                            "--dangerously",
+                            "--sandbox",
+                            "--ask-for-approval",
+                            "--permission-mode",
+                            "--settings",
+                            "--allowedTools",
+                            "--allowed-tools",
+                            "--disallowedTools",
+                            "--disallowed-tools",
+                            "-c",
+                        ]
+                        .iter()
+                        .any(|flag| arg.starts_with(flag))
+                    })
+                })
+            }) {
+                return "Gated permissions require a standard provider command and compatible arguments.";
+            }
+        }
+        ""
+    };
+    let fetch_capabilities = StoredValue::new_local(move || {
+        let item = host();
+        let route = match item["kind"].as_str() {
+            Some("local") => serde_json::json!({"kind":"local"}),
+            Some("ssh") => {
+                serde_json::json!({"kind":"ssh","target":item["target"],"port":item["port"].as_u64().unwrap_or(22)})
+            }
+            _ => serde_json::Value::Null,
+        };
+        capabilities.set(Vec::new());
         spawn_local(load_capability_reports(
             load_capabilities.clone(),
             capabilities,
             create_launch_id,
             create_launch_id.get_untracked(),
+            js_sys::JSON::parse(&route.to_string()).unwrap_or_default(),
         ));
-    };
+    });
+    let submit = Callback::new(move |()| {
+        if !create_open.get_untracked() {
+            return;
+        }
+        let issue = selection_issue();
+        if !issue.is_empty() {
+            problem.set(issue.into());
+            return;
+        }
+        if resume() && create_conversation.get_untracked().trim().is_empty() {
+            problem.set("Enter the conversation ID to resume.".into());
+            return;
+        }
+        if create_isolate.get_untracked()
+            && !worktree_ui::isolated_launch_ready(
+                &create_cwd.get_untracked(),
+                &create_base_ref.get_untracked(),
+                &create_slug.get_untracked(),
+            )
+        {
+            problem.set("Enter a repository, base ref and task slug.".into());
+            return;
+        }
+        let request = create_request(
+            &create_provider.get_untracked(),
+            &create_transport.get_untracked(),
+            &if shell() {
+                String::new()
+            } else {
+                create_roe.get_untracked()
+            },
+            &create_title.get_untracked(),
+            &if resume() {
+                String::new()
+            } else {
+                create_instructions.get_untracked()
+            },
+            &if resume() {
+                create_conversation.get_untracked()
+            } else {
+                String::new()
+            },
+            &create_cwd.get_untracked(),
+            &create_preset.get_untracked(),
+            &create_launch_id.get_untracked(),
+            create_isolate.get_untracked().then(|| {
+                (
+                    create_cwd.get_untracked(),
+                    create_base_ref.get_untracked(),
+                    create_slug.get_untracked(),
+                )
+            }),
+        );
+        if !create_host.get_untracked().is_empty() {
+            let _ = js_sys::Reflect::set(
+                &request,
+                &"hostId".into(),
+                &create_host.get_untracked().into(),
+            );
+        }
+        create_open.set(false);
+        submit_create(&create_session, request, on_created, status);
+    });
     let toggle = Callback::new(move |_| {
         let showing = create_open.get_untracked();
         create_open.set(!showing);
@@ -702,16 +916,57 @@ fn launch_form(
             regenerate_launch_id();
             capabilities.set(Vec::new());
             create_transport.set("terminal".into());
-            fetch_capabilities();
+            problem.set(String::new());
+            if create_host.get_untracked().is_empty() {
+                let selected = workspace_signal.and_then(|signal| {
+                    signal.with_untracked(|w| {
+                        w.selected_key()
+                            .and_then(|k| k.split_once('/'))
+                            .map(|x| x.0.to_owned())
+                    })
+                });
+                let available = hosts();
+                let choice = available
+                    .iter()
+                    .find(|h| h["id"].as_str() == selected.as_deref())
+                    .or_else(|| available.first());
+                create_host.set(
+                    choice
+                        .and_then(|h| h["id"].as_str())
+                        .unwrap_or_default()
+                        .to_owned(),
+                );
+            }
+            fetch_capabilities.with_value(|f| f());
         }
     });
     let form = view! {
-        <div class="create-session" hidden=move || !create_open.get()>
-            {let create = create_session.clone(); view! {
-            <select aria-label="Launch preset" prop:value=move || create_preset.get()
+        <form class="create-session" hidden=move || !create_open.get()
+            on:submit=move |event|{event.prevent_default();submit.run(());}
+            on:keydown=move |event: leptos::ev::KeyboardEvent| {
+                if event.key()=="Escape" && !event.is_composing(){event.prevent_default();create_open.set(false);}
+            }>
+            <label>"Session type"<select aria-label="Session type" prop:value=move || mode.get() on:change=move |event|{
+                let value=event_target_value(&event);
+                if value=="shell" {
+                    create_provider.set("terminal".into());create_transport.set("terminal".into());
+                    create_preset.set(String::new());create_roe.set(String::new());create_instructions.set(String::new());
+                } else if create_provider.get_untracked()=="terminal"{create_provider.set("codex".into());}
+                create_conversation.set(String::new());problem.set(String::new());mode.set(value);
+            }><option value="shell">"Shell"</option><option value="new">"New agent"</option><option value="resume">"Resume"</option></select></label>
+            <label hidden=move || hosts().is_empty()>"Execution host"<select aria-label="Execution host" prop:value=move || create_host.get() on:change=move |event|{
+                create_host.set(event_target_value(&event));create_transport.set("terminal".into());create_conversation.set(String::new());
+                regenerate_launch_id();fetch_capabilities.with_value(|f|f());
+            }>{move || hosts().into_iter().map(|h|view!{<option value=h["id"].as_str().unwrap_or_default().to_owned()>{h["name"].as_str().unwrap_or_default().to_owned()}</option>}).collect_view()}</select></label>
+            <label hidden=shell>"Launch preset"<select aria-label="Launch preset" prop:value=move || create_preset.get()
                 on:change=move |event| {
                     let preset_id = event_target_value(&event);
                     create_preset.set(preset_id.clone());
+                    create_roe.set(String::new());problem.set(String::new());
+                    if preset_id.is_empty(){
+                        create_provider.set("terminal".into());mode.set("shell".into());
+                        create_transport.set("terminal".into());create_instructions.set(String::new());create_cwd.set(String::new());create_conversation.set(String::new());
+                    }
                     // The deployed dialog seeds provider, cwd, and
                     // instructions from the selected preset; explicit
                     // user edits after the change still win at submit.
@@ -726,6 +981,7 @@ fn launch_form(
                     {
                         create_transport.set("terminal".into());
                         create_conversation.set(String::new());
+                        mode.set(if preset.provider=="terminal"{"shell"}else{"new"}.into());
                         create_provider.set(preset.provider);
                         create_cwd.set(preset.cwd);
                         create_instructions.set(preset.instructions);
@@ -742,15 +998,18 @@ fn launch_form(
                         view! { <option value=preset.id.clone()>{preset.label}</option> }
                     })
                     .collect_view()}
-            </select>
-            <select aria-label="Launch provider" prop:value=move || create_provider.get()
+            </select></label>
+            <label hidden=shell>"Provider"<select aria-label="Launch provider" prop:value=move || create_provider.get()
                 on:change=move |event| {
                     let provider = event_target_value(&event);
                     // An explicit change cannot carry another provider's command or chat mode.
                     create_preset.set(String::new());
                     create_conversation.set(String::new());
                     create_transport.set("terminal".into());
-                    create_provider.set(provider);
+                    if provider=="terminal" {
+                        mode.set("shell".into());create_roe.set(String::new());create_instructions.set(String::new());
+                    } else if shell(){mode.set("new".into());}
+                    problem.set(String::new());create_provider.set(provider);
                 }
             >
                 <option value="terminal">"Terminal (plain shell)"</option>
@@ -758,8 +1017,8 @@ fn launch_form(
                 <option value="claude">"Claude"</option>
                 <option value="antigravity">"Antigravity"</option>
                 <option value="opencode">"OpenCode"</option>
-            </select>
-            <select aria-label="Launch transport" prop:value=move || create_transport.get()
+            </select></label>
+            <label hidden=shell>"Transport"<select aria-label="Launch transport" prop:value=move || create_transport.get()
                 disabled=move || create_provider.get() == "terminal"
                 on:change=move |event| create_transport.set(event_target_value(&event))
             >
@@ -770,57 +1029,31 @@ fn launch_form(
                             || !chat_supported(&create_provider.get())
                     }
                 >"Structured chat"</option>
-            </select>
-            <select aria-label="Permissions profile"
+            </select></label>
+            <label hidden=shell>"Permissions"<select aria-label="Permissions profile" prop:value=move || create_roe.get()
                 on:change=move |event| create_roe.set(event_target_value(&event))
             >
-                <option value="">"Permissions: preset default"</option>
+                <option value="">"Use effective default"</option>
+                <option value="provider-default">"Provider defaults (unverified)"</option>
                 <option value="full">"Full permissions"</option>
                 <option value="gated">"Gated"</option>
-            </select>
-            <input type="text" aria-label="Session title" maxlength="100"
+            </select></label>
+            <label>"Session title"<input type="text" aria-label="Session title" maxlength="100"
                 placeholder="Title (optional)" prop:value=move || create_title.get()
-                on:input=move |event| create_title.set(event_target_value(&event)) />
-            <input type="text" aria-label="Starting instructions" maxlength="20000"
+                on:input=move |event| create_title.set(event_target_value(&event)) /></label>
+            <label hidden=move || shell() || resume()>"Starting instructions"<input type="text" aria-label="Starting instructions" maxlength="20000"
                 disabled=move || create_provider.get() == "terminal"
                 placeholder="Starting instructions (optional)" prop:value=move || create_instructions.get()
-                on:input=move |event| create_instructions.set(event_target_value(&event)) />
-            <input type="text" aria-label="Conversation ID to resume" maxlength="100"
+                on:input=move |event| create_instructions.set(event_target_value(&event)) /></label>
+            <label hidden=move || !resume()>"Conversation ID"<input type="text" aria-label="Conversation ID to resume" maxlength="100"
                 disabled=move || create_provider.get() == "terminal"
-                placeholder="Resume conversation ID (optional)" prop:value=move || create_conversation.get()
-                on:input=move |event| create_conversation.set(event_target_value(&event)) />
-            <input type="text" class="create-session-cwd" maxlength="4096"
+                placeholder="Conversation ID" required=resume prop:value=move || create_conversation.get()
+                on:input=move |event| create_conversation.set(event_target_value(&event)) /></label>
+            <label>"Working directory"<input type="text" class="create-session-cwd" maxlength="4096"
                 aria-label="Working directory for the new session" prop:value=move || create_cwd.get()
                 placeholder="Working directory, then Enter (for example /tmp)"
                 on:input=move |event| create_cwd.set(event_target_value(&event))
-                on:keydown=move |event: leptos::ev::KeyboardEvent| {
-                    if event.key() != "Enter" || !create_open.get_untracked()
-                         || (create_isolate.get_untracked() && !worktree_ui::isolated_launch_ready(
-                             &create_cwd.get_untracked(), &create_base_ref.get_untracked(), &create_slug.get_untracked(),
-                         )) {
-                        return;
-                    }
-                    event.prevent_default();
-                    create_open.set(false);
-                    submit_create(&create, create_request(
-                        &create_provider.get_untracked(),
-                        &create_transport.get_untracked(),
-                        &create_roe.get_untracked(),
-                        &create_title.get_untracked(),
-                        &create_instructions.get_untracked(),
-                        &create_conversation.get_untracked(),
-                        &create_cwd.get_untracked(),
-                        &create_preset.get_untracked(),
-                        &create_launch_id.get_untracked(),
-                        create_isolate.get_untracked().then(|| {
-                            (
-                                create_cwd.get_untracked(),
-                                create_base_ref.get_untracked(),
-                                create_slug.get_untracked(),
-                            )
-                        }),
-                    ), on_created, status);
-                } />
+                /></label>
             <label class="checkbox-label">
                 <input type="checkbox" aria-label="Isolate this task in a Git worktree"
                     checked=move || create_isolate.get()
@@ -1031,42 +1264,22 @@ fn launch_form(
                 {move || (!create_worktree_notice.get().is_empty()).then(|| view! {
                     <p role="alert">{create_worktree_notice}</p>
                 })}
-            })}}}
-            <button type="button" on:click={
-                let create = create_session.clone();
-                move |_| {
-                    // The command returns the new name; selecting it is what
-                    // makes the terminal effect open the view.
-                    create_open.set(false);
-                    submit_create(&create, create_request(
-                        &create_provider.get_untracked(),
-                        &create_transport.get_untracked(),
-                        &create_roe.get_untracked(),
-                        &create_title.get_untracked(),
-                        &create_instructions.get_untracked(),
-                        &create_conversation.get_untracked(),
-                        &create_cwd.get_untracked(),
-                        &create_preset.get_untracked(),
-                        &create_launch_id.get_untracked(),
-                        create_isolate.get_untracked().then(|| {
-                            (
-                                create_cwd.get_untracked(),
-                                create_base_ref.get_untracked(),
-                                create_slug.get_untracked(),
-                            )
-                        }),
-                    ), on_created, status);
-                }
-            }
-            disabled=move || {
-                create_isolate.get()
-                    && !worktree_ui::isolated_launch_ready(
-                        &create_cwd.get(),
-                        &create_base_ref.get(),
-                        &create_slug.get(),
-                    )
-            }>"Start"</button>
-        </div>
+            })}
+            <div class="launch-summary" role="status">{move || {
+                let selected=host();
+                let name=selected["name"].as_str().unwrap_or("Current host");
+                let path=create_cwd.get();
+                let path=if path.is_empty(){"host default directory"}else{path.as_str()};
+                let tree=if create_isolate.get(){"isolated worktree"}else{"shared directory"};
+                if shell(){return format!("{name} · {path} · Shell · {tree}")}
+                let (permission,source)=policy();
+                let label=match permission.as_str(){"full"=>"Full permissions","gated"=>"Gated",_=>"Provider defaults (unverified)"};
+                format!("{name} · {path} · {} / {} · {tree} · {label} ({source})",create_provider.get(),create_transport.get())
+            }}</div>
+            <p role="alert" hidden=move || selection_issue().is_empty() && problem.get().is_empty()>{move || if selection_issue().is_empty(){problem.get()}else{selection_issue().into()}}</p>
+            <button type="button" on:click=move |_|create_open.set(false)>"Cancel"</button>
+            <button type="submit" disabled=move || !selection_issue().is_empty()>"Start"</button>
+        </form>
     };
     (toggle, form)
 }

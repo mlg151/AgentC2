@@ -926,3 +926,50 @@ fn configure_interrupts_on_objective_change_and_retires_route_changes() {
     assert!(engine.configure(&bad).is_err());
     assert_eq!(engine.config()["hostId"], json!("beta"));
 }
+
+#[test]
+fn reviewed_bulk_decision_excludes_new_arrivals_and_rejects_stale_clients() {
+    let dir = TempDir::new().unwrap();
+    let (mut engine, executor) = engine_with_exec(&dir);
+    engine.submit_directive(
+        &directive("a", "unit.send", json!({"text":"a"})),
+        "1",
+        "commander",
+    );
+    let view = engine.review_state();
+    let reviewed = engine.pending_directives();
+    engine.submit_directive(
+        &directive("b", "unit.send", json!({"text":"b"})),
+        "2",
+        "commander",
+    );
+    assert!(
+        engine
+            .decide_reviewed(
+                "approve",
+                &reviewed,
+                view["revision"].as_str().unwrap(),
+                true
+            )
+            .is_err()
+    );
+    let revision = engine.review_state()["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        engine
+            .decide_reviewed("approve", &reviewed, &revision, true)
+            .is_err()
+    );
+    engine
+        .decide_reviewed("deny", &reviewed, &revision, false)
+        .unwrap();
+    assert_eq!(engine.pending_directives().len(), 1);
+    assert!(executor.calls.lock().unwrap().is_empty());
+    assert!(
+        engine
+            .decide_reviewed("approve", &reviewed, &revision, false)
+            .is_err()
+    );
+}

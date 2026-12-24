@@ -1,6 +1,6 @@
 {
   "name": "agentc2",
-  "version": "0.5.7",
+  "version": "1.0.0",
   "private": true,
   "description": "Desktop SSH manager for Codex, Claude, and Antigravity CLI sessions",
   "scripts": {

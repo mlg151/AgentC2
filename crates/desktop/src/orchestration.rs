@@ -2,7 +2,9 @@
 //! engines behind the preview's IPC. Engine state stays in an explicitly
 //! separate preview directory so a sandbox can never clobber an in-flight
 //! operator store. Live SPECOPS host access is opt-in through an explicitly
-//! writable workspace; CENTCOM remains preview-only.
+//! writable workspace. The installed workspace uses a shared live commander.
+
+mod live;
 
 use agentc2_core::centcom::{
     AutomationAdapter, CentcomEngine, DirectiveExecutor, DirectiveFailure, default_operations,
@@ -472,6 +474,8 @@ fn import_recovery(centcom_base: &Path, specops_base: &Path, source: &Path) -> R
 /// The two orchestration engines the preview serves, opened from an isolated
 /// preview directory so they never write a deployed operator store.
 pub struct Orchestration {
+    registry: live::Registry,
+    live: Option<Arc<LiveSpecopsHost>>,
     pub centcom: Mutex<CentcomEngine>,
     pub specops: Mutex<SpecopsEngine>,
     /// Held for the store's lifetime: an exclusive platform file lock on
@@ -512,7 +516,19 @@ impl Orchestration {
         recovery: Option<&Path>,
         deployed: bool,
     ) -> Result<Self, String> {
-        let base = Self::preview_directory(home);
+        let live = workspace
+            .as_ref()
+            .filter(|_| deployed)
+            .map(|store| Arc::new(LiveSpecopsHost::new(store.clone())));
+        let base = if let Some(host) = live.as_ref() {
+            host.store
+                .path()
+                .parent()
+                .ok_or("Missing workspace directory")?
+                .to_path_buf()
+        } else {
+            Self::preview_directory(home)
+        };
         let specops_base = if deployed {
             workspace.as_ref().map_or_else(
                 || base.join("specops"),
@@ -523,7 +539,7 @@ impl Orchestration {
         };
         std::fs::create_dir_all(&base).map_err(|error| format!("preview directory: {error}"))?;
         #[cfg(unix)]
-        {
+        if live.is_none() {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))
                 .map_err(|error| format!("preview directory permissions: {error}"))?;
@@ -536,7 +552,11 @@ impl Orchestration {
             options.mode(0o600);
         }
         let owner = options
-            .open(base.join("owner.lock"))
+            .open(base.join(if live.is_some() {
+                "centcom-owner.lock"
+            } else {
+                "owner.lock"
+            }))
             .map_err(|error| format!("preview owner lock: {error}"))?;
         // Fail closed while any other live instance owns this store: a
         // staged approval is only durable under a single writer.
@@ -549,18 +569,40 @@ impl Orchestration {
         if let Some(source) = recovery {
             import_recovery(&base, &specops_base, source)?;
         }
-        let centcom = CentcomEngine::open_with(
-            base.join("centcom"),
-            default_operations(),
-            Some(Box::new(PreviewExecutor)),
-            Some(Box::new(PreviewAutomations)),
-        )?;
+        let registry = live::Registry::default();
+        let centcom = if live.is_some() {
+            let mut operations = default_operations();
+            for op in &mut operations {
+                if !matches!(
+                    op.operation,
+                    "units.list" | "unit.inspect" | "hosts.inspect" | "unit.send"
+                ) {
+                    op.available = false;
+                    op.unavailable_reason = Some("No live adapter for this operation");
+                }
+            }
+            CentcomEngine::open_with(
+                base.join("centcom"),
+                operations,
+                Some(Box::new(live::Fleet(registry.clone()))),
+                Some(Box::new(live::Triggers(base.join("centcom/centcom.json")))),
+            )?
+        } else {
+            CentcomEngine::open_with(
+                base.join("centcom"),
+                default_operations(),
+                Some(Box::new(PreviewExecutor)),
+                Some(Box::new(PreviewAutomations)),
+            )?
+        };
         let host: Arc<dyn SpecopsHost> = match workspace {
             Some(store) => Arc::new(LiveSpecopsHost::new(store)),
             None => Arc::new(PreviewHost),
         };
         let specops = SpecopsEngine::open(&specops_base, host)?;
         Ok(Self {
+            live,
+            registry,
             centcom: Mutex::new(centcom),
             specops: Mutex::new(specops),
             _owner: owner,
@@ -909,4 +951,121 @@ mod tests {
         std::fs::remove_dir_all(&home).ok();
         std::fs::remove_dir_all(&source).ok();
     }
+}
+
+#[cfg(test)]
+mod commander_contract_tests {
+    use super::*;
+    #[test]
+    fn normal_workspace_uses_a_durable_commander_and_automation_readback() {
+        let home = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(WorkspaceStore::open(&home.path().join("live/workspace.json")).unwrap());
+        let service =
+            Orchestration::open_with_workspace_and_recovery(home.path(), Some(store), None, true)
+                .unwrap();
+        let mut engine = service.centcom.lock().unwrap();
+        assert_eq!(engine.directory(), home.path().join("live/centcom"));
+        engine.save().unwrap();
+        let result = engine.propose_automation(
+            &json!({"kind":"centcom_trigger","id":"fixture","title":"Longer cooldown","rationale":"Limit automatic wakeups","payload":{"cooldownSeconds":120}}),
+            "test",
+        );
+        assert_eq!(result["status"], "proposed", "{result}");
+        engine
+            .decide_automation(result["id"].as_str().unwrap(), "apply")
+            .unwrap();
+        assert_eq!(engine.config()["triggers"]["cooldownSeconds"], 120);
+        let disk: Value =
+            serde_json::from_slice(&std::fs::read(engine.state_file()).unwrap()).unwrap();
+        assert_eq!(disk["config"]["triggers"]["cooldownSeconds"], 120);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn live_commander_reads_and_sends_only_approved_input() {
+    use agentc2_core::companion_gateway::Terminals;
+    use std::process::Command;
+    const CHILD: &str = "AGENTC2_C2_TMUX_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let scratch = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "orchestration::live_commander_reads_and_sends_only_approved_input",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("TMUX_TMPDIR", scratch.path())
+            .env("HOME", scratch.path())
+            .env_remove("TMUX")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let home = std::env::home_dir().unwrap();
+    let store = Arc::new(WorkspaceStore::open(&home.join("live/workspace.json")).unwrap());
+    let mut settings = store.document().unwrap()["settings"].clone();
+    settings["hosts"] = json!([{"id":"local","kind":"local","target":"localhost","name":"Local fixture","port":22,"enabled":true,"autoForward":false}]);
+    store.save_settings(&settings).unwrap();
+    let service =
+        Orchestration::open_with_workspace_and_recovery(&home, Some(store.clone()), None, true)
+            .unwrap();
+    let registry = Terminals::new(
+        store,
+        home.clone(),
+        |_, _| unreachable!(),
+        |_, _, _| unreachable!(),
+        |_, _, _| unreachable!(),
+        |_, _| unreachable!(),
+    );
+    service.attach_terminals(registry).unwrap();
+    let tmux = |args: &[&str]| {
+        let result = Command::new("tmux").args(args).output().unwrap();
+        assert!(
+            result.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8_lossy(&result.stdout).to_string()
+    };
+    const NAME: &str = "hq-123456789abc";
+    tmux(&["-f", "/dev/null", "new-session", "-d", "-s", NAME, "cat"]);
+    struct Cleanup;
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = Command::new("tmux")
+                .args(["kill-session", "-t", NAME])
+                .status();
+        }
+    }
+    let _cleanup = Cleanup;
+    tmux(&["set-option", "-t", NAME, "@hq_provider", "terminal"]);
+    let mut engine = service.centcom.lock().unwrap();
+    let result = engine.run_query(&json!({"id":"inventory","kind":"units.list"}), "read");
+    assert_eq!(result["status"], "ok", "{result}");
+    assert!(result.to_string().contains(NAME), "{result}");
+    for (id, decision, text) in [("a", "deny", "DENIED"), ("b", "approve", "ACCEPTED")] {
+        let result=engine.submit_directive(&json!({"id":id,"kind":"agentc2.action","params":{"operation":"unit.send","input":{"key":format!("local/tmux:{NAME}"),"text":text}}}),id,"commander");
+        assert_eq!(result["status"], "pending", "{result}");
+        let revision = engine.review_state()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        engine
+            .decide_reviewed(
+                decision,
+                &[result["id"].as_str().unwrap().to_owned()],
+                &revision,
+                false,
+            )
+            .unwrap();
+    }
+    let pane = tmux(&["capture-pane", "-p", "-t", NAME]);
+    assert!(
+        pane.contains("ACCEPTED") && !pane.contains("DENIED"),
+        "{pane:?}"
+    );
 }
