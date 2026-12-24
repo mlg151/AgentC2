@@ -1,11 +1,11 @@
 //! Exact `chatFiles` bundle and `sourceDigest` of the deployed v1 helper.
 //!
-//! `electron/chat_remote.py` hashes the current bundle as the SHA-256 of
+//! `workers/chat_remote.py` hashes the current bundle as the SHA-256 of
 //! `json.dumps(files, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`
 //! encoded as UTF-8, so the digest is stable across key order and whitespace.
 //! The compatibility harness sends that digest with this bundle; the frozen
 //! copies in `tests/fixtures/chat-worker-v1` record what was deployed, so an
-//! ambient edit under `electron/` cannot make the harness agree with itself.
+//! ambient edit under `workers/` cannot make the harness agree with itself.
 
 pub const FILES: [&str; 16] = [
     "chat_adapters.py",

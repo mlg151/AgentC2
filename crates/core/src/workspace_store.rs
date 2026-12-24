@@ -317,6 +317,22 @@ impl WorkspaceStore {
             .map_err(|_| io::Error::other("Workspace store lock poisoned"))
     }
 
+    /// Existing v1 files predate onboarding and are considered already set up.
+    /// Only an explicit `false` on a newly created file requests the wizard.
+    pub fn onboarding_required(&self) -> io::Result<bool> {
+        self.state
+            .lock()
+            .map(|state| state.document.get("onboardingComplete") == Some(&Value::Bool(false)))
+            .map_err(|_| io::Error::other("Workspace store lock poisoned"))
+    }
+
+    pub fn complete_onboarding(&self) -> io::Result<()> {
+        self.commit(|document| {
+            document["onboardingComplete"] = json!(true);
+            Ok(())
+        })
+    }
+
     pub(crate) fn configured_hosts(&self) -> io::Result<Vec<Value>> {
         let state = self
             .state
@@ -527,6 +543,9 @@ impl WorkspaceStore {
         validate_settings(settings)?;
         self.commit(|document| {
             document["settings"] = settings.clone();
+            if document.get("onboardingComplete").is_some() {
+                document["onboardingComplete"] = json!(true);
+            }
             Ok(())
         })
     }
@@ -1019,6 +1038,9 @@ impl WorkspaceStore {
             }
             retain_cached_units_for_settings(document, Some(previous), Some(settings));
             document["settings"] = settings.clone();
+            if document.get("onboardingComplete").is_some() {
+                document["onboardingComplete"] = json!(true);
+            }
             Ok(())
         })
     }
@@ -1909,6 +1931,7 @@ fn default_document() -> io::Result<Value> {
         .map(|elapsed| elapsed.as_millis() as i64)
         .unwrap_or(0);
     Ok(json!({
+        "onboardingComplete": false,
         "settings": {
             "hosts": [{
                 "id": "default",
@@ -3483,40 +3506,6 @@ mod tests {
             assert_eq!(store.exercise_records().unwrap(), expected);
             assert_eq!(std::fs::read(&primary).unwrap(), original[0]);
             assert_eq!(std::fs::read(&backup).unwrap(), original[1]);
-        }
-        // Optional release acceptance uses the exact shipped JS reader and
-        // actions without adding a network or Node dependency to Cargo tests.
-        if let Some(source) = std::env::var_os("AGENTC2_V1_ELECTRON_SOURCE") {
-            for snapshot in [&primary, &backup] {
-                let old_home = tempfile::tempdir().unwrap();
-                std::fs::copy(snapshot, old_home.path().join("workspace.json")).unwrap();
-                for sidecar in [EXERCISE_MARKER, EXERCISE_JOURNAL] {
-                    std::fs::copy(home.path().join(sidecar), old_home.path().join(sidecar))
-                        .unwrap();
-                }
-                let result = std::process::Command::new("node").args(["-e", r#"
-const assert = require('node:assert/strict');
-const path = require('node:path');
-const [source, home] = process.argv.slice(1);
-const store = new (require(path.join(source, 'config.cjs')).Store)(home);
-let calls = 0;
-const old = require(path.join(source, 'exercises.cjs')).createExercises({
-  store, createSession: () => calls++, runRemote: () => calls++
-});
-(async () => {
-  assert.deepEqual(old.list(), []);
-  for (const [i, invoke] of [id => old.launch(id), id => old.inspect(id, 'c'.repeat(32), true), id => old.promote(id, 'c'.repeat(32), 'd'.repeat(64))].entries()) {
-    await assert.rejects(invoke((i + 1).toString(16).padStart(32, '0')), /Exercise is unavailable/);
-  }
-  assert.equal(calls, 0);
-})().catch(error => { console.error(error); process.exitCode = 1; });
-"#]).arg(&source).arg(old_home.path()).status().unwrap();
-                assert!(
-                    result.success(),
-                    "shipped reader must refuse {}",
-                    snapshot.display()
-                );
-            }
         }
         let mut legacy: Value = serde_json::from_slice(&original[1]).unwrap();
         let deployed = json!({"version": 1, "id":"f".repeat(32), "hostId":"local", "title":"Saved Electron exercise", "state":"running", "contestants":[{"id":"e".repeat(32),"state":"launched","markedComplete":true,"evidence":{"revision":"d".repeat(64),"test":null}}]});

@@ -9,6 +9,8 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/terminal.js");
     println!("cargo:rerun-if-changed=ui/remote.js");
     println!("cargo:rerun-if-changed=ui/updates.js");
+    println!("cargo:rerun-if-changed=ui/project_inspector.js");
+    println!("cargo:rerun-if-changed=ui/onboarding.js");
     println!("cargo:rerun-if-changed=companion-dist");
     #[cfg(feature = "preview")]
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
@@ -32,6 +34,7 @@ fn main() {
             "loop_tool",
             "exercise_tool",
             "terminal_inventory",
+            "telemetry_snapshot",
             "terminal_attach",
             "terminal_focus",
             "terminal_detach",
@@ -42,6 +45,11 @@ fn main() {
             "terminal_interrupt",
             "terminal_rename",
             "terminal_previews",
+            "inspect_project",
+            "save_project_file",
+            "onboarding_discover",
+            "onboarding_verify",
+            "onboarding_complete",
             "overwatch_undock",
             "overwatch_dock",
             "chat_snapshot",
@@ -84,11 +92,17 @@ fn main() {
             "specops_list",
             "specops_launch",
             "specops_control",
+            "mission_board_snapshot",
+            "mission_board_launch",
             "specops_configure",
             "worktree_list",
             "worktree_files",
             "worktree_detail",
+            "worktree_hunk",
             "worktree_artifact",
+            "worktree_checkpoints",
+            "worktree_checkpoint_create",
+            "worktree_checkpoint_restore",
             "peer_sync_configure",
             "peer_sync_pair",
             "peer_sync_connect",

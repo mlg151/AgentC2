@@ -10,7 +10,9 @@ use agentc2_core::workspace_store::{
 
 /// Restore the selected execution host from saved settings. The layout yields
 /// a host ID only. The SSH target and port always come from the enabled host.
-pub(super) fn startup_ssh(workspace: &WorkspaceSnapshot) -> Option<(String, u16)> {
+pub(super) fn startup_host(
+    workspace: &WorkspaceSnapshot,
+) -> (Option<String>, Option<(String, u16)>) {
     let focused = if workspace.situation["focusedPane"] == "target" {
         &workspace.situation["targetKey"]
     } else {
@@ -21,19 +23,37 @@ pub(super) fn startup_ssh(workspace: &WorkspaceSnapshot) -> Option<(String, u16)
         .or(workspace.selected_key.as_deref())
         .and_then(|key| key.split_once('/'))
         .map(|(host, _)| host);
-    let mut enabled = workspace.settings["hosts"]
-        .as_array()?
-        .iter()
-        .filter(|host| host["enabled"] == true);
-    let host = selected_host
+    let Some(hosts) = workspace.settings["hosts"].as_array() else {
+        return (None, None);
+    };
+    let mut enabled = hosts.iter().filter(|host| host["enabled"] == true);
+    let Some(host) = selected_host
         .and_then(|id| enabled.clone().find(|host| host["id"] == id))
-        .or_else(|| enabled.next())?;
+        .or_else(|| enabled.next())
+    else {
+        return (None, None);
+    };
+    let Some(id) = host["id"].as_str().map(str::to_owned) else {
+        return (None, None);
+    };
     if host["kind"] == "local" {
-        return None;
+        return (Some(id), None);
     }
-    let target = host["target"].as_str()?;
-    let port = host_port(host.get("port"))?;
-    agentc2_core::terminal::valid_ssh_target(target, port).then(|| (target.to_owned(), port))
+    let Some(target) = host["target"].as_str() else {
+        return (None, None);
+    };
+    let Some(port) = host_port(host.get("port")) else {
+        return (None, None);
+    };
+    if !agentc2_core::terminal::valid_ssh_target(target, port) {
+        return (None, None);
+    }
+    (Some(id), Some((target.to_owned(), port)))
+}
+
+#[cfg(test)]
+pub(super) fn startup_ssh(workspace: &WorkspaceSnapshot) -> Option<(String, u16)> {
+    startup_host(workspace).1
 }
 
 #[cfg(test)]
@@ -44,6 +64,13 @@ fn startup_ssh_uses_enabled_settings_for_the_restored_pane() {
     let mut snapshot =
         WorkspaceSnapshot::parse(include_bytes!("../../../tests/fixtures/workspace-v1.json"))
             .unwrap();
+    assert_eq!(
+        startup_host(&snapshot),
+        (
+            Some("primary".into()),
+            Some(("fixture@not-a-real-host".into(), 2222))
+        )
+    );
     assert_eq!(
         startup_ssh(&snapshot),
         Some(("fixture@not-a-real-host".into(), 2222))

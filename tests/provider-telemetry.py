@@ -14,7 +14,7 @@ import unittest
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("provider_telemetry", ROOT / "electron" / "provider_telemetry.py")
+spec = importlib.util.spec_from_file_location("provider_telemetry", ROOT / "workers" / "provider_telemetry.py")
 telemetry = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(telemetry)
 
@@ -86,7 +86,7 @@ class ProviderTelemetry(unittest.TestCase):
 
     def test_hook_events_are_minimal_and_deduplicated(self):
         script = self.home / "hook.py"
-        shutil.copy2(ROOT / "electron" / "session-hook.py", script)
+        shutil.copy2(ROOT / "workers" / "session-hook.py", script)
         session, prompt = str(uuid.uuid4()), str(uuid.uuid4())
         payload = {"session_id": session, "prompt_id": prompt, "hook_event_name": "Stop", "last_assistant_message": "private response text"}
         for _ in range(2):

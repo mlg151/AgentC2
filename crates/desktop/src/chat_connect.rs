@@ -49,13 +49,13 @@ fn helper() -> &'static str {
     static HELPER: OnceLock<String> = OnceLock::new();
     HELPER.get_or_init(|| {
         agentc2_host::chat_remote::helper_source(
-            include_str!("../../../electron/chat_remote.py"),
-            include_str!("../../../electron/remote.py"),
+            include_str!("../../../workers/chat_remote.py"),
+            include_str!("../../../workers/remote.py"),
         )
     })
 }
 
-/// The deployed v1 worker bundle, embedded at build time from `electron/` so
+/// The deployed v1 worker bundle, embedded at build time from `workers/` so
 /// the app offers exactly the worker it would run. Cached once per process.
 pub(crate) fn worker_bundle() -> &'static BTreeMap<String, String> {
     static BUNDLE: OnceLock<BTreeMap<String, String>> = OnceLock::new();
@@ -63,67 +63,67 @@ pub(crate) fn worker_bundle() -> &'static BTreeMap<String, String> {
         let mut files = BTreeMap::new();
         files.insert(
             "chat_worker.py".to_string(),
-            include_str!("../../../electron/chat_worker.py").to_string(),
+            include_str!("../../../workers/chat_worker.py").to_string(),
         );
         files.insert(
             "chat_runtime.py".to_string(),
-            include_str!("../../../electron/chat_runtime.py").to_string(),
+            include_str!("../../../workers/chat_runtime.py").to_string(),
         );
         files.insert(
             "chat_protocol.py".to_string(),
-            include_str!("../../../electron/chat_protocol.py").to_string(),
+            include_str!("../../../workers/chat_protocol.py").to_string(),
         );
         files.insert(
             "chat_journal.py".to_string(),
-            include_str!("../../../electron/chat_journal.py").to_string(),
+            include_str!("../../../workers/chat_journal.py").to_string(),
         );
         files.insert(
             "chat_adapters.py".to_string(),
-            include_str!("../../../electron/chat_adapters.py").to_string(),
+            include_str!("../../../workers/chat_adapters.py").to_string(),
         );
         files.insert(
             "chat-protocol.json".to_string(),
-            include_str!("../../../electron/chat-protocol.json").to_string(),
+            include_str!("../../../workers/chat-protocol.json").to_string(),
         );
         files.insert(
             "chat_format.py".to_string(),
-            include_str!("../../../electron/chat_format.py").to_string(),
+            include_str!("../../../workers/chat_format.py").to_string(),
         );
         files.insert(
             "chat_codex.py".to_string(),
-            include_str!("../../../electron/chat_codex.py").to_string(),
+            include_str!("../../../workers/chat_codex.py").to_string(),
         );
         files.insert(
             "chat_codex_schema.py".to_string(),
-            include_str!("../../../electron/chat_codex_schema.py").to_string(),
+            include_str!("../../../workers/chat_codex_schema.py").to_string(),
         );
         files.insert(
             "chat-codex-schema.json".to_string(),
-            include_str!("../../../electron/chat-codex-schema.json").to_string(),
+            include_str!("../../../workers/chat-codex-schema.json").to_string(),
         );
         files.insert(
             "chat_antigravity.py".to_string(),
-            include_str!("../../../electron/chat_antigravity.py").to_string(),
+            include_str!("../../../workers/chat_antigravity.py").to_string(),
         );
         files.insert(
             "chat_antigravity_cli.py".to_string(),
-            include_str!("../../../electron/chat_antigravity_cli.py").to_string(),
+            include_str!("../../../workers/chat_antigravity_cli.py").to_string(),
         );
         files.insert(
             "chat_claude.py".to_string(),
-            include_str!("../../../electron/chat_claude.py").to_string(),
+            include_str!("../../../workers/chat_claude.py").to_string(),
         );
         files.insert(
             "chat_claude_history.py".to_string(),
-            include_str!("../../../electron/chat_claude_history.py").to_string(),
+            include_str!("../../../workers/chat_claude_history.py").to_string(),
         );
         files.insert(
             "chat_launcher.py".to_string(),
-            include_str!("../../../electron/chat_launcher.py").to_string(),
+            include_str!("../../../workers/chat_launcher.py").to_string(),
         );
         files.insert(
             "chat_opencode.py".to_string(),
-            include_str!("../../../electron/chat_opencode.py").to_string(),
+            include_str!("../../../workers/chat_opencode.py").to_string(),
         );
         files
     })
@@ -147,7 +147,7 @@ pub(crate) fn worker_digest() -> &'static str {
 /// worker `chat_worker_connect` already established. `timeout` bounds the whole
 /// exchange. This compiles on every desktop OS: SSH reaches a Linux worker from
 /// any desktop, while the local worker's directory, socket, and lifecycle are
-/// the deployed Linux ones, so a local request is refused off Linux.
+/// the deployed Linux ones; Windows uses the default WSL distribution.
 fn chat_request(
     host: &ChatHost,
     request: Value,
@@ -168,13 +168,75 @@ fn chat_request(
                 .map_err(|error| error.to_string())?
         }
         ChatHost::Local => {
-            let local = cfg!(target_os = "linux")
-                .then(|| agentc2_host::chat_remote::local_invocation(&payload, helper()));
-            local.ok_or_else(|| "The local persistent chat worker requires Linux".to_string())?
+            let local = if cfg!(target_os = "linux") {
+                Some(agentc2_host::chat_remote::local_invocation(
+                    &payload,
+                    helper(),
+                ))
+            } else if cfg!(windows) {
+                Some(agentc2_host::chat_remote::local_invocation_with_wsl(
+                    &payload,
+                    helper(),
+                ))
+            } else {
+                None
+            };
+            local.ok_or_else(|| {
+                "The local persistent chat worker requires Linux or Windows WSL".to_string()
+            })?
         }
     };
     agentc2_host::chat_remote::run(&invocation, timeout, "Chat worker request failed", |_| {})
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+fn usage_history_reply<F>(first: &Value, fetch: F) -> Result<Value, String>
+where
+    F: FnMut(i64, u16) -> Result<Value, String>,
+{
+    agentc2_host::telemetry::chat_usage_history(first, fetch)
+}
+
+/// Reduce bounded worker journal pages to metadata-only usage samples. The
+/// blocking helper exchange stays on the caller's blocking thread.
+pub(super) fn usage_history_with_timeout(
+    host: ChatHost,
+    session_id: String,
+    timeout: Duration,
+) -> Result<Value, String> {
+    if !agentc2_host::chat_protocol::session_id(&session_id) {
+        return Err("Invalid chat session ID".into());
+    }
+    match host {
+        ChatHost::Ssh { target, port } => {
+            agentc2_host::telemetry_remote::chat_history_with_timeout(
+                &target,
+                port,
+                &session_id,
+                timeout,
+            )
+        }
+        ChatHost::Local => {
+            #[cfg(target_os = "linux")]
+            {
+                let root = local_worker_root()
+                    .ok_or_else(|| "Cannot locate the local worker directory".to_string())?;
+                agentc2_host::telemetry_remote::chat_history_in_process(&root, &session_id, timeout)
+            }
+            #[cfg(windows)]
+            {
+                agentc2_host::telemetry_remote::local_chat_history_with_timeout(
+                    &session_id,
+                    timeout,
+                )
+            }
+            #[cfg(not(any(target_os = "linux", windows)))]
+            {
+                Err("The local persistent chat worker requires Linux or Windows WSL".to_string())
+            }
+        }
+    }
 }
 
 /// Run one chat request off the async executor: the helper exchange blocks on
@@ -395,21 +457,14 @@ pub(super) struct WorkerChatBackend {
     bootstrapped: AtomicBool,
 }
 
-/// The persistent local worker needs Linux. Other platforms still build this
-/// module for the SSH path, so the local arms report this instead of the
-/// Linux-only `agentc2_host::worker` surface.
-#[cfg(not(target_os = "linux"))]
+/// Other platforms still build this module for the SSH path, so the local arms
+/// report this instead of the Linux-only `agentc2_host::worker` surface.
+#[cfg(not(any(target_os = "linux", windows)))]
 fn local_unavailable() -> io::Error {
-    io::Error::other("The local persistent chat worker requires Linux")
+    io::Error::other("The local persistent chat worker requires Linux or Windows WSL")
 }
 
 impl WorkerChatBackend {
-    /// Non-Linux: there is no persistent local worker to establish.
-    #[cfg(not(target_os = "linux"))]
-    async fn established_local(&self) -> io::Result<PathBuf> {
-        Err(local_unavailable())
-    }
-
     pub(super) fn new(host: ChatHost) -> Arc<Self> {
         Arc::new(Self {
             host,
@@ -492,7 +547,12 @@ impl ChatBackend for WorkerChatBackend {
                     })
                     .await
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(windows)]
+                ChatHost::Local => {
+                    self.exchange(json!({"protocolVersion": 1, "action": "capabilities"}))
+                        .await
+                }
+                #[cfg(not(any(target_os = "linux", windows)))]
                 ChatHost::Local => Err(local_unavailable()),
                 ChatHost::Ssh { .. } => {
                     self.exchange(json!({"protocolVersion": 1, "action": "capabilities"}))
@@ -507,7 +567,12 @@ impl ChatBackend for WorkerChatBackend {
             match &self.host {
                 #[cfg(target_os = "linux")]
                 ChatHost::Local => self.local_call(Read::List).await,
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(windows)]
+                ChatHost::Local => {
+                    self.exchange(json!({"protocolVersion": 1, "action": "list"}))
+                        .await
+                }
+                #[cfg(not(any(target_os = "linux", windows)))]
                 ChatHost::Local => Err(local_unavailable()),
                 ChatHost::Ssh { .. } => {
                     self.exchange(json!({"protocolVersion": 1, "action": "list"}))
@@ -535,7 +600,18 @@ impl ChatBackend for WorkerChatBackend {
                     })
                     .await
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(windows)]
+                ChatHost::Local => {
+                    self.exchange(json!({
+                        "protocolVersion": 1,
+                        "action": "history",
+                        "sessionId": session_id,
+                        "after": after,
+                        "limit": limit,
+                    }))
+                    .await
+                }
+                #[cfg(not(any(target_os = "linux", windows)))]
                 ChatHost::Local => Err(local_unavailable()),
                 ChatHost::Ssh { .. } => {
                     self.exchange(json!({
@@ -573,7 +649,18 @@ impl ChatBackend for WorkerChatBackend {
                     })
                     .await
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(windows)]
+                ChatHost::Local => {
+                    self.exchange(json!({
+                        "protocolVersion": 1,
+                        "action": "rename",
+                        "sessionId": session_id,
+                        "managedName": managed_name,
+                        "title": title,
+                    }))
+                    .await
+                }
+                #[cfg(not(any(target_os = "linux", windows)))]
                 ChatHost::Local => Err(local_unavailable()),
                 ChatHost::Ssh { .. } => {
                     self.exchange(json!({
@@ -598,7 +685,14 @@ impl ChatBackend for WorkerChatBackend {
             match &self.host {
                 #[cfg(target_os = "linux")]
                 ChatHost::Local => self.local_submit(&command).await,
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(windows)]
+                ChatHost::Local => {
+                    self.exchange(
+                        json!({"protocolVersion": 1, "action": "command", "command": command}),
+                    )
+                    .await
+                }
+                #[cfg(not(any(target_os = "linux", windows)))]
                 ChatHost::Local => Err(local_unavailable()),
                 ChatHost::Ssh { .. } => {
                     self.exchange(
@@ -624,7 +718,14 @@ impl ChatBackend for WorkerChatBackend {
                     })
                     .await
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(windows)]
+                ChatHost::Local => {
+                    self.exchange(
+                        json!({"protocolVersion": 1, "action": "receipt", "commandId": command_id}),
+                    )
+                    .await
+                }
+                #[cfg(not(any(target_os = "linux", windows)))]
                 ChatHost::Local => Err(local_unavailable()),
                 ChatHost::Ssh { .. } => {
                     self.exchange(
@@ -650,7 +751,14 @@ impl ChatBackend for WorkerChatBackend {
                     })
                     .await
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(windows)]
+                ChatHost::Local => {
+                    self.exchange(
+                        json!({"protocolVersion": 1, "action": "prune", "sessionId": session_id}),
+                    )
+                    .await
+                }
+                #[cfg(not(any(target_os = "linux", windows)))]
                 ChatHost::Local => Err(local_unavailable()),
                 ChatHost::Ssh { .. } => {
                     self.exchange(
@@ -666,6 +774,56 @@ impl ChatBackend for WorkerChatBackend {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_history_collects_bounded_ranges_without_transcript_text() {
+        let first =
+            json!({"latestCursor": 2, "session": {"provider": "codex", "model": "fixture-model"}});
+        let reply = usage_history_reply(&first, |after, limit| {
+            assert_eq!(after, 0);
+            assert_eq!(limit, 100);
+            Ok::<_, String>(json!({
+                "events": [
+                    {"type":"message.completed", "sequence":1, "data":{"text":"secret prompt"}},
+                    {"type":"usage.updated", "sequence":1, "timestamp":"2026-01-01T00:00:00Z",
+                     "data":{"inputTokens":5, "outputTokens":2, "totalTokens":7, "costUsd":0.1}},
+                    {"type":"usage.updated", "sequence":2, "timestamp":"2026-01-02T00:00:00Z",
+                     "data":{"inputTokens":8, "outputTokens":5, "totalTokens":13, "costUsd":0.2}}
+                ],
+                "cursor": 2, "latestCursor": 2, "hasMore": false,
+                "retainedFrom": 1, "truncated": false
+            }))
+        })
+        .unwrap();
+        assert_eq!(reply["usageSamples"].as_array().unwrap().len(), 1);
+        assert_eq!(reply["usageSamples"][0]["totalTokens"].as_f64(), Some(6.0));
+        assert_eq!(reply["usageSamples"][0]["at"], "2026-01-02T00:00:00Z");
+        assert_eq!(reply["usageSamples"][0]["model"], "fixture-model");
+        assert_eq!(reply["partial"], true);
+        assert!(!reply.to_string().contains("secret prompt"));
+    }
+
+    #[test]
+    fn usage_history_classifies_raw_rate_limits_without_transcript_text() {
+        let first =
+            json!({"latestCursor": 1, "session": {"provider": "codex", "model": "fixture-model"}});
+        let reply = usage_history_reply(&first, |after, limit| {
+            assert_eq!(after, 0);
+            assert_eq!(limit, 100);
+            Ok::<_, String>(json!({
+                "events": [{
+                    "type": "error", "sequence": 1,
+                    "data": {"code": "rate_limit", "message": "secret provider detail"}
+                }],
+                "cursor": 1, "latestCursor": 1, "hasMore": false,
+                "retainedFrom": 1, "truncated": false
+            }))
+        })
+        .unwrap();
+        assert_eq!(reply["rateLimit"]["limited"], true);
+        assert_eq!(reply["rateLimit"]["confidence"], "confirmed");
+        assert!(!reply.to_string().contains("secret provider detail"));
+    }
 
     #[test]
     fn embedded_bundle_is_the_deployed_manifest() {

@@ -6,11 +6,11 @@ AgentC2 is a Windows, Linux, and macOS desktop SSH manager for Codex, Claude Cod
 
 Install a package from [GitHub Releases](https://github.com/mlg151/AgentC2/releases), or download a package artifact from the **Desktop CI and releases** Actions workflow. Windows x64 uses NSIS, Linux x64 uses AppImage/Debian packages, and macOS 13+ uses separate Intel and Apple Silicon DMG/ZIP packages. See [platform setup and troubleshooting](docs/platforms.md) for prerequisites, desktop behavior, and unsigned-build limitations. See [release instructions](docs/releases.md) for the build matrix, artifact names, and signing configuration.
 
-The v0.5.0 Rust release candidate uses the existing workspace and companion pairings. See the [Rust desktop guide](docs/rust-port.md) for source builds and supported workflows, and the [release rehearsal](docs/releases.md#rust-v050-cutover) for upgrading and rolling back with live sessions.
+AgentC2 uses Rust and Tauri for the desktop and React for the phone companion. See the [Rust desktop guide](docs/rust-port.md) for prerequisites and the [release rehearsal](docs/releases.md#rust-upgrade-rehearsals) for upgrades and rollback with live sessions.
 
 AgentC2 needs local OpenSSH and working key/agent authentication to your configured hosts. Configure Settings → SSH hosts, or set `AGENTC2_HOST` before first launch. Remote hosts remain Linux and need Python 3.10+, `tmux`, and the Codex CLI or any CLIs used in Terminal mode. Claude and Antigravity structured chat automatically prepare their pinned SDKs and bundled runtimes in a private host environment; first setup needs access to PyPI. Provider authentication stays on the execution host. AgentC2 uses existing SSH config and known hosts; it does not store passwords or private keys.
 
-For the Electron development and rollback build, use Node.js 22 LTS and the platform's native compiler tools.
+For source builds, install Node.js 22 LTS, Rust with the wasm32-unknown-unknown target, the matching wasm-bindgen CLI and the platform’s Tauri build dependencies.
 
 ```sh
 npm ci
@@ -24,7 +24,7 @@ npm run build
 npm start
 ```
 
-`npm run dist` packages the current OS into `release/`. Explicit targets are `npm run dist:win`, `npm run dist:linux`, and `npm run dist:mac`; use a native runner for each target OS and architecture. Dependencies rebuild for the pinned Electron runtime during installation and packaging. Packages have no verified publisher signature unless signing credentials are supplied; per-platform signing reports accompany CI artifacts and releases.
+Run `npm run dist` on the target OS to package the application under `target/release/bundle/`. The explicit targets are `dist:win`, `dist:linux` and `dist:mac`.
 
 ## Situation Room workspace
 
@@ -39,7 +39,7 @@ See the [Situation Room visual and behavior review](docs/situation-room.md) for 
 - **Multiple hosts:** Settings → SSH hosts accepts SSH config aliases or user@hostname targets, ports, and enable/disable controls. Inventory and the inbox cover all enabled hosts; the header filters sessions by host. Close a host's terminal tabs before editing/removing its connection. Sessions with identical IDs on different hosts remain separate. An unavailable host shows an error and preserves its cached sessions as stale.
 - **Live resources:** The resource strip remains visible beneath terminals and the inbox. Every five seconds it refreshes each enabled host's CPU utilization, used/total memory, and free/total disk space. CPU is measured between samples (the first reading says Sampling); memory excludes available filesystem cache. It reports `/` and the home filesystem when mounted separately. Readings retain their last values with an Unavailable/Stale label on failure; no reading is presented as live after 20 seconds without a sample. High utilization or low disk space is highlighted. Multiple hosts can be scrolled horizontally in the strip.
 
-Settings, session metadata, workspace layout, and up to 500 inbox events persist in `workspace.json` in Electron's user-data directory (`%APPDATA%/agentc2` on Windows, `$XDG_CONFIG_HOME/agentc2` or `~/.config/agentc2` on Linux, and `~/Library/Application Support/agentc2` on macOS; packaged builds may use `AgentC2` capitalization). Existing installations retain their previous settings directory and paired devices. Override the directory with `AGENTC2_DATA_DIR` (or the legacy `AGENT_HQ_DATA_DIR`). This file contains notes and commands; it does not contain terminal transcripts.
+Settings, session metadata, workspace layout, and up to 500 inbox events persist in `workspace.json` in the application data directory (`%APPDATA%/agentc2` on Windows, `$XDG_CONFIG_HOME/agentc2` or `~/.config/agentc2` on Linux, and `~/Library/Application Support/agentc2` on macOS; packaged builds may use `AgentC2` capitalization). Existing installations retain their previous settings directory and paired devices. Override the directory with `AGENTC2_DATA_DIR` (or the legacy `AGENT_HQ_DATA_DIR`). This file contains notes and commands; it does not contain terminal transcripts.
 
 Before first use, replace the `your-ssh-host` placeholder in Settings → SSH hosts with your own SSH config alias or `user@hostname`, or set `AGENTC2_HOST` before launching. Live SSH tests require `AGENTC2_HOST` explicitly; `AGENT_HQ_HOST` remains supported for existing setups. Internal session IDs, bridge names, cookies, and remote cache paths retain their legacy identifiers for compatibility.
 
@@ -69,7 +69,7 @@ Remote access defaults to disabled. Gateway settings, hashed device credentials,
 
 Use your browser's Add to Home Screen / Install action where supported. The manifest and service worker cache only static assets, never API responses or terminal output. Attention alerts update while the app is open; background push is not included. Tailscale authentication/HTTPS setup and a real-phone cellular check remain installation steps.
 
-`npm run test:remote` covers gateway authentication/origin checks, pairing expiry/reuse/rate limits, scoped terminal handles, control ownership, snapshot sequencing, lifecycle deduplication, revocation, and disconnect cleanup. `npm run test:companion` runs live Electron/SSH and phone-size Chromium/Edge flows through a local transport proxy using the production HTTPS-origin/cookie rules; it never changes Tailscale configuration or sends model prompts. On Windows it uses installed Edge by default; set `AGENTC2_COMPANION_CHROMIUM=1` to use downloaded Chromium. On other platforms install Chromium with `npx playwright-core install chromium` first. Set `AGENT_HQ_COMPANION_BROWSER=webkit` to run with installed Playwright WebKit. The proxy test does not establish real Tailscale or physical-phone connectivity. Screenshots go to the OS temporary directory.
+`npm run test:remote` exercises the Rust gateway. `npm run test:companion` builds the companion and runs browser tests with a disposable API fixture.
 
 ## Desktop sync
 
@@ -89,7 +89,7 @@ Provider support:
 
 Without reliable process-to-conversation identity, any live same-user provider process protects that provider's histories on the host. AgentC2 coordinates its own launches and deletions and rechecks external activity before mutation; avoid starting an external provider during cleanup. Previews expire after five minutes and changes to reviewed data invalidate deletion. Some files may already have been removed after an interruption or partial failure; refresh and preview remaining history before retrying. The dialog reports these outcomes and removes local notes/tabs/inbox references only after confirmed deletion. Removing files does not promise secure erasure or SQLite disk compaction.
 
-AgentC2 uses a private `~/.agentc2-history.lock` file to coordinate remote launches and history operations; it installs no remote service. `python3 tests/remote-helper.py` tests adapters against temporary homes, including shared indexes, native-command routing, links, active providers, unknown formats, locked databases, stale previews, and partial failures. Set `AGENTC2_TEST_NATIVE_CLEANUP=1` to also exercise the installed Codex CLI's deletion command against a generated disposable home, without model prompts. `node tests/cleanup.cjs` covers retention, pins, launch coordination, consumed previews, interrupted-operation records, restart behavior, and stale metadata saves; it also runs in `test:ci`. `npm run test:cleanup` requires an isolated SSH daemon and an explicit `AGENTC2_CLEANUP_QA_HOME=/tmp/agentc2-cleanup-ssh-*/remote-home`; it refuses ordinary provider homes.
+AgentC2 uses a private `~/.agentc2-history.lock` file to coordinate remote launches and history operations; it installs no remote service. `python3 tests/remote-helper.py` tests adapters against temporary homes, including shared indexes, native-command routing, links, active providers, unknown formats, locked databases, stale previews, and partial failures. Set `AGENTC2_TEST_NATIVE_CLEANUP=1` to also exercise the installed Codex CLI's deletion command against a generated disposable home, without model prompts. Run `npm run test:cleanup` for worker and Rust cleanup tests. Use disposable accounts for live cleanup checks.
 
 ## Attention inbox
 
@@ -127,15 +127,15 @@ New managed chats retain up to 50,000 terminal lines. Existing chats expose the 
 
 The app sends a Python helper over SSH for inventory, metrics, and lifecycle requests, and uses separate tmux control connections for scrolling. It does not install a service on the server. Runtime metadata lives in tmux options; optional provider adapters use session-specific files described above. Local pins, notes, and layout survive process exits.
 
-`npm run test:terminal` runs a live desktop regression check using two isolated shells and two fullscreen transcript fixtures (with and without mouse reporting). It checks rendered scrolling, return to live input, clipboard handling, and the SSH fallback without sending prompts to agents. It restores the clipboard and removes its own fixture sessions. Set `AGENT_HQ_QA_EXECUTABLE` to test a packaged executable.
+`npm run test:terminal` compares Rust terminal redraws with an xterm reference. The packaged Linux suite additionally drives the desktop with an isolated SSH host.
 
-`npm run test:ci` runs the build and checks that require no live host. `npm run test:desktop` starts Electron and checks the native PTY, clipboard, switcher, menus, and window lifecycle; after packaging, `npm run test:package` repeats these checks against the packaged executable. Linux display tests use Xvfb in CI. The isolated Linux SSH CI job runs terminal/workspace/companion regressions against a disposable account, without provider prompts or external credentials. [Optional SSH QA](docs/releases.md#live-ssh-qa) runs against an explicitly configured test environment.
+`npm run test:ci` builds the companion and runs the host-independent checks. Install Python dependencies from `tests/requirements.txt` first.
 
-`npm run test:productivity` checks config validation, workspace persistence, attention confidence, transitions, acknowledgement, cursors, and restart deduplication. `npm run test:workspace` runs live Electron/SSH checks for the new UI, host routing, metrics, presets, notifications, inbox, history search, restart restoration, and unavailable-host recovery. `npm run test:launch-modes` verifies installed provider argv, resume flags, tmux history, and hook adapters using synthetic provider events, without submitting model prompts. `npm run test:claude-gated` uses the installed Claude CLI and a loopback model fixture to verify that a gated Bash request reaches the permission hook, denial blocks the command, and approval runs it in a disposable directory. Tests use isolated local stores and remote fixtures and restore the clipboard.
+`npm run test:productivity` runs the Rust core tests. `npm run test:workspace` covers workspace persistence and recovery.
 
 ## Safety and scope
 
-AgentC2 never reads provider authentication tokens or SSH private keys. Electron isolates the renderer from Node.js; narrow validated APIs cross the preload bridge. The companion uses short-lived pairing links and revocable HttpOnly device cookies over private Tailscale connections, with origin validation on mutations and WebSocket upgrades. HTTPS cookies retain their Secure and __Host protections; private-IP mode uses a separate cookie name. OpenSSH host-key verification remains mandatory. Stop is limited to sessions created by AgentC2 and requires confirmation. This app supports Antigravity **CLI** conversations, not Antigravity IDE windows.
+AgentC2 never reads provider authentication tokens or SSH private keys. The desktop uses scoped Tauri commands. The companion uses short-lived pairing links and revocable HttpOnly device cookies over private Tailscale connections, with origin validation on mutations and WebSocket upgrades. HTTPS cookies retain their Secure and __Host protections; private-IP mode uses a separate cookie name. OpenSSH host-key verification remains mandatory. Stop is limited to sessions created by AgentC2 and requires confirmation. This app supports Antigravity **CLI** conversations, not Antigravity IDE windows.
 
 Local sessions: **Settings → Hosts → Add this computer** runs agents without an SSH server. Linux uses local Python 3/tmux; Windows uses the default WSL distribution. See [local setup and validation limits](docs/unified-chat.md#local-sessions).
 
@@ -176,17 +176,17 @@ See [worktrees](docs/worktrees.md), [SPECOPS](docs/specops.md), and [SitRep](doc
 ### Validate a source build
 
 ```sh
-npm run test:ci       # renderer build and host-independent checks
-npm run test:desktop  # native Electron checks; use xvfb-run -a on headless Linux
-npm run dist          # package the current native platform into release/
-npm run test:package  # smoke-test the packaged app
+npm run test:ci
+npm run test:desktop
+npm run dist
+AGENTC2_PREVIEW_BUNDLE_DIR=target/release/bundle npm run test:package  # Linux with the disposable SSH fixture
 ```
 
 Live SSH checks need an explicit test environment; they are separate from the host-independent suite:
 
 ```sh
-AGENTC2_HOST=your-test-host npm run test:terminal
+AGENTC2_CHAT_SSH_TARGET=your-test-host cargo test --locked -p agentc2-host --test chat_lifecycle
 AGENTC2_HOST=your-test-host npm run test:launch-modes
 ```
 
-Terminal tests create isolated sessions and restore the clipboard. Launch-mode tests require installed provider CLIs. See [platform setup](docs/platforms.md) and [live SSH QA](docs/releases.md#live-ssh-qa) for prerequisites and validation limits.
+Launch-mode tests require installed provider CLIs. See [platform setup](docs/platforms.md) and [live SSH QA](docs/releases.md#live-ssh-qa) for prerequisites.

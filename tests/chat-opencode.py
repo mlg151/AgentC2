@@ -8,7 +8,7 @@ import time
 import unittest
 import uuid
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "electron"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "workers"))
 from chat_journal import Journal
 from chat_opencode import OpenCodeAdapter
 from chat_protocol import CONTRACT

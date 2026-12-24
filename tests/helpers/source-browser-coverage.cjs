@@ -31,7 +31,7 @@ async function instrumentSourceCoverage(context) {
   await context.addInitScript(install);
   async function save(page) {
     if (page.isClosed()) return;
-    // Electron can remove Playwright's exposed bindings before closing the
+    // Playwright can remove its exposed bindings before closing the
     // document. Pull counters directly at explicit boundaries so the final
     // snapshot does not depend on a binding that is already being torn down.
     const data = await page.evaluate(() => {

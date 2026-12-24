@@ -41,7 +41,7 @@ fn v1_generic_retry_cannot_launch_a_rust_exercise_worktree() {
             .unwrap_err()
             .contains("Operation ID belongs")
     );
-    if let Some(source) = std::env::var_os("AGENTC2_V1_ELECTRON_SOURCE") {
+    if let Some(source) = std::env::var_os("AGENTC2_V1_WORKER_SOURCE") {
         for phase in ["ready", "provisioning"] {
             let mut snapshot = ready.clone();
             snapshot["state"] = json!(phase);
@@ -319,6 +319,13 @@ fn ssh_helper_reviews_owned_files_and_fences_configured_filters() {
     fixture.service.confirm(&payload).unwrap();
     let checkout = Path::new(checkout);
     std::fs::write(checkout.join("README.md"), "SSH review evidence\n").unwrap();
+    let mut with_pr = fixture.service.load_record(operation_id).unwrap().unwrap();
+    with_pr["pullRequest"] = json!({"repo": "", "number": 0});
+    fixture.service.save_record(&with_pr).unwrap();
+    let record_path = home
+        .join(".cache/agent-hq/worktrees/records")
+        .join(format!("{operation_id}.json"));
+    let record_before_list = std::fs::read(&record_path).unwrap();
     let helper = |home: &Path, version: &str, action: &str, payload: &Value| -> Value {
         let mut child = Command::new(env!("CARGO_BIN_EXE_agentc2-host"))
             .args([MODE, version, action])
@@ -341,6 +348,11 @@ fn ssh_helper_reviews_owned_files_and_fences_configured_filters() {
         serde_json::from_slice(&output.stdout).unwrap()
     };
     let listed = helper(&home, protocol(), "list", &Value::Null);
+    assert_eq!(
+        std::fs::read(&record_path).unwrap(),
+        record_before_list,
+        "SSH list must not refresh or save records"
+    );
     let files = helper(&home, protocol(), "files", &payload);
     assert_eq!(files["result"][0]["path"], "README.md", "{files}");
     assert_eq!(listed["result"][0]["status"]["owned"], true, "{listed}");

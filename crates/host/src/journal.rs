@@ -278,8 +278,8 @@ pub fn usage_history(
         .get("latestCursor")
         .and_then(Value::as_i64)
         .ok_or(Error::Cursor)?;
-    agentc2_core::telemetry::collect_usage_history(latest, |after| {
-        transcript(db, id, after, 100)
+    agentc2_core::telemetry::collect_usage_history(latest, |after, limit| {
+        transcript(db, id, after, limit)
     })
 }
 
@@ -325,7 +325,9 @@ pub fn prune_transcript(db: &Connection, id: &str) -> Result<(), Error> {
     let transaction = db.unchecked_transaction()?;
     require_v1(&transaction)?;
     let state: String = transaction
-        .query_row("SELECT state FROM sessions WHERE id=?1", [id], |row| row.get(0))
+        .query_row("SELECT state FROM sessions WHERE id=?1", [id], |row| {
+            row.get(0)
+        })
         .optional()?
         .ok_or(Error::MissingSession)?;
     if state != "stopped" && state != "failed" {
@@ -341,12 +343,11 @@ pub fn prune_transcript(db: &Connection, id: &str) -> Result<(), Error> {
     }
     transaction.execute("DELETE FROM events WHERE session_id=?1", [id])?;
     transaction.execute("DELETE FROM requests WHERE session_id=?1", [id])?;
-    let has_usage_models: bool = transaction
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_models')",
-            [],
-            |row| row.get(0),
-        )?;
+    let has_usage_models: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_models')",
+        [],
+        |row| row.get(0),
+    )?;
     if has_usage_models {
         transaction.execute("DELETE FROM usage_models WHERE session_id=?1", [id])?;
     }
@@ -470,10 +471,7 @@ fn history_page(
                 while let Some(row) = rows.next()? {
                     let seq: i64 = row.get("event_sequence")?;
                     let model: Option<String> = row.get("model")?;
-                    models.insert(
-                        seq.to_string(),
-                        model.map_or(Value::Null, Value::String),
-                    );
+                    models.insert(seq.to_string(), model.map_or(Value::Null, Value::String));
                 }
                 if !models.is_empty() {
                     page["usageModels"] = Value::Object(models);

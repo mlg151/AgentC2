@@ -10,14 +10,17 @@ mod desktop_remote;
 mod dev_tunnel;
 mod exercises;
 mod loop_breaker;
+mod mission_board;
+mod onboarding;
 mod oporders;
-mod project_inspector;
 mod orchestration;
 mod peer_guard;
+mod project_inspector;
 mod reopen;
 mod session_ops;
 mod session_tools;
 mod sitrep;
+mod telemetry;
 mod terminal;
 mod updates;
 mod workspace_source;
@@ -32,7 +35,9 @@ use chat_connect::{
     ChatHost, chat_worker_capabilities, chat_worker_connect, chat_worker_receipt,
     chat_worker_resume,
 };
-use chat_snapshot::{ChatSnapshot, chat_args, chat_history, chat_rename_plan, chat_snapshot, chat_usage};
+use chat_snapshot::{
+    ChatSnapshot, chat_args, chat_history, chat_rename_plan, chat_snapshot, chat_usage,
+};
 use cleanup::{cleanup_execute, cleanup_preview, cleanup_state};
 use desktop_remote::{
     DesktopRemote, desktop_quit, remote_pair, remote_revoke, remote_save, remote_status,
@@ -156,6 +161,7 @@ fn with_terminal<R: tauri::Runtime>(
             terminal_resize,
             terminal_take,
             terminal_inventory,
+            telemetry::telemetry_snapshot,
             terminal_attach,
             terminal_focus,
             terminal_detach,
@@ -168,6 +174,9 @@ fn with_terminal<R: tauri::Runtime>(
             terminal_previews,
             project_inspector::inspect_project,
             project_inspector::save_project_file,
+            onboarding::onboarding_discover,
+            onboarding::onboarding_verify,
+            onboarding::onboarding_complete,
             overwatch_undock,
             overwatch_dock,
             workspace_snapshot,
@@ -209,7 +218,11 @@ fn with_terminal<R: tauri::Runtime>(
             worktree_list,
             worktree_files,
             worktree_detail,
+            worktree_hunk,
             worktree_artifact,
+            worktree_checkpoints,
+            worktree_checkpoint_create,
+            worktree_checkpoint_restore,
             cleanup_preview,
             cleanup_execute,
             cleanup_state,
@@ -227,6 +240,8 @@ fn with_terminal<R: tauri::Runtime>(
             specops_list,
             specops_launch,
             specops_control,
+            mission_board::mission_board_snapshot,
+            mission_board::mission_board_launch,
             specops_configure,
             peer_sync_configure,
             peer_sync_pair,
@@ -363,6 +378,30 @@ mod durable_attention_tests {
     }
 }
 
+fn structured_provider_failure(detail: &str) -> Option<&str> {
+    let category = detail
+        .strip_prefix("The provider reported a failed turn (Provider API ")
+        .and_then(|detail| detail.strip_suffix(")."))?;
+    if matches!(
+        category,
+        "rate_limit"
+            | "overloaded"
+            | "authentication_failed"
+            | "oauth_org_not_allowed"
+            | "account_on_hold"
+            | "billing_error"
+            | "invalid_request"
+            | "model_not_found"
+            | "server_error"
+            | "max_output_tokens"
+            | "cloud_credential_error"
+    ) {
+        Some(category)
+    } else {
+        None
+    }
+}
+
 /// Reduce every managed session's retained hook log from its durable cursor,
 /// persist the inbox and the cursors, and return the items for the renderer.
 ///
@@ -374,6 +413,43 @@ mod durable_attention_tests {
 /// once, exactly as the deployed reducer does — deduplication against the
 /// books is what keeps a restart from repeating an alert, never a seeded
 /// cursor that would silently skip older retained events.
+fn attention_ipc_detail(kind: &str, detail: &str) -> String {
+    if kind == "failed"
+        && let Some(category) = structured_provider_failure(detail)
+    {
+        return if category == "rate_limit" {
+            "The provider reported a rate limit. Review it in the session.".into()
+        } else {
+            // The exact whitelist makes this structured label safe to retain.
+            detail.into()
+        };
+    }
+    let lower = detail.to_ascii_lowercase();
+    if lower.starts_with("recent terminal output") {
+        return if lower.contains("rate limit")
+            || lower.contains("rate_limit")
+            || lower.contains("rate-limit")
+        {
+            agentc2_core::attention::RATE_LIMIT_INFERRED_DETAIL.into()
+        } else {
+            agentc2_core::attention::INFERRED_DETAIL.into()
+        };
+    }
+    if kind == "failed"
+        && (lower.contains("rate limit")
+            || lower.contains("rate_limit")
+            || lower.contains("rate-limit"))
+    {
+        return "The provider reported a rate limit. Review it in the session.".into();
+    }
+    match kind {
+        "completed" => "The provider reported that its turn finished.".into(),
+        "failed" => "The provider reported a failed turn.".into(),
+        "input" => "The provider reported an input or approval request.".into(),
+        _ => "The provider reported an attention event.".into(),
+    }
+}
+
 fn attention_items(inbox: &Inbox) -> Result<Vec<Value>, String> {
     let mut sessions: std::collections::BTreeSet<String> = inbox
         .log
@@ -409,7 +485,9 @@ fn attention_items(inbox: &Inbox) -> Result<Vec<Value>, String> {
         .map_err(|_| "Could not read attention state")?;
     let mut items = Vec::new();
     for item in &state.items {
-        items.push(serde_json::to_value(item).map_err(|_| "Could not read attention state")?);
+        let mut value = serde_json::to_value(item).map_err(|_| "Could not read attention state")?;
+        value["detail"] = json!(attention_ipc_detail(&item.kind, &item.detail));
+        items.push(value);
     }
     Ok(items)
 }
@@ -559,6 +637,19 @@ async fn worktree_detail(
 }
 
 #[tauri::command]
+async fn worktree_hunk(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
+    worktree_ops::request(
+        &preview,
+        worktree_ops::Action::Hunk,
+        worktree_payload(&payload)?,
+    )
+    .await
+}
+
+#[tauri::command]
 async fn worktree_artifact(
     payload: String,
     preview: tauri::State<'_, Preview>,
@@ -566,6 +657,45 @@ async fn worktree_artifact(
     worktree_ops::request(
         &preview,
         worktree_ops::Action::Inspect,
+        worktree_payload(&payload)?,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn worktree_checkpoints(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
+    worktree_ops::request(
+        &preview,
+        worktree_ops::Action::Checkpoints,
+        worktree_payload(&payload)?,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn worktree_checkpoint_create(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
+    worktree_ops::request(
+        &preview,
+        worktree_ops::Action::CheckpointCreate,
+        worktree_payload(&payload)?,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn worktree_checkpoint_restore(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
+    worktree_ops::request(
+        &preview,
+        worktree_ops::Action::CheckpointRestore,
         worktree_payload(&payload)?,
     )
     .await
@@ -606,6 +736,11 @@ fn workspace_snapshot(
             )
             .map_err(|_| "Workspace snapshot unavailable")?;
             data["writable"] = json!(true);
+            data["onboardingRequired"] = json!(
+                store
+                    .onboarding_required()
+                    .map_err(|_| "Workspace unavailable")?
+            );
             data
         }
         None => return Ok(Value::Null),
@@ -1575,37 +1710,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         (workspace, None)
     };
-    if installed_workspace && let Some(WorkspaceHandle::Store(store)) = workspace.as_ref() {
-        startup.ssh = workspace_source::startup_ssh(&store.snapshot()?);
-    }
+    let startup_host_id =
+        if installed_workspace && let Some(WorkspaceHandle::Store(store)) = workspace.as_ref() {
+            let snapshot = store.snapshot()?;
+            let (host_id, ssh) = workspace_source::startup_host(&snapshot);
+            startup.ssh = ssh;
+            host_id
+        } else {
+            None
+        };
     let chat = chat.map(ChatSnapshot::load).transpose()?;
     let home = std::env::home_dir().ok_or("No home directory")?;
     // The Situation Room attaches the startup session itself; the preview
     // shell keeps the attachment inside the Rust side.
     let initial_session = startup.name.clone();
-    let mut preview = Preview::new(startup, home.clone());
+    let mut preview = Preview::new(startup, home.clone()).with_host_id(startup_host_id);
     // Only the explicit writable discovery path can authorize live SPECOPS
     // host access. Snapshots and no-workspace startup retain the preview host.
     let orchestration_workspace = match workspace.as_ref() {
         Some(WorkspaceHandle::Store(store)) => Some(Arc::clone(store)),
         _ => None,
     };
-    // The orchestration engines (CENTCOM + SPECOPS) for issue #103. Only the
-    // explicit `--orchestration` surface opens them, and even then only into an
-    // isolated preview directory — it never writes deployed Electron stores. An
-    // explicit recovery snapshot is imported read-only; ordinary preview open
-    // failures remain best-effort, while a requested recovery failure is fatal.
-    let orchestration: OrchestrationState = if orchestration_surface {
+    // The orchestration engines (CENTCOM + SPECOPS) for issue #103. Explicit
+    // `--orchestration` remains isolated; normal Situation Room reads the
+    // deployed SPECOPS store. Recovery sources are read-only, ordinary preview
+    // open failures remain best-effort, and a requested recovery failure is fatal.
+    let orchestration: OrchestrationState = if orchestration_surface || situation_room {
         let opened = if let Some(source) = orchestration_recovery {
             orchestration::Orchestration::open_with_workspace_and_recovery(
                 &home,
                 orchestration_workspace,
                 Some(source),
+                situation_room && !orchestration_surface,
             )
         } else if orchestration_workspace.is_none() {
             orchestration::Orchestration::open(&home)
         } else {
-            orchestration::Orchestration::open_with_workspace(&home, orchestration_workspace)
+            orchestration::Orchestration::open_with_workspace_and_recovery(
+                &home,
+                orchestration_workspace,
+                None,
+                situation_room && !orchestration_surface,
+            )
         };
         match opened {
             Ok(value) => Some(Arc::new(value)),
@@ -1762,7 +1908,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         target: target.clone(),
                         port: *port,
                     },
-                    ChatRoute::Local if cfg!(target_os = "linux") => chat_connect::ChatHost::Local,
+                    ChatRoute::Local if cfg!(any(target_os = "linux", windows)) => {
+                        chat_connect::ChatHost::Local
+                    }
                     ChatRoute::Local => return None,
                 };
                 Some(chat_connect::WorkerChatBackend::new(host))
@@ -2049,6 +2197,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attention_ipc_redacts_helper_controlled_detail() {
+        let detail = attention_ipc_detail(
+            "failed",
+            "Provider API rate_limit: secret prompt and response",
+        );
+        assert!(!detail.contains("secret"));
+        assert!(detail.contains("rate limit"));
+        assert_eq!(
+            attention_ipc_detail(
+                "input",
+                "The provider requested permission for secret_prompt"
+            ),
+            "The provider reported an input or approval request."
+        );
+        assert_eq!(
+            attention_ipc_detail("input", "Approval for rate_limit tool"),
+            "The provider reported an input or approval request."
+        );
+
+        for category in [
+            "rate_limit",
+            "overloaded",
+            "authentication_failed",
+            "oauth_org_not_allowed",
+            "account_on_hold",
+            "billing_error",
+            "invalid_request",
+            "model_not_found",
+            "server_error",
+            "max_output_tokens",
+            "cloud_credential_error",
+        ] {
+            let structured =
+                format!("The provider reported a failed turn (Provider API {category}).");
+            let redacted = attention_ipc_detail("failed", &structured);
+            assert_ne!(
+                redacted, "The provider reported a failed turn.",
+                "{category}"
+            );
+            if category == "rate_limit" {
+                assert!(redacted.contains("rate limit"));
+            } else {
+                assert_eq!(redacted, structured, "{category}");
+            }
+        }
+        // A label-like string with payload text is not a structured category;
+        // it must remain redacted rather than being echoed or trusted.
+        let injected = attention_ipc_detail(
+            "failed",
+            "The provider reported a failed turn (Provider API authentication_failed). secret prompt response api_key=do-not-leak",
+        );
+        assert_eq!(injected, "The provider reported a failed turn.");
+        assert!(!injected.contains("secret"));
+        assert!(!injected.contains("do-not-leak"));
+    }
 
     #[test]
     fn specops_ticks_select_only_running_missions() {
@@ -2386,6 +2591,59 @@ mod tests {
 
     #[cfg(feature = "preview-test")]
     #[test]
+    fn checkpoint_ipc_commands_are_registered_and_allowed() {
+        use tauri::{
+            ipc::{CallbackFn, InvokeBody},
+            test,
+            webview::InvokeRequest,
+        };
+        let app = with_terminal(
+            test::mock_builder(),
+            Preview::new(Startup::default(), ".".into()),
+            None,
+            None,
+            None,
+            Arc::new(Mutex::new(None)),
+            None,
+            None,
+            None,
+        )
+        .build(tauri::generate_context!())
+        .unwrap();
+        let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let local = if cfg!(windows) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        };
+        for cmd in [
+            "worktree_checkpoints",
+            "worktree_checkpoint_create",
+            "worktree_checkpoint_restore",
+        ] {
+            let request = InvokeRequest {
+                cmd: cmd.into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: local.parse().unwrap(),
+                body: InvokeBody::Json(json!({"payload": "not-json"})),
+                headers: Default::default(),
+                invoke_key: test::INVOKE_KEY.into(),
+            };
+            // Reaching the command's payload validator proves both the native
+            // handler and the main-window capability allowed this real IPC call.
+            assert_eq!(
+                test::get_ipc_response(&main, request).unwrap_err(),
+                "Invalid worktree request",
+                "{cmd}"
+            );
+        }
+    }
+
+    #[cfg(feature = "preview-test")]
+    #[test]
     fn ipc_is_only_granted_to_the_local_main_window() {
         use tauri::{
             ipc::{CallbackFn, InvokeBody},
@@ -2545,6 +2803,12 @@ mod tests {
             ))
             .unwrap()
         );
+        let telemetry = test::get_ipc_response(&main, request("telemetry_snapshot", local))
+            .unwrap()
+            .deserialize::<serde_json::Value>()
+            .unwrap();
+        assert_eq!(telemetry["sessions"].as_array().unwrap().len(), 0);
+        assert_eq!(telemetry["partial"], true);
         let chat = test::get_ipc_response(&main, request("chat_snapshot", local))
             .unwrap()
             .deserialize::<serde_json::Value>()

@@ -6,8 +6,7 @@ use serde::Serialize;
 
 pub const INFERRED_DETAIL: &str =
     "Recent terminal output looks like an input or approval prompt. Open the terminal to verify.";
-pub const RATE_LIMIT_INFERRED_DETAIL: &str =
-    "Recent terminal output mentions a rate limit. Verify it in the terminal; a separate preset/account session is optional.";
+pub const RATE_LIMIT_INFERRED_DETAIL: &str = "Recent terminal output mentions a rate limit. Verify it in the terminal; a separate preset/account session is optional.";
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Signal {
@@ -45,6 +44,13 @@ pub fn classify(
             detail: "The provider reports that this agent needs attention.",
         });
     }
+    if looks_like_prompt(output_tail) {
+        return Some(Signal {
+            kind: "input",
+            confidence: "inferred",
+            detail: INFERRED_DETAIL,
+        });
+    }
     if looks_like_rate_limit(output_tail) {
         return Some(Signal {
             kind: "failed",
@@ -52,11 +58,7 @@ pub fn classify(
             detail: RATE_LIMIT_INFERRED_DETAIL,
         });
     }
-    looks_like_prompt(output_tail).then_some(Signal {
-        kind: "input",
-        confidence: "inferred",
-        detail: INFERRED_DETAIL,
-    })
+    None
 }
 
 /// Inspect the last eight non-blank lines after stripping ANSI SGR sequences.
@@ -115,16 +117,21 @@ fn looks_like_rate_limit(output_tail: &str) -> bool {
     {
         return true;
     }
-    // Word-boundary check for 429
+    // Codex prints a provider usage cap as "You've hit your usage limit". It is
+    // a rate limit for inference, but only ever inferred evidence.
+    if tail.contains("usage limit")
+        && !tail.contains("not a usage limit")
+        && !tail.contains("no usage limit")
+    {
+        return true;
+    }
     let bytes = tail.as_bytes();
-    for (idx, window) in bytes.windows(3).enumerate() {
-        if window == b"429" {
-            let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
-            let right_ok =
-                idx + 3 >= bytes.len() || !bytes[idx + 3].is_ascii_alphanumeric();
-            if left_ok && right_ok {
-                return true;
-            }
+    for (index, window) in bytes.windows(3).enumerate() {
+        if window == b"429"
+            && (index == 0 || !bytes[index - 1].is_ascii_alphanumeric())
+            && (index + 3 >= bytes.len() || !bytes[index + 3].is_ascii_alphanumeric())
+        {
+            return true;
         }
     }
     false
@@ -188,8 +195,12 @@ mod tests {
         );
         // A chat transport carries authoritative events, never an inference.
         assert_eq!(classify("chat", "live", None, "Allow this? [y/n]"), None);
-        let exit_429 = classify("terminal", "live", Some(429), "HTTP 429 Too Many Requests").unwrap();
-        assert_eq!((exit_429.kind, exit_429.confidence), ("failed", "confirmed"));
+        let exit_429 =
+            classify("terminal", "live", Some(429), "HTTP 429 Too Many Requests").unwrap();
+        assert_eq!(
+            (exit_429.kind, exit_429.confidence),
+            ("failed", "confirmed")
+        );
     }
 
     #[test]
@@ -197,6 +208,20 @@ mod tests {
         let signal = classify("terminal", "live", None, "HTTP 429 Too Many Requests").unwrap();
         assert_eq!((signal.kind, signal.confidence), ("failed", "inferred"));
         assert_eq!(signal.detail, RATE_LIMIT_INFERRED_DETAIL);
+        assert!(!looks_like_rate_limit("HTTP 1429"));
+    }
+
+    #[test]
+    fn inferred_prompt_takes_precedence_over_rate_limit_text() {
+        let signal = classify(
+            "terminal",
+            "live",
+            None,
+            "HTTP 429 Too Many Requests\nDo you want to proceed? [y/n]",
+        )
+        .unwrap();
+        assert_eq!((signal.kind, signal.confidence), ("input", "inferred"));
+        assert_eq!(signal.detail, INFERRED_DETAIL);
     }
 
     #[test]

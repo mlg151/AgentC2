@@ -13,7 +13,7 @@ import uuid
 from unittest.mock import patch, Mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "electron"))
+sys.path.insert(0, str(ROOT / "workers"))
 sys.path.insert(0, str(ROOT / "tests" / "fixtures"))
 import chat_runtime
 import chat_worker as runtime
@@ -204,7 +204,7 @@ class WorkerBoundaries(unittest.TestCase):
                 elif kind == "held-lock":
                     with (root / "worker.lock").open("w") as held:
                         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        child = subprocess.run([sys.executable, "-c", "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[2]); import chat_worker; from unittest.mock import patch;\nwith patch.object(chat_worker, 'Worker', side_effect=AssertionError('Held lock reached worker construction')): chat_worker.serve(Path(sys.argv[1]), 'fixture')", str(root), str(ROOT / "electron")], capture_output=True, text=True, timeout=10)
+                        child = subprocess.run([sys.executable, "-c", "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[2]); import chat_worker; from unittest.mock import patch;\nwith patch.object(chat_worker, 'Worker', side_effect=AssertionError('Held lock reached worker construction')): chat_worker.serve(Path(sys.argv[1]), 'fixture')", str(root), str(ROOT / "workers")], capture_output=True, text=True, timeout=10)
                         self.assertEqual(child.returncode, 0, child.stderr)
                         self.assertFalse((root / "worker.sock").exists())
                 else:

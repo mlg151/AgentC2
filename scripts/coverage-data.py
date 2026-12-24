@@ -15,7 +15,7 @@ def portable_file(filename, root):
         name = relative.as_posix()
     elif name.startswith("/"):
         name = Path(name).relative_to(Path(root)).as_posix()
-    if not name.startswith("electron/") or ".." in name.split("/") or not name.endswith(".py"):
+    if not name.startswith("workers/") or ".." in name.split("/") or not name.endswith(".py"):
         raise ValueError(f"Unexpected Python coverage source: {filename}")
     return name
 

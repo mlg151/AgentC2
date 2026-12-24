@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { chromium } = require('playwright-core');
 const { createServer } = require('vite');
-const { contract, validateCommand } = require('../electron/chat-protocol.cjs');
+const { contract, validateCommand } = require('./helpers/chat-contract.cjs');
 const directory = process.env.AGENTC2_SUITE_ARTIFACTS || fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-chat-recovery-'));
 const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-vite-chat-'));
 const id = 'chat-0123456789abcdef0123456789abcdef', stamp = '2026-01-01T00:00:00Z';

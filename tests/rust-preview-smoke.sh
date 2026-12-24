@@ -516,7 +516,8 @@ if [[ ${AGENTC2_PREVIEW_CHECK_ATTENTION:-0} == 1 ]]; then
   # reducer does: working events never raise, so the finished turn and the
   # permission request both show.
   [[ $(<"$evidence/rendered.txt") == *'2 sessions need attention'* ]]
-  [[ $(<"$evidence/rendered.txt") == *'permission for Bash'* ]]
+  # IPC redacts helper-controlled input details; assert the safe approval text.
+  [[ $(<"$evidence/rendered.txt") == *'input or approval request'* ]]
   # Acknowledging persists the signature; each ack empties one item.
   # OCR may prefix the label with a stray mark, so match the word inside it.
   ack_click() {

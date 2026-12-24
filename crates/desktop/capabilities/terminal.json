@@ -23,6 +23,12 @@
     "allow-loop-tool",
     "allow-exercise-tool",
     "allow-terminal-inventory",
+    "allow-telemetry-snapshot",
+    "allow-inspect-project",
+    "allow-save-project-file",
+    "allow-onboarding-discover",
+    "allow-onboarding-verify",
+    "allow-onboarding-complete",
     "allow-terminal-attach",
     "allow-terminal-focus",
     "allow-terminal-detach",
@@ -72,11 +78,16 @@
     "allow-worktree-files",
     "allow-worktree-detail",
     "allow-worktree-artifact",
+    "allow-worktree-checkpoints",
+    "allow-worktree-checkpoint-create",
+    "allow-worktree-checkpoint-restore",
     "allow-peer-sync-configure",
     "allow-peer-sync-pair",
     "allow-peer-sync-connect",
     "allow-peer-sync-revoke",
     "allow-peer-sync-status",
-    "allow-peer-sync-pull-tabs"
+    "allow-peer-sync-pull-tabs",
+    "allow-mission-board-snapshot",
+    "allow-mission-board-launch"
   ]
 }

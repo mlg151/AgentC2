@@ -291,6 +291,111 @@ fn stage_one_hunk_revert_another_and_reject_stale() {
 }
 
 #[test]
+fn unstage_one_hunk_preserves_the_worktree() {
+    let fixture = Fixture::new(0x111);
+    let path = fixture.worktree.join("changes.txt");
+    std::fs::write(
+        &path,
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("line 2\n", "line TWO\n"),
+    )
+    .unwrap();
+    let file = fixture.file("changes.txt");
+    let detail = fixture.detail(&file);
+    fixture.act(&file, &detail, &detail["unstaged"][0], "stage");
+    let staged = fixture.detail(&file);
+    fixture.act(&file, &staged, &staged["staged"][0], "unstage");
+    assert_eq!(git(&fixture.worktree, &["diff", "--cached"]), "");
+    assert!(
+        std::fs::read_to_string(path)
+            .unwrap()
+            .contains("line TWO\n")
+    );
+}
+
+#[test]
+fn commit_and_push_use_the_owned_reviewed_head() {
+    let fixture = Fixture::new(0x112);
+    let remote = fixture.root.path().join("remote.git");
+    git(&fixture.repo, &["init", "--bare", remote.to_str().unwrap()]);
+    git(
+        &fixture.worktree,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    let path = fixture.worktree.join("changes.txt");
+    std::fs::write(&path, "reviewed change\n").unwrap();
+    git(&fixture.worktree, &["add", "changes.txt"]);
+    let before = git(&fixture.worktree, &["rev-parse", "HEAD"]);
+    let stale = fixture
+        .service
+        .review_action(&json!({
+            "operationId": fixture.operation_id, "name": fixture.name,
+            "operation": "commit", "message": "Stale change", "headCommit": "0".repeat(40),
+        }))
+        .unwrap_err();
+    assert!(stale.contains("HEAD changed"), "{stale}");
+    assert_eq!(git(&fixture.worktree, &["rev-parse", "HEAD"]), before);
+    let reviewed_tree = fixture.file("changes.txt")["indexTree"].clone();
+    let committed = fixture
+        .service
+        .review_action(&json!({
+            "operationId": fixture.operation_id, "name": fixture.name,
+            "operation": "commit", "message": "Reviewed change", "headCommit": before,
+            "indexTree": reviewed_tree,
+        }))
+        .unwrap();
+    let head = committed["headCommit"].as_str().unwrap().to_owned();
+    assert_ne!(head, before);
+    let branch = git(&fixture.worktree, &["branch", "--show-current"]);
+    // Advance the mutable branch from a pre-push hook. The push must still
+    // publish the reviewed OID named by the refspec, not this newer local HEAD.
+    let unreviewed = git(
+        &fixture.worktree,
+        &[
+            "commit-tree",
+            &format!("{head}^{{tree}}"),
+            "-p",
+            &head,
+            "-m",
+            "Unreviewed concurrent commit",
+        ],
+    );
+    let hook = PathBuf::from(git(
+        &fixture.worktree,
+        &["rev-parse", "--git-path", "hooks/pre-push"],
+    ));
+    let hook = if hook.is_absolute() {
+        hook
+    } else {
+        fixture.worktree.join(hook)
+    };
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nset -eu\ngit update-ref refs/heads/$(git symbolic-ref --short HEAD) {unreviewed}\n"
+        ),
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&hook).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&hook, permissions).unwrap();
+    let pushed = fixture
+        .service
+        .review_action(&json!({
+            "operationId": fixture.operation_id, "name": fixture.name,
+            "operation": "push", "headCommit": head,
+        }))
+        .unwrap();
+    assert_eq!(pushed["pushed"], json!(true));
+    assert_eq!(
+        git(&remote, &["rev-parse", &format!("refs/heads/{branch}")]),
+        head
+    );
+    assert_eq!(git(&fixture.worktree, &["rev-parse", "HEAD"]), unreviewed);
+}
+
+#[test]
 fn unusual_names_binary_large_and_external_edit() {
     let fixture = Fixture::new(0x103);
     // A name that is not the record's never resolves.
@@ -484,7 +589,7 @@ fn opens_a_deployed_provisioned_worktree_record() {
     // the lost-response case); the Rust service must read the v0.4.x record
     // format, reconcile it, and finish the lifecycle.
     let operation_id = "c".repeat(32);
-    let electron_dir = env!("CARGO_MANIFEST_DIR").to_string() + "/../../electron";
+    let worker_dir = env!("CARGO_MANIFEST_DIR").to_string() + "/../../workers";
     let script = fixture.root.path().join("provision.py");
     std::fs::write(
         &script,
@@ -492,7 +597,7 @@ fn opens_a_deployed_provisioned_worktree_record() {
 from pathlib import Path
 scope = {"__name__": "worktree_fixture"}
 for name in ("worktrees.py", "provider_telemetry.py", "remote.py"):
-    path = Path(os.environ["ELECTRON_DIR"]) / name
+    path = Path(os.environ["WORKER_DIR"]) / name
     exec(compile(path.read_text(), str(path), "exec"), scope)
 scope["WORKTREE_ROOT"] = Path(os.environ["WORKTREE_ROOT"])
 def fail(payload):
@@ -521,7 +626,7 @@ print(json.dumps({"ok": True, "state": result["worktree"]["state"]}))
     let output = Command::new("python3")
         .arg(&script)
         .arg(payload.to_string())
-        .env("ELECTRON_DIR", &electron_dir)
+        .env("WORKER_DIR", &worker_dir)
         .env("WORKTREE_ROOT", fixture.service.root())
         .output()
         .expect("python3 spawn");
@@ -609,6 +714,54 @@ print(json.dumps({"ok": True, "state": result["worktree"]["state"]}))
         git(&worktree, &["diff", "--cached", "--", "changes.txt"])
             .contains("line 31 changed by review")
     );
+}
+
+#[test]
+fn commit_requires_the_reviewed_index_tree_and_rejects_merge_heads() {
+    let fixture = Fixture::new(0x120);
+    std::fs::write(fixture.worktree.join("changes.txt"), "reviewed\n").unwrap();
+    git(&fixture.worktree, &["add", "changes.txt"]);
+    let reviewed_tree = fixture.file("changes.txt")["indexTree"].clone();
+    let head = git(&fixture.worktree, &["rev-parse", "HEAD"]);
+    // Simulate the active agent staging after the user's review snapshot.
+    std::fs::write(fixture.worktree.join("unreviewed.txt"), "not reviewed\n").unwrap();
+    git(&fixture.worktree, &["add", "unreviewed.txt"]);
+    let error = fixture
+        .service
+        .review_action(&json!({
+            "operationId": fixture.operation_id, "name": fixture.name,
+            "operation": "commit", "message": "Reviewed", "headCommit": head,
+            "indexTree": reviewed_tree,
+        }))
+        .unwrap_err();
+    assert!(error.contains("index changed"), "{error}");
+    assert_eq!(git(&fixture.worktree, &["rev-parse", "HEAD"]), head);
+
+    let merge = Fixture::new(0x121);
+    let original = git(&merge.worktree, &["branch", "--show-current"]);
+    git(&merge.worktree, &["checkout", "-qb", "side"]);
+    std::fs::write(merge.worktree.join("side.txt"), "side\n").unwrap();
+    git(&merge.worktree, &["add", "side.txt"]);
+    git(&merge.worktree, &["commit", "-qm", "Side"]);
+    git(&merge.worktree, &["checkout", "-q", &original]);
+    git(
+        &merge.worktree,
+        &["merge", "--no-ff", "side", "-m", "Merge"],
+    );
+    std::fs::write(merge.worktree.join("changes.txt"), "staged merge change\n").unwrap();
+    git(&merge.worktree, &["add", "changes.txt"]);
+    let merge_head = git(&merge.worktree, &["rev-parse", "HEAD"]);
+    let merge_tree = merge.file("changes.txt")["indexTree"].clone();
+    let error = merge
+        .service
+        .review_action(&json!({
+            "operationId": merge.operation_id, "name": merge.name,
+            "operation": "commit", "message": "Must not merge", "headCommit": merge_head,
+            "indexTree": merge_tree,
+        }))
+        .unwrap_err();
+    assert!(error.contains("Merge"), "{error}");
+    assert_eq!(git(&merge.worktree, &["rev-parse", "HEAD"]), merge_head);
 }
 
 #[test]

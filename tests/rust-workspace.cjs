@@ -10,7 +10,7 @@ async function checkRedraw(label, fixture, continuation, split = 0) {
   if (redraw.error) throw redraw.error;
   assert.equal(redraw.status, 0, redraw.stderr);
   const create = () => new Terminal({ cols: 80, rows: 24, allowProposedApi: true });
-  const source = create(), electron = create(), rust = create();
+  const source = create(), reference = create(), rust = create();
   const addon = new SerializeAddon();
   source.loadAddon(addon);
   const write = (term, data) => new Promise((resolve) => term.write(data, resolve));
@@ -28,18 +28,18 @@ async function checkRedraw(label, fixture, continuation, split = 0) {
   };
   try {
     await write(source, fixture);
-    await write(electron, addon.serialize());
+    await write(reference, addon.serialize());
     await write(rust, redraw.stdout);
     if (continuation) {
       await write(source, continuation);
       await write(rust, continuation);
       assert.deepEqual(screen(rust), screen(source), `${label}: Rust redraw can resume the original xterm stream`);
     } else {
-      assert.deepEqual(screen(rust), screen(electron), `${label}: Rust and Electron redraw the same xterm state`);
+      assert.deepEqual(screen(rust), screen(reference), `${label}: Rust and xterm.js redraw the same xterm state`);
     }
     console.log(`PASS xterm redraw: ${label}`);
   } finally {
-    for (const term of [source, electron, rust]) term.dispose();
+    for (const term of [source, reference, rust]) term.dispose();
   }
 }
 

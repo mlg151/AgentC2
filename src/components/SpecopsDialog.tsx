@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import type { Settings, SpecopsDefinition, SpecopsRun, GithubResult } from '../types';
 import { Modal } from './Modal';
 
-export function SpecopsDialog({ settings, onClose, onBoard }: { settings: Settings; onClose: () => void; onBoard?: () => void }) {
+export function SpecopsDialog({ settings, onClose }: { settings: Settings; onClose: () => void }) {
   const [definition, setDefinition] = useState<SpecopsDefinition | null>(null);
   const [runs, setRuns] = useState<SpecopsRun[]>([]);
   const [tab, setTab] = useState('missions');
@@ -63,6 +63,6 @@ export function SpecopsDialog({ settings, onClose, onBoard }: { settings: Settin
       </>}
     </div>
     {error ? <p role="alert" className="form-error">{error}</p> : null}
-    <div className="dialog-actions">{onBoard ? <button className="button-secondary" onClick={onBoard}>Mission board</button> : null}<button className="button-secondary" onClick={onClose}>Close</button></div>
+    <div className="dialog-actions"><button className="button-secondary" onClick={onClose}>Close</button></div>
   </Modal>;
 }

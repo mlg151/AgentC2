@@ -6,10 +6,10 @@ const { execFileSync } = require('node:child_process');
 const { createCoverageMap } = require('istanbul-lib-coverage');
 const artifacts = require('../scripts/coverage-artifacts.cjs');
 
-const file = 'electron/fixture.cjs';
+const file = 'workers/fixture.cjs';
 const location = { start: { line: 1, column: 0 }, end: { line: 1, column: 12 } };
 const coverage = (statement, branch, fn) => structuredClone({ path: file, sourceHash: 'b'.repeat(64), statementMap: { 0: location }, fnMap: { 0: { name: 'fixture', decl: location, loc: location, line: 1 } }, branchMap: { 0: { type: 'branch', line: 1, loc: location, locations: [location] } }, s: { 0: statement }, b: { 0: [branch] }, f: { 0: fn } });
-const metadata = { version: 2, revision: 'a'.repeat(40), dirty: false, sources: { [file]: 'b'.repeat(64), 'electron/fixture.py': 'c'.repeat(64) }, instrumentation: { 'scripts/coverage.cjs': 'd'.repeat(64) } };
+const metadata = { version: 2, revision: 'a'.repeat(40), dirty: false, sources: { [file]: 'b'.repeat(64), 'workers/fixture.py': 'c'.repeat(64) }, instrumentation: { 'scripts/coverage.cjs': 'd'.repeat(64) } };
 const groups = [...new Set(Object.values(artifacts.SHARDS).flatMap((shard) => shard.groups))];
 const inventory = { suites: groups.map((group) => ({ id: group === 'linux-python' ? 'chat-upgrade-python' : group + '-fixture', group })) };
 const result = (id) => ({ id, status: 'success', code: 0, signal: null, durationSeconds: 1.5, skips: [] });
@@ -17,7 +17,7 @@ function shard(label) {
   const policy = artifacts.SHARDS[label];
   return { version: 2, javascriptMeasurement: { format: require('../scripts/source-coverage.cjs').format, instrumenter: require('../scripts/source-coverage.cjs').version }, label, platform: policy.platform, arch: policy.arch, metadata: structuredClone(metadata),
     suites: Object.fromEntries(policy.groups.map((group) => [group, inventory.suites.filter((suite) => suite.group === group).map((suite) => result(suite.id))])),
-    javascript: { [file]: coverage(0, 0, 0) }, python: { version: '7.16.0', branchCoverage: true, processReports: label === 'linux-cleanup' ? 0 : 1, files: {} } };
+    javascript: { [file]: coverage(0, 0, 0) }, python: { version: '7.16.0', branchCoverage: true, processReports: 1, files: {} } };
 }
 const all = () => Object.keys(artifacts.SHARDS).map(shard);
 const expected = { [file]: { ...coverage(0, 0, 0), all: true } };
@@ -43,7 +43,7 @@ const newlineUnion = artifacts.mergeJavascript([{ [file]: crlf }, { [file]: lf }
 assert.equal(newlineUnion.statements.total, 1); assert.equal(newlineUnion.statements.covered, 1, 'C8 line statements must not duplicate because of CRLF trailing columns');
 assert.deepEqual(artifacts.SHARDS['linux-ssh'].groups, ['linux-python']);
 assert.deepEqual(artifacts.SHARDS['linux-chat'].groups, ['linux-chat']);
-assert.deepEqual(artifacts.SHARDS['linux-ui'].groups, ['linux-web', 'linux-ui']);
+assert.deepEqual(artifacts.SHARDS['linux-ui'].groups, ['linux-web']);
 for (const item of valid) {
   assert.throws(() => merge(valid.filter(other => other !== item)), /Missing coverage shard/);
   const failed = structuredClone(valid);
@@ -60,14 +60,14 @@ for (const mutate of [
   (item) => { item.javascript[file].b[0] = [-1]; },
   (item) => { item.javascript[file].b[0] = [1, 1]; },
   (item) => { item.javascript[file].f = {}; },
-  (item) => { item.javascript[file].path = 'electron/other.cjs'; },
+  (item) => { item.javascript[file].path = 'workers/other.cjs'; },
   (item) => { item.javascriptMeasurement.format = 'v8'; },
   (item) => { item.javascript[file].sourceHash = 'wrong'; },
   (item) => { item.javascript[file].fnMap[0].loc.start.column++; },
   (item) => { item.platform = 'wrong'; },
   (item) => { item.arch = 'wrong'; },
   (item) => { item.version = 3; },
-  (item) => { delete item.suites.desktop; },
+  (item) => { delete item.suites.core; },
   (item) => { item.suites.core = []; },
   (item) => { item.suites.core.push(item.suites.core[0]); },
   (item) => { item.suites.core[0].status = 'failure'; },
@@ -76,22 +76,24 @@ for (const mutate of [
   (item) => { item.suites.core[0].durationSeconds = NaN; },
   (item) => { item.python.branchCoverage = false; },
   (item) => { item.python.version = '7.15.0'; },
-  (item) => { item.python.processReports = 0; },
   (item) => { item.python.files = { '../fixture.py': {} }; },
-  (item) => { item.python.files = { 'electron/fixture.py': { fixture: [[1, '2']] } }; },
+  (item) => { item.python.files = { 'workers/fixture.py': { fixture: [[1, '2']] } }; },
 ]) {
   const input = all(); mutate(input[0]); assert.throws(() => merge(input));
 }
+const noPython = all();
+noPython.find(item => item.label === 'linux-cleanup').python.processReports = 0;
+assert.throws(() => merge(noPython), /Python collection is missing/);
 const skipped = all().find((item) => item.label === 'linux-ssh'); skipped.suites['linux-python'][0].skips.push('skipped');
 assert.throws(() => artifacts.validateArtifact(skipped, metadata, inventory, expected), /upgrade regression may not be skipped/);
 const preserved = shard('desktop-linux-x64'); preserved.suites.core[0].skips = ['Optional duplicate system SDK probe; private runtime suite is required separately']; artifacts.validateArtifact(preserved, metadata, inventory, expected);
 assert.deepEqual(preserved.suites.core[0].skips, ['Optional duplicate system SDK probe; private runtime suite is required separately']);
-for (const [value, base] of [['D:\\a\\AgentC2\\electron\\fixture.cjs', 'd:\\a\\AgentC2'], ['/work/AgentC2/electron/fixture.cjs', '/work/AgentC2'], ['electron/fixture.cjs', '']]) assert.equal(artifacts.canonical(value, base), file);
-for (const value of ['../electron/fixture.cjs', 'electron/../fixture.cjs', '/etc/fixture.cjs', 'electron//fixture.cjs']) assert.throws(() => artifacts.canonical(value, '/work/AgentC2'));
+for (const [value, base] of [['D:\\a\\AgentC2\\workers\\fixture.cjs', 'd:\\a\\AgentC2'], ['/work/AgentC2/workers/fixture.cjs', '/work/AgentC2'], ['workers/fixture.cjs', '']]) assert.equal(artifacts.canonical(value, base), file);
+for (const value of ['../workers/fixture.cjs', 'workers/../fixture.cjs', '/etc/fixture.cjs', 'workers//fixture.cjs']) assert.throws(() => artifacts.canonical(value, '/work/AgentC2'));
 
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-coverage-artifacts-'));
 try {
-  fs.mkdirSync(path.join(directory, 'electron')); fs.mkdirSync(path.join(directory, 'scripts'));
+  fs.mkdirSync(path.join(directory, 'workers')); fs.mkdirSync(path.join(directory, 'scripts'));
   fs.writeFileSync(path.join(directory, file), 'function fixture() {}\r\n');
   fs.writeFileSync(path.join(directory, 'scripts/coverage.cjs'), 'collector\r\n');
   let dirty = '';
@@ -101,7 +103,7 @@ try {
   assert.deepEqual(artifacts.metadata(directory, git), before, 'CRLF/LF checkouts represent the same source and collector');
   fs.writeFileSync(path.join(directory, file), 'function fixture() { changed(); }\n');
   assert.throws(() => artifacts.assertMetadata(artifacts.metadata(directory, git), before), /changed/);
-  dirty = ' M electron/fixture.cjs'; assert.equal(artifacts.metadata(directory, git).dirty, true);
+  dirty = ' M workers/fixture.cjs'; assert.equal(artifacts.metadata(directory, git).dirty, true);
   fs.writeFileSync(path.join(directory, '.gitignore'), 'reports/\ncollection/\nlegacy/\n');
   const command = (...args) => execFileSync('git', ['-c', 'user.name=Coverage fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: directory, stdio: 'pipe' });
   command('init', '-q'); command('add', '.'); command('commit', '-qm', 'Fixture source');

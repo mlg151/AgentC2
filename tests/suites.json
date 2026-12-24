@@ -6,76 +6,6 @@
       "group": "core"
     },
     {
-      "id": "navigation-boundaries.e2e",
-      "file": "tests/navigation-boundaries.e2e.cjs",
-      "group": "linux-web"
-    },
-    {
-      "id": "peer-settings-recovery.e2e",
-      "file": "tests/peer-settings-recovery.e2e.cjs",
-      "group": "linux-web"
-    },
-    {
-      "id": "chat-lifecycle.e2e",
-      "file": "tests/chat-lifecycle.e2e.cjs",
-      "group": "linux-web"
-    },
-    {
-      "id": "chat-command-recovery.e2e",
-      "file": "tests/chat-command-recovery.e2e.cjs",
-      "group": "linux-web"
-    },
-    {
-      "id": "chat-recovery.e2e",
-      "file": "tests/chat-recovery.e2e.cjs",
-      "group": "linux-web"
-    },
-    {
-      "id": "centcom-snapshot",
-      "file": "tests/centcom-snapshot.cjs",
-      "group": "core"
-    },
-    {
-      "id": "centcom-fleet-boundaries",
-      "file": "tests/centcom-fleet-boundaries.cjs",
-      "group": "core"
-    },
-    {
-      "id": "centcom-state-boundaries",
-      "file": "tests/centcom-state-boundaries.cjs",
-      "group": "core"
-    },
-    {
-      "id": "app-recovery.e2e",
-      "file": "tests/app-recovery.e2e.cjs",
-      "group": "linux-web"
-    },
-    {
-      "id": "service-lifecycle",
-      "file": "tests/service-lifecycle.cjs",
-      "group": "core"
-    },
-    {
-      "id": "service-events",
-      "file": "tests/service-events.cjs",
-      "group": "core"
-    },
-    {
-      "id": "service-faults",
-      "file": "tests/service-faults.cjs",
-      "group": "core"
-    },
-    {
-      "id": "service-handoffs",
-      "file": "tests/service-handoffs.cjs",
-      "group": "core"
-    },
-    {
-      "id": "service-boundaries",
-      "file": "tests/service-boundaries.cjs",
-      "group": "core"
-    },
-    {
       "id": "terminal-touch",
       "file": "tests/terminal-touch.cjs",
       "group": "core"
@@ -86,34 +16,14 @@
       "group": "linux-web"
     },
     {
-      "id": "app-workflows.e2e",
-      "file": "tests/app-workflows.e2e.cjs",
-      "group": "linux-web"
-    },
-    {
-      "id": "centcom-support-boundaries",
-      "file": "tests/centcom-support-boundaries.cjs",
-      "group": "core"
-    },
-    {
       "id": "chat-helper-sources-python",
       "file": "tests/chat-helper-sources.py",
-      "group": "linux-python"
-    },
-    {
-      "id": "image-upload-boundaries",
-      "file": "tests/image-upload-boundaries.cjs",
-      "group": "core"
+      "group": "linux-chat"
     },
     {
       "id": "image-upload-python",
       "file": "tests/image-upload.py",
       "group": "linux-python"
-    },
-    {
-      "id": "pair-companion-cli",
-      "file": "tests/pair-companion-cli.cjs",
-      "group": "core"
     },
     {
       "id": "coverage-source-browser.e2e",
@@ -123,21 +33,6 @@
     {
       "id": "coverage-source",
       "file": "tests/coverage-source.cjs",
-      "group": "core"
-    },
-    {
-      "id": "centcom-bindings-boundaries",
-      "file": "tests/centcom-bindings-boundaries.cjs",
-      "group": "core"
-    },
-    {
-      "id": "centcom-launch-boundaries",
-      "file": "tests/centcom-launch-boundaries.cjs",
-      "group": "core"
-    },
-    {
-      "id": "chat-timeline-boundaries",
-      "file": "tests/chat-timeline-boundaries.cjs",
       "group": "core"
     },
     {
@@ -178,42 +73,12 @@
     {
       "id": "session-cleanup-boundaries-python",
       "file": "tests/session-cleanup-boundaries.py",
-      "group": "linux-python"
+      "group": "cleanup"
     },
     {
       "id": "antigravity-cleanup-boundaries-python",
       "file": "tests/antigravity-cleanup-boundaries.py",
-      "group": "linux-python"
-    },
-    {
-      "id": "component-ui.e2e",
-      "file": "tests/component-ui.e2e.cjs",
-      "group": "linux-web"
-    },
-    {
-      "id": "token-cost.e2e",
-      "file": "tests/token-cost.e2e.cjs",
-      "group": "linux-web"
-    },
-    {
-      "id": "checkpoints.ui.e2e",
-      "file": "tests/checkpoints.ui.e2e.cjs",
-      "group": "linux-web"
-    },
-    {
-      "id": "main-contract",
-      "file": "tests/main-contract.cjs",
-      "group": "core"
-    },
-    {
-      "id": "config-boundaries",
-      "file": "tests/config-boundaries.cjs",
-      "group": "core"
-    },
-    {
-      "id": "onboarding",
-      "file": "tests/onboarding.cjs",
-      "group": "core"
+      "group": "cleanup"
     },
     {
       "id": "remote-boundaries-python",
@@ -221,54 +86,14 @@
       "group": "linux-python"
     },
     {
-      "id": "project-inspector",
-      "file": "tests/project-inspector.cjs",
-      "group": "core"
-    },
-    {
-      "id": "project-inspector-python",
-      "file": "tests/project-inspector.py",
-      "group": "linux-python"
-    },
-    {
       "id": "chat-runtime-unit-python",
       "file": "tests/chat-runtime-unit.py",
-      "group": "linux-python"
+      "group": "linux-chat"
     },
     {
       "id": "chat-provider-contracts-python",
       "file": "tests/chat-provider-contracts.py",
-      "group": "linux-python"
-    },
-    {
-      "id": "centcom-dispatch",
-      "file": "tests/centcom-dispatch.cjs",
-      "group": "core"
-    },
-    {
-      "id": "commander-unit",
-      "file": "tests/commander-unit.cjs",
-      "group": "core"
-    },
-    {
-      "id": "oporders-unit",
-      "file": "tests/oporders-unit.cjs",
-      "group": "core"
-    },
-    {
-      "id": "attention",
-      "file": "tests/attention.cjs",
-      "group": "core"
-    },
-    {
-      "id": "token-cost",
-      "file": "tests/token-cost.cjs",
-      "group": "core"
-    },
-    {
-      "id": "mac-update-unit",
-      "file": "tests/mac-update-unit.cjs",
-      "group": "core"
+      "group": "linux-chat"
     },
     {
       "id": "coverage-normalization-python",
@@ -281,33 +106,8 @@
       "group": "linux-python"
     },
     {
-      "id": "centcom-boundary",
-      "file": "tests/centcom-boundary.cjs",
-      "group": "core"
-    },
-    {
-      "id": "tmux-control",
-      "file": "tests/tmux-control.cjs",
-      "group": "core"
-    },
-    {
-      "id": "renderer-contract",
-      "file": "tests/renderer-contract.cjs",
-      "group": "core"
-    },
-    {
       "id": "coverage-policy",
       "file": "tests/coverage-policy.cjs",
-      "group": "core"
-    },
-    {
-      "id": "terminal-scroll",
-      "file": "tests/terminal-scroll.cjs",
-      "group": "core"
-    },
-    {
-      "id": "bridge-contract",
-      "file": "tests/bridge-contract.cjs",
       "group": "core"
     },
     {
@@ -316,234 +116,14 @@
       "group": "core"
     },
     {
-      "id": "centcom",
-      "file": "tests/centcom.cjs",
-      "group": "core"
-    },
-    {
-      "id": "centcom-operations",
-      "file": "tests/centcom-operations.cjs",
-      "group": "core"
-    },
-    {
-      "id": "centcom-schema",
-      "file": "tests/centcom-schema.cjs",
-      "group": "core"
-    },
-    {
-      "id": "centcom-doctrine",
-      "file": "tests/centcom-doctrine.cjs",
-      "group": "core"
-    },
-    {
-      "id": "centcom-support",
-      "file": "tests/centcom-support.cjs",
-      "group": "core"
-    },
-    {
-      "id": "centcom-launch",
-      "file": "tests/centcom-launch.cjs",
-      "group": "core"
-    },
-    {
-      "id": "centcom-missions",
-      "file": "tests/centcom-missions.cjs",
-      "group": "core"
-    },
-    {
-      "id": "centcom-history",
-      "file": "tests/centcom-history.cjs",
-      "group": "core"
-    },
-    {
-      "id": "centcom-evidence",
-      "file": "tests/centcom-evidence.cjs",
-      "group": "core"
-    },
-    {
-      "id": "centcom-turn",
-      "file": "tests/centcom-turn.cjs",
-      "group": "core"
-    },
-    {
-      "id": "centcom-automations",
-      "file": "tests/centcom-automations.cjs",
-      "group": "core"
-    },
-    {
-      "id": "centcom-bindings",
-      "file": "tests/centcom-bindings.cjs",
-      "group": "core"
-    },
-    {
-      "id": "centcom-oporders",
-      "file": "tests/centcom-oporders.cjs",
-      "group": "linux-python"
-    },
-    {
-      "id": "centcom-recovery",
-      "file": "tests/centcom-recovery.cjs",
-      "group": "linux-python"
-    },
-    {
-      "id": "specops",
-      "file": "tests/specops.cjs",
-      "group": "core"
-    },
-    {
-      "id": "chat-protocol",
-      "file": "tests/chat-protocol.cjs",
-      "group": "core"
-    },
-    {
-      "id": "chat-service",
-      "file": "tests/chat-service.cjs",
-      "group": "core"
-    },
-    {
-      "id": "chat-timeline",
-      "file": "tests/chat-timeline.cjs",
-      "group": "core"
-    },
-    {
-      "id": "updates",
-      "file": "tests/updates.cjs",
-      "group": "core"
-    },
-    {
-      "id": "source-updates",
-      "file": "tests/source-updates.cjs",
-      "group": "core"
-    },
-    {
-      "id": "update-manifests",
-      "file": "tests/update-manifests.cjs",
-      "group": "core"
-    },
-    {
-      "id": "mac-updates",
-      "file": "tests/mac-updates.cjs",
-      "group": "core"
-    },
-    {
-      "id": "rename",
-      "file": "tests/rename.cjs",
-      "group": "core"
-    },
-    {
-      "id": "loop-breaker",
-      "file": "tests/loop-breaker.cjs",
-      "group": "core"
-    },
-    {
-      "id": "readiness",
-      "file": "tests/readiness.cjs",
-      "group": "core"
-    },
-    {
-      "id": "exercises",
-      "file": "tests/exercises.cjs",
-      "group": "core"
-    },
-    {
-      "id": "race-compare",
-      "file": "tests/race-compare.cjs",
-      "group": "core"
-    },
-    {
-      "id": "cleanup",
-      "file": "tests/cleanup.cjs",
-      "group": "core"
-    },
-    {
-      "id": "situation",
-      "file": "tests/situation.cjs",
-      "group": "core"
-    },
-    {
-      "id": "mission-board",
-      "file": "tests/mission-board.cjs",
-      "group": "core"
-    },
-    {
-      "id": "mission-board.ui.e2e",
-      "file": "tests/mission-board.ui.e2e.cjs",
-      "group": "linux-web"
-    },
-    {
-      "id": "reconnect",
-      "file": "tests/reconnect.cjs",
-      "group": "core"
-    },
-    {
-      "id": "remote-control",
-      "file": "tests/remote-control.cjs",
-      "group": "core"
-    },
-    {
-      "id": "image-upload",
-      "file": "tests/image-upload.cjs",
-      "group": "core"
-    },
-    {
-      "id": "tunnels",
-      "file": "tests/tunnels.cjs",
-      "group": "core"
-    },
-    {
-      "id": "local",
-      "file": "tests/local.cjs",
-      "group": "core"
-    },
-    {
-      "id": "local-service",
-      "file": "tests/local-service.cjs",
-      "group": "core"
-    },
-    {
       "id": "companion-client",
       "file": "tests/companion-client.cjs",
-      "group": "core"
-    },
-    {
-      "id": "packaging",
-      "file": "tests/packaging.cjs",
-      "group": "core"
-    },
-    {
-      "id": "native-pty",
-      "file": "tests/native-pty.cjs",
-      "group": "core"
-    },
-    {
-      "id": "productivity",
-      "file": "tests/productivity.cjs",
-      "group": "core"
-    },
-    {
-      "id": "platform",
-      "file": "tests/platform.cjs",
       "group": "core"
     },
     {
       "id": "ci-policy",
       "file": "tests/ci-policy.cjs",
       "group": "core"
-    },
-    {
-      "id": "desktop.e2e",
-      "file": "tests/desktop.e2e.cjs",
-      "group": "desktop"
-    },
-    {
-      "id": "update-download.e2e",
-      "file": "tests/update-download.e2e.cjs",
-      "group": "updater"
-    },
-    {
-      "id": "windows-local.e2e",
-      "file": "tests/windows-local.e2e.cjs",
-      "group": "windows"
     },
     {
       "id": "fixture-cleanup",
@@ -596,11 +176,6 @@
       "group": "linux-python"
     },
     {
-      "id": "worktree-checkpoints-python",
-      "file": "tests/worktree-checkpoints.py",
-      "group": "linux-python"
-    },
-    {
       "id": "provider-telemetry-python",
       "file": "tests/provider-telemetry.py",
       "group": "linux-python"
@@ -613,7 +188,7 @@
     {
       "id": "chat-runtime-python",
       "file": "tests/chat-runtime.py",
-      "group": "linux-python"
+      "group": "linux-chat"
     },
     {
       "id": "chat-upgrade-python",
@@ -631,191 +206,19 @@
       "group": "linux-python"
     },
     {
-      "id": "chat-ui.e2e",
-      "file": "tests/chat-ui.e2e.cjs",
-      "group": "linux-web"
-    },
-    {
       "id": "companion-filters.e2e",
       "file": "tests/companion-filters.e2e.cjs",
       "group": "linux-web"
     },
     {
-      "id": "desktop-sessions.e2e",
-      "file": "tests/desktop-sessions.e2e.cjs",
-      "group": "linux-web"
-    },
-    {
-      "id": "session-updates.e2e",
-      "file": "tests/session-updates.e2e.cjs",
-      "group": "linux-web"
-    },
-    {
-      "id": "tunnels.e2e",
-      "file": "tests/tunnels.e2e.cjs",
-      "group": "linux-ui"
-    },
-    {
-      "id": "oporders.e2e",
-      "file": "tests/oporders.e2e.cjs",
-      "group": "linux-ui"
-    },
-    {
-      "id": "oporders.ui.e2e",
-      "file": "tests/oporders.ui.e2e.cjs",
-      "group": "linux-ui"
-    },
-    {
-      "id": "sitrep.e2e",
-      "file": "tests/sitrep.e2e.cjs",
-      "group": "linux-ui"
-    },
-    {
-      "id": "exercises.e2e",
-      "file": "tests/exercises.e2e.cjs",
-      "group": "linux-ui"
-    },
-    {
-      "id": "flash.e2e",
-      "file": "tests/flash.e2e.cjs",
-      "group": "linux-ui"
-    },
-    {
-      "id": "loop-breaker.e2e",
-      "file": "tests/loop-breaker.e2e.cjs",
-      "group": "linux-ui"
-    },
-    {
-      "id": "terminal.e2e",
-      "file": "tests/terminal.e2e.cjs",
-      "group": "linux-ui"
-    },
-    {
-      "id": "workspace.e2e",
-      "file": "tests/workspace.e2e.cjs",
-      "group": "linux-ui"
-    },
-    {
-      "id": "companion.e2e",
-      "file": "tests/companion.e2e.cjs",
-      "group": "linux-ui"
-    },
-    {
-      "id": "specops.ui.e2e",
-      "file": "tests/specops.ui.e2e.cjs",
-      "group": "linux-ui"
-    },
-    {
-      "id": "centcom.ui.e2e",
-      "file": "tests/centcom.ui.e2e.cjs",
-      "group": "linux-ui"
-    },
-    {
-      "id": "chat-launch.e2e",
-      "file": "tests/chat-launch.e2e.cjs",
-      "group": "linux-chat"
-    },
-    {
-      "id": "centcom-bridge.e2e",
-      "file": "tests/centcom-bridge.e2e.cjs",
-      "group": "linux-chat"
-    },
-    {
-      "id": "centcom-adapters.e2e",
-      "file": "tests/centcom-adapters.e2e.cjs",
-      "group": "linux-chat"
-    },
-    {
-      "id": "centcom-workflows.e2e",
-      "file": "tests/centcom-workflows.e2e.cjs",
-      "group": "linux-chat"
-    },
-    {
-      "id": "centcom-hooks.e2e",
-      "file": "tests/centcom-hooks.e2e.cjs",
-      "group": "linux-chat"
-    },
-    {
-      "id": "cleanup.e2e",
-      "file": "tests/cleanup.e2e.cjs",
-      "group": "cleanup"
-    },
-    {
-      "id": "packaged",
-      "file": "tests/desktop.e2e.cjs",
-      "group": "packaged",
-      "args": [
-        "--packaged"
-      ]
-    },
-    {
-      "id": "rename-native",
-      "file": "tests/rename.cjs",
-      "group": "linux-python",
-      "args": [
-        "--native"
-      ]
-    },
-    {
-      "id": "chat-ui-opencode",
-      "file": "tests/chat-ui.e2e.cjs",
-      "group": "linux-web",
-      "env": {
-        "AGENTC2_CHAT_UI_PROVIDER": "opencode"
-      }
-    },
-    {
-      "id": "chat-launch-local",
-      "file": "tests/chat-launch.e2e.cjs",
-      "group": "linux-chat",
-      "env": {
-        "AGENTC2_CHAT_TEST_LOCAL": "1"
-      }
-    },
-    {
-      "id": "local-lifecycle",
-      "file": "tests/local-lifecycle.cjs",
-      "group": "linux-python"
-    },
-    {
-      "id": "overwatch-window.e2e",
-      "file": "tests/overwatch-window.e2e.cjs",
-      "group": "desktop"
-    },
-    {
-      "id": "window-sender",
-      "file": "tests/window-sender.cjs",
-      "group": "core"
-    },
-    {
-      "id": "peer-sync",
-      "file": "tests/peer-sync.cjs",
-      "group": "core"
-    },
-    {
-      "id": "peer-sync-ui",
-      "file": "tests/peer-sync.e2e.cjs",
-      "group": "desktop"
-    },
-    {
-      "id": "centcom-target-boundaries",
-      "file": "tests/centcom-target-boundaries.cjs",
-      "group": "core"
-    },
-    {
       "id": "chat-worker-boundaries-python",
       "file": "tests/chat-worker-boundaries.py",
-      "group": "linux-python"
-    },
-    {
-      "id": "centcom-persisted-targets",
-      "file": "tests/centcom-persisted-targets.cjs",
-      "group": "core"
+      "group": "linux-chat"
     },
     {
       "id": "chat-codex-boundaries-python",
       "file": "tests/chat-codex-boundaries.py",
-      "group": "linux-python"
+      "group": "linux-chat"
     },
     {
       "id": "companion-api",
@@ -853,28 +256,8 @@
       "group": "linux-web"
     },
     {
-      "id": "companion-image",
-      "file": "tests/companion-image.cjs",
-      "group": "linux-web"
-    },
-    {
-      "id": "companion-metadata",
-      "file": "tests/companion-metadata.cjs",
-      "group": "linux-web"
-    },
-    {
-      "id": "companion-operations",
-      "file": "tests/companion-operations.cjs",
-      "group": "linux-web"
-    },
-    {
       "id": "companion-panels",
       "file": "tests/companion-panels.cjs",
-      "group": "linux-web"
-    },
-    {
-      "id": "companion-preview",
-      "file": "tests/companion-preview.cjs",
       "group": "linux-web"
     },
     {
@@ -903,24 +286,9 @@
       "group": "linux-web"
     },
     {
-      "id": "desktop-components",
-      "file": "tests/desktop-components.cjs",
-      "group": "linux-web"
-    },
-    {
-      "id": "gateway-parity",
-      "file": "tests/gateway-parity.cjs",
-      "group": "linux-web"
-    },
-    {
-      "id": "metadata-bridge",
-      "file": "tests/metadata-bridge.cjs",
-      "group": "linux-web"
-    },
-    {
       "id": "rust-preview-startup",
       "file": "tests/rust-preview-startup.cjs",
-      "group": "desktop"
+      "group": "core"
     },
     {
       "id": "rust-port-gate",
@@ -936,26 +304,115 @@
       "id": "rust-preview-tunnel-links",
       "file": "tests/rust-preview-tunnel-links.cjs",
       "group": "core"
+    },
+    {
+      "id": "rust-only",
+      "file": "tests/rust-only.cjs",
+      "group": "core"
+    },
+    {
+      "id": "rust-telemetry",
+      "file": "tests/rust-telemetry.cjs",
+      "group": "core"
+    },
+    {
+      "id": "rust-project-inspector",
+      "file": "tests/rust-project-inspector.cjs",
+      "group": "core"
+    },
+    {
+      "id": "rust-onboarding",
+      "file": "tests/rust-onboarding.cjs",
+      "group": "core"
+    },
+    {
+      "id": "rust-release-signing",
+      "file": "tests/rust-release-signing.cjs",
+      "group": "core"
+    },
+    {
+      "id": "chat-lifecycle.e2e",
+      "file": "tests/chat-lifecycle.e2e.cjs",
+      "group": "linux-web"
+    },
+    {
+      "id": "chat-command-recovery.e2e",
+      "file": "tests/chat-command-recovery.e2e.cjs",
+      "group": "linux-web"
+    },
+    {
+      "id": "chat-recovery.e2e",
+      "file": "tests/chat-recovery.e2e.cjs",
+      "group": "linux-web"
+    },
+    {
+      "id": "chat-timeline-boundaries",
+      "file": "tests/chat-timeline-boundaries.cjs",
+      "group": "core"
+    },
+    {
+      "id": "chat-timeline",
+      "file": "tests/chat-timeline.cjs",
+      "group": "linux-chat"
+    },
+    {
+      "id": "chat-journal-python",
+      "file": "tests/chat-journal.py",
+      "group": "linux-chat"
+    },
+    {
+      "id": "chat-worker-python",
+      "file": "tests/chat-worker.py",
+      "group": "linux-chat"
+    },
+    {
+      "id": "chat-codex-python",
+      "file": "tests/chat-codex.py",
+      "group": "linux-chat"
+    },
+    {
+      "id": "chat-opencode-python",
+      "file": "tests/chat-opencode.py",
+      "group": "linux-chat"
+    },
+    {
+      "id": "chat-antigravity-python",
+      "file": "tests/chat-antigravity.py",
+      "group": "linux-chat"
+    },
+    {
+      "id": "navigation-boundaries.e2e",
+      "file": "tests/navigation-boundaries.e2e.cjs",
+      "group": "linux-web"
+    },
+    {
+      "id": "peer-settings-recovery.e2e",
+      "file": "tests/peer-settings-recovery.e2e.cjs",
+      "group": "linux-web"
+    },
+    {
+      "id": "component-ui.e2e",
+      "file": "tests/component-ui.e2e.cjs",
+      "group": "linux-web"
+    },
+    {
+      "id": "situation",
+      "file": "tests/situation.cjs",
+      "group": "linux-python"
+    },
+    {
+      "id": "companion-dialogs",
+      "file": "tests/companion-dialogs.cjs",
+      "group": "cleanup"
+    },
+    {
+      "id": "worker-contracts",
+      "file": "tests/worker-contracts.py",
+      "group": "linux-python"
     }
   ],
   "nested": {
-    "tests/chat-journal.py": [
-      "chat-protocol"
-    ],
-    "tests/chat-worker.py": [
-      "chat-protocol"
-    ],
-    "tests/chat-codex.py": [
-      "chat-protocol"
-    ],
-    "tests/chat-opencode.py": [
-      "chat-protocol"
-    ],
-    "tests/chat-antigravity.py": [
-      "chat-protocol"
-    ],
     "tests/chat-claude-native.py": [
-      "chat-protocol",
       "chat-runtime-python"
     ],
     "tests/chat-antigravity-sdk.py": [
@@ -966,7 +423,10 @@
     "tests/rust-preview-smoke.sh": "Driven by `scripts/check-rust-packaged.sh`, which the required Linux job runs against the deb it builds. Locally it needs Xvfb, WebKitGTK, xdotool, ImageMagick, and Tesseract, which is why it is not part of a suite group; it uses disposable tmux locally or the explicit loopback SSH fixture.",
     "tests/rust-preview-companion.cjs": "Browser subprocess of the packaged smoke, enabled by `AGENTC2_COMPANION_BUILD` with a companion-only bundle and a local Chromium. Run by the same required Linux job through `scripts/check-rust-packaged.sh`.",
     "tests/rust-desktop-remote-ui.cjs": "Required in the isolated Linux SSH job before the packaged matrix; uses the built Rust panel and Chromium with stub IPC and captures sanitized screenshots.",
-    "tests/rust-desktop-remote.cjs": "Driven by the required Linux Debian leg in scripts/check-rust-packaged.sh. Needs Xvfb, dbus-run-session, Openbox, X11 utilities, ImageMagick, Tesseract and tmux; uses a disposable desktop home and the package's bundled companion assets. The installed Debian rehearsal requires bubblewrap and a verified published v0.4.19 package.",
+    "tests/rust-checkpoints.cjs": "Requires the built Rust preview and Chromium; run after `npm run build:rust-preview` for disposable IPC timeline/restore evidence and screenshots.",
+    "tests/rust-mission-board.cjs": "Runs in the isolated Linux Rust desktop companion shard after build:rust-preview; uses the real WASM UI with stub IPC and retains desktop/narrow screenshots.",
+    "tests/race-compare.cjs": "Requires `npm run build:rust-preview` and Chromium; uses disposable mocked exercise IPC and captures desktop/narrow race screenshots without provider credentials.",
+    "tests/rust-desktop-remote.cjs": "Driven by the required Linux Debian leg in scripts/check-rust-packaged.sh. Needs Xvfb, dbus-run-session, Openbox, X11 utilities, ImageMagick, Tesseract and tmux; uses a disposable desktop home and the package's bundled companion assets. The installed Debian rehearsal requires bubblewrap and a verified published v0.5.1 package.",
     "tests/rust-preview-worktree.py": "AT-SPI subprocess for the packaged SSH worktree mode of rust-preview-smoke.sh, run by the Linux SSH job.",
     "tests/launch-modes.cjs": "Opt-in SSH host with installed provider CLIs; verifies real launch and resume flags.",
     "tests/claude-gated.cjs": "Opt-in installed Claude CLI boundary probe against a local model fixture; no paid calls.",

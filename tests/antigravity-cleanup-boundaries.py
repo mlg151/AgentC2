@@ -27,7 +27,7 @@ class SnapshotTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.home = Path(self.temp.name)
         self.scope = {"__name__": "antigravity_boundaries"}
-        exec_sources(self.scope, *(ROOT / "electron" / name for name in ("antigravity-cleanup.py", "session-cleanup.py", "remote.py")))
+        exec_sources(self.scope, *(ROOT / "workers" / name for name in ("antigravity-cleanup.py", "session-cleanup.py", "remote.py")))
         self.scope.update(HOME=self.home, run=lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0, "1.4.4\n", ""))
         self.root = self.home / ".gemini" / "antigravity-cli"
         self.summary = self.root / "conversation_summaries.db"
@@ -207,7 +207,7 @@ class SnapshotTests(unittest.TestCase):
 class PickerTests(unittest.TestCase):
     def setUp(self):
         self.scope = {"__name__": "picker_boundary_fixture"}
-        exec_sources(self.scope, *(ROOT / "electron" / name for name in ("antigravity-cleanup.py", "remote.py")))
+        exec_sources(self.scope, *(ROOT / "workers" / name for name in ("antigravity-cleanup.py", "remote.py")))
         self.now = 0
         self.calls = []
         self.phase = "startup"

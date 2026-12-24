@@ -6,11 +6,11 @@ const { isDeepStrictEqual } = require('node:util');
 const { createCoverageMap } = require('istanbul-lib-coverage');
 
 const SHARDS = {
-  'desktop-win-x64': { platform: 'win32', arch: 'x64', groups: ['core', 'desktop', 'updater', 'windows', 'packaged'] },
-  'desktop-linux-x64': { platform: 'linux', arch: 'x64', groups: ['core', 'desktop', 'updater', 'packaged'] },
+  'desktop-win-x64': { platform: 'win32', arch: 'x64', groups: ['core'] },
+  'desktop-linux-x64': { platform: 'linux', arch: 'x64', groups: ['core'] },
   'linux-ssh': { platform: 'linux', arch: 'x64', groups: ['linux-python'] },
   'linux-chat': { platform: 'linux', arch: 'x64', groups: ['linux-chat'] },
-  'linux-ui': { platform: 'linux', arch: 'x64', groups: ['linux-web', 'linux-ui'] },
+  'linux-ui': { platform: 'linux', arch: 'x64', groups: ['linux-web'] },
   'linux-cleanup': { platform: 'linux', arch: 'x64', groups: ['cleanup'] },
 };
 
@@ -117,7 +117,7 @@ function suiteEvidence(label, reports, inventory) {
 function pythonData(value, sources) {
   if (value?.version !== '7.16.0' || value.branchCoverage !== true || !Number.isSafeInteger(value.processReports) || value.processReports < 0 || !value.files || typeof value.files !== 'object' || Array.isArray(value.files)) throw Error('Pinned Python branch coverage is required');
   for (const [file, contexts] of Object.entries(value.files)) {
-    if (!Object.hasOwn(sources, file) || !/^electron\/.*\.py$/.test(file) || !contexts || Array.isArray(contexts) || typeof contexts !== 'object') throw Error(`Unexpected Python coverage source: ${file}`);
+    if (!Object.hasOwn(sources, file) || !/^workers\/.*\.py$/.test(file) || !contexts || Array.isArray(contexts) || typeof contexts !== 'object') throw Error(`Unexpected Python coverage source: ${file}`);
     for (const arcs of Object.values(contexts)) if (!Array.isArray(arcs) || arcs.some((arc) => !Array.isArray(arc) || arc.length !== 2 || arc.some((line) => !Number.isSafeInteger(line)))) throw Error(`Invalid Python branch arcs: ${file}`);
   }
   if (!value.processReports && Object.values(value.files).some((contexts) => Object.values(contexts).some((arcs) => arcs.length))) throw Error('Python execution cannot lack process reports');
@@ -134,7 +134,7 @@ function validateArtifact(artifact, expected, inventory, expectedJavascript) {
   javascriptData(artifact.javascript, '', Object.keys(expectedJavascript));
   for (const [file, data] of Object.entries(artifact.javascript)) source.validate(data, expectedJavascript[file], file, true);
   pythonData(artifact.python, expected.sources);
-  if (artifact.label !== 'linux-cleanup' && !artifact.python.processReports) throw Error(`Python collection is missing for ${artifact.label}`);
+  if (shard.groups.some(group => ['linux-python', 'linux-chat', 'cleanup'].includes(group)) && !artifact.python.processReports) throw Error(`Python collection is missing for ${artifact.label}`);
 }
 
 function mergeArtifacts(artifacts, expected, inventory, expectedJavascript) {

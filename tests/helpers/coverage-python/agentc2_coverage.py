@@ -4,7 +4,7 @@ import hashlib
 
 from coverage import CoveragePlugin, FileTracer
 
-SOURCE = Path(__file__).resolve().parents[3] / "electron"
+SOURCE = Path(__file__).resolve().parents[3] / "workers"
 
 
 class CopiedFile(FileTracer):

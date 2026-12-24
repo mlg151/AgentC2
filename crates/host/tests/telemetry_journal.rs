@@ -25,27 +25,58 @@ fn database() -> Connection {
 fn pruning_deletes_provenance_but_preserves_receipts() {
     let db = database();
     record_usage_model(&db, ID, 2, None).unwrap();
-    let null_model: Option<String> = db.query_row(
-        "SELECT model FROM usage_models WHERE session_id=?1 AND event_sequence=2", [ID], |row| row.get(0),
-    ).unwrap();
+    let null_model: Option<String> = db
+        .query_row(
+            "SELECT model FROM usage_models WHERE session_id=?1 AND event_sequence=2",
+            [ID],
+            |row| row.get(0),
+        )
+        .unwrap();
     assert_eq!(null_model, None);
     prune_transcript(&db, ID).unwrap();
     for table in ["events", "requests", "usage_models"] {
-        let count: i64 = db.query_row(&format!("SELECT count(*) FROM {table} WHERE session_id=?1"), [ID], |row| row.get(0)).unwrap();
+        let count: i64 = db
+            .query_row(
+                &format!("SELECT count(*) FROM {table} WHERE session_id=?1"),
+                [ID],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert_eq!(count, 0, "{table} must be pruned");
     }
-    let receipts: i64 = db.query_row("SELECT count(*) FROM commands WHERE session_id=?1", [ID], |row| row.get(0)).unwrap();
+    let receipts: i64 = db
+        .query_row(
+            "SELECT count(*) FROM commands WHERE session_id=?1",
+            [ID],
+            |row| row.get(0),
+        )
+        .unwrap();
     assert_eq!(receipts, 1);
-    let retained: i64 = db.query_row("SELECT retained_from FROM sessions WHERE id=?1", [ID], |row| row.get(0)).unwrap();
+    let retained: i64 = db
+        .query_row(
+            "SELECT retained_from FROM sessions WHERE id=?1",
+            [ID],
+            |row| row.get(0),
+        )
+        .unwrap();
     assert_eq!(retained, 11);
 }
 
 #[test]
 fn pruning_refuses_live_sessions_and_pending_commands() {
     let db = database();
-    db.execute("UPDATE sessions SET state='running' WHERE id=?1", [ID]).unwrap();
+    db.execute("UPDATE sessions SET state='running' WHERE id=?1", [ID])
+        .unwrap();
     assert!(matches!(prune_transcript(&db, ID), Err(Error::PruneState)));
-    db.execute("UPDATE sessions SET state='stopped' WHERE id=?1", [ID]).unwrap();
-    db.execute("UPDATE commands SET state='accepted' WHERE session_id=?1", [ID]).unwrap();
-    assert!(matches!(prune_transcript(&db, ID), Err(Error::PrunePending)));
+    db.execute("UPDATE sessions SET state='stopped' WHERE id=?1", [ID])
+        .unwrap();
+    db.execute(
+        "UPDATE commands SET state='accepted' WHERE session_id=?1",
+        [ID],
+    )
+    .unwrap();
+    assert!(matches!(
+        prune_transcript(&db, ID),
+        Err(Error::PrunePending)
+    ));
 }

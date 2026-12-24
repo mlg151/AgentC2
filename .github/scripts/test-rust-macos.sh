@@ -89,10 +89,10 @@ mounted=0
 ditto -x -k "$zip" "$fixture/from-zip"
 
 if [[ -n ${AGENTC2_LEGACY_MAC_ZIP:-} ]]; then
-  ditto -x -k "$AGENTC2_LEGACY_MAC_ZIP" "$fixture/from-electron"
-  legacy="$fixture/from-electron/AgentC2.app"
+  ditto -x -k "$AGENTC2_LEGACY_MAC_ZIP" "$fixture/from-previous"
+  legacy="$fixture/from-previous/AgentC2.app"
   [[ $(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$legacy/Contents/Info.plist") == com.agentc2.desktop ]]
-  [[ $(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$legacy/Contents/Info.plist") == 0.4.19 ]]
+  [[ $(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$legacy/Contents/Info.plist") == 0.5.1 ]]
   [[ $(lipo -archs "$legacy/Contents/MacOS/AgentC2") == "$(uname -m)" ]]
   "${server[@]}" new-session -ds mac-migration 'exec sleep 300'
   node - "$fixture" "$evidence" "$legacy" <<'NODE'
@@ -164,9 +164,9 @@ async function main() {
   });
   const pane = paneIdentity();
   for (const [phase, app, args] of [
-    ['electron', legacy, [`--user-data-dir=${path.join(fixture, 'electron-browser')}`]],
+    ['previous', legacy, []],
     ['rust', path.join(fixture, 'from-dmg', 'AgentC2.app'), []],
-    ['rollback', legacy, [`--user-data-dir=${path.join(fixture, 'electron-browser')}`]],
+    ['rollback', legacy, []],
   ]) {
     if (fs.existsSync(installed)) fs.renameSync(installed, path.join(fixture, `${phase}-previous.app`));
     execFileSync('ditto', [app, installed]);

@@ -188,7 +188,7 @@ fn session_launch_payload(input: &Value) -> Result<Value, String> {
         "agentId": Value::Null,
         "preset": Value::Null,
         "roeProfile": input.get("roeProfile").cloned().unwrap_or(Value::Null),
-        "hookSource": include_str!("../../../electron/session-hook.py"),
+        "hookSource": include_str!("../../../workers/session-hook.py"),
         "instructions": "",
         "sourceDigest": crate::chat_connect::worker_digest(),
         "chatFiles": serde_json::to_value(crate::chat_connect::worker_bundle())
@@ -411,23 +411,26 @@ impl SpecopsHost for LiveSpecopsHost {
     }
 }
 
-/// Copy recovery snapshots into a fresh preview store without writing the
-/// source. Existing preview state is never overwritten.
-fn import_recovery(base: &Path, source: &Path) -> Result<(), String> {
+/// Copy recovery snapshots without writing the source. CENTCOM remains in the
+/// isolated preview directory; SPECOPS is imported into the same directory the
+/// engine will open (the deployed store for a writable workspace).
+fn import_recovery(centcom_base: &Path, specops_base: &Path, source: &Path) -> Result<(), String> {
     let mut imports = Vec::new();
-    for relative in [
-        "centcom/centcom.json",
-        "specops/runs.json",
-        "specops/specops.yaml",
+    for (relative, to) in [
+        (
+            "centcom/centcom.json",
+            centcom_base.join("centcom/centcom.json"),
+        ),
+        ("specops/runs.json", specops_base.join("runs.json")),
+        ("specops/specops.yaml", specops_base.join("specops.yaml")),
     ] {
         let from = source.join(relative);
         if !from.exists() {
             continue;
         }
-        let to = base.join(relative);
         if to.exists() {
             return Err(format!(
-                "Refusing to overwrite existing preview state: {}",
+                "Refusing to overwrite existing orchestration state: {}",
                 to.display()
             ));
         }
@@ -446,22 +449,22 @@ fn import_recovery(base: &Path, source: &Path) -> Result<(), String> {
     for (to, bytes) in imports {
         let parent = to
             .parent()
-            .ok_or_else(|| "Invalid preview state path".to_string())?;
+            .ok_or_else(|| "Invalid orchestration state path".to_string())?;
         std::fs::create_dir_all(parent)
-            .map_err(|error| format!("Create preview state directory: {error}"))?;
+            .map_err(|error| format!("Create orchestration state directory: {error}"))?;
         let temp = to.with_extension("tmp");
         std::fs::write(&temp, bytes)
-            .map_err(|error| format!("Write recovered preview state: {error}"))?;
+            .map_err(|error| format!("Write recovered orchestration state: {error}"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-                .map_err(|error| format!("Preview directory permissions: {error}"))?;
+                .map_err(|error| format!("Orchestration directory permissions: {error}"))?;
             std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
-                .map_err(|error| format!("Preview state permissions: {error}"))?;
+                .map_err(|error| format!("Orchestration state permissions: {error}"))?;
         }
         std::fs::rename(&temp, &to)
-            .map_err(|error| format!("Commit recovered preview state: {error}"))?;
+            .map_err(|error| format!("Commit recovered orchestration state: {error}"))?;
     }
     Ok(())
 }
@@ -479,11 +482,11 @@ pub struct Orchestration {
 }
 
 impl Orchestration {
-    /// The preview's own data directory. The `--orchestration` surface is a
-    /// validation tool and never writes the deployed Electron stores, so it
-    /// keeps its state here — explicitly separate from `AGENTC2_DATA_DIR` and
-    /// `~/.agentc2` — reusing the engines' private-file conventions (0700
-    /// directory, 0600 files, atomic rename). Recovery sources are read-only.
+    /// The preview's own data directory. Explicit `--orchestration` keeps its
+    /// state here, separate from `AGENTC2_DATA_DIR` and `~/.agentc2`; normal
+    /// Situation Room instead opens SPECOPS from the deployed store. Both use
+    /// the engines' private-file conventions (0700 directory, 0600 files,
+    /// atomic rename). Recovery sources are read-only.
     pub fn preview_directory(home: &Path) -> std::path::PathBuf {
         home.join(".agentc2-preview")
     }
@@ -498,7 +501,7 @@ impl Orchestration {
         home: &Path,
         workspace: Option<Arc<WorkspaceStore>>,
     ) -> Result<Self, String> {
-        Self::open_with_workspace_and_recovery(home, workspace, None)
+        Self::open_with_workspace_and_recovery(home, workspace, None, false)
     }
 
     /// Open the isolated engines, optionally importing a read-only recovery
@@ -507,8 +510,17 @@ impl Orchestration {
         home: &Path,
         workspace: Option<Arc<WorkspaceStore>>,
         recovery: Option<&Path>,
+        deployed: bool,
     ) -> Result<Self, String> {
         let base = Self::preview_directory(home);
+        let specops_base = if deployed {
+            workspace.as_ref().map_or_else(
+                || base.join("specops"),
+                |store| store.path().parent().unwrap_or(home).join("specops"),
+            )
+        } else {
+            base.join("specops")
+        };
         std::fs::create_dir_all(&base).map_err(|error| format!("preview directory: {error}"))?;
         #[cfg(unix)]
         {
@@ -535,7 +547,7 @@ impl Orchestration {
             );
         }
         if let Some(source) = recovery {
-            import_recovery(&base, source)?;
+            import_recovery(&base, &specops_base, source)?;
         }
         let centcom = CentcomEngine::open_with(
             base.join("centcom"),
@@ -547,7 +559,7 @@ impl Orchestration {
             Some(store) => Arc::new(LiveSpecopsHost::new(store)),
             None => Arc::new(PreviewHost),
         };
-        let specops = SpecopsEngine::open(base.join("specops"), host)?;
+        let specops = SpecopsEngine::open(&specops_base, host)?;
         Ok(Self {
             centcom: Mutex::new(centcom),
             specops: Mutex::new(specops),
@@ -669,6 +681,33 @@ mod tests {
             );
         }
         drop(orchestration);
+    }
+
+    #[test]
+    fn writable_workspace_opens_the_deployed_specops_runs_database() {
+        let home = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(WorkspaceStore::open(&home.path().join("deployed/workspace.json")).unwrap());
+        let specops = store.path().parent().unwrap().join("specops");
+        std::fs::create_dir_all(&specops).unwrap();
+        let id = "a".repeat(32);
+        std::fs::write(
+            specops.join("runs.json"),
+            json!([{"id": id.clone(), "version": 1, "state": "halted"}]).to_string(),
+        )
+        .unwrap();
+        let orchestration =
+            Orchestration::open_with_workspace_and_recovery(home.path(), Some(store), None, true)
+                .unwrap();
+        let missions = orchestration.specops.lock().unwrap().list();
+        assert_eq!(missions[0]["id"], json!(id));
+        assert!(
+            !home
+                .path()
+                .join(".agentc2-preview/specops/runs.json")
+                .exists(),
+            "normal Situation Room must not create a fresh preview runs database"
+        );
     }
 
     /// The preview store must open a seeded fixture and expose it through the
@@ -847,7 +886,7 @@ mod tests {
         let before_runs = std::fs::read(&source_runs).unwrap();
 
         let orchestration =
-            Orchestration::open_with_workspace_and_recovery(&home, None, Some(&source))
+            Orchestration::open_with_workspace_and_recovery(&home, None, Some(&source), false)
                 .expect("recovery snapshot must import");
         let state = orchestration.centcom.lock().unwrap().public_state();
         assert_eq!(state["status"], json!("halted"));
@@ -863,7 +902,8 @@ mod tests {
         assert_eq!(std::fs::read(&source_centcom).unwrap(), before_centcom);
         assert_eq!(std::fs::read(&source_runs).unwrap(), before_runs);
         assert!(
-            Orchestration::open_with_workspace_and_recovery(&home, None, Some(&source)).is_err(),
+            Orchestration::open_with_workspace_and_recovery(&home, None, Some(&source), false)
+                .is_err(),
             "recovery must never overwrite an existing preview store"
         );
         std::fs::remove_dir_all(&home).ok();

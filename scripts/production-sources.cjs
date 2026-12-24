@@ -1,11 +1,10 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const root = path.resolve(__dirname, '..');
-const runtimeRoots = ['electron', 'src', 'public'];
-const runtimeTools = ['scripts/pair-companion.cjs'];
+const runtimeRoots = ['workers', 'src', 'public'];
 
 function isSource(file) {
-  return runtimeRoots.some((base) => file.startsWith(base + '/')) || runtimeTools.includes(file);
+  return runtimeRoots.some((base) => file.startsWith(base + '/'));
 }
 
 function declarationFiles(base = root) {
@@ -28,7 +27,6 @@ function declarationFiles(base = root) {
 function executableFiles(base = root) {
   const declarations = new Set(declarationFiles(base));
   const files = runtimeRoots.flatMap((folder) => fs.existsSync(path.join(base, folder)) ? fs.readdirSync(path.join(base, folder), { recursive: true }).map((file) => `${folder}/${file.replaceAll('\\', '/')}`) : []);
-  files.push(...runtimeTools.filter((file) => fs.existsSync(path.join(base, file))));
   return files.filter((file) => /\.(?:cjs|mjs|js|py|tsx?)$/.test(file) && !declarations.has(file)).sort();
 }
 function javascriptFiles(base = root) { return executableFiles(base).filter((file) => !file.endsWith('.py')); }

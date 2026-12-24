@@ -11,17 +11,17 @@ Remote inventory and provider support still require **Linux SSH hosts**, regardl
 | macOS 13 Ventura or newer | Intel x64 | `.dmg`, `.zip` | macOS 15 Intel |
 | macOS 13 Ventura or newer | Apple Silicon arm64 | `.dmg`, `.zip` | macOS 15 Apple Silicon |
 
-Linux targets GNOME and KDE Plasma with X11 or XWayland available. Native Wayland, other distributions/desktops, Linux/Windows arm64, and macOS universal bundles are outside this matrix. CI's Xvfb/Openbox session validates desktop mechanics, not every GNOME/KDE integration. Minimum OS versions and physical desktop integrations still need the manual checks below. Electron 44 requires [macOS 13 or later](https://releases.electronjs.org/release/v44.0.0).
+Linux targets GNOME and KDE Plasma with X11 or XWayland available. Native Wayland, other distributions/desktops, Linux/Windows arm64, and macOS universal bundles are outside this matrix. CI's Xvfb/Openbox session validates desktop mechanics, not every GNOME/KDE integration. Minimum OS versions and physical desktop integrations still need the manual checks below.
 
 ## Rust upgrade and rollback
 
-Quit the installed desktop before running the native installer for your architecture. Leave tmux sessions and workers running. The Rust candidate starts with the existing `agentc2` workspace and remote access settings, so a previously paired phone can reconnect. To roll back, quit Rust, restore the verified Electron package for the same platform, and reopen the existing workspace. See the [release rehearsal and updater setup](releases.md#rust-v050-cutover).
+Quit the installed desktop before running the native installer for your architecture. Leave tmux sessions and workers running. The Rust candidate starts with the existing `agentc2` workspace and remote access settings, so a previously paired phone can reconnect. To roll back, quit Rust, restore the verified previous release for the same platform, and reopen the existing workspace. See the [release rehearsal and updater setup](releases.md#rust-upgrade-rehearsals).
 
 The installed Rust desktop opens the Situation Room. It restores the saved panes and opens the focused session on its configured host. The focused pane owns the live terminal. The second pane shows a read-only snapshot. The Settings dialog edits the same workspace hosts and presets as the previous desktop.
 
 If AgentC2 is running in the background, open it again from the application launcher to restore the existing window. This keeps the original workspace owner and phone connections active. If an older build still holds the workspace, use the window switcher to find it and choose **Quit AgentC2** before launching the new build.
 
-Rust Linux installers target glibc 2.35 and use WebKitGTK 4.1. The published Electron v0.4.19 and v0.4.20 Linux packages require glibc 2.42 for their native PTY module. Use a compatible Linux system when rehearsing either direction with those Electron packages.
+Linux packages target glibc 2.35 and WebKitGTK 4.1.
 
 ## Linux installation
 
@@ -31,7 +31,7 @@ Local sessions require Python 3.10+ and tmux on Linux. On Debian/Ubuntu, run `su
 
 For AppImage, run `chmod +x AgentC2-<version>-linux-x86_64.AppImage`, then execute it as your normal user. AppImages need FUSE 2 (`libfuse2` on Ubuntu 22.04, `libfuse2t64` on newer Ubuntu). If FUSE is unavailable, use `--appimage-extract`, then run `squashfs-root/AppRun`. AppImage does not install its own applications-menu shortcut. The Debian package registers its launcher and PNG icon.
 
-Notifications need `libnotify4` and a running desktop notification service; see [Electron notifications](https://www.electronjs.org/docs/latest/tutorial/notifications). Install `openssh-client`; the system also needs Electron's GTK/NSS/X11 libraries (the Debian package declares runtime dependencies). In a Wayland desktop, use the XWayland compatibility session when native Wayland integration causes clipboard or input differences. Do not run AgentC2 as root or disable Chromium's sandbox to work around an installation problem. Ubuntu policies restricting unprivileged user namespaces may require administrator configuration of an AppArmor profile; use the Debian package and your distribution's Electron application guidance.
+Install `openssh-client` and WebKitGTK 4.1. The Debian package declares runtime dependencies. On Wayland, use XWayland if there are clipboard or input differences. Run AgentC2 as a regular user.
 
 When remote access is enabled, closing **minimizes** the window instead of hiding it. A visible taskbar/overview entry remains available even if GNOME has no AppIndicator extension or a tray host is absent. KDE/compatible tray hosts also show Open, Disable remote access, and Quit. File → Quit (Alt opens the menu bar) always exits. With remote access disabled, closing the last window quits.
 
@@ -71,13 +71,13 @@ Actual suspend disconnects companion sockets; on resume AgentC2 refreshes invent
 
 ## Saved state and troubleshooting
 
-Electron stores app data under `%APPDATA%` (Windows), `$XDG_CONFIG_HOME` or `~/.config` (Linux), and `~/Library/Application Support` (macOS), in the app's `agentc2`/`AgentC2` directory. Existing legacy directories retain precedence when appropriate. `AGENTC2_DATA_DIR` explicitly selects a directory, including for `scripts/pair-companion.cjs`; the legacy `AGENT_HQ_DATA_DIR` is also supported. These directories contain notes, settings, and device credentials, not SSH keys or terminal transcripts.
+AgentC2 stores app data under `%APPDATA%` (Windows), `$XDG_CONFIG_HOME` or `~/.config` (Linux), and `~/Library/Application Support` (macOS), in the app's `agentc2`/`AgentC2` directory. Existing legacy directories retain precedence when appropriate. `AGENTC2_DATA_DIR` explicitly selects a directory; the legacy `AGENT_HQ_DATA_DIR` is also supported. These directories contain notes, settings, and device credentials, not SSH keys or terminal transcripts.
 
-For a missing/wrong-architecture native module, use the package matching your processor. Source builds need Node.js 22 LTS, Python 3, and native build tools: MSVC C++/Spectre libraries on Windows, `build-essential` on Ubuntu, or Xcode Command Line Tools on macOS. Run `npm ci` on the target OS/architecture; never copy `node_modules` between platforms. Packaging rebuilds `node-pty`, unpacks it from ASAR, and restores executable permissions on macOS's spawn helper. `npm run test:package` checks the result by creating, resizing, writing to, and exiting a real local PTY.
+Install the package matching your processor. For development, follow the [Rust build guide](rust-port.md) and run `npm ci` on the target OS and architecture.
 
 ## Validation coverage and manual release checks
 
-The Linux helper regressions check recorded exit evidence, native status precedence, and rejection of stale or unknown outcomes. Managed launchers retain a child exit result tied to the pane process ID when tmux omits its wait status. The ordinary workflow builds and smoke-tests each target natively, and runs isolated Linux SSH terminal/workspace/companion regressions. The optional SSH QA workflow runs those live checks on Windows and Ubuntu runners against a configured Linux account; macOS is deferred. Terminal fixtures cover wheel/history, resizing, keyboard input, clipboard, browser-link routing, lifecycle protections, persistence, and attention notification dispatch/click routing. Companion tests cover phone layouts, control handoff, window-close background access, gateway reconnect, and simulated suspend/resume. No model prompts are sent.
+The required workflow runs the Rust workspace checks, Linux packaged terminal, workspace and companion probes, and native installer rehearsals. Optional live SSH checks use a dedicated Linux test account.
 
 Before declaring a release validated on a desktop, record the OS version, architecture, session type, and results for these checks:
 

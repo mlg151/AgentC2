@@ -1,6 +1,10 @@
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, mpsc::TryRecvError},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+        mpsc::TryRecvError,
+    },
 };
 
 use agentc2_core::{
@@ -15,6 +19,7 @@ use agentc2_core::{
     },
 };
 use serde::Serialize;
+use serde_json::Value;
 use tauri::State;
 use tokio::sync::watch;
 
@@ -32,6 +37,12 @@ pub(super) struct Preview {
     pane: Option<TerminalPane>,
     terminal: Arc<Mutex<Option<Terminal>>>,
     ssh: Option<(String, u16)>,
+    /// Configured workspace ID for single-route startup; the registry is not
+    /// required to recover it.
+    host_id: Option<String>,
+    /// A host-scoped view keeps its explicitly selected route during worktree
+    /// operations instead of rebinding to the currently attached terminal.
+    route_pinned: bool,
     pub(super) home: PathBuf,
     // Readers share; attach, detach, and reconnect take it exclusively so a
     // listing can never overlap a selection change.
@@ -214,12 +225,19 @@ impl Preview {
             focus_b: Arc::default(),
             pane: None,
             ssh: startup.ssh,
+            host_id: None,
+            route_pinned: false,
             home,
             listing: Arc::default(),
             secondary_listing: Arc::default(),
             opening_forward: Arc::default(),
             terminals: None,
         }
+    }
+
+    pub(super) fn with_host_id(mut self, host_id: Option<String>) -> Self {
+        self.host_id = host_id;
+        self
     }
 
     pub(super) fn observe(&self) -> Result<ObservedTerminal, String> {
@@ -277,6 +295,30 @@ impl Preview {
         Ok(view)
     }
 
+    /// Resolve a configured host without trusting an IPC-supplied SSH target.
+    /// The registry remains the authority for fleet routes; single-route
+    /// previews may only use the host they were started with.
+    pub(super) fn for_host(&self, host_id: &str) -> Result<Self, String> {
+        let mut view = self.clone();
+        view.route_pinned = true;
+        if let Some(registry) = &self.terminals {
+            view.ssh = registry
+                .desktop_route(host_id)
+                .ok_or_else(|| "The selected host is disabled or unavailable".to_owned())?
+                .ssh;
+        } else {
+            let current = self.inventory_host();
+            if current.as_deref() != Some(host_id)
+                && !(host_id == "local"
+                    && self.ssh.is_none()
+                    && self.host_id.as_deref().is_none_or(|id| id == "local"))
+            {
+                return Err("The selected host is not available on this preview".to_owned());
+            }
+        }
+        Ok(view)
+    }
+
     pub(super) fn for_attachment(&self) -> Result<Self, String> {
         let mut view = self.in_pane(None);
         let binding = view
@@ -284,16 +326,15 @@ impl Preview {
             .as_ref()
             .and_then(|terminal| terminal.binding.clone());
         if let Some(binding) = binding.as_ref() {
-            if self
-                .terminals
-                .as_ref()
-                .and_then(|registry| registry.desktop_route(&binding.id))
-                .as_ref()
-                != Some(binding)
-            {
+            if let Some(registry) = &self.terminals {
+                if registry.desktop_route(&binding.id).as_ref() != Some(binding) {
+                    return Err("Terminal host changed; refresh the session list".into());
+                }
+            } else if self.ssh != binding.ssh {
                 return Err("Terminal host changed; refresh the session list".into());
             }
             view.ssh.clone_from(&binding.ssh);
+            view.host_id = Some(binding.id.clone());
         }
         Ok(view)
     }
@@ -317,17 +358,41 @@ impl Preview {
         terminals.desktop_open(&host, name).await.map(Some)
     }
 
-    fn inventory_host(&self) -> Option<String> {
+    pub(super) fn inventory_host(&self) -> Option<String> {
         match &self.terminals {
             Some(terminals) => terminals.desktop_host(self.route()),
-            None if self.ssh.is_none() => Some("local".into()),
-            None => None,
+            None => self
+                .host_id
+                .clone()
+                .or_else(|| self.ssh.is_none().then(|| "local".to_owned())),
         }
+    }
+
+    pub(super) fn configured_route(&self, host: &str) -> Option<ConfiguredRoute> {
+        self.terminals.as_ref()?.desktop_route(host)
+    }
+
+    pub(super) fn has_configured_routes(&self) -> bool {
+        self.terminals.is_some()
     }
 
     /// Route and home for a companion that must act without an attachment.
     pub(super) fn stop_target(&self) -> (Option<(String, u16)>, PathBuf) {
         (self.ssh.clone(), self.home.clone())
+    }
+
+    /// Worktree requests use the explicitly host-scoped route when one was
+    /// selected, while ordinary attached-terminal commands keep their binding.
+    pub(super) fn worktree_view(&self) -> Result<Self, String> {
+        if self.route_pinned {
+            Ok(self.clone())
+        } else {
+            self.for_attachment()
+        }
+    }
+
+    pub(super) fn is_route_pinned(&self) -> bool {
+        self.route_pinned
     }
 
     /// The host the selected persistent chat worker targets: `None` is the
@@ -619,7 +684,7 @@ async fn install_remote_hook(
         "preset": preset,
         "roeProfile": plan.roe_profile.as_str(),
         "agentId": request.agent_id.as_deref(),
-        "hookSource": include_str!("../../../electron/session-hook.py"),
+        "hookSource": include_str!("../../../workers/session-hook.py"),
     });
     let failure = |error: &str| format!("Could not install the Claude attention hook: {error}");
     let ssh = preview.selected_chat_host();
@@ -667,6 +732,9 @@ pub(super) async fn terminal_create(
     model: Option<String>,
     worktree: Option<serde_json::Value>,
     defer_attach: Option<bool>,
+    classify_launch_errors: Option<bool>,
+    host_id: Option<String>,
+    route: Option<serde_json::Value>,
 ) -> Result<CreateOutcome, String> {
     let request = super::session_ops::CreateRequest {
         provider,
@@ -683,8 +751,12 @@ pub(super) async fn terminal_create(
         launch_id,
         model,
         worktree,
+        host_id,
+        route,
     };
-    launch_session(
+    let defer_attach = defer_attach.unwrap_or(false);
+    let classify_launch_errors = classify_launch_errors.unwrap_or(false);
+    launch_session_classified(
         &preview,
         workspace.inner(),
         cleanup.inner().as_deref(),
@@ -693,9 +765,22 @@ pub(super) async fn terminal_create(
         || Ok(()),
         // In the Situation Room only the destination pane may attach. The
         // focused pane at dispatch (or completion) can be a pinned anchor.
-        !defer_attach.unwrap_or(false),
+        !defer_attach,
     )
     .await
+    .map_err(|error| {
+        let LaunchFailure {
+            message,
+            confirmed_rejection,
+        } = error;
+        // Only telemetry's deferred create carries the fixed classification.
+        // Situation Room's ordinary deferred launches keep their legacy text.
+        if defer_attach && classify_launch_errors && confirmed_rejection {
+            super::session_ops::prelaunch_rejection(message)
+        } else {
+            message
+        }
+    })
 }
 
 pub(super) async fn phone_create(
@@ -736,6 +821,22 @@ pub(super) async fn phone_create(
     .map(|result| result.name)
 }
 
+#[derive(Debug)]
+struct LaunchFailure {
+    message: String,
+    confirmed_rejection: bool,
+}
+
+fn classify_launch_failure(error: String, mutation_started: &AtomicBool) -> LaunchFailure {
+    let (message, explicit_rejection) = super::session_ops::split_prelaunch_rejection(error);
+    LaunchFailure {
+        message,
+        confirmed_rejection: explicit_rejection || !mutation_started.load(Ordering::Acquire),
+    }
+}
+
+/// Keep the legacy string contract for the other launch callers. The IPC
+/// create command uses the classified variant below for deferred telemetry.
 pub(super) async fn launch_session(
     preview: &Preview,
     workspace: &Option<crate::WorkspaceHandle>,
@@ -744,6 +845,57 @@ pub(super) async fn launch_session(
     phone: Option<&LaunchAuthorization>,
     validate_review: impl Fn() -> Result<(), String> + Send + Sync,
     attach: bool,
+) -> Result<CreateOutcome, String> {
+    launch_session_classified(
+        preview,
+        workspace,
+        cleanup,
+        request,
+        phone,
+        validate_review,
+        attach,
+    )
+    .await
+    .map_err(|error| error.message)
+}
+
+async fn launch_session_classified(
+    preview: &Preview,
+    workspace: &Option<crate::WorkspaceHandle>,
+    cleanup: Option<&agentc2_core::cleanup::CleanupService>,
+    request: super::session_ops::CreateRequest,
+    phone: Option<&LaunchAuthorization>,
+    validate_review: impl Fn() -> Result<(), String> + Send + Sync,
+    attach: bool,
+) -> Result<CreateOutcome, LaunchFailure> {
+    let mutation_started = AtomicBool::new(false);
+    launch_session_inner(
+        preview,
+        workspace,
+        cleanup,
+        request,
+        phone,
+        validate_review,
+        attach,
+        &mutation_started,
+    )
+    .await
+    .map_err(|error| classify_launch_failure(error, &mutation_started))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the launch request and mutation-stage state stay explicit at the IPC boundary"
+)]
+async fn launch_session_inner(
+    preview: &Preview,
+    workspace: &Option<crate::WorkspaceHandle>,
+    cleanup: Option<&agentc2_core::cleanup::CleanupService>,
+    request: super::session_ops::CreateRequest,
+    phone: Option<&LaunchAuthorization>,
+    validate_review: impl Fn() -> Result<(), String> + Send + Sync,
+    attach: bool,
+    mutation_started: &AtomicBool,
 ) -> Result<CreateOutcome, String> {
     let check = || {
         validate_review()?;
@@ -754,6 +906,26 @@ pub(super) async fn launch_session(
     // directions: a launch cannot start while a cleanup batch is running,
     // and the guard releases on every exit path, including an early error.
     let settings = launch_settings(workspace)?;
+    if (request.host_id.is_some() || request.route.is_some())
+        && matches!(workspace, Some(crate::WorkspaceHandle::Snapshot(_)))
+    {
+        return Err("Targeted launches require the writable workspace store".into());
+    }
+    let targeted = if request.host_id.is_some() || request.route.is_some() {
+        Some(preview_for_request(
+            preview,
+            &settings,
+            request.host_id.as_deref(),
+            request.route.as_ref(),
+        )?)
+    } else {
+        None
+    };
+    let targeted_launch = targeted.is_some();
+    // Targeted launches use a route-scoped preview for creation, but attachment
+    // must use the original preview's durable pane slots and host-key routing.
+    let visible = preview.clone();
+    let preview = targeted.as_ref().unwrap_or(preview);
     let (host_id, host_roe) = launch_host(&settings, preview.route())?;
     // Host-scoped commands must stay on their configured route for every
     // launch, including launches without an isolated worktree.
@@ -887,6 +1059,7 @@ pub(super) async fn launch_session(
         // SDK preparation may take several minutes. Complete it before
         // holding the SSH history lock for Git and session dispatch.
         check()?;
+        mutation_started.store(true, Ordering::Release);
         verify_chat_launch(preview, &plan.provider, phone.is_some()).await?;
     }
     if remote_worktree.is_some() && plan.install_hook {
@@ -898,6 +1071,7 @@ pub(super) async fn launch_session(
                 .await
                 .map_err(|error| error.to_string())?;
         let hook = if existing.is_none() {
+            mutation_started.store(true, Ordering::Release);
             Some(install_remote_hook(preview, preset, &request, &plan, &name).await?)
         } else {
             None
@@ -940,6 +1114,7 @@ pub(super) async fn launch_session(
                 "terminal"
             },
         );
+        mutation_started.store(true, Ordering::Release);
         let prepared = if let Some((target, port)) = remote_worktree.as_ref() {
             let target = target.clone();
             let port = *port;
@@ -967,7 +1142,9 @@ pub(super) async fn launch_session(
         if prepared.get("launched") == Some(&serde_json::Value::Bool(true)) {
             // The managed session already exists and is active: attach to it
             // instead of creating a second agent.
-            return Ok(attach_launched(preview, name, attach, false).await);
+            return Ok(
+                attach_launched(preview, &visible, targeted_launch, name, attach, false).await,
+            );
         }
         plan.cwd = prepared["worktree"]["path"]
             .as_str()
@@ -990,11 +1167,20 @@ pub(super) async fn launch_session(
     if plan.window == "chat" {
         launch_check()?;
         if !prepare_remote_chat {
-            verify_chat_launch(preview, &plan.provider, phone.is_some() && lease.is_none()).await?;
+            // A capability-only check is read-only: failing here means no
+            // session was created, so it must stay a confirmed pre-launch
+            // rejection instead of trapping the UI in an uncertain launch.
+            // Only the actual SDK preparation mutates state.
+            let prepares = phone.is_some() && lease.is_none();
+            if prepares {
+                mutation_started.store(true, Ordering::Release);
+            }
+            verify_chat_launch(preview, &plan.provider, prepares).await?;
         }
         // The deployed structured chat: a stamped placeholder plus one worker
         // command. The terminal view opens on the placeholder like any other
         // managed session.
+        mutation_started.store(true, Ordering::Release);
         super::session_ops::create_chat_session(
             preview.route(),
             &preview.home,
@@ -1011,7 +1197,7 @@ pub(super) async fn launch_session(
         }
         // A created session is reported even when the attach fails: the user
         // must never retry a launch that already exists on the host.
-        return Ok(attach_launched(preview, name, attach, false).await);
+        return Ok(attach_launched(preview, &visible, targeted_launch, name, attach, false).await);
     }
     if plan.install_hook && helper_hook && remote_worktree.is_none() {
         let presence =
@@ -1045,6 +1231,7 @@ pub(super) async fn launch_session(
             // install under its lock, then recheck before any session mutation.
             _history_lock.take();
             check()?;
+            mutation_started.store(true, Ordering::Release);
             let remote_path = install_remote_hook(preview, preset, &request, &plan, &name).await?;
             _history_lock = Some(lock_launch_history(preview).await?);
             if agentc2_core::terminal::session_presence(preview.route(), &preview.home, &name)
@@ -1072,6 +1259,7 @@ pub(super) async fn launch_session(
             .is_none()
     {
         check()?;
+        mutation_started.store(true, Ordering::Release);
         super::loop_breaker::install_hook(&preview.home, &name)
             .map_err(|error| format!("Could not install the Claude attention hook: {error}"))?;
     }
@@ -1085,6 +1273,7 @@ pub(super) async fn launch_session(
         preset_id: &plan.preset_id,
         worktree: worktree_operation.as_deref(),
     };
+    mutation_started.store(true, Ordering::Release);
     super::session_ops::create_provider(
         preview.route(),
         &preview.home,
@@ -1100,7 +1289,7 @@ pub(super) async fn launch_session(
     // phone work. Do not pre-seed the attachment: the attach validates against
     // the live inventory. This preview created the session, so the attachment
     // carries the managed flag that authorizes stopping it.
-    Ok(attach_launched(preview, name, attach, true).await)
+    Ok(attach_launched(preview, &visible, targeted_launch, name, attach, true).await)
 }
 
 async fn verify_chat_launch(
@@ -1158,21 +1347,36 @@ async fn lock_launch_history(
 
 async fn attach_launched(
     preview: &Preview,
+    visible: &Preview,
+    targeted: bool,
     name: String,
     attach: bool,
     report_error: bool,
 ) -> CreateOutcome {
-    let result = if attach {
-        Some(attach_session(preview, &name, true).await)
-    } else {
+    let key = preview
+        .inventory_host()
+        .map(|host| format!("{host}/tmux:{name}"));
+    let result = if !attach {
         None
+    } else if targeted {
+        // Resolve the host through the original preview, just like the
+        // renderer's deferred open-target path, then attach to its live slots.
+        match key.as_deref() {
+            Some(key) => match visible.for_key(key) {
+                Ok(view) => Some(attach_session(&view, key, true).await),
+                Err(error) => Some(Err(error)),
+            },
+            None => Some(Err(
+                "The created session has no attachable inventory key".into()
+            )),
+        }
+    } else {
+        Some(attach_session(visible, &name, true).await)
     };
     let attached = result.as_ref().is_some_and(Result::is_ok);
     let error = result.filter(|_| report_error).and_then(Result::err);
     CreateOutcome {
-        key: preview
-            .inventory_host()
-            .map(|host| format!("{host}/tmux:{name}")),
+        key,
         name,
         attached,
         error,
@@ -1188,6 +1392,64 @@ pub struct CreateOutcome {
     pub key: Option<String>,
     pub attached: bool,
     pub error: Option<String>,
+}
+
+fn preview_for_request(
+    preview: &Preview,
+    settings: &Value,
+    host_id: Option<&str>,
+    requested_route: Option<&Value>,
+) -> Result<Preview, String> {
+    let hosts = settings["hosts"].as_array().into_iter().flatten();
+    let mut matches = hosts.filter(|host| {
+        if let Some(id) = host_id {
+            host["id"] == id
+        } else {
+            requested_route.is_some_and(|route| host_route_matches(host, route))
+        }
+    });
+    let host = matches.next().ok_or("The alert host is not configured")?;
+    if matches.next().is_some() || host["enabled"] != true {
+        return Err("Launch host is disabled or ambiguous".into());
+    }
+    if requested_route.is_some_and(|route| !host_route_matches(host, route)) {
+        return Err("The alert route does not match its configured host".into());
+    }
+    let ssh = if host["kind"] == "local" {
+        None
+    } else {
+        let target = host["target"]
+            .as_str()
+            .filter(|target| !target.is_empty())
+            .ok_or("Invalid launch host")?;
+        Some((
+            target.to_owned(),
+            agentc2_core::workspace_store::host_port(host.get("port")).unwrap_or(22),
+        ))
+    };
+    let mut targeted = preview.clone();
+    targeted.ssh = ssh;
+    targeted.terminal = Arc::new(Mutex::new(None));
+    targeted.secondary = Arc::default();
+    targeted.focus_b = Arc::default();
+    targeted.pane = None;
+    targeted.listing = Arc::default();
+    targeted.secondary_listing = Arc::default();
+    targeted.opening_forward = Arc::default();
+    Ok(targeted)
+}
+
+fn host_route_matches(host: &Value, route: &Value) -> bool {
+    match route.get("kind").and_then(Value::as_str) {
+        Some("local") => host["kind"] == "local",
+        Some("ssh") => {
+            host["kind"] != "local"
+                && host.get("target") == route.get("target")
+                && Some(agentc2_core::workspace_store::host_port(host.get("port")).unwrap_or(22))
+                    == u16::try_from(route.get("port").and_then(Value::as_u64).unwrap_or(22)).ok()
+        }
+        _ => false,
+    }
 }
 
 fn route_host<'s>(
@@ -1681,28 +1943,26 @@ pub(super) async fn terminal_rename(
     Ok(())
 }
 
-#[tauri::command]
-pub(super) async fn terminal_inventory(
-    preview: State<'_, Preview>,
-    workspace: State<'_, Option<crate::WorkspaceHandle>>,
-    oporders: State<'_, Arc<crate::oporders::OpOrders>>,
-    qualify: Option<bool>,
+pub(super) async fn inventory(
+    preview: &Preview,
+    workspace: &Option<crate::WorkspaceHandle>,
+    oporders: &Arc<crate::oporders::OpOrders>,
+    qualify: bool,
+    board: bool,
 ) -> Result<serde_json::Value, String> {
     let observe = |connected| {
-        if let Some(crate::WorkspaceHandle::Store(store)) = workspace.inner() {
+        if let Some(crate::WorkspaceHandle::Store(store)) = workspace {
             if let Some((target, port)) = preview.selected_chat_host() {
-                oporders
-                    .inner()
-                    .observe_ssh(Arc::clone(store), connected, target, port);
+                oporders.observe_ssh(Arc::clone(store), connected, target, port);
             } else if cfg!(target_os = "linux") {
-                oporders.inner().observe_local(Arc::clone(store), connected);
+                oporders.observe_local(Arc::clone(store), connected);
             }
         }
     };
-    if qualify == Some(true)
-        && let Some(registry) = &preview.terminals
-    {
-        let (reachable, sessions) = registry.desktop_inventory().await?;
+    if qualify && let Some(registry) = &preview.terminals {
+        let (reachable, mut sessions) = registry.desktop_inventory(board).await?;
+        #[cfg(target_os = "linux")]
+        super::worktree_ops::enrich_fleet_inventory(registry, &mut sessions).await;
         observe(
             preview
                 .inventory_host()
@@ -1714,13 +1974,37 @@ pub(super) async fn terminal_inventory(
     let _other = preview.secondary_listing.read().await;
     let sessions = preview.inventory().await;
     observe(sessions.is_ok());
-    let mut sessions = with_activity(&preview, sessions?);
-    if qualify == Some(true)
-        && let Some(host) = preview.inventory_host()
-    {
+    let mut sessions = with_activity(preview, sessions?);
+    if qualify && let Some(host) = preview.inventory_host() {
         qualify_inventory(&mut sessions, &host);
     }
-    Ok(serde_json::json!(sessions))
+    let mut rows = serde_json::to_value(sessions).map_err(|error| error.to_string())?;
+    #[cfg(target_os = "linux")]
+    if let Some(rows) = rows.as_array_mut() {
+        let host = preview.inventory_host();
+        let host = host
+            .as_deref()
+            .or_else(|| preview.selected_chat_host().is_none().then_some("local"));
+        super::worktree_ops::enrich_inventory(rows, preview.selected_chat_host(), host).await;
+    }
+    Ok(rows)
+}
+
+#[tauri::command]
+pub(super) async fn terminal_inventory(
+    preview: State<'_, Preview>,
+    workspace: State<'_, Option<crate::WorkspaceHandle>>,
+    oporders: State<'_, Arc<crate::oporders::OpOrders>>,
+    qualify: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    inventory(
+        preview.inner(),
+        workspace.inner(),
+        oporders.inner(),
+        qualify.unwrap_or(false),
+        false,
+    )
+    .await
 }
 
 fn qualify_inventory(sessions: &mut [TmuxSession], host: &str) {
@@ -2718,6 +3002,150 @@ mod tests {
     use super::*;
 
     #[test]
+    fn launch_failure_distinguishes_preflight_from_uncertain_delivery() {
+        let mutation_started = AtomicBool::new(false);
+        let rejected = classify_launch_failure("bad preset".into(), &mutation_started);
+        assert!(rejected.confirmed_rejection);
+        assert_eq!(rejected.message, "bad preset");
+
+        mutation_started.store(true, Ordering::Release);
+        let unknown = classify_launch_failure("lost create response".into(), &mutation_started);
+        assert!(!unknown.confirmed_rejection);
+        assert_eq!(unknown.message, "lost create response");
+
+        let absence = classify_launch_failure(
+            crate::session_ops::prelaunch_rejection("authorization refused"),
+            &mutation_started,
+        );
+        assert!(absence.confirmed_rejection);
+        assert_eq!(absence.message, "authorization refused");
+    }
+
+    #[test]
+    fn alternate_launch_uses_the_alert_host_not_the_startup_route() {
+        let settings = serde_json::json!({"hosts": [
+            {"id":"local", "kind":"local", "enabled":true},
+            {"id":"primary", "kind":"ssh", "target":"example.test", "port":22, "enabled":true}
+        ]});
+        let startup = Preview::new(Startup::default(), "/tmp".into());
+        let targeted = preview_for_request(
+            &startup,
+            &settings,
+            Some("primary"),
+            Some(&serde_json::json!({"kind":"ssh", "target":"example.test", "port":22})),
+        )
+        .unwrap();
+        assert_eq!(targeted.ssh, Some(("example.test".into(), 22)));
+        assert_eq!(startup.ssh, None);
+        assert!(
+            preview_for_request(
+                &startup,
+                &settings,
+                Some("primary"),
+                Some(&serde_json::json!({"kind":"local"}))
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "Serializes the process-wide tmux fixture override until attachment and cleanup finish"
+    )]
+    async fn targeted_launch_attachment_stays_in_the_visible_preview() {
+        let _serial = crate::session_ops::tmux_env::lock();
+        let scratch = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("TMUX_TMPDIR");
+        unsafe { std::env::set_var("TMUX_TMPDIR", scratch.path()) };
+        let name = "hq-abc123def456";
+        let tmux = |args: &[&str]| {
+            std::process::Command::new("tmux")
+                .args(args)
+                .env_remove("TMUX")
+                .output()
+                .unwrap()
+        };
+        let created = tmux(&["new-session", "-d", "-s", name, "sleep", "300"]);
+        assert!(created.status.success(), "tmux create failed: {created:?}");
+        let owned = tmux(&["set-option", "-t", name, "@hq_provider", "terminal"]);
+        assert!(owned.status.success(), "tmux ownership failed: {owned:?}");
+        let visible = Preview::new(
+            Startup {
+                name: Some("source-session".into()),
+                ssh: None,
+            },
+            scratch.path().to_owned(),
+        );
+        let settings = serde_json::json!({"hosts":[
+            {"id":"local","kind":"local","enabled":true}
+        ]});
+        let targeted = preview_for_request(
+            &visible,
+            &settings,
+            Some("local"),
+            Some(&serde_json::json!({"kind":"local"})),
+        )
+        .unwrap();
+        let outcome = attach_launched(&targeted, &visible, true, name.into(), true, true).await;
+        let visible_name = visible
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|terminal| terminal.name.clone());
+        let temporary_attached = targeted.lock().unwrap().is_some();
+        let temporary_attachment = targeted.lock().unwrap().take();
+        let previous_attachment = visible.lock().unwrap().take();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            drop(previous_attachment);
+            drop(temporary_attachment);
+        })
+        .await;
+        let _ = tmux(&["kill-session", "-t", name]);
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("TMUX_TMPDIR", value),
+                None => std::env::remove_var("TMUX_TMPDIR"),
+            }
+        }
+        assert!(
+            outcome.attached,
+            "targeted create did not attach: {:?}",
+            outcome.error
+        );
+        assert_eq!(visible_name.as_deref(), Some(name));
+        assert!(
+            !temporary_attached,
+            "attachment landed in temporary targeted slots"
+        );
+    }
+
+    #[test]
+    fn host_scoped_worktree_view_does_not_rebind_to_attachment() {
+        let selected = ("selected.fixture".to_owned(), 2222);
+        let preview = Preview::new(
+            Startup {
+                name: None,
+                ssh: Some(selected.clone()),
+            },
+            std::path::PathBuf::new(),
+        )
+        .with_host_id(Some("selected".into()));
+        let mut terminal = Terminal::new("hq-012345abcdef".into());
+        terminal.binding = Some(ConfiguredRoute {
+            id: "attached".into(),
+            ssh: Some(("attached.fixture".into(), 22)),
+        });
+        *preview.terminal.lock().unwrap() = Some(terminal);
+
+        let view = preview.for_host("selected").unwrap();
+        let worktree = view.worktree_view().unwrap();
+        assert_eq!(worktree.ssh, Some(selected));
+        assert_eq!(worktree.inventory_host().as_deref(), Some("selected"));
+    }
+
+    #[test]
     fn the_ready_snapshot_carries_the_diagnostics_flag() {
         // The renderer reads `frame.diagnostics` to decide whether to report a
         // dropped keystroke. Omitting the field made every packaged log blank,
@@ -2762,6 +3190,64 @@ mod tests {
             launch_id: Some("invalid".into()),
             ..Default::default()
         };
+        let result = launch_session_classified(
+            &preview,
+            &Some(crate::WorkspaceHandle::Snapshot(snapshot)),
+            None,
+            request,
+            None,
+            || Ok(()),
+            false,
+        )
+        .await;
+        let error = result.err().unwrap();
+        assert!(error.confirmed_rejection);
+        assert_eq!(error.message, "Launch preset belongs to a different host");
+    }
+
+    #[tokio::test]
+    async fn missing_workdir_is_a_confirmed_preflight_rejection() {
+        let home = tempfile::tempdir().unwrap();
+        let preview = Preview::new(Startup::default(), home.path().to_owned());
+        let snapshot = agentc2_core::workspace_snapshot::WorkspaceSnapshot::parse(include_bytes!(
+            "../../../tests/fixtures/workspace-v1.json"
+        ))
+        .unwrap();
+        let request = crate::session_ops::CreateRequest {
+            provider: Some("terminal".into()),
+            cwd: home.path().join("missing").to_string_lossy().into_owned(),
+            launch_id: Some("0123456789abcdef0123456789abcdef".into()),
+            ..Default::default()
+        };
+        let error = launch_session_classified(
+            &preview,
+            &Some(crate::WorkspaceHandle::Snapshot(snapshot)),
+            None,
+            request,
+            None,
+            || Ok(()),
+            false,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(error.confirmed_rejection);
+        assert!(error.message.contains("working directory"));
+    }
+
+    #[tokio::test]
+    async fn snapshot_rejects_targeted_launch_before_route_resolution() {
+        let home = tempfile::tempdir().unwrap();
+        let preview = Preview::new(Startup::default(), home.path().to_owned());
+        let snapshot = agentc2_core::workspace_snapshot::WorkspaceSnapshot::parse(include_bytes!(
+            "../../../tests/fixtures/workspace-v1.json"
+        ))
+        .unwrap();
+        let request = crate::session_ops::CreateRequest {
+            host_id: Some("primary".into()),
+            provider: Some("codex".into()),
+            ..Default::default()
+        };
         let result = launch_session(
             &preview,
             &Some(crate::WorkspaceHandle::Snapshot(snapshot)),
@@ -2774,7 +3260,7 @@ mod tests {
         .await;
         assert_eq!(
             result.err().as_deref(),
-            Some("Launch preset belongs to a different host")
+            Some("Targeted launches require the writable workspace store")
         );
     }
 
