@@ -321,6 +321,7 @@ main > .telemetry-center { max-height: 35dvh; overflow-y: auto; }
 .switch-preset-dialog[hidden] { display: none; }
 .telemetry-drawer { margin-top: 0.75rem; border-top: 1px solid #365752; padding-top: 0.5rem; }
 .telemetry-drawer > summary { cursor: pointer; }
+.telemetry-drawer:not([open]) > :not(summary) { display: none; }
 @media (max-width: 700px) {
   .telemetry-center table, .telemetry-center tbody, .telemetry-center tr, .telemetry-center td { display: block; }
   .telemetry-center thead { display: none; }
