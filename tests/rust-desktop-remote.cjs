@@ -283,6 +283,9 @@ async function main() {
     return matches.length >= minimum && (last ? matches.at(-1) : matches[0]);
   });
   const revealMaintenance = async (window, label) => {
+    // Only the installed Situation Room nests commands under More. Preview
+    // puts them directly in its header, where OCR can join adjacent labels.
+    if (!installed) return;
     // A mapped Tauri window can still be loading WASM. Do not fall through
     // to waiting for a hidden command before its disclosure has mounted.
     await until(`toolbar for ${label}`, () => {
