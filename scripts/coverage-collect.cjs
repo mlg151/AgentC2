@@ -10,16 +10,50 @@ function mergeReports(reports) {
   return map.toJSON();
 }
 
-async function convertBrowser(entries, cwd) {
+function resolveBrowserFile(value, root, pathModule = path, assetDirectory = '') {
+  if (pathModule.isAbsolute(value)) return pathModule.resolve(value);
+  let parsed;
+  try { parsed = new URL(value); } catch { return null; }
+  if (parsed.protocol === 'file:') {
+    try {
+      const file = fileURLToPath(parsed);
+      return pathModule.resolve(pathModule.sep === '\\' ? file.replace(/^\/(?=[A-Za-z]:[\\/])/, '') : file);
+    } catch { return null; }
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol)) return null;
+  let pathname;
+  try { pathname = decodeURIComponent(parsed.pathname); } catch { return null; }
+  const windowsFs = /^\/@fs\/([A-Za-z]:[\\/].*)$/.exec(pathname);
+  if (windowsFs) return pathModule.sep === '\\' ? pathModule.resolve(windowsFs[1]) : null;
+  if (pathname.startsWith('/@fs/')) return pathModule.resolve(pathname.slice(4));
+  const relative = pathname.replace(/^\//, '');
+  const target = assetDirectory && relative.startsWith('assets/') ? pathModule.join(assetDirectory, relative) : relative;
+  return pathModule.resolve(root, target);
+}
+
+async function convertBrowser(entries, cwd, pathModule = path) {
   const convert = require('v8-to-istanbul');
   const reports = [];
+  const root = pathModule.resolve(cwd);
   for (const entry of entries) {
-    const url = new URL(entry.url);
-    const pathname = decodeURIComponent(url.pathname);
-    let file = url.protocol === 'file:' ? fileURLToPath(url) : path.join(cwd, pathname);
-    if (url.protocol !== 'file:' && pathname.startsWith('/@fs/')) file = pathname.slice('/@fs'.length);
-    if (url.protocol !== 'file:' && !fs.existsSync(file) && fs.existsSync(path.join(cwd, 'dist', pathname))) file = path.join(cwd, 'dist', pathname);
-    if (!file.startsWith(`${cwd}${path.sep}`) || file.includes('/node_modules/') || !/\.[cm]?[jt]sx?$/.test(file)) continue;
+    const native = pathModule.isAbsolute(entry.url);
+    // Mirror the guarded resolver: a malformed URL is skipped, never fatal.
+    let url = null;
+    try { url = native ? null : new URL(entry.url); } catch { continue; }
+    let pathname = '';
+    try { pathname = url && url.protocol !== 'file:' ? decodeURIComponent(url.pathname) : ''; } catch { continue; }
+    const isFile = native || url?.protocol === 'file:';
+    const isFs = !isFile && url && pathname.startsWith('/@fs/');
+    let file = resolveBrowserFile(entry.url, root, pathModule);
+    if (!file) continue;
+    file = pathModule.resolve(file);
+    const inside = file.startsWith(`${root}${pathModule.sep}`);
+    if (!isFile && !inside) continue;
+    if (!isFile && !isFs && !fs.existsSync(file)) {
+      const fallback = pathModule.resolve(root, 'dist', pathname.replace(/^\//, ''));
+      if (fallback.startsWith(`${root}${pathModule.sep}`) && fs.existsSync(fallback)) file = fallback;
+    }
+    if (!file.startsWith(`${root}${pathModule.sep}`) || /[\\/]node_modules[\\/]/.test(file) || !/\.[cm]?[jt]sx?$/.test(file)) continue;
     if (!entry.source) throw new Error(`Missing browser source mapping: ${entry.url}`);
     const converter = convert(file, 0, { source: entry.source });
     await converter.load();
@@ -87,7 +121,7 @@ async function main(args = process.argv.slice(2), cwd = process.cwd()) {
   await collect({ cwd, nodeDir, browserDir, jacoco: option('--jacoco', process.env.AGENTC2_JACOCO_REPORT), output: path.join(directory, 'coverage-final.json') });
 }
 
-module.exports = { mergeReports, convertBrowser, jacocoRecords, collect, main };
+module.exports = { mergeReports, resolveBrowserFile, convertBrowser, jacocoRecords, collect, main };
 if (require.main === module) {
   main().catch((error) => { console.error(error); process.exitCode = 1; });
 }

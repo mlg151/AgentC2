@@ -778,10 +778,10 @@ pub fn recovery_command_ids(
     }
     if !queue_has_duplicate_ids(queue) {
         for entry in queue {
-            if entry["status"].as_str() == Some("review") {
-                if let Some(id) = entry["commandId"].as_str() {
-                    push(id);
-                }
+            if entry["status"].as_str() == Some("review")
+                && let Some(id) = entry["commandId"].as_str()
+            {
+                push(id);
             }
         }
     }

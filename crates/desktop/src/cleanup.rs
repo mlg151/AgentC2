@@ -160,27 +160,8 @@ fn run_helper_source(
     deadline: Duration,
 ) -> io::Result<Value> {
     let invocation = if route.local {
-        let invocation = agentc2_host::chat_remote::local_invocation(payload, source);
-        // The deployed local host runs every local command through the
-        // default WSL distribution (local.cjs `localCommand`), so cleanup
-        // on Windows resolves the same WSL home the deployed helper uses.
-        #[cfg(windows)]
-        let invocation = {
-            let system_root =
-                std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-            let mut args = vec!["--exec".to_string(), "python3".to_string()];
-            args.extend(invocation.args);
-            agentc2_host::chat_remote::Invocation {
-                binary: std::path::Path::new(&system_root)
-                    .join("System32")
-                    .join("wsl.exe")
-                    .to_string_lossy()
-                    .into_owned(),
-                args,
-                stdin: invocation.stdin,
-            }
-        };
-        invocation
+        // The deployed local host uses the default WSL distribution on Windows.
+        agentc2_host::chat_remote::local_invocation_with_wsl(payload, source)
     } else {
         if !agentc2_core::terminal::valid_ssh_target(&route.target, route.port) {
             return Err(io::Error::other("Invalid configured SSH target or port"));

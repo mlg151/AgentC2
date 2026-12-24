@@ -310,6 +310,15 @@ fn observed_key(source: &ObservedTerminal) -> String {
     format!("{}/tmux:{}", observed_host_id(source), source.name)
 }
 
+fn preview_attention_id(signal: &crate::attention::Signal, key: &str) -> String {
+    // Keep the inferred hint's acknowledgement separate from a confirmed exit.
+    let id_kind = match (signal.kind, signal.confidence) {
+        ("failed", "inferred") => "rate-limit",
+        _ => signal.kind,
+    };
+    format!("preview:{id_kind}:{key}")
+}
+
 pub(super) fn inventory(
     source: Option<&ObservedTerminal>,
     attention: &Value,
@@ -368,7 +377,7 @@ pub(super) fn inventory(
             // The id is stable for a given signal, so a refresh does not raise
             // the same alert twice.
             items.push(json!({
-                "id": format!("preview:{}:{key}", signal.kind),
+                "id": preview_attention_id(&signal, &key),
                 "sessionKey": key, "hostId": source.host_id, "title": source.name,
                 "provider": "terminal", "createdAt": started_iso(), "acknowledged": false,
                 "kind": signal.kind, "confidence": signal.confidence, "detail": signal.detail,
@@ -1627,6 +1636,41 @@ mod tests {
         // With nothing acknowledged the caller's list passes through untouched.
         let items = inventory(None, &attention, Default::default());
         assert_eq!(items["attention"], attention);
+    }
+
+    #[test]
+    fn inferred_rate_limit_and_confirmed_exit_attention_ids_are_independent() {
+        let key = "fixture/tmux:hq-012345abcdef";
+        let inferred =
+            crate::attention::classify("terminal", "live", None, "HTTP 429 Too Many Requests")
+                .unwrap();
+        let confirmed = crate::attention::classify("terminal", "exited", Some(1), "").unwrap();
+        let completed = crate::attention::classify("terminal", "exited", Some(0), "").unwrap();
+        let inferred_id = preview_attention_id(&inferred, key);
+        let confirmed_id = preview_attention_id(&confirmed, key);
+        assert_eq!(inferred_id, format!("preview:rate-limit:{key}"));
+        assert_eq!(confirmed_id, format!("preview:failed:{key}"));
+        assert_eq!(
+            preview_attention_id(&completed, key),
+            format!("preview:completed:{key}")
+        );
+        assert_ne!(inferred_id, confirmed_id);
+
+        let attention = json!([
+            {"id": inferred_id.clone(), "kind": "failed", "confidence": "inferred", "acknowledged": false},
+            {"id": confirmed_id.clone(), "kind": "failed", "confidence": "confirmed", "acknowledged": false},
+        ]);
+        let acknowledged: std::collections::HashSet<String> = [inferred_id].into_iter().collect();
+        let items = inventory(None, &attention, acknowledged);
+        assert_eq!(items["attention"].as_array().unwrap().len(), 2);
+        assert_eq!(items["attention"][0]["acknowledged"], true);
+        assert_eq!(items["attention"][1]["acknowledged"], false);
+
+        let acknowledged: std::collections::HashSet<String> = [confirmed_id].into_iter().collect();
+        let items = inventory(None, &attention, acknowledged);
+        assert_eq!(items["attention"].as_array().unwrap().len(), 2);
+        assert_eq!(items["attention"][0]["acknowledged"], false);
+        assert_eq!(items["attention"][1]["acknowledged"], true);
     }
 
     #[test]

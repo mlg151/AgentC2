@@ -390,6 +390,10 @@ jobs:
         if: matrix.shard == 'companion'
         timeout-minutes: 5
         run: AGENTC2_PREVIEW_EVIDENCE_DIR="$PWD/test-results/rust-preview/remote-ui" node tests/rust-desktop-remote-ui.cjs
+      - name: Check the Mission Board WASM renderer
+        if: matrix.shard == 'companion'
+        timeout-minutes: 5
+        run: AGENTC2_PREVIEW_EVIDENCE_DIR="$PWD/test-results/rust-preview/mission-board" node tests/rust-mission-board.cjs
       - name: Run packaged probes
         timeout-minutes: 18
         run: ./scripts/check-rust-packaged.sh --ci "${{ matrix.shard }}"

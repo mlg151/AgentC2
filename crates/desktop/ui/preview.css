@@ -20,7 +20,7 @@ p { margin: 0.25rem 0 0; color: #a9c8c2; }
 .preview-content.with-workspace #workspace { grid-column: 1; grid-row: 1 / span 2; }
 .preview-content.with-workspace > [aria-label="Development URLs"] { grid-column: 2; }
 .preview-content.with-workspace > #terminal { grid-column: 2; }
-#terminal { overflow: hidden; min-width: 0; min-height: 0; }
+#terminal { overflow: clip; min-width: 0; min-height: 0; }
 :is(#terminal, .pane-terminal) .xterm { height: 100%; }
 /* xterm paints its viewport black; the canvas stops short of it, so the gap
    showed as a dark rule along the bottom edge. */
@@ -94,7 +94,7 @@ main.situation-room { box-sizing: border-box; height: 100dvh; display: flex; fle
 .situation-header .mission-clock { margin-left: auto; font-variant-numeric: tabular-nums; color: #a9c8c2; }
 .situation-header button, .situation-header select { margin: 0; background: #152235; color: inherit; border: 1px solid #334155; border-radius: 0.3rem; padding: 0.3rem 0.5rem; font: inherit; font-size: 0.85rem; }
 .situation-header .new-session { background: #35def4; color: #08141e; border-color: #35def4; font-weight: 600; }
-.room-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 13.75rem minmax(0, 1fr); }
+.room-body { flex: 1; min-width: 0; min-height: 0; display: grid; grid-template-columns: 13.75rem minmax(0, 1fr); overflow: clip; }
 .room-body:has(.orbat-rail[hidden]) { grid-template-columns: minmax(0, 1fr); }
 .orbat-rail { min-height: 0; overflow: auto; border-right: 1px solid #334155; background: #121c2a; padding: 0.5rem; display: flex; flex-direction: column; gap: 0.5rem; }
 .orbat-rail[hidden] { display: none; }
@@ -130,10 +130,10 @@ main.situation-room { box-sizing: border-box; height: 100dvh; display: flex; fle
 .roster-more { color: #a9c8c2; font-size: 0.75rem; }
 .roster-nav { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-top: auto; }
 .roster-nav button { background: #101719; color: inherit; border: 1px solid #365752; border-radius: 0.3rem; padding: 0.25rem 0.5rem; font: inherit; font-size: 0.75rem; cursor: pointer; }
-.room-main { min-height: 0; display: flex; flex-direction: column; position: relative; }
+.room-main { min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; overflow: hidden; }
 .pane-grid { min-height: 0; flex: 1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: minmax(0, 1fr); gap: 0.4rem; padding: 0.4rem; }
 .pane-grid:has(.session-pane.hidden) { grid-template-columns: minmax(0, 1fr); }
-.session-pane { min-width: 0; min-height: 0; display: flex; flex-direction: column; border: 1px solid #334155; background: #0c121c; }
+.session-pane { min-width: 0; min-height: 0; display: flex; flex-direction: column; border: 1px solid #334155; background: #0c121c; overflow: hidden; }
 .pane-empty { margin: auto; padding: 0.75rem; text-align: center; color: #9bb0c7; }
 .room-dialog { width: min(48rem, calc(100vw - 2rem)); max-height: 86dvh; overflow: auto; padding: 1rem; border: 1px solid #42546a; border-radius: 0.4rem; background: #111c2a; color: #dbe7f5; }
 .room-dialog::backdrop { background: rgb(0 0 0 / 65%); }
@@ -152,9 +152,9 @@ main.situation-room { box-sizing: border-box; height: 100dvh; display: flex; fle
 .pane-actions { margin-left: auto; display: flex; gap: 0.25rem; }
 .pane-actions button, .pane-toolbar button { background: #101719; color: inherit; border: 1px solid #365752; border-radius: 0.3rem; padding: 0.15rem 0.45rem; font: inherit; font-size: 0.75rem; cursor: pointer; }
 .pane-toolbar { display: flex; gap: 0.3rem; padding: 0.3rem 0.5rem; border-bottom: 1px solid #24383a; }
-.pane-body { min-height: 0; flex: 1; display: grid; position: relative; }
+.pane-body { min-height: 0; flex: 1; display: grid; position: relative; overflow: hidden; }
 .session-pane button[hidden] { display: none; }
-.pane-terminal { position: absolute; inset: 0; overflow: hidden; }
+.pane-terminal { position: absolute; inset: 0; overflow: clip; }
 .pane-preview { overflow: auto; padding: 0.5rem; }
 .pane-preview pre { margin: 0.5rem 0 0; white-space: pre-wrap; font-size: 0.75rem; color: #c9ded9; }
 .preview-note { color: #a9c8c2; font-size: 0.75rem; }
@@ -205,6 +205,10 @@ main.overwatch-window { box-sizing: border-box; height: 100dvh; display: flex; f
   .room-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 12rem) minmax(0, 1fr); }
   .orbat-rail { border-right: 0; border-bottom: 1px solid #365752; }
   .pane-grid { grid-template-columns: minmax(0, 1fr); }
+  .room-main:has(.diff-drawer) { display: grid; grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); }
+  .room-main:has(.diff-drawer) .pane-grid { min-height: 0; overflow: auto; grid-auto-rows: minmax(12rem, 1fr); padding: 0.2rem; }
+  .room-main:has(.diff-drawer .checkpoint-timeline):not(:has(.diff-drawer .diff-review)) { display: flex; }
+  .room-main:has(.diff-drawer .checkpoint-timeline):not(:has(.diff-drawer .diff-review)) .pane-grid { display: none; }
   .situation-header .room-label, .situation-header .theater-count { display: none; }
 }
 main.situation-room.fullscreen .situation-header, main.situation-room.fullscreen .orbat-rail { display: none; }
@@ -276,10 +280,113 @@ main.situation-room.fullscreen .room-body { grid-template-columns: minmax(0, 1fr
 .worktree-row span { display: flex; flex-direction: column; flex: 1; min-width: 0; }
 .worktree-row code { font-size: 0.8rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .worktree-row small { color: #7fa39c; font-size: 0.75rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.diff-drawer { border-top: 1px solid #365752; padding: 0.5rem; display: flex; flex-direction: column; gap: 0.5rem; }
-.diff-header { display: flex; align-items: center; gap: 0.5rem; }
+.diff-drawer { box-sizing: border-box; min-width: 0; min-height: 0; overflow: auto; border-top: 1px solid #365752; padding: 0.5rem; display: flex; flex-direction: column; gap: 0.5rem; background: #0b1119; }
+.room-main:has(.diff-drawer .checkpoint-timeline):not(:has(.diff-drawer .diff-review)) .diff-drawer { flex: 0 0 auto; max-height: 55dvh; }
+.diff-header { display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; }
 .diff-header em { color: #7fa39c; font-size: 0.8rem; }
 .diff-files { display: flex; gap: 0.4rem; flex-wrap: wrap; }
 .diff-content { display: flex; flex-direction: column; gap: 0.4rem; min-width: 0; }
 .diff-content pre { overflow-x: auto; margin: 0; }
-.diff-hunk-actions { display: flex; gap: 0.4rem; }
+.diff-hunk-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+.pane-pr { display: inline-flex; align-items: center; gap: 0.3rem; }
+.pane-pr a { color: #7dd3fc; }
+.ci-badge { border: 1px solid currentColor; border-radius: 0.25rem; padding: 0.05rem 0.3rem; font-size: 0.65rem; }
+.ci-badge.ci-passing { color: #5ad06e; }
+.ci-badge.ci-failing { color: #d05a5a; }
+.ci-badge.ci-running { color: #7dd3fc; }
+.ci-badge.ci-pending { color: #d0b35a; }
+.diff-review { display: flex; flex-direction: column; gap: 0.4rem; }
+.diff-review label { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.75rem; }
+.diff-review textarea, .diff-review input { box-sizing: border-box; width: 100%; color: inherit; background: #101719; border: 1px solid #365752; padding: 0.25rem; font: inherit; }
+.diff-review .inline-actions { display: flex; flex-wrap: wrap; gap: 0.3rem; }
+.diff-review button { color: inherit; background: #152235; border: 1px solid #42546a; border-radius: 0.3rem; padding: 0.2rem 0.45rem; font: inherit; font-size: 0.75rem; }
+/* Native telemetry dashboard (issue #126). */
+.telemetry-center { display: flex; flex-direction: column; gap: 0.65rem; min-width: 0; }
+/* Keep the optional preview telemetry drawer from squeezing the terminal. */
+main > .telemetry-drawer { max-height: 35dvh; overflow-y: auto; }
+.telemetry-center-heading { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+.telemetry-center h2, .telemetry-center h3 { margin: 0; font-size: 1rem; }
+.telemetry-center table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+.telemetry-center th, .telemetry-center td { padding: 0.3rem; border-bottom: 1px solid #365752; text-align: left; vertical-align: top; }
+.telemetry-center label { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.85rem; }
+.telemetry-center input, .telemetry-center select { max-width: 100%; }
+.telemetry-partial { color: #f2c14e; }
+.rate-limit-alert { border: 1px solid #b86b5e; border-radius: 0.3rem; padding: 0.5rem; margin-top: 0.4rem; }
+.rate-limit-alert p { margin: 0.25rem 0; }
+.retained-launch { border: 1px solid #f2c14e; border-radius: 0.3rem; padding: 0.5rem; margin-top: 0.4rem; display: flex; flex-direction: column; gap: 0.35rem; align-items: start; }
+.retained-launch p { margin: 0; font-size: 0.85rem; }
+.switch-preset-dialog { border: 1px solid #b86b5e; border-radius: 0.4rem; padding: 0.75rem; display: flex; flex-direction: column; gap: 0.5rem; }
+.switch-preset-dialog[hidden] { display: none; }
+.telemetry-drawer { margin-top: 0.75rem; border-top: 1px solid #365752; padding-top: 0.5rem; }
+.telemetry-drawer > summary { cursor: pointer; }
+.telemetry-drawer:not([open]) > :not(summary) { display: none; }
+@media (max-width: 700px) {
+  .telemetry-center table, .telemetry-center tbody, .telemetry-center tr, .telemetry-center td { display: block; }
+  .telemetry-center thead { display: none; }
+  .telemetry-center tr { border-bottom: 1px solid #365752; padding: 0.35rem 0; }
+  .telemetry-center td { border: 0; padding: 0.15rem 0; }
+  .telemetry-center-heading { align-items: flex-start; flex-direction: column; }
+}
+
+.checkpoint-timeline { border-top: 1px solid #365752; padding-top: 0.5rem; display: flex; flex-direction: column; gap: 0.4rem; }
+.checkpoint-heading, .checkpoint-actions { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.checkpoint-heading span { color: #7fa39c; }
+.checkpoint-actions input { flex: 1; min-width: 10rem; padding: 0.3rem 0.4rem; border: 1px solid #365752; border-radius: 0.3rem; background: #0a1012; color: inherit; }
+.checkpoint-timeline ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.4rem; }
+.checkpoint-timeline li { display: flex; flex-direction: column; gap: 0.3rem; padding: 0.35rem; border: 1px solid #24383a; border-radius: 0.3rem; }
+.checkpoint-timeline li div { display: flex; gap: 0.6rem; flex-wrap: wrap; }
+.checkpoint-timeline time { color: #7fa39c; font-size: 0.8rem; }
+.checkpoint-timeline button { align-self: flex-start; }
+@media (max-width: 600px) {
+  .diff-header { flex-wrap: wrap; }
+  .checkpoint-actions { align-items: stretch; flex-direction: column; }
+  .checkpoint-actions input { width: 100%; box-sizing: border-box; }
+}
+/* Issue 123: native Mission Board. */
+.mission-board-backdrop { position: fixed; inset: 0; z-index: 40; padding: 1rem; background: #071012e8; overflow: auto; }
+.mission-board-backdrop[hidden] { display: none; }
+.mission-board { box-sizing: border-box; min-height: 100%; padding: 1rem; border: 1px solid #365752; border-radius: 0.5rem; background: #101719; }
+.mission-board-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; }
+.mission-board-header > div:last-child { display: flex; gap: 0.4rem; }
+.mission-board-note, .mission-board-warning { font-size: 0.85rem; }
+.mission-board-error { min-height: 1.2rem; color: #ff9d8a; }
+.mission-board-warning { color: #e5c07b; }
+.mission-board-grid { display: grid; grid-template-columns: repeat(4, minmax(12rem, 1fr)); gap: 0.65rem; align-items: start; }
+.mission-column { min-width: 0; border: 1px solid #2b4944; border-radius: 0.4rem; padding: 0.5rem; }
+.mission-column > header { display: flex; justify-content: space-between; align-items: center; }
+.mission-column h2 { margin: 0; font-size: 1rem; }
+.mission-column-cards { display: flex; flex-direction: column; gap: 0.5rem; margin-top: 0.5rem; }
+.mission-card { display: flex; flex-direction: column; gap: 0.35rem; padding: 0.55rem; border: 1px solid #365752; border-radius: 0.35rem; background: #14201f; }
+.mission-card-signals, .mission-card-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 0.35rem; }
+.mission-card-title { padding: 0; border: 0; background: transparent; color: #e3f1ee; text-align: left; font-weight: 700; cursor: pointer; }
+.mission-card h3 { margin: 0; }
+.mission-card code { overflow-wrap: anywhere; color: #9fc8bd; font-size: 0.75rem; }
+.mission-card small { color: #a9c8c2; overflow-wrap: anywhere; }
+.mission-status { padding: 0.1rem 0.3rem; border-radius: 0.2rem; background: #263b38; font-size: 0.72rem; }
+.mission-status.halt { background: #6b3028; color: #ffd5c9; }
+.mission-status.nominal { background: #174c3c; color: #c9f7df; }
+.mission-column-empty, .mission-acknowledged { color: #7d9a94; font-size: 0.8rem; }
+.mission-worktree-detail { max-height: 35vh; overflow: auto; padding: 0.6rem; border: 1px solid #365752; white-space: pre-wrap; }
+@media (max-width: 800px) {
+  .mission-board-backdrop { padding: 0.4rem; }
+  .mission-board { padding: 0.6rem; }
+  .mission-board-header { flex-direction: column; }
+  .mission-board-grid { grid-template-columns: 1fr; }
+}
+
+/* Native race/compare dialog: cards collapse to one column on narrow screens. */
+#race-compare { box-sizing: border-box; width: min(70rem, 94vw); max-height: 90dvh; overflow: auto; padding: 1rem; border: 1px solid #365752; border-radius: .5rem; background: #101719; color: #e3f1ee; }
+#race-compare label { display: block; margin: .45rem 0; }
+#race-compare input, #race-compare textarea, #race-compare select { box-sizing: border-box; display: block; width: 100%; margin-top: .2rem; padding: .35rem; border: 1px solid #365752; border-radius: .25rem; background: #0a1012; color: inherit; }
+.race-racer-setup { margin: .6rem 0; border: 1px solid #365752; }
+.race-comparison { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(28ch, 100%), 1fr)); gap: .75rem; margin-top: .75rem; }
+.race-racer { min-width: 0; padding: .65rem; border: 1px solid #365752; border-radius: .35rem; }
+.race-racer h4 { margin: 0; overflow-wrap: anywhere; }
+.race-patch { max-height: 24rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.race-actions { display: flex; flex-wrap: wrap; gap: .35rem; }
+.race-approval { margin-top: .75rem; padding: .65rem; border: 1px solid #b59b52; }
+.race-status { white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  #race-compare { width: 98vw; padding: .65rem; }
+  .race-comparison { grid-template-columns: 1fr; }
+}

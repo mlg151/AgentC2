@@ -1152,9 +1152,7 @@ fn live_receipt(state: RwSignal<Live>, rpc: LiveChat, generation: u64, requested
             if live.generation != generation {
                 return None;
             }
-            let Some(open) = live.open.as_mut() else {
-                return None;
-            };
+            let open = live.open.as_mut()?;
             if open.busy || open.receipt_busy.contains_key(&command_id) {
                 return None;
             }
