@@ -14,8 +14,10 @@ function normalize(entries) {
   const result = [], maps = {};
   for (const entry of entries) {
     if (!entry.url) continue;
-    const file = localFile(entry.url);
-    if (!file || !file.startsWith(root + path.sep) || !/\.(?:cjs|js|ts|tsx)$/.test(file) || !fs.existsSync(file)) continue;
+    let file = localFile(entry.url);
+    if (!file) continue;
+    file = path.resolve(file);
+    if (!file.startsWith(root + path.sep) || !/\.(?:cjs|js|ts|tsx)$/.test(file) || !fs.existsSync(file)) continue;
     if (!entry.source && /\.tsx?$/.test(file)) throw Error(`Browser omitted the generated source for ${file}`);
     const source = entry.source ?? fs.readFileSync(file, 'utf8');
     const url = pathToFileURL(file).href;
