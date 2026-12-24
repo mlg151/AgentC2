@@ -1404,6 +1404,12 @@ async fn phone_settings_save_shares_workspace_validation_and_ledger() {
             .unwrap()
             .contains(&json!("settings:save"))
     );
+    assert!(
+        connected["value"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("scheduled:runs"))
+    );
 
     let previous = store.document().unwrap()["settings"].clone();
     let mut draft = previous.clone();
@@ -1460,6 +1466,54 @@ async fn phone_settings_save_shares_workspace_validation_and_ledger() {
         invalid["error"],
         "Settings save requires a draft and its previous baseline"
     );
+
+    let runs = send_request(
+        &mut socket,
+        json!({"id":"scheduled-runs", "method":"scheduled:runs", "args":[]}),
+    )
+    .await;
+    assert_eq!(runs["result"], json!([]));
+
+    let settings = store.document().unwrap()["settings"].clone();
+    let host = settings["hosts"][0]["id"].clone();
+    let preset = settings["presets"][0]["id"].clone();
+    let launch_id = "d".repeat(32);
+    store
+        .commit_transaction(|document| {
+            document["settings"]["scheduledJobs"] = json!([{
+                "id": "job-1", "name": "Nightly", "hostId": host, "presetId": preset,
+                "prompt": "Run tests", "enabled": true,
+                "schedule": {"type": "interval", "minutes": 60}
+            }]);
+            document["scheduledState"] = json!({
+                "nextRuns": {}, "runs": [{
+                    "id": "run-1", "jobId": "job-1", "jobName": "Nightly",
+                    "hostId": host, "provider": "codex", "sessionKey": null,
+                    "status": "uncertain", "exitCode": null,
+                    "startedAt": "2026-01-01T00:00:00.000Z", "finishedAt": null,
+                    "durationMs": null, "error": "lost", "launchId": launch_id,
+                    "retryBlocked": true, "launching": true,
+                    "launchLeaseUntil": "2026-01-01T00:05:00.000Z"
+                }]
+            });
+            Ok(())
+        })
+        .unwrap();
+    let reconcile = send_request(
+        &mut socket,
+        json!({"id":"scheduled-reconcile", "method":"scheduled:reconcile", "args":[]}),
+    )
+    .await;
+    assert!(reconcile["result"].is_array());
+    assert_eq!(
+        store.document().unwrap()["scheduledState"]["runs"][0]["retryRequested"],
+        serde_json::Value::Null
+    );
+    let retry = json!({"id":"scheduled-retry", "method":"scheduled:retry", "args":["run-1"]});
+    let first = send_request(&mut socket, retry.clone()).await;
+    assert_eq!(first["result"][0]["retryRequested"], true);
+    assert_eq!(first["result"][0]["launchId"], json!(launch_id));
+    assert_eq!(send_request(&mut socket, retry).await, first);
 }
 
 #[tokio::test]
@@ -1961,6 +2015,9 @@ async fn production_remote_methods_configure_pair_and_revoke() {
             "remote:pair",
             "remote:revoke",
             "remote:tailscale",
+            "scheduled:runs",
+            "scheduled:retry",
+            "scheduled:reconcile",
             "session:pin",
             "session-tools:desktop-only",
             "metadata:read",

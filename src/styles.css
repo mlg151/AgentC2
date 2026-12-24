@@ -221,6 +221,7 @@ kbd{font:10px Consolas,monospace;background:#29404e;padding:3px 5px;border-radiu
 .host-editor{border:1px solid #35505f;border-radius:5px;padding:12px;min-width:0;margin:0}
 .host-editor legend{font-size:12px;padding:0 6px;color:#a6c6d3}
 .host-editor .inline-actions{justify-content:space-between;margin-top:10px}
+.scheduled-jobs-body .inline-actions{flex-wrap:wrap}.scheduled-jobs-body code{overflow-wrap:anywhere}.scheduled-jobs-body .attention-card{min-width:0}
 .form-grid{display:flex;gap:12px}.form-grid>label{flex:1;min-width:0}
 .create-dialog .checkbox-label,.checkbox-label{display:flex;flex-direction:row;align-items:center;gap:8px;font-size:12px;color:#b3cad5;font-weight:400}
 .checkbox-label input{height:15px;width:15px;accent-color:#35c4c7;flex:none}

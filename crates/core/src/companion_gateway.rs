@@ -74,6 +74,7 @@ use crate::{
     cleanup::CleanupService,
     companion_access::{AccessError, AccessState},
     companion_wire::{MAX_MESSAGE_BYTES, Message, Request, SOCKET_PATH},
+    scheduled_jobs::ScheduledJobsEngine,
     terminal::MAX_HISTORY_CHARS,
     workspace_store::{MetadataField, WorkspaceStore, host_port, js_truthy},
 };
@@ -455,7 +456,10 @@ pub fn save_workspace_settings(
         workspace
             .save_reviewed_settings(&current, settings)
             .map_err(|error| format!("Could not save settings: {error}"))?;
-        Ok(settings.clone())
+        let saved = workspace
+            .current_document()
+            .map_err(|error| format!("Could not read saved settings: {error}"))?;
+        Ok(saved["settings"].clone())
     };
     match cleanup {
         Some(service) => service.with_settings_gate(save),
@@ -1245,6 +1249,9 @@ async fn serve_inner(
         (cleanup.is_some(), "cleanup:preview"),
         (cleanup.is_some(), "cleanup:execute"),
         (cleanup.is_some(), "cleanup:state"),
+        (workspace.is_some(), "scheduled:runs"),
+        (workspace.is_some(), "scheduled:retry"),
+        (workspace.is_some(), "scheduled:reconcile"),
         (
             cleanup.is_some() && workspace.is_some() && control.is_some(),
             "cleanup:save-retention",
@@ -2578,6 +2585,110 @@ async fn connection_session(
                         false
                     }
                     sent = handle_chat_request(&mut socket, &request, chats, chat_views, &client_id) => sent,
+                }
+            }
+            Ok(request) if request.method == "scheduled:runs" => {
+                let result = match (workspace, request.args.as_slice()) {
+                    (Some(store), []) => store
+                        .document()
+                        .map(|document| {
+                            document
+                                .get("scheduledState")
+                                .and_then(|state| state.get("runs"))
+                                .cloned()
+                                .unwrap_or_else(|| json!([]))
+                        })
+                        .map(Some)
+                        .map_err(|error| error.to_string()),
+                    (None, _) => Err("Scheduled job history requires a writable workspace".into()),
+                    _ => Err("Invalid scheduled job history request".into()),
+                };
+                match result {
+                    Ok(result) => {
+                        let reply: Message<'_, Value> = Message::Reply {
+                            id: &request.id,
+                            result,
+                        };
+                        send_json(&mut socket, reply).await
+                    }
+                    Err(error) => send_json_error(&mut socket, Some(&request.id), &error).await,
+                }
+            }
+            Ok(request)
+                if matches!(
+                    request.method.as_str(),
+                    "scheduled:retry" | "scheduled:reconcile"
+                ) =>
+            {
+                let outcome = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => {
+                        close_revoked(&mut socket).await;
+                        None
+                    }
+                    _ = stopped.changed() => {
+                        close_disabled(&mut socket).await;
+                        None
+                    }
+                    _ = &mut deadline => {
+                        close_expired(&mut socket).await;
+                        None
+                    }
+                    outcome = ledger.once(&device_id, &request, || async {
+                        let Some(workspace) = workspace else {
+                            return Err("Scheduled operations require a writable workspace".into());
+                        };
+                        let reconcile = request.method == "scheduled:reconcile";
+                        let run_id = if reconcile {
+                            if !request.args.is_empty() {
+                                return Err("Scheduled reconcile takes no arguments".into());
+                            }
+                            None
+                        } else {
+                            let [run_id] = request.args.as_slice() else {
+                                return Err("Scheduled retry requires one run id".into());
+                            };
+                            let Some(run_id) = run_id.as_str() else {
+                                return Err("Scheduled retry requires one run id".into());
+                            };
+                            Some(run_id.to_owned())
+                        };
+                        let workspace = Arc::clone(workspace);
+                        tokio::task::spawn_blocking(move || {
+                            let engine = ScheduledJobsEngine::default();
+                            if let Some(run_id) = run_id {
+                                engine
+                                    .request_retry(&workspace, &run_id)
+                                    .map_err(|error| error.to_string())?;
+                            } else {
+                                engine
+                                    .reconcile(&workspace)
+                                    .map_err(|error| error.to_string())?;
+                            }
+                            let document = workspace.document().map_err(|error| error.to_string())?;
+                            Ok::<Value, String>(document
+                                .get("scheduledState")
+                                .and_then(|state| state.get("runs"))
+                                .cloned()
+                                .unwrap_or_else(|| json!([])))
+                        })
+                        .await
+                        .map_err(|_| "Could not update scheduled jobs".to_owned())?
+                        .map(Some)
+                    }) => Some(outcome),
+                };
+                match outcome {
+                    None => false,
+                    Some(Err(error)) => {
+                        send_json_error(&mut socket, Some(&request.id), &error).await
+                    }
+                    Some(Ok(result)) => {
+                        let reply: Message<'_, Value> = Message::Reply {
+                            id: &request.id,
+                            result,
+                        };
+                        send_json(&mut socket, reply).await
+                    }
                 }
             }
             Ok(request) if request.method == "settings:save" => {

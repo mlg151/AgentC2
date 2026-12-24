@@ -306,6 +306,11 @@
       "group": "core"
     },
     {
+      "id": "scheduled-jobs",
+      "file": "tests/scheduled-jobs.cjs",
+      "group": "linux-python"
+    },
+    {
       "id": "rust-only",
       "file": "tests/rust-only.cjs",
       "group": "core"
