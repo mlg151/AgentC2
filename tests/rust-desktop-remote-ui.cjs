@@ -290,6 +290,122 @@ async function checkSituationRoom(page, origin, output) {
   console.log('PASS Situation Room roster, native worktree review/publication, CI badge, shortcuts, terminal isolation, Overwatch, presets and two-pane launch');
 }
 
+async function checkLiveChatRecovery(page, origin, output) {
+  const a = '55555555-5555-4555-8555-555555555555';
+  const b = '66666666-6666-4666-8666-666666666666';
+  const c = '77777777-7777-4777-8777-777777777777';
+  const chatId = 'chat-00000000000000000000000000000002';
+  await page.addInitScript(({ a, b, c, chatId }) => {
+    const chat = { id: chatId, hostId: 'local', provider: 'codex', title: 'Recovery fixture', state: 'running', managedName: 'hq-recovery' };
+    const key = `agentc2.prompt-queue.v1.local.${chatId}`;
+    localStorage.setItem(key, JSON.stringify([
+      { commandId: a, text: 'Receipt A', status: 'queued' },
+      { commandId: b, text: 'Receipt B', status: 'queued' },
+      { commandId: c, text: 'Deferred ready review', status: 'review' },
+    ]));
+    const receipt = (commandId, state) => ({ commandId, sessionId: chatId, state, result: null, error: null });
+    const page = (pendingCommands = []) => ({
+      id: 'fixture-live-handle', session: structuredClone(chat), events: [], cursor: 1, latestCursor: 1, retainedFrom: 1,
+      hasMore: false, truncated: false, pendingRequests: [], pendingCommands,
+      state: { id: 'fixture-live-handle', sessionId: chatId, canControl: true, controller: null, connection: 'connected' },
+    });
+    const calls = [], pushes = [], pendingReceipts = new Map();
+    window.__chatRecovery = {
+      calls, failReady: true, readyCalls: 0,
+      push(pendingCommands = [], state) {
+        if (state) chat.state = state;
+        pushes.push({ id: 'fixture-live-handle', event: 'chat:events', value: page(pendingCommands) });
+      },
+      release(commandId, state) {
+        const resolve = pendingReceipts.get(commandId);
+        if (!resolve) throw Error(`No pending receipt for ${commandId}`);
+        pendingReceipts.delete(commandId);
+        resolve(receipt(commandId, state));
+      },
+    };
+    const settings = { hosts: [{ id: 'local', name: 'Fixture host', enabled: true, units: [] }], presets: [], cleanup: [] };
+    window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
+      switch (command) {
+        case 'workspace_snapshot': return { writable: true, selectedKey: '', tabs: [], hosts: settings.hosts, metadata: {}, settings: structuredClone(settings) };
+        case 'chat_live_capabilities': return [{ provider: 'codex', status: 'supported' }];
+        case 'chat_live_list': return [chat];
+        case 'chat_live_open': return { handle: 'fixture-live-handle' };
+        case 'chat_live_ready':
+          window.__chatRecovery.readyCalls += 1;
+          if (window.__chatRecovery.failReady) throw Error('Deferred ready failed');
+          return page();
+        case 'chat_live_drain': return pushes.splice(0);
+        case 'chat_live_submit':
+          calls.push(['submit', args.command]);
+          return receipt(args.command.commandId, 'unknown');
+        case 'chat_live_receipt':
+          calls.push(['receipt', args.commandId]);
+          return new Promise((resolve) => pendingReceipts.set(args.commandId, resolve));
+        case 'chat_live_close': return { closed: true };
+        case 'terminal_inventory': return [];
+        case 'chat_worker_selected_host': return 'local';
+        case 'chat_worker_capabilities': return [{ provider: 'codex', status: 'supported' }];
+        default: return null;
+      }
+    } };
+  }, { a, b, c, chatId });
+  await page.goto(`${origin}/?chat-recovery`);
+  const button = name => page.getByRole('button', { name, exact: true });
+  await button('Live chat').click();
+  await button('Load live sessions').click();
+  await button('Recovery fixture').click();
+  const chat = page.getByRole('region', { name: 'Structured agent chat' });
+  await chat.getByRole('heading', { name: 'Live chat: Recovery fixture' }).waitFor();
+  const item = text => chat.locator('li.chat-queue-item').filter({ hasText: text });
+  const cancelC = item('Deferred ready review').getByRole('button', { name: /Cancel queued prompt/ });
+  await page.waitForFunction(() => window.__chatRecovery.readyCalls === 1);
+  assert.equal(await cancelC.isDisabled(), true, 'failed ready must retain the recovery fence');
+  await chat.getByRole('button', { name: 'Close', exact: true }).click();
+  await page.evaluate(() => { window.__chatRecovery.failReady = false; });
+  await button('Recovery fixture').click();
+  await item('Deferred ready review').waitFor();
+  const checkC = item('Deferred ready review').getByRole('button', { name: 'Check action status', exact: true });
+  await checkC.waitFor();
+  assert.equal(await cancelC.isDisabled(), false, 'ready recovery must make an orphaned review cancellable');
+  await checkC.click();
+  await page.waitForFunction(id => window.__chatRecovery.calls.some(call => call[0] === 'receipt' && call[1] === id), c);
+  page.once('dialog', dialog => dialog.accept()); await cancelC.click();
+  await item('Deferred ready review').waitFor({ state: 'hidden' });
+  await page.evaluate(id => window.__chatRecovery.release(id, 'failed'), c);
+  await page.waitForTimeout(100);
+  assert.equal(await chat.getByRole('textbox', { name: 'Message to agent' }).inputValue(), '', 'late failure restored cancelled Rust prompt');
+
+  // A unknown must not convert B's accepted journal receipt to unknown.
+  await page.evaluate(() => window.__chatRecovery.push([], 'idle'));
+  await page.waitForFunction(text => {
+    const row = [...document.querySelectorAll('li.chat-queue-item')].find(node => node.textContent.includes(text));
+    return row?.dataset.status === 'review';
+  }, 'Receipt A').catch(async error => {
+    console.error('Rust recovery fixture state:', await page.evaluate(() => ({ calls: window.__chatRecovery.calls, body: document.body.innerText })));
+    throw error;
+  });
+  await page.evaluate(id => window.__chatRecovery.push([{ commandId: id, sessionId: 'chat-00000000000000000000000000000002', state: 'accepted', result: null, error: null }], 'idle'), b);
+  await page.waitForFunction(text => {
+    const row = [...document.querySelectorAll('li.chat-queue-item')].find(node => node.textContent.includes(text));
+    return row?.dataset.status === 'dispatching';
+  }, 'Receipt B');
+
+  // Hold A's receipt RPC and complete B independently through the real UI.
+  const checkA = chat.locator('.chat-uncertain[role="alert"]').getByRole('button', { name: 'Check action status', exact: true });
+  await checkA.click();
+  await page.waitForFunction(id => window.__chatRecovery.calls.some(call => call[0] === 'receipt' && call[1] === id), a);
+  const checkB = chat.locator('.chat-uncertain[role="status"]').getByRole('button', { name: 'Check action status', exact: true });
+  assert.equal(await checkB.isDisabled(), false, 'stalled A blocked B receipt recovery');
+  await checkB.click();
+  await page.waitForFunction(id => window.__chatRecovery.calls.some(call => call[0] === 'receipt' && call[1] === id), b);
+  await page.evaluate(id => window.__chatRecovery.release(id, 'completed'), b);
+  await item('Receipt B').waitFor({ state: 'hidden' });
+  await page.evaluate(id => window.__chatRecovery.release(id, 'completed'), a);
+  await item('Receipt A').waitFor({ state: 'hidden' });
+  await chat.screenshot({ path: path.join(output, 'live-chat-independent-receipts.png') });
+  console.log('PASS Rust deferred-ready fencing, cancelled late receipt, per-command A/B receipt recovery, and command-scoped journal uncertainty');
+}
+
 async function main() {
   const root = path.resolve('crates/desktop/frontend-dist');
   const output = path.resolve(process.env.AGENTC2_PREVIEW_EVIDENCE_DIR || 'test-results/rust-production-remote');
@@ -308,6 +424,7 @@ async function main() {
       await route.fulfill({ path: file, contentType });
     });
     await checkSituationRoom(page, origin, output);
+    await checkLiveChatRecovery(page, origin, output);
     await page.addInitScript(() => {
       const origin = 'https://desktop-fixture.example.ts.net';
       const device = { id: 'fixture-phone', name: 'Fixture phone', createdAt: '2026-01-01T00:00:00Z', expiresAt: Date.now() + 45 * 86400000 };

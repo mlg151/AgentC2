@@ -341,6 +341,11 @@
       "group": "linux-web"
     },
     {
+      "id": "prompt-queue",
+      "file": "tests/prompt-queue.cjs",
+      "group": "core"
+    },
+    {
       "id": "chat-recovery.e2e",
       "file": "tests/chat-recovery.e2e.cjs",
       "group": "linux-web"

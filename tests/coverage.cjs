@@ -92,6 +92,11 @@ assert.equal(baseline({ release: false, run: (args) => { assert.equal(args[1], '
     const functions = [{ functionName: '', isBlockCoverage: true, ranges: [{ startOffset: 0, endOffset: 20, count: 1 }] }];
     const converted = await convertBrowser([{ url: 'https://example.test/src/new.js', source: 'module.exports = 1;\n', functions }], cwd);
     assert.ok(converted[path.join(cwd, 'src/new.js')]);
+    const viteFs = await convertBrowser([{ url: `https://example.test/@fs${cwd}/src/new.js`, source: 'module.exports = 1;\n', functions }], cwd);
+    const viteRecord = viteFs[path.join(cwd, 'src/new.js')];
+    assert.ok(viteRecord, 'Vite /@fs/ URLs must resolve to the original source');
+    assert.ok(Object.values(viteRecord.s).some((count) => count > 0), 'Vite mapping must retain executed source counters');
+    assert.ok(Object.values(viteRecord.b).some((counts) => counts.some((count) => count > 0)), 'Vite mapping must retain executed branch counters');
     fs.mkdirSync(path.join(cwd, 'dist/assets'), { recursive: true });
     fs.writeFileSync(path.join(cwd, 'dist/assets/app.js'), 'module.exports = 1;\n');
     assert.ok((await convertBrowser([{ url: 'https://example.test/assets/app.js', source: 'module.exports = 1;\n', functions }], cwd))[path.join(cwd, 'dist/assets/app.js')]);
