@@ -35,7 +35,9 @@ use chat_connect::{
     ChatHost, chat_worker_capabilities, chat_worker_connect, chat_worker_receipt,
     chat_worker_resume,
 };
-use chat_snapshot::{ChatSnapshot, chat_args, chat_history, chat_rename_plan, chat_snapshot};
+use chat_snapshot::{
+    ChatSnapshot, chat_args, chat_history, chat_rename_plan, chat_snapshot, chat_usage,
+};
 use cleanup::{cleanup_execute, cleanup_preview, cleanup_state};
 use desktop_remote::{
     DesktopRemote, desktop_quit, remote_pair, remote_revoke, remote_save, remote_status,
@@ -191,6 +193,7 @@ fn with_terminal<R: tauri::Runtime>(
             exercises::exercise_tool,
             chat_snapshot,
             chat_history,
+            chat_usage,
             chat_rename_plan,
             chat_worker_connect,
             chat_worker_resume,

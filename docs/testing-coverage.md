@@ -98,9 +98,11 @@ attributed to `workers/image-upload.py`. The required deployed-v1 compatibility
 and upgrade fixtures are unchanged. The Claude history reader and detached
 launcher are separate Python files in the content-addressed worker bundle. New
 bundles use those files; a deployed worker continues from its own existing
-bundle until the established retirement checks permit handoff. No protocol,
-journal, pending-command, or session migration is introduced, and uncertain
-commands are never replayed to upgrade a worker.
+bundle until the established retirement checks permit handoff. The optional
+`usage_models` provenance table and `usageModels` response metadata leave v1
+event payloads and pending-command/session schemas unchanged; deployed v1
+workers ignore the table, and uncertain commands are never replayed to upgrade
+a worker.
 
 ## Required cross-platform CI result
 

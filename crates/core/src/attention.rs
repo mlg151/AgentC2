@@ -195,6 +195,12 @@ mod tests {
         );
         // A chat transport carries authoritative events, never an inference.
         assert_eq!(classify("chat", "live", None, "Allow this? [y/n]"), None);
+        let exit_429 =
+            classify("terminal", "live", Some(429), "HTTP 429 Too Many Requests").unwrap();
+        assert_eq!(
+            (exit_429.kind, exit_429.confidence),
+            ("failed", "confirmed")
+        );
     }
 
     #[test]
