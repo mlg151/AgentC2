@@ -302,10 +302,8 @@ main.situation-room.fullscreen .room-body { grid-template-columns: minmax(0, 1fr
 .diff-review button { color: inherit; background: #152235; border: 1px solid #42546a; border-radius: 0.3rem; padding: 0.2rem 0.45rem; font: inherit; font-size: 0.75rem; }
 /* Native telemetry dashboard (issue #126). */
 .telemetry-center { display: flex; flex-direction: column; gap: 0.65rem; min-width: 0; }
-/* P2 review: on the preview surface the dashboard is a grid child of the
-   fixed-height main next to .preview-content; cap its row and scroll it
-   internally so usage groups can never squeeze #terminal to 0px. */
-main > .telemetry-center { max-height: 35dvh; overflow-y: auto; }
+/* Keep the optional preview telemetry drawer from squeezing the terminal. */
+main > .telemetry-drawer { max-height: 35dvh; overflow-y: auto; }
 .telemetry-center-heading { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
 .telemetry-center h2, .telemetry-center h3 { margin: 0; font-size: 1rem; }
 .telemetry-center table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }

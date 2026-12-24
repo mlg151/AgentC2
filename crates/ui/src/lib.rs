@@ -621,14 +621,19 @@ pub fn mount_preview(
                     </aside>
                     <div id="terminal" aria-label="tmux terminal" hidden=true node_ref=terminal></div>
                 </div>
-                {has_snapshot.then(|| telemetry_center::telemetry_center(
-                    telemetry_load,
-                    telemetry_inbox_load,
-                    telemetry_create,
-                    load_capabilities.clone(),
-                    telemetry_inbox,
-                    telemetry_workspace,
-                ))}
+                {has_snapshot.then(|| view! {
+                    <details class="telemetry-drawer">
+                        <summary>"Token costs & rate limits"</summary>
+                        {telemetry_center::telemetry_center(
+                            telemetry_load,
+                            telemetry_inbox_load,
+                            telemetry_create,
+                            load_capabilities.clone(),
+                            telemetry_inbox,
+                            telemetry_workspace,
+                        )}
+                    </details>
+                })}
                 {drawer_view.view()}
             </main>
         }
