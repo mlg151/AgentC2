@@ -144,6 +144,25 @@ async fn ws(addr: SocketAddr, origin: Option<&str>, cookie: Option<&str>) -> Res
     connect_async(request).await.map(|(socket, _)| socket)
 }
 
+#[tokio::test(start_paused = true)]
+async fn missing_heartbeat_requests_reconnect_without_expiring_pairing() {
+    use std::time::Duration;
+    let server = Fixture::start(CompanionAssets::default()).await;
+    let mut socket = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
+    assert_eq!(message(&mut socket).await["event"], "connected");
+    let ping = socket.next().await.unwrap().unwrap();
+    assert!(matches!(ping, Message::Ping(_)));
+    // Leave the queued pong unsent while the heartbeat interval elapses.
+    tokio::time::advance(Duration::from_secs(15)).await;
+    tokio::task::yield_now().await;
+    let close = socket.next().await.unwrap().unwrap();
+    assert!(
+        matches!(&close, Message::Close(Some(frame)) if u16::from(frame.code) == 4004),
+        "heartbeat loss must be reconnectable: {close:?}"
+    );
+    assert!(server.ws(Some(ORIGIN), Some(&server.cookie)).await.is_ok());
+}
+
 #[tokio::test]
 async fn expires_an_idle_websocket_without_waiting_for_the_heartbeat() {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -2019,6 +2038,15 @@ async fn production_remote_methods_configure_pair_and_revoke() {
     };
     #[cfg(not(unix))]
     let attention = None;
+    #[cfg(unix)]
+    control.publish_commander(json!({
+        "directives": (0..100).map(|index| json!({
+            "id": format!("directive-{index}"), "state": "pending", "generation": "fixture"
+        })).collect::<Vec<_>>(),
+        "automations": (0..100).map(|index| json!({
+            "id": format!("automation-{index}"), "state": "proposed", "generation": "fixture"
+        })).collect::<Vec<_>>(),
+    }));
     let mut production_bootstrap = bootstrap();
     production_bootstrap.capabilities = vec!["cleanup:execute".into()]; // Cannot widen dispatch via bootstrap.
     let task = tokio::spawn(serve(
@@ -2082,9 +2110,15 @@ async fn production_remote_methods_configure_pair_and_revoke() {
         let (mut stream, _) = connect_async(request).await.unwrap();
         let snapshot = message(&mut stream).await;
         assert_eq!(snapshot["event"], "alerts:snapshot");
-        assert_eq!(snapshot["items"].as_array().unwrap().len(), 1);
-        assert_eq!(snapshot["items"][0]["target"], target);
-        assert_eq!(snapshot["items"][0]["kind"], "failure");
+        let items = snapshot["items"].as_array().unwrap();
+        assert_eq!(items.len(), 100);
+        assert!(items.iter().any(|item| item["kind"] == "review"));
+        assert!(
+            items
+                .iter()
+                .any(|item| item["kind"] == "failure" && item["target"] == target)
+        );
+        assert_eq!(snapshot["truncated"], true);
         assert!(!snapshot.to_string().contains("private fixture detail"));
     }
 

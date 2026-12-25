@@ -187,6 +187,20 @@ fn settings_with_preserved_jobs(settings: &Value, existing: &Value) -> Value {
     next
 }
 
+/// Preserve release-era schedule data when adopting a deployed writer's
+/// document. A removed or disabled dependency is a conflict, so neither the
+/// external file nor the in-memory generation may be overwritten.
+fn rebase_external_document(prior: &Value, mut next: Value) -> io::Result<Value> {
+    next["settings"] = settings_with_preserved_jobs(&next["settings"], &prior["settings"]);
+    validate_settings(&next["settings"]).map_err(|error| {
+        invalid_data(&format!(
+            "Workspace settings changed on disk; rebase refused: {error}"
+        ))
+    })?;
+    rebase_scheduled_state(prior, &mut next)?;
+    Ok(next)
+}
+
 fn initialize_scheduled_state_for_new_jobs(document: &mut Value, had_jobs: bool, settings: &Value) {
     if !had_jobs
         && document.get("scheduledState").is_none()
@@ -1581,14 +1595,7 @@ impl WorkspaceStore {
             Ok(bytes) => match parse_json_lossy(&bytes) {
                 Ok(document) => match validate_document(&document) {
                     Ok(()) => {
-                        let settings = settings_with_preserved_jobs(
-                            &document["settings"],
-                            &state.document["settings"],
-                        );
-                        let mut document = document;
-                        document["settings"] = settings;
-                        rebase_scheduled_state(&state.document, &mut document)?;
-                        state.document = document;
+                        state.document = rebase_external_document(&state.document, document)?;
                         state.recovered = false;
                         state.identity = Some(current);
                         Ok(())
@@ -1601,14 +1608,7 @@ impl WorkspaceStore {
                 // Corruption: the backup generation is the safe rebase.
                 Err(_) => match load_backup(&self.directory.join(BACKUP_FILE))? {
                     Some(document) => {
-                        let settings = settings_with_preserved_jobs(
-                            &document["settings"],
-                            &state.document["settings"],
-                        );
-                        let mut document = document;
-                        document["settings"] = settings;
-                        rebase_scheduled_state(&state.document, &mut document)?;
-                        state.document = document;
+                        state.document = rebase_external_document(&state.document, document)?;
                         state.recovered = true;
                         state.identity = Some(current);
                         Ok(())

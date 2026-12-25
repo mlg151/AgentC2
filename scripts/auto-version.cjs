@@ -21,6 +21,17 @@ function versionFiles(base, pkg, lock) {
   if (!lock.packages?.['']) throw Error('Expected an npm lockfile with a root package');
   return { version, pkg: { ...pkg, version }, lock: { ...lock, version, packages: { ...lock.packages, '': { ...lock.packages[''], version } } } };
 }
+function versionAndroid(source, version) {
+  const [major, minor, patch] = parse(version);
+  const code = major * 1000000 + minor * 1000 + patch;
+  const nameLine = /^([ \t]*versionName[ \t]*=[ \t]*)"[^"\r\n]+"(?=[ \t]*(?:\/\/[^\r\n]*)?\r?$)/gm;
+  const codeLine = /^([ \t]*versionCode[ \t]*=[ \t]*)\d+(?=[ \t]*(?:\/\/[^\r\n]*)?\r?$)/gm;
+  if ([...source.matchAll(nameLine)].length !== 1 || [...source.matchAll(codeLine)].length !== 1) {
+    throw Error('Expected one Android versionName and one Android versionCode assignment');
+  }
+  return source.replace(nameLine, (_, prefix) => `${prefix}"${version}"`)
+    .replace(codeLine, (_, prefix) => `${prefix}${code}`);
+}
 function github(endpoint, method = 'GET', body) {
   const args = ['api', endpoint, '--method', method];
   if (body !== undefined) args.push('--input', '-');
@@ -40,16 +51,26 @@ async function assignVersion({ repository, number, api = github }) {
   const file = async (name, sha) => {
     const result = await api(`${root}/contents/${name}?ref=${sha}`);
     if (result.encoding !== 'base64' || result.type !== 'file') throw Error(`Cannot read ${name}`);
-    return JSON.parse(Buffer.from(result.content, 'base64').toString('utf8'));
+    return Buffer.from(result.content, 'base64').toString('utf8');
   };
-  const [base, pkg, lock] = await Promise.all([file('package.json', pr.base.sha), file('package.json', pr.head.sha), file('package-lock.json', pr.head.sha)]);
+  const androidPath = 'android/app/build.gradle.kts';
+  const [baseText, pkgText, lockText, android] = await Promise.all([
+    file('package.json', pr.base.sha), file('package.json', pr.head.sha),
+    file('package-lock.json', pr.head.sha), file(androidPath, pr.head.sha),
+  ]);
+  const base = JSON.parse(baseText), pkg = JSON.parse(pkgText), lock = JSON.parse(lockText);
   const next = versionFiles(base.version, pkg, lock);
-  if (pkg.version === next.version && lock.version === next.version && lock.packages[''].version === next.version) return { unchanged: true, version: next.version };
+  const nextAndroid = versionAndroid(android, next.version);
+  const entries = [];
+  const addFile = (path, content) => entries.push({ path, mode: '100644', type: 'blob', content });
+  if (pkg.version !== next.version) addFile('package.json', JSON.stringify(next.pkg, null, 2) + '\n');
+  if (lock.version !== next.version || lock.packages[''].version !== next.version) {
+    addFile('package-lock.json', JSON.stringify(next.lock, null, 2) + '\n');
+  }
+  if (android !== nextAndroid) addFile(androidPath, nextAndroid);
+  if (!entries.length) return { unchanged: true, version: next.version };
   const commit = await api(`${root}/git/commits/${pr.head.sha}`);
-  const tree = await api(`${root}/git/trees`, 'POST', { base_tree: commit.tree.sha, tree: [
-    { path: 'package.json', mode: '100644', type: 'blob', content: JSON.stringify(next.pkg, null, 2) + '\n' },
-    { path: 'package-lock.json', mode: '100644', type: 'blob', content: JSON.stringify(next.lock, null, 2) + '\n' },
-  ] });
+  const tree = await api(`${root}/git/trees`, 'POST', { base_tree: commit.tree.sha, tree: entries });
   const versionCommit = await api(`${root}/git/commits`, 'POST', { message: `Set release version to ${next.version}`, tree: tree.sha, parents: [pr.head.sha] });
   // A concurrent human push causes this non-forced update to fail safely.
   await api(`${root}/git/refs/heads/${encodeURIComponent(pr.head.ref)}`, 'PATCH', { sha: versionCommit.sha, force: false });
@@ -61,4 +82,4 @@ if (require.main === module) {
   const event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
   assignVersion({ repository: process.env.GITHUB_REPOSITORY, number: event.pull_request?.number || event.inputs?.pull_request }).then(console.log).catch((error) => { console.error(error.message); process.exitCode = 1; });
 }
-module.exports = { parse, nextVersion, versionFiles, assignVersion, github };
+module.exports = { parse, nextVersion, versionFiles, versionAndroid, assignVersion, github };

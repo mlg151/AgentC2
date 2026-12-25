@@ -1877,8 +1877,15 @@ async fn connection_session(
                 continue;
             }
             _ = heartbeat.tick() => {
-                if !alive || now_ms() >= expires_at {
+                if now_ms() >= expires_at {
                     close_expired(&mut socket).await;
+                    break;
+                }
+                if !alive {
+                    let _ = send(&mut socket, Frame::Close(Some(CloseFrame {
+                        code: 4004,
+                        reason: "Heartbeat missed; reconnect".into(),
+                    }))).await;
                     break;
                 }
                 alive = false;

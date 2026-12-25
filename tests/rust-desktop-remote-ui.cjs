@@ -22,7 +22,8 @@ async function checkSituationRoom(page, origin, output) {
     }));
     const hosts = ['local', 'ssh'].map(id => ({ id, name: id, enabled: true, units: [] }));
     const workspace = {
-      writable: true, hosts, metadata: {}, tabs: sessions.slice(0, 2).map(row => row.key),
+      writable: true, hosts, metadata: { [sessions[0].key]: { notes: "Existing handoff", project: "QA", pinned: false } },
+      tabs: sessions.slice(0, 2).map(row => row.key),
       selectedKey: sessions[0].key, splitKey: sessions[1].key,
       situation: { callsigns: { 'local/tmux:alpha': '07', 'ssh/tmux:bravo': '09', 'local/tmux:charlie': '02' } },
       settings: { hosts, presets: [{
@@ -52,6 +53,11 @@ async function checkSituationRoom(page, origin, output) {
           return structuredClone(workspace.settings);
         }
         case 'workspace_snapshot': return structuredClone(workspace);
+        case 'workspace_export_metadata':
+          await new Promise(resolve => { window.room.finishPin = resolve; });
+          if (window.room.failPin) throw new Error('Pin save refused');
+          workspace.metadata[args.key] = { ...workspace.metadata[args.key], ...args.edit };
+          window.room.savedMetadata = structuredClone(workspace.metadata); return null;
         case 'workspace_save_layout': Object.assign(workspace, args.layout); return;
         case 'centcom_request': {
           if (args.method === 'centcom:state') {
@@ -134,6 +140,32 @@ async function checkSituationRoom(page, origin, output) {
   const button = name => page.getByRole('button', { name, exact: true });
   await page.getByText('Connected to tmux: alpha', { exact: true }).waitFor();
   await page.getByText('Connected to tmux: bravo', { exact: true }).waitFor();
+  const alphaRow = page.locator('.roster-unit').filter({ has: button('alpha') });
+  const pin = alphaRow.getByRole('button', { name: 'Pin this unit' });
+  await pin.click();
+  await page.waitForFunction(() => window.room.finishPin, null, { timeout: 3000 });
+  assert.equal(await pin.getAttribute('aria-pressed'), 'false', 'pin state awaits persistence');
+  await page.evaluate(() => window.room.finishPin());
+  const unpin = alphaRow.getByRole('button', { name: 'Unpin this unit' });
+  await unpin.waitFor();
+  assert.deepEqual(await page.evaluate(() => window.room.savedMetadata['local/tmux:alpha']), {
+    notes: 'Existing handoff', project: 'QA', pinned: true,
+  });
+  await page.screenshot({ path: path.join(output, 'roster-pin-saved.png') });
+  await page.evaluate(() => { window.room.finishPin = null; window.room.failPin = true; });
+  await unpin.click();
+  await page.waitForFunction(() => window.room.finishPin);
+  await page.evaluate(() => window.room.finishPin());
+  await page.getByText(/Could not save pin/).waitFor();
+  assert.equal(await unpin.getAttribute('aria-pressed'), 'true');
+  await page.evaluate(() => { window.room.finishPin = null; window.room.failPin = false; });
+  await unpin.click();
+  await page.waitForFunction(() => window.room.finishPin);
+  await page.evaluate(() => window.room.finishPin());
+  await pin.waitFor();
+  assert.deepEqual(await page.evaluate(() => window.room.savedMetadata['local/tmux:alpha']), {
+    notes: 'Existing handoff', project: 'QA', pinned: false,
+  });
   const terminal = pane => page.locator(`[data-pane="${pane}"] .xterm-helper-textarea`);
   const attachments = await page.evaluate(() => window.room.attached);
   await terminal('B').focus();

@@ -618,6 +618,54 @@ fn rebase_preserves_scheduled_state_and_refuses_lost_uncertainty() {
 }
 
 #[test]
+fn workspace_rebase_refuses_settings_that_orphan_preserved_jobs() {
+    for recover_backup in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("workspace.json");
+        let store = WorkspaceStore::open(&path).unwrap();
+        let mut settings = store.document().unwrap()["settings"].clone();
+        settings["scheduledJobs"] = json!([{
+            "id": "job-1", "name": "Nightly",
+            "hostId": settings["hosts"][0]["id"], "presetId": settings["presets"][0]["id"],
+            "prompt": "Run tests", "enabled": true,
+            "schedule": { "type": "interval", "minutes": 60 }
+        }]);
+        store.save_settings(&settings).unwrap();
+        let prior = store.document().unwrap();
+        let mut external = prior.clone();
+        external["settings"]["presets"] = json!([]);
+        external["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("scheduledJobs");
+        external.as_object_mut().unwrap().remove("scheduledState");
+        let external = serde_json::to_vec(&external).unwrap();
+        let replacement = if recover_backup {
+            std::fs::write(dir.path().join("workspace.json.bak"), &external).unwrap();
+            b"{torn".as_slice()
+        } else {
+            external.as_slice()
+        };
+        std::fs::write(&path, replacement).unwrap();
+
+        assert!(
+            store.current_document().is_err(),
+            "backup recovery: {recover_backup}"
+        );
+        assert!(
+            store
+                .commit_transaction(|document| {
+                    document["workspace"]["tabs"] = json!([]);
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert_eq!(store.document().unwrap(), prior);
+        assert_eq!(std::fs::read(&path).unwrap(), replacement);
+    }
+}
+
+#[test]
 fn missing_state_and_erased_backup_never_claim_a_fresh_launch() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("workspace.json");

@@ -12,7 +12,7 @@ The workflow runs code from the trusted base revision, never from the PR. It ski
 
 ## Publication
 
-For v1.0.0, complete the [release review](v1-review.md) before tagging. The publisher checks all 28 reviewed issue numbers before creating a draft and again before publishing. A missing or open issue, an unexpected pull request, or a failed API read blocks publication. This check has no authority to close an issue. The separate Quality gate still applies.
+For v1.0.0, complete the [release review](v1-review.md) before tagging. The publisher checks all 30 reviewed issue numbers before creating a draft and again before publishing. A missing or open issue, an unexpected pull request, or a failed API read blocks publication. This check has no authority to close an issue. The separate Quality gate still applies.
 
 Merging to main runs the full build. A matching version tag at a commit on main runs the signed release workflow. **Publish verified release** requires the Quality gate. Existing tags are immutable.
 

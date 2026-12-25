@@ -10,7 +10,7 @@
 //! (preview.js registers the listener and preventDefaults when it returns
 //! true), so the crate needs no web-sys dependency.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use js_sys::{Function, Promise, Reflect};
 use leptos::prelude::*;
@@ -380,6 +380,48 @@ pub(super) fn situation_room(
         previews,
         inbox,
     } = room;
+
+    let pin_writes = RwSignal::new(BTreeSet::<String>::new());
+    let export_pin = StoredValue::new_local(bridge.export_metadata.clone());
+    let save_pin = Callback::new(move |(key, pinned): (String, bool)| {
+        if !workspace.with_untracked(Workspace::writable)
+            || !pin_writes
+                .try_update(|keys| keys.insert(key.clone()))
+                .unwrap_or(false)
+        {
+            return;
+        }
+        let reply = export_pin.with_value(|export| {
+            export.call3(
+                &JsValue::UNDEFINED,
+                &JsValue::from_str(&key),
+                &JsValue::from_str("pinned"),
+                &JsValue::from_bool(pinned),
+            )
+        });
+        spawn_local(async move {
+            let saved = match reply {
+                Ok(reply) => JsFuture::from(Promise::resolve(&reply)).await.is_ok(),
+                Err(_) => false,
+            };
+            if saved {
+                workspace.update(|workspace| workspace.set_pinned(&key, pinned));
+                status.set(
+                    if pinned {
+                        "Session pinned."
+                    } else {
+                        "Session unpinned."
+                    }
+                    .into(),
+                );
+            } else {
+                status.set("Could not save pin. Try again.".into());
+            }
+            pin_writes.update(|keys| {
+                keys.remove(&key);
+            });
+        });
+    });
 
     // The deployed worktree diff drawer: Alt+D toggles it for the attached
     // session. The drawer module owns the refresh loop, binds every mutation
@@ -1213,6 +1255,7 @@ pub(super) fn situation_room(
                                             else if layout.target_key.as_ref() == Some(&unit.key) {"B"} else {""};
                                         let title = format!("{title} · {} · {}",unit.provider,unit.id);
                                         let pin_key = unit.key.clone();
+                                        let busy_key = pin_key.clone();
                                         let pin_pinned = unit.pinned;
                                         view! {
                                             <li class="roster-unit" class:stale=unit.stale>
@@ -1229,13 +1272,9 @@ pub(super) fn situation_room(
                                                 </button>
                                                 <button type="button" class="pin-mark"
                                                     aria-label=if pin_pinned { "Unpin this unit" } else { "Pin this unit" }
-                                                    aria-pressed=pin_pinned
-                                                    on:click=move |_| {
-                                                        workspace.update(|workspace| {
-                                                            workspace.set_pinned(&pin_key, !pin_pinned);
-                                                        });
-                                                        dirty.set(true);
-                                                    }>{if pin_pinned { "★" } else { "☆" }}</button>
+                                                    aria-pressed=pin_pinned.to_string()
+                                                    disabled=move || !workspace.with(Workspace::writable) || pin_writes.with(|keys| keys.contains(&busy_key))
+                                                    on:click=move |_| save_pin.run((pin_key.clone(), !pin_pinned))>{if pin_pinned { "★" } else { "☆" }}</button>
                                             </li>
                                         }
                                     }).collect::<Vec<_>>();

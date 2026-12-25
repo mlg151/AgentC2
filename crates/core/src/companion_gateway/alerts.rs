@@ -2,6 +2,8 @@
 //! never constructs a terminal view, chat client, or request dispatcher.
 use super::*;
 
+const SNAPSHOT_LIMIT: usize = 100;
+
 fn pending(items: &Value) -> Vec<Value> {
     items.as_array().into_iter().flatten().rev().filter_map(|item| {
         if item["acknowledged"] == true { return None; }
@@ -18,7 +20,7 @@ fn pending(items: &Value) -> Vec<Value> {
         };
         let generation=crate::centcom::fingerprint(&json!([id,target,item["signature"],item["createdAt"]]));
         Some(json!({"id":id,"kind":kind,"target":target,"generation":generation,"time":item["createdAt"],"confidence":item["confidence"]}))
-    }).take(100).collect()
+    }).take(SNAPSHOT_LIMIT + 1).collect()
 }
 
 pub(super) async fn upgrade(
@@ -66,9 +68,16 @@ pub(super) async fn upgrade(
                         current
                     } else {current_attention(&gateway.attention_list)};
                     let mut alerts=gateway.production.as_ref().and_then(|control|control.reviews.lock().ok().map(|rows|rows.clone())).unwrap_or_default();
-                    alerts.extend(pending(&items));
-                    alerts.truncate(100);
-                    let snapshot=json!({"event":"alerts:snapshot","items":alerts}).to_string();
+                    let attention = pending(&items);
+                    let truncated = alerts.len() + attention.len() > SNAPSHOT_LIMIT;
+                    // Keep room for both types of alert. Either can use the
+                    // other's spare slots when its queue is shorter.
+                    let attention_slots = attention.len().min(SNAPSHOT_LIMIT - alerts.len().min(SNAPSHOT_LIMIT / 2));
+                    alerts.truncate(SNAPSHOT_LIMIT - attention_slots);
+                    alerts.extend(attention.into_iter().take(attention_slots));
+                    let mut snapshot = json!({"event":"alerts:snapshot","items":alerts});
+                    if truncated { snapshot["truncated"] = json!(true); }
+                    let snapshot = snapshot.to_string();
                     if previous.as_ref()==Some(&snapshot) {continue;}
                     if *stopped.borrow() || *revoked.borrow() || now_ms()>=expires_at {continue;}
                     if !send(&mut socket,Frame::Text(snapshot.clone().into())).await {break;}
