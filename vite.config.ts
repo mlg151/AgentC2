@@ -46,9 +46,9 @@ export default defineConfig(() => ({
   base: './',
   server: {
     host: '127.0.0.1', port: 5173, strictPort: true,
-    // The Rust crates build into target/, which holds tens of thousands of
-    // files; watching it exhausts the inotify limit and fails the next suite.
-    watch: { ignored: ['**/target/**', '**/crates/**/target/**'] },
+    // Rust build output can exhaust inotify watches. Android HTML reports
+    // can trigger a full page reload while browser fixtures are still running.
+    watch: { ignored: ['**/target/**', '**/crates/**/target/**', '**/android/**/build/**'] },
   },
   // Preserve generated statement boundaries when mapping V8 coverage to TSX.
   // A companion build must stay companion-only: emitting the desktop index.html
