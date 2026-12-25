@@ -14,6 +14,8 @@ internal class AlertDelta(previous: Set<String>?, current: Set<String>) {
     val resolved = previous.orEmpty() - current
 }
 
+private const val MAX_REMEMBERED_ALERTS = 1024
+
 /** This connection has no control channel, request API or session handle. */
 class AlertService : Service() {
     private val handler = Handler(Looper.getMainLooper())
@@ -139,17 +141,25 @@ class AlertService : Service() {
         val rows = snapshot.optJSONArray("items").rows().take(100)
             .associateBy { it.optString("id") + ":" + it.optString("generation") }
         val key = "baseline.$origin"
-        val delta = AlertDelta(keys.prefs.getStringSet(key, null), rows.keys)
+        val previous = keys.prefs.getStringSet(key, null)
+        val truncated = snapshot.optBoolean("truncated")
+        // A bounded snapshot can omit alerts that are still pending. Wait for
+        // a complete snapshot before treating an absent identity as resolved.
+        val current = if (truncated) rows.keys + previous.orEmpty() else rows.keys
+        val remembered = current.take(MAX_REMEMBERED_ALERTS).toSet()
+        val delta = AlertDelta(previous, current)
         delta.resolved.forEach { manager.cancel(it, 2) }
-        val previousSummary = keys.prefs.getStringSet("summary.$origin", emptySet()).orEmpty().intersect(rows.keys)
+        val previousSummary = keys.prefs.getStringSet("summary.$origin", emptySet()).orEmpty().intersect(remembered)
         val summary = if (delta.raised.size > 1) previousSummary + delta.raised else previousSummary
-        val kinds = summary.map { rows.getValue(it).optString("kind") }.toSet()
+        val visibleSummary = summary.intersect(rows.keys)
+        val kinds = visibleSummary.map { rows.getValue(it).optString("kind") }.toSet()
         val summaryChannel = listOf("review", "failure", "input", "completion").firstOrNull { channel ->
             channel in kinds && manager.getNotificationChannel(channel)?.importance?.let { it > NotificationManager.IMPORTANCE_NONE } == true
         }
-        if (summaryChannel == null) manager.cancel(3)
-        else if (delta.raised.size > 1 || delta.resolved.isNotEmpty()) {
-            manager.notify(3, builder(summaryChannel).setContentText("Pending updates · " + summary.size)
+        if (summaryChannel == null) {
+            if (!truncated || summary.isEmpty()) manager.cancel(3)
+        } else if (delta.raised.size > 1 || delta.resolved.isNotEmpty()) {
+            manager.notify(3, builder(summaryChannel).setContentText("Pending updates · " + visibleSummary.size)
                 .setContentIntent(tap("summary", "inbox")).setAutoCancel(true).build())
         }
         if (delta.raised.size == 1) {
@@ -159,7 +169,7 @@ class AlertService : Service() {
                 .setContentText(channels[kind]).setContentIntent(tap(id, kind)).setAutoCancel(true).build())
         }
         val now = DateFormat.getTimeInstance().format(Date())
-        keys.prefs.edit().putStringSet(key, rows.keys).putStringSet("summary.$origin", summary)
+        keys.prefs.edit().putStringSet(key, remembered).putStringSet("summary.$origin", summary)
             .putString("sync.$origin", now).apply()
         manager.notify(1, status("Last sync · $now"))
     }

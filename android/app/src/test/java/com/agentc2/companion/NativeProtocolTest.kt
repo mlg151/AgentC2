@@ -205,6 +205,33 @@ class NativeProtocolTest {
         controller.destroy()
     }
 
+    @Test fun truncatedAlertSnapshotsDoNotResolveOrRepeatAnOmittedReview() {
+        val controller = Robolectric.buildService(AlertService::class.java).create()
+        val service = controller.get()
+        val manager = service.getSystemService(NotificationManager::class.java)
+        shadowOf(manager).setNotificationsEnabled(true)
+        val review = obj("id" to "review-1", "kind" to "review", "generation" to "current")
+        fun snapshot(truncated: Boolean, vararg rows: JSONObject) {
+            service.sync(obj("items" to JSONArray(rows.toList()), "truncated" to truncated))
+        }
+        fun reviewPosted() = manager.activeNotifications.any { it.tag == "review-1:current" }
+        try {
+            snapshot(false)
+            snapshot(false, review)
+            assertTrue(reviewPosted())
+            snapshot(true)
+            assertTrue(reviewPosted())
+            manager.cancel("review-1:current", 2)
+            snapshot(true, review)
+            assertFalse(reviewPosted())
+            snapshot(false)
+            snapshot(false, review)
+            assertTrue(reviewPosted())
+        } finally {
+            controller.destroy()
+        }
+    }
+
     @Test fun previewsRequireSameTailnetHostAndIsolatedPort() {
         assertNotNull(previewUri(origin, "https://desk.tail.ts.net:8443/path"))
         listOf("http://desk.tail.ts.net:8443", "https://other.ts.net:8443", origin, "https://desk.tail.ts.net",
