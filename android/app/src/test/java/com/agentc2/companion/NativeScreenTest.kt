@@ -274,6 +274,69 @@ class NativeScreenTest {
         compose.onNodeWithText("Send SitRep").assertDoesNotExist()
     }
 
+    @Test fun sitrepRequiresACompleteReviewAndLaunchesOnlyTheConfirmedRecipient() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val operation = "1".repeat(32)
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.handle = "observer"
+            model.selected = obj("id" to "alpha", "key" to "build/tmux:alpha", "hostId" to "build",
+                "hostName" to "Build", "title" to "Alpha review", "worktreeOperation" to operation)
+            model.bootstrap = obj("capabilities" to JSONArray(listOf("sitrep:preview", "sitrep:launch", "sitrep:cancel", "sitrep:local")),
+                "settings" to obj("hosts" to JSONArray(listOf(
+                    obj("id" to "build", "name" to "Build machine", "kind" to "local"),
+                    obj("id" to "qa", "name" to "QA machine", "kind" to "ssh")
+                ))))
+            attachSocket(model)
+        }
+        fun tap(label: String) = compose.onNodeWithText(label).performScrollTo().performClick()
+        fun enter(label: String, text: String) = compose.onNodeWithText(label).performScrollTo().performTextInput(text)
+        compose.onNodeWithText("Tools").performClick()
+        tap("Send SitRep")
+        tap("QA machine")
+        enter("Summary", "Review the isolated changes")
+        compose.onNodeWithText("Review handoff").performScrollTo().assertIsNotEnabled()
+        enter("Recipient checkout", "/work/review")
+        enter("Next steps", "Run the fixture tests")
+        tap("Review handoff")
+        compose.runOnIdle {
+            val request = wire.sent.single { it.optString("method") == "sitrep:preview" }.getJSONArray("args").getJSONObject(0)
+            assertEquals("build", request.getString("sourceHostId"))
+            assertEquals("qa", request.getString("targetHostId"))
+            assertEquals("alpha", request.getString("name"))
+            assertEquals(operation, request.getString("operationId"))
+            assertEquals("/work/review", request.getString("repository"))
+            wire.reply(model, "sitrep:preview", obj("id" to "limited-review", "ready" to true, "patchPreviewTruncated" to true))
+        }
+        compose.onNodeWithText("Launch recipient").assertDoesNotExist()
+        compose.onNodeWithText("Review the warnings or a truncated patch on the desktop.").performScrollTo().assertIsDisplayed()
+        tap("Review handoff")
+        compose.runOnIdle { wire.reply(model, "sitrep:preview", obj("id" to "complete-review", "ready" to true, "patchPreviewTruncated" to false)) }
+        tap("Launch recipient")
+        compose.onNodeWithText("Cancel").performClick()
+        compose.runOnIdle { assertTrue(wire.sent.none { it.optString("method") == "sitrep:launch" }) }
+        tap("Launch recipient")
+        compose.onNodeWithText("Confirm").performClick()
+        compose.runOnIdle {
+            val launched = wire.sent.single { it.optString("method") == "sitrep:launch" }.getJSONArray("args").getJSONObject(0)
+            assertEquals("complete-review", launched.getString("id"))
+            assertEquals("Alpha review", launched.getString("objective"))
+            assertEquals("Review the isolated changes", launched.getString("summary"))
+            assertEquals("Run the fixture tests", launched.getString("nextSteps"))
+            assertEquals("gated", launched.getString("roeProfile"))
+            assertTrue(wire.sent.none { it.optString("method") == "terminal:take" })
+            wire.reply(model, "sitrep:launch", obj("name" to "recipient"))
+            assertEquals("Handoff launched on qa.", model.status)
+        }
+        compose.onNodeWithText("Send SitRep").assertExists()
+        tap("Send SitRep")
+        tap("Cancel handoff")
+        compose.runOnIdle {
+            assertEquals(1, wire.sent.count { it.optString("method") == "sitrep:cancel" })
+            assertTrue(wire.sent.none { it.optString("method") == "sitrep:launch" })
+        }
+    }
+
     @Test fun exercisesUseTheAdvertisedMethodAndReadOnlyHostSelection() {
         val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
         val wire = compose.runOnIdle {
