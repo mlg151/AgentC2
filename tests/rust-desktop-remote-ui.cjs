@@ -664,6 +664,32 @@ async function checkLiveChatRecovery(page, origin, output) {
   console.log('PASS Rust deferred-ready fencing, cancelled late receipt, per-command A/B receipt recovery, and command-scoped journal uncertainty');
 }
 
+async function checkOrchestrationReview(page, origin) {
+  await page.addInitScript(() => {
+    if (location.search !== '?orchestration') return;
+    window.__AGENTC2_ORCHESTRATION = true;
+    const state = {
+      revision: 'reviewed-revision', config: { authority: 'gated' },
+      directives: [{ id: 'reviewed-directive', canonicalOperation: 'Read fixture status', state: 'pending' }],
+    };
+    window.orchestrationCalls = [];
+    window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
+      if (command === 'centcom_state' || (command === 'centcom_request' && args.method === 'centcom:state')) return state;
+      if (command === 'specops_list') return [];
+      if (command === 'centcom_decide' || command === 'centcom_request') {
+        window.orchestrationCalls.push([command, args]);
+        return state;
+      }
+    } };
+  });
+  await page.goto(origin + '/?orchestration');
+  await page.getByRole('button', { name: 'Deny', exact: true }).click();
+  await page.waitForFunction(() => window.orchestrationCalls.length > 0);
+  assert.deepEqual(await page.evaluate(() => window.orchestrationCalls), [
+    ['centcom_request', { method: 'centcom:decide-directive', args: ['reviewed-directive', 'deny', 'reviewed-revision'] }],
+  ]);
+}
+
 async function main() {
   const root = path.resolve('crates/desktop/frontend-dist');
   const output = path.resolve(process.env.AGENTC2_PREVIEW_EVIDENCE_DIR || 'test-results/rust-production-remote');
@@ -683,6 +709,7 @@ async function main() {
     });
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
+    await checkOrchestrationReview(page, origin);
     await checkSituationRoom(page, origin, output);
     assert.deepEqual(errors, []);
     await checkLiveChatRecovery(page, origin, output);

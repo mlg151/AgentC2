@@ -6,8 +6,6 @@
   "local": true,
   "permissions": [
     "allow-centcom-request",
-    "allow-centcom-state",
-    "allow-centcom-decide",
     "allow-specops-list",
     "allow-specops-control"
   ]

@@ -236,10 +236,8 @@ fn with_terminal<R: tauri::Runtime>(
             desktop_quit,
             updates::desktop_update,
             centcom_request,
-            centcom_state,
             centcom_outcomes,
             centcom_coordination,
-            centcom_decide,
             specops_list,
             specops_launch,
             specops_control,
@@ -1449,14 +1447,6 @@ async fn centcom_request(
 }
 
 #[tauri::command]
-async fn centcom_state(
-    orchestration: tauri::State<'_, OrchestrationState>,
-) -> Result<Value, String> {
-    let orchestration = orchestration_or_err(orchestration.inner())?;
-    Ok(orchestration.centcom.lock().unwrap().public_state())
-}
-
-#[tauri::command]
 async fn centcom_outcomes(
     orchestration: tauri::State<'_, OrchestrationState>,
     input: Value,
@@ -1476,24 +1466,6 @@ async fn centcom_coordination(
         .lock()
         .unwrap()
         .read_coordination(&input)
-}
-
-/// A scoped Watch Officer decision: `collection` is `directive` or
-/// `automation`, `decision` is `approve` or `deny`.
-#[tauri::command]
-async fn centcom_decide(
-    orchestration: tauri::State<'_, OrchestrationState>,
-    collection: String,
-    id: String,
-    decision: String,
-) -> Result<(), String> {
-    let orchestration = orchestration_or_err(orchestration.inner())?;
-    let mut engine = orchestration.centcom.lock().unwrap();
-    match collection.as_str() {
-        "directive" => engine.decide_directive(&id, &decision),
-        "automation" => engine.decide_automation(&id, &decision),
-        other => Err(format!("Unknown orchestration collection: {other}")),
-    }
 }
 
 #[tauri::command]
@@ -2687,6 +2659,63 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "preview-test")]
+    #[test]
+    fn commander_decisions_require_reviewed_requests_in_native_ipc() {
+        use tauri::{
+            ipc::{CallbackFn, InvokeBody},
+            test,
+            webview::InvokeRequest,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let orchestration = Arc::new(orchestration::Orchestration::open(directory.path()).unwrap());
+        let app = with_terminal(
+            test::mock_builder()
+                .manage(Some(orchestration))
+                .manage(None::<DesktopRemote>),
+            Preview::new(Startup::default(), ".".into()),
+            None,
+            None,
+            None,
+            Arc::new(Mutex::new(None)),
+            None,
+            None,
+            None,
+        )
+        .build(tauri::generate_context!())
+        .unwrap();
+        let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let local = if cfg!(windows) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        };
+        let reply = test::get_ipc_response(
+            &main,
+            InvokeRequest {
+                cmd: "centcom_decide".into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: local.parse().unwrap(),
+                body: InvokeBody::Json(
+                    json!({"collection":"directive","id":"fixture","decision":"deny"}),
+                ),
+                headers: Default::default(),
+                invoke_key: test::INVOKE_KEY.into(),
+            },
+        );
+        let error = reply.unwrap_err();
+        assert!(
+            error
+                .as_str()
+                .is_some_and(|error| error.contains("centcom_decide not allowed")
+                    || error.contains("Command centcom_decide not found")),
+            "Legacy unreviewed decision reached its handler: {error}"
+        );
     }
 
     #[cfg(feature = "preview-test")]

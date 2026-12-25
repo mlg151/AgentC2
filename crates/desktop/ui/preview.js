@@ -840,9 +840,9 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     // the panel polls both engines so approvals and outcomes stay current.
     try {
       mount_orchestration(
-        () => invoke('centcom_state').then(JSON.stringify),
+        () => invoke('centcom_request', { method: 'centcom:state', args: [] }).then(JSON.stringify),
         () => invoke('specops_list').then(JSON.stringify),
-        (collection, id, decision) => invoke('centcom_decide', { collection, id, decision }),
+        (id, decision, revision) => invoke('centcom_request', { method: 'centcom:decide-directive', args: [id, decision, revision] }),
         (id, action) => invoke('specops_control', { id, action }),
       );
     } catch (error) {

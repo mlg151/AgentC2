@@ -1642,17 +1642,16 @@ pub fn mount_orchestration(
         // each later one re-render the panel. Reading these eagerly (as a plain
         // let) would freeze the queues on the pre-poll empty state.
         let pending = Memo::new(move |_| {
-            centcom
-                .get()
-                .get("directives")
-                .and_then(serde_json::Value::as_array)
-                .cloned()
-                .unwrap_or_default()
+            let state = centcom.get();
+            let revision = state["revision"].as_str().unwrap_or_default().to_owned();
+            let directives = state["directives"]
+                .as_array()
                 .into_iter()
-                .filter(|directive| {
-                    directive.get("state").and_then(serde_json::Value::as_str) == Some("pending")
-                })
-                .collect::<Vec<serde_json::Value>>()
+                .flatten()
+                .filter(|directive| directive["state"] == "pending")
+                .cloned()
+                .collect::<Vec<_>>();
+            (revision, directives)
         });
         let recent = Memo::new(move |_| audit_rows(&centcom.get()));
         let mission_rows =
@@ -1688,52 +1687,59 @@ pub fn mount_orchestration(
                 <p class="orchestration-notice">{move || notice.get()}</p>
                 <section class="orchestration-section">
                     <h3>"Pending approvals"</h3>
-                    {move || pending.get().into_iter().map(|directive| {
-                        let id = directive.get("id").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
-                        // Staging writes the reviewed operation under
-                        // canonicalOperation; the raw field is only a legacy
-                        // fallback for records staged before that existed.
-                        let operation = directive
-                            .get("canonicalOperation")
-                            .and_then(serde_json::Value::as_str)
-                            .filter(|operation| !operation.is_empty())
-                            .or_else(|| directive.get("operation").and_then(serde_json::Value::as_str))
-                            .unwrap_or("")
-                            .to_owned();
-                        let scope = directive
-                            .get("reviewedScope")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        let approve_id = id.clone();
-                        let deny_id = id.clone();
-                        let approve_decision = decision.clone();
-                        let deny_decision = decision.clone();
-                        view! {
-                            <article class="orchestration-card">
-                                <strong>{operation}</strong>
-                                <span class="orchestration-id">{id}</span>
-                                {(!scope.is_empty()).then_some(view! {
-                                    <p class="orchestration-row">{format!("reviewed scope: {scope}")}</p>
-                                })}
-                                <button type="button" on:click=move |_| {
-                                    let approve_decision = approve_decision.clone();
-                                    let approve_id = approve_id.clone();
-                                    spawn_local(async move {
-                                        send_decision(&approve_decision, "directive", &approve_id, "approve", &notice).await;
-                                    });
-                                }>"Approve"</button>
-                                <button type="button" on:click=move |_| {
-                                    let deny_decision = deny_decision.clone();
-                                    let deny_id = deny_id.clone();
-                                    spawn_local(async move {
-                                        send_decision(&deny_decision, "directive", &deny_id, "deny", &notice).await;
-                                    });
-                                }>"Deny"</button>
-                            </article>
-                        }
-                    }).collect::<Vec<_>>()}
-                    {move || pending.get().is_empty().then_some(view! {
+                    {move || {
+                        let (revision, directives) = pending.get();
+                        directives.into_iter().map(|directive| {
+                            let id = directive.get("id").and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+                            // Staging writes the reviewed operation under
+                            // canonicalOperation; the raw field is only a legacy
+                            // fallback for records staged before that existed.
+                            let operation = directive
+                                .get("canonicalOperation")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|operation| !operation.is_empty())
+                                .or_else(|| directive.get("operation").and_then(serde_json::Value::as_str))
+                                .unwrap_or("")
+                                .to_owned();
+                            let scope = directive
+                                .get("reviewedScope")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            let approve_id = id.clone();
+                            let deny_id = id.clone();
+                            let approve_decision = decision.clone();
+                            let deny_decision = decision.clone();
+                            let approve_revision = revision.clone();
+                            let deny_revision = revision.clone();
+                            view! {
+                                <article class="orchestration-card">
+                                    <strong>{operation}</strong>
+                                    <span class="orchestration-id">{id}</span>
+                                    {(!scope.is_empty()).then_some(view! {
+                                        <p class="orchestration-row">{format!("reviewed scope: {scope}")}</p>
+                                    })}
+                                    <button type="button" on:click=move |_| {
+                                        let approve_decision = approve_decision.clone();
+                                        let approve_id = approve_id.clone();
+                                        let revision = approve_revision.clone();
+                                        spawn_local(async move {
+                                            send_decision(&approve_decision, &approve_id, "approve", &revision, &notice).await;
+                                        });
+                                    }>"Approve"</button>
+                                    <button type="button" on:click=move |_| {
+                                        let deny_decision = deny_decision.clone();
+                                        let deny_id = deny_id.clone();
+                                        let revision = deny_revision.clone();
+                                        spawn_local(async move {
+                                            send_decision(&deny_decision, &deny_id, "deny", &revision, &notice).await;
+                                        });
+                                    }>"Deny"</button>
+                                </article>
+                            }
+                        }).collect::<Vec<_>>()
+                    }}
+                    {move || pending.with(|(_, directives)| directives.is_empty()).then_some(view! {
                         <p class="orchestration-empty">"No pending approvals."</p>
                     })}
                 </section>
@@ -1863,25 +1869,25 @@ pub fn mount_orchestration(
 /// Send a scoped approval decision and report the outcome.
 async fn send_decision(
     decide: &js_sys::Function,
-    collection: &str,
     id: &str,
     decision: &str,
+    revision: &str,
     notice: &RwSignal<String>,
 ) {
     let args = js_sys::Array::new();
-    args.push(&JsValue::from_str(collection));
     args.push(&JsValue::from_str(id));
     args.push(&JsValue::from_str(decision));
+    args.push(&JsValue::from_str(revision));
     match decide.apply(&JsValue::UNDEFINED, &args) {
         Ok(reply) => match JsFuture::from(Promise::resolve(&reply)).await {
             Ok(_) => notice.set(format!("{decision} {id}")),
             Err(error) => notice.set(format!(
-                "{collection} {decision} failed: {}",
+                "Directive {decision} failed: {}",
                 rejection_text(&error)
             )),
         },
         Err(error) => notice.set(format!(
-            "{collection} {decision} failed: {}",
+            "Directive {decision} failed: {}",
             rejection_text(&error)
         )),
     }
