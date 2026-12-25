@@ -5,17 +5,22 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    ffi::OsStr,
     fs,
+    io::{self, Read},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub const MAX_CHECK_HOSTS: usize = 30;
 const MAX_INCLUDE_FILES: usize = 32;
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+const MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
 const PROBE: &str = r#"printf 'probe=1\n'
 if command -v tmux >/dev/null 2>&1; then
   if tmux -V >/dev/null 2>&1; then
@@ -130,14 +135,6 @@ fn valid_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
-fn valid_target(value: &str) -> bool {
-    let mut bytes = value.bytes();
-    bytes
-        .next()
-        .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        && bytes.all(|byte| byte.is_ascii_alphanumeric() || b"_.@:[]-".contains(&byte))
-}
-
 fn words(line: &str) -> Option<Vec<String>> {
     let mut result = Vec::new();
     let mut word = String::new();
@@ -209,7 +206,7 @@ fn parse_ssh_config(source: &str) -> (Vec<RawHost>, Vec<String>) {
             "host" => {
                 current = fields[1..]
                     .iter()
-                    .filter(|alias| valid_target(alias) && !alias.contains(['*', '?', '!']))
+                    .filter(|alias| crate::terminal::valid_ssh_target(alias, 22))
                     .cloned()
                     .collect();
             }
@@ -355,7 +352,7 @@ fn read_configs(
         return Ok(());
     }
     seen.insert(normalized.clone());
-    let source = match fs::read_to_string(&normalized) {
+    let source = match read_config(&normalized) {
         Ok(source) => source,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
@@ -375,42 +372,100 @@ fn read_configs(
     Ok(())
 }
 
-fn ssh_binary() -> String {
-    std::env::var("AGENTC2_SSH_BINARY").unwrap_or_else(|_| "ssh".into())
-}
-
-fn execute(binary: &str, args: &[String]) -> Result<String, String> {
-    let mut child = Command::new(binary)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| error.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if child
-            .try_wait()
-            .map_err(|error| error.to_string())?
-            .is_some()
-        {
-            let output = child
-                .wait_with_output()
-                .map_err(|error| error.to_string())?;
-            if !output.status.success() {
-                return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
-            }
-            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Command timed out".into());
-        }
-        thread::sleep(Duration::from_millis(50));
+fn read_config(path: &Path) -> io::Result<String> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        fs::File::from(open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?)
+    };
+    #[cfg(not(unix))]
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("SSH config is not a regular file"));
     }
+    let too_large = || io::Error::other("SSH config exceeds the size limit");
+    if metadata.len() > MAX_CONFIG_BYTES {
+        return Err(too_large());
+    }
+    let mut source = String::new();
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_string(&mut source)?;
+    if source.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(too_large());
+    }
+    Ok(source)
 }
 
-fn discover_with_ssh(home: &Path, binary: &str) -> Result<OnboardingDiscovery, String> {
+fn ssh_binary() -> PathBuf {
+    std::env::var_os("AGENTC2_SSH_BINARY")
+        .map(PathBuf::from)
+        .unwrap_or_else(crate::terminal::ssh_binary)
+}
+
+async fn capture_output(stream: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
+    let mut output = Vec::new();
+    stream
+        .take(MAX_OUTPUT_BYTES + 1)
+        .read_to_end(&mut output)
+        .await?;
+    if output.len() as u64 > MAX_OUTPUT_BYTES {
+        return Err(io::Error::other("Command output exceeds the size limit"));
+    }
+    Ok(output)
+}
+
+fn execute(binary: impl AsRef<OsStr>, args: &[String]) -> Result<String, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    runtime.block_on(async {
+        let mut child = tokio::process::Command::from(crate::host_process::command(binary))
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        let stdout = child.stdout.take().ok_or("Could not open command output")?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or("Could not open command diagnostics")?;
+        let result = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::try_join!(child.wait(), capture_output(stdout), capture_output(stderr))
+        })
+        .await;
+        match result {
+            Ok(Ok((status, stdout, stderr))) => {
+                if status.success() {
+                    Ok(String::from_utf8_lossy(&stdout).into_owned())
+                } else {
+                    Err(String::from_utf8_lossy(&stderr)
+                        .trim()
+                        .chars()
+                        .take(500)
+                        .collect())
+                }
+            }
+            failure => {
+                let _ = child.kill().await;
+                Err(match failure {
+                    Ok(Err(error)) => error.to_string(),
+                    _ => "Command timed out".into(),
+                })
+            }
+        }
+    })
+}
+
+fn discover_with_ssh(home: &Path, binary: &Path) -> Result<OnboardingDiscovery, String> {
     let mut found = Vec::new();
     read_configs(
         &home.join(".ssh/config"),
@@ -425,7 +480,7 @@ fn discover_with_ssh(home: &Path, binary: &str) -> Result<OnboardingDiscovery, S
         .collect();
     let mut hosts = Vec::new();
     for host in discovered.iter().take(MAX_CHECK_HOSTS - 1) {
-        let resolved = execute(binary, &["-G".into(), host.alias.clone()])
+        let resolved = execute(binary, &["-G".into(), "--".into(), host.alias.clone()])
             .map(|output| parse_ssh_g(&output))
             .unwrap_or_default();
         let port = resolved
@@ -586,7 +641,7 @@ fn valid_hosts(input: &[OnboardingHost]) -> Result<Vec<OnboardingHost>, String> 
                 host.port = 22;
             }
             "ssh" => {
-                if !valid_target(&host.target) || host.port == 0 {
+                if !crate::terminal::valid_ssh_target(&host.target, host.port) {
                     return Err("Invalid SSH target or port".into());
                 }
             }
@@ -596,30 +651,47 @@ fn valid_hosts(input: &[OnboardingHost]) -> Result<Vec<OnboardingHost>, String> 
     Ok(hosts)
 }
 
+fn ssh_verification_args(host: &OnboardingHost) -> Vec<String> {
+    let mut args: Vec<_> = [
+        "-T",
+        "-a",
+        "-x",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "ControlPath=none",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-p",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    args.extend([
+        host.port.to_string(),
+        "--".into(),
+        host.target.clone(),
+        format!("sh -c {}", shell_quote(PROBE)),
+    ]);
+    args
+}
+
 fn verify_host(host: OnboardingHost) -> OnboardingReport {
     let result = if host.kind == "local" {
         #[cfg(windows)]
         let execution = (
-            "wsl.exe".to_string(),
+            crate::terminal::windows_system32().join("wsl.exe"),
             vec!["--exec".into(), "sh".into(), "-c".into(), PROBE.into()],
         );
         #[cfg(not(windows))]
         let execution = ("sh".to_string(), vec!["-c".into(), PROBE.into()]);
         execute(&execution.0, &execution.1)
     } else {
-        let args = vec![
-            "-o".into(),
-            "BatchMode=yes".into(),
-            "-o".into(),
-            "ConnectTimeout=10".into(),
-            "-o".into(),
-            "StrictHostKeyChecking=yes".into(),
-            "-p".into(),
-            host.port.to_string(),
-            host.target.clone(),
-            format!("sh -c {}", shell_quote(PROBE)),
-        ];
-        execute(&ssh_binary(), &args)
+        execute(ssh_binary(), &ssh_verification_args(&host))
     };
     match result {
         Ok(output) => parse_probe(host.clone(), &output)
@@ -695,6 +767,31 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn verification_drains_both_pipes_and_caps_child_output() {
+        let capture = |script: &str| execute("/bin/sh", &["-c".into(), script.into()]);
+        let output = capture("head -c 100000 /dev/zero >&2; head -c 100000 /dev/zero").unwrap();
+        assert_eq!(output.len(), 100_000);
+        let error = capture("head -c 1100000 /dev/zero").unwrap_err();
+        assert!(error.contains("output exceeds"), "{error}");
+    }
+
+    #[test]
+    fn discovery_refuses_to_read_oversized_config_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("config");
+        fs::write(&file, "# configuration\n".repeat(100_000)).unwrap();
+        let error = read_configs(
+            &file,
+            directory.path(),
+            &mut HashSet::new(),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(error.contains("exceeds"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn discovery_uses_ssh_fallbacks_and_the_host_cap() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -708,20 +805,43 @@ mod tests {
         let ssh = home.join("fake-ssh");
         fs::write(
             &ssh,
-            "#!/bin/sh\nif [ \"$2\" = alias-0 ]; then exit 1; fi\nprintf 'hostname %s.example\\nport 22\\n' \"$2\"\n",
+            "#!/bin/sh\n[ \"$1 $2\" = '-G --' ] || exit 1\nif [ \"$3\" = alias-0 ]; then exit 1; fi\nprintf 'hostname %s.example\\nport 22\\n' \"$3\"\n",
         )
         .unwrap();
         let mut permissions = fs::metadata(&ssh).unwrap().permissions();
         permissions.set_mode(0o700);
         fs::set_permissions(&ssh, permissions).unwrap();
 
-        let discovery = discover_with_ssh(home, ssh.to_str().unwrap()).unwrap();
+        let discovery = discover_with_ssh(home, &ssh).unwrap();
         assert_eq!(discovery.hosts.len(), 29);
         assert_eq!(discovery.omitted, 1);
         assert_eq!(discovery.hosts[0].target, "alias-0");
         assert_eq!(discovery.hosts[0].port, 2222);
         assert_eq!(discovery.hosts[0].name, "alias-0 (raw-0.example)");
         assert_eq!(discovery.hosts[28].port, 22);
+    }
+
+    #[test]
+    fn ssh_verification_uses_an_isolated_noninteractive_route() {
+        let mut host = local_host();
+        host.kind = "ssh".into();
+        host.target = "fixture".into();
+        host.port = 2222;
+        let args = ssh_verification_args(&host);
+        assert!(args.starts_with(&["-T", "-a", "-x"].map(str::to_owned)));
+        let target = args.iter().position(|argument| argument == "--").unwrap();
+        for option in [
+            "BatchMode=yes",
+            "StrictHostKeyChecking=yes",
+            "ControlPath=none",
+            "ClearAllForwardings=yes",
+        ] {
+            assert!(args[..target].windows(2).any(|pair| pair == ["-o", option]));
+        }
+        assert_eq!(
+            &args[target - 2..=target + 1],
+            ["-p", "2222", "--", "fixture"]
+        );
     }
 
     #[test]

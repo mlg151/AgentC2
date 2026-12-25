@@ -629,7 +629,7 @@ fn remote_tmux_line(args: &[&str]) -> String {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_system32() -> std::path::PathBuf {
+pub(crate) fn windows_system32() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
         .join("System32")
 }
